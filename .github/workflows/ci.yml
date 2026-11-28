@@ -46,10 +46,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # Installs the toolchain and components pinned in rust-toolchain.toml,
+      # so Cargo never depends on rustup's deprecated auto-install.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+        run: rustup toolchain install --profile minimal
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
