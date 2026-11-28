@@ -896,7 +896,7 @@ fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreEr
 }
 
 /// Removes a directory tree even when directories or files inside it are marked read-only.
-fn remove_tree_force(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree_force(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
