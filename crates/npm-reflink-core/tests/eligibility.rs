@@ -59,11 +59,34 @@ mod helpers {
         }
     }
 
+    /// CI sets `NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1` in its npm@latest pass, so exact-path
+    /// parity there can never be skipped silently (missing `npm`, or a `--dry-run --json` report
+    /// without an `add` array).
+    fn path_parity_required() -> bool {
+        std::env::var_os("NPM_REFLINK_REQUIRE_NPM_PATH_PARITY").is_some_and(|v| v == "1")
+    }
+
     pub(super) fn npm_available() -> bool {
-        Command::new("npm")
+        let available = Command::new("npm")
             .arg("--version")
             .output()
-            .is_ok_and(|o| o.status.success())
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            available || !path_parity_required(),
+            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+        );
+        available
+    }
+
+    /// Reports a skipped exact-path comparison, or fails when CI requires it.
+    pub(super) fn skip_path_parity(test: &str) {
+        let why = "installed npm's `--dry-run --json` report has no `add` array (npm 10 prints \
+                   only counts)";
+        assert!(
+            !path_parity_required(),
+            "{test}: exact-path parity required but {why}"
+        );
+        eprintln!("{test}: skipping exact-path parity: {why}");
     }
 
     /// Runs `npm ci --dry-run --ignore-scripts --offline --no-audit --no-fund <extra_args>` in `cwd`
@@ -1106,9 +1129,7 @@ fn real_npm_parity_typescript_matches_exact_package_paths() {
     let Some(npm_pkgs) =
         parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out.stdout), tmp.path())
     else {
-        eprintln!(
-            "skipping exact path parity check: installed npm does not emit `add` array in --dry-run --json"
-        );
+        skip_path_parity("real_npm_parity_typescript_matches_exact_package_paths");
         return;
     };
 
@@ -1609,16 +1630,6 @@ fn real_npm_parity_global_config_from_prefix() {
         "real npm ci --dry-run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let npm_paths: BTreeSet<String> = parse_npm_dry_run_json_paths(&stdout, project.path())
-        .unwrap_or_default()
-        .into_keys()
-        .collect();
-    assert!(
-        !npm_paths.contains("node_modules/shared-tool"),
-        "npm kept the dev dependency: {npm_paths:?}"
-    );
-
     let mut env = empty_env();
     env.insert(
         "npm_config_prefix".to_owned(),
@@ -1626,4 +1637,16 @@ fn real_npm_parity_global_config_from_prefix() {
     );
     let ours = monorepo_plan_paths(project.path(), &env, &no_npm_runtime());
     assert!(!ours.contains("node_modules/shared-tool"));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(npm_pkgs) = parse_npm_dry_run_json_paths(&stdout, project.path()) else {
+        skip_path_parity("real_npm_parity_global_config_from_prefix");
+        return;
+    };
+    let npm_paths: BTreeSet<String> = npm_pkgs.into_keys().collect();
+    assert!(
+        !npm_paths.contains("node_modules/shared-tool"),
+        "npm kept the dev dependency: {npm_paths:?}"
+    );
+    assert_eq!(ours, npm_paths);
 }

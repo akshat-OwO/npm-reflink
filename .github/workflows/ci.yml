@@ -58,8 +58,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # Tests that compare against real npm run once per end of the supported
-      # range (npm 10 and the newest npm) instead of whatever the runner bundles.
-      # The full 10/11/latest E2E matrix is issue #11.
+      # range instead of whatever the runner bundles. npm 10's `--dry-run --json`
+      # report has no per-package paths, so the npm 10 pass covers npm's
+      # rejection cases and skips exact-path parity; the npm@latest pass requires
+      # it. The full 10/11/latest E2E matrix is issue #11.
       - name: Run tests with npm 10
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm-10" npm@10
@@ -68,6 +70,8 @@ jobs:
           cargo test --workspace
 
       - name: Run tests with npm@latest
+        env:
+          NPM_REFLINK_REQUIRE_NPM_PATH_PARITY: "1"
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm-latest" npm@latest
           export PATH="$RUNNER_TEMP/npm-latest/bin:$PATH"
