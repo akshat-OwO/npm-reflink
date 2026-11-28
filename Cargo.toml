@@ -17,6 +17,7 @@ base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 libc = "0.2"
+miette = "7.6"
 npm-reflink-core = { path = "crates/npm-reflink-core" }
 npm-reflink-fs = { path = "crates/npm-reflink-fs" }
 rayon = "1"
