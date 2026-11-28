@@ -17,6 +17,77 @@ pub(crate) fn clone_path(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Atomically exchanges two existing directory entries `a` and `b` in a single kernel operation
+/// using `renameatx_np(AT_FDCWD, a, AT_FDCWD, b, RENAME_SWAP)`.
+pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
+    let a_c = path_to_cstring(a)?;
+    let b_c = path_to_cstring(b)?;
+
+    // SAFETY: `a_c` and `b_c` are valid NUL-terminated C strings alive for the duration of
+    // `renameatx_np(2)`. `AT_FDCWD` resolves relative paths against the process working directory
+    // and `RENAME_SWAP` requests an atomic swap of two existing paths.
+    let rc = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            a_c.as_ptr(),
+            libc::AT_FDCWD,
+            b_c.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Renames `from` to `to` only when `to` does not exist, using
+/// `renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL)`. Unlike plain `rename(2)`, an
+/// existing empty directory at `to` fails with `EEXIST` instead of being replaced.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let from_c = path_to_cstring(from)?;
+    let to_c = path_to_cstring(to)?;
+
+    // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings alive for the duration of
+    // `renameatx_np(2)`. `AT_FDCWD` resolves relative paths against the process working directory
+    // and `RENAME_EXCL` makes the call fail with `EEXIST` when `to` exists.
+    let rc = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Returns `true` only when the kernel reports `ESRCH` for `pid`, confirming no process with that
+/// PID exists.
+pub(crate) fn is_pid_dead(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+
+    // SAFETY: `kill(pid, 0)` with `pid > 0` sends no signal and performs only a process existence
+    // check.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        false
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(

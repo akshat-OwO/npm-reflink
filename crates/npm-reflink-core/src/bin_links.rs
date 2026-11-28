@@ -1,0 +1,724 @@
+//! Executable `.bin` symlink creation and target fixing mirroring `npm/bin-links` (`v6.0.2`,
+//! commit `023399ca5c0de380f21076c88c95d8a58f6f77af`), `@npmcli/arborist` `v9.9.2`
+//! (`npm/cli` `v11.20.0`, commit `d12b9434dd010b5fb7044c3cc149cdda317813f8`), and
+//! `@isaacs/string-locale-compare` `v1.1.0`.
+//!
+//! Rules mirrored:
+//! - Regular dependency nodes link bins before workspace link nodes (`rebuild.js#L56-L74, L103-L140`).
+//! - Within each pass, nodes are sorted by `(depth, Intl.Collator('en').compare(a.path, b.path))`
+//!   (`rebuild.js#L6, L18, L389`, `@isaacs/string-locale-compare` `index.js#L5-L8`).
+//! - First package claiming a `.bin/<name>` destination wins (`bin-links/lib/link-gently.js#L30-L39`).
+//! - Bin targets are relative symlinks from `<nm>/.bin/<name>` to `<node_path>/<target>`
+//!   (`bin-links/lib/link-bins.js#L12-L17`, `bin-links/lib/bin-target.js`).
+//! - Targets escaping their package root are rejected.
+//! - Missing target files are skipped (`bin-links/lib/link-gently.js#L46-L52`).
+//! - Linked targets are marked executable and Windows CRLF shebang lines (`#!...\r\n`) are
+//!   normalized to LF (`bin-links/lib/fix-bin.js`), breaking hardlinks before writing or chmodding
+//!   so immutable Package Store entries are never mutated.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read as _},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use thiserror::Error;
+
+use crate::{
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, node_modules_depth},
+    hidden_lockfile::{en_locale_cmp, join_posix, split_nm_dir_and_entry},
+};
+
+static BIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned while planning or materializing `.bin` links.
+#[derive(Debug, Error)]
+pub enum BinLinksError {
+    /// A package declared a bin name or relative target that attempts to escape its package root.
+    #[error("unsafe bin `{bin_name}` -> `{target}` in package `{package}`: {reason}")]
+    UnsafeTarget {
+        package: String,
+        bin_name: String,
+        target: String,
+        reason: String,
+    },
+
+    /// A filesystem operation failed while linking or fixing an executable bin target.
+    #[error("bin-link filesystem operation `{operation}` failed on `{path}`: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Deterministic specification of a single `.bin` symlink to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedBinLink {
+    /// POSIX relative path of the symlink from the project root (e.g. `node_modules/.bin/tsc`).
+    pub link_rel_path: String,
+    /// POSIX relative path of the `.bin` directory (e.g. `node_modules/.bin`).
+    pub bin_dir_rel: String,
+    /// Relative symlink target stored in the symlink (e.g. `../typescript/bin/tsc`).
+    pub symlink_target: String,
+    /// POSIX relative path of the owning package or link node (e.g. `node_modules/@demo/pkg-a`).
+    pub node_path: String,
+    /// Normalized target file path relative to the package root (e.g. `bin/cli.js`).
+    pub target_rel_in_pkg: String,
+    /// When the owning node is a workspace link, its workspace target directory relative to `cwd`.
+    pub workspace_target: Option<String>,
+}
+
+/// Computes the deterministic, conflict-resolved list of `.bin` symlinks for `plan`.
+///
+/// Mirrors `rebuild.js#L18, L56-L74, L103-L140, L379-L396` and
+/// `bin-links/lib/link-gently.js#L30-L39`.
+pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError> {
+    let mut dep_nodes: Vec<&PlannedNode> = Vec::new();
+    let mut link_nodes: Vec<&PlannedNode> = Vec::new();
+
+    for node in &plan.nodes {
+        if node.bins.is_empty() {
+            continue;
+        }
+        match node.kind {
+            PlannedNodeKind::Package { .. } => dep_nodes.push(node),
+            PlannedNodeKind::Link { .. } => link_nodes.push(node),
+        }
+    }
+
+    let cmp_nodes = |a: &&PlannedNode, b: &&PlannedNode| {
+        node_modules_depth(&a.path)
+            .cmp(&node_modules_depth(&b.path))
+            .then_with(|| en_locale_cmp(&a.path, &b.path))
+    };
+    dep_nodes.sort_by(cmp_nodes);
+    link_nodes.sort_by(cmp_nodes);
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut planned: Vec<PlannedBinLink> = Vec::new();
+
+    for node in dep_nodes.into_iter().chain(link_nodes) {
+        let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
+            continue;
+        };
+        let bin_dir_rel = format!("{nm_dir}/.bin");
+        let workspace_target = match &node.kind {
+            PlannedNodeKind::Link { link_target } => Some(link_target.clone()),
+            PlannedNodeKind::Package { .. } => None,
+        };
+
+        for (bin_name, target_rel) in &node.bins {
+            validate_bin_name(&node.path, bin_name, target_rel)?;
+            validate_bin_rel_target(&node.path, bin_name, target_rel)?;
+
+            let link_rel_path = format!("{bin_dir_rel}/{bin_name}");
+            // Mirrors `bin-links/lib/link-gently.js#L36-L39`: first claimant wins even if its
+            // target file is later missing on disk.
+            if !seen.insert(link_rel_path.clone()) {
+                continue;
+            }
+
+            let logical_target = format!("{}/{target_rel}", node.path);
+            let symlink_target = relative_posix_path(&bin_dir_rel, &logical_target);
+
+            planned.push(PlannedBinLink {
+                link_rel_path,
+                bin_dir_rel: bin_dir_rel.clone(),
+                symlink_target,
+                node_path: node.path.clone(),
+                target_rel_in_pkg: target_rel.clone(),
+                workspace_target: workspace_target.clone(),
+            });
+        }
+    }
+
+    Ok(planned)
+}
+
+/// Materializes all planned `.bin` symlinks inside their respective staged `node_modules`
+/// directories and runs `fix_bin` (`chmod +x` and CRLF shebang normalization) on each linked
+/// target.
+///
+/// `staged_nm_roots` maps each logical top-level `node_modules` POSIX path (e.g. `"node_modules"`
+/// or `"packages/pkg-b/node_modules"`) to its live sibling staging directory on disk.
+pub fn materialize_bin_links(
+    cwd: &Path,
+    plan: &Plan,
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+) -> Result<(), BinLinksError> {
+    let planned = plan_bin_links(plan)?;
+    let mut created_bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for bin in planned {
+        let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
+            .ok_or_else(|| missing_staged_root_err(cwd, &bin.link_rel_path))?;
+        let staged_bin_dir = resolve_in_staged(staged_nm_roots, &bin.bin_dir_rel)
+            .ok_or_else(|| missing_staged_root_err(cwd, &bin.bin_dir_rel))?;
+
+        let (pkg_root, target_abs) = match &bin.workspace_target {
+            Some(ws_rel) => {
+                let root = join_posix(cwd, ws_rel);
+                let target = join_posix(&root, &bin.target_rel_in_pkg);
+                (root, target)
+            }
+            None => {
+                let root = resolve_in_staged(staged_nm_roots, &bin.node_path)
+                    .ok_or_else(|| missing_staged_root_err(cwd, &bin.node_path))?;
+                let target = join_posix(&root, &bin.target_rel_in_pkg);
+                (root, target)
+            }
+        };
+
+        // Mirrors `bin-links/lib/link-gently.js#L46-L52`: missing target file is skipped silently.
+        match fs::symlink_metadata(&target_abs) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(BinLinksError::Io {
+                    operation: "symlink_metadata",
+                    path: target_abs,
+                    source,
+                });
+            }
+        }
+
+        // Reject any target that escapes its package root via symlinks.
+        let canonical_pkg = fs::canonicalize(&pkg_root).map_err(|source| BinLinksError::Io {
+            operation: "canonicalize",
+            path: pkg_root.clone(),
+            source,
+        })?;
+        let canonical_target = match fs::canonicalize(&target_abs) {
+            Ok(path) => path,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(BinLinksError::Io {
+                    operation: "canonicalize",
+                    path: target_abs,
+                    source,
+                });
+            }
+        };
+        if !canonical_target.starts_with(&canonical_pkg) {
+            return Err(BinLinksError::UnsafeTarget {
+                package: bin.node_path,
+                bin_name: bin
+                    .link_rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                target: bin.target_rel_in_pkg,
+                reason: format!(
+                    "resolved target `{}` escapes package root `{}`",
+                    canonical_target.display(),
+                    canonical_pkg.display()
+                ),
+            });
+        }
+
+        // Create `.bin` directory lazily only when at least one valid bin is linked into it.
+        if created_bin_dirs.insert(staged_bin_dir.clone()) {
+            fs::create_dir_all(&staged_bin_dir).map_err(|source| BinLinksError::Io {
+                operation: "create_dir_all",
+                path: staged_bin_dir.clone(),
+                source,
+            })?;
+            set_dir_mode_755(&staged_bin_dir)?;
+        }
+
+        create_file_symlink(Path::new(&bin.symlink_target), &staged_link)?;
+        fix_bin_target(&target_abs)?;
+    }
+
+    Ok(())
+}
+
+/// Maps a logical POSIX path relative to `cwd` into the matching staged `node_modules` directory.
+///
+/// Returns `None` if `logical_rel` does not belong to any staged `node_modules` root, so callers
+/// never accidentally write into a live workspace or project directory outside staging.
+pub(crate) fn resolve_in_staged(
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    logical_rel: &str,
+) -> Option<PathBuf> {
+    for (nm_rel, staged_root) in staged_nm_roots {
+        if logical_rel == nm_rel {
+            return Some(staged_root.clone());
+        }
+        if let Some(rest) = logical_rel
+            .strip_prefix(nm_rel.as_str())
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            return Some(join_posix(staged_root, rest));
+        }
+    }
+    None
+}
+
+fn missing_staged_root_err(cwd: &Path, logical_rel: &str) -> BinLinksError {
+    BinLinksError::Io {
+        operation: "resolve_in_staged",
+        path: join_posix(cwd, logical_rel),
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no staged node_modules root covers `{logical_rel}`"),
+        ),
+    }
+}
+
+fn validate_bin_name(package: &str, bin_name: &str, target: &str) -> Result<(), BinLinksError> {
+    if bin_name.is_empty()
+        || bin_name == "."
+        || bin_name == ".."
+        || bin_name.contains(['/', '\\', '\0'])
+    {
+        return Err(BinLinksError::UnsafeTarget {
+            package: package.to_owned(),
+            bin_name: bin_name.to_owned(),
+            target: target.to_owned(),
+            reason: "bin name must be a single safe path segment".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_bin_rel_target(
+    package: &str,
+    bin_name: &str,
+    target: &str,
+) -> Result<(), BinLinksError> {
+    if target.is_empty() || target.contains('\0') {
+        return Err(BinLinksError::UnsafeTarget {
+            package: package.to_owned(),
+            bin_name: bin_name.to_owned(),
+            target: target.to_owned(),
+            reason: "bin target is empty or contains NUL".to_owned(),
+        });
+    }
+    let path = Path::new(target);
+    let mut depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth = depth.saturating_add(1),
+            Component::ParentDir => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| BinLinksError::UnsafeTarget {
+                        package: package.to_owned(),
+                        bin_name: bin_name.to_owned(),
+                        target: target.to_owned(),
+                        reason: "bin target climbs above package root".to_owned(),
+                    })?;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(BinLinksError::UnsafeTarget {
+                    package: package.to_owned(),
+                    bin_name: bin_name.to_owned(),
+                    target: target.to_owned(),
+                    reason: "bin target must be relative".to_owned(),
+                });
+            }
+        }
+    }
+    if depth == 0 {
+        return Err(BinLinksError::UnsafeTarget {
+            package: package.to_owned(),
+            bin_name: bin_name.to_owned(),
+            target: target.to_owned(),
+            reason: "bin target resolves to package root".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Computes a POSIX relative path from `from_dir` to `to_path` (both POSIX paths relative to the
+/// same root), mirroring `path.posix.relative(from_dir, to_path)`.
+pub(crate) fn relative_posix_path(from_dir: &str, to_path: &str) -> String {
+    let from_segs: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_segs: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();
+
+    let common = from_segs
+        .iter()
+        .zip(to_segs.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut out: Vec<&str> =
+        Vec::with_capacity((from_segs.len() - common) + (to_segs.len() - common));
+    out.extend(std::iter::repeat_n("..", from_segs.len() - common));
+    out.extend_from_slice(&to_segs[common..]);
+    out.join("/")
+}
+
+/// Mirrors `bin-links/lib/fix-bin.js`: ensures the bin target is executable and strips `\r` from
+/// Windows CRLF shebang lines (`#!...\r\n`).
+///
+/// If the target is hardlinked to an immutable Package Store entry (`nlink > 1`), never modifies
+/// or chmods the shared inode in place; instead atomically replaces the destination file with a
+/// private copy if a modification is needed.
+fn fix_bin_target(path: &Path) -> Result<(), BinLinksError> {
+    if is_windows_hashbang_file(path)? {
+        rewrite_dos2unix_hashbang(path)?;
+        return Ok(());
+    }
+
+    ensure_executable_without_mutating_store(path)
+}
+
+/// Mirrors `bin-links/lib/fix-bin.js#L11-L29` (`isWindowsHashBang` / `isWindowsHashbangFile`).
+fn is_windows_hashbang_file(path: &Path) -> Result<bool, BinLinksError> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(false);
+    };
+    let mut buf = [0u8; 2048];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return Ok(false),
+    };
+    let slice = &buf[..n];
+    if slice.len() < 4 || slice[0] != b'#' || slice[1] != b'!' {
+        return Ok(false);
+    }
+    let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') else {
+        return Ok(false);
+    };
+    Ok(nl_pos >= 3 && slice[nl_pos - 1] == b'\r')
+}
+
+/// Mirrors `bin-links/lib/fix-bin.js#L31-L33` (`dos2Unix`): replaces the first `#!...\r\n` with
+/// `#!...\n` via an atomic sibling write+rename (which also breaks any hardlink).
+fn rewrite_dos2unix_hashbang(path: &Path) -> Result<(), BinLinksError> {
+    let mut bytes = fs::read(path).map_err(|source| BinLinksError::Io {
+        operation: "read",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if bytes.starts_with(b"#!")
+        && let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n')
+        && nl_pos >= 3
+        && bytes[nl_pos - 1] == b'\r'
+    {
+        bytes.remove(nl_pos - 1);
+    }
+    atomic_replace_executable_file(path, &bytes)
+}
+
+#[cfg(unix)]
+fn ensure_executable_without_mutating_store(path: &Path) -> Result<(), BinLinksError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let meta = fs::metadata(path).map_err(|source| BinLinksError::Io {
+        operation: "metadata",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+
+    let mode = meta.permissions().mode() & 0o777;
+    if meta.nlink() > 1 {
+        // Hardlinked to the read-only Package Store: never chmod the shared inode.
+        // If already executable (`0o555`), keep the hardlink intact; otherwise break it with a
+        // private executable copy.
+        if mode & 0o111 != 0 {
+            return Ok(());
+        }
+        let bytes = fs::read(path).map_err(|source| BinLinksError::Io {
+            operation: "read",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        return atomic_replace_executable_file(path, &bytes);
+    }
+
+    if mode != 0o755 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+            BinLinksError::Io {
+                operation: "set_permissions",
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_executable_without_mutating_store(_path: &Path) -> Result<(), BinLinksError> {
+    Ok(())
+}
+
+fn atomic_replace_executable_file(path: &Path, bytes: &[u8]) -> Result<(), BinLinksError> {
+    let parent = path.parent().ok_or_else(|| BinLinksError::Io {
+        operation: "parent",
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "bin target has no parent"),
+    })?;
+    let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        fs::write(&tmp, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(BinLinksError::Io {
+            operation: "atomic_replace",
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_mode_755(path: &Path) -> Result<(), BinLinksError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        BinLinksError::Io {
+            operation: "set_permissions",
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_755(_path: &Path) -> Result<(), BinLinksError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_file_symlink(target: &Path, dst: &Path) -> Result<(), BinLinksError> {
+    std::os::unix::fs::symlink(target, dst).map_err(|source| BinLinksError::Io {
+        operation: "symlink",
+        path: dst.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(not(unix))]
+fn create_file_symlink(_target: &Path, dst: &Path) -> Result<(), BinLinksError> {
+    Err(BinLinksError::Io {
+        operation: "symlink",
+        path: dst.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bin symlinks are not supported on this platform",
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::eligibility::{InstallCommand, Platform};
+
+    fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
+        Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            ignore_scripts: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes,
+        }
+    }
+
+    #[test]
+    fn relative_posix_path_handles_scoped_nested_and_workspace_bins() {
+        assert_eq!(
+            relative_posix_path("node_modules/.bin", "node_modules/esbuild/bin/esbuild"),
+            "../esbuild/bin/esbuild"
+        );
+        assert_eq!(
+            relative_posix_path("node_modules/.bin", "node_modules/@demo/pkg-a/bin/cli.js"),
+            "../@demo/pkg-a/bin/cli.js"
+        );
+        assert_eq!(
+            relative_posix_path("node_modules/@demo", "packages/pkg-a"),
+            "../../packages/pkg-a"
+        );
+        assert_eq!(
+            relative_posix_path(
+                "packages/pkg-b/node_modules/.bin",
+                "packages/pkg-b/node_modules/left-pad/cli.js"
+            ),
+            "../left-pad/cli.js"
+        );
+    }
+
+    #[test]
+    fn dep_nodes_win_bin_conflicts_before_links_and_by_locale_order() {
+        let mut a_bins = BTreeMap::new();
+        a_bins.insert("tool".to_owned(), "bin/a.js".to_owned());
+        let mut b_bins = BTreeMap::new();
+        b_bins.insert("tool".to_owned(), "bin/b.js".to_owned());
+        let mut ws_bins = BTreeMap::new();
+        ws_bins.insert("tool".to_owned(), "bin/ws.js".to_owned());
+        ws_bins.insert("ws-only".to_owned(), "bin/only.js".to_owned());
+
+        let plan = make_plan(vec![
+            PlannedNode {
+                path: "node_modules/@aaa/ws".to_owned(),
+                name: "@aaa/ws".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Link {
+                    link_target: "packages/ws".to_owned(),
+                },
+                mutable: false,
+                bins: ws_bins,
+            },
+            PlannedNode {
+                path: "node_modules/zeta".to_owned(),
+                name: "zeta".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-x".to_owned(),
+                    resolved: "https://registry.npmjs.org/zeta/-/zeta-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: b_bins,
+            },
+            PlannedNode {
+                path: "node_modules/alpha".to_owned(),
+                name: "alpha".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-y".to_owned(),
+                    resolved: "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: a_bins,
+            },
+        ]);
+
+        let planned = plan_bin_links(&plan).unwrap();
+        assert_eq!(planned.len(), 2);
+        // `alpha` beats both `zeta` (alphabetical) and `@aaa/ws` (regular dep beats link).
+        assert_eq!(planned[0].link_rel_path, "node_modules/.bin/tool");
+        assert_eq!(planned[0].symlink_target, "../alpha/bin/a.js");
+        assert_eq!(planned[1].link_rel_path, "node_modules/.bin/ws-only");
+        assert_eq!(planned[1].symlink_target, "../@aaa/ws/bin/only.js");
+    }
+
+    #[test]
+    fn foo_bar_underscore_wins_bin_conflict_over_foo_bar_hyphen() {
+        let mut dash_bins = BTreeMap::new();
+        dash_bins.insert("tool".to_owned(), "cli.js".to_owned());
+        let mut under_bins = BTreeMap::new();
+        under_bins.insert("tool".to_owned(), "cli.js".to_owned());
+
+        let plan = make_plan(vec![
+            PlannedNode {
+                path: "node_modules/foo-bar".to_owned(),
+                name: "foo-bar".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-x".to_owned(),
+                    resolved: "https://registry.npmjs.org/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: dash_bins,
+            },
+            PlannedNode {
+                path: "node_modules/foo_bar".to_owned(),
+                name: "foo_bar".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-y".to_owned(),
+                    resolved: "https://registry.npmjs.org/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: under_bins,
+            },
+        ]);
+
+        let planned = plan_bin_links(&plan).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].link_rel_path, "node_modules/.bin/tool");
+        assert_eq!(planned[0].symlink_target, "../foo_bar/cli.js");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("secret.sh");
+        fs::write(&outside, "#!/bin/sh\necho secret\n").unwrap();
+
+        let staged_nm = tmp.path().join("node_modules.tmp");
+        let pkg_dir = staged_nm.join("evil");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        symlink(&outside, pkg_dir.join("escape.sh")).unwrap();
+
+        let mut evil_bins = BTreeMap::new();
+        evil_bins.insert("evil".to_owned(), "escape.sh".to_owned());
+        let evil_plan = make_plan(vec![PlannedNode {
+            path: "node_modules/evil".to_owned(),
+            name: "evil".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-x".to_owned(),
+                resolved: "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz".to_owned(),
+            },
+            mutable: false,
+            bins: evil_bins,
+        }]);
+        let mut roots = BTreeMap::new();
+        roots.insert("node_modules".to_owned(), staged_nm.clone());
+
+        let err = materialize_bin_links(tmp.path(), &evil_plan, &roots).unwrap_err();
+        assert!(matches!(err, BinLinksError::UnsafeTarget { .. }), "{err}");
+
+        // Now verify CRLF hashbang conversion and chmod +x.
+        let good_dir = staged_nm.join("good");
+        fs::create_dir_all(good_dir.join("bin")).unwrap();
+        let cli_path = good_dir.join("bin/cli.js");
+        fs::write(&cli_path, b"#!/usr/bin/env node\r\nconsole.log('ok')\r\n").unwrap();
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut good_bins = BTreeMap::new();
+        good_bins.insert("good".to_owned(), "bin/cli.js".to_owned());
+        let good_plan = make_plan(vec![PlannedNode {
+            path: "node_modules/good".to_owned(),
+            name: "good".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-y".to_owned(),
+                resolved: "https://registry.npmjs.org/good/-/good-1.0.0.tgz".to_owned(),
+            },
+            mutable: false,
+            bins: good_bins,
+        }]);
+        materialize_bin_links(tmp.path(), &good_plan, &roots).unwrap();
+
+        let content = fs::read(&cli_path).unwrap();
+        assert_eq!(content, b"#!/usr/bin/env node\nconsole.log('ok')\r\n");
+        let mode = fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            fs::read_link(staged_nm.join(".bin/good")).unwrap(),
+            PathBuf::from("../good/bin/cli.js")
+        );
+    }
+}

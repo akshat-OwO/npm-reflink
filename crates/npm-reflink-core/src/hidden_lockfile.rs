@@ -1,0 +1,910 @@
+//! Hidden Lockfile (`node_modules/.package-lock.json`) generation and fast no-op freshness
+//! verification.
+//!
+//! Mirrors `@npmcli/arborist/lib/shrinkwrap.js` (`npm/cli` `v11.20.0`, commit
+//! `d12b9434dd010b5fb7044c3cc149cdda317813f8`):
+//! - Key ordering and formatting: `shrinkwrap.js#L55-L65, L1185-L1193` (`swKeyOrder`,
+//!   `json-stringify-nice`, 2-space indent, trailing newline).
+//! - Hidden lockfile structure: `shrinkwrap.js#L324-L325, L520-L526, L942-L1018`
+//!   (`lockfileVersion: 3`, `requires: true`, no root `""` entry, no legacy `dependencies` map,
+//!   only materialized packages + workspace links + workspace targets).
+//! - Freshness validation: `shrinkwrap.js#L131-L210, L490-L496` (`assertNoNewer` with `+10ms`
+//!   mtime tolerance) and `diff.js#L112-L162` (`getAction`, checking versions, integrities,
+//!   resolved targets, and `.bin` existence).
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+use crate::{
+    bin_links::{plan_bin_links, relative_posix_path},
+    eligibility::{Plan, PlannedNodeKind, node_modules_depth, normalize_relpath},
+    lockfile::{Lockfile, ProjectManifests},
+    store::Integrity,
+};
+
+/// Path of the Hidden Lockfile relative to the project root.
+pub const HIDDEN_LOCKFILE_REL: &str = "node_modules/.package-lock.json";
+
+/// Filename of the Hidden Lockfile inside `node_modules`.
+pub const HIDDEN_LOCKFILE_NAME: &str = ".package-lock.json";
+
+/// Clock/filesystem mtime jitter tolerance mirrored from
+/// `workspaces/arborist/lib/shrinkwrap.js#L492` (`+ 10` ms).
+const MTIME_JITTER: Duration = Duration::from_millis(10);
+
+/// Key precedence order mirrored from `workspaces/arborist/lib/shrinkwrap.js#L56-L65`.
+const SW_KEY_ORDER: &[&str] = &[
+    "name",
+    "version",
+    "lockfileVersion",
+    "resolved",
+    "integrity",
+    "requires",
+    "packages",
+    "dependencies",
+];
+
+/// Errors returned while generating a Hidden Lockfile.
+#[derive(Debug, Error)]
+pub enum HiddenLockfileError {
+    /// Failed to parse the source `package-lock.json` JSON while constructing the Hidden Lockfile.
+    #[error("failed to parse source lockfile JSON for Hidden Lockfile generation: {source}")]
+    ParseSource {
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// The source lockfile was missing an expected `packages` object or planned package entry.
+    #[error("source lockfile is missing expected entry `{key}`")]
+    MissingSourceEntry { key: String },
+
+    /// Failed to serialize a JSON value while formatting the Hidden Lockfile.
+    #[error("failed to serialize Hidden Lockfile JSON: {source}")]
+    Serialize {
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Formats `node_modules/.package-lock.json` matching npm 11's `Shrinkwrap#toString` output
+/// (`workspaces/arborist/lib/shrinkwrap.js#L55-L65, L942-L1018, L1185-L1193`).
+pub fn format_hidden_lockfile(
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> Result<String, HiddenLockfileError> {
+    let source_val: Value = serde_json::from_str(lockfile_raw)
+        .map_err(|source| HiddenLockfileError::ParseSource { source })?;
+    let source_obj =
+        source_val
+            .as_object()
+            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
+                key: "<root>".to_owned(),
+            })?;
+    let source_packages = source_obj
+        .get("packages")
+        .and_then(Value::as_object)
+        .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
+            key: "packages".to_owned(),
+        })?;
+
+    let mut packages = Map::new();
+    let mut workspace_targets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    for node in &plan.nodes {
+        match &node.kind {
+            PlannedNodeKind::Link { link_target } => {
+                // Mirrors `Shrinkwrap.metaFromNode` (`shrinkwrap.js#L249-L254`).
+                let mut link_obj = Map::new();
+                link_obj.insert("resolved".to_owned(), Value::String(link_target.clone()));
+                link_obj.insert("link".to_owned(), Value::Bool(true));
+                packages.insert(node.path.clone(), Value::Object(link_obj));
+                workspace_targets.insert(link_target.clone(), node.bins.clone());
+            }
+            PlannedNodeKind::Package { .. } => {
+                let entry = source_packages.get(&node.path).ok_or_else(|| {
+                    HiddenLockfileError::MissingSourceEntry {
+                        key: node.path.clone(),
+                    }
+                })?;
+                packages.insert(node.path.clone(), entry.clone());
+            }
+        }
+    }
+
+    // Include every workspace target referenced by a workspace link, matching
+    // `shrinkwrap.js#L955-L985` (workspace fsChildren live in `root.inventory`) and
+    // `load-virtual.js#L228` (workspace manifests are normalized from disk).
+    for (ws_target, ws_bins) in workspace_targets {
+        let mut entry = source_packages
+            .get(&ws_target)
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
+                key: ws_target.clone(),
+            })?;
+
+        if manifests
+            .workspaces
+            .get(&ws_target)
+            .is_some_and(|m| m.bin.is_some())
+        {
+            if ws_bins.is_empty() {
+                entry.remove("bin");
+            } else {
+                let bin_map: Map<String, Value> = ws_bins
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                entry.insert("bin".to_owned(), Value::Object(bin_map));
+            }
+        }
+
+        packages.insert(ws_target, Value::Object(entry));
+    }
+
+    // Mirrors `shrinkwrap.js#L1000`: hidden lockfiles omit the `""` root entry.
+    packages.remove("");
+
+    let mut root = Map::new();
+    if let Some(name) = source_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .or(manifests.root.name.as_deref())
+    {
+        root.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(version) = source_obj
+        .get("version")
+        .and_then(Value::as_str)
+        .or(manifests.root.version.as_deref())
+    {
+        root.insert("version".to_owned(), Value::String(version.to_owned()));
+    }
+    // Mirrors `shrinkwrap.js#L324-L325, L522-L523`: hidden lockfile is always v3 with `requires: true`.
+    root.insert("lockfileVersion".to_owned(), Value::from(3u32));
+    root.insert("requires".to_owned(), Value::Bool(true));
+    root.insert("packages".to_owned(), Value::Object(packages));
+
+    stringify_nice(&Value::Object(root), SW_KEY_ORDER)
+}
+
+/// Checks whether the existing `node_modules` tree at `cwd` already matches `plan` so `npm install`
+/// can return `noop` immediately without touching the Package Store or disk.
+///
+/// Mirrors `workspaces/arborist/lib/shrinkwrap.js#L131-L210, L490-L496` (`assertNoNewer`) and
+/// `workspaces/arborist/lib/diff.js#L112-L162` (`getAction`, including `.bin` existence checks).
+/// Any uncertainty, staleness, missing bin, or unexpected extra non-dot entry returns `false` so
+/// the Fast-Path proceeds to full materialization.
+pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<'_>) -> bool {
+    if plan.nodes.is_empty() {
+        return is_empty_tree_up_to_date(cwd, manifests);
+    }
+
+    let root_nm = cwd.join("node_modules");
+    let Ok(nm_meta) = fs::symlink_metadata(&root_nm) else {
+        return false;
+    };
+    if !nm_meta.file_type().is_dir() {
+        return false;
+    }
+
+    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let Ok(hidden_meta) = fs::symlink_metadata(&hidden_path) else {
+        return false;
+    };
+    if !hidden_meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(lock_mtime) = hidden_meta.modified() else {
+        return false;
+    };
+    let lock_deadline = lock_mtime + MTIME_JITTER;
+
+    if !mtime_not_newer(&nm_meta, lock_deadline) {
+        return false;
+    }
+
+    // Parse Hidden Lockfile using zero-copy `Lockfile::parse`.
+    let Ok(raw_hidden) = fs::read_to_string(&hidden_path) else {
+        return false;
+    };
+    let Ok(hidden) = Lockfile::parse(&raw_hidden) else {
+        return false;
+    };
+    if hidden.lockfile_version != Some(3) {
+        return false;
+    }
+    let Some(hidden_pkgs) = hidden.packages.as_ref() else {
+        return false;
+    };
+    if hidden_pkgs.contains_key("") {
+        return false;
+    }
+
+    // Verify Hidden Lockfile entries match `plan` 1-to-1.
+    let mut workspace_targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for node in &plan.nodes {
+        let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
+            return false;
+        };
+        match &node.kind {
+            PlannedNodeKind::Package {
+                integrity,
+                resolved,
+            } => {
+                if entry.link {
+                    return false;
+                }
+                if entry.version.as_deref() != node.version.as_deref() {
+                    return false;
+                }
+                if entry.resolved.as_deref() != Some(resolved.as_str()) {
+                    return false;
+                }
+                if !integrity_matches(entry.integrity.as_deref(), integrity) {
+                    return false;
+                }
+                if entry.normalized_bins(Some(&node.name)) != node.bins {
+                    return false;
+                }
+            }
+            PlannedNodeKind::Link { link_target } => {
+                if !entry.link {
+                    return false;
+                }
+                let Some(entry_resolved) = entry.resolved.as_deref() else {
+                    return false;
+                };
+                if normalize_relpath(entry_resolved) != *link_target {
+                    return false;
+                }
+                workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+            }
+        }
+    }
+
+    if hidden_pkgs.len() != plan.nodes.len() + workspace_targets.len() {
+        return false;
+    }
+
+    for (&ws_target, &expected_ver) in &workspace_targets {
+        let Some(ws_entry) = hidden_pkgs.get(ws_target) else {
+            return false;
+        };
+        if ws_entry.link || ws_entry.version.as_deref() != expected_ver {
+            return false;
+        }
+        // Mirrors `assertNoNewer` (`shrinkwrap.js#L165-L167`): workspace directory mtime must not
+        // exceed Hidden Lockfile mtime.
+        let ws_dir = cwd.join(ws_target);
+        let Ok(ws_meta) = fs::symlink_metadata(&ws_dir) else {
+            return false;
+        };
+        if !ws_meta.is_dir() || !mtime_not_newer(&ws_meta, lock_deadline) {
+            return false;
+        }
+    }
+
+    // Build expected direct children for every `node_modules` directory in the tree so we catch
+    // extra extraneous entries and missing directories/symlinks on disk.
+    let mut expected_by_nm_dir: BTreeMap<String, BTreeMap<String, ExpectedEntry>> = BTreeMap::new();
+    expected_by_nm_dir.insert("node_modules".to_owned(), BTreeMap::new());
+    for ws_rel in manifests.workspaces.keys() {
+        expected_by_nm_dir.insert(format!("{ws_rel}/node_modules"), BTreeMap::new());
+    }
+
+    for node in &plan.nodes {
+        let Some((nm_dir, entry_name)) = split_nm_dir_and_entry(&node.path) else {
+            return false;
+        };
+        let expected = match &node.kind {
+            PlannedNodeKind::Package { .. } => ExpectedEntry::Dir,
+            PlannedNodeKind::Link { link_target } => {
+                let parent = node.path.rsplit_once('/').map_or("", |(p, _)| p);
+                ExpectedEntry::Symlink(relative_posix_path(parent, link_target))
+            }
+        };
+        expected_by_nm_dir
+            .entry(nm_dir.to_owned())
+            .or_default()
+            .insert(entry_name.to_owned(), expected);
+    }
+
+    for (nm_rel, expected_entries) in &expected_by_nm_dir {
+        let nm_abs = cwd.join(nm_rel);
+        if expected_entries.is_empty() {
+            // An empty expected workspace `node_modules` is valid if absent, or if present with no
+            // non-dot entries and a fresh mtime.
+            match fs::symlink_metadata(&nm_abs) {
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
+                        return false;
+                    }
+                    if has_any_non_dot_entry(&nm_abs).unwrap_or(true) {
+                        return false;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+            continue;
+        }
+
+        if !verify_nm_dir_entries(&nm_abs, expected_entries, lock_deadline) {
+            return false;
+        }
+    }
+
+    // Verify every package at depth >= 2 and every expected package's own `node_modules` dir does
+    // not contain unrecorded nested packages.
+    for node in &plan.nodes {
+        if matches!(node.kind, PlannedNodeKind::Package { .. }) {
+            let pkg_abs = cwd.join(&node.path);
+            let nested_nm_rel = format!("{}/node_modules", node.path);
+            if !expected_by_nm_dir.contains_key(&nested_nm_rel) {
+                let nested_nm_abs = pkg_abs.join("node_modules");
+                if fs::symlink_metadata(&nested_nm_abs).is_ok()
+                    && has_any_non_dot_entry(&nested_nm_abs).unwrap_or(true)
+                {
+                    return false;
+                }
+            }
+            if node_modules_depth(&node.path) >= 2 {
+                let Ok(meta) = fs::symlink_metadata(&pkg_abs) else {
+                    return false;
+                };
+                if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Mirrors `workspaces/arborist/lib/diff.js#L135`: verify every planned `.bin` link whose
+    // target exists in the package is present and resolves cleanly.
+    let Ok(planned_bins) = plan_bin_links(plan) else {
+        return false;
+    };
+    for bin in &planned_bins {
+        let target_abs = match &bin.workspace_target {
+            Some(ws) => cwd.join(ws).join(&bin.target_rel_in_pkg),
+            None => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
+        };
+        if fs::symlink_metadata(&target_abs).is_err() {
+            // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
+            continue;
+        }
+        let link_abs = cwd.join(&bin.link_rel_path);
+        if fs::metadata(&link_abs).is_err() {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpectedEntry {
+    Dir,
+    Symlink(String),
+}
+
+fn is_empty_tree_up_to_date(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
+    let root_nm = cwd.join("node_modules");
+    if let Ok(meta) = fs::symlink_metadata(&root_nm)
+        && (!meta.file_type().is_dir() || has_any_non_dot_entry(&root_nm).unwrap_or(true))
+    {
+        return false;
+    }
+    for ws_rel in manifests.workspaces.keys() {
+        let ws_nm = cwd.join(ws_rel).join("node_modules");
+        if let Ok(meta) = fs::symlink_metadata(&ws_nm)
+            && (!meta.file_type().is_dir() || has_any_non_dot_entry(&ws_nm).unwrap_or(true))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn mtime_not_newer(meta: &fs::Metadata, deadline: SystemTime) -> bool {
+    meta.modified().is_ok_and(|mtime| mtime <= deadline)
+}
+
+fn integrity_matches(actual: Option<&str>, expected_canonical: &str) -> bool {
+    let Some(raw) = actual else {
+        return false;
+    };
+    if raw == expected_canonical {
+        return true;
+    }
+    Integrity::parse(raw).is_ok_and(|parsed| parsed.to_sri() == expected_canonical)
+}
+
+fn has_any_non_dot_entry(dir: &Path) -> io::Result<bool> {
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Ok(true);
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if name_str.starts_with('@') && entry.file_type()?.is_dir() {
+            if has_any_non_dot_entry(&entry.path())? {
+                return Ok(true);
+            }
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn verify_nm_dir_entries(
+    nm_abs: &Path,
+    expected: &BTreeMap<String, ExpectedEntry>,
+    lock_deadline: SystemTime,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(nm_abs) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
+        return false;
+    }
+
+    let mut expected_scopes: BTreeSet<&str> = BTreeSet::new();
+    for key in expected.keys() {
+        if let Some((scope, _)) = key.split_once('/') {
+            expected_scopes.insert(scope);
+        }
+    }
+
+    let mut seen_count = 0usize;
+    let Ok(read_dir) = fs::read_dir(nm_abs) else {
+        return false;
+    };
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return false;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if name.starts_with('@') {
+            if !ft.is_dir() || !expected_scopes.contains(name) {
+                return false;
+            }
+            let scope_path = entry.path();
+            let Ok(scope_meta) = fs::symlink_metadata(&scope_path) else {
+                return false;
+            };
+            if !mtime_not_newer(&scope_meta, lock_deadline) {
+                return false;
+            }
+            let Ok(scope_rd) = fs::read_dir(&scope_path) else {
+                return false;
+            };
+            for pkg_res in scope_rd {
+                let Ok(pkg_entry) = pkg_res else {
+                    return false;
+                };
+                let pkg_os = pkg_entry.file_name();
+                let Some(pkg_name) = pkg_os.to_str() else {
+                    return false;
+                };
+                if pkg_name.starts_with('.') {
+                    continue;
+                }
+                let full_key = format!("{name}/{pkg_name}");
+                let Some(exp) = expected.get(&full_key) else {
+                    return false;
+                };
+                if !verify_single_entry(
+                    &pkg_entry.path(),
+                    pkg_entry.file_type(),
+                    exp,
+                    lock_deadline,
+                ) {
+                    return false;
+                }
+                seen_count += 1;
+            }
+        } else {
+            let Some(exp) = expected.get(name) else {
+                return false;
+            };
+            if !verify_single_entry(&entry.path(), Ok(ft), exp, lock_deadline) {
+                return false;
+            }
+            seen_count += 1;
+        }
+    }
+
+    seen_count == expected.len()
+}
+
+fn verify_single_entry(
+    path: &Path,
+    file_type: io::Result<fs::FileType>,
+    expected: &ExpectedEntry,
+    lock_deadline: SystemTime,
+) -> bool {
+    let Ok(ft) = file_type else {
+        return false;
+    };
+    match expected {
+        ExpectedEntry::Dir => {
+            if !ft.is_dir() {
+                return false;
+            }
+            fs::symlink_metadata(path).is_ok_and(|m| mtime_not_newer(&m, lock_deadline))
+        }
+        ExpectedEntry::Symlink(expected_target) => {
+            if !ft.is_symlink() {
+                return false;
+            }
+            fs::read_link(path)
+                .is_ok_and(|actual| actual.to_string_lossy().replace('\\', "/") == *expected_target)
+        }
+    }
+}
+
+/// Splits a lockfile path like `"node_modules/@scope/pkg"` or
+/// `"packages/pkg-b/node_modules/left-pad"` into `("<prefix>node_modules", "<pkg_or_scope/pkg>")`.
+pub(crate) fn split_nm_dir_and_entry(loc: &str) -> Option<(&str, &str)> {
+    if let Some(idx) = loc.rfind("/node_modules/") {
+        let nm_dir = &loc[..idx + "/node_modules".len()];
+        let rest = &loc[idx + "/node_modules/".len()..];
+        if rest.is_empty() {
+            None
+        } else {
+            Some((nm_dir, rest))
+        }
+    } else if let Some(rest) = loc.strip_prefix("node_modules/") {
+        if rest.is_empty() {
+            None
+        } else {
+            Some(("node_modules", rest))
+        }
+    } else {
+        None
+    }
+}
+
+/// English-locale string ordering mirroring `Intl.Collator('en')` /
+/// `String.prototype.localeCompare(b, 'en')` across all printable ASCII characters (`0x20..=0x7E`).
+///
+/// Matches the exact comparison used by npm `v11.20.0` (`d12b9434dd010b5fb7044c3cc149cdda317813f8`):
+/// - `@npmcli/arborist` `v9.9.2` `workspaces/arborist/lib/arborist/rebuild.js#L6,L18,L389`
+///   (`const localeCompare = require('@isaacs/string-locale-compare')('en')`)
+/// - `@isaacs/string-locale-compare` `v1.1.0` `index.js#L5-L8` (`new Intl.Collator('en')`)
+/// - `bin-links` `v6.0.2` (`023399ca5c0de380f21076c88c95d8a58f6f77af`) `lib/link-gently.js#L30-L39`
+/// - `json-stringify-nice` `v1.1.4` `index.js#L8` (`ak.localeCompare(bk, 'en')`)
+pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars();
+    let mut bi = b.chars();
+    let mut first_case_diff: Option<Ordering> = None;
+
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return first_case_diff.unwrap_or(Ordering::Equal),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) => {
+                let aw = en_primary_weight(ac);
+                let bw = en_primary_weight(bc);
+                if aw != bw {
+                    return aw.cmp(&bw);
+                }
+                if ac != bc && first_case_diff.is_none() {
+                    // In `en` locale, lowercase sorts before uppercase (`'a'.localeCompare('A', 'en') < 0`).
+                    first_case_diff = Some(if ac.is_ascii_lowercase() {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Primary UCA/CLDR `en` collation weight table for ASCII (`0x00..=0x7F`), verified against Node.js
+/// `new Intl.Collator('en')`. Uppercase ASCII letters share the primary weight of their lowercase
+/// counterparts and are ordered at the tertiary (case) level.
+const ASCII_EN_PRIMARY: [u16; 128] = build_ascii_en_primary();
+
+const fn build_ascii_en_primary() -> [u16; 128] {
+    // Exact UCA/CLDR `en` primary order for all 95 printable ASCII characters (`0x20..=0x7E`),
+    // putting `_` before `-`, punctuation before digits, and digits before letters.
+    const PRINTABLE_ORDER: &[u8] =
+        b" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+
+    let mut table = [0u16; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        table[i] = i as u16;
+        i += 1;
+    }
+
+    let mut rank = 0usize;
+    while rank < PRINTABLE_ORDER.len() {
+        let ch = PRINTABLE_ORDER[rank];
+        let weight = 0x20 + rank as u16;
+        table[ch as usize] = weight;
+        if ch >= b'a' && ch <= b'z' {
+            table[(ch - b'a' + b'A') as usize] = weight;
+        }
+        rank += 1;
+    }
+    // Keep DEL (`0x7F`) distinct from printable weights.
+    table[0x7F] = 0x20 + PRINTABLE_ORDER.len() as u16;
+    table
+}
+
+fn en_primary_weight(c: char) -> u32 {
+    if c.is_ascii() {
+        u32::from(ASCII_EN_PRIMARY[c as usize])
+    } else {
+        0x100 + (c as u32)
+    }
+}
+
+/// Formats `value` using the exact rules of `json-stringify-nice` with `pref_keys` and 2-space
+/// indentation plus a trailing `\n` (`workspaces/arborist/lib/shrinkwrap.js#L1185-L1193`).
+fn stringify_nice(value: &Value, pref_keys: &[&str]) -> Result<String, HiddenLockfileError> {
+    let mut out = String::with_capacity(4096);
+    write_nice_value(&mut out, value, pref_keys, 0)?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn write_nice_value(
+    out: &mut String,
+    value: &Value,
+    pref_keys: &[&str],
+    depth: usize,
+) -> Result<(), HiddenLockfileError> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            let s = serde_json::to_string(value)
+                .map_err(|source| HiddenLockfileError::Serialize { source })?;
+            out.push_str(&s);
+            Ok(())
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return Ok(());
+            }
+            out.push_str("[\n");
+            let child_depth = depth + 1;
+            for (idx, item) in items.iter().enumerate() {
+                push_indent(out, child_depth);
+                write_nice_value(out, item, pref_keys, child_depth)?;
+                if idx + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, depth);
+            out.push(']');
+            Ok(())
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return Ok(());
+            }
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by(|&(ak, av), &(bk, bv)| {
+                let a_is_obj = av.is_object();
+                let b_is_obj = bv.is_object();
+                match (a_is_obj, b_is_obj) {
+                    (false, true) => Ordering::Less,
+                    (true, false) => Ordering::Greater,
+                    _ => compare_keys(ak, bk, pref_keys),
+                }
+            });
+
+            out.push_str("{\n");
+            let child_depth = depth + 1;
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                push_indent(out, child_depth);
+                let key_json = serde_json::to_string(k)
+                    .map_err(|source| HiddenLockfileError::Serialize { source })?;
+                out.push_str(&key_json);
+                out.push_str(": ");
+                write_nice_value(out, v, pref_keys, child_depth)?;
+                if idx + 1 < entries.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, depth);
+            out.push('}');
+            Ok(())
+        }
+    }
+}
+
+fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
+    let ai = pref_keys.iter().position(|&k| k == a);
+    let bi = pref_keys.iter().position(|&k| k == b);
+    match (ai, bi) {
+        (Some(i), Some(j)) => i.cmp(&j),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => en_locale_cmp(a, b),
+    }
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+/// Computes the filesystem path for a relative POSIX path inside `base`.
+pub(crate) fn join_posix(base: &Path, posix_rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in posix_rel.split('/') {
+        if !seg.is_empty() {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eligibility::{Eligibility, NpmConfig, Platform};
+
+    #[test]
+    fn hidden_lockfile_matches_npm_key_order_and_trailing_newline() {
+        let lock_raw = r#"{
+  "name": "ws-test",
+  "version": "1.0.0",
+  "lockfileVersion": 2,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "ws-test",
+      "version": "1.0.0",
+      "workspaces": ["packages/*"]
+    },
+    "node_modules/@demo/pkg-a": {
+      "resolved": "packages/pkg-a",
+      "link": true
+    },
+    "packages/pkg-a": {
+      "name": "@demo/pkg-a",
+      "version": "1.0.0",
+      "bin": {
+        "demo-a": "bin/cli.js"
+      },
+      "dependencies": {
+        "left-pad": "^1.3.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "license": "MIT"
+    },
+    "node_modules/win-only": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/win-only/-/win-only-1.0.0.tgz",
+      "integrity": "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+      "optional": true,
+      "os": ["win32"]
+    }
+  },
+  "dependencies": {
+    "left-pad": { "version": "1.3.0" }
+  }
+}"#;
+        let lock = Lockfile::parse(lock_raw).unwrap();
+        let mut manifests = ProjectManifests {
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"]}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        manifests.workspaces.insert(
+            "packages/pkg-a".to_owned(),
+            crate::lockfile::Manifest::parse(
+                r#"{"name":"@demo/pkg-a","version":"1.0.0","bin":{"demo-a":"./bin/cli.js"},"dependencies":{"left-pad":"^1.3.0"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+        );
+        let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+        let Eligibility::Eligible(plan) = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+
+        let rendered = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
+        assert!(rendered.ends_with('\n'), "must end with trailing newline");
+
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["lockfileVersion"], 3);
+        assert_eq!(parsed["requires"], true);
+        assert!(parsed.get("dependencies").is_none());
+        let pkgs = parsed["packages"].as_object().unwrap();
+        assert!(!pkgs.contains_key(""));
+        assert!(pkgs.contains_key("node_modules/left-pad"));
+        assert!(pkgs.contains_key("node_modules/@demo/pkg-a"));
+        assert!(pkgs.contains_key("packages/pkg-a"));
+        assert!(
+            !pkgs.contains_key("node_modules/win-only"),
+            "inert platform-incompatible optional dep must be excluded"
+        );
+
+        // Verify `dependencies` precedes `bin` inside `packages/pkg-a` (matches `swKeyOrder` in
+        // `json-stringify-nice`).
+        let deps_idx = rendered.find("\"dependencies\"").unwrap();
+        let bin_idx = rendered.find("\"bin\"").unwrap();
+        assert!(deps_idx < bin_idx, "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn en_locale_cmp_matches_intl_collator_en_for_package_names() {
+        // `_` sorts before `-` in UCA/CLDR `en` collation (opposite of ASCII order).
+        assert_eq!(en_locale_cmp("foo_bar", "foo-bar"), Ordering::Less);
+        assert_eq!(en_locale_cmp("foo-bar", "foo_bar"), Ordering::Greater);
+        assert_eq!(
+            en_locale_cmp("node_modules/foo_bar", "node_modules/foo-bar"),
+            Ordering::Less
+        );
+
+        // Full package-name punctuation, digits, and case order verified against Node.js
+        // `new Intl.Collator('en')`.
+        let expected_order = [
+            "_", "-", ",", ";", "!", ".", "'", "(", ")", "@", "*", "/", "&", "+", "=", "~", "$",
+            "0", "9", "a", "A", "b", "B", "z", "Z",
+        ];
+        for pair in expected_order.windows(2) {
+            assert_eq!(
+                en_locale_cmp(pair[0], pair[1]),
+                Ordering::Less,
+                "expected {:?} < {:?} in en collation",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Case breaks ties only after primary weights match across the entire string.
+        assert_eq!(en_locale_cmp("aA", "Aa"), Ordering::Less);
+        assert_eq!(en_locale_cmp("aB", "Ab"), Ordering::Less);
+        assert_eq!(en_locale_cmp("A_b", "a-b"), Ordering::Less);
+        assert_eq!(
+            en_locale_cmp("node_modules/@a/foo", "node_modules/a"),
+            Ordering::Less
+        );
+    }
+}

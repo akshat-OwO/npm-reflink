@@ -282,9 +282,13 @@ name = "npm-reflink-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "npm-reflink-core",
+ "npm-reflink-fs",
  "rustix",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
 ]
 

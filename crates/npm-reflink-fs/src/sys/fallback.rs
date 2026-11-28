@@ -1,1 +1,26 @@
-//! Fallback platform module for targets without a native CoW clone backend.
+//! Fallback platform module for targets without a native CoW clone or atomic exchange backend.
+
+use std::{io, path::Path};
+
+pub(crate) fn exchange_paths(_a: &Path, _b: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic directory exchange is not supported on this platform",
+    ))
+}
+
+/// Best-effort no-replace rename: fails with `AlreadyExists` when `to` exists. Not atomic against
+/// a concurrent creator, but callers hold the project lock while publishing.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "rename target already exists",
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
+pub(crate) fn is_pid_dead(_pid: u32) -> bool {
+    false
+}

@@ -293,6 +293,7 @@ struct ConfigLayer {
     allow_scripts: Option<ConfigValue<Vec<String>>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
+    cache: Option<String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
     prefix: Option<String>,
@@ -479,6 +480,25 @@ impl NpmConfig {
             project,
             env: env_layer,
         }
+    }
+
+    /// Resolves the highest-precedence configured npm cache root (`env > project > user > global >
+    /// builtin`), expanding `~/` and relative paths the same way npm's config loader does.
+    ///
+    /// Returns `None` when no layer configures `cache`, in which case callers fall back to npm's
+    /// platform default (`~/.npm` on Unix).
+    pub fn cache_dir(&self, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+        let layers = [
+            &self.env,
+            &self.project,
+            &self.user,
+            &self.global,
+            &self.builtin,
+        ];
+        layers
+            .iter()
+            .find_map(|layer| layer.cache.as_ref())
+            .map(|raw| expand_config_path(raw, cwd, home))
     }
 }
 
@@ -838,6 +858,17 @@ impl fmt::Display for IneligibleReason {
     }
 }
 
+/// Loaded project inputs alongside the [`Eligibility`] decision, allowing the Fast-Path Install
+/// engine to reuse the already-read lockfile, manifests, and npm configuration without re-reading
+/// disk.
+#[derive(Debug)]
+pub struct EvaluatedDir {
+    pub decision: Eligibility,
+    pub config: Option<NpmConfig>,
+    pub lockfile_raw: Option<String>,
+    pub manifests: Option<ProjectManifests<'static>>,
+}
+
 /// Evaluates Fast-Path Install eligibility for a project directory on disk.
 ///
 /// Loads `npm-shrinkwrap.json` (preferred over `package-lock.json`, mirroring
@@ -852,15 +883,42 @@ pub fn evaluate_dir(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
 ) -> Eligibility {
-    let (command, argv) = match split_npm_argv(raw_npm_argv) {
-        Ok(parts) => parts,
-        Err(reason) => return Eligibility::Ineligible(reason),
+    evaluate_dir_with_context(cwd, None, raw_npm_argv, platform, env, home, runtime).decision
+}
+
+/// Evaluates Fast-Path Install eligibility for a project directory on disk and retains the loaded
+/// npm config, raw lockfile JSON, and project manifests when evaluation succeeds.
+///
+/// When `explicit_command` is `Some(cmd)`, `raw_npm_argv` is treated as the command's arguments
+/// directly; when `None`, `raw_npm_argv` is split into `(command, argv)` via [`split_npm_argv`].
+pub fn evaluate_dir_with_context(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> EvaluatedDir {
+    let ineligible = |reason: IneligibleReason| EvaluatedDir {
+        decision: Eligibility::Ineligible(reason),
+        config: None,
+        lockfile_raw: None,
+        manifests: None,
+    };
+
+    let (command, argv) = match explicit_command {
+        Some(cmd) => (cmd.to_owned(), raw_npm_argv.to_vec()),
+        None => match split_npm_argv(raw_npm_argv) {
+            Ok(parts) => parts,
+            Err(reason) => return ineligible(reason),
+        },
     };
 
     // Without npm's location the builtin and default global config files are unknown, and either
     // can change the tree.
     let Some(runtime) = runtime else {
-        return Eligibility::Ineligible(IneligibleReason::UnknownNpmRuntime);
+        return ineligible(IneligibleReason::UnknownNpmRuntime);
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
 
@@ -876,12 +934,12 @@ pub fn evaluate_dir(
     let lock_raw = match fs::read_to_string(&lock_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Eligibility::Ineligible(IneligibleReason::MissingLockfile {
+            return ineligible(IneligibleReason::MissingLockfile {
                 path: lock_path.display().to_string(),
             });
         }
         Err(err) => {
-            return Eligibility::Ineligible(IneligibleReason::InvalidLockfile {
+            return ineligible(IneligibleReason::InvalidLockfile {
                 detail: err.to_string(),
             });
         }
@@ -890,7 +948,7 @@ pub fn evaluate_dir(
     let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
         Ok(lock) => lock,
         Err(err) => {
-            return Eligibility::Ineligible(IneligibleReason::InvalidLockfile {
+            return ineligible(IneligibleReason::InvalidLockfile {
                 detail: err.to_string(),
             });
         }
@@ -899,14 +957,20 @@ pub fn evaluate_dir(
     let manifests = match ProjectManifests::load_from_dir(cwd) {
         Ok(m) => m,
         Err(err) => {
-            return Eligibility::Ineligible(IneligibleReason::InvalidManifest {
+            return ineligible(IneligibleReason::InvalidManifest {
                 detail: err.to_string(),
             });
         }
     };
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests)
+    let decision = Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests);
+    EvaluatedDir {
+        decision,
+        config: Some(config),
+        lockfile_raw: Some(lock_raw),
+        manifests: Some(manifests),
+    }
 }
 
 /// Splits raw npm CLI arguments (e.g. `["--offline", "ci", "--no-audit"]`) into
@@ -2272,6 +2336,11 @@ fn apply_config_entry(
                 layer.registry = Some(url);
             }
         }
+        "cache" => {
+            if let Some(p) = parse_non_empty_string(&value, env) {
+                layer.cache = Some(p);
+            }
+        }
         "userconfig" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
                 layer.userconfig = Some(p);
@@ -3352,7 +3421,7 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn normalize_relpath(raw: &str) -> String {
+pub(crate) fn normalize_relpath(raw: &str) -> String {
     let mut stack: Vec<&str> = Vec::new();
     for seg in raw.split(['/', '\\']) {
         match seg {
@@ -3370,7 +3439,7 @@ fn is_inside_node_modules(loc: &str) -> bool {
     loc.starts_with("node_modules/") || loc.contains("/node_modules/")
 }
 
-fn node_modules_depth(loc: &str) -> usize {
+pub(crate) fn node_modules_depth(loc: &str) -> usize {
     let mut count = 0usize;
     if loc.starts_with("node_modules/") {
         count += 1;
