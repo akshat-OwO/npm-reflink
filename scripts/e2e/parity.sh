@@ -116,6 +116,11 @@ WORK_DIR="$(cd "$WORK_DIR" && pwd -P)"
 [ -n "$EVIDENCE_DIR" ] || EVIDENCE_DIR="${WORK_DIR}/evidence"
 mkdir -p "$EVIDENCE_DIR"
 EVIDENCE_DIR="$(cd "$EVIDENCE_DIR" && pwd -P)"
+# Cleanup keeps only a direct child of the work directory, so reject layouts it would delete.
+case "$EVIDENCE_DIR" in
+  "$WORK_DIR") die "--evidence must not be the work directory itself" ;;
+  "$WORK_DIR"/*/*) die "--evidence inside --work-dir must be a direct child of it, not '${EVIDENCE_DIR}'" ;;
+esac
 
 cleanup() {
   if [ "$KEEP" = "1" ]; then
@@ -166,6 +171,7 @@ case "$HOOK" in
 esac
 
 NPM_VERSION="$(run_env npm --version)"
+NPM_MAJOR="${NPM_VERSION%%.*}"
 NODE_VERSION="$(node --version)"
 RESULTS="${EVIDENCE_DIR}/results.tsv"
 printf 'fixture\tstep\tmode\tms\tdu_kb\tdf_delta_kb\thook\tparity\n' > "$RESULTS"
@@ -226,6 +232,56 @@ run_npm() {
   fi
 }
 
+# check_path <fixture> <step> <hook-stderr>: prints nothing when the hook took the expected path,
+# otherwise what differed. Eligible steps must reach the Fast-Path (`done`, or `noop` for a no-op
+# install). Documented fallbacks must report their reason from the Fast-Path itself, and installs
+# that fall back must be served by the Extract Hook. A hook that never reached the binary (for
+# example a spawn error) prints no `fast-path status` line and fails.
+check_path() {
+  local fixture="$1" step="$2" file="$3" status reason hits
+  local want_status want_reason="" want_hits=0
+  status="$(sed -n 's/.*fast-path status=\([a-z_]*\).*/\1/p' "$file" | head -n 1)"
+  reason="$(sed -n 's/.*fast-path status=fallback reason="\([^"]*\)".*/\1/p' "$file" | head -n 1)"
+  hits="$(sed -n 's/.*extract hook: hits=\([0-9]*\).*/\1/p' "$file" | tail -n 1)"
+  case "$step" in
+    add | add-fresh)
+      want_status=fallback
+      want_reason="positional package arguments"
+      want_hits=1
+      ;;
+    *)
+      if [ "$fixture" = linked ]; then
+        want_status=fallback
+        want_reason="unsupported install-strategy"
+      elif [ "$fixture" = scripts ] && [ "$NPM_MAJOR" -ge 12 ]; then
+        want_status=fallback
+        want_reason="root-preinstall"
+      elif [ "$step" = install-noop ]; then
+        want_status=noop
+      else
+        want_status="done"
+      fi
+      if [ "$want_status" = fallback ] && [ "$step" != install-noop ]; then
+        want_hits=1
+      fi
+      ;;
+  esac
+  if [ "$status" != "$want_status" ]; then
+    printf 'expected fast-path=%s, got %s' "$want_status" "${status:-none}"
+    return
+  fi
+  case "$reason" in
+    "$want_reason"*) ;;
+    *)
+      printf 'expected fallback reason "%s...", got "%s"' "$want_reason" "$reason"
+      return
+      ;;
+  esac
+  if [ "${hits:-0}" -lt "$want_hits" ]; then
+    printf 'expected Extract Hook hits, got %s' "${hits:-none}"
+  fi
+}
+
 # Short summary of what the hook did, from its NPM_REFLINK_DEBUG output: the Fast-Path status,
 # the root/dependency script count it ran, and the Extract Hook hit/miss counts.
 hook_summary() {
@@ -257,7 +313,12 @@ snapshot() {
 # compare <fixture> <step> <vanilla-prefix> <hook-prefix>
 # Tree rules live in compare-trees.cjs; `npm ls --all --json` output must match byte for byte.
 compare() {
-  local fixture="$1" step="$2" a="$3" b="$4" result="" summary readonly_count
+  local fixture="$1" step="$2" a="$3" b="$4" result="" summary readonly_count path_issue
+  path_issue="$(check_path "$fixture" "$step" "${b}.stderr")"
+  if [ -n "$path_issue" ]; then
+    result="unexpected-path"
+    log "FAIL: ${fixture}/${step}: ${path_issue}; see ${b}.stderr"
+  fi
   if ! node "$COMPARE" "${a}.tree" "${b}.tree" > "${b}.tree.diff"; then
     result="tree-differs"
   fi
