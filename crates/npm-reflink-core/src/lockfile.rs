@@ -649,7 +649,29 @@ pub struct Manifest<'a> {
     /// manifest alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<serde_json::Value>,
+
+    /// Lifecycle and package scripts (`scripts` object in `package.json`). Non-string entries are
+    /// ignored.
+    #[serde(default, deserialize_with = "borrowed::tolerant_cow_map")]
+    pub scripts: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+
+    /// Optional `gypfile` setting (`gypfile: false` suppresses implicit `binding.gyp` rebuilds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gypfile: Option<serde_json::Value>,
 }
+
+/// Lifecycle script names that npm can execute on install/rebuild (arborist `rebuild.js` runs
+/// `preinstall`, `install`, `postinstall`, `prepare` plus implicit `binding.gyp`; we also include
+/// `prepublish`, `preprepare`, and `postprepare` conservatively).
+pub const INSTALL_LIFECYCLE_SCRIPT_EVENTS: &[&str] = &[
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepublish",
+    "preprepare",
+    "prepare",
+    "postprepare",
+];
 
 impl<'a> Manifest<'a> {
     /// Parses a `package.json` manifest from a JSON string slice.
@@ -705,7 +727,31 @@ impl<'a> Manifest<'a> {
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
             overrides: self.overrides,
+            scripts: own_cow_map(self.scripts),
+            gypfile: self.gypfile,
         }
+    }
+
+    /// Returns `true` when this manifest defines a non-empty `preinstall` script.
+    pub fn has_preinstall_script(&self) -> bool {
+        self.scripts
+            .get("preinstall")
+            .is_some_and(|cmd| !cmd.is_empty())
+    }
+
+    /// Returns `true` when this manifest defines any install lifecycle script (`preinstall`,
+    /// `install`, `postinstall`, `prepublish`, `preprepare`, `prepare`, `postprepare`) or has a
+    /// `binding.gyp` file that triggers the implicit `node-gyp rebuild` (unless `gypfile` is
+    /// explicitly `false`).
+    pub fn has_install_lifecycle_script(&self, package_dir: &Path) -> bool {
+        if INSTALL_LIFECYCLE_SCRIPT_EVENTS
+            .iter()
+            .any(|event| self.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
+        {
+            return true;
+        }
+        !matches!(self.gypfile, Some(serde_json::Value::Bool(false)))
+            && package_dir.join("binding.gyp").is_file()
     }
 }
 
@@ -1277,6 +1323,150 @@ mod borrowed {
         }
 
         deserializer.deserialize_map(CowMapVisitor(std::marker::PhantomData))
+    }
+
+    struct OptStringCow<'a>(Option<Cow<'a, str>>);
+
+    impl<'de: 'a, 'a> Deserialize<'de> for OptStringCow<'a> {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct OptStringVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+            impl<'de: 'a, 'a> Visitor<'de> for OptStringVisitor<'a> {
+                type Value = OptStringCow<'a>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+
+                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(Some(Cow::Borrowed(v))))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(Some(Cow::Owned(v.to_owned()))))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(Some(Cow::Owned(v))))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(OptStringCow(None))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(OptStringCow(None))
+                }
+            }
+
+            deserializer.deserialize_any(OptStringVisitor(std::marker::PhantomData))
+        }
+    }
+
+    pub(super) fn tolerant_cow_map<'de: 'a, 'a, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<Cow<'a, str>, Cow<'a, str>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TolerantMapVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for TolerantMapVisitor<'a> {
+            type Value = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of strings (or ignored non-map value)")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<BorrowedCow<'a>, OptStringCow<'a>>()? {
+                    if let Some(val) = v.0 {
+                        out.insert(k.0, val);
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(BTreeMap::new())
+            }
+        }
+
+        deserializer.deserialize_any(TolerantMapVisitor(std::marker::PhantomData))
     }
 
     pub(super) fn cow_keyed_map<'de: 'a, 'a, D, V>(

@@ -50,6 +50,15 @@ pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
 /// dependency declares `hasInstallScript: true` (while `ignore-scripts` is false).
 pub const HAS_INSTALL_SCRIPT_REASON: &str = "has-install-script";
 
+/// Reason string returned when `--fallback-on-dep-scripts` is set and at least one linked
+/// workspace in the plan declares an install lifecycle script or `binding.gyp` (while
+/// `ignore-scripts` is false).
+pub const WORKSPACE_INSTALL_SCRIPT_REASON: &str = "workspace-install-script";
+
+/// Reason string returned on npm 12+ when an enabled root `preinstall` script must run before
+/// reify so Fast-Path hands off to vanilla `npm` without mutating `node_modules`.
+pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
+
 /// Record of a single staged swap or displacement whose displaced previous tree has not yet been
 /// deleted.
 #[derive(Debug)]
@@ -385,9 +394,28 @@ pub fn run_fast_path(
         source: io::Error::other("missing loaded manifests for eligible plan"),
     })?;
 
-    // 1b. If the caller does not execute dependency lifecycle scripts yet, fall back BEFORE
-    //     modifying `node_modules` so `npm install` never sees a fresh Hidden Lockfile and skips
-    //     dependency scripts.
+    // 1a. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
+    //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
+    //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
+    //     twice on fallback.
+    if opts.npm_major.is_some_and(|m| m >= 12)
+        && !plan.ignore_scripts
+        && manifests.root.has_preinstall_script()
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(ROOT_PREINSTALL_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(ROOT_PREINSTALL_REASON, elapsed));
+    }
+
+    // 1b. If the caller does not execute dependency or workspace lifecycle scripts yet, fall back
+    //     BEFORE modifying `node_modules` so `npm install` never sees a fresh Hidden Lockfile and
+    //     skips dependency/workspace scripts.
     if opts.fallback_on_dep_scripts && !plan.ignore_scripts && plan.nodes.iter().any(|n| n.mutable)
     {
         let elapsed = total_start.elapsed();
@@ -399,6 +427,24 @@ pub fn run_fast_path(
             );
         }
         return Ok(FastPathResult::fallback(HAS_INSTALL_SCRIPT_REASON, elapsed));
+    }
+
+    if opts.fallback_on_dep_scripts
+        && !plan.ignore_scripts
+        && has_workspace_lifecycle_scripts(&opts.cwd, &plan, &manifests)
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(WORKSPACE_INSTALL_SCRIPT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(
+            WORKSPACE_INSTALL_SCRIPT_REASON,
+            elapsed,
+        ));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
@@ -696,14 +742,14 @@ pub fn run_fast_path(
         })?;
     timings.touch = t_touch.elapsed();
 
-    // 11. Collect ordered dependency lifecycle scripts (depth-first, path-ordered; empty when
-    //     `--ignore-scripts` is active).
+    // 11. Collect ordered dependency and workspace lifecycle scripts (depth-first, path-ordered;
+    //     empty when `--ignore-scripts` is active).
     let scripts: Vec<String> = if plan.ignore_scripts {
         Vec::new()
     } else {
         plan.nodes
             .iter()
-            .filter(|n| n.mutable)
+            .filter(|n| n.mutable || node_has_workspace_lifecycle_scripts(&opts.cwd, n, &manifests))
             .map(|n| n.path.clone())
             .collect()
     };
@@ -719,6 +765,30 @@ pub fn run_fast_path(
         elapsed,
         scripts,
     ))
+}
+
+fn node_has_workspace_lifecycle_scripts(
+    cwd: &Path,
+    node: &PlannedNode,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+) -> bool {
+    let PlannedNodeKind::Link { link_target } = &node.kind else {
+        return false;
+    };
+    manifests
+        .workspaces
+        .get(link_target)
+        .is_some_and(|m| m.has_install_lifecycle_script(&cwd.join(link_target)))
+}
+
+fn has_workspace_lifecycle_scripts(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+) -> bool {
+    plan.nodes
+        .iter()
+        .any(|node| node_has_workspace_lifecycle_scripts(cwd, node, manifests))
 }
 
 enum LockOutcome {
