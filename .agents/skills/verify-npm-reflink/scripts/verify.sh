@@ -390,29 +390,47 @@ lima_existing_disks() {
   done
 }
 
-# Identity of the current instance: its Lima directory and that directory's inode, so a VM
-# recreated under the same name after lima-up is not mistaken for the one this run started.
-lima_identity() {
-  local dir
-  dir="$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)" || return 1
-  [ -n "$dir" ] && [ -d "$dir" ] || return 1
+# Identity of a directory: its inode and path, so a resource recreated under the same name is not
+# mistaken for the one this run created.
+dir_identity() {
+  [ -n "$1" ] && [ -d "$1" ] || return 1
   # GNU stat first: BSD `stat -c` fails, while GNU `stat -f` would describe the filesystem.
-  printf '%s %s\n' "$(stat -c %i "$dir" 2>/dev/null || stat -f %i "$dir")" "$dir"
+  printf '%s %s\n' "$(stat -c %i "$1" 2>/dev/null || stat -f %i "$1")" "$1"
 }
 
-# The marker records what lima-up owns: `state=pending` plus the disk names before it creates
-# anything, then `state=ready` plus the instance identity once the VM is up.
+lima_identity() {
+  dir_identity "$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)"
+}
+
+lima_disk_identity() {
+  local line
+  line="$(limactl disk list --json 2>/dev/null | grep -F "\"name\":\"$1\"")" || return 1
+  dir_identity "$(printf '%s\n' "$line" | sed -n 's/.*"dir":"\([^"]*\)".*/\1/p')"
+}
+
+# The marker records exactly what this lima-up created, as it creates it: one `disk=<name>
+# <identity>` line per disk, then `instance=<identity>`, and `state=ready` once the VM is up.
+# lima-down deletes only resources whose identity still matches.
 marker_get() {
   sed -n "s/^$1=//p" "$LIMA_MARKER"
+}
+
+# Records the instance if this run got as far as creating it, then stops with the message.
+lima_up_failed() {
+  local identity
+  if lima_exists && identity="$(lima_identity)"; then
+    printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+  fi
+  die "$1; run 'lima-down' to remove what this lima-up created"
 }
 
 cmd_lima_up() {
   command -v limactl >/dev/null 2>&1 || die "limactl is not installed"
   if [ -f "$LIMA_MARKER" ]; then
-    if [ "$(marker_get state)" = pending ]; then
+    if [ "$(marker_get state)" != ready ]; then
       die "an earlier lima-up did not finish; run 'lima-down' to remove what it created, then retry"
     fi
-    if lima_exists && [ "$(lima_identity)" = "$(marker_get identity)" ]; then
+    if lima_exists && [ "$(lima_identity)" = "$(marker_get instance)" ]; then
       log "${LIMA_INSTANCE} was started by an earlier lima-up; reusing it"
       return 0
     fi
@@ -421,17 +439,26 @@ cmd_lima_up() {
   if lima_exists; then
     die "Lima instance '${LIMA_INSTANCE}' already exists and this skill did not start it; ask the user before driving or deleting it"
   fi
-  local disks identity
+  local disks disk identity size format
   disks="$(lima_existing_disks)" || die "cannot list Lima disks; refusing to guess which disks exist"
   if [ -n "$disks" ]; then
     die "Lima disks already exist (${disks% }) and this skill did not create them; ask the user before reusing or deleting them"
   fi
-  printf 'state=pending\ndisks=%s\n' "$LIMA_DISKS" > "$LIMA_MARKER"
-  "${REPO_ROOT}/scripts/sandbox.sh" up \
-    || die "sandbox.sh up failed; run 'lima-down' to remove what this lima-up created"
-  identity="$(lima_identity)" \
-    || die "cannot read the identity of ${LIMA_INSTANCE}; run 'lima-down' to remove what this lima-up created"
-  printf 'state=ready\nidentity=%s\n' "$identity" > "$LIMA_MARKER"
+  # Create the disks here, with sandbox.sh's own size and format, so each is recorded the moment
+  # it exists; `sandbox.sh up` then reuses them.
+  size="$(sed -n 's/^readonly DISK_SIZE="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/sandbox.sh")"
+  format="$(sed -n 's/^readonly DISK_FORMAT="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/sandbox.sh")"
+  { [ -n "$size" ] && [ -n "$format" ]; } || die "cannot read DISK_SIZE and DISK_FORMAT from scripts/sandbox.sh"
+  printf 'state=starting\n' > "$LIMA_MARKER"
+  for disk in $LIMA_DISKS; do
+    limactl disk create "$disk" --size "$size" --format "$format" || lima_up_failed "creating Lima disk ${disk} failed"
+    identity="$(lima_disk_identity "$disk")" || lima_up_failed "cannot read the identity of Lima disk ${disk}"
+    printf 'disk=%s %s\n' "$disk" "$identity" >> "$LIMA_MARKER"
+  done
+  "${REPO_ROOT}/scripts/sandbox.sh" up || lima_up_failed "sandbox.sh up failed"
+  identity="$(lima_identity)" || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
+  printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+  sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
 
@@ -448,29 +475,32 @@ cmd_lima_down() {
     log "lima-up did not start ${LIMA_INSTANCE}; leaving it alone"
     return 0
   fi
-  if [ "$(marker_get state)" = pending ]; then
-    # lima-up refused to start while the instance or any of these disks existed, so whatever
-    # exists under these names now came from that unfinished run.
-    local existing disk
-    if lima_exists; then
+  local recorded name identity kept=0
+  recorded="$(marker_get instance)"
+  if lima_exists; then
+    if [ -n "$recorded" ] && [ "$(lima_identity)" = "$recorded" ]; then
       limactl stop "$LIMA_INSTANCE" >/dev/null 2>&1 || true
       limactl delete --force "$LIMA_INSTANCE"
+      log "Deleted ${LIMA_INSTANCE}"
+    else
+      log "${LIMA_INSTANCE} was not created by this lima-up (or was replaced); leaving it alone"
+      kept=1
     fi
-    existing="$(lima_existing_disks)" || die "cannot list Lima disks; keeping the marker so lima-down can retry"
-    for disk in $existing; do
-      limactl disk delete "$disk"
-    done
-    rm -f "$LIMA_MARKER"
-    log "Removed what the unfinished lima-up created"
-    return 0
   fi
-  if ! lima_exists || [ "$(lima_identity)" != "$(marker_get identity)" ]; then
-    rm -f "$LIMA_MARKER"
-    log "${LIMA_INSTANCE} is gone or was replaced since lima-up; leaving the instance and disks alone"
-    return 0
-  fi
-  "${REPO_ROOT}/scripts/sandbox.sh" down
+  while read -r name identity; do
+    [ -n "$name" ] || continue
+    if [ "$(lima_disk_identity "$name")" = "$identity" ]; then
+      limactl disk delete "$name"
+      log "Deleted Lima disk ${name}"
+    elif limactl disk list --json 2>/dev/null | grep -Fq "\"name\":\"${name}\""; then
+      log "Lima disk ${name} was replaced since lima-up; leaving it alone"
+      kept=1
+    fi
+  done <<< "$(marker_get disk)"
   rm -f "$LIMA_MARKER"
+  if [ "$kept" != 0 ]; then
+    log "Left resources this run did not create; ask the user before deleting them"
+  fi
 }
 
 main() {
