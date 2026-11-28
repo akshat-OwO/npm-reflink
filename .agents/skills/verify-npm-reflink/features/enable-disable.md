@@ -23,7 +23,7 @@ Preconditions:
 - `$V drive "$RUN" enable-help --vanilla -- npm-reflink enable --help` exits `0`. If it does not, the binary predates the management commands (PR #26): report the journey as unreachable.
 - `$RUN/home` has no `.bashrc`.
 
-- **Print only.** Run `$V drive "$RUN" enable-print --vanilla -- npm-reflink enable --print --shell bash`. stdout starts with `# >>> npm-reflink >>>` and contains `--require` and the isolated hook path; `ls -A "$RUN/home"` still shows only `.npm-reflink`.
+- **Print only.** Run `$V drive "$RUN" enable-print --vanilla -- npm-reflink enable --print --shell bash`. stdout starts with `# >>> npm-reflink >>>` and contains `--require` and the isolated hook path; no profile was written (`$RUN/home/.bashrc`, `.zshrc`, and `.config/fish` do not exist).
 - **Enable.** Run `$V drive "$RUN" enable-bash --vanilla -- npm-reflink enable --shell bash`. stdout names `~/.bashrc` and ends with `Open a new shell to load the hook.`; `$RUN/home/.bashrc` contains the block.
 - **New shell.** Run `$V drive "$RUN" enable-shell --vanilla -- bash -ic 'printf "%s\n" "$NODE_OPTIONS"'`. stdout contains `--require` followed by `$RUN/home/.npm-reflink/hook.cjs`.
 - **Hooked install in that shell.** Run `P="$($V fixture "$RUN" hoisted en-app)"` and `$V drive "$RUN" enable-install --vanilla --cwd "$P" -- bash -ic 'NPM_REFLINK_DEBUG=1 npm ci --no-audit --no-fund'`. `enable-install.stderr` has `[npm-reflink]` lines, which the vanilla drive would not produce without the profile.
