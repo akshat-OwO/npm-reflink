@@ -455,7 +455,19 @@ cmd_lima_up() {
       || lima_up_failed "cannot read the identity of Lima disk ${disk}"
     printf 'disk=%s %s\n' "$disk" "$identity" >> "$LIMA_MARKER"
   done
-  "${REPO_ROOT}/scripts/sandbox.sh" up || lima_up_failed "sandbox.sh up failed"
+  local up_log
+  up_log="$(mktemp "${TMPDIR:-/tmp}/npm-reflink-verify-lima-up.XXXXXX")"
+  "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | tee "$up_log" || {
+    rm -f "$up_log"
+    lima_up_failed "sandbox.sh up failed"
+  }
+  # sandbox.sh prints this line only on its create branch; without it the VM was reused, and a
+  # reused VM is not this run's to delete.
+  if ! grep -Fq "Creating and starting Lima instance '${LIMA_INSTANCE}'" "$up_log"; then
+    rm -f "$up_log"
+    lima_up_failed "sandbox.sh up reused an existing ${LIMA_INSTANCE} instead of creating it"
+  fi
+  rm -f "$up_log"
   identity="$(lima_identity)" || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
   printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
   sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
