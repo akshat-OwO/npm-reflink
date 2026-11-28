@@ -482,7 +482,12 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
             "crash" => {
                 assert!(fake_events.contains("served 1"), "{fake_events}");
                 assert!(fake_events.contains("crash"), "{fake_events}");
-                assert!(log.contains("worker exited with SIGKILL"), "{log}");
+                // The hook notices the crash through whichever comes first: the exit event, or
+                // EPIPE when writing the next request to the dead worker.
+                assert!(
+                    log.contains("worker exited with SIGKILL") || log.contains("stdin EPIPE"),
+                    "{log}"
+                );
             }
             _ => {
                 assert!(fake_events.contains("staged"), "{fake_events}");
