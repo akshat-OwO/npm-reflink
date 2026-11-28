@@ -658,17 +658,16 @@ pub(crate) fn normalize_semver(raw: &str) -> Option<String> {
         Some((main, b)) => (main, Some(b)),
         None => (s, None),
     };
-    if let Some(b) = build {
-        if b.is_empty()
+    if let Some(b) = build
+        && (b.is_empty()
             || b.split('.').any(|id| {
                 id.is_empty()
                     || !id
                         .bytes()
                         .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
-            })
-        {
-            return None;
-        }
+            }))
+    {
+        return None;
     }
 
     let (core, prerelease) = match without_build.split_once('-') {
