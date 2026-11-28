@@ -19,6 +19,9 @@ struct FixturePkg {
     name: &'static str,
     version: &'static str,
     manifest: Value,
+    /// Fields that differ in the registry's version metadata (for example, a `bin` map the
+    /// registry expanded from `directories.bin` at publish time).
+    registry_overrides: Value,
     files: Vec<(&'static str, &'static [u8], u32)>,
 }
 
@@ -30,6 +33,7 @@ fn fixture_packages() -> Vec<FixturePkg> {
             version: "1.0.0",
             manifest: json!({"bin": {"fresh-dep": "bin/cli.js"}}),
             // Not executable in the tarball: npm's `bin-links` `chmod`s it after extraction.
+            registry_overrides: json!({}),
             files: vec![
                 ("index.js", b"module.exports = 'dep';\n", 0o644),
                 (
@@ -43,24 +47,28 @@ fn fixture_packages() -> Vec<FixturePkg> {
             name: "fresh-pkg",
             version: "1.0.0",
             manifest: json!({"dependencies": {"fresh-dep": "^1.0.0"}}),
+            registry_overrides: json!({}),
             files: vec![("index.js", b"module.exports = 'v1.0';\n", 0o644)],
         },
         FixturePkg {
             name: "fresh-pkg",
             version: "1.1.0",
             manifest: json!({"dependencies": {"fresh-dep": "^1.0.0"}}),
+            registry_overrides: json!({}),
             files: vec![("index.js", b"module.exports = 'v1.1';\n", 0o644)],
         },
         FixturePkg {
             name: "@fresh/scoped",
             version: "1.0.0",
             manifest: json!({}),
+            registry_overrides: json!({}),
             files: vec![("lib/index.js", b"module.exports = 'scoped';\n", 0o644)],
         },
         FixturePkg {
             name: "fresh-scripted",
             version: "1.0.0",
             manifest: json!({"scripts": {"postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'ok')\""}}),
+            registry_overrides: json!({}),
             files: vec![("index.js", b"module.exports = 'scripted';\n", 0o644)],
         },
         FixturePkg {
@@ -68,9 +76,22 @@ fn fixture_packages() -> Vec<FixturePkg> {
             version: "1.0.0",
             // npm normalizes array-form bins to `{ basename: target }` and `chmod`s the target.
             manifest: json!({"bin": ["./bin/array-cli.js"]}),
+            registry_overrides: json!({}),
             files: vec![(
                 "bin/array-cli.js",
                 b"#!/usr/bin/env node\nconsole.log('array');\n",
+                0o644,
+            )],
+        },
+        FixturePkg {
+            name: "fresh-bindir",
+            version: "1.0.0",
+            // A falsy `bin` still lets npm expand `directories.bin` and `chmod` its files.
+            manifest: json!({"bin": null, "directories": {"bin": "./tools"}}),
+            registry_overrides: json!({"bin": {"bindir-tool": "tools/bindir-tool"}}),
+            files: vec![(
+                "tools/bindir-tool",
+                b"#!/usr/bin/env node\nconsole.log('bindir');\n",
                 0o644,
             )],
         },
@@ -82,6 +103,7 @@ fn fixture_packages() -> Vec<FixturePkg> {
                 "dependencies": {"inner-cli": "1.0.0"},
                 "bundleDependencies": ["inner-cli"],
             }),
+            registry_overrides: json!({}),
             files: vec![
                 ("index.js", b"module.exports = 'bundled';\n", 0o644),
                 (
@@ -125,6 +147,11 @@ fn start_packument_registry() -> LocalTarballRegistry {
                 manifest["hasInstallScript"] = json!(true);
             }
             routes.insert(tarball_path, tgz);
+            if let Value::Object(overrides) = &pkg.registry_overrides {
+                for (key, value) in overrides {
+                    manifest[key] = value.clone();
+                }
+            }
 
             let packument = packuments
                 .entry(pkg.name)
@@ -325,6 +352,7 @@ const INSTALL_ARGS: &[&str] = &[
     "@fresh/scoped",
     "fresh-scripted",
     "fresh-arraybin",
+    "fresh-bindir",
     "fresh-bundled",
 ];
 
@@ -343,17 +371,17 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
     let out = h.hooked(&first, INSTALL_ARGS);
     let log = stderr(&out);
     assert!(log.contains("hook extract hook installed"), "{log}");
-    assert_eq!(count(&log, "hook extract miss (not-cached)"), 6, "{log}");
-    assert_eq!(count(&log, "hook ingest cacache"), 6, "{log}");
-    assert_eq!(h.store_entry_count(), 6);
+    assert_eq!(count(&log, "hook extract miss (not-cached)"), 7, "{log}");
+    assert_eq!(count(&log, "hook ingest cacache"), 7, "{log}");
+    assert_eq!(h.store_entry_count(), 7);
 
     // A second project with an empty npm cache is served entirely from the Package Store.
     let out = h.hooked(&second, INSTALL_ARGS);
     let log = stderr(&out);
-    assert_eq!(count(&log, "hook extract hit (store"), 6, "{log}");
+    assert_eq!(count(&log, "hook extract hit (store"), 7, "{log}");
     assert_eq!(count(&log, "hook extract miss"), 0, "{log}");
     assert!(
-        log.contains("hook extract hook: hits=6 misses=0 bypassed=0"),
+        log.contains("hook extract hook: hits=7 misses=0 bypassed=0"),
         "{log}"
     );
     // npm's bin linking and rebuild after a warm hit must not reach Store Entry inodes.
@@ -379,7 +407,7 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
     assert_project_matches(&vanilla, &first);
     assert_project_matches(&vanilla, &second);
 
-    assert_eq!(h.store_entry_count(), 7);
+    assert_eq!(h.store_entry_count(), 8);
     assert_store_pristine(&h.store);
 }
 

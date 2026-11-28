@@ -325,7 +325,8 @@ pub fn needs_mutable(package_dir: &Path) -> bool {
 
 /// Returns the package-relative bin targets `bin-links` will `chmod`, normalized like
 /// `npm-normalize-package-bin` and `@npmcli/package-json`: the `bin` string (when the package has
-/// a name), array, or object values, or every file under `directories.bin` when `bin` is absent.
+/// a name), array, or object values, or every file under `directories.bin` when `bin` is falsy (absent, `null`, `""`,
+/// `false`, or `0`).
 /// Like npm, a target is resolved against the package root, so `..` segments are clamped to it.
 pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
     let Some(pkg) = read_package_json(package_dir) else {
@@ -336,7 +337,8 @@ pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
         .and_then(serde_json::Value::as_str)
         .is_some_and(|n| !n.is_empty());
     let mut targets = Vec::new();
-    match pkg.get("bin") {
+    // npm expands `directories.bin` whenever `bin` is falsy (`!data.bin`), not only when absent.
+    match pkg.get("bin").filter(|bin| !is_js_falsy(bin)) {
         Some(serde_json::Value::String(target)) if has_name => {
             targets.extend(normalize_bin_target(target));
         }
@@ -371,6 +373,16 @@ pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
     targets.sort();
     targets.dedup();
     targets
+}
+
+fn is_js_falsy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
+    }
 }
 
 /// Mirrors npm's `join('/', target).slice(1)`: backslashes become `/`, `.` and empty segments
@@ -408,6 +420,10 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        // npm's `glob('**')` skips dot entries, and `normalize` drops names starting with `.`.
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -671,10 +687,17 @@ mod tests {
         );
         write(&pkg.join("tools/one"), "#!/bin/sh\n");
         write(&pkg.join("tools/sub/two"), "#!/bin/sh\n");
-        assert_eq!(
-            bin_targets(pkg),
-            vec![PathBuf::from("tools/one"), PathBuf::from("tools/sub/two")]
-        );
+        write(&pkg.join("tools/.hidden"), "#!/bin/sh\n");
+        write(&pkg.join("tools/.dotdir/three"), "#!/bin/sh\n");
+        let expanded = vec![PathBuf::from("tools/one"), PathBuf::from("tools/sub/two")];
+        assert_eq!(bin_targets(pkg), expanded);
+        for falsy in ["null", "\"\"", "false", "0"] {
+            write(
+                &pkg.join("package.json"),
+                &format!(r#"{{"name":"a","bin":{falsy},"directories":{{"bin":"tools"}}}}"#),
+            );
+            assert_eq!(bin_targets(pkg), expanded, "bin: {falsy}");
+        }
     }
 
     #[cfg(unix)]
