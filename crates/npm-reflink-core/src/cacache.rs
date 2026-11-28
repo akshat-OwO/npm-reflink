@@ -2,8 +2,9 @@
 //! in npm's `_cacache`, with no network access.
 //!
 //! Extraction mirrors `pacote` (`lib/fetcher.js` `#tarxOptions` / `#entryMode`, `lib/file.js`
-//! `#exeBins`) and `node-tar` (`unpack.js` `strip: 1`, `preservePaths: false`, `mkdir.js` symlink
-//! checks, `strip-absolute-path.js`) while enforcing strict path and link containment before
+//! `#exeBins`) and `node-tar` (`unpack.js` `strip: 1`, `preservePaths: false`,
+//! `strip-absolute-path.js`): link entries (`Symlink` and `Link`) are filtered out before path
+//! validation, while regular files and directories undergo strict path-containment checks before
 //! publishing through [`Store::ingest_with`].
 
 use std::{
@@ -90,25 +91,6 @@ pub enum CacacheError {
         integrity: Integrity,
         entry_path: String,
         reason: String,
-    },
-
-    /// A symlink or hardlink entry targets a path outside the package root or is invalid.
-    #[error("unsafe tar link `{entry_path}` -> `{target}` for `{integrity}`: {reason}")]
-    UnsafeLink {
-        integrity: Box<Integrity>,
-        entry_path: String,
-        target: String,
-        reason: String,
-    },
-
-    /// An entry attempted to traverse or write through a symlink created earlier in the archive.
-    #[error(
-        "tar entry `{entry_path}` for `{integrity}` would traverse symlink `{symlink}` inside archive"
-    )]
-    SymlinkInPath {
-        integrity: Integrity,
-        entry_path: String,
-        symlink: PathBuf,
     },
 
     /// The tarball archive was corrupt, truncated, empty, or exceeded safety limits.
@@ -312,7 +294,7 @@ impl CacacheBridge {
         }
 
         let blob_path = self.content_path(integrity);
-        let mut file = match fs::File::open(&blob_path) {
+        let mut file = match open_content_blob(&blob_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Ok(BridgeOutcome::Missing);
@@ -446,6 +428,19 @@ impl CacacheBridge {
         }
         res.map_err(CacacheError::from)
     }
+}
+
+fn open_content_blob(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Open non-blocking so a FIFO at the cache content path never hangs waiting for a writer
+        // before `file.metadata()?.is_file()` rejects it.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
 }
 
 fn verify_digest_bytes(
@@ -769,6 +764,19 @@ fn extract_tar_stream<R: Read>(
             })?;
 
             let entry_type = entry.header().entry_type();
+            if matches!(entry_type, EntryType::Symlink | EntryType::Link) {
+                // Mirrors `pacote` lib/fetcher.js `#tarxOptions` (`filter`): pacote drops all
+                // `SymbolicLink` and `Link` entries before `node-tar` runs path checks.
+                io::copy(&mut entry, &mut io::sink()).map_err(|source| {
+                    CacacheError::InvalidArchive {
+                        integrity,
+                        message: format!("corrupt or truncated skipped link entry: {source}"),
+                        source: Some(source),
+                    }
+                })?;
+                continue;
+            }
+
             let raw_path_bytes = entry.path_bytes().into_owned();
             let raw_path_display = String::from_utf8_lossy(&raw_path_bytes).into_owned();
             let stripped = normalize_and_strip_path(&raw_path_bytes, 1).map_err(|reason| {
@@ -822,124 +830,10 @@ fn extract_tar_stream<R: Read>(
                     )?;
                 }
                 t if t == EntryType::Directory || t.as_byte() == b'D' => {
-                    // Path traversal and prefix checks already ran above. Also reject if an
-                    // ancestor was created as a symlink earlier in the same archive.
-                    if let StrippedPath::Relative(components) = &stripped {
-                        reject_symlink_ancestors(
-                            staging,
-                            components,
-                            &raw_path_display,
-                            integrity,
-                        )?;
-                    }
+                    // Path traversal and prefix checks already ran above.
                     // Mirrors `pacote` lib/fetcher.js `#tarxOptions`: directory entries are not
                     // emitted directly; parent directories of files are created on demand with
                     // `0o755` before the Store makes the entry read-only.
-                }
-                EntryType::Symlink => {
-                    let StrippedPath::Relative(components) = stripped else {
-                        return Err(CacacheError::PathTraversal {
-                            integrity,
-                            entry_path: raw_path_display,
-                            reason: "symlink cannot replace the package root".to_owned(),
-                        });
-                    };
-
-                    let raw_target_bytes = entry
-                        .link_name_bytes()
-                        .map(|b| b.into_owned())
-                        .ok_or_else(|| CacacheError::UnsafeLink {
-                            integrity: Box::new(integrity),
-                            entry_path: raw_path_display.clone(),
-                            target: String::new(),
-                            reason: "symlink entry is missing a link target".to_owned(),
-                        })?;
-                    let target_str = validate_symlink_target(&components, &raw_target_bytes)
-                        .map_err(|reason| CacacheError::UnsafeLink {
-                            integrity: Box::new(integrity),
-                            entry_path: raw_path_display.clone(),
-                            target: String::from_utf8_lossy(&raw_target_bytes).into_owned(),
-                            reason,
-                        })?;
-
-                    let dst = prepare_destination(
-                        staging,
-                        &components,
-                        &mut verified_dirs,
-                        &raw_path_display,
-                        integrity,
-                    )?;
-                    create_symlink(Path::new(&target_str), &dst).map_err(|source| {
-                        CacacheError::ExtractIo {
-                            integrity,
-                            entry_path: raw_path_display,
-                            source,
-                        }
-                    })?;
-                }
-                EntryType::Link => {
-                    let StrippedPath::Relative(components) = stripped else {
-                        return Err(CacacheError::PathTraversal {
-                            integrity,
-                            entry_path: raw_path_display,
-                            reason: "hardlink cannot replace the package root".to_owned(),
-                        });
-                    };
-
-                    let raw_target_bytes = entry
-                        .link_name_bytes()
-                        .map(|b| b.into_owned())
-                        .ok_or_else(|| CacacheError::UnsafeLink {
-                            integrity: Box::new(integrity),
-                            entry_path: raw_path_display.clone(),
-                            target: String::new(),
-                            reason: "hardlink entry is missing a link target".to_owned(),
-                        })?;
-                    let target_display = String::from_utf8_lossy(&raw_target_bytes).into_owned();
-                    let target_stripped =
-                        normalize_and_strip_path(&raw_target_bytes, 1).map_err(|reason| {
-                            CacacheError::UnsafeLink {
-                                integrity: Box::new(integrity),
-                                entry_path: raw_path_display.clone(),
-                                target: target_display.clone(),
-                                reason,
-                            }
-                        })?;
-                    let StrippedPath::Relative(target_components) = target_stripped else {
-                        return Err(CacacheError::UnsafeLink {
-                            integrity: Box::new(integrity),
-                            entry_path: raw_path_display,
-                            target: target_display,
-                            reason: "hardlink target resolves to package root".to_owned(),
-                        });
-                    };
-
-                    let target_path = resolve_existing_hardlink_target(
-                        staging,
-                        &target_components,
-                        &raw_path_display,
-                        &target_display,
-                        integrity,
-                    )?;
-
-                    if components == target_components {
-                        continue;
-                    }
-
-                    let dst = prepare_destination(
-                        staging,
-                        &components,
-                        &mut verified_dirs,
-                        &raw_path_display,
-                        integrity,
-                    )?;
-                    fs::hard_link(&target_path, &dst).map_err(|source| {
-                        CacacheError::ExtractIo {
-                            integrity,
-                            entry_path: raw_path_display,
-                            source,
-                        }
-                    })?;
                 }
                 // Mirrors `node-tar` unpack.js `[ONENTRY]`: skip character devices, block devices,
                 // FIFOs, sparse files, and unknown vendor types (after path validation above).
@@ -1021,70 +915,14 @@ fn normalize_and_strip_path(raw: &[u8], strip: usize) -> Result<StrippedPath, St
     }
 }
 
-/// Validates a symlink target read from a tar entry at `entry_components` (already stripped and
-/// relative to the package root). Rejects absolute paths, Windows drive/UNC prefixes, and any
-/// target that lexically climbs above the package root.
-fn validate_symlink_target(
-    entry_components: &[String],
-    raw_target: &[u8],
-) -> Result<String, String> {
-    if raw_target.is_empty() {
-        return Err("symlink target is empty".to_owned());
-    }
-    if raw_target.contains(&0) {
-        return Err("symlink target contains NUL byte".to_owned());
-    }
-    let target = std::str::from_utf8(raw_target)
-        .map_err(|_| "symlink target is not valid UTF-8".to_owned())?;
-
-    if target.starts_with('/') || target.starts_with('\\') {
-        return Err("symlink target is absolute or UNC-prefixed".to_owned());
-    }
-    if has_windows_drive_prefix(target) {
-        return Err("symlink target contains Windows drive prefix".to_owned());
-    }
-
-    let mut depth = entry_components.len().saturating_sub(1);
-    for part in target.split(['/', '\\']) {
-        if has_windows_drive_prefix(part) {
-            return Err(format!(
-                "symlink target component `{part}` contains Windows drive prefix"
-            ));
-        }
-        match part {
-            "" | "." => {}
-            ".." => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| "symlink target escapes package root".to_owned())?;
-            }
-            _ => {
-                depth = depth.saturating_add(1);
-                if depth > MAX_PATH_DEPTH {
-                    return Err("symlink target exceeds maximum depth".to_owned());
-                }
-            }
-        }
-    }
-
-    // Reject Windows backslash separators in symlink targets so resolution is identical across
-    // POSIX and Windows.
-    if target.contains('\\') {
-        return Err("symlink target contains backslash separator".to_owned());
-    }
-
-    Ok(target.to_owned())
-}
-
 fn has_windows_drive_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Ensures every ancestor component of `components` exists as a real directory (never a symlink),
-/// creating missing directories with `0o755`, and removes any pre-existing entry at the final
-/// destination path so duplicate archive entries follow last-one-wins without ever writing through
-/// a symlink or mutating a hardlink target.
+/// Ensures every ancestor component of `components` exists as a real directory, creating missing
+/// directories with `0o755`, and removes any pre-existing entry at the final destination path so
+/// duplicate archive entries follow last-one-wins.
 fn prepare_destination(
     staging: &Path,
     components: &[String],
@@ -1115,13 +953,6 @@ fn prepare_destination(
             }
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(CacacheError::SymlinkInPath {
-                            integrity,
-                            entry_path: raw_entry_path.to_owned(),
-                            symlink: cur,
-                        });
-                    }
                     if !meta.is_dir() {
                         return Err(CacacheError::ExtractIo {
                             integrity,
@@ -1185,98 +1016,6 @@ fn prepare_destination(
                 integrity,
                 entry_path: raw_entry_path.to_owned(),
                 source,
-            });
-        }
-    }
-
-    Ok(cur)
-}
-
-/// Checks whether any existing prefix of `components` inside `staging` is a symlink.
-fn reject_symlink_ancestors(
-    staging: &Path,
-    components: &[String],
-    raw_entry_path: &str,
-    integrity: Integrity,
-) -> Result<(), CacacheError> {
-    let mut cur = staging.to_path_buf();
-    for comp in components {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(CacacheError::SymlinkInPath {
-                    integrity,
-                    entry_path: raw_entry_path.to_owned(),
-                    symlink: cur,
-                });
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(source) => {
-                return Err(CacacheError::ExtractIo {
-                    integrity,
-                    entry_path: raw_entry_path.to_owned(),
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Walks every component of a hardlink target inside `staging`, rejecting any symlink along the
-/// path or at the target itself, and verifying the target is an existing regular file.
-fn resolve_existing_hardlink_target(
-    staging: &Path,
-    target_components: &[String],
-    raw_entry_path: &str,
-    raw_target: &str,
-    integrity: Integrity,
-) -> Result<PathBuf, CacacheError> {
-    let mut cur = staging.to_path_buf();
-    for (idx, comp) in target_components.iter().enumerate() {
-        cur.push(comp);
-        let is_last = idx + 1 == target_components.len();
-        let meta = fs::symlink_metadata(&cur).map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                CacacheError::UnsafeLink {
-                    integrity: Box::new(integrity),
-                    entry_path: raw_entry_path.to_owned(),
-                    target: raw_target.to_owned(),
-                    reason: format!("hardlink target `{}` does not exist", cur.display()),
-                }
-            } else {
-                CacacheError::ExtractIo {
-                    integrity,
-                    entry_path: raw_entry_path.to_owned(),
-                    source: err,
-                }
-            }
-        })?;
-
-        if meta.file_type().is_symlink() {
-            return Err(CacacheError::SymlinkInPath {
-                integrity,
-                entry_path: raw_entry_path.to_owned(),
-                symlink: cur,
-            });
-        }
-
-        if is_last {
-            if !meta.file_type().is_file() {
-                return Err(CacacheError::UnsafeLink {
-                    integrity: Box::new(integrity),
-                    entry_path: raw_entry_path.to_owned(),
-                    target: raw_target.to_owned(),
-                    reason: "hardlink target is not a regular file".to_owned(),
-                });
-            }
-        } else if !meta.is_dir() {
-            return Err(CacacheError::UnsafeLink {
-                integrity: Box::new(integrity),
-                entry_path: raw_entry_path.to_owned(),
-                target: raw_target.to_owned(),
-                reason: "hardlink target parent is not a directory".to_owned(),
             });
         }
     }
@@ -1445,22 +1184,6 @@ fn set_file_mode(file: &fs::File, raw_mode: u32) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_file_mode(_file: &fs::File, _raw_mode: u32) -> io::Result<()> {
     Ok(())
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, dst)
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_target: &Path, dst: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "symlinks are not supported on this platform: `{}`",
-            dst.display()
-        ),
-    ))
 }
 
 #[cfg(test)]
@@ -1801,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_entries_last_one_wins_without_mutating_hardlinks() {
+    fn duplicate_regular_entries_last_one_wins() {
         let env = TestEnv::new();
 
         let mut tar_buf = Vec::new();
@@ -1812,14 +1535,6 @@ mod tests {
             0o644,
             None,
             b"first",
-        );
-        append_raw_tar_entry(
-            &mut tar_buf,
-            "package/b.js",
-            EntryType::Link,
-            0o644,
-            Some("package/a.js"),
-            &[],
         );
         append_raw_tar_entry(
             &mut tar_buf,
@@ -1837,11 +1552,6 @@ mod tests {
         assert_eq!(
             fs::read_to_string(entry.path().join("a.js")).unwrap(),
             "second-wins"
-        );
-        // Hardlink `b.js` must still point to the original inode contents.
-        assert_eq!(
-            fs::read_to_string(entry.path().join("b.js")).unwrap(),
-            "first"
         );
         #[cfg(unix)]
         {
@@ -1911,33 +1621,179 @@ mod tests {
         ];
 
         for bad_path in malicious_paths {
-            let mut tar_buf = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_buf,
-                bad_path,
-                EntryType::Regular,
-                0o644,
-                None,
-                b"pwned",
-            );
-            let integrity = env.put_blob(&finish_tar_gz(tar_buf));
-            let err = env.bridge.ensure(&integrity).unwrap_err();
-            assert!(
-                matches!(err, CacacheError::PathTraversal { .. }),
-                "expected PathTraversal for `{bad_path}`, got: {err}"
-            );
-            assert!(env.store.lookup(&integrity).is_none());
-            assert!(!outside.exists());
-            assert!(staging_leftovers(&env.store).is_empty());
+            for entry_type in [EntryType::Regular, EntryType::Directory] {
+                let mut tar_buf = Vec::new();
+                let data: &[u8] = if entry_type == EntryType::Regular {
+                    b"pwned"
+                } else {
+                    &[]
+                };
+                append_raw_tar_entry(&mut tar_buf, bad_path, entry_type, 0o644, None, data);
+                let integrity = env.put_blob(&finish_tar_gz(tar_buf));
+                let err = env.bridge.ensure(&integrity).unwrap_err();
+                assert!(
+                    matches!(err, CacacheError::PathTraversal { .. }),
+                    "expected PathTraversal for `{bad_path}` ({entry_type:?}), got: {err}"
+                );
+                assert!(env.store.lookup(&integrity).is_none());
+                assert!(!outside.exists());
+                assert!(staging_leftovers(&env.store).is_empty());
+            }
         }
     }
 
-    #[cfg(unix)]
+    fn assert_no_links_in_tree(root: &Path) {
+        fn walk(dir: &Path) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                assert!(
+                    !ft.is_symlink(),
+                    "unexpected symlink in Store Entry: {}",
+                    path.display()
+                );
+                if ft.is_dir() {
+                    walk(&path);
+                } else if ft.is_file() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let meta = fs::symlink_metadata(&path).unwrap();
+                        assert_eq!(
+                            meta.nlink(),
+                            1,
+                            "unexpected hardlink (nlink={}) in Store Entry: {}",
+                            meta.nlink(),
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        walk(root);
+    }
+
     #[test]
-    fn rejects_write_through_symlink_created_earlier_in_archive() {
+    fn skips_all_symlinks_and_hardlinks_and_extracts_surrounding_files() {
         let env = TestEnv::new();
 
-        // Case 1: symlink `sub -> real` followed by `sub/pwned.txt`
+        let mut tar_buf = Vec::new();
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/before.js",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"before\n",
+        );
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/real/ok.txt",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"ok\n",
+        );
+
+        // Escaping, absolute, Windows-prefixed, chained, dangling, and harmless symlinks
+        // (including symlinks whose own entry path is traversing or absolute).
+        let symlinks = [
+            ("package/escape-sym", "../outside"),
+            ("package/sub/escape-sym", "../../outside"),
+            ("../traversal-path-sym", "/etc/passwd"),
+            ("/etc/abs-path-sym", "/etc/passwd"),
+            ("package/abs-target-sym", "/etc/passwd"),
+            ("package/win-sym", "C:\\Windows\\win.ini"),
+            ("package/unc-sym", "\\\\server\\share\\file"),
+            ("package/sub/back", ".."),
+            ("package/chain-sym", "sub/back/.."),
+            ("package/dangling-sym", "does-not-exist.js"),
+            ("package/harmless-sym", "before.js"),
+            ("package/dir-sym", "real"),
+        ];
+        for (path, target) in symlinks {
+            append_raw_tar_entry(
+                &mut tar_buf,
+                path,
+                EntryType::Symlink,
+                0o777,
+                Some(target),
+                &[],
+            );
+        }
+
+        // Escaping, absolute, Windows-prefixed, missing-target, and harmless hardlinks
+        // (including hardlinks whose own entry path is traversing or absolute).
+        let hardlinks = [
+            ("package/hard-escape", "../../etc/passwd"),
+            ("package/hard-escape2", "package/../../etc/passwd"),
+            ("../traversal-path-hard", "package/before.js"),
+            ("/etc/abs-path-hard", "package/before.js"),
+            ("package/hard-abs", "/etc/passwd"),
+            ("package/hard-win", "C:\\Windows\\win.ini"),
+            ("package/hard-unc", "\\\\server\\share\\file"),
+            ("package/hard-missing", "package/missing.js"),
+            ("package/hard-harmless", "package/before.js"),
+        ];
+        for (path, target) in hardlinks {
+            append_raw_tar_entry(
+                &mut tar_buf,
+                path,
+                EntryType::Link,
+                0o644,
+                Some(target),
+                &[],
+            );
+        }
+
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/after.js",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"after\n",
+        );
+
+        let integrity = env.put_blob(&finish_tar_gz(tar_buf));
+        let BridgeOutcome::Bridged(entry) = env.bridge.ensure(&integrity).unwrap() else {
+            panic!("expected bridged");
+        };
+
+        assert_eq!(
+            fs::read_to_string(entry.path().join("before.js")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            fs::read_to_string(entry.path().join("real/ok.txt")).unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(entry.path().join("after.js")).unwrap(),
+            "after\n"
+        );
+
+        let tree = snapshot_tree(entry.path());
+        assert_eq!(
+            tree.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                PathBuf::from("after.js"),
+                PathBuf::from("before.js"),
+                PathBuf::from("real"),
+                PathBuf::from("real/ok.txt"),
+            ]
+        );
+        assert_no_links_in_tree(entry.path());
+        assert!(staging_leftovers(&env.store).is_empty());
+    }
+
+    #[test]
+    fn regular_file_at_path_of_skipped_link_writes_plain_file() {
+        let env = TestEnv::new();
+
+        // Case 1: skipped symlink `sub -> real` followed by regular file `sub/child.txt` creates a
+        // real `sub/` directory and plain file without touching `real/`.
         let mut tar1 = Vec::new();
         append_raw_tar_entry(
             &mut tar1,
@@ -1957,47 +1813,38 @@ mod tests {
         );
         append_raw_tar_entry(
             &mut tar1,
-            "package/sub/pwned.txt",
+            "package/sub/child.txt",
             EntryType::Regular,
             0o644,
             None,
-            b"pwned",
+            b"in-sub",
         );
         let i1 = env.put_blob(&finish_tar_gz(tar1));
-        let err = env.bridge.ensure(&i1).unwrap_err();
-        assert!(matches!(err, CacacheError::SymlinkInPath { .. }), "{err}");
-        assert!(env.store.lookup(&i1).is_none());
-        assert!(staging_leftovers(&env.store).is_empty());
+        let BridgeOutcome::Bridged(e1) = env.bridge.ensure(&i1).unwrap() else {
+            panic!("expected bridged");
+        };
+        assert_eq!(
+            fs::read_to_string(e1.path().join("real/ok.txt")).unwrap(),
+            "ok"
+        );
+        assert!(!e1.path().join("real/child.txt").exists());
+        assert_eq!(
+            fs::read_to_string(e1.path().join("sub/child.txt")).unwrap(),
+            "in-sub"
+        );
+        assert!(
+            fs::symlink_metadata(e1.path().join("sub"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        assert_no_links_in_tree(e1.path());
 
-        // Case 2: symlink `sub -> .` followed by `sub/pwned.txt`
+        // Case 2: skipped symlink and hardlink at file paths later occupied by regular files are
+        // written as independent plain files without mutating the link targets.
         let mut tar2 = Vec::new();
         append_raw_tar_entry(
             &mut tar2,
-            "package/sub",
-            EntryType::Symlink,
-            0o777,
-            Some("."),
-            &[],
-        );
-        append_raw_tar_entry(
-            &mut tar2,
-            "package/sub/pwned.txt",
-            EntryType::Regular,
-            0o644,
-            None,
-            b"pwned",
-        );
-        let i2 = env.put_blob(&finish_tar_gz(tar2));
-        let err = env.bridge.ensure(&i2).unwrap_err();
-        assert!(matches!(err, CacacheError::SymlinkInPath { .. }), "{err}");
-        assert!(env.store.lookup(&i2).is_none());
-        assert!(staging_leftovers(&env.store).is_empty());
-
-        // Case 3: duplicate regular file replacing an earlier symlink must unlink the symlink,
-        // NOT write through it into the target file.
-        let mut tar3 = Vec::new();
-        append_raw_tar_entry(
-            &mut tar3,
             "package/victim.txt",
             EntryType::Regular,
             0o644,
@@ -2005,7 +1852,7 @@ mod tests {
             b"untouched",
         );
         append_raw_tar_entry(
-            &mut tar3,
+            &mut tar2,
             "package/alias.txt",
             EntryType::Symlink,
             0o777,
@@ -2013,184 +1860,94 @@ mod tests {
             &[],
         );
         append_raw_tar_entry(
-            &mut tar3,
+            &mut tar2,
+            "package/copy.txt",
+            EntryType::Link,
+            0o644,
+            Some("package/victim.txt"),
+            &[],
+        );
+        append_raw_tar_entry(
+            &mut tar2,
             "package/alias.txt",
             EntryType::Regular,
             0o644,
             None,
-            b"replaced-not-followed",
+            b"plain-from-symlink-path",
         );
-        let i3 = env.put_blob(&finish_tar_gz(tar3));
-        let BridgeOutcome::Bridged(e3) = env.bridge.ensure(&i3).unwrap() else {
+        append_raw_tar_entry(
+            &mut tar2,
+            "package/copy.txt",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"plain-from-hardlink-path",
+        );
+        let i2 = env.put_blob(&finish_tar_gz(tar2));
+        let BridgeOutcome::Bridged(e2) = env.bridge.ensure(&i2).unwrap() else {
             panic!("expected bridged");
         };
         assert_eq!(
-            fs::read_to_string(e3.path().join("victim.txt")).unwrap(),
+            fs::read_to_string(e2.path().join("victim.txt")).unwrap(),
             "untouched"
         );
         assert_eq!(
-            fs::read_to_string(e3.path().join("alias.txt")).unwrap(),
-            "replaced-not-followed"
+            fs::read_to_string(e2.path().join("alias.txt")).unwrap(),
+            "plain-from-symlink-path"
+        );
+        assert_eq!(
+            fs::read_to_string(e2.path().join("copy.txt")).unwrap(),
+            "plain-from-hardlink-path"
         );
         assert!(
-            !fs::symlink_metadata(e3.path().join("alias.txt"))
+            fs::symlink_metadata(e2.path().join("alias.txt"))
                 .unwrap()
                 .file_type()
-                .is_symlink()
+                .is_file()
         );
+        assert!(
+            fs::symlink_metadata(e2.path().join("copy.txt"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_no_links_in_tree(e2.path());
+        assert!(staging_leftovers(&env.store).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_escaping_and_unsafe_symlinks_and_hardlinks() {
+    fn ensure_rejects_fifo_without_blocking() {
         let env = TestEnv::new();
+        let integrity = Integrity::from_sha512_bytes([0x5a; 64]);
+        let fifo_path = env.bridge.content_path(&integrity);
+        fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
 
-        // Escaping / absolute / Windows-prefixed symlinks.
-        let bad_symlinks = [
-            ("package/escape", "../outside"),
-            ("package/sub/escape", "../../outside"),
-            ("package/abs", "/etc/passwd"),
-            ("package/win", "C:\\Windows\\win.ini"),
-            ("package/unc", "\\\\server\\share\\file"),
-        ];
-        for (path, target) in bad_symlinks {
-            let mut tar_buf = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_buf,
-                path,
-                EntryType::Symlink,
-                0o777,
-                Some(target),
-                &[],
-            );
-            let integrity = env.put_blob(&finish_tar_gz(tar_buf));
-            let err = env.bridge.ensure(&integrity).unwrap_err();
-            assert!(
-                matches!(err, CacacheError::UnsafeLink { .. }),
-                "expected UnsafeLink for symlink `{path}` -> `{target}`, got: {err}"
-            );
-            assert!(env.store.lookup(&integrity).is_none());
-            assert!(staging_leftovers(&env.store).is_empty());
-        }
+        let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(
+            status.success(),
+            "mkfifo failed for {}",
+            fifo_path.display()
+        );
 
-        // Chained symlink escape and dangling symlink (rejected before publish).
-        #[cfg(unix)]
-        {
-            let mut tar_chain = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_chain,
-                "package/sub/back",
-                EntryType::Symlink,
-                0o777,
-                Some(".."),
-                &[],
-            );
-            append_raw_tar_entry(
-                &mut tar_chain,
-                "package/escape",
-                EntryType::Symlink,
-                0o777,
-                Some("sub/back/.."),
-                &[],
-            );
-            let ic = env.put_blob(&finish_tar_gz(tar_chain));
-            let err = env.bridge.ensure(&ic).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    CacacheError::Store(ref store_err)
-                        if matches!(**store_err, StoreError::UnsafeSymlink { .. })
-                ),
-                "expected Store(UnsafeSymlink) for chained symlink, got: {err}"
-            );
-            assert!(env.store.lookup(&ic).is_none());
-            assert!(staging_leftovers(&env.store).is_empty());
+        let bridge = env.bridge.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(bridge.ensure(&integrity));
+        });
 
-            let mut tar_dangling = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_dangling,
-                "package/dangling",
-                EntryType::Symlink,
-                0o777,
-                Some("does-not-exist.js"),
-                &[],
-            );
-            let id = env.put_blob(&finish_tar_gz(tar_dangling));
-            let err = env.bridge.ensure(&id).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    CacacheError::Store(ref store_err)
-                        if matches!(**store_err, StoreError::UnsafeSymlink { .. })
-                ),
-                "expected Store(UnsafeSymlink) for dangling symlink, got: {err}"
-            );
-            assert!(env.store.lookup(&id).is_none());
-            assert!(staging_leftovers(&env.store).is_empty());
-        }
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("ensure hung on FIFO at cache content path");
+        handle.join().unwrap();
 
-        // Escaping / absolute / Windows-prefixed hardlinks.
-        let bad_hardlinks = [
-            ("package/hard", "../../etc/passwd"),
-            ("package/hard", "package/../../etc/passwd"),
-            ("package/hard", "/etc/passwd"),
-            ("package/hard", "C:\\Windows\\win.ini"),
-            ("package/hard", "\\\\server\\share\\file"),
-            ("package/hard", "package/missing.js"),
-        ];
-        for (path, target) in bad_hardlinks {
-            let mut tar_buf = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_buf,
-                path,
-                EntryType::Link,
-                0o644,
-                Some(target),
-                &[],
-            );
-            let integrity = env.put_blob(&finish_tar_gz(tar_buf));
-            let err = env.bridge.ensure(&integrity).unwrap_err();
-            assert!(
-                matches!(err, CacacheError::UnsafeLink { .. }),
-                "expected UnsafeLink for hardlink `{path}` -> `{target}`, got: {err}"
-            );
-            assert!(env.store.lookup(&integrity).is_none());
-            assert!(staging_leftovers(&env.store).is_empty());
-        }
-
-        // Hardlink targeting a path through a symlink created earlier in the archive.
-        #[cfg(unix)]
-        {
-            let mut tar_hl_sym = Vec::new();
-            append_raw_tar_entry(
-                &mut tar_hl_sym,
-                "package/real/file.js",
-                EntryType::Regular,
-                0o644,
-                None,
-                b"hello",
-            );
-            append_raw_tar_entry(
-                &mut tar_hl_sym,
-                "package/linkdir",
-                EntryType::Symlink,
-                0o777,
-                Some("real"),
-                &[],
-            );
-            append_raw_tar_entry(
-                &mut tar_hl_sym,
-                "package/hard.js",
-                EntryType::Link,
-                0o644,
-                Some("package/linkdir/file.js"),
-                &[],
-            );
-            let ih = env.put_blob(&finish_tar_gz(tar_hl_sym));
-            let err = env.bridge.ensure(&ih).unwrap_err();
-            assert!(matches!(err, CacacheError::SymlinkInPath { .. }), "{err}");
-            assert!(env.store.lookup(&ih).is_none());
-            assert!(staging_leftovers(&env.store).is_empty());
-        }
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, CacacheError::ReadContent { .. }),
+            "expected ReadContent for FIFO content path, got: {err}"
+        );
+        assert!(env.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&env.store).is_empty());
     }
 
     #[test]
@@ -2334,31 +2091,42 @@ mod tests {
         assert!(report2.missing.is_empty());
     }
 
-    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, bool)> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TreeEntry {
+        File { bytes: Vec<u8>, executable: bool },
+        Dir,
+        Symlink { target: PathBuf },
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
         snapshot_tree_filtered(root, false)
     }
 
     fn snapshot_tree_filtered(
         root: &Path,
         skip_nested_node_modules: bool,
-    ) -> BTreeMap<PathBuf, (Vec<u8>, bool)> {
+    ) -> BTreeMap<PathBuf, TreeEntry> {
         fn walk(
             base: &Path,
             dir: &Path,
             skip_nested_node_modules: bool,
-            out: &mut BTreeMap<PathBuf, (Vec<u8>, bool)>,
+            out: &mut BTreeMap<PathBuf, TreeEntry>,
         ) {
             for entry in fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
                 let path = entry.path();
                 let ft = entry.file_type().unwrap();
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
                 if ft.is_dir() {
                     if skip_nested_node_modules && entry.file_name() == "node_modules" {
                         continue;
                     }
+                    out.insert(rel, TreeEntry::Dir);
                     walk(base, &path, skip_nested_node_modules, out);
+                } else if ft.is_symlink() {
+                    let target = fs::read_link(&path).unwrap();
+                    out.insert(rel, TreeEntry::Symlink { target });
                 } else if ft.is_file() {
-                    let rel = path.strip_prefix(base).unwrap().to_path_buf();
                     let bytes = fs::read(&path).unwrap();
                     #[cfg(unix)]
                     let executable = {
@@ -2367,7 +2135,12 @@ mod tests {
                     };
                     #[cfg(not(unix))]
                     let executable = false;
-                    out.insert(rel, (bytes, executable));
+                    out.insert(rel, TreeEntry::File { bytes, executable });
+                } else {
+                    panic!(
+                        "unexpected file type in tree snapshot at {}",
+                        path.display()
+                    );
                 }
             }
         }
@@ -2504,6 +2277,114 @@ mod tests {
         let bridged_tree = snapshot_tree(entry.path());
         let npm_tree = snapshot_tree(&npm_extracted);
         assert_eq!(bridged_tree, npm_tree);
+
+        // Also test a hand-built tarball containing harmless links (a relative symlink to a
+        // sibling file and a hardlink to a file in the same archive): both npm (pacote) and the
+        // bridge must omit the links and produce identical trees.
+        let mut links_tar = Vec::new();
+        append_raw_tar_entry(
+            &mut links_tar,
+            "package/package.json",
+            EntryType::Regular,
+            0o644,
+            None,
+            br#"{"name":"cacache-links-fixture","version":"1.0.0"}"#,
+        );
+        append_raw_tar_entry(
+            &mut links_tar,
+            "package/lib/index.js",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"module.exports = 42;\n",
+        );
+        append_raw_tar_entry(
+            &mut links_tar,
+            "package/lib/sym-sibling.js",
+            EntryType::Symlink,
+            0o777,
+            Some("index.js"),
+            &[],
+        );
+        append_raw_tar_entry(
+            &mut links_tar,
+            "package/lib/hard-copy.js",
+            EntryType::Link,
+            0o644,
+            Some("package/lib/index.js"),
+            &[],
+        );
+        let links_tgz_bytes = finish_tar_gz(links_tar);
+        let links_tgz_path = work.path().join("cacache-links-fixture-1.0.0.tgz");
+        fs::write(&links_tgz_path, &links_tgz_bytes).unwrap();
+        let links_digest: [u8; 64] = Sha512::digest(&links_tgz_bytes).into();
+        let links_integrity = Integrity::from_sha512_bytes(links_digest);
+
+        let add_links = Command::new("npm")
+            .args([
+                "cache",
+                "add",
+                links_tgz_path.to_str().unwrap(),
+                "--cache",
+                npm_cache.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            add_links.status.success(),
+            "npm cache add (links fixture) failed: {}",
+            String::from_utf8_lossy(&add_links.stderr)
+        );
+
+        let BridgeOutcome::Bridged(links_entry) = bridge.ensure(&links_integrity).unwrap() else {
+            panic!("expected Bridged for links fixture from real npm _cacache");
+        };
+
+        let npm_links_project = work.path().join("npm-project-links");
+        fs::create_dir_all(&npm_links_project).unwrap();
+        fs::write(
+            npm_links_project.join("package.json"),
+            r#"{"name":"consumer-links","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let install_links = Command::new("npm")
+            .args([
+                "install",
+                "--offline",
+                "--no-audit",
+                "--no-fund",
+                "--ignore-scripts",
+                "--cache",
+                npm_cache.to_str().unwrap(),
+                links_tgz_path.to_str().unwrap(),
+            ])
+            .current_dir(&npm_links_project)
+            .output()
+            .unwrap();
+        assert!(
+            install_links.status.success(),
+            "npm install (links fixture) failed: {}",
+            String::from_utf8_lossy(&install_links.stderr)
+        );
+
+        let npm_links_extracted = npm_links_project.join("node_modules/cacache-links-fixture");
+        assert!(npm_links_extracted.is_dir());
+
+        let bridged_links_tree = snapshot_tree(links_entry.path());
+        let npm_links_tree = snapshot_tree(&npm_links_extracted);
+        assert_eq!(bridged_links_tree, npm_links_tree);
+        assert!(!bridged_links_tree.contains_key(Path::new("lib/sym-sibling.js")));
+        assert!(!bridged_links_tree.contains_key(Path::new("lib/hard-copy.js")));
+        assert!(
+            bridged_links_tree
+                .values()
+                .all(|e| !matches!(e, TreeEntry::Symlink { .. }))
+        );
+        assert_eq!(
+            bridged_links_tree.get(Path::new("lib")),
+            Some(&TreeEntry::Dir)
+        );
+        assert_no_links_in_tree(links_entry.path());
     }
 
     #[test]

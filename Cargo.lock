@@ -290,6 +290,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "flate2",
+ "libc",
  "rayon",
  "serde_json",
  "sha2",
