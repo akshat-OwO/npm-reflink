@@ -1,1 +1,4 @@
 target/
+
+# verify-npm-reflink evidence
+.verify/
