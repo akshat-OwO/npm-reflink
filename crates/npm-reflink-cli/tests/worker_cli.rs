@@ -341,7 +341,8 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     worker.finish();
 }
 
-/// A pre-populated store the worker can only read still serves hits under the Store Lock.
+/// A pre-populated store the worker can only read or traverse still serves hits under the Store
+/// Lock.
 #[cfg(unix)]
 #[test]
 fn worker_serves_a_read_only_store() {
@@ -364,15 +365,21 @@ fn worker_serves_a_read_only_store() {
         set_mode(0o755);
         return;
     }
-    let mut worker = Worker::spawn(&store, &tmp.path().join("empty/_cacache"));
-    let dest = tmp.path().join("project/node_modules/readonly");
-    let resp = worker
-        .call(&json!({"id": 2, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}));
-    worker.finish();
     set_mode(0o755);
-    assert_eq!(resp["hit"], true, "{resp}");
-    assert_eq!(resp["source"], "store", "{resp}");
-    assert_eq!(fs::read(dest.join("index.js")).unwrap(), b"1\n");
+    // A read-only root, then a search-only root that cannot even be listed.
+    for (n, mode) in [0o555, 0o111].into_iter().enumerate() {
+        set_mode(mode);
+        let mut worker = Worker::spawn(&store, &tmp.path().join("empty/_cacache"));
+        let dest = tmp.path().join(format!("project{n}/node_modules/readonly"));
+        let resp = worker.call(
+            &json!({"id": 2, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}),
+        );
+        worker.finish();
+        set_mode(0o755);
+        assert_eq!(resp["hit"], true, "mode {mode:o}: {resp}");
+        assert_eq!(resp["source"], "store", "mode {mode:o}: {resp}");
+        assert_eq!(fs::read(dest.join("index.js")).unwrap(), b"1\n");
+    }
 }
 
 #[test]
