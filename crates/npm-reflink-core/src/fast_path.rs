@@ -441,6 +441,16 @@ pub fn run_fast_path(
             LockOutcome::Acquired(guard) => guard,
             LockOutcome::Fallback(res) => return Ok(res),
         };
+        if let Some(res) = revalidate_under_lock(
+            opts,
+            &plan,
+            &manifests,
+            &required_nm_roots,
+            &timings,
+            total_start,
+        ) {
+            return Ok(res);
+        }
         let mut publish_tx = PublishTransaction::new(materializer);
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
@@ -540,6 +550,17 @@ pub fn run_fast_path(
             LockOutcome::Acquired(guard) => guard,
             LockOutcome::Fallback(res) => return Ok(res),
         };
+        // `staging_guard` removes every staged tree if revalidation returns early.
+        if let Some(res) = revalidate_under_lock(
+            opts,
+            &plan,
+            &manifests,
+            &required_nm_roots,
+            &timings,
+            total_start,
+        ) {
+            return Ok(res);
+        }
         let mut publish_tx = PublishTransaction::new(materializer);
 
         // Phase 1a: Swap/displace workspace nested `node_modules`.
@@ -688,6 +709,48 @@ fn acquire_project_lock_or_fallback(
             path: root_nm_abs.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Repeats the pre-staging tree checks while holding the project lock.
+///
+/// Steps 2 and 3 run before staging, so an overlapping install can publish a tree (and run
+/// lifecycle scripts that generate files inside it) before this run takes the lock. Returns
+/// `Some` when this run must not touch the live trees: `noop` when an `install` now finds the tree
+/// up to date, otherwise a fallback before anything is replaced.
+fn revalidate_under_lock(
+    opts: &FastPathOptions,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    required_nm_roots: &BTreeSet<String>,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> Option<FastPathResult> {
+    let is_install = plan.command == InstallCommand::Install;
+    let reason = if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
+        None
+    } else if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
+    {
+        Some(EXISTING_TREE_REASON)
+    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+        Some(UNSAFE_COMMIT_REASON)
+    } else {
+        return None;
+    };
+    let elapsed = total_start.elapsed();
+    match reason {
+        Some(reason) => {
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
+            }
+            Some(FastPathResult::fallback(reason, elapsed))
+        }
+        None => {
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Noop, None, elapsed);
+            }
+            Some(FastPathResult::noop(elapsed))
+        }
     }
 }
 

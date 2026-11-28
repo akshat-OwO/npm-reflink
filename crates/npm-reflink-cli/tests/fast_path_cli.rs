@@ -2410,6 +2410,192 @@ fn install_on_existing_tree_with_extraneous_package_falls_back_preserving_build_
     }
 }
 
+/// Regression test: an `install` that sees an empty tree before staging must revalidate under the
+/// project lock. Here a second `install` publishes the tree and the dependency's install script
+/// writes `generated.js` while the first run is between staging and taking the lock. The first run
+/// must then leave the live tree alone (no-op or `existing-tree` fallback) and clean up its staging.
+#[test]
+fn install_revalidates_tree_published_while_staging() {
+    use std::{io, path::Path, sync::Mutex};
+
+    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Runs `before_lock` once, right before delegating `acquire_project_lock`.
+    struct BeforeLockMaterializer {
+        inner: Materializer,
+        before_lock: Mutex<Option<Hook>>,
+    }
+
+    impl PackageMaterializer for BeforeLockMaterializer {
+        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable)
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            self.inner.create_staging(target)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            let hook = self.before_lock.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.inner.acquire_project_lock(root_target)
+        }
+
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            preserve_dot_entries: bool,
+            touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            self.inner
+                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+        }
+
+        fn stage_remove(
+            &self,
+            target: &Path,
+            preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            self.inner.stage_remove(target, preserve_dot_entries)
+        }
+
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.commit_swap(handle)
+        }
+
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.rollback_swap(handle)
+        }
+
+        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+            self.inner.abort_staging(staging)
+        }
+
+        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+            self.inner.sweep_stale_siblings(target)
+        }
+    }
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+
+    let (builder_tgz, builder_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"builder-dep","version":"1.0.0","scripts":{"install":"node build.js"}}"#,
+            0o644,
+        ),
+        (
+            "index.js",
+            b"module.exports = require('./generated.js');\n",
+            0o644,
+        ),
+    ]);
+    write_cacache_blob(cache_dir.path(), &builder_int, &builder_tgz);
+
+    fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"revalidate-under-lock","version":"1.0.0","private":true,"dependencies":{"builder-dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "revalidate-under-lock",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "revalidate-under-lock",
+                "version": "1.0.0",
+                "dependencies": { "builder-dep": "1.0.0" }
+            },
+            "node_modules/builder-dep": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/builder-dep/-/builder-dep-1.0.0.tgz",
+                "integrity": builder_int.to_sri(),
+                "hasInstallScript": true
+            }
+        }
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let make_opts = || FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("install".to_owned()),
+        npm_argv: vec!["--no-audit".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        debug: false,
+    };
+
+    let generated = project.path().join("node_modules/builder-dep/generated.js");
+    let other_opts = make_opts();
+    let other_generated = generated.clone();
+    let first = BeforeLockMaterializer {
+        inner: Materializer::new(),
+        before_lock: Mutex::new(Some(Box::new(move || {
+            // The overlapping install sees the same empty tree, publishes it, and then its
+            // dependency install script writes build output.
+            let other = run_fast_path(&other_opts, &Materializer::new()).unwrap();
+            assert_eq!(other.status, FastPathStatus::Done);
+            fs::write(&other_generated, "module.exports = 'compiled-artifact';\n").unwrap();
+        }))),
+    };
+
+    let result = run_fast_path(&make_opts(), &first).unwrap();
+    assert!(
+        first.before_lock.lock().unwrap().is_none(),
+        "the overlapping install must have run before the first run took the lock"
+    );
+    assert_ne!(
+        result.status,
+        FastPathStatus::Done,
+        "the first run must not replace a tree published after its pre-staging checks"
+    );
+    if result.status == FastPathStatus::Fallback {
+        assert_eq!(result.reason.as_deref(), Some("existing-tree"));
+    } else {
+        assert_eq!(result.status, FastPathStatus::Noop);
+    }
+    assert_eq!(
+        fs::read_to_string(&generated).unwrap(),
+        "module.exports = 'compiled-artifact';\n",
+        "the first run must keep build output written by the overlapping install"
+    );
+
+    let leftovers: Vec<String> = fs::read_dir(project.path())
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().to_string_lossy().into_owned();
+            n.contains(".npm-reflink-").then_some(n)
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging or lock files: {leftovers:?}"
+    );
+}
+
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
 ///
 /// Run with:
