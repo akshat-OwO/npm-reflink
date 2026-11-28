@@ -1,5 +1,6 @@
-//! Core Package Store, lockfile model, and Script Policy primitives.
+//! Core Package Store, Cacache Bridge, lockfile model, and Script Policy primitives.
 
+pub mod cacache;
 pub mod lockfile;
 pub mod script_policy;
 pub mod store;
