@@ -16,10 +16,11 @@
 //!   lock file is missing and they cannot create it, for example a store root they can read but
 //!   not write. (`LockFileEx` cannot lock a directory, so other platforms use only the file.)
 //!
-//! A reader proceeds unguarded only when it can use neither target, or when the store root is
-//! missing and it cannot create one (so there is nothing to read and nowhere to publish). On
-//! filesystems without advisory locks, readers proceed unguarded and collection reports
-//! [`EvictLock::Unsupported`] so it never deletes without the lock.
+//! A reader that can use neither target fails with [`StoreError::Lock`] rather than reading
+//! unguarded; callers fall back to npm. A reader proceeds unguarded only when the store root is
+//! missing and it cannot create one (so there is nothing to read and nowhere to publish), or on
+//! filesystems without advisory locks, where collection reports [`EvictLock::Unsupported`] so it
+//! never deletes without the lock.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -93,10 +94,10 @@ impl Store {
             Ok(file) => file,
             Err(err) if is_unwritable(&err) => match File::open(&path) {
                 Ok(file) => file,
-                Err(err) if is_unwritable(&err) => match open_root_for_lock(self.root()) {
-                    Some(dir) => dir,
-                    None => return Ok(StoreReadGuard { file: None }),
-                },
+                // Fail closed: reading without either lock could race an eviction.
+                Err(err) if is_unwritable(&err) => {
+                    open_root_for_lock(self.root()).ok_or_else(|| lock_err(err))?
+                }
                 Err(source) => return Err(lock_err(source)),
             },
             Err(source) => return Err(lock_err(source)),
@@ -249,7 +250,8 @@ mod tests {
     }
 
     /// Readers that can only read the lock file, only traverse the root, or only list a root
-    /// without a lock file still exclude a collector that can write the store.
+    /// without a lock file still exclude a collector that can write the store. A reader that can
+    /// take neither lock fails instead of reading unguarded.
     #[cfg(unix)]
     #[test]
     fn readers_of_restricted_stores_still_exclude_the_evictor() {
@@ -287,6 +289,14 @@ mod tests {
         chmod(&store.lock_path(), 0o644);
         assert!(guard.is_locked());
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
+        drop(guard);
+
+        // A search-only root without a lock file: neither target opens, so the reader fails.
+        std::fs::remove_file(store.lock_path()).unwrap();
+        chmod(store.root(), 0o111);
+        let result = store.read_guard();
+        chmod(store.root(), 0o755);
+        assert!(result.is_err(), "{result:?}");
     }
 
     /// A store behind a parent the caller cannot search is an error, not an empty store.
