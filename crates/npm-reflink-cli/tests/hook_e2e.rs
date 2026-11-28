@@ -201,6 +201,17 @@ fn write_executable_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Returns `true` (and logs why) when the active npm lacks the lifecycle API, so the hook falls
+/// back for projects with root lifecycle scripts. `hook_falls_back_when_npm_lifecycle_api_is_missing`
+/// covers that path on every npm version.
+fn skip_without_npm_lifecycle_api(test: &str) -> bool {
+    if active_npm_has_lifecycle_api() {
+        return false;
+    }
+    eprintln!("skipping {test}: active npm lacks the lifecycle API, so the hook falls back");
+    true
+}
+
 fn assert_npm_available() -> bool {
     if npm_version().is_some() {
         return true;
@@ -253,6 +264,11 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
 #[test]
 fn hook_e2e_npm_ci_and_install_match_vanilla_npm_tree_and_run_root_scripts() {
     if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_e2e_npm_ci_and_install_match_vanilla_npm_tree_and_run_root_scripts",
+    ) {
         return;
     }
 
@@ -650,6 +666,9 @@ fn hook_opt_out_and_non_npm_processes_never_spawn_binary() {
 #[test]
 fn hook_recursion_guard_and_nested_subproject_postinstall() {
     if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_recursion_guard_and_nested_subproject_postinstall") {
         return;
     }
 
@@ -1319,6 +1338,9 @@ fn hook_root_lifecycle_env_matches_vanilla_npm_ci_omit_dev() {
     if !assert_npm_available() {
         return;
     }
+    if skip_without_npm_lifecycle_api("hook_root_lifecycle_env_matches_vanilla_npm_ci_omit_dev") {
+        return;
+    }
 
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
@@ -1494,6 +1516,9 @@ fn hook_root_lifecycle_env_matches_vanilla_npm_ci_omit_dev() {
 #[test]
 fn hook_root_preinstall_ordering_matches_vanilla_npm() {
     if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_root_preinstall_ordering_matches_vanilla_npm") {
         return;
     }
 
@@ -1836,4 +1861,106 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
     assert!(no_gyp_out.status.success());
     let no_gyp_json = parse_single_json_stdout(&no_gyp_out);
     assert_eq!(no_gyp_json["status"], "done");
+}
+
+/// On npm releases whose private lifecycle API differs (npm 10.0.0 ships
+/// `lib/utils/exit-handler.js`, not `lib/cli/exit-handler.js`), a project with root lifecycle
+/// scripts must fall back before the Fast-Path mutates `node_modules`, and vanilla npm must run the
+/// scripts. Simulated by copying the active npm and renaming `lib/cli/exit-handler.js` (npm's own
+/// `lib/cli/entry.js` is patched to the new name so the copy still runs).
+#[test]
+fn hook_falls_back_when_npm_lifecycle_api_is_missing() {
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(
+            !require_npm_parity(),
+            "could not resolve the active npm directory"
+        );
+        return;
+    };
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let npm_copy_root = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // An npm that already lacks the API (such as npm 10.0.0) is used as is.
+    let old_npm = if npm_dir.join("lib/cli/exit-handler.js").is_file() {
+        let copy = npm_copy_root.path().join("npm");
+        copy_dir_recursive(&npm_dir, &copy);
+        fs::rename(
+            copy.join("lib/cli/exit-handler.js"),
+            copy.join("lib/cli/exit-handler-legacy.js"),
+        )
+        .unwrap();
+        let entry = copy.join("lib/cli/entry.js");
+        let entry_src = fs::read_to_string(&entry).unwrap();
+        assert!(entry_src.contains("require('./exit-handler.js')"));
+        fs::write(
+            &entry,
+            entry_src.replace(
+                "require('./exit-handler.js')",
+                "require('./exit-handler-legacy.js')",
+            ),
+        )
+        .unwrap();
+        copy
+    } else {
+        npm_dir
+    };
+
+    let log = proj.path().join("scripts.log");
+    let log_str = log.to_string_lossy().replace('\\', "/");
+    let _reg = create_warm_fixture(
+        proj.path(),
+        cache.path(),
+        serde_json::json!({
+            "postinstall": format!(
+                "node -e \"require('node:fs').appendFileSync('{log_str}', 'postinstall:' + process.env.npm_command + '\\n')\""
+            )
+        }),
+    );
+
+    let npm_cmd = hooked_npm_cmd(
+        proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    );
+    let mut cmd = Command::new("node");
+    cmd.current_dir(proj.path());
+    for (key, val) in npm_cmd.get_envs() {
+        match val {
+            Some(val) => cmd.env(key, val),
+            None => cmd.env_remove(key),
+        };
+    }
+    let out = cmd
+        .arg(old_npm.join("bin/npm-cli.js"))
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "npm with a missing lifecycle API must still install:\nstdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("[npm-reflink] hook fallback: npm lifecycle API unavailable"),
+        "expected lifecycle API fallback before dispatch, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[npm-reflink] fast-path status="),
+        "Fast-Path must not run when the lifecycle API is missing: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "postinstall:ci\n");
+    assert!(proj.path().join("node_modules/alpha-pkg").is_dir());
 }

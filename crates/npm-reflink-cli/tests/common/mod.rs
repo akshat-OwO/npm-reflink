@@ -96,7 +96,7 @@ pub fn detect_active_npm_runtime() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
+pub fn copy_dir_recursive(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for entry in fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
@@ -106,8 +106,30 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             copy_dir_recursive(&entry.path(), &target);
         } else if ty.is_file() {
             fs::copy(entry.path(), target).unwrap();
+        } else if ty.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(entry.path()).unwrap(), target).unwrap();
         }
     }
+}
+
+/// npm-internal modules `hook.cjs` loads to run root lifecycle scripts (mirrors
+/// `NPM_LIFECYCLE_API_FILES`). npm 10.0.0, for example, ships `lib/utils/exit-handler.js` instead.
+pub const NPM_LIFECYCLE_API_FILES: [&str; 4] = [
+    "lib/cli/exit-handler.js",
+    "lib/npm.js",
+    "lib/utils/error-message.js",
+    "lib/utils/output-error.js",
+];
+
+/// Whether the active npm exposes the private lifecycle API `hook.cjs` needs to take over
+/// installs that run root lifecycle scripts.
+pub fn active_npm_has_lifecycle_api() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        NPM_LIFECYCLE_API_FILES
+            .iter()
+            .all(|rel| npm_dir.join(rel).is_file())
+    })
 }
 
 /// Copies the TypeScript fixture without root `overrides` (which send the pristine fixture to

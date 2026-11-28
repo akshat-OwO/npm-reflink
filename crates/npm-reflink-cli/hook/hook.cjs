@@ -181,6 +181,41 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
   return false;
 }
 
+// npm-internal modules the hook loads to run root lifecycle scripts the way npm does. Their paths
+// and APIs are private and moved between npm releases (npm 10.0.0 ships `lib/utils/exit-handler.js`
+// instead of `lib/cli/exit-handler.js`), so the hook only takes over when all of them exist.
+const NPM_LIFECYCLE_API_FILES = [
+  'lib/cli/exit-handler.js',
+  'lib/npm.js',
+  'lib/utils/error-message.js',
+  'lib/utils/output-error.js',
+];
+
+function hasNpmLifecycleApi(fs, path, npmDir) {
+  return NPM_LIFECYCLE_API_FILES.every((rel) => fs.existsSync(path.join(npmDir, rel)));
+}
+
+function loadNpmLifecycleApi(path, npmDir) {
+  const ExitHandler = require(path.join(npmDir, 'lib/cli/exit-handler.js'));
+  const Npm = require(path.join(npmDir, 'lib/npm.js'));
+  const { output } = require(require.resolve('proc-log', { paths: [npmDir] }));
+  const runScript = require(require.resolve('@npmcli/run-script', { paths: [npmDir] }));
+  const { getError } = require(path.join(npmDir, 'lib/utils/error-message.js'));
+  const { outputError } = require(path.join(npmDir, 'lib/utils/output-error.js'));
+  if (
+    typeof ExitHandler !== 'function' ||
+    typeof Npm !== 'function' ||
+    !output ||
+    typeof output.standard !== 'function' ||
+    typeof runScript !== 'function' ||
+    typeof getError !== 'function' ||
+    typeof outputError !== 'function'
+  ) {
+    throw new Error('unsupported npm lifecycle API');
+  }
+  return { ExitHandler, Npm, output, runScript, getError, outputError };
+}
+
 (function npmReflinkHook() {
   try {
     // 1. Explicit opt-out: zero requires, immediate return.
@@ -263,7 +298,21 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
     const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
 
-    // 6. Dispatch to `npm-reflink fast-path`.
+    // 6. Root lifecycle scripts run through npm's private lifecycle API after the Fast-Path. Check
+    //    it exists before the Fast-Path mutates `node_modules`, so older npm releases fall back.
+    const lifecycleEvents =
+      npmMajor !== null && npmMajor >= 12
+        ? POST_REIFY_ROOT_LIFECYCLE_EVENTS
+        : ROOT_LIFECYCLE_EVENTS;
+    if (
+      hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents) &&
+      !hasNpmLifecycleApi(fs, path, npmDir)
+    ) {
+      debugLog('fallback: npm lifecycle API unavailable for root scripts');
+      return;
+    }
+
+    // 7. Dispatch to `npm-reflink fast-path`.
     const debug = isDebugEnabled();
     const bin = resolveBinary(fs, path);
     const fpArgs = [
@@ -344,7 +393,7 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
       `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} npmMajor=${npmMajor}`,
     );
 
-    // 7. Short-circuit npm's main entrypoint. When root lifecycle scripts must run, load npm
+    // 8. Short-circuit npm's main entrypoint. When root lifecycle scripts must run, load npm
     //    itself (`new Npm()`, `await npm.load()`, `ExitHandler`) so scripts receive npm's exact
     //    `set-envs` environment, `NODE_ENV`, display/log rendering across npm 10/11/12, and
     //    loglevel handling. Otherwise write the summary line directly without npm JS startup.
@@ -352,19 +401,11 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
     const origLoad = Module._load;
     let intercepted = false;
 
-    const lifecycleEvents =
-      npmMajor !== null && npmMajor >= 12
-        ? POST_REIFY_ROOT_LIFECYCLE_EVENTS
-        : ROOT_LIFECYCLE_EVENTS;
+    const needsLifecycle = !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
 
-    const finishFastPath = async () => {
-      if (!ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents)) {
-        const ExitHandler = require(path.join(npmDir, 'lib/cli/exit-handler.js'));
-        const Npm = require(path.join(npmDir, 'lib/npm.js'));
-        const { output } = require(require.resolve('proc-log', { paths: [npmDir] }));
-        const runScript = require(require.resolve('@npmcli/run-script', { paths: [npmDir] }));
-        const { getError } = require(path.join(npmDir, 'lib/utils/error-message.js'));
-        const { outputError } = require(path.join(npmDir, 'lib/utils/output-error.js'));
+    const finishFastPath = async (api) => {
+      if (api) {
+        const { ExitHandler, Npm, output, runScript, getError, outputError } = api;
 
         const exitHandler = new ExitHandler({ process });
         const npm = new Npm();
@@ -427,7 +468,17 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
       if (isMain && !intercepted) {
         intercepted = true;
         Module._load = origLoad;
-        finishFastPath().catch((err) => {
+        let api = null;
+        if (needsLifecycle) {
+          try {
+            api = loadNpmLifecycleApi(path, npmDir);
+          } catch (err) {
+            // The tree is already published; let npm run normally so root scripts still run.
+            debugLog(`fallback: npm lifecycle API failed to load (${err && err.message})`);
+            return origLoad.apply(this, arguments);
+          }
+        }
+        finishFastPath(api).catch((err) => {
           debugLog(`root script failed: ${err && err.message}`);
           const code = err && typeof err.code === 'number' && err.code > 0 ? err.code : 1;
           process.exitCode = code;
