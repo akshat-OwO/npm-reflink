@@ -946,10 +946,10 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
             .is_file()
     );
 
-    // 4. Dependency with `hasInstallScript: true`:
-    //    - Without `--ignore-scripts`, `npm install` falls back BEFORE touching `node_modules`
-    //      so vanilla npm runs the dependency's install script.
-    //    - With `--ignore-scripts`, Fast-Path accelerates it directly.
+    // 4. Dependency with `hasInstallScript: true` (approved via `allowScripts` for npm 12+):
+    //    - Runs on the Fast-Path when the active npm exposes the lifecycle API, executing the
+    //      dependency's install script via npm's bundled `@npmcli/run-script`.
+    //    - With `--ignore-scripts`, Fast-Path accelerates it without running the script.
     let dep_proj = TempDir::new().unwrap();
     let (builder_tgz, builder_int) = build_tgz(&[
         (
@@ -1022,18 +1022,25 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
     .unwrap();
     assert!(
         dep_inst_out.status.success(),
-        "hasInstallScript fallback failed: {}",
+        "hasInstallScript install failed: {}",
         String::from_utf8_lossy(&dep_inst_out.stderr)
     );
     let dep_stderr = String::from_utf8_lossy(&dep_inst_out.stderr);
-    assert!(
-        dep_stderr.contains("reason=\"has-install-script\""),
-        "expected has-install-script fallback before materialization, got: {dep_stderr}"
-    );
+    if active_npm_has_lifecycle_api() {
+        assert!(
+            dep_stderr.contains("[npm-reflink] fast-path status=done"),
+            "expected Fast-Path done for approved dependency script, got: {dep_stderr}"
+        );
+    } else {
+        assert!(
+            dep_stderr.contains("reason=\"lifecycle-api-unavailable\""),
+            "expected lifecycle-api-unavailable fallback on npm without API, got: {dep_stderr}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(dep_proj.path().join("node_modules/builder-dep/built.txt")).unwrap(),
         "ok",
-        "vanilla npm must still run the dependency install script on fallback"
+        "dependency install script must execute and produce built.txt"
     );
 
     // With `--ignore-scripts`, Fast-Path accelerates the same project cleanly.
@@ -1727,7 +1734,8 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         "ready"
     );
 
-    // 2. Hooked `npm ci` falls back before materialization so vanilla npm runs workspace `prepare`.
+    // 2. Hooked `npm ci` runs workspace `prepare` on the Fast-Path when lifecycle API is present
+    //    (or falls back cleanly when the active npm lacks the lifecycle API).
     let h_out = hooked_npm_cmd(
         hooked_proj.path(),
         scratch.path(),
@@ -1741,18 +1749,25 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
     .unwrap();
     assert!(
         h_out.status.success(),
-        "hooked workspace npm ci fallback failed: {}",
+        "hooked workspace npm ci failed: {}",
         String::from_utf8_lossy(&h_out.stderr)
     );
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-    assert!(
-        h_stderr.contains("reason=\"workspace-install-script\""),
-        "expected workspace-install-script fallback, got: {h_stderr}"
-    );
+    if active_npm_has_lifecycle_api() {
+        assert!(
+            h_stderr.contains("[npm-reflink] fast-path status=done"),
+            "expected Fast-Path done for workspace prepare, got: {h_stderr}"
+        );
+    } else {
+        assert!(
+            h_stderr.contains("reason=\"lifecycle-api-unavailable\""),
+            "expected lifecycle-api-unavailable fallback, got: {h_stderr}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(hooked_proj.path().join("packages/pkg-a/prepared.txt")).unwrap(),
         "ready",
-        "fallback must let vanilla npm run workspace prepare script"
+        "hooked install must run workspace prepare script"
     );
 
     // 3. With `--ignore-scripts`, Fast-Path takes over without running workspace `prepare`.
@@ -1794,7 +1809,8 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
             .exists()
     );
 
-    // 4. Workspace with `binding.gyp` (and no explicit scripts) also falls back unless `gypfile: false`.
+    // 4. Workspace with `binding.gyp` (and no explicit scripts) schedules an implicit `install`
+    //    script unless `gypfile: false`.
     let gyp_proj = TempDir::new().unwrap();
     setup_ws_proj(gyp_proj.path());
     fs::write(
@@ -1818,21 +1834,21 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         cache.path(),
         scratch.path(),
         fake_rt,
-        &[
-            "--command",
-            "ci",
-            "--fallback-on-dep-scripts",
-            "--",
-            "--no-audit",
-        ],
+        &["--command", "ci", "--", "--no-audit"],
         false,
     );
     assert!(gyp_out.status.success());
     let gyp_json = parse_single_json_stdout(&gyp_out);
-    assert_eq!(gyp_json["status"], "fallback");
-    assert_eq!(gyp_json["reason"], "workspace-install-script");
+    assert_eq!(gyp_json["status"], "done");
+    assert_eq!(
+        gyp_json["scripts"],
+        serde_json::json!(["node_modules/@demo/pkg-a"])
+    );
+    assert_eq!(gyp_json["scriptPlan"][0]["event"], "install");
+    assert_eq!(gyp_json["scriptPlan"][0]["cwdRel"], "packages/pkg-a");
+    assert_eq!(gyp_json["scriptPlan"][0]["isWorkspace"], true);
 
-    // `gypfile: false` suppresses the implicit node-gyp rebuild so Fast-Path can proceed.
+    // `gypfile: false` suppresses the implicit node-gyp rebuild.
     fs::write(
         gyp_proj.path().join("packages/pkg-a/package.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1849,18 +1865,14 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         cache.path(),
         scratch.path(),
         fake_rt,
-        &[
-            "--command",
-            "ci",
-            "--fallback-on-dep-scripts",
-            "--",
-            "--no-audit",
-        ],
+        &["--command", "ci", "--", "--no-audit"],
         false,
     );
     assert!(no_gyp_out.status.success());
     let no_gyp_json = parse_single_json_stdout(&no_gyp_out);
     assert_eq!(no_gyp_json["status"], "done");
+    assert_eq!(no_gyp_json["scripts"], serde_json::json!([]));
+    assert!(no_gyp_json.get("scriptPlan").is_none());
 }
 
 /// On npm releases whose private lifecycle API differs (npm 10.0.0 ships

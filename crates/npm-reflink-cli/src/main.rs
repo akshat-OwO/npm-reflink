@@ -101,12 +101,8 @@ struct FastPathArgs {
     #[arg(long)]
     command: Option<String>,
 
-    /// Fall back before touching `node_modules` if any dependency has `hasInstallScript: true`.
-    #[arg(long)]
-    fallback_on_dep_scripts: bool,
-
-    /// Fall back before touching `node_modules` if the root manifest has an install lifecycle
-    /// script and scripts are enabled (the caller cannot run root scripts).
+    /// Fall back before touching `node_modules` if npm lacks the private lifecycle API and any
+    /// root, dependency, or workspace lifecycle script would run.
     #[arg(long)]
     fallback_on_root_scripts: bool,
 
@@ -230,7 +226,6 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         runtime: resolved.runtime,
         store_dir: None,
         cacache_dir: None,
-        fallback_on_dep_scripts: args.fallback_on_dep_scripts,
         fallback_on_root_scripts: args.fallback_on_root_scripts,
         debug,
     };

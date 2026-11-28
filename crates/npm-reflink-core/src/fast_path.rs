@@ -52,15 +52,6 @@ pub const EXISTING_TREE_REASON: &str = "existing-tree";
 /// cannot be staged safely).
 pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
 
-/// Reason string returned when `--fallback-on-dep-scripts` is set and at least one planned
-/// dependency declares `hasInstallScript: true` (while `ignore-scripts` is false).
-pub const HAS_INSTALL_SCRIPT_REASON: &str = "has-install-script";
-
-/// Reason string returned when `--fallback-on-dep-scripts` is set and at least one linked
-/// workspace in the plan declares an install lifecycle script or `binding.gyp` (while
-/// `ignore-scripts` is false).
-pub const WORKSPACE_INSTALL_SCRIPT_REASON: &str = "workspace-install-script";
-
 /// Reason string returned on npm 12+ when an enabled root `preinstall` script must run before
 /// reify so Fast-Path hands off to vanilla `npm` without mutating `node_modules`.
 pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
@@ -426,12 +417,9 @@ pub struct FastPathOptions {
     pub store_dir: Option<PathBuf>,
     /// Explicit `_cacache` directory override (defaults to npm's configured `cache` + `_cacache`).
     pub cacache_dir: Option<PathBuf>,
-    /// Fall back before modifying `node_modules` when any planned dependency has
-    /// `hasInstallScript: true` (and `ignore-scripts` is false).
-    pub fallback_on_dep_scripts: bool,
-    /// Fall back before modifying `node_modules` when the root manifest declares an install
-    /// lifecycle script or `binding.gyp` (and `ignore-scripts` is false), because the caller
-    /// cannot run root lifecycle scripts after the Fast-Path.
+    /// Fall back before modifying `node_modules` when the caller lacks npm's private lifecycle API
+    /// and any root, dependency, or workspace lifecycle script (or npm 12+ unreviewed script
+    /// warning) would run while `ignore-scripts` is false.
     pub fallback_on_root_scripts: bool,
     /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
     pub debug: bool,
@@ -596,20 +584,6 @@ pub fn run_fast_path(
                 return Ok(emit_fallback(&reason, &timings));
             }
         }
-    }
-
-    // 1e. Temporary caller opt-in to fall back on dependency/workspace scripts (removed once
-    //     `hook.cjs` executes `scriptPlan` directly).
-    if opts.fallback_on_dep_scripts && !plan.ignore_scripts && plan.nodes.iter().any(|n| n.mutable)
-    {
-        return Ok(emit_fallback(HAS_INSTALL_SCRIPT_REASON, &timings));
-    }
-
-    if opts.fallback_on_dep_scripts
-        && !plan.ignore_scripts
-        && has_workspace_lifecycle_scripts(&opts.cwd, &plan, &manifests)
-    {
-        return Ok(emit_fallback(WORKSPACE_INSTALL_SCRIPT_REASON, &timings));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
@@ -1388,30 +1362,6 @@ fn assemble_rebuild_ordered_scripts(
     }
 
     (scripts, script_plan)
-}
-
-fn node_has_workspace_lifecycle_scripts(
-    cwd: &Path,
-    node: &PlannedNode,
-    manifests: &crate::lockfile::ProjectManifests<'_>,
-) -> bool {
-    let PlannedNodeKind::Link { link_target } = &node.kind else {
-        return false;
-    };
-    manifests
-        .workspaces
-        .get(link_target)
-        .is_some_and(|m| m.has_install_lifecycle_script(&cwd.join(link_target)))
-}
-
-fn has_workspace_lifecycle_scripts(
-    cwd: &Path,
-    plan: &Plan,
-    manifests: &crate::lockfile::ProjectManifests<'_>,
-) -> bool {
-    plan.nodes
-        .iter()
-        .any(|node| node_has_workspace_lifecycle_scripts(cwd, node, manifests))
 }
 
 enum LockOutcome {
