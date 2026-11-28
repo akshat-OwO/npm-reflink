@@ -100,6 +100,8 @@ cmd_launch() {
   fi
   local bin="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release/npm-reflink"
   [ -x "$bin" ] || die "no binary at ${bin}"
+  # The hook records the canonical binary path; resolve symlinks (macOS /tmp) to match it.
+  bin="$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")"
 
   if [ -z "$run" ]; then
     run="$(mktemp -d "${TMPDIR:-/tmp}/npm-reflink-verify.XXXXXX")"
