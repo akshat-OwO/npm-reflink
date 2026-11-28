@@ -57,13 +57,16 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Tests that compare against real npm use the runner's bundled npm,
-      # the oldest major we support (10).
-      - name: Run tests
-        run: cargo test --workspace
+      # Tests that compare against real npm run once per end of the supported
+      # range (npm 10 and the newest npm) instead of whatever the runner bundles.
+      # The full 10/11/latest E2E matrix is issue #11.
+      - name: Run tests with npm 10
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/npm-10" npm@10
+          export PATH="$RUNNER_TEMP/npm-10/bin:$PATH"
+          npm --version
+          cargo test --workspace
 
-      # Re-run them against the newest npm, so both ends of the supported
-      # range stay covered. The full 10/11/latest E2E matrix is issue #11.
       - name: Run tests with npm@latest
         run: |
           npm install --global --prefix "$RUNNER_TEMP/npm-latest" npm@latest
