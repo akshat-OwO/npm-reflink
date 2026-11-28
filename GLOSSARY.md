@@ -1,0 +1,42 @@
+# npm-store
+
+A Rust-powered global package store that accelerates local `npm` installs and deduplicates `node_modules` disk usage across git worktrees and repositories without replacing `npm` or changing developer commands.
+
+## Language
+
+**Package Store**:
+The machine-wide, content-addressable directory of unpacked npm packages indexed by package integrity hash.
+_Avoid_: global cache, cache dir, L2 store, unpacked cache
+
+**Materialization**:
+Populating a project's `node_modules` tree from the Package Store using copy-on-write clones or hardlinks.
+_Avoid_: hydration, unpacking, extraction, linking
+
+**Fast-Path Install**:
+Materializing `node_modules` directly from `package-lock.json` before npm's Arborist loads, when the lockfile and manifest are in sync.
+_Avoid_: bypass, direct install, Tier 1
+
+**Extract Hook**:
+Intercepting npm's `pacote.extract` step inside a full Arborist run so packages are materialized from or ingested into the Package Store.
+_Avoid_: Tier 2, monkey-patch, pacote wrapper
+
+**Ingestion**:
+Adding a newly unpacked package into the Package Store so future installs and worktrees reuse it.
+_Avoid_: capture, backfill, caching
+
+**Cacache Bridge**:
+Populating the Package Store offline by unpacking compressed tarballs already present in npm's `_cacache`.
+_Avoid_: npm cache reader
+
+**Store Entry**:
+An immutable unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash.
+_Avoid_: cached package, store folder, package blob
+
+**Hidden Lockfile**:
+The `node_modules/.package-lock.json` manifest npm writes and reads to determine the installed tree state without walking every directory.
+_Avoid_: dot-lockfile, internal lockfile
+
+**Script Policy**:
+The effective rule set—derived from the active npm major version, `package.json` `allowScripts`, and CLI flags—that determines which dependency lifecycle scripts are permitted to run.
+_Avoid_: allowlist, script config, trust rules
+
