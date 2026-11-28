@@ -291,6 +291,9 @@ struct ConfigLayer {
     engine_strict: Option<ConfigValue<bool>>,
     strict_allow_scripts: Option<ConfigValue<bool>>,
     allow_scripts: Option<ConfigValue<Vec<String>>>,
+    json: Option<ConfigValue<bool>>,
+    loglevel: Option<ConfigValue<String>>,
+    script_shell: Option<ConfigValue<Option<String>>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     cache: Option<String>,
@@ -594,6 +597,12 @@ pub struct Plan {
     pub lockfile_version: u32,
     /// Effective `ignore-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
     pub ignore_scripts: bool,
+    /// Effective npm `loglevel` after merging CLI, env, `.npmrc`, and defaults.
+    #[serde(default = "default_loglevel")]
+    pub loglevel: String,
+    /// Effective npm `script-shell` override, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_shell: Option<String>,
     /// Effective omitted dependency classes after merging `omit`, `include`, `production`, etc.
     pub omit: BTreeSet<OmitType>,
     /// Target runtime platform used for evaluation.
@@ -601,6 +610,10 @@ pub struct Plan {
     /// Every node to materialize or symlink, deterministically ordered by `(depth, path)` so
     /// parent packages always precede nested `node_modules`.
     pub nodes: Vec<PlannedNode>,
+}
+
+fn default_loglevel() -> String {
+    "notice".to_owned()
 }
 
 /// A single package directory or workspace symlink to place during Fast-Path Install.
@@ -1327,6 +1340,8 @@ fn evaluate_inner(
         command: cmd,
         lockfile_version,
         ignore_scripts: effective.ignore_scripts,
+        loglevel: effective.loglevel,
+        script_shell: effective.script_shell,
         omit: effective.omit,
         platform: platform.clone(),
         nodes,
@@ -1372,7 +1387,14 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
 
         // Exact short flags allowed by the safe allowlist (`definitions/index.js#L44-L47`).
         match arg {
-            "-s" | "--silent" | "-q" | "--quiet" => continue,
+            "-s" | "--silent" => {
+                layer.loglevel = Some(ConfigValue::Valid("silent".to_owned()));
+                continue;
+            }
+            "-q" | "--quiet" => {
+                layer.loglevel = Some(ConfigValue::Valid("warn".to_owned()));
+                continue;
+            }
             _ => {}
         }
 
@@ -1457,6 +1479,7 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
                         detail: format!("expected one of: {}", VALID_LOGLEVELS.join(", ")),
                     });
                 }
+                layer.loglevel = Some(ConfigValue::Valid(val.to_owned()));
             }
             "--omit" => {
                 let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
@@ -1568,6 +1591,8 @@ struct EffectiveConfig {
     cpu: Option<String>,
     libc: Option<String>,
     ignore_scripts: bool,
+    loglevel: String,
+    script_shell: Option<String>,
     registry: String,
     scoped_registries: BTreeMap<String, String>,
 }
@@ -1795,6 +1820,22 @@ fn flatten_config(
         });
     }
 
+    if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "json".to_owned(),
+            value: "true".to_owned(),
+            detail: "`json=true` requires npm's JSON reporter".to_owned(),
+        });
+    }
+
+    let loglevel = resolve_value(
+        &layers,
+        "loglevel",
+        |l| l.loglevel.as_ref(),
+        default_loglevel(),
+    )?;
+    let script_shell = resolve_value(&layers, "script-shell", |l| l.script_shell.as_ref(), None)?;
+
     // 3. Omit / include / production / only / also / dev / optional
     // (`definitions.js#L23-L56`, `buildOmitList`).
     let default_omit = if config.node_env_production {
@@ -1856,6 +1897,8 @@ fn flatten_config(
         cpu,
         libc,
         ignore_scripts,
+        loglevel,
+        script_shell,
         registry,
         scoped_registries,
     })
@@ -2330,6 +2373,20 @@ fn apply_config_entry(
         }
         "allow-scripts" => {
             layer.allow_scripts = Some(parse_string_list_value(&value, env));
+        }
+        "json" => {
+            layer.json = Some(parse_bool_value(&value, env));
+        }
+        "loglevel" => {
+            layer.loglevel = Some(parse_enum_value(
+                &value,
+                env,
+                |s| VALID_LOGLEVELS.contains(&s).then(|| s.to_owned()),
+                "expected one of: silent, error, warn, notice, http, info, verbose, silly",
+            ));
+        }
+        "script-shell" => {
+            layer.script_shell = Some(parse_nullable_string_value(&value, env));
         }
         "registry" => {
             if let Some(url) = parse_non_empty_string(&value, env) {

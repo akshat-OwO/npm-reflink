@@ -84,6 +84,10 @@ struct FastPathArgs {
     #[arg(long)]
     command: Option<String>,
 
+    /// Fall back before touching `node_modules` if any dependency has `hasInstallScript: true`.
+    #[arg(long)]
+    fallback_on_dep_scripts: bool,
+
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -179,6 +183,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         runtime: resolved.runtime,
         store_dir: None,
         cacache_dir: None,
+        fallback_on_dep_scripts: args.fallback_on_dep_scripts,
         debug,
     };
 

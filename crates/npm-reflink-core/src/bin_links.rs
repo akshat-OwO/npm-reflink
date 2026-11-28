@@ -536,6 +536,8 @@ mod tests {
             command: InstallCommand::Ci,
             lockfile_version: 3,
             ignore_scripts: false,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
