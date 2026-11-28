@@ -827,7 +827,8 @@ impl Materializer {
     /// - Once any file on the pair has cloned, other errors are file-specific (for example a
     ///   Btrfs `nodatacow` file returns `EINVAL` next to files that clone fine).
     /// - Before that, a fresh probe file in the destination directory settles it. The first
-    ///   file may itself be the odd one out, so its errno alone is not proof.
+    ///   file may itself be the odd one out, so its errno alone is not proof. An inconclusive
+    ///   probe (I/O error) counts as file-specific and caches nothing.
     #[cfg(target_os = "linux")]
     fn reflink_failure_is_device_wide(
         &self,
@@ -848,17 +849,20 @@ impl Materializer {
         if proven_supported {
             return false;
         }
-        // Only a same-device pair can reflink, so probing within the destination directory
-        // tests the same filesystem. Any probe error is treated as "cannot clone".
-        let Some(dst_dir) = dst_path.parent() else {
-            return true;
-        };
         if state.pair.src_dev != state.pair.dst_dev {
             return true;
         }
-        !self
-            .probe(dst_dir, dst_dir)
-            .is_ok_and(|caps| caps.clone_supported)
+        // Only a same-device pair can reflink, so probing within the destination directory
+        // tests the same filesystem. A probe that cannot complete (for example, a umask that
+        // makes its scratch file unreadable) proves nothing: copy just this file and keep
+        // trying reflinks, so nothing is cached from an inconclusive result.
+        let Some(dst_dir) = dst_path.parent() else {
+            return false;
+        };
+        match self.probe(dst_dir, dst_dir) {
+            Ok(caps) => !caps.clone_supported,
+            Err(_) => false,
+        }
     }
 
     fn resolve_walk_backend(&self, dst: &Path, state: &WalkState) -> Result<Backend, FsError> {
