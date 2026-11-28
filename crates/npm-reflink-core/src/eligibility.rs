@@ -230,6 +230,32 @@ enum LocationMode {
     Project,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowSourceMode {
+    All,
+    None,
+    Root,
+}
+
+impl AllowSourceMode {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "none" => Some(Self::None),
+            "root" => Some(Self::Root),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::None => "none",
+            Self::Root => "root",
+        }
+    }
+}
+
 /// Precedence layer from which a config key originated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigSource {
@@ -291,6 +317,13 @@ struct ConfigLayer {
     engine_strict: Option<ConfigValue<bool>>,
     strict_allow_scripts: Option<ConfigValue<bool>>,
     allow_scripts: Option<ConfigValue<Vec<String>>>,
+    dangerously_allow_all_scripts: Option<ConfigValue<bool>>,
+    allow_scripts_pending: Option<ConfigValue<bool>>,
+    allow_scripts_pin: Option<ConfigValue<bool>>,
+    allow_git: Option<ConfigValue<AllowSourceMode>>,
+    allow_remote: Option<ConfigValue<AllowSourceMode>>,
+    allow_directory: Option<ConfigValue<AllowSourceMode>>,
+    allow_file: Option<ConfigValue<AllowSourceMode>>,
     json: Option<ConfigValue<bool>>,
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
@@ -1798,7 +1831,7 @@ fn flatten_config(
         |l| l.strict_allow_scripts.as_ref(),
         false,
     )?;
-    if strict_allow_scripts && !ignore_scripts {
+    if strict_allow_scripts {
         return Err(IneligibleReason::UnsupportedConfigOption {
             key: "strict-allow-scripts".to_owned(),
             value: "true".to_owned(),
@@ -1812,12 +1845,70 @@ fn flatten_config(
         |l| l.allow_scripts.as_ref(),
         Vec::new(),
     )?;
-    if !allow_scripts.is_empty() && !ignore_scripts {
+    if !allow_scripts.is_empty() {
         return Err(IneligibleReason::UnsupportedConfigOption {
             key: "allow-scripts".to_owned(),
             value: allow_scripts.join(","),
             detail: "`allow-scripts` config requires npm script policy handling".to_owned(),
         });
+    }
+
+    if resolve_bool(
+        &layers,
+        "dangerously-allow-all-scripts",
+        |l| l.dangerously_allow_all_scripts.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "dangerously-allow-all-scripts".to_owned(),
+            value: "true".to_owned(),
+            detail: "`dangerously-allow-all-scripts` requires npm script policy handling"
+                .to_owned(),
+        });
+    }
+
+    if resolve_bool(
+        &layers,
+        "allow-scripts-pending",
+        |l| l.allow_scripts_pending.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-scripts-pending".to_owned(),
+            value: "true".to_owned(),
+            detail: "`allow-scripts-pending` requires npm script policy handling".to_owned(),
+        });
+    }
+
+    if let Some(pin) = resolve_optional_value(&layers, "allow-scripts-pin", |l| {
+        l.allow_scripts_pin.as_ref()
+    })? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-scripts-pin".to_owned(),
+            value: pin.to_string(),
+            detail: "`allow-scripts-pin` requires npm script policy handling".to_owned(),
+        });
+    }
+
+    for (key, getter) in [
+        (
+            "allow-git",
+            (|l: &ConfigLayer| l.allow_git.as_ref())
+                as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
+        ),
+        ("allow-remote", |l: &ConfigLayer| l.allow_remote.as_ref()),
+        ("allow-directory", |l: &ConfigLayer| {
+            l.allow_directory.as_ref()
+        }),
+        ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
+    ] {
+        if let Some(mode) = resolve_optional_value(&layers, key, getter)? {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: key.to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("`{key}` requires npm's dependency source policy checks"),
+            });
+        }
     }
 
     if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
@@ -1939,6 +2030,20 @@ fn resolve_value<T: Clone>(
     for (source, layer) in layers {
         if let Some(val) = get(layer) {
             current = unwrap_config_value(key, *source, val)?;
+        }
+    }
+    Ok(current)
+}
+
+fn resolve_optional_value<T: Clone>(
+    layers: &[(ConfigSource, &ConfigLayer)],
+    key: &str,
+    get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<T>>,
+) -> Result<Option<T>, IneligibleReason> {
+    let mut current = None;
+    for (source, layer) in layers {
+        if let Some(val) = get(layer) {
+            current = Some(unwrap_config_value(key, *source, val)?);
         }
     }
     Ok(current)
@@ -2373,6 +2478,47 @@ fn apply_config_entry(
         }
         "allow-scripts" => {
             layer.allow_scripts = Some(parse_string_list_value(&value, env));
+        }
+        "dangerously-allow-all-scripts" => {
+            layer.dangerously_allow_all_scripts = Some(parse_bool_value(&value, env));
+        }
+        "allow-scripts-pending" => {
+            layer.allow_scripts_pending = Some(parse_bool_value(&value, env));
+        }
+        "allow-scripts-pin" => {
+            layer.allow_scripts_pin = Some(parse_bool_value(&value, env));
+        }
+        "allow-git" => {
+            layer.allow_git = Some(parse_enum_value(
+                &value,
+                env,
+                AllowSourceMode::parse,
+                "expected one of: all, none, root",
+            ));
+        }
+        "allow-remote" => {
+            layer.allow_remote = Some(parse_enum_value(
+                &value,
+                env,
+                AllowSourceMode::parse,
+                "expected one of: all, none, root",
+            ));
+        }
+        "allow-directory" => {
+            layer.allow_directory = Some(parse_enum_value(
+                &value,
+                env,
+                AllowSourceMode::parse,
+                "expected one of: all, none, root",
+            ));
+        }
+        "allow-file" => {
+            layer.allow_file = Some(parse_enum_value(
+                &value,
+                env,
+                AllowSourceMode::parse,
+                "expected one of: all, none, root",
+            ));
         }
         "json" => {
             layer.json = Some(parse_bool_value(&value, env));
