@@ -697,7 +697,9 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
         assert_eq!(noop_after_json["added"], 0);
     }
 
-    // 7. Fast-Path `ci` without `--ignore-scripts` reports ordered `hasInstallScript` paths.
+    // 7. Fast-Path `ci` without `--ignore-scripts` applies the Script Policy for the active npm
+    //    major: npm < 12 schedules `dprint`, `esbuild`, (and `fsevents` on macOS) to run; npm 12+
+    //    skips them by default and reports them in `unreviewedScripts`.
     let scripts_out = run_fast_path_cli(
         dir_b.path(),
         store_dir.path(),
@@ -724,17 +726,40 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(scripts.contains(&"node_modules/dprint"), "{scripts:?}");
-    assert!(scripts.contains(&"node_modules/esbuild"), "{scripts:?}");
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            scripts,
-            vec![
-                "node_modules/dprint",
-                "node_modules/esbuild",
-                "node_modules/fsevents"
-            ]
+    if npm_major >= 12 {
+        assert!(
+            scripts.is_empty(),
+            "npm 12+ must skip unapproved dep scripts by default, got: {scripts:?}"
         );
+        let unreviewed: Vec<&str> = scripts_json["unreviewedScripts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["location"].as_str().unwrap())
+            .collect();
+        assert!(
+            unreviewed.contains(&"node_modules/dprint"),
+            "{unreviewed:?}"
+        );
+        assert!(
+            unreviewed.contains(&"node_modules/esbuild"),
+            "{unreviewed:?}"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                unreviewed,
+                vec![
+                    "node_modules/dprint",
+                    "node_modules/esbuild",
+                    "node_modules/fsevents"
+                ]
+            );
+        }
+    } else {
+        // `fsevents@2.3.2` sets `hasInstallScript: true` in lockfile metadata, but its unpacked
+        // tarball ships prebuilt `fsevents.node` with no install script and no `binding.gyp`, so
+        // only `dprint` and `esbuild` have lifecycle scripts to execute.
+        assert_eq!(scripts, vec!["node_modules/dprint", "node_modules/esbuild"]);
     }
 }
 
@@ -1307,7 +1332,6 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_dep_scripts: false,
         fallback_on_root_scripts: false,
         debug: false,
     };
@@ -1636,7 +1660,6 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_dep_scripts: false,
         fallback_on_root_scripts: false,
         debug: false,
     };
@@ -1999,7 +2022,6 @@ fn install_revalidates_tree_published_while_staging() {
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_dep_scripts: false,
         fallback_on_root_scripts: false,
         debug: false,
     };
@@ -2157,7 +2179,6 @@ fn bench_typescript_fast_path() {
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_dep_scripts: false,
         fallback_on_root_scripts: false,
         debug: false,
     };

@@ -6,7 +6,7 @@ pub mod eligibility;
 pub mod fast_path;
 pub mod hidden_lockfile;
 pub mod lockfile;
-pub mod script_policy;
+pub mod policy;
 pub mod store;
 
 #[cfg(test)]

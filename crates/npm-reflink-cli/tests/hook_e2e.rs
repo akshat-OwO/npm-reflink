@@ -946,10 +946,10 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
             .is_file()
     );
 
-    // 4. Dependency with `hasInstallScript: true`:
-    //    - Without `--ignore-scripts`, `npm install` falls back BEFORE touching `node_modules`
-    //      so vanilla npm runs the dependency's install script.
-    //    - With `--ignore-scripts`, Fast-Path accelerates it directly.
+    // 4. Dependency with `hasInstallScript: true` (approved via `allowScripts` for npm 12+):
+    //    - Runs on the Fast-Path when the active npm exposes the lifecycle API, executing the
+    //      dependency's install script via npm's bundled `@npmcli/run-script`.
+    //    - With `--ignore-scripts`, Fast-Path accelerates it without running the script.
     let dep_proj = TempDir::new().unwrap();
     let (builder_tgz, builder_int) = build_tgz(&[
         (
@@ -1022,18 +1022,25 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
     .unwrap();
     assert!(
         dep_inst_out.status.success(),
-        "hasInstallScript fallback failed: {}",
+        "hasInstallScript install failed: {}",
         String::from_utf8_lossy(&dep_inst_out.stderr)
     );
     let dep_stderr = String::from_utf8_lossy(&dep_inst_out.stderr);
-    assert!(
-        dep_stderr.contains("reason=\"has-install-script\""),
-        "expected has-install-script fallback before materialization, got: {dep_stderr}"
-    );
+    if active_npm_has_lifecycle_api() {
+        assert!(
+            dep_stderr.contains("[npm-reflink] fast-path status=done"),
+            "expected Fast-Path done for approved dependency script, got: {dep_stderr}"
+        );
+    } else {
+        assert!(
+            dep_stderr.contains("reason=\"lifecycle-api-unavailable\""),
+            "expected lifecycle-api-unavailable fallback on npm without API, got: {dep_stderr}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(dep_proj.path().join("node_modules/builder-dep/built.txt")).unwrap(),
         "ok",
-        "vanilla npm must still run the dependency install script on fallback"
+        "dependency install script must execute and produce built.txt"
     );
 
     // With `--ignore-scripts`, Fast-Path accelerates the same project cleanly.
@@ -1727,7 +1734,8 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         "ready"
     );
 
-    // 2. Hooked `npm ci` falls back before materialization so vanilla npm runs workspace `prepare`.
+    // 2. Hooked `npm ci` runs workspace `prepare` on the Fast-Path when lifecycle API is present
+    //    (or falls back cleanly when the active npm lacks the lifecycle API).
     let h_out = hooked_npm_cmd(
         hooked_proj.path(),
         scratch.path(),
@@ -1741,18 +1749,25 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
     .unwrap();
     assert!(
         h_out.status.success(),
-        "hooked workspace npm ci fallback failed: {}",
+        "hooked workspace npm ci failed: {}",
         String::from_utf8_lossy(&h_out.stderr)
     );
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-    assert!(
-        h_stderr.contains("reason=\"workspace-install-script\""),
-        "expected workspace-install-script fallback, got: {h_stderr}"
-    );
+    if active_npm_has_lifecycle_api() {
+        assert!(
+            h_stderr.contains("[npm-reflink] fast-path status=done"),
+            "expected Fast-Path done for workspace prepare, got: {h_stderr}"
+        );
+    } else {
+        assert!(
+            h_stderr.contains("reason=\"lifecycle-api-unavailable\""),
+            "expected lifecycle-api-unavailable fallback, got: {h_stderr}"
+        );
+    }
     assert_eq!(
         fs::read_to_string(hooked_proj.path().join("packages/pkg-a/prepared.txt")).unwrap(),
         "ready",
-        "fallback must let vanilla npm run workspace prepare script"
+        "hooked install must run workspace prepare script"
     );
 
     // 3. With `--ignore-scripts`, Fast-Path takes over without running workspace `prepare`.
@@ -1794,7 +1809,8 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
             .exists()
     );
 
-    // 4. Workspace with `binding.gyp` (and no explicit scripts) also falls back unless `gypfile: false`.
+    // 4. Workspace with `binding.gyp` (and no explicit scripts) schedules an implicit `install`
+    //    script unless `gypfile: false`.
     let gyp_proj = TempDir::new().unwrap();
     setup_ws_proj(gyp_proj.path());
     fs::write(
@@ -1818,21 +1834,21 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         cache.path(),
         scratch.path(),
         fake_rt,
-        &[
-            "--command",
-            "ci",
-            "--fallback-on-dep-scripts",
-            "--",
-            "--no-audit",
-        ],
+        &["--command", "ci", "--", "--no-audit"],
         false,
     );
     assert!(gyp_out.status.success());
     let gyp_json = parse_single_json_stdout(&gyp_out);
-    assert_eq!(gyp_json["status"], "fallback");
-    assert_eq!(gyp_json["reason"], "workspace-install-script");
+    assert_eq!(gyp_json["status"], "done");
+    assert_eq!(
+        gyp_json["scripts"],
+        serde_json::json!(["node_modules/@demo/pkg-a"])
+    );
+    assert_eq!(gyp_json["scriptPlan"][0]["event"], "install");
+    assert_eq!(gyp_json["scriptPlan"][0]["cwdRel"], "packages/pkg-a");
+    assert_eq!(gyp_json["scriptPlan"][0]["isWorkspace"], true);
 
-    // `gypfile: false` suppresses the implicit node-gyp rebuild so Fast-Path can proceed.
+    // `gypfile: false` suppresses the implicit node-gyp rebuild.
     fs::write(
         gyp_proj.path().join("packages/pkg-a/package.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1849,18 +1865,14 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
         cache.path(),
         scratch.path(),
         fake_rt,
-        &[
-            "--command",
-            "ci",
-            "--fallback-on-dep-scripts",
-            "--",
-            "--no-audit",
-        ],
+        &["--command", "ci", "--", "--no-audit"],
         false,
     );
     assert!(no_gyp_out.status.success());
     let no_gyp_json = parse_single_json_stdout(&no_gyp_out);
     assert_eq!(no_gyp_json["status"], "done");
+    assert_eq!(no_gyp_json["scripts"], serde_json::json!([]));
+    assert!(no_gyp_json.get("scriptPlan").is_none());
 }
 
 /// On npm releases whose private lifecycle API differs (npm 10.0.0 ships
@@ -1982,4 +1994,1847 @@ fn hook_falls_back_when_npm_lifecycle_api_is_missing() {
         "--ignore-scripts must not run root scripts"
     );
     assert!(proj.path().join("node_modules/alpha-pkg").is_dir());
+}
+
+#[test]
+fn hook_missing_lifecycle_api_falls_back_on_dep_scripts_and_accelerates_ignore_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(
+            !require_npm_parity(),
+            "could not resolve the active npm directory"
+        );
+        return;
+    };
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let npm_copy_root = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let old_npm = if npm_dir.join("lib/cli/exit-handler.js").is_file() {
+        let copy = npm_copy_root.path().join("npm");
+        copy_dir_recursive(&npm_dir, &copy);
+        fs::rename(
+            copy.join("lib/cli/exit-handler.js"),
+            copy.join("lib/cli/exit-handler-legacy.js"),
+        )
+        .unwrap();
+        let entry = copy.join("lib/cli/entry.js");
+        let entry_src = fs::read_to_string(&entry).unwrap();
+        fs::write(
+            &entry,
+            entry_src.replace(
+                "require('./exit-handler.js')",
+                "require('./exit-handler-legacy.js')",
+            ),
+        )
+        .unwrap();
+        copy
+    } else {
+        npm_dir
+    };
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep-script-only","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('ran.txt','yes')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/dep-script-only/-/dep-script-only-1.0.0.tgz".to_owned(),
+        dep_tgz,
+    );
+    let reg = LocalTarballRegistry::start(routes);
+
+    fs::write(
+        proj.path().join(".npmrc"),
+        format!("registry={}/\n", reg.url("")),
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "dep-only-legacy-api",
+            "version": "1.0.0",
+            "dependencies": { "dep-script-only": "^1.0.0" },
+            "allowScripts": { "dep-script-only": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "dep-only-legacy-api",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dep-only-legacy-api",
+                    "version": "1.0.0",
+                    "dependencies": { "dep-script-only": "^1.0.0" }
+                },
+                "node_modules/dep-script-only": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/dep-script-only/-/dep-script-only-1.0.0.tgz"),
+                    "integrity": dep_int.to_sri(),
+                    "hasInstallScript": true,
+                    "license": "MIT"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_old_npm = |args: &[&str]| {
+        let npm_cmd = hooked_npm_cmd(
+            proj.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        );
+        let mut cmd = Command::new("node");
+        cmd.current_dir(proj.path());
+        for (key, val) in npm_cmd.get_envs() {
+            match val {
+                Some(val) => cmd.env(key, val),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = cmd
+            .arg(old_npm.join("bin/npm-cli.js"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "old npm failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // 1. Dependency script enabled without lifecycle API -> falls back before materializing.
+    let stderr = run_old_npm(&["ci", "--no-audit", "--no-fund"]);
+    assert!(
+        stderr.contains("reason=\"lifecycle-api-unavailable\""),
+        "expected lifecycle-api-unavailable fallback, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[npm-reflink] fast-path status=done"),
+        "Fast-Path must not publish when dep scripts cannot run: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(proj.path().join("node_modules/dep-script-only/ran.txt")).unwrap(),
+        "yes"
+    );
+
+    // 2. With `--ignore-scripts`, Fast-Path accelerates even without the lifecycle API.
+    fs::remove_dir_all(proj.path().join("node_modules")).unwrap();
+    let stderr = run_old_npm(&["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+    assert!(
+        stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done with --ignore-scripts: {stderr}"
+    );
+    assert!(
+        !proj
+            .path()
+            .join("node_modules/dep-script-only/ran.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn hook_script_policy_npm12_default_skip_approved_denied_and_ignore_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_script_policy_npm12_default_skip_approved_denied_and_ignore_scripts",
+    ) {
+        return;
+    }
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (alpha_tgz, alpha_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"alpha-builder","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('built.txt','alpha-1.0.0')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'alpha';\n", 0o644),
+    ]);
+    let (beta_tgz, beta_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"beta-builder","version":"2.1.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('built.txt','beta-2.1.0')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'beta';\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &alpha_int, &alpha_tgz);
+    write_cacache_blob(cache.path(), &beta_int, &beta_tgz);
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/alpha-builder/-/alpha-builder-1.0.0.tgz".to_owned(),
+        alpha_tgz,
+    );
+    routes.insert(
+        "/beta-builder/-/beta-builder-2.1.0.tgz".to_owned(),
+        beta_tgz,
+    );
+    let reg = LocalTarballRegistry::start(routes);
+
+    let write_proj = |dir: &Path, allow_scripts: Option<serde_json::Value>, extra_rc: &str| {
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n{extra_rc}", reg.url("")),
+        )
+        .unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "policy-fixture",
+            "version": "1.0.0",
+            "dependencies": {
+                "alpha-builder": "^1.0.0",
+                "beta-builder": "^2.1.0"
+            }
+        });
+        if let Some(allow) = allow_scripts {
+            pkg["allowScripts"] = allow;
+        }
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&pkg).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "policy-fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "policy-fixture",
+                        "version": "1.0.0",
+                        "dependencies": {
+                            "alpha-builder": "^1.0.0",
+                            "beta-builder": "^2.1.0"
+                        }
+                    },
+                    "node_modules/alpha-builder": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/alpha-builder/-/alpha-builder-1.0.0.tgz"),
+                        "integrity": alpha_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    },
+                    "node_modules/beta-builder": {
+                        "version": "2.1.0",
+                        "resolved": reg.url("/beta-builder/-/beta-builder-2.1.0.tgz"),
+                        "integrity": beta_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let read_effects = |dir: &Path| {
+        (
+            fs::read_to_string(dir.join("node_modules/alpha-builder/built.txt")).ok(),
+            fs::read_to_string(dir.join("node_modules/beta-builder/built.txt")).ok(),
+        )
+    };
+
+    // Case 1: Default (no allowScripts).
+    let v1 = TempDir::new().unwrap();
+    let h1 = TempDir::new().unwrap();
+    write_proj(v1.path(), None, "");
+    write_proj(h1.path(), None, "");
+    let v1_out = isolated_npm_cmd(v1.path(), scratch.path(), cache.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(v1_out.status.success());
+    let h1_out = hooked_npm_cmd(
+        h1.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        h1_out.status.success(),
+        "hooked default ci failed: {}",
+        String::from_utf8_lossy(&h1_out.stderr)
+    );
+    let h1_stderr = String::from_utf8_lossy(&h1_out.stderr);
+    assert!(
+        h1_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done, got: {h1_stderr}"
+    );
+    assert_eq!(
+        read_effects(h1.path()),
+        read_effects(v1.path()),
+        "default script effects must match vanilla npm {npm_major}"
+    );
+    if npm_major >= 12 {
+        assert_eq!(read_effects(h1.path()), (None, None));
+        let v1_stderr = String::from_utf8_lossy(&v1_out.stderr);
+        for needle in [
+            "2 packages had install scripts blocked because they are not covered by allowScripts:",
+            "alpha-builder@1.0.0 (postinstall:",
+            "beta-builder@2.1.0 (postinstall:",
+            "Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.",
+        ] {
+            assert!(
+                v1_stderr.contains(needle),
+                "vanilla npm 12 stderr missing {needle:?}: {v1_stderr}"
+            );
+            assert!(
+                h1_stderr.contains(needle),
+                "hooked npm 12 stderr missing {needle:?}: {h1_stderr}"
+            );
+        }
+    } else {
+        assert_eq!(
+            read_effects(h1.path()),
+            (
+                Some("alpha-1.0.0".to_owned()),
+                Some("beta-2.1.0".to_owned())
+            )
+        );
+    }
+
+    // Case 2: Approved via disjunction (`alpha-builder@0.9.0 || 1.0.0`: true) + explicit deny (`beta-builder@2.1.0`: false).
+    let v2 = TempDir::new().unwrap();
+    let h2 = TempDir::new().unwrap();
+    let allow = serde_json::json!({
+        "alpha-builder@0.9.0 || 1.0.0": true,
+        "beta-builder@2.1.0": false
+    });
+    write_proj(v2.path(), Some(allow.clone()), "");
+    write_proj(h2.path(), Some(allow), "");
+    let v2_out = isolated_npm_cmd(v2.path(), scratch.path(), cache.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(v2_out.status.success());
+    let h2_out = hooked_npm_cmd(
+        h2.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(h2_out.status.success());
+    let h2_stderr = String::from_utf8_lossy(&h2_out.stderr);
+    assert!(h2_stderr.contains("[npm-reflink] fast-path status=done"));
+    assert_eq!(
+        read_effects(h2.path()),
+        read_effects(v2.path()),
+        "approved/denied script effects must match vanilla npm {npm_major}"
+    );
+    if npm_major >= 11 {
+        assert_eq!(
+            read_effects(h2.path()),
+            (Some("alpha-1.0.0".to_owned()), None)
+        );
+        assert!(
+            !h2_stderr.contains("install-scripts"),
+            "explicitly denied dep must not emit unreviewed warning: {h2_stderr}"
+        );
+    }
+
+    // Case 3: `--dangerously-allow-all-scripts` runs both on npm 11/12 with no warning.
+    if npm_major >= 11 {
+        let v3 = TempDir::new().unwrap();
+        let h3 = TempDir::new().unwrap();
+        write_proj(v3.path(), None, "");
+        write_proj(h3.path(), None, "");
+        let v3_out = isolated_npm_cmd(v3.path(), scratch.path(), cache.path())
+            .args([
+                "ci",
+                "--dangerously-allow-all-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .output()
+            .unwrap();
+        assert!(v3_out.status.success());
+        let h3_out = hooked_npm_cmd(
+            h3.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args([
+            "ci",
+            "--dangerously-allow-all-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+        assert!(h3_out.status.success());
+        let h3_stderr = String::from_utf8_lossy(&h3_out.stderr);
+        assert!(h3_stderr.contains("[npm-reflink] fast-path status=done"));
+        assert!(!h3_stderr.contains("install-scripts"));
+        assert_eq!(
+            read_effects(h3.path()),
+            read_effects(v3.path()),
+            "--dangerously-allow-all-scripts must match vanilla npm {npm_major}"
+        );
+        assert_eq!(
+            read_effects(h3.path()),
+            (
+                Some("alpha-1.0.0".to_owned()),
+                Some("beta-2.1.0".to_owned())
+            )
+        );
+    }
+
+    // Case 4: `.npmrc` `allow-scripts` approves a single dep on npm 12+.
+    if npm_major >= 12 {
+        let v4 = TempDir::new().unwrap();
+        let h4 = TempDir::new().unwrap();
+        write_proj(v4.path(), None, "allow-scripts = alpha-builder\n");
+        write_proj(h4.path(), None, "allow-scripts = alpha-builder\n");
+        let v4_out = isolated_npm_cmd(v4.path(), scratch.path(), cache.path())
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(v4_out.status.success());
+        let h4_out = hooked_npm_cmd(
+            h4.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(h4_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&h4_out.stderr).contains("[npm-reflink] fast-path status=done")
+        );
+        assert_eq!(read_effects(h4.path()), read_effects(v4.path()));
+        assert_eq!(
+            read_effects(h4.path()),
+            (Some("alpha-1.0.0".to_owned()), None)
+        );
+    }
+
+    // Case 5: `--ignore-scripts` skips everything on all majors with no warning.
+    let v5 = TempDir::new().unwrap();
+    let h5 = TempDir::new().unwrap();
+    write_proj(v5.path(), None, "");
+    write_proj(h5.path(), None, "");
+    let v5_out = isolated_npm_cmd(v5.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(v5_out.status.success());
+    let h5_out = hooked_npm_cmd(
+        h5.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(h5_out.status.success());
+    let h5_stderr = String::from_utf8_lossy(&h5_out.stderr);
+    assert!(h5_stderr.contains("[npm-reflink] fast-path status=done"));
+    assert!(!h5_stderr.contains("install-scripts"));
+    assert_eq!(read_effects(h5.path()), read_effects(v5.path()));
+    assert_eq!(read_effects(h5.path()), (None, None));
+}
+
+#[test]
+fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_script_policy_strict_mode_fallback_and_covered_fast_path",
+    ) {
+        return;
+    }
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"strict-dep","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('built.txt','strict-ok')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/strict-dep/-/strict-dep-1.0.0.tgz".to_owned(), dep_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let write_proj = |dir: &Path, allow_scripts: Option<serde_json::Value>| {
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "strict-fixture",
+            "version": "1.0.0",
+            "dependencies": { "strict-dep": "^1.0.0" }
+        });
+        if let Some(allow) = allow_scripts {
+            pkg["allowScripts"] = allow;
+        }
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&pkg).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "strict-fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "strict-fixture",
+                        "version": "1.0.0",
+                        "dependencies": { "strict-dep": "^1.0.0" }
+                    },
+                    "node_modules/strict-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/strict-dep/-/strict-dep-1.0.0.tgz"),
+                        "integrity": dep_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    // 1. Unreviewed dep under `--strict-allow-scripts`: falls back before mutating `node_modules`.
+    let v_strict = TempDir::new().unwrap();
+    let h_strict = TempDir::new().unwrap();
+    write_proj(v_strict.path(), None);
+    write_proj(h_strict.path(), None);
+
+    let v_out = isolated_npm_cmd(v_strict.path(), scratch.path(), cache.path())
+        .args(["ci", "--strict-allow-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_out = hooked_npm_cmd(
+        h_strict.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--strict-allow-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+
+    assert_eq!(
+        h_out.status.code(),
+        v_out.status.code(),
+        "strict mode exit code must match vanilla npm {npm_major}"
+    );
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    assert!(
+        h_stderr.contains("[npm-reflink] fast-path status=fallback"),
+        "expected Fast-Path fallback under --strict-allow-scripts, got: {h_stderr}"
+    );
+    if npm_major >= 11 {
+        assert!(!h_out.status.success());
+        assert!(
+            h_stderr.contains("reason=\"strict-allow-scripts\""),
+            "expected strict-allow-scripts fallback reason, got: {h_stderr}"
+        );
+        assert!(
+            h_stderr.contains("ESTRICTALLOWSCRIPTS"),
+            "expected vanilla npm ESTRICTALLOWSCRIPTS error on stderr, got: {h_stderr}"
+        );
+        assert!(
+            !h_strict.path().join("node_modules/strict-dep").exists(),
+            "fallback must not materialize node_modules before strict preflight fails"
+        );
+    }
+
+    // 2. Covered dep under `--strict-allow-scripts` runs on the Fast-Path on npm 11/12.
+    if npm_major >= 11 {
+        let h_cov = TempDir::new().unwrap();
+        write_proj(
+            h_cov.path(),
+            Some(serde_json::json!({ "strict-dep": true })),
+        );
+        let cov_out = hooked_npm_cmd(
+            h_cov.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--strict-allow-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(
+            cov_out.status.success(),
+            "covered strict-allow-scripts failed: {}",
+            String::from_utf8_lossy(&cov_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&cov_out.stderr)
+                .contains("[npm-reflink] fast-path status=done")
+        );
+        assert_eq!(
+            fs::read_to_string(h_cov.path().join("node_modules/strict-dep/built.txt")).unwrap(),
+            "strict-ok"
+        );
+
+        // 3. `--strict-allow-scripts --ignore-scripts` succeeds on Fast-Path without running scripts.
+        let h_ign = TempDir::new().unwrap();
+        write_proj(h_ign.path(), None);
+        let ign_out = hooked_npm_cmd(
+            h_ign.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args([
+            "ci",
+            "--strict-allow-scripts",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+        assert!(ign_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&ign_out.stderr)
+                .contains("[npm-reflink] fast-path status=done")
+        );
+        assert!(
+            !h_ign
+                .path()
+                .join("node_modules/strict-dep/built.txt")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero",
+    ) {
+        return;
+    }
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // Part A: Failing optional dep (with a `.bin` executable and an exclusively-optional child dep)
+    // alongside a required dep. Both vanilla npm and Fast-Path must exit 0, keep `good-dep`, and
+    // delete `optional-bad`, `optional-child`, `.bin/opt-tool`, and their Hidden Lockfile entries.
+    let (good_tgz, good_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"good-dep","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('ok.txt','good')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'good';\n", 0o644),
+    ]);
+    let (opt_bad_tgz, opt_bad_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"optional-bad","version":"1.0.0","license":"MIT","bin":{"opt-tool":"cli.js"},"dependencies":{"optional-child":"^1.0.0"},"scripts":{"install":"node -e \"process.exit(1)\"","postinstall":"node -e \"require('node:fs').writeFileSync('should-not-run.txt','bad')\""}}"#,
+            0o644,
+        ),
+        ("cli.js", b"#!/usr/bin/env node\nconsole.log('opt');\n", 0o755),
+    ]);
+    let (opt_child_tgz, opt_child_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"optional-child","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'child';\n", 0o644),
+    ]);
+    let (req_bad_tgz, req_bad_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"required-bad","version":"1.0.0","license":"MIT","scripts":{"install":"node -e \"process.exit(37)\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'bad';\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &good_int, &good_tgz);
+    write_cacache_blob(cache.path(), &opt_bad_int, &opt_bad_tgz);
+    write_cacache_blob(cache.path(), &opt_child_int, &opt_child_tgz);
+    write_cacache_blob(cache.path(), &req_bad_int, &req_bad_tgz);
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/good-dep/-/good-dep-1.0.0.tgz".to_owned(), good_tgz);
+    routes.insert(
+        "/optional-bad/-/optional-bad-1.0.0.tgz".to_owned(),
+        opt_bad_tgz,
+    );
+    routes.insert(
+        "/optional-child/-/optional-child-1.0.0.tgz".to_owned(),
+        opt_child_tgz,
+    );
+    routes.insert(
+        "/required-bad/-/required-bad-1.0.0.tgz".to_owned(),
+        req_bad_tgz,
+    );
+    let reg = LocalTarballRegistry::start(routes);
+
+    let setup_opt_proj = |dir: &Path| {
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "opt-fail-fixture",
+                "version": "1.0.0",
+                "dependencies": { "good-dep": "^1.0.0" },
+                "optionalDependencies": { "optional-bad": "^1.0.0" },
+                "allowScripts": { "good-dep": true, "optional-bad": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "opt-fail-fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "opt-fail-fixture",
+                        "version": "1.0.0",
+                        "dependencies": { "good-dep": "^1.0.0" },
+                        "optionalDependencies": { "optional-bad": "^1.0.0" }
+                    },
+                    "node_modules/good-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/good-dep/-/good-dep-1.0.0.tgz"),
+                        "integrity": good_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    },
+                    "node_modules/optional-bad": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/optional-bad/-/optional-bad-1.0.0.tgz"),
+                        "integrity": opt_bad_int.to_sri(),
+                        "hasInstallScript": true,
+                        "optional": true,
+                        "license": "MIT",
+                        "bin": { "opt-tool": "cli.js" },
+                        "dependencies": { "optional-child": "^1.0.0" }
+                    },
+                    "node_modules/optional-child": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/optional-child/-/optional-child-1.0.0.tgz"),
+                        "integrity": opt_child_int.to_sri(),
+                        "optional": true,
+                        "license": "MIT"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let v_opt = TempDir::new().unwrap();
+    let h_opt = TempDir::new().unwrap();
+    setup_opt_proj(v_opt.path());
+    setup_opt_proj(h_opt.path());
+
+    let v_out = isolated_npm_cmd(v_opt.path(), scratch.path(), cache.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla optional failure should exit 0: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    let h_out = hooked_npm_cmd(
+        h_opt.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        h_out.status.success(),
+        "hooked optional failure must exit 0: {}",
+        String::from_utf8_lossy(&h_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&h_out.stderr).contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done: {}",
+        String::from_utf8_lossy(&h_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(h_opt.path().join("node_modules/good-dep/ok.txt")).unwrap(),
+        "good"
+    );
+    assert!(!h_opt.path().join("node_modules/optional-bad").exists());
+    assert!(!h_opt.path().join("node_modules/optional-child").exists());
+    assert!(!h_opt.path().join("node_modules/.bin/opt-tool").exists());
+
+    // Exact tree parity (including `.package-lock.json` keys) with vanilla npm!
+    let v_tree = snapshot_tree(&v_opt.path().join("node_modules"));
+    let h_tree = snapshot_tree(&h_opt.path().join("node_modules"));
+    assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+
+    // Part B: Failing required dep exits non-zero with exact exit code and no summary line.
+    let v_req = TempDir::new().unwrap();
+    let h_req = TempDir::new().unwrap();
+    for dir in [v_req.path(), h_req.path()] {
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "req-fail-fixture",
+                "version": "1.0.0",
+                "dependencies": { "required-bad": "^1.0.0" },
+                "allowScripts": { "required-bad": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "req-fail-fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "req-fail-fixture",
+                        "version": "1.0.0",
+                        "dependencies": { "required-bad": "^1.0.0" }
+                    },
+                    "node_modules/required-bad": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/required-bad/-/required-bad-1.0.0.tgz"),
+                        "integrity": req_bad_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let v_req_out = isolated_npm_cmd(v_req.path(), scratch.path(), cache.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_req_out = hooked_npm_cmd(
+        h_req.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_eq!(v_req_out.status.code(), Some(37));
+    assert_eq!(h_req_out.status.code(), Some(37));
+    assert!(
+        String::from_utf8_lossy(&h_req_out.stderr).contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done before the failing script: {}",
+        String::from_utf8_lossy(&h_req_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&h_req_out.stdout).contains("added "),
+        "failing required dep must not print summary line"
+    );
+
+    // npm runs dependency builds inside reify's rollback sequence, so a failed build leaves no
+    // Hidden Lockfile behind and a retry runs the script again. The hooked project must end in
+    // the same state as vanilla npm, and a retried bare `npm install` must fail the same way.
+    let assert_same_state = |step: &str| {
+        let v_nm = v_req.path().join("node_modules");
+        let h_nm = h_req.path().join("node_modules");
+        assert_eq!(
+            v_nm.exists(),
+            h_nm.exists(),
+            "{step}: node_modules existence differs from vanilla npm"
+        );
+        assert!(
+            !h_nm.join(".package-lock.json").exists(),
+            "{step}: a failed build must not leave a Hidden Lockfile"
+        );
+        if v_nm.exists() {
+            assert_eq!(
+                snapshot_tree(&v_nm),
+                snapshot_tree(&h_nm),
+                "{step}: node_modules differs from vanilla npm"
+            );
+        }
+    };
+    assert_same_state("after failed ci");
+
+    // Plant a user dot-entry, which `install` preserves across its rollback.
+    for dir in [v_req.path(), h_req.path()] {
+        fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
+        fs::write(dir.join("node_modules/.cache/keep"), "x").unwrap();
+    }
+    let v_retry = isolated_npm_cmd(v_req.path(), scratch.path(), cache.path())
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_retry = hooked_npm_cmd(
+        h_req.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_eq!(v_retry.status.code(), Some(37));
+    assert_eq!(
+        h_retry.status.code(),
+        Some(37),
+        "hooked retry must rerun the failing script like vanilla npm: {}",
+        String::from_utf8_lossy(&h_retry.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&h_retry.stderr).contains("status=noop"),
+        "a retry after a failed build must not be a no-op: {}",
+        String::from_utf8_lossy(&h_retry.stderr)
+    );
+    assert_same_state("after failed install retry");
+    assert_eq!(
+        fs::read_to_string(h_req.path().join("node_modules/.cache/keep")).unwrap(),
+        "x",
+        "install rollback must keep user dot-entries"
+    );
+}
+
+/// A bin whose target is generated by a dependency's `preinstall` (or a workspace's `prepare`)
+/// does not exist when the tree is first materialized. npm links bins after the `preinstall`
+/// phase (and after workspace `prepare`) with `top: false`, so later lifecycle phases can run it.
+/// The Fast-Path must link them at the same points.
+#[test]
+#[cfg(unix)]
+fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare",
+    ) {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let gen_pkg = serde_json::json!({
+        "name": "gen-bin",
+        "version": "1.0.0",
+        "license": "MIT",
+        "bin": { "gen-tool": "gen.js" },
+        "scripts": {
+            "preinstall": "node make.js",
+            "postinstall": "gen-tool > used.txt"
+        }
+    });
+    let (gen_tgz, gen_int) = build_tgz(&[
+        (
+            "package.json",
+            serde_json::to_string(&gen_pkg).unwrap().as_bytes(),
+            0o644,
+        ),
+        (
+            "make.js",
+            b"require('node:fs').writeFileSync('gen.js', \"#!/usr/bin/env node\\nconsole.log('gen')\\n\");\n",
+            0o644,
+        ),
+    ]);
+    write_cacache_blob(cache.path(), &gen_int, &gen_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/gen-bin/-/gen-bin-1.0.0.tgz".to_owned(), gen_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let setup = |dir: &Path| {
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        fs::create_dir_all(dir.join("packages/ws")).unwrap();
+        fs::write(
+            dir.join("packages/ws/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "ws",
+                "version": "1.0.0",
+                "bin": { "ws-tool": "ws.js" },
+                "scripts": { "prepare": "node make.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/ws/make.js"),
+            "require('node:fs').writeFileSync('ws.js', \"#!/usr/bin/env node\\nconsole.log('ws')\\n\");\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "gen-bin-fixture",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "gen-bin": "^1.0.0" },
+                "allowScripts": { "gen-bin": true },
+                "scripts": { "postinstall": "gen-tool > root-gen.txt && ws-tool > root-ws.txt" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "gen-bin-fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "gen-bin-fixture",
+                        "version": "1.0.0",
+                        "workspaces": ["packages/*"],
+                        "dependencies": { "gen-bin": "^1.0.0" }
+                    },
+                    "node_modules/gen-bin": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/gen-bin/-/gen-bin-1.0.0.tgz"),
+                        "integrity": gen_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT",
+                        "bin": { "gen-tool": "gen.js" }
+                    },
+                    "node_modules/ws": { "resolved": "packages/ws", "link": true },
+                    "packages/ws": {
+                        "name": "ws",
+                        "version": "1.0.0",
+                        "bin": { "ws-tool": "ws.js" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let v_proj = TempDir::new().unwrap();
+    let h_proj = TempDir::new().unwrap();
+    setup(v_proj.path());
+    setup(h_proj.path());
+
+    let v_out = isolated_npm_cmd(v_proj.path(), scratch.path(), cache.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla npm ci failed: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    let h_out = hooked_npm_cmd(
+        h_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    assert!(h_out.status.success(), "hooked npm ci failed: {h_stderr}");
+    assert!(
+        h_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done: {h_stderr}"
+    );
+
+    for rel in [
+        "node_modules/gen-bin/used.txt",
+        "root-gen.txt",
+        "root-ws.txt",
+    ] {
+        assert_eq!(
+            fs::read_to_string(h_proj.path().join(rel)).ok(),
+            fs::read_to_string(v_proj.path().join(rel)).ok(),
+            "{rel} differs from vanilla npm"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(h_proj.path().join("root-ws.txt")).unwrap(),
+        "ws\n"
+    );
+    for bin in ["gen-tool", "ws-tool"] {
+        let rel = format!("node_modules/.bin/{bin}");
+        assert_eq!(
+            fs::read_link(h_proj.path().join(&rel)).ok(),
+            fs::read_link(v_proj.path().join(&rel)).ok(),
+            "{rel} link differs from vanilla npm"
+        );
+    }
+}
+
+#[test]
+fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api(
+        "hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scripts",
+    ) {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let log_cmd = |tag: &str| {
+        format!(
+            "node -e \"require('node:fs').appendFileSync(process.env.ORDER_LOG, '{tag}:' + process.env.npm_lifecycle_event + '\\n'); console.log('FG_MARKER:{tag}');\""
+        )
+    };
+
+    // `dep_a` vs `dep-b` tests `en_locale_cmp` (`_` sorts before `-` in `en` collation!),
+    // `nested-c` tests depth-1 before depth-2 ordering, `gyp-dep` tests implicit `binding.gyp`
+    // (invoking `node-gyp` from `node_modules/.bin` provided by `fake-husky`), `fake-husky` tests
+    // `.bin` availability during root `prepare`, and `@demo/ws-a` tests workspace link
+    // `preinstall`/`prepare`/`install`/`postinstall` running after regular deps.
+    let dep_a_pkg = serde_json::json!({
+        "name": "dep_a",
+        "version": "1.0.0",
+        "license": "MIT",
+        "dependencies": { "nested-c": "^1.0.0" },
+        "scripts": {
+            "preinstall": log_cmd("dep_a"),
+            "install": log_cmd("dep_a"),
+            "postinstall": log_cmd("dep_a")
+        }
+    });
+    let dep_b_pkg = serde_json::json!({
+        "name": "dep-b",
+        "version": "1.0.0",
+        "license": "MIT",
+        "scripts": {
+            "preinstall": log_cmd("dep-b"),
+            "install": log_cmd("dep-b"),
+            "postinstall": log_cmd("dep-b")
+        }
+    });
+    let nested_c_pkg = serde_json::json!({
+        "name": "nested-c",
+        "version": "1.0.0",
+        "license": "MIT",
+        "scripts": {
+            "postinstall": log_cmd("nested-c")
+        }
+    });
+    let gyp_dep_pkg = serde_json::json!({
+        "name": "gyp-dep",
+        "version": "1.0.0",
+        "license": "MIT"
+    });
+    let husky_pkg = serde_json::json!({
+        "name": "fake-husky",
+        "version": "1.0.0",
+        "license": "MIT",
+        "bin": {
+            "fake-husky": "bin.js",
+            "node-gyp": "fake-node-gyp.js"
+        }
+    });
+
+    let (dep_a_tgz, dep_a_int) = build_tgz(&[(
+        "package.json",
+        serde_json::to_string(&dep_a_pkg).unwrap().as_bytes(),
+        0o644,
+    )]);
+    let (dep_b_tgz, dep_b_int) = build_tgz(&[(
+        "package.json",
+        serde_json::to_string(&dep_b_pkg).unwrap().as_bytes(),
+        0o644,
+    )]);
+    let (nested_c_tgz, nested_c_int) = build_tgz(&[(
+        "package.json",
+        serde_json::to_string(&nested_c_pkg).unwrap().as_bytes(),
+        0o644,
+    )]);
+    let (gyp_dep_tgz, gyp_dep_int) = build_tgz(&[
+        (
+            "package.json",
+            serde_json::to_string(&gyp_dep_pkg).unwrap().as_bytes(),
+            0o644,
+        ),
+        ("binding.gyp", b"{}\n", 0o644),
+    ]);
+    let (husky_tgz, husky_int) = build_tgz(&[
+        (
+            "package.json",
+            serde_json::to_string(&husky_pkg).unwrap().as_bytes(),
+            0o644,
+        ),
+        (
+            "bin.js",
+            b"#!/usr/bin/env node\n\
+              const fs = require('node:fs');\n\
+              fs.writeFileSync('.husky-installed', 'hooks:' + process.argv.slice(2).join(','));\n\
+              fs.appendFileSync(process.env.ORDER_LOG, 'root:prepare:husky\\n');\n",
+            0o755,
+        ),
+        (
+            "fake-node-gyp.js",
+            b"#!/usr/bin/env node\n\
+              const fs = require('node:fs');\n\
+              const logFile = process.env.ORDER_LOG;\n\
+              if (logFile) fs.appendFileSync(logFile, 'gyp-dep:install:' + process.argv.slice(2).join(' ') + '\\n');\n\
+              fs.writeFileSync('gyp-built.txt', 'rebuilt');\n",
+            0o755,
+        ),
+    ]);
+
+    write_cacache_blob(cache.path(), &dep_a_int, &dep_a_tgz);
+    write_cacache_blob(cache.path(), &dep_b_int, &dep_b_tgz);
+    write_cacache_blob(cache.path(), &nested_c_int, &nested_c_tgz);
+    write_cacache_blob(cache.path(), &gyp_dep_int, &gyp_dep_tgz);
+    write_cacache_blob(cache.path(), &husky_int, &husky_tgz);
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/dep_a/-/dep_a-1.0.0.tgz".to_owned(), dep_a_tgz);
+    routes.insert("/dep-b/-/dep-b-1.0.0.tgz".to_owned(), dep_b_tgz);
+    routes.insert("/nested-c/-/nested-c-1.0.0.tgz".to_owned(), nested_c_tgz);
+    routes.insert("/gyp-dep/-/gyp-dep-1.0.0.tgz".to_owned(), gyp_dep_tgz);
+    routes.insert("/fake-husky/-/fake-husky-1.0.0.tgz".to_owned(), husky_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let setup_proj = |dir: &Path| {
+        fs::create_dir_all(dir.join("packages/ws-a")).unwrap();
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "ordering-husky-root",
+                "version": "1.0.0",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": {
+                    "dep_a": "^1.0.0",
+                    "dep-b": "^1.0.0",
+                    "gyp-dep": "^1.0.0",
+                    "fake-husky": "^1.0.0"
+                },
+                "allowScripts": {
+                    "dep_a": true,
+                    "dep-b": true,
+                    "nested-c": true,
+                    "gyp-dep": true
+                },
+                "scripts": {
+                    "install": log_cmd("root"),
+                    "postinstall": log_cmd("root"),
+                    "prepare": "fake-husky install"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/ws-a/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/ws-a",
+                "version": "1.0.0",
+                "scripts": {
+                    "preinstall": log_cmd("ws-a"),
+                    "prepare": log_cmd("ws-a"),
+                    "install": log_cmd("ws-a"),
+                    "postinstall": log_cmd("ws-a")
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "ordering-husky-root",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "ordering-husky-root",
+                        "version": "1.0.0",
+                        "workspaces": ["packages/*"],
+                        "dependencies": {
+                            "dep_a": "^1.0.0",
+                            "dep-b": "^1.0.0",
+                            "gyp-dep": "^1.0.0",
+                            "fake-husky": "^1.0.0"
+                        }
+                    },
+                    "node_modules/@demo/ws-a": {
+                        "resolved": "packages/ws-a",
+                        "link": true
+                    },
+                    "node_modules/dep-b": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/dep-b/-/dep-b-1.0.0.tgz"),
+                        "integrity": dep_b_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    },
+                    "node_modules/dep_a": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/dep_a/-/dep_a-1.0.0.tgz"),
+                        "integrity": dep_a_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT",
+                        "dependencies": { "nested-c": "^1.0.0" }
+                    },
+                    "node_modules/dep_a/node_modules/nested-c": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/nested-c/-/nested-c-1.0.0.tgz"),
+                        "integrity": nested_c_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    },
+                    "node_modules/fake-husky": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/fake-husky/-/fake-husky-1.0.0.tgz"),
+                        "integrity": husky_int.to_sri(),
+                        "license": "MIT",
+                        "bin": {
+                            "fake-husky": "bin.js",
+                            "node-gyp": "fake-node-gyp.js"
+                        }
+                    },
+                    "node_modules/gyp-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/gyp-dep/-/gyp-dep-1.0.0.tgz"),
+                        "integrity": gyp_dep_int.to_sri(),
+                        "license": "MIT"
+                    },
+                    "packages/ws-a": {
+                        "name": "@demo/ws-a",
+                        "version": "1.0.0"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let v_proj = TempDir::new().unwrap();
+    let h_proj = TempDir::new().unwrap();
+    setup_proj(v_proj.path());
+    setup_proj(h_proj.path());
+    let v_log = v_proj.path().join("order.log");
+    let h_log = h_proj.path().join("order.log");
+
+    // 1. Run with `--foreground-scripts` (guarantees sequential execution in vanilla npm too so
+    //    we can assert exact line-by-line ordering parity AND foreground stdout streaming!).
+    let v_out = isolated_npm_cmd(v_proj.path(), scratch.path(), cache.path())
+        .env("ORDER_LOG", &v_log)
+        .args(["ci", "--foreground-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla ordering ci failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&v_out.stdout),
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    let h_out = hooked_npm_cmd(
+        h_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .env("ORDER_LOG", &h_log)
+    .args(["ci", "--foreground-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        h_out.status.success(),
+        "hooked ordering ci failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&h_out.stdout),
+        String::from_utf8_lossy(&h_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&h_out.stderr).contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path done: {}",
+        String::from_utf8_lossy(&h_out.stderr)
+    );
+
+    let v_events = fs::read_to_string(&v_log).unwrap();
+    let h_events = fs::read_to_string(&h_log).unwrap();
+    assert_eq!(
+        h_events, v_events,
+        "lifecycle execution order must match vanilla npm line-for-line"
+    );
+    assert_eq!(
+        h_events,
+        concat!(
+            "dep_a:preinstall\n",
+            "dep-b:preinstall\n",
+            "dep_a:install\n",
+            "dep-b:install\n",
+            "gyp-dep:install:rebuild\n",
+            "dep_a:postinstall\n",
+            "dep-b:postinstall\n",
+            "nested-c:postinstall\n",
+            "ws-a:preinstall\n",
+            "ws-a:prepare\n",
+            "ws-a:install\n",
+            "ws-a:postinstall\n",
+            "root:install\n",
+            "root:postinstall\n",
+            "root:prepare:husky\n",
+        )
+    );
+
+    // Husky-style root `prepare` and implicit `binding.gyp` artifacts match vanilla npm.
+    assert_eq!(
+        fs::read_to_string(h_proj.path().join(".husky-installed")).unwrap(),
+        fs::read_to_string(v_proj.path().join(".husky-installed")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(h_proj.path().join("node_modules/gyp-dep/gyp-built.txt")).unwrap(),
+        "rebuilt"
+    );
+
+    // `--foreground-scripts` streams dep stdout to terminal.
+    assert!(
+        String::from_utf8_lossy(&h_out.stdout).contains("FG_MARKER:dep_a"),
+        "expected dep stdout streamed with --foreground-scripts"
+    );
+    assert!(
+        String::from_utf8_lossy(&v_out.stdout).contains("FG_MARKER:dep_a"),
+        "expected vanilla dep stdout streamed with --foreground-scripts"
+    );
+
+    // 2. Without `--foreground-scripts`, dep stdout is piped (suppressed) while root stdout prints.
+    fs::write(&h_log, "").unwrap();
+    let h_bg_out = hooked_npm_cmd(
+        h_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        false,
+    )
+    .env("ORDER_LOG", &h_log)
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(h_bg_out.status.success());
+    let bg_stdout = String::from_utf8_lossy(&h_bg_out.stdout);
+    assert!(
+        !bg_stdout.contains("FG_MARKER:dep_a"),
+        "default (non-foreground) dep stdout must be piped/suppressed, got: {bg_stdout:?}"
+    );
+    assert!(
+        bg_stdout.contains("FG_MARKER:root"),
+        "root script stdout must remain inherited, got: {bg_stdout:?}"
+    );
+}
+
+#[test]
+fn hook_typescript_fast_path_esbuild_and_dprint_work() {
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_typescript_fast_path_esbuild_and_dprint_work") {
+        return;
+    }
+
+    let npm_ver = npm_version().unwrap();
+    let npm_major = npm_major_version().unwrap_or(11);
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // 1. Warm isolated `_cacache` once with vanilla `npm ci --ignore-scripts`.
+    let warmup_dir = typescript_copy_without_overrides();
+    let warm_out = isolated_npm_cmd(warmup_dir.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    if !warm_out.status.success() {
+        let stderr = String::from_utf8_lossy(&warm_out.stderr);
+        if !require_npm_parity()
+            && (stderr.contains("ENOTFOUND")
+                || stderr.contains("EAI_AGAIN")
+                || stderr.contains("ETIMEDOUT")
+                || stderr.contains("ECONNREFUSED")
+                || stderr.contains("network"))
+        {
+            eprintln!(
+                "hook_typescript_fast_path_esbuild_and_dprint_work: skipping (offline/network error on npm {npm_ver}): {stderr}"
+            );
+            return;
+        }
+        panic!(
+            "warmup vanilla npm ci failed on TypeScript (npm {npm_ver}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&warm_out.stdout),
+            stderr
+        );
+    }
+
+    // 2. Install TypeScript via hooked `npm ci` WITHOUT `--ignore-scripts` (completely offline
+    //    using the warmed `_cacache`).
+    let ts_dir = typescript_copy_without_overrides();
+    let hook_out = hooked_npm_cmd(
+        ts_dir.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--offline", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        hook_out.status.success(),
+        "hooked TypeScript npm ci failed on npm {npm_ver}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hook_out.stdout),
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    let hook_stderr = String::from_utf8_lossy(&hook_out.stderr);
+    assert!(
+        hook_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected TypeScript to install on Fast-Path (npm {npm_ver}), got: {hook_stderr}"
+    );
+
+    if npm_major >= 12 {
+        // Default npm 12 blocks unapproved dep scripts and reports them on stderr.
+        assert!(
+            hook_stderr
+                .contains("install scripts blocked because they are not covered by allowScripts:"),
+            "expected npm 12 blocked-scripts warning on stderr, got: {hook_stderr}"
+        );
+        assert!(hook_stderr.contains("esbuild@0.27.3"));
+        assert!(hook_stderr.contains("dprint@0.49.1"));
+
+        // Now approve esbuild & dprint in `package.json#allowScripts` and re-install on Fast-Path.
+        let pkg_path = ts_dir.path().join("package.json");
+        let mut pkg_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
+        pkg_val["allowScripts"] = serde_json::json!({
+            "esbuild": true,
+            "dprint": true
+        });
+        fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
+
+        let approved_out = hooked_npm_cmd(
+            ts_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--offline", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(
+            approved_out.status.success(),
+            "hooked TypeScript npm ci with allowScripts failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&approved_out.stdout),
+            String::from_utf8_lossy(&approved_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&approved_out.stderr)
+                .contains("[npm-reflink] fast-path status=done")
+        );
+    }
+
+    // 3. Verify `npx esbuild --version` and `npx dprint --version` work!
+    let esbuild_out = Command::new("npx")
+        .current_dir(ts_dir.path())
+        .args(["--no-install", "esbuild", "--version"])
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env("npm_config_cache", cache.path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        esbuild_out.status.success(),
+        "npx esbuild --version failed: {}",
+        String::from_utf8_lossy(&esbuild_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&esbuild_out.stdout).trim(),
+        "0.27.3"
+    );
+
+    let dprint_out = Command::new("npx")
+        .current_dir(ts_dir.path())
+        .args(["--no-install", "dprint", "--version"])
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env("npm_config_cache", cache.path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        dprint_out.status.success(),
+        "npx dprint --version failed: {}",
+        String::from_utf8_lossy(&dprint_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dprint_out.stdout).contains("0.49.1"),
+        "unexpected dprint version output: {}",
+        String::from_utf8_lossy(&dprint_out.stdout)
+    );
+}
+
+/// A failed install must roll back only its own publication. Here the first install's required
+/// dependency script blocks until a second `npm ci --ignore-scripts` has published a new tree on
+/// the Fast-Path, then fails. The second install's tree and Hidden Lockfile must survive.
+#[test]
+#[cfg(unix)]
+fn hook_failed_build_rollback_spares_overlapping_install() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_failed_build_rollback_spares_overlapping_install") {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let gate = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (bad_tgz, bad_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"gated-bad","version":"1.0.0","license":"MIT","scripts":{"install":"node gate.js"}}"#,
+            0o644,
+        ),
+        (
+            "gate.js",
+            b"const fs = require('node:fs');\nconst path = require('node:path');\nconst dir = process.env.NPM_REFLINK_TEST_GATE;\nif (dir) {\n  fs.writeFileSync(path.join(dir, 'started'), '');\n  const end = Date.now() + 60000;\n  while (!fs.existsSync(path.join(dir, 'release')) && Date.now() < end) {\n    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);\n  }\n}\nprocess.exit(37);\n",
+            0o644,
+        ),
+    ]);
+    write_cacache_blob(cache.path(), &bad_int, &bad_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/gated-bad/-/gated-bad-1.0.0.tgz".to_owned(), bad_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let dir = proj.path();
+    fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "overlap-fixture",
+            "version": "1.0.0",
+            "dependencies": { "gated-bad": "^1.0.0" },
+            "allowScripts": { "gated-bad": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "overlap-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "overlap-fixture",
+                    "version": "1.0.0",
+                    "dependencies": { "gated-bad": "^1.0.0" }
+                },
+                "node_modules/gated-bad": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/gated-bad/-/gated-bad-1.0.0.tgz"),
+                    "integrity": bad_int.to_sri(),
+                    "hasInstallScript": true,
+                    "license": "MIT"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. First install publishes, then blocks inside the required dependency script.
+    let mut first = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    );
+    first
+        .env("NPM_REFLINK_TEST_GATE", gate.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let first = first.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gate.path().join("started").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "first install never reached its script"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. A second install publishes a new tree on the Fast-Path while the first is blocked.
+    let second = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second.status.success(),
+        "second install failed: {second_stderr}"
+    );
+    assert!(
+        second_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected the second install on the Fast-Path: {second_stderr}"
+    );
+    let hidden = dir.join("node_modules/.package-lock.json");
+    let second_hidden = fs::read_to_string(&hidden).unwrap();
+
+    // 3. Release the first install's script, which now fails.
+    fs::write(gate.path().join("release"), "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(37),
+        "first install: {first_stderr}"
+    );
+    assert!(
+        first_stderr.contains("\"reason\":\"superseded\""),
+        "rollback must detect the newer publication: {first_stderr}"
+    );
+
+    assert!(
+        dir.join("node_modules/gated-bad/gate.js").is_file(),
+        "the second install's tree must survive the first install's rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(&hidden).ok().as_deref(),
+        Some(second_hidden.as_str()),
+        "the second install's Hidden Lockfile must survive the first install's rollback"
+    );
 }

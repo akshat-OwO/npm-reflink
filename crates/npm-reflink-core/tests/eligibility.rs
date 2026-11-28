@@ -663,7 +663,6 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
         ("workspace[] = @demo/pkg-a", "workspace"),
         ("bin-links = false", "bin-links"),
         ("engine-strict = true", "engine-strict"),
-        ("strict-allow-scripts = true", "strict-allow-scripts"),
     ] {
         let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone());
         let res = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
@@ -747,14 +746,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     let platform = Platform::new("darwin", "arm64", None::<String>);
     let default_cfg = NpmConfig::new(platform.clone());
 
-    let cases = [
-        ("allow-scripts", "foo", "--allow-scripts=foo"),
-        ("strict-allow-scripts", "true", "--strict-allow-scripts"),
-        (
-            "dangerously-allow-all-scripts",
-            "true",
-            "--dangerously-allow-all-scripts",
-        ),
+    // Unsupported npm 12+ config keys must continue to fall back via CLI, `.npmrc`, and env.
+    let always_unsupported = [
         ("allow-scripts-pending", "true", "--allow-scripts-pending"),
         ("allow-scripts-pin", "false", "--no-allow-scripts-pin"),
         ("allow-git", "none", "--allow-git=none"),
@@ -763,7 +756,7 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         ("allow-file", "none", "--allow-file=none"),
     ];
 
-    for (key, value, cli_flag) in cases {
+    for (key, value, cli_flag) in always_unsupported {
         // 1. CLI flag after command (`ci` and `install`, including alongside `--ignore-scripts`).
         for cmd in ["ci", "install"] {
             for argv in [&[cli_flag][..], &[cli_flag, "--ignore-scripts"][..]] {
@@ -822,6 +815,77 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
             "expected env for `{key}={value}` to trigger UnsupportedConfigOption({key}), got: {res:?}"
         );
     }
+
+    // `allow-scripts` via CLI or env throws `EALLOWSCRIPTS` on project installs and must fall back,
+    // while `.npmrc` `allow-scripts` is parsed for `ScriptPolicy::resolve`.
+    for cmd in ["ci", "install"] {
+        for argv in [
+            &["--allow-scripts=foo"][..],
+            &["--allow-scripts=foo", "--ignore-scripts"][..],
+        ] {
+            let res = Eligibility::evaluate(cmd, argv, &default_cfg, &lock, &manifests);
+            assert!(
+                matches!(
+                    res,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+                ),
+                "expected CLI `{cmd} {argv:?}` to trigger UnsupportedFlag, got: {res:?}"
+            );
+        }
+    }
+    let split_allow = npm_reflink_core::eligibility::split_npm_argv(&[
+        "--allow-scripts=foo".to_owned(),
+        "ci".to_owned(),
+    ]);
+    assert!(matches!(
+        split_allow,
+        Err(IneligibleReason::UnsupportedFlag { .. })
+    ));
+    let mut env_allow = BTreeMap::new();
+    env_allow.insert("npm_config_allow_scripts".to_owned(), "foo".to_owned());
+    let cfg_env_allow = NpmConfig::from_sources(None, None, None, &env_allow, platform.clone());
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_env_allow, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "allow-scripts"
+    ));
+
+    // Supported script-policy keys (`strict-allow-scripts`, `dangerously-allow-all-scripts`, and
+    // `.npmrc allow-scripts`) are accepted by eligibility and forwarded to `ScriptPolicy::resolve`.
+    let cfg_rc_allow = NpmConfig::from_sources(
+        None,
+        None,
+        Some(
+            "allow-scripts = esbuild\nstrict-allow-scripts = true\ndangerously-allow-all-scripts = true\nforeground-scripts = true",
+        ),
+        &empty_env(),
+        platform.clone(),
+    );
+    let Eligibility::Eligible(plan) =
+        Eligibility::evaluate("ci", &[], &cfg_rc_allow, &lock, &manifests)
+    else {
+        panic!("expected supported script-policy config keys to remain eligible");
+    };
+    assert!(plan.strict_allow_scripts);
+    assert!(plan.dangerously_allow_all_scripts);
+    assert!(plan.foreground_scripts);
+
+    let Eligibility::Eligible(cli_plan) = Eligibility::evaluate(
+        "ci",
+        &[
+            "--strict-allow-scripts",
+            "--dangerously-allow-all-scripts",
+            "--foreground-scripts",
+        ],
+        &default_cfg,
+        &lock,
+        &manifests,
+    ) else {
+        panic!("expected CLI script-policy flags to remain eligible");
+    };
+    assert!(cli_plan.strict_allow_scripts);
+    assert!(cli_plan.dangerously_allow_all_scripts);
+    assert!(cli_plan.foreground_scripts);
 }
 
 // ============================================================================

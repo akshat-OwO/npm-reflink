@@ -31,6 +31,10 @@ const KNOWN_PRE_FLAGS = new Set([
   '--progress',
   '--foreground-scripts',
   '--no-foreground-scripts',
+  '--strict-allow-scripts',
+  '--no-strict-allow-scripts',
+  '--dangerously-allow-all-scripts',
+  '--no-dangerously-allow-all-scripts',
 ]);
 
 const ROOT_LIFECYCLE_EVENTS = [
@@ -181,9 +185,10 @@ function hasRootLifecycleScripts(fs, path, cwd, events) {
   return false;
 }
 
-// npm-internal modules the hook loads to run root lifecycle scripts the way npm does. Their paths
-// and APIs are private and moved between npm releases (npm 10.0.0 ships `lib/utils/exit-handler.js`
-// instead of `lib/cli/exit-handler.js`), so the hook only takes over when all of them exist.
+// npm-internal modules the hook loads to run lifecycle scripts and render warnings the way npm
+// does. Their paths and APIs are private and moved between npm releases (npm 10.0.0 ships
+// `lib/utils/exit-handler.js` instead of `lib/cli/exit-handler.js`), so the hook only takes over
+// when all of them exist.
 const NPM_LIFECYCLE_API_FILES = [
   'lib/cli/exit-handler.js',
   'lib/npm.js',
@@ -198,13 +203,15 @@ function hasNpmLifecycleApi(fs, path, npmDir) {
 function loadNpmLifecycleApi(path, npmDir) {
   const ExitHandler = require(path.join(npmDir, 'lib/cli/exit-handler.js'));
   const Npm = require(path.join(npmDir, 'lib/npm.js'));
-  const { output } = require(require.resolve('proc-log', { paths: [npmDir] }));
+  const { log, output } = require(require.resolve('proc-log', { paths: [npmDir] }));
   const runScript = require(require.resolve('@npmcli/run-script', { paths: [npmDir] }));
   const { getError } = require(path.join(npmDir, 'lib/utils/error-message.js'));
   const { outputError } = require(path.join(npmDir, 'lib/utils/output-error.js'));
   if (
     typeof ExitHandler !== 'function' ||
     typeof Npm !== 'function' ||
+    !log ||
+    typeof log.warn !== 'function' ||
     !output ||
     typeof output.standard !== 'function' ||
     typeof runScript !== 'function' ||
@@ -213,7 +220,109 @@ function loadNpmLifecycleApi(path, npmDir) {
   ) {
     throw new Error('unsupported npm lifecycle API');
   }
-  return { ExitHandler, Npm, output, runScript, getError, outputError };
+  return { ExitHandler, Npm, log, output, runScript, getError, outputError };
+}
+
+function boolEnv(b) {
+  return b ? '1' : '';
+}
+
+function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins) {
+  for (const binRel of trashedBins) {
+    try {
+      fs.rmSync(path.resolve(where, binRel), { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  for (const loc of trashedLocations) {
+    const absPath = path.resolve(where, loc);
+    try {
+      fs.rmSync(absPath, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+    const parentDir = path.dirname(absPath);
+    if (path.basename(parentDir).startsWith('@')) {
+      try {
+        if (fs.readdirSync(parentDir).length === 0) {
+          fs.rmdirSync(parentDir);
+        }
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
+  try {
+    const hidden = JSON.parse(fs.readFileSync(hiddenLockPath, 'utf8'));
+    if (hidden && hidden.packages && typeof hidden.packages === 'object') {
+      for (const loc of trashedLocations) {
+        delete hidden.packages[loc];
+      }
+      fs.writeFileSync(hiddenLockPath, `${JSON.stringify(hidden, null, 2)}\n`);
+    }
+  } catch (err) {
+    debugLog(`failed to update hidden lockfile after optional failure: ${err && err.message}`);
+  }
+}
+
+function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
+  if (!unreviewedScripts.length) {
+    return;
+  }
+  const count = unreviewedScripts.length;
+  const header =
+    npmMajor >= 12
+      ? `${count} ${count === 1 ? 'package had' : 'packages had'} install scripts blocked because they are not covered by allowScripts:`
+      : `${count} ${count === 1 ? 'package has' : 'packages have'} install scripts not yet covered by allowScripts:`;
+
+  const lines = unreviewedScripts.map((entry) => {
+    const display = entry.name || '<unknown>';
+    const ver = entry.version ? `@${entry.version}` : '';
+    const events = (entry.scripts || []).map((s) => `${s.event}: ${s.cmd}`).join('; ');
+    return `  ${display}${ver} (${events})`;
+  });
+
+  log.warn(
+    'install-scripts',
+    [
+      header,
+      ...lines,
+      '',
+      'Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.',
+    ].join('\n'),
+  );
+}
+
+// After a required dependency or workspace lifecycle script fails, ask Rust to restore what npm's
+// reify rollback leaves behind, so a retry runs the scripts again instead of seeing a fresh Hidden
+// Lockfile and reporting a no-op. Rust takes the project lock and rolls back only trees whose
+// identity still matches this run's publication, so an overlapping install is never deleted.
+function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) {
+  if (publishedTrees.length === 0) {
+    return;
+  }
+  try {
+    const res = spawnSync(bin, ['rollback-publication', '--cwd', where, '--command', command], {
+      encoding: 'utf8',
+      input: JSON.stringify(publishedTrees),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 120_000,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) {
+      debugLog(
+        `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}): ${res.stderr || ''}`,
+      );
+      return;
+    }
+    debugLog(`rollback: ${(res.stdout || '').trim()}`);
+  } catch (err) {
+    debugLog(`rollback: failed: ${err && err.message}`);
+  }
 }
 
 (function npmReflinkHook() {
@@ -267,6 +376,9 @@ function loadNpmLifecycleApi(path, npmDir) {
     } catch {
       return;
     }
+    if (npmMajor === null) {
+      return;
+    }
 
     // 5. Recursion guard: canonical dir list delimited by `path.delimiter`.
     //    Keep NODE_OPTIONS intact so nested `cd sub && npm i` is accelerated.
@@ -298,16 +410,14 @@ function loadNpmLifecycleApi(path, npmDir) {
     const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
 
-    // 6. Root lifecycle scripts run through npm's private lifecycle API after the Fast-Path. When
-    //    npm lacks it, ask Rust to fall back before mutating `node_modules` unless the effective
-    //    config ignores scripts (Rust resolves `ignore-scripts` from CLI, env and `.npmrc`).
+    // 6. Lifecycle scripts and npm 12+ skip warnings run through npm's private lifecycle API after
+    //    the Fast-Path. When npm lacks it, ask Rust to fall back before mutating `node_modules`
+    //    unless effective `ignore-scripts` is on (or no scripts/warnings apply).
     const lifecycleEvents =
-      npmMajor !== null && npmMajor >= 12
-        ? POST_REIFY_ROOT_LIFECYCLE_EVENTS
-        : ROOT_LIFECYCLE_EVENTS;
+      npmMajor >= 12 ? POST_REIFY_ROOT_LIFECYCLE_EVENTS : ROOT_LIFECYCLE_EVENTS;
     const lifecycleApiAvailable = hasNpmLifecycleApi(fs, path, npmDir);
     if (!lifecycleApiAvailable) {
-      debugLog('npm lifecycle API unavailable; root scripts require fallback');
+      debugLog('npm lifecycle API unavailable; enabled scripts require fallback');
     }
 
     // 7. Dispatch to `npm-reflink fast-path`.
@@ -327,13 +437,11 @@ function loadNpmLifecycleApi(path, npmDir) {
       process.execPath,
       '--npm-dir',
       npmDir,
-      '--fallback-on-dep-scripts',
+      '--npm-major',
+      String(npmMajor),
     ];
     if (!lifecycleApiAvailable) {
       fpArgs.push('--fallback-on-root-scripts');
-    }
-    if (npmMajor !== null) {
-      fpArgs.push('--npm-major', String(npmMajor));
     }
     if (parsed.rest.length > 0) {
       fpArgs.push('--', ...parsed.rest);
@@ -380,33 +488,43 @@ function loadNpmLifecycleApi(path, npmDir) {
       debugLog(`fallback: status=${result.status} reason=${result.reason || 'unknown'}`);
       return;
     }
-    if (Array.isArray(result.scripts) && result.scripts.length > 0) {
-      debugLog(`fallback: ${result.scripts.length} dependency script(s) require npm`);
-      return;
-    }
 
+    const scriptPlan = Array.isArray(result.scriptPlan) ? result.scriptPlan : [];
+    const unreviewedScripts = Array.isArray(result.unreviewedScripts)
+      ? result.unreviewedScripts
+      : [];
     const ignoreScripts = Boolean(result.ignoreScripts);
     const silent = Boolean(result.silent);
     const quiet = Boolean(result.quiet);
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
+    const publishedTrees =
+      result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
 
     debugLog(
-      `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} npmMajor=${npmMajor}`,
+      `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} scripts=${scriptPlan.length} unreviewed=${unreviewedScripts.length} npmMajor=${npmMajor}`,
     );
 
-    // 8. Short-circuit npm's main entrypoint. When root lifecycle scripts must run, load npm
-    //    itself (`new Npm()`, `await npm.load()`, `ExitHandler`) so scripts receive npm's exact
-    //    `set-envs` environment, `NODE_ENV`, display/log rendering across npm 10/11/12, and
-    //    loglevel handling. Otherwise write the summary line directly without npm JS startup.
+    // 8. Short-circuit npm's main entrypoint. When dependency/workspace/root lifecycle scripts or
+    //    npm 11.20+/12+ allowScripts warnings must run, load npm itself (`new Npm()`,
+    //    `await npm.load()`, `ExitHandler`) so scripts receive npm's exact `set-envs` environment,
+    //    `NODE_ENV`, display/log rendering across npm 10/11/12, and loglevel handling. Otherwise
+    //    write the summary line directly without npm JS startup.
     const Module = require('node:module');
     const origLoad = Module._load;
     let intercepted = false;
 
-    const needsLifecycle = !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
+    const hasAllowScriptsReporter =
+      npmMajor >= 12 ||
+      (npmMajor === 11 && fs.existsSync(path.join(npmDir, 'lib/utils/check-allow-scripts.js')));
+    const reportableUnreviewed = hasAllowScriptsReporter ? unreviewedScripts : [];
+    const needsRootLifecycle =
+      !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
+    const needsNpmApi =
+      scriptPlan.length > 0 || needsRootLifecycle || reportableUnreviewed.length > 0;
 
     const finishFastPath = async (api) => {
       if (api) {
-        const { ExitHandler, Npm, output, runScript, getError, outputError } = api;
+        const { ExitHandler, Npm, log, output, runScript, getError, outputError } = api;
 
         const exitHandler = new ExitHandler({ process });
         const npm = new Npm();
@@ -426,24 +544,151 @@ function loadNpmLifecycleApi(path, npmDir) {
           process.env.npm_command = parsed.command;
           const where = npm.prefix || cwd;
           const effectiveScriptShell = npm.config.get('script-shell') || undefined;
-          for (const event of lifecycleEvents) {
-            await runScript({
-              path: where,
-              args: [],
-              scriptShell: effectiveScriptShell,
-              stdio: 'inherit',
-              event,
-            });
+          const foregroundScripts = Boolean(npm.config.get('foreground-scripts'));
+          const depStdio = foregroundScripts ? 'inherit' : 'pipe';
+
+          const trashedLocations = new Set();
+          const trashedBins = new Set();
+
+          // 8a. Run dependency and workspace lifecycle scripts in rebuild.js order.
+          for (const item of scriptPlan) {
+            if (trashedLocations.has(item.location)) {
+              continue;
+            }
+
+            const pkgDir = path.resolve(where, item.cwdRel);
+            let pkg;
+            try {
+              pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            } catch {
+              pkg = {};
+            }
+            if (!pkg._id && pkg.name && pkg.version) {
+              pkg._id = `${pkg.name}@${pkg.version}`;
+            }
+
+            const env = {
+              npm_package_json: path.join(pkgDir, 'package.json'),
+              npm_package_optional: boolEnv(item.optional),
+              npm_package_dev: boolEnv(item.dev),
+              npm_package_peer: boolEnv(item.peer),
+              npm_package_dev_optional: boolEnv(item.devOptional && !item.dev && !item.optional),
+            };
+            if (item.resolved) {
+              env.npm_package_resolved = item.resolved;
+            }
+            if (item.integrity) {
+              env.npm_package_integrity = item.integrity;
+            }
+
+            log.info(
+              'run',
+              pkg._id,
+              item.event,
+              item.location,
+              (pkg.scripts && pkg.scripts[item.event]) || '',
+            );
+            try {
+              await runScript({
+                event: item.event,
+                path: pkgDir,
+                pkg,
+                stdio: depStdio,
+                env,
+                scriptShell: effectiveScriptShell,
+              });
+            } catch (scriptErr) {
+              if (item.optional) {
+                debugLog(
+                  `optional script failed (${item.location} ${item.event}): ${scriptErr && scriptErr.message}`,
+                );
+                const toTrash =
+                  Array.isArray(item.optionalRemovePaths) && item.optionalRemovePaths.length > 0
+                    ? item.optionalRemovePaths
+                    : [item.location];
+                for (const loc of toTrash) {
+                  log.verbose('reify', 'failed optional dependency', path.resolve(where, loc));
+                  trashedLocations.add(loc);
+                }
+                if (Array.isArray(item.optionalRemoveBins)) {
+                  for (const binRel of item.optionalRemoveBins) {
+                    trashedBins.add(binRel);
+                  }
+                }
+                continue;
+              }
+              rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+              throw scriptErr;
+            }
+
+            // Re-run `bin-links` if `preinstall` or workspace `prepare` may have created a bin
+            // target that did not exist during initial materialization.
+            if (
+              item.hasBins &&
+              (item.event === 'preinstall' || (item.isWorkspace && item.event === 'prepare'))
+            ) {
+              try {
+                const binLinks = require(require.resolve('bin-links', { paths: [npmDir] }));
+                await binLinks({
+                  pkg,
+                  path: path.resolve(where, item.location),
+                  // Dependencies and workspace links are never top nodes (`rebuild.js` passes
+                  // `node.isTop || node.globalTop`), and `bin-links` skips local top packages.
+                  top: false,
+                  force: false,
+                  global: false,
+                });
+              } catch (binErr) {
+                debugLog(
+                  `post-script bin-links skipped (${item.location}): ${binErr && binErr.message}`,
+                );
+              }
+            }
           }
 
+          let effectiveAdded = added;
+          if (trashedLocations.size > 0) {
+            pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins);
+            effectiveAdded = Math.max(0, effectiveAdded - trashedLocations.size);
+          } else if (scriptPlan.length > 0) {
+            // Keep Hidden Lockfile mtime >= any package/workspace dir mutated by scripts so the
+            // next `npm install` sees a fresh Hidden Lockfile (`shrinkwrap.js#L165-L167`).
+            const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
+            try {
+              const now = new Date();
+              fs.utimesSync(hiddenLockPath, now, now);
+            } catch {
+              // Best-effort refresh.
+            }
+          }
+
+          // 8b. Run root lifecycle scripts.
+          if (needsRootLifecycle) {
+            for (const event of lifecycleEvents) {
+              await runScript({
+                path: where,
+                args: [],
+                scriptShell: effectiveScriptShell,
+                stdio: 'inherit',
+                event,
+              });
+            }
+          }
+
+          // 8c. Emit summary line and npm 11.20+/12+ unreviewed/blocked scripts warning.
           if (!npm.silent) {
             const loglevel = npm.config.get('loglevel');
             const isQuiet = loglevel === 'warn' || loglevel === 'error';
-            output.standard(formatSummaryLine(added, startedAt, isQuiet));
+            output.standard(formatSummaryLine(effectiveAdded, startedAt, isQuiet));
+
+            const remainingUnreviewed = reportableUnreviewed.filter(
+              (entry) => !trashedLocations.has(entry.location),
+            );
+            emitUnreviewedScriptsWarning(log, npmMajor, remainingUnreviewed);
           }
         } catch (e) {
           err = e;
-          debugLog(`root script failed: ${err && err.message}`);
+          debugLog(`lifecycle script failed: ${err && err.message}`);
           if (!handledByNpmLoad && npm.loaded) {
             const errorInfo = getError(err, { npm });
             Object.assign(err, errorInfo);
@@ -470,17 +715,17 @@ function loadNpmLifecycleApi(path, npmDir) {
         intercepted = true;
         Module._load = origLoad;
         let api = null;
-        if (needsLifecycle) {
+        if (needsNpmApi) {
           try {
             api = loadNpmLifecycleApi(path, npmDir);
           } catch (err) {
-            // The tree is already published; let npm run normally so root scripts still run.
+            // The tree is already published; let npm run normally so scripts still run.
             debugLog(`fallback: npm lifecycle API failed to load (${err && err.message})`);
             return origLoad.apply(this, arguments);
           }
         }
         finishFastPath(api).catch((err) => {
-          debugLog(`root script failed: ${err && err.message}`);
+          debugLog(`lifecycle script failed: ${err && err.message}`);
           const code = err && typeof err.code === 'number' && err.code > 0 ? err.code : 1;
           process.exitCode = code;
         });
