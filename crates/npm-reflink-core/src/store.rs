@@ -216,6 +216,15 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    /// Failed to populate a staging directory via [`Store::ingest_with`].
+    #[error("failed to stage into `{dst}` for `{integrity}`: {source}")]
+    Stage {
+        integrity: Integrity,
+        dst: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// A staged package contains a symlink that is dangling or resolves outside the package root.
     #[error("symlink `{link}` for `{integrity}` escapes the package root or is dangling: {reason}")]
     UnsafeSymlink {
@@ -561,6 +570,35 @@ impl Store {
             });
         }
 
+        self.ingest_with_source(integrity, Some(src), |dst| self.copier.copy_tree(src, dst))
+    }
+
+    /// Atomically ingests a package into the Package Store by invoking `fill` to populate a fresh
+    /// shard-local staging directory directly.
+    ///
+    /// The `dst` path passed to `fill` does not yet exist, while its parent shard directory is
+    /// guaranteed to exist; `fill` must create `dst` as a directory and populate its contents.
+    /// After `fill` succeeds, the staged tree is validated against dangling or escaping symlinks,
+    /// marked read-only (`0o444` files, `0o555` executables and directories, including the root),
+    /// and atomically renamed into its content-addressed Store Entry path.
+    ///
+    /// If the Store Entry already exists before staging, `fill` is not called. Concurrent
+    /// Ingestion races for the same integrity clean up the losing staging directory and return the
+    /// winning [`StoreEntry`].
+    pub fn ingest_with(
+        &self,
+        integrity: &Integrity,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.ingest_with_source(integrity, None, fill)
+    }
+
+    fn ingest_with_source(
+        &self,
+        integrity: &Integrity,
+        src: Option<&Path>,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
         if let Some(existing) = self.lookup(integrity) {
             ensure_dir_read_only(existing.path(), *integrity)?;
             return Ok(existing);
@@ -577,14 +615,28 @@ impl Store {
         let staging_path = self.unique_staging_path(integrity);
         let mut guard = StagingGuard::new(staging_path.clone());
 
-        self.copier
-            .copy_tree(src, &staging_path)
-            .map_err(|source| StoreError::CopyTree {
+        let stage_err = |source: io::Error| match src {
+            Some(src_path) => StoreError::CopyTree {
                 integrity: *integrity,
-                src: src.to_path_buf(),
+                src: src_path.to_path_buf(),
                 dst: staging_path.clone(),
                 source,
-            })?;
+            },
+            None => StoreError::Stage {
+                integrity: *integrity,
+                dst: staging_path.clone(),
+                source,
+            },
+        };
+
+        fill(&staging_path).map_err(stage_err)?;
+
+        if !is_real_dir(&staging_path) {
+            return Err(stage_err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging callback did not create a directory",
+            )));
+        }
 
         // The entry must be complete, contained, and read-only before it becomes discoverable,
         // so validation and every chmod (including the root) happen before the rename. The
@@ -1462,5 +1514,124 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o555);
+    }
+
+    #[test]
+    fn ingest_with_populates_staging_directly_and_skips_on_hit() {
+        let test_store = TestStore::new();
+        let integrity = sample_integrity(0xe1);
+
+        let entry = test_store
+            .store
+            .ingest_with(&integrity, |dst| {
+                fs::create_dir(dst)?;
+                fs::write(dst.join("package.json"), r#"{"name":"direct"}"#)?;
+                let bin_dir = dst.join("bin");
+                fs::create_dir(&bin_dir)?;
+                let bin_file = bin_dir.join("run.sh");
+                fs::write(&bin_file, "#!/bin/sh\n")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(entry.path().join("package.json")).unwrap(),
+            r#"{"name":"direct"}"#
+        );
+        assert!(staging_leftovers(&test_store.store).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: PathBuf| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(entry.path().to_path_buf()), 0o555);
+            assert_eq!(mode(entry.path().join("package.json")), 0o444);
+            assert_eq!(mode(entry.path().join("bin/run.sh")), 0o555);
+        }
+
+        // Existing entry must short-circuit without invoking `fill`.
+        let mut called = false;
+        let second = test_store
+            .store
+            .ingest_with(&integrity, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!called);
+        assert_eq!(entry, second);
+    }
+
+    #[test]
+    fn ingest_with_cleans_up_on_error_and_rejects_non_dir_root() {
+        let test_store = TestStore::new();
+        let integrity = sample_integrity(0xe2);
+
+        let err = test_store
+            .store
+            .ingest_with(&integrity, |dst| {
+                fs::create_dir(dst)?;
+                fs::write(dst.join("partial.txt"), "data")?;
+                Err(io::Error::other("boom"))
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Stage { .. }));
+        assert!(test_store.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&test_store.store).is_empty());
+
+        // Callback that succeeds without creating `dst` must fail cleanly.
+        let err = test_store
+            .store
+            .ingest_with(&integrity, |_dst| Ok(()))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Stage { .. }));
+        assert!(test_store.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&test_store.store).is_empty());
+
+        // Callback that creates a regular file instead of a directory must fail cleanly.
+        let err = test_store
+            .store
+            .ingest_with(&integrity, |dst| fs::write(dst, "not a dir"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Stage { .. }));
+        assert!(test_store.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&test_store.store).is_empty());
+    }
+
+    #[test]
+    fn ingest_with_handles_concurrent_race() {
+        let test_store = TestStore::new();
+        let integrity = sample_integrity(0xe3);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let store_a = test_store.store.clone();
+        let store_b = test_store.store.clone();
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let t1 = thread::spawn(move || {
+            store_a.ingest_with(&integrity, |dst| {
+                b1.wait();
+                fs::create_dir(dst)?;
+                fs::write(dst.join("index.js"), "a")
+            })
+        });
+        let t2 = thread::spawn(move || {
+            store_b.ingest_with(&integrity, |dst| {
+                b2.wait();
+                fs::create_dir(dst)?;
+                fs::write(dst.join("index.js"), "b")
+            })
+        });
+
+        let entry_a = t1.join().unwrap().unwrap();
+        let entry_b = t2.join().unwrap().unwrap();
+        assert_eq!(entry_a, entry_b);
+        assert!(staging_leftovers(&test_store.store).is_empty());
     }
 }
