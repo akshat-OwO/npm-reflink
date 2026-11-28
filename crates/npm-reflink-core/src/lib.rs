@@ -1,8 +1,10 @@
-//! Core Package Store, Cacache Bridge, lockfile model, Fast-Path Install engine, and Script Policy primitives.
+//! Core Package Store, Cacache Bridge, lockfile model, Fast-Path Install engine, Extract Hook
+//! service, and Script Policy primitives.
 
 pub mod bin_links;
 pub mod cacache;
 pub mod eligibility;
+pub mod extract;
 pub mod fast_path;
 pub mod hidden_lockfile;
 pub mod lockfile;

@@ -1,0 +1,786 @@
+//! Extract Hook service (`npm-reflink worker`).
+//!
+//! When npm runs its full Arborist reify (`npm install <pkg>`, `npm update`, an out-of-sync
+//! lockfile, `install-strategy=linked`, or a Fast-Path fallback), `hook.cjs` routes each registry
+//! `pacote.extract(spec, dest, { integrity })` call to this service. An extract request
+//! materializes the Store Entry (or a tarball bridged from npm's `_cacache`) into `dest`. An
+//! ingest request adds a package that npm just extracted to the Package Store before any
+//! lifecycle script runs.
+
+use std::{
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use thiserror::Error;
+
+use crate::{
+    cacache::{BridgeOutcome, CacacheBridge},
+    fast_path::PackageMaterializer,
+    store::{Integrity, StoreEntry, StoreError},
+};
+
+/// Prefix of the sibling staging directory an extract request materializes into before moving it
+/// to `dest`. See [`staging_path`].
+pub const EXTRACT_STAGING_PREFIX: &str = ".npm-reflink-x-";
+
+/// Errors returned by [`ExtractService`] requests.
+#[derive(Debug, Error)]
+pub enum ExtractError {
+    /// The request path is relative or has no parent directory.
+    #[error("`{path}` must be an absolute path with a parent directory")]
+    InvalidPath { path: PathBuf },
+
+    /// A filesystem operation on `path` failed.
+    #[error("failed to {action} `{path}`: {source}")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Package Store Ingestion failed.
+    #[error("Package Store error: {0}")]
+    Store(#[from] Box<StoreError>),
+}
+
+/// Where an extract hit found its Store Entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntrySource {
+    /// The Store Entry already existed.
+    Store,
+    /// The Store Entry was unpacked from npm's `_cacache` for this request.
+    Cacache,
+}
+
+impl EntrySource {
+    /// Returns the protocol name of this source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Cacache => "cacache",
+        }
+    }
+}
+
+/// Why an extract request left `dest` untouched for npm's own `pacote.extract`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissReason {
+    /// Neither the Package Store nor `_cacache` has the package.
+    NotCached,
+    /// `_cacache` has a blob for the integrity, but bridging it failed.
+    BridgeFailed(String),
+    /// `dest` already holds files other than a nested `node_modules`.
+    DestOccupied,
+}
+
+impl MissReason {
+    /// Returns the protocol name of this reason.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotCached => "not-cached",
+            Self::BridgeFailed(_) => "bridge-failed",
+            Self::DestOccupied => "dest-occupied",
+        }
+    }
+}
+
+/// Result of an extract request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractOutcome {
+    /// `dest` now holds the package.
+    Hit {
+        /// Where the Store Entry came from.
+        source: EntrySource,
+        /// Whether the package was materialized without hardlinks into the store.
+        mutable: bool,
+    },
+    /// `dest` was not touched; npm must extract the package itself.
+    Miss(MissReason),
+}
+
+/// Result of an ingest request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// The Store Entry already existed.
+    Present,
+    /// The Store Entry was unpacked from the tarball in npm's `_cacache`.
+    Bridged,
+    /// The Store Entry was cloned or copied from the extracted `src` directory.
+    Copied,
+    /// Nothing was stored, because `src` holds a nested `node_modules` that may contain packages
+    /// npm is extracting at the same time.
+    SkippedNestedNodeModules,
+}
+
+impl IngestOutcome {
+    /// Returns the protocol name of this outcome.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Bridged => "cacache",
+            Self::Copied => "copied",
+            Self::SkippedNestedNodeModules => "skipped-nested-node-modules",
+        }
+    }
+}
+
+/// Serves Extract Hook requests from a Package Store and its Cacache Bridge.
+#[derive(Debug, Clone)]
+pub struct ExtractService<M> {
+    bridge: CacacheBridge,
+    materializer: M,
+}
+
+impl<M: PackageMaterializer> ExtractService<M> {
+    /// Creates a service over `bridge` (which owns the Package Store) and `materializer`.
+    pub fn new(bridge: CacacheBridge, materializer: M) -> Self {
+        Self {
+            bridge,
+            materializer,
+        }
+    }
+
+    /// Returns the Cacache Bridge (and through it, the Package Store) this service uses.
+    pub fn bridge(&self) -> &CacacheBridge {
+        &self.bridge
+    }
+
+    /// Materializes the package identified by `integrity` into `dest`.
+    ///
+    /// The package is materialized into the sibling [`staging_path`] for `staging_tag` and then
+    /// renamed onto `dest`. npm unpacks a package and its nested dependencies concurrently, so
+    /// `dest` may already exist holding only a `node_modules` directory; the package entries are
+    /// then moved into it one by one. Any other existing content returns
+    /// [`MissReason::DestOccupied`] without touching `dest`.
+    ///
+    /// The package is materialized mutable (never hardlinked) when `mutable` is set or the package
+    /// has an install script or `binding.gyp` (and, off Unix, when it declares bins). Otherwise,
+    /// any bin target that ends up hardlinked into the store is replaced by a private copy,
+    /// because npm's `bin-links` `chmod`s bin targets in place.
+    pub fn extract(
+        &self,
+        integrity: &Integrity,
+        dest: &Path,
+        mutable: bool,
+        staging_tag: &str,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        let staging = staging_path(dest, staging_tag).ok_or_else(|| ExtractError::InvalidPath {
+            path: dest.to_path_buf(),
+        })?;
+
+        let (entry, source) = match self.resolve_entry(integrity) {
+            Ok(found) => found,
+            Err(reason) => return Ok(ExtractOutcome::Miss(reason)),
+        };
+        // LRU bookkeeping only; a failed touch must not fail the install.
+        let _ = self.bridge.store().touch(&entry);
+
+        if !dest_accepts_package(dest)? {
+            return Ok(ExtractOutcome::Miss(MissReason::DestOccupied));
+        }
+
+        // Without `nlink`, a hardlinked bin target cannot be detected and replaced afterwards, and
+        // clearing its read-only attribute would unlock the shared Store Entry file.
+        let mutable = mutable
+            || needs_mutable(entry.path())
+            || (cfg!(not(unix)) && !bin_targets(entry.path()).is_empty());
+        if let Some(parent) = staging.parent() {
+            fs::create_dir_all(parent).map_err(|source| ExtractError::Io {
+                action: "create",
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        let mut guard = StagingCleanup::new(staging.clone());
+        self.materializer
+            .materialize_package(entry.path(), &staging, mutable)
+            .map_err(|source| ExtractError::Io {
+                action: "materialize",
+                path: staging.clone(),
+                source,
+            })?;
+        #[cfg(unix)]
+        if !mutable {
+            break_bin_hardlinks(&staging)?;
+        }
+
+        match place_staged(&staging, dest)? {
+            Placement::Placed => {
+                guard.disarm();
+                Ok(ExtractOutcome::Hit { source, mutable })
+            }
+            Placement::Occupied => Ok(ExtractOutcome::Miss(MissReason::DestOccupied)),
+        }
+    }
+
+    /// Adds the package identified by `integrity` to the Package Store after npm extracted it to
+    /// `src`.
+    ///
+    /// Prefers unpacking the verified tarball npm just wrote to `_cacache`, which yields the same
+    /// Store Entry a Fast-Path Install would. Only when `_cacache` has no usable blob does it clone
+    /// `src`, and then only if `src` has no nested `node_modules` (npm may be extracting
+    /// dependencies into it concurrently).
+    pub fn ingest(&self, integrity: &Integrity, src: &Path) -> Result<IngestOutcome, ExtractError> {
+        if !src.is_absolute() {
+            return Err(ExtractError::InvalidPath {
+                path: src.to_path_buf(),
+            });
+        }
+        if self.bridge.store().lookup(integrity).is_some() {
+            return Ok(IngestOutcome::Present);
+        }
+        match self.bridge.ensure(integrity) {
+            Ok(BridgeOutcome::Hit(_)) => return Ok(IngestOutcome::Present),
+            Ok(BridgeOutcome::Bridged(_)) => return Ok(IngestOutcome::Bridged),
+            Ok(BridgeOutcome::Missing) | Err(_) => {}
+        }
+
+        let nested = src.join("node_modules");
+        if fs::symlink_metadata(&nested).is_ok() {
+            return Ok(IngestOutcome::SkippedNestedNodeModules);
+        }
+
+        let mut saw_nested = false;
+        let result = self.bridge.store().ingest_with(integrity, |dst| {
+            self.materializer.materialize_package(src, dst, true)?;
+            // A dependency extraction may have created `node_modules` while we copied.
+            if fs::symlink_metadata(dst.join("node_modules")).is_ok() {
+                saw_nested = true;
+                return Err(io::Error::other(
+                    "nested node_modules appeared during ingest",
+                ));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(_) => Ok(IngestOutcome::Copied),
+            Err(_) if saw_nested => Ok(IngestOutcome::SkippedNestedNodeModules),
+            Err(err) => Err(ExtractError::Store(Box::new(err))),
+        }
+    }
+
+    fn resolve_entry(
+        &self,
+        integrity: &Integrity,
+    ) -> Result<(StoreEntry, EntrySource), MissReason> {
+        if let Some(entry) = self.bridge.store().lookup(integrity) {
+            return Ok((entry, EntrySource::Store));
+        }
+        match self.bridge.ensure(integrity) {
+            Ok(BridgeOutcome::Hit(entry)) => Ok((entry, EntrySource::Store)),
+            Ok(BridgeOutcome::Bridged(entry)) => Ok((entry, EntrySource::Cacache)),
+            Ok(BridgeOutcome::Missing) => Err(MissReason::NotCached),
+            Err(err) => Err(MissReason::BridgeFailed(err.to_string())),
+        }
+    }
+}
+
+/// Returns the sibling staging directory an extract request with `tag` uses for `dest`:
+/// `<parent>/.npm-reflink-x-<tag>-<basename>`.
+///
+/// `hook.cjs` derives the same path (`tag` is `<worker pid>-<request id>`) to remove it if the
+/// worker dies mid-request.
+pub fn staging_path(dest: &Path, tag: &str) -> Option<PathBuf> {
+    if !dest.is_absolute() {
+        return None;
+    }
+    let parent = dest.parent()?;
+    let name = dest.file_name()?;
+    let mut staged = OsStr::new(EXTRACT_STAGING_PREFIX).to_os_string();
+    staged.push(tag);
+    staged.push("-");
+    staged.push(name);
+    Some(parent.join(staged))
+}
+
+/// Returns `true` when a package must never be hardlinked into the store: it has a `preinstall`,
+/// `install`, or `postinstall` script, a `binding.gyp` (npm's implicit `node-gyp rebuild`), a
+/// bundled `node_modules` (Arborist rebuilds bundled packages too, running their scripts and
+/// `chmod`ing their bins), or a `package.json` that cannot be read.
+pub fn needs_mutable(package_dir: &Path) -> bool {
+    if package_dir.join("binding.gyp").is_file()
+        || fs::symlink_metadata(package_dir.join("node_modules")).is_ok()
+    {
+        return true;
+    }
+    let Some(pkg) = read_package_json(package_dir) else {
+        return true;
+    };
+    let Some(scripts) = pkg.get("scripts").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    ["preinstall", "install", "postinstall"]
+        .iter()
+        .any(|event| {
+            scripts
+                .get(*event)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        })
+}
+
+/// Returns the package-relative bin targets `bin-links` will `chmod`, normalized like
+/// `npm-normalize-package-bin` and `@npmcli/package-json`: the `bin` string (when the package has
+/// a name), array, or object values, or every file under `directories.bin` when `bin` is falsy (absent, `null`, `""`,
+/// `false`, or `0`).
+/// Like npm, a target is resolved against the package root, so `..` segments are clamped to it.
+pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
+    let Some(pkg) = read_package_json(package_dir) else {
+        return Vec::new();
+    };
+    let has_name = pkg
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| !n.is_empty());
+    let mut targets = Vec::new();
+    // npm expands `directories.bin` whenever `bin` is falsy (`!data.bin`), not only when absent.
+    match pkg.get("bin").filter(|bin| !is_js_falsy(bin)) {
+        Some(serde_json::Value::String(target)) if has_name => {
+            targets.extend(normalize_bin_target(target));
+        }
+        Some(serde_json::Value::Array(list)) => {
+            targets.extend(
+                list.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|target| bin_name_is_valid(target))
+                    .filter_map(normalize_bin_target),
+            );
+        }
+        Some(serde_json::Value::Object(map)) => {
+            targets.extend(
+                map.iter()
+                    .filter(|(name, _)| bin_name_is_valid(name))
+                    .filter_map(|(_, target)| target.as_str())
+                    .filter_map(normalize_bin_target),
+            );
+        }
+        Some(_) => {}
+        None => {
+            let bin_dir = pkg
+                .get("directories")
+                .and_then(|d| d.get("bin"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(normalize_bin_target);
+            if let Some(rel) = bin_dir {
+                collect_files(package_dir, &rel, &mut targets);
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+fn is_js_falsy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
+    }
+}
+
+/// Mirrors npm's `join('/', target).slice(1)`: backslashes become `/`, `.` and empty segments
+/// vanish, and `..` pops a segment but never climbs above the package root.
+fn normalize_bin_target(raw: &str) -> Option<PathBuf> {
+    let unix = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in unix.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.iter().collect())
+}
+
+/// npm drops a bin whose name (or array entry) has no usable basename.
+fn bin_name_is_valid(raw: &str) -> bool {
+    raw.replace(['\\', ':'], "/")
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .is_some_and(|base| base != "." && base != "..")
+}
+
+fn read_package_json(package_dir: &Path) -> Option<serde_json::Value> {
+    let bytes = fs::read(package_dir.join("package.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root.join(rel)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // npm's `glob('**')` skips dot entries, and `normalize` drops names starting with `.`.
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let child = rel.join(entry.file_name());
+        if file_type.is_dir() {
+            collect_files(root, &child, out);
+        } else if file_type.is_file() {
+            out.push(child);
+        }
+    }
+}
+
+/// Replaces every bin target in `package_dir` that shares an inode with the store by an
+/// owner-writable private copy, so `bin-links`' in-place `chmod` never changes a Store Entry.
+#[cfg(unix)]
+fn break_bin_hardlinks(package_dir: &Path) -> Result<(), ExtractError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    for rel in bin_targets(package_dir) {
+        let path = package_dir.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.nlink() <= 1 {
+            continue;
+        }
+        let io_err = |action, source| ExtractError::Io {
+            action,
+            path: path.clone(),
+            source,
+        };
+        let mut tmp_name = OsStr::new(".npm-reflink-bin-").to_os_string();
+        tmp_name.push(path.file_name().unwrap_or_default());
+        let tmp = path.with_file_name(tmp_name);
+        fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
+        let mode = (meta.permissions().mode() | 0o200) & 0o777;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+            .map_err(|e| io_err("chmod", e))?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err("replace", err));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `dest` is absent or a directory holding nothing but `node_modules`.
+fn dest_accepts_package(dest: &Path) -> Result<bool, ExtractError> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() => only_node_modules(dest),
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(source) => Err(ExtractError::Io {
+            action: "inspect",
+            path: dest.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn only_node_modules(dir: &Path) -> Result<bool, ExtractError> {
+    let entries = fs::read_dir(dir).map_err(|source| ExtractError::Io {
+        action: "read",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ExtractError::Io {
+            action: "read",
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if entry.file_name() != "node_modules" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+enum Placement {
+    Placed,
+    Occupied,
+}
+
+/// Moves the materialized `staging` tree onto `dest`. A missing or empty `dest` is replaced with
+/// one `rename`. A `dest` that holds only a `node_modules` directory (created by a concurrent
+/// nested extraction) receives the staged entries one by one.
+fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> {
+    let rename_err = match fs::rename(staging, dest) {
+        Ok(()) => return Ok(Placement::Placed),
+        Err(err) => err,
+    };
+    if !fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+        return Err(ExtractError::Io {
+            action: "rename staged package to",
+            path: dest.to_path_buf(),
+            source: rename_err,
+        });
+    }
+    if !only_node_modules(dest)? || fs::symlink_metadata(staging.join("node_modules")).is_ok() {
+        return Ok(Placement::Occupied);
+    }
+
+    let entries = fs::read_dir(staging).map_err(|source| ExtractError::Io {
+        action: "read",
+        path: staging.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ExtractError::Io {
+            action: "read",
+            path: staging.to_path_buf(),
+            source,
+        })?;
+        let target = dest.join(entry.file_name());
+        fs::rename(entry.path(), &target).map_err(|source| ExtractError::Io {
+            action: "move staged entry to",
+            path: target,
+            source,
+        })?;
+    }
+    fs::remove_dir(staging).map_err(|source| ExtractError::Io {
+        action: "remove",
+        path: staging.to_path_buf(),
+        source,
+    })?;
+    Ok(Placement::Placed)
+}
+
+/// Removes a partially materialized staging directory unless disarmed.
+struct StagingCleanup {
+    path: Option<PathBuf>,
+}
+
+impl StagingCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn staging_path_is_a_dot_sibling_tagged_with_the_request() {
+        let dest = Path::new("/p/node_modules/@scope/pkg");
+        assert_eq!(
+            staging_path(dest, "42-7").unwrap(),
+            Path::new("/p/node_modules/@scope/.npm-reflink-x-42-7-pkg")
+        );
+        assert!(staging_path(Path::new("relative/pkg"), "1-1").is_none());
+        assert!(staging_path(Path::new("/"), "1-1").is_none());
+    }
+
+    #[test]
+    fn needs_mutable_detects_install_scripts_and_binding_gyp() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path();
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","scripts":{"test":"x","prepare":"y"}}"#,
+        );
+        assert!(!needs_mutable(pkg));
+
+        for event in ["preinstall", "install", "postinstall"] {
+            write(
+                &pkg.join("package.json"),
+                &format!(r#"{{"name":"a","scripts":{{"{event}":"node build.js"}}}}"#),
+            );
+            assert!(needs_mutable(pkg), "{event} must make the package mutable");
+        }
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","scripts":{"install":""}}"#,
+        );
+        assert!(!needs_mutable(pkg));
+        write(&pkg.join("binding.gyp"), "{}");
+        assert!(needs_mutable(pkg));
+
+        fs::remove_file(pkg.join("binding.gyp")).unwrap();
+        write(&pkg.join("package.json"), "not json");
+        assert!(
+            needs_mutable(pkg),
+            "unreadable package.json is treated as mutable"
+        );
+
+        write(&pkg.join("package.json"), r#"{"name":"a"}"#);
+        assert!(!needs_mutable(pkg));
+        write(&pkg.join("node_modules/inner/package.json"), "{}");
+        assert!(
+            needs_mutable(pkg),
+            "bundled dependencies are rebuilt by npm and must not share inodes"
+        );
+    }
+
+    #[test]
+    fn bin_targets_normalize_bin_string_array_object_and_directories_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path();
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":"./cli.js"}"#,
+        );
+        assert_eq!(bin_targets(pkg), vec![PathBuf::from("cli.js")]);
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":{"a":"bin/a.js","b":"./bin//b.js","up":"../x","abs":"/etc/cli","win":"bin\\w.js","no":7,"..":"skip.js"}}"#,
+        );
+        assert_eq!(
+            bin_targets(pkg),
+            vec![
+                PathBuf::from("bin/a.js"),
+                PathBuf::from("bin/b.js"),
+                PathBuf::from("bin/w.js"),
+                PathBuf::from("etc/cli"),
+                PathBuf::from("x"),
+            ],
+            "npm resolves targets against the package root, clamping `..`"
+        );
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":["./bin/one.js","bin/sub/../two.js",3]}"#,
+        );
+        assert_eq!(
+            bin_targets(pkg),
+            vec![PathBuf::from("bin/one.js"), PathBuf::from("bin/two.js")]
+        );
+
+        write(&pkg.join("package.json"), r#"{"bin":"cli.js"}"#);
+        assert!(
+            bin_targets(pkg).is_empty(),
+            "a string bin needs a package name"
+        );
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","directories":{"bin":"./tools"}}"#,
+        );
+        write(&pkg.join("tools/one"), "#!/bin/sh\n");
+        write(&pkg.join("tools/sub/two"), "#!/bin/sh\n");
+        write(&pkg.join("tools/.hidden"), "#!/bin/sh\n");
+        write(&pkg.join("tools/.dotdir/three"), "#!/bin/sh\n");
+        let expanded = vec![PathBuf::from("tools/one"), PathBuf::from("tools/sub/two")];
+        assert_eq!(bin_targets(pkg), expanded);
+        for falsy in ["null", "\"\"", "false", "0"] {
+            write(
+                &pkg.join("package.json"),
+                &format!(r#"{{"name":"a","bin":{falsy},"directories":{{"bin":"tools"}}}}"#),
+            );
+            assert_eq!(bin_targets(pkg), expanded, "bin: {falsy}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn break_bin_hardlinks_copies_only_shared_bin_inodes() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store-cli.js");
+        write(&store_file, "#!/usr/bin/env node\n");
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let pkg = dir.path().join("pkg");
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":{"a":"cli.js","b":"own.js"}}"#,
+        );
+        fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
+        write(&pkg.join("own.js"), "#!/usr/bin/env node\n");
+
+        break_bin_hardlinks(&pkg).unwrap();
+
+        let cli = fs::metadata(pkg.join("cli.js")).unwrap();
+        assert_eq!(cli.nlink(), 1);
+        assert_eq!(cli.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::read_to_string(pkg.join("cli.js")).unwrap(),
+            "#!/usr/bin/env node\n"
+        );
+        let store = fs::metadata(&store_file).unwrap();
+        assert_eq!(store.nlink(), 1);
+        assert_eq!(store.permissions().mode() & 0o777, 0o444);
+        assert_eq!(
+            fs::read_dir(&pkg).unwrap().count(),
+            3,
+            "no temp file left behind"
+        );
+    }
+
+    #[test]
+    fn place_staged_replaces_missing_or_empty_dest_and_merges_into_nested_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk_staging = |name: &str| {
+            let staging = dir.path().join(name);
+            write(&staging.join("package.json"), "{}");
+            write(&staging.join("lib/index.js"), "");
+            staging
+        };
+
+        let dest = dir.path().join("missing");
+        assert!(matches!(
+            place_staged(&mk_staging("s1"), &dest).unwrap(),
+            Placement::Placed
+        ));
+        assert!(dest.join("lib/index.js").is_file());
+
+        let dest = dir.path().join("empty");
+        fs::create_dir(&dest).unwrap();
+        assert!(matches!(
+            place_staged(&mk_staging("s2"), &dest).unwrap(),
+            Placement::Placed
+        ));
+        assert!(dest.join("package.json").is_file());
+
+        let dest = dir.path().join("nested");
+        write(&dest.join("node_modules/child/package.json"), "{}");
+        let staging = mk_staging("s3");
+        assert!(matches!(
+            place_staged(&staging, &dest).unwrap(),
+            Placement::Placed
+        ));
+        assert!(dest.join("package.json").is_file());
+        assert!(dest.join("node_modules/child/package.json").is_file());
+        assert!(!staging.exists());
+
+        let dest = dir.path().join("occupied");
+        write(&dest.join("stale.js"), "");
+        let staging = mk_staging("s4");
+        assert!(!dest_accepts_package(&dest).unwrap());
+        assert!(matches!(
+            place_staged(&staging, &dest).unwrap(),
+            Placement::Occupied
+        ));
+        assert!(!dest.join("package.json").exists());
+    }
+}
