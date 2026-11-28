@@ -17,15 +17,21 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    bin_links::{BinLinksError, materialize_bin_links, relative_posix_path, resolve_in_staged},
+    bin_links::{
+        BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links, relative_posix_path,
+        resolve_in_staged,
+    },
     cacache::{CacacheBridge, CacacheError},
     eligibility::{
         Eligibility, InstallCommand, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform,
         evaluate_dir_with_context, node_modules_depth,
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_NAME, HiddenLockfileError, format_hidden_lockfile, is_tree_up_to_date,
+        HIDDEN_LOCKFILE_NAME, HiddenLockfileError, en_locale_cmp, format_hidden_lockfile,
+        is_tree_up_to_date,
     },
+    lockfile::Manifest,
+    policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreError},
 };
 
@@ -63,6 +69,15 @@ pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
 /// lifecycle scripts, for example because npm lacks the private lifecycle API `hook.cjs` loads)
 /// and the root manifest declares an install lifecycle script while `ignore-scripts` is false.
 pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
+
+/// Reason string returned when `--fallback-on-root-scripts` is set (the active npm lacks the
+/// private lifecycle API `hook.cjs` loads) and at least one dependency or workspace lifecycle
+/// script would run (or npm 12+ unreviewed-script reporting is required).
+pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
+
+/// Reason string returned on npm 11+ when a non-root workspace manifest declares `allowScripts`
+/// (npm ignores it and emits `warnWorkspaceAllowScripts`).
+pub const WORKSPACE_ALLOW_SCRIPTS_REASON: &str = "workspace-allow-scripts";
 
 /// Record of a single staged swap or displacement whose displaced previous tree has not yet been
 /// deleted.
@@ -214,6 +229,92 @@ pub enum FastPathStatus {
     Fallback,
 }
 
+/// Lifecycle event phase matching `@npmcli/arborist/lib/arborist/rebuild.js#L147-L164`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LifecycleEvent {
+    Preinstall,
+    Prepare,
+    Install,
+    Postinstall,
+}
+
+impl LifecycleEvent {
+    fn from_event_name(name: &str) -> Option<Self> {
+        match name {
+            "preinstall" => Some(Self::Preinstall),
+            "prepare" => Some(Self::Prepare),
+            "install" => Some(Self::Install),
+            "postinstall" => Some(Self::Postinstall),
+            _ => None,
+        }
+    }
+}
+
+/// Single ordered dependency or workspace lifecycle script invocation for `hook.cjs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedScript {
+    /// Lockfile location (e.g. `"node_modules/esbuild"` or `"node_modules/@demo/pkg-a"`).
+    pub location: String,
+    /// Directory relative to `cwd` where the script runs (`location` for regular deps,
+    /// `link_target` for workspace links).
+    pub cwd_rel: String,
+    /// Lifecycle event to run (`preinstall`, `prepare`, `install`, `postinstall`).
+    pub event: LifecycleEvent,
+    /// `true` when this script belongs to a workspace symlink.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_workspace: bool,
+    /// `true` when the node declares `bin` entries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_bins: bool,
+    /// Lockfile `resolved` URL for `npm_package_resolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    /// Lockfile `integrity` SRI for `npm_package_integrity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+    /// Dependency flags mirrored into `npm_package_{optional,dev,peer,dev_optional}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_optional: bool,
+    /// For `optional: true` nodes, lockfile paths (`optionalSet(node)`) to delete if this script
+    /// fails (`reify.js#L836-L849`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_paths: Vec<String>,
+    /// For `optional: true` nodes, `.bin` symlink paths relative to `cwd` to delete on failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_bins: Vec<String>,
+}
+
+/// Single `(event, command)` pair rendered in npm's unreviewed/blocked scripts summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEventCommand {
+    pub event: String,
+    pub cmd: String,
+}
+
+/// Dependency with install scripts not covered by `allowScripts` (blocked on npm 12+, advisory on
+/// npm 11.20+; mirrors `lib/utils/reify-output.js#L236-L272`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreviewedScript {
+    /// Lockfile location (e.g. `"node_modules/esbuild"`).
+    pub location: String,
+    /// Trusted display name (`versionFromTgz` with fallback to folder name).
+    pub name: String,
+    /// Trusted display version (`versionFromTgz` with fallback to lockfile version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Ordered lifecycle events (`preinstall`, `install`, `postinstall`) and their command bodies.
+    pub scripts: Vec<ScriptEventCommand>,
+}
+
 /// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,7 +324,13 @@ pub struct FastPathResult {
     pub added: usize,
     pub elapsed_ms: u64,
     pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_plan: Vec<PlannedScript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreviewed_scripts: Vec<UnreviewedScript>,
     pub ignore_scripts: bool,
+    #[serde(default)]
+    pub foreground_scripts: bool,
     pub silent: bool,
     pub quiet: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,28 +338,47 @@ pub struct FastPathResult {
 }
 
 impl FastPathResult {
-    fn done(plan: &Plan, added: usize, elapsed: Duration, scripts: Vec<String>) -> Self {
+    fn done(
+        plan: &Plan,
+        added: usize,
+        elapsed: Duration,
+        scripts: Vec<String>,
+        script_plan: Vec<PlannedScript>,
+        unreviewed_scripts: Vec<UnreviewedScript>,
+    ) -> Self {
         Self {
             status: FastPathStatus::Done,
             reason: None,
             added,
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
+            script_plan,
+            unreviewed_scripts,
             ignore_scripts: plan.ignore_scripts,
+            foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
         }
     }
 
-    fn noop(plan: &Plan, elapsed: Duration) -> Self {
+    fn noop(
+        plan: &Plan,
+        elapsed: Duration,
+        scripts: Vec<String>,
+        script_plan: Vec<PlannedScript>,
+        unreviewed_scripts: Vec<UnreviewedScript>,
+    ) -> Self {
         Self {
             status: FastPathStatus::Noop,
             reason: None,
             added: 0,
             elapsed_ms: elapsed.as_millis() as u64,
-            scripts: Vec::new(),
+            scripts,
+            script_plan,
+            unreviewed_scripts,
             ignore_scripts: plan.ignore_scripts,
+            foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
@@ -266,7 +392,10 @@ impl FastPathResult {
             added: 0,
             elapsed_ms: elapsed.as_millis() as u64,
             scripts: Vec::new(),
+            script_plan: Vec::new(),
+            unreviewed_scripts: Vec::new(),
             ignore_scripts: false,
+            foreground_scripts: false,
             silent: false,
             quiet: false,
             script_shell: None,
@@ -402,77 +531,85 @@ pub fn run_fast_path(
         path: opts.cwd.join("package.json"),
         source: io::Error::other("missing loaded manifests for eligible plan"),
     })?;
+    let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
 
-    // 1a. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
+    let npm_major = opts
+        .npm_major
+        .or_else(|| {
+            opts.runtime
+                .as_ref()
+                .and_then(detect_npm_major_from_runtime)
+        })
+        .unwrap_or(11);
+    let policy = ScriptPolicy::resolve(npm_major, &manifests.root, &config, &argv_refs);
+
+    let emit_fallback = |reason: &str, timings: &PhaseTimings| {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
+        }
+        FastPathResult::fallback(reason, elapsed)
+    };
+
+    // 1a. Policy-level fallback (e.g. CLI/env `--allow-scripts`, unsupported/invalid allowScripts
+    //     spec, or `.npmrc` shadowed by `package.json#allowScripts`).
+    if let Some(reason) = policy.fallback_reason() {
+        return Ok(emit_fallback(reason, &timings));
+    }
+
+    // npm 11.20+ and 12+ emit `warnWorkspaceAllowScripts` when any non-root workspace declares
+    // `allowScripts`; hand off to vanilla npm so the warning is preserved.
+    if npm_major >= 11
+        && manifests
+            .workspaces
+            .values()
+            .any(|ws| ws.allow_scripts.is_some())
+    {
+        return Ok(emit_fallback(WORKSPACE_ALLOW_SCRIPTS_REASON, &timings));
+    }
+
+    // 1b. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
     //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
     //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
     //     twice on fallback.
-    if opts.npm_major.is_some_and(|m| m >= 12)
-        && !plan.ignore_scripts
-        && manifests.root.has_preinstall_script()
-    {
-        let elapsed = total_start.elapsed();
-        if opts.debug {
-            timings.emit_debug(
-                FastPathStatus::Fallback,
-                Some(ROOT_PREINSTALL_REASON),
-                elapsed,
-            );
-        }
-        return Ok(FastPathResult::fallback(ROOT_PREINSTALL_REASON, elapsed));
+    if npm_major >= 12 && !policy.ignore_scripts() && manifests.root.has_preinstall_script() {
+        return Ok(emit_fallback(ROOT_PREINSTALL_REASON, &timings));
     }
 
-    // 1a'. The caller cannot run root lifecycle scripts: fall back while scripts are enabled.
+    // 1c. The caller lacks npm's private lifecycle API: fall back while root scripts are enabled.
     if opts.fallback_on_root_scripts
-        && !plan.ignore_scripts
+        && !policy.ignore_scripts()
         && manifests.root.has_install_lifecycle_script(&opts.cwd)
     {
-        let elapsed = total_start.elapsed();
-        if opts.debug {
-            timings.emit_debug(
-                FastPathStatus::Fallback,
-                Some(ROOT_LIFECYCLE_SCRIPT_REASON),
-                elapsed,
-            );
-        }
-        return Ok(FastPathResult::fallback(
-            ROOT_LIFECYCLE_SCRIPT_REASON,
-            elapsed,
-        ));
+        return Ok(emit_fallback(ROOT_LIFECYCLE_SCRIPT_REASON, &timings));
     }
 
-    // 1b. If the caller does not execute dependency or workspace lifecycle scripts yet, fall back
-    //     BEFORE modifying `node_modules` so `npm install` never sees a fresh Hidden Lockfile and
-    //     skips dependency/workspace scripts.
+    // 1d. Pre-flight `--strict-allow-scripts` against lockfile `hasInstallScript` entries BEFORE
+    //     no-op check or cache/filesystem touches (matches `strictAllowScriptsPreflight` running
+    //     before `arb.reify()` in `lib/commands/install.js#L175` and `lib/commands/ci.js#L92`).
+    if policy.strict_allow_scripts() {
+        for node in &plan.nodes {
+            if node.mutable
+                && let Decision::Fallback(reason) =
+                    policy.decide(&script_package_for_node(node, true))
+            {
+                return Ok(emit_fallback(&reason, &timings));
+            }
+        }
+    }
+
+    // 1e. Temporary caller opt-in to fall back on dependency/workspace scripts (removed once
+    //     `hook.cjs` executes `scriptPlan` directly).
     if opts.fallback_on_dep_scripts && !plan.ignore_scripts && plan.nodes.iter().any(|n| n.mutable)
     {
-        let elapsed = total_start.elapsed();
-        if opts.debug {
-            timings.emit_debug(
-                FastPathStatus::Fallback,
-                Some(HAS_INSTALL_SCRIPT_REASON),
-                elapsed,
-            );
-        }
-        return Ok(FastPathResult::fallback(HAS_INSTALL_SCRIPT_REASON, elapsed));
+        return Ok(emit_fallback(HAS_INSTALL_SCRIPT_REASON, &timings));
     }
 
     if opts.fallback_on_dep_scripts
         && !plan.ignore_scripts
         && has_workspace_lifecycle_scripts(&opts.cwd, &plan, &manifests)
     {
-        let elapsed = total_start.elapsed();
-        if opts.debug {
-            timings.emit_debug(
-                FastPathStatus::Fallback,
-                Some(WORKSPACE_INSTALL_SCRIPT_REASON),
-                elapsed,
-            );
-        }
-        return Ok(FastPathResult::fallback(
-            WORKSPACE_INSTALL_SCRIPT_REASON,
-            elapsed,
-        ));
+        return Ok(emit_fallback(WORKSPACE_INSTALL_SCRIPT_REASON, &timings));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
@@ -487,37 +624,25 @@ pub fn run_fast_path(
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
         if up_to_date {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::Noop, None, elapsed);
-            }
-            return Ok(FastPathResult::noop(&plan, elapsed));
+            return Ok(build_noop_or_fallback(
+                opts,
+                &plan,
+                &manifests,
+                &policy,
+                npm_major,
+                &timings,
+                total_start,
+            ));
         }
         if has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots) {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(
-                    FastPathStatus::Fallback,
-                    Some(EXISTING_TREE_REASON),
-                    elapsed,
-                );
-            }
-            return Ok(FastPathResult::fallback(EXISTING_TREE_REASON, elapsed));
+            return Ok(emit_fallback(EXISTING_TREE_REASON, &timings));
         }
     }
 
     // 3. Validate that every root and workspace target in the plan can be staged and committed
     //    safely under our project-level publication protocol before touching disk or caches.
     if !can_commit_plan_safely(&opts.cwd, &plan, &manifests, &required_nm_roots) {
-        let elapsed = total_start.elapsed();
-        if opts.debug {
-            timings.emit_debug(
-                FastPathStatus::Fallback,
-                Some(UNSAFE_COMMIT_REASON),
-                elapsed,
-            );
-        }
-        return Ok(FastPathResult::fallback(UNSAFE_COMMIT_REASON, elapsed));
+        return Ok(emit_fallback(UNSAFE_COMMIT_REASON, &timings));
     }
 
     // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
@@ -529,15 +654,29 @@ pub fn run_fast_path(
         let report = bridge.ensure_all(&integrities)?;
         timings.cacache = t_cacache.elapsed();
         if !report.is_complete() {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::Fallback, Some(CACHE_MISS_REASON), elapsed);
-            }
-            return Ok(FastPathResult::fallback(CACHE_MISS_REASON, elapsed));
+            return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
         }
     } else {
         timings.cacache = t_cacache.elapsed();
     }
+
+    // 4b. Inspect unpacked Store Entries (for `hasInstallScript` and `binding.gyp`) and workspace
+    //     manifests to resolve the rebuild.js-ordered script plan and npm 11+/12+ unreviewed
+    //     scripts list BEFORE staging or mutating `node_modules`.
+    let resolved_scripts = match resolve_plan_scripts(
+        &opts.cwd,
+        &plan,
+        &manifests,
+        &store,
+        &policy,
+        npm_major,
+        opts.fallback_on_root_scripts,
+    )? {
+        ScriptPlanOutcome::Ready(resolved) => resolved,
+        ScriptPlanOutcome::Fallback(reason) => {
+            return Ok(emit_fallback(&reason, &timings));
+        }
+    };
 
     let preserve_dots = plan.command == InstallCommand::Install;
     let root_nm_abs = opts.cwd.join("node_modules");
@@ -559,6 +698,8 @@ pub fn run_fast_path(
             opts,
             &plan,
             &manifests,
+            &policy,
+            npm_major,
             &required_nm_roots,
             &timings,
             total_start,
@@ -602,7 +743,14 @@ pub fn run_fast_path(
         if opts.debug {
             timings.emit_debug(FastPathStatus::Done, None, elapsed);
         }
-        return Ok(FastPathResult::done(&plan, 0, elapsed, Vec::new()));
+        return Ok(FastPathResult::done(
+            &plan,
+            0,
+            elapsed,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
@@ -627,7 +775,14 @@ pub fn run_fast_path(
     // 6. Materialize packages in parallel, depth-by-depth so parent packages always exist before
     //    nested `node_modules` are created inside them (required by macOS APFS `clonefile`).
     let t_mat = Instant::now();
-    materialize_plan_nodes(&opts.cwd, &plan, &store, &staged_nm_roots, materializer)?;
+    materialize_plan_nodes(
+        &opts.cwd,
+        &plan,
+        &store,
+        &staged_nm_roots,
+        &resolved_scripts.extra_mutable_paths,
+        materializer,
+    )?;
     timings.materialize = t_mat.elapsed();
 
     // 7. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
@@ -669,6 +824,8 @@ pub fn run_fast_path(
             opts,
             &plan,
             &manifests,
+            &policy,
+            npm_major,
             &required_nm_roots,
             &timings,
             total_start,
@@ -770,18 +927,6 @@ pub fn run_fast_path(
         })?;
     timings.touch = t_touch.elapsed();
 
-    // 11. Collect ordered dependency and workspace lifecycle scripts (depth-first, path-ordered;
-    //     empty when `--ignore-scripts` is active).
-    let scripts: Vec<String> = if plan.ignore_scripts {
-        Vec::new()
-    } else {
-        plan.nodes
-            .iter()
-            .filter(|n| n.mutable || node_has_workspace_lifecycle_scripts(&opts.cwd, n, &manifests))
-            .map(|n| n.path.clone())
-            .collect()
-    };
-
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Done, None, elapsed);
@@ -791,8 +936,458 @@ pub fn run_fast_path(
         &plan,
         plan.nodes.len(),
         elapsed,
-        scripts,
+        resolved_scripts.scripts,
+        resolved_scripts.script_plan,
+        resolved_scripts.unreviewed_scripts,
     ))
+}
+
+fn detect_npm_major_from_runtime(runtime: &NpmRuntime) -> Option<u32> {
+    let raw = fs::read_to_string(runtime.npm_dir.join("package.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
+        return None;
+    }
+    val.get("version")
+        .and_then(serde_json::Value::as_str)?
+        .split('.')
+        .next()?
+        .parse::<u32>()
+        .ok()
+        .filter(|&m| m > 0)
+}
+
+fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> ScriptPackage<'_> {
+    let (resolved, is_workspace) = match &node.kind {
+        PlannedNodeKind::Package { resolved, .. } => (Some(resolved.as_str()), false),
+        PlannedNodeKind::Link { .. } => (None, true),
+    };
+    ScriptPackage {
+        path: &node.path,
+        name: &node.name,
+        version: node.version.as_deref(),
+        resolved,
+        is_workspace,
+        in_bundle: false,
+        has_install_script,
+    }
+}
+
+struct ResolvedPlanScripts {
+    scripts: Vec<String>,
+    script_plan: Vec<PlannedScript>,
+    unreviewed_scripts: Vec<UnreviewedScript>,
+    extra_mutable_paths: BTreeSet<String>,
+}
+
+enum ScriptPlanOutcome {
+    Ready(ResolvedPlanScripts),
+    Fallback(String),
+}
+
+struct NodeScriptInfo<'a> {
+    node: &'a PlannedNode,
+    cwd_rel: String,
+    is_workspace: bool,
+    events: Vec<(LifecycleEvent, String)>,
+}
+
+fn read_pkg_install_scripts(dir: &Path, include_prepare: bool) -> Vec<(LifecycleEvent, String)> {
+    let manifest = fs::read_to_string(dir.join("package.json"))
+        .ok()
+        .and_then(|raw| Manifest::parse(&raw).ok().map(Manifest::into_owned))
+        .unwrap_or_default();
+    manifest
+        .resolve_install_scripts(dir, include_prepare)
+        .into_iter()
+        .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+        .collect()
+}
+
+fn resolve_plan_scripts(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    store: &Store,
+    policy: &Policy,
+    npm_major: u32,
+    fallback_on_lifecycle_api: bool,
+) -> Result<ScriptPlanOutcome, FastPathError> {
+    let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+    let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+    let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
+    let mut extra_mutable_paths: BTreeSet<String> = BTreeSet::new();
+
+    for node in &plan.nodes {
+        match &node.kind {
+            PlannedNodeKind::Package { integrity, .. } => {
+                let parsed = Integrity::parse(integrity)?;
+                let entry =
+                    store
+                        .lookup(&parsed)
+                        .ok_or_else(|| FastPathError::MissingStoreEntry {
+                            integrity: integrity.clone(),
+                            path: store.entry_path(&parsed),
+                        })?;
+                let entry_dir = entry.path();
+                let has_binding_gyp = entry_dir.join("binding.gyp").is_file();
+                if !node.mutable && !has_binding_gyp {
+                    continue;
+                }
+
+                let events = read_pkg_install_scripts(entry_dir, false);
+                if events.is_empty() {
+                    // Mirrors `@npmcli/arborist/lib/install-scripts.js#L81-L108`: a lockfile
+                    // `hasInstallScript: true` package whose unpacked tarball has no scripts and
+                    // no `binding.gyp` (e.g. `fsevents@2.3.2`) has nothing for `rebuild.js` to
+                    // execute, but npm 11.20+/12+ still flags it in `collectUnreviewedScripts`
+                    // with the sentinel `install: (install scripts present)`.
+                    if node.mutable {
+                        let script_pkg = script_package_for_node(node, true);
+                        if let Decision::Fallback(reason) = policy.decide(&script_pkg) {
+                            return Ok(ScriptPlanOutcome::Fallback(reason));
+                        }
+                        if policy.is_unreviewed(&script_pkg) {
+                            let sentinel = vec![(
+                                LifecycleEvent::Install,
+                                "(install scripts present)".to_owned(),
+                            )];
+                            unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &sentinel));
+                        }
+                    }
+                    continue;
+                }
+                if !node.mutable {
+                    extra_mutable_paths.insert(node.path.clone());
+                }
+
+                let script_pkg = script_package_for_node(node, true);
+                match policy.decide(&script_pkg) {
+                    Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
+                    Decision::Run => {
+                        if policy.is_unreviewed(&script_pkg) {
+                            unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                        }
+                        dep_runs.push(NodeScriptInfo {
+                            node,
+                            cwd_rel: node.path.clone(),
+                            is_workspace: false,
+                            events,
+                        });
+                    }
+                    Decision::Skip(SkipReason::Unreviewed) => {
+                        unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                    }
+                    Decision::Skip(_) => {}
+                }
+            }
+            PlannedNodeKind::Link { link_target } => {
+                let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
+                    continue;
+                };
+                let events: Vec<(LifecycleEvent, String)> = ws_manifest
+                    .resolve_install_scripts(&cwd.join(link_target), true)
+                    .into_iter()
+                    .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                    .collect();
+                if events.is_empty() {
+                    continue;
+                }
+                let script_pkg = script_package_for_node(node, true);
+                match policy.decide(&script_pkg) {
+                    Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
+                    Decision::Run => {
+                        link_runs.push(NodeScriptInfo {
+                            node,
+                            cwd_rel: link_target.clone(),
+                            is_workspace: true,
+                            events,
+                        });
+                    }
+                    Decision::Skip(_) => {}
+                }
+            }
+        }
+    }
+
+    if fallback_on_lifecycle_api
+        && (!dep_runs.is_empty()
+            || !link_runs.is_empty()
+            || (npm_major >= 12 && !unreviewed_scripts.is_empty()))
+    {
+        return Ok(ScriptPlanOutcome::Fallback(
+            LIFECYCLE_API_UNAVAILABLE_REASON.to_owned(),
+        ));
+    }
+
+    let planned_bins = plan_bin_links(plan)?;
+    let (scripts, script_plan) =
+        assemble_rebuild_ordered_scripts(&mut dep_runs, &mut link_runs, &planned_bins);
+    unreviewed_scripts.sort_by(|a, b| {
+        node_modules_depth(&a.location)
+            .cmp(&node_modules_depth(&b.location))
+            .then_with(|| en_locale_cmp(&a.location, &b.location))
+    });
+
+    Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {
+        scripts,
+        script_plan,
+        unreviewed_scripts,
+        extra_mutable_paths,
+    }))
+}
+
+fn build_noop_or_fallback(
+    opts: &FastPathOptions,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> FastPathResult {
+    let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+    let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
+
+    if !policy.ignore_scripts() {
+        for node in &plan.nodes {
+            match &node.kind {
+                PlannedNodeKind::Link { link_target } => {
+                    let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
+                        continue;
+                    };
+                    let events: Vec<(LifecycleEvent, String)> = ws_manifest
+                        .resolve_install_scripts(&opts.cwd.join(link_target), true)
+                        .into_iter()
+                        .filter_map(|(ev, cmd)| {
+                            LifecycleEvent::from_event_name(ev).map(|e| (e, cmd))
+                        })
+                        .collect();
+                    if events.is_empty() {
+                        continue;
+                    }
+                    let script_pkg = script_package_for_node(node, true);
+                    match policy.decide(&script_pkg) {
+                        Decision::Fallback(reason) => {
+                            let elapsed = total_start.elapsed();
+                            if opts.debug {
+                                timings.emit_debug(
+                                    FastPathStatus::Fallback,
+                                    Some(&reason),
+                                    elapsed,
+                                );
+                            }
+                            return FastPathResult::fallback(reason, elapsed);
+                        }
+                        Decision::Run => {
+                            link_runs.push(NodeScriptInfo {
+                                node,
+                                cwd_rel: link_target.clone(),
+                                is_workspace: true,
+                                events,
+                            });
+                        }
+                        Decision::Skip(_) => {}
+                    }
+                }
+                PlannedNodeKind::Package { .. } if npm_major >= 11 => {
+                    let pkg_dir = opts.cwd.join(&node.path);
+                    if !node.mutable && !pkg_dir.join("binding.gyp").is_file() {
+                        continue;
+                    }
+                    let events = read_pkg_install_scripts(&pkg_dir, false);
+                    let effective_events = if events.is_empty() && node.mutable {
+                        vec![(
+                            LifecycleEvent::Install,
+                            "(install scripts present)".to_owned(),
+                        )]
+                    } else if events.is_empty() {
+                        continue;
+                    } else {
+                        events
+                    };
+                    let script_pkg = script_package_for_node(node, true);
+                    if policy.strict_allow_scripts() && policy.is_unreviewed(&script_pkg) {
+                        let elapsed = total_start.elapsed();
+                        if opts.debug {
+                            timings.emit_debug(
+                                FastPathStatus::Fallback,
+                                Some("strict-allow-scripts"),
+                                elapsed,
+                            );
+                        }
+                        return FastPathResult::fallback("strict-allow-scripts", elapsed);
+                    }
+                    if policy.is_unreviewed(&script_pkg) {
+                        unreviewed_scripts
+                            .push(make_unreviewed_entry(&script_pkg, &effective_events));
+                    }
+                }
+                PlannedNodeKind::Package { .. } => {}
+            }
+        }
+    }
+
+    if opts.fallback_on_root_scripts
+        && (!link_runs.is_empty() || (npm_major >= 12 && !unreviewed_scripts.is_empty()))
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(LIFECYCLE_API_UNAVAILABLE_REASON),
+                elapsed,
+            );
+        }
+        return FastPathResult::fallback(LIFECYCLE_API_UNAVAILABLE_REASON, elapsed);
+    }
+
+    let mut empty_deps: Vec<NodeScriptInfo<'_>> = Vec::new();
+    let planned_bins = plan_bin_links(plan).unwrap_or_default();
+    let (scripts, script_plan) =
+        assemble_rebuild_ordered_scripts(&mut empty_deps, &mut link_runs, &planned_bins);
+    unreviewed_scripts.sort_by(|a, b| {
+        node_modules_depth(&a.location)
+            .cmp(&node_modules_depth(&b.location))
+            .then_with(|| en_locale_cmp(&a.location, &b.location))
+    });
+
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        timings.emit_debug(FastPathStatus::Noop, None, elapsed);
+    }
+    FastPathResult::noop(plan, elapsed, scripts, script_plan, unreviewed_scripts)
+}
+
+fn make_unreviewed_entry(
+    pkg: &ScriptPackage<'_>,
+    events: &[(LifecycleEvent, String)],
+) -> UnreviewedScript {
+    let (name, version) = trusted_display_identity(pkg);
+    let scripts = events
+        .iter()
+        .map(|(ev, cmd)| {
+            let event = match ev {
+                LifecycleEvent::Preinstall => "preinstall",
+                LifecycleEvent::Prepare => "prepare",
+                LifecycleEvent::Install => "install",
+                LifecycleEvent::Postinstall => "postinstall",
+            };
+            ScriptEventCommand {
+                event: event.to_owned(),
+                cmd: cmd.clone(),
+            }
+        })
+        .collect();
+    UnreviewedScript {
+        location: pkg.path.to_owned(),
+        name,
+        version,
+        scripts,
+    }
+}
+
+/// Assembles `scripts` and `script_plan` in exact `@npmcli/arborist/lib/arborist/rebuild.js` order:
+/// 1. Regular dependencies sorted by `(depth, en_locale_cmp(path))`: `preinstall`, then `install`,
+///    then `postinstall` (`rebuild.js#L18, L62, L147-L164`).
+/// 2. Workspace links sorted by `(depth, en_locale_cmp(path))`: `preinstall`, then `prepare`,
+///    then `install`, then `postinstall` (`rebuild.js#L65-L74, L147-L164`).
+fn assemble_rebuild_ordered_scripts(
+    dep_runs: &mut [NodeScriptInfo<'_>],
+    link_runs: &mut [NodeScriptInfo<'_>],
+    planned_bins: &[PlannedBinLink],
+) -> (Vec<String>, Vec<PlannedScript>) {
+    let cmp_info = |a: &NodeScriptInfo<'_>, b: &NodeScriptInfo<'_>| {
+        node_modules_depth(&a.node.path)
+            .cmp(&node_modules_depth(&b.node.path))
+            .then_with(|| en_locale_cmp(&a.node.path, &b.node.path))
+    };
+    dep_runs.sort_by(cmp_info);
+    link_runs.sort_by(cmp_info);
+
+    let mut bins_by_node: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for bin in planned_bins {
+        bins_by_node
+            .entry(bin.node_path.as_str())
+            .or_default()
+            .push(bin.link_rel_path.as_str());
+    }
+
+    let make_planned = |info: &NodeScriptInfo<'_>, event: LifecycleEvent| -> PlannedScript {
+        let (resolved, integrity) = match &info.node.kind {
+            PlannedNodeKind::Package {
+                resolved,
+                integrity,
+            } => (Some(resolved.clone()), Some(integrity.clone())),
+            PlannedNodeKind::Link { .. } => (None, None),
+        };
+        let (optional_remove_paths, optional_remove_bins) = if info.node.optional {
+            let paths = if info.node.optional_set.is_empty() {
+                vec![info.node.path.clone()]
+            } else {
+                info.node.optional_set.clone()
+            };
+            let mut bin_set: BTreeSet<String> = BTreeSet::new();
+            for p in &paths {
+                if let Some(links) = bins_by_node.get(p.as_str()) {
+                    for l in links {
+                        bin_set.insert((*l).to_owned());
+                    }
+                }
+            }
+            (paths, bin_set.into_iter().collect())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        PlannedScript {
+            location: info.node.path.clone(),
+            cwd_rel: info.cwd_rel.clone(),
+            event,
+            is_workspace: info.is_workspace,
+            has_bins: !info.node.bins.is_empty(),
+            resolved,
+            integrity,
+            optional: info.node.optional,
+            dev: info.node.dev,
+            peer: info.node.peer,
+            dev_optional: info.node.dev_optional,
+            optional_remove_paths,
+            optional_remove_bins,
+        }
+    };
+
+    let mut scripts: Vec<String> = Vec::with_capacity(dep_runs.len() + link_runs.len());
+    for info in dep_runs.iter().chain(link_runs.iter()) {
+        scripts.push(info.node.path.clone());
+    }
+
+    let mut script_plan: Vec<PlannedScript> = Vec::new();
+    for phase in [
+        LifecycleEvent::Preinstall,
+        LifecycleEvent::Install,
+        LifecycleEvent::Postinstall,
+    ] {
+        for info in dep_runs.iter() {
+            if info.events.iter().any(|(ev, _)| *ev == phase) {
+                script_plan.push(make_planned(info, phase));
+            }
+        }
+    }
+    for phase in [
+        LifecycleEvent::Preinstall,
+        LifecycleEvent::Prepare,
+        LifecycleEvent::Install,
+        LifecycleEvent::Postinstall,
+    ] {
+        for info in link_runs.iter() {
+            if info.events.iter().any(|(ev, _)| *ev == phase) {
+                script_plan.push(make_planned(info, phase));
+            }
+        }
+    }
+
+    (scripts, script_plan)
 }
 
 fn node_has_workspace_lifecycle_scripts(
@@ -861,40 +1456,45 @@ fn acquire_project_lock_or_fallback(
 /// lifecycle scripts that generate files inside it) before this run takes the lock. Returns
 /// `Some` when this run must not touch the live trees: `noop` when an `install` now finds the tree
 /// up to date, otherwise a fallback before anything is replaced.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "lock-protected revalidation needs the same inputs as pre-staging checks"
+)]
 fn revalidate_under_lock(
     opts: &FastPathOptions,
     plan: &Plan,
     manifests: &crate::lockfile::ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
     required_nm_roots: &BTreeSet<String>,
     timings: &PhaseTimings,
     total_start: Instant,
 ) -> Option<FastPathResult> {
     let is_install = plan.command == InstallCommand::Install;
-    let reason = if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
-        None
-    } else if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
-    {
-        Some(EXISTING_TREE_REASON)
-    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
-        Some(UNSAFE_COMMIT_REASON)
-    } else {
-        return None;
-    };
-    let elapsed = total_start.elapsed();
-    match reason {
-        Some(reason) => {
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
-            }
-            Some(FastPathResult::fallback(reason, elapsed))
-        }
-        None => {
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::Noop, None, elapsed);
-            }
-            Some(FastPathResult::noop(plan, elapsed))
-        }
+    if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
+        return Some(build_noop_or_fallback(
+            opts,
+            plan,
+            manifests,
+            policy,
+            npm_major,
+            timings,
+            total_start,
+        ));
     }
+    let reason =
+        if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots) {
+            EXISTING_TREE_REASON
+        } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+            UNSAFE_COMMIT_REASON
+        } else {
+            return None;
+        };
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
+    }
+    Some(FastPathResult::fallback(reason, elapsed))
 }
 
 /// Returns `true` when root `node_modules` or any workspace `node_modules` already contains state
@@ -1120,6 +1720,7 @@ fn materialize_plan_nodes(
     plan: &Plan,
     store: &Store,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
+    extra_mutable_paths: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(), FastPathError> {
     let mut by_depth: BTreeMap<usize, Vec<&PlannedNode>> = BTreeMap::new();
@@ -1180,8 +1781,9 @@ fn materialize_plan_nodes(
         pkg_tasks
             .par_iter()
             .try_for_each(|(node, src, dst)| -> Result<(), FastPathError> {
+                let mutable = node.mutable || extra_mutable_paths.contains(&node.path);
                 materializer
-                    .materialize_package(src, dst, node.mutable)
+                    .materialize_package(src, dst, mutable)
                     .map_err(|source| FastPathError::Materialize {
                         package: node.path.clone(),
                         src: src.clone(),
