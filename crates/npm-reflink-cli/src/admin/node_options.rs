@@ -74,17 +74,15 @@ pub fn split(value: &str) -> Vec<String> {
     args
 }
 
-/// Returns whether `NODE_OPTIONS` preloads `hook` via `--require <path>`, `--require=<path>`,
-/// `-r <path>`, or `-r=<path>`.
+/// Returns whether `NODE_OPTIONS` preloads `hook` via `--require <path>`, `--require=<path>`, or
+/// `-r <path>`. Node rejects `-r=<path>` in `NODE_OPTIONS`, so that spelling does not count.
 pub fn requires(value: &str, hook: &Path) -> bool {
     let args = split(value);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let path = match arg.as_str() {
             "--require" | "-r" => iter.next().map(String::as_str),
-            other => other
-                .strip_prefix("--require=")
-                .or_else(|| other.strip_prefix("-r=")),
+            other => other.strip_prefix("--require="),
         };
         if path.is_some_and(|p| same_path(Path::new(p), hook)) {
             return true;
@@ -112,9 +110,21 @@ pub fn hook_version(contents: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fs, path::Path, process::Command};
+
+    use tempfile::TempDir;
 
     use super::{hook_version, require_fragment, requires, split};
+
+    /// The spellings `requires` recognizes, for a hook at `hook`.
+    fn recognized_forms(hook: &str) -> Vec<String> {
+        vec![
+            format!("--require {hook}"),
+            format!("--require={hook}"),
+            format!("--inspect-port=0 -r {hook}"),
+            format!(r#"--require "{hook}""#),
+        ]
+    }
 
     #[test]
     fn splits_like_node() {
@@ -139,11 +149,13 @@ mod tests {
         for value in [
             "--require /home/u/.npm-reflink/hook.cjs",
             "--require=/home/u/.npm-reflink/hook.cjs",
-            "--inspect -r /home/u/.npm-reflink/hook.cjs",
-            "-r=/home/u/.npm-reflink/hook.cjs --max-old-space-size=1",
+            "--inspect -r /home/u/.npm-reflink/hook.cjs --max-old-space-size=1",
             r#"--require "/home/u/.npm-reflink/hook.cjs""#,
         ] {
             assert!(requires(value, hook), "{value}");
+        }
+        for value in recognized_forms("/home/u/.npm-reflink/hook.cjs") {
+            assert!(requires(&value, hook), "{value}");
         }
         for value in [
             "",
@@ -151,9 +163,55 @@ mod tests {
             "/home/u/.npm-reflink/hook.cjs",
             "--require",
             "--import /home/u/.npm-reflink/hook.cjs",
+            // Node refuses to start with this spelling in `NODE_OPTIONS`.
+            "-r=/home/u/.npm-reflink/hook.cjs",
         ] {
             assert!(!requires(value, hook), "{value}");
         }
+    }
+
+    /// Starts `node` with `NODE_OPTIONS` set to `value` and returns whether it ran `hook`, or
+    /// `None` when `node` is not installed.
+    fn node_loads(value: &str) -> Option<Result<(), String>> {
+        let mut cmd = Command::new("node");
+        cmd.args([
+            "-e",
+            "process.exit(globalThis.__npmReflinkHook === 1 ? 0 : 3)",
+        ])
+        .env_clear()
+        .env("NODE_OPTIONS", value);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd.output().ok()?;
+        Some(if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        })
+    }
+
+    #[test]
+    fn real_node_starts_with_every_recognized_form() {
+        let tmp = TempDir::new().unwrap();
+        let hook = tmp.path().join("hook.cjs");
+        fs::write(&hook, "globalThis.__npmReflinkHook = 1;\n").unwrap();
+        let hook = hook.to_str().unwrap();
+        for value in recognized_forms(hook) {
+            assert!(requires(&value, Path::new(hook)), "{value}");
+            let Some(result) = node_loads(&value) else {
+                return;
+            };
+            assert_eq!(result, Ok(()), "{value}");
+        }
+        // The rejected spelling really does stop Node.
+        let rejected = format!("-r={hook}");
+        assert!(!requires(&rejected, Path::new(hook)));
+        assert!(node_loads(&rejected).is_some_and(|r| r.is_err()));
     }
 
     #[test]
