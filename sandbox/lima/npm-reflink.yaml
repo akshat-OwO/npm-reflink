@@ -1,0 +1,272 @@
+# Lima VM template for npm-reflink Linux filesystem testing and benchmarking.
+# Managed by scripts/sandbox.sh (instance: npm-reflink-dev).
+#
+# Three 8 GiB sparse additional disks are attached unformatted and formatted
+# inside the guest as btrfs, xfs (reflink=1), and ext4, mounted at:
+#   /mnt/btrfs
+#   /mnt/xfs
+#   /mnt/ext4
+#
+# The host repository is mounted read-only at /workspace; Cargo builds into
+# the VM-local target directory ($HOME/.cache/npm-reflink-target).
+
+minimumLimaVersion: 2.0.0
+
+vmType: "vz"
+arch: "aarch64"
+
+cpus: 4
+memory: "6GiB"
+disk: "20GiB"
+
+base:
+  - template:_images/ubuntu-24.04
+
+containerd:
+  system: false
+  user: false
+
+param:
+  repoDir: "."
+
+mountType: "virtiofs"
+mounts:
+  - location: "{{.Param.repoDir}}"
+    mountPoint: "/workspace"
+    writable: false
+
+additionalDisks:
+  - name: "npm-reflink-dev-btrfs"
+    format: false
+    mount: false
+  - name: "npm-reflink-dev-xfs"
+    format: false
+    mount: false
+  - name: "npm-reflink-dev-ext4"
+    format: false
+    mount: false
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        btrfs-progs \
+        build-essential \
+        ca-certificates \
+        curl \
+        e2fsprogs \
+        git \
+        hyperfine \
+        jq \
+        pkg-config \
+        unzip \
+        xfsprogs
+
+      mkdir -p /mnt/btrfs /mnt/xfs /mnt/ext4 /opt/npm-reflink
+
+      resolve_disk() {
+        local fs_label="$1"
+        local dev=""
+
+        # On reboot, match the previously formatted filesystem by label.
+        dev="$(blkid -L "$fs_label" 2>/dev/null || true)"
+        if [ -n "$dev" ]; then
+          echo "$dev"
+          return 0
+        fi
+
+        # On first boot, pick the next blank whole disk with no partitions,
+        # filesystem signature, or active mount.
+        local candidate
+        while IFS= read -r candidate; do
+          [ -z "$candidate" ] && continue
+          if [ "$(lsblk -n -o NAME "$candidate" | wc -l)" -gt 1 ]; then
+            continue
+          fi
+          if [ -n "$(blkid -s TYPE -o value "$candidate" 2>/dev/null || true)" ]; then
+            continue
+          fi
+          if findmnt -n -S "$candidate" >/dev/null 2>&1; then
+            continue
+          fi
+          echo "$candidate"
+          return 0
+        done < <(lsblk -dn -o PATH,TYPE | awk '$2 == "disk" {print $1}' | sort)
+
+        return 1
+      }
+
+      setup_fs_disk() {
+        local fs_type="$1"
+        local fs_label="$2"
+        local mount_point="$3"
+
+        local dev
+        dev="$(resolve_disk "$fs_label")" || {
+          echo "ERROR: could not locate blank block device for ${mount_point} (${fs_type})" >&2
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT >&2
+          exit 1
+        }
+
+        local current_fs
+        current_fs="$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)"
+        if [ "$current_fs" != "$fs_type" ]; then
+          case "$fs_type" in
+            btrfs)
+              mkfs.btrfs -f -L "$fs_label" "$dev"
+              ;;
+            xfs)
+              mkfs.xfs -f -m reflink=1 -L "$fs_label" "$dev"
+              ;;
+            ext4)
+              mkfs.ext4 -F -L "$fs_label" "$dev"
+              ;;
+            *)
+              echo "ERROR: unsupported fs_type ${fs_type}" >&2
+              exit 1
+              ;;
+          esac
+        fi
+
+        if ! grep -qs "^LABEL=${fs_label}[[:space:]]" /etc/fstab; then
+          printf 'LABEL=%s %s %s defaults,nofail 0 0\n' "$fs_label" "$mount_point" "$fs_type" >> /etc/fstab
+        fi
+
+        if ! mountpoint -q "$mount_point"; then
+          mount -t "$fs_type" "$dev" "$mount_point"
+        fi
+      }
+
+      # Labels must be <= 12 characters for XFS compatibility.
+      setup_fs_disk "btrfs" "reflink-btr" "/mnt/btrfs"
+      setup_fs_disk "xfs"   "reflink-xfs" "/mnt/xfs"
+      setup_fs_disk "ext4"  "reflink-ext" "/mnt/ext4"
+
+      cat > /etc/profile.d/npm-reflink.sh <<'EOF'
+      if [ -f "$HOME/.config/npm-reflink/env.sh" ]; then
+        # shellcheck disable=SC1091
+        . "$HOME/.config/npm-reflink/env.sh"
+      fi
+      EOF
+      chmod 0644 /etc/profile.d/npm-reflink.sh
+
+  - mode: user
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      sudo chown "$(id -u):$(id -g)" /mnt/btrfs /mnt/xfs /mnt/ext4 /opt/npm-reflink
+      mkdir -p "$HOME/.cache/npm-reflink-target" "$HOME/.config/npm-reflink"
+
+      # 1. Rust toolchain matching workspace rust-toolchain.toml
+      RUST_CHANNEL="1.99.1"
+      if [ -f /workspace/rust-toolchain.toml ]; then
+        parsed_channel="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /workspace/rust-toolchain.toml | head -n 1)"
+        if [ -n "$parsed_channel" ]; then
+          RUST_CHANNEL="$parsed_channel"
+        fi
+      fi
+
+      if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+        curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal --default-toolchain "$RUST_CHANNEL" \
+              --component rustfmt --component clippy
+      fi
+      export PATH="$HOME/.cargo/bin:$PATH"
+      rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rustfmt --component clippy
+      rustup default "$RUST_CHANNEL"
+
+      # 2. Node 24 LTS via nvm
+      export NVM_DIR="$HOME/.nvm"
+      if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+        curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null bash
+      fi
+      # nvm uses unset variables internally; disable nounset around nvm calls.
+      set +u
+      # shellcheck disable=SC1091
+      . "$NVM_DIR/nvm.sh"
+      nvm install 24
+      nvm alias default 24
+      nvm use default
+      NODE_BIN_DIR="$(dirname "$(nvm which default)")"
+      set -u
+
+      export PATH="$NODE_BIN_DIR:$PATH"
+
+      # 3. npm 10, 11, and latest in isolated prefixes + /usr/local/bin wrappers
+      for spec in "npm-10:npm@10" "npm-11:npm@11" "npm-latest:npm@latest"; do
+        name="${spec%%:*}"
+        pkg="${spec#*:}"
+        prefix="/opt/npm-reflink/${name}"
+        if [ ! -x "${prefix}/bin/npm" ]; then
+          npm install --global --prefix "$prefix" "$pkg"
+        fi
+        sudo tee "/usr/local/bin/${name}" >/dev/null <<EOF
+      #!/usr/bin/env bash
+      export PATH="${prefix}/bin:${NODE_BIN_DIR}:\$PATH"
+      exec "${prefix}/bin/npm" "\$@"
+      EOF
+        sudo chmod 0755 "/usr/local/bin/${name}"
+      done
+
+      # 4. pnpm (latest major)
+      if ! command -v pnpm >/dev/null 2>&1; then
+        npm install --global --allow-scripts=pnpm pnpm@latest
+      fi
+
+      # 5. bun
+      export BUN_INSTALL="$HOME/.bun"
+      if [ ! -x "$BUN_INSTALL/bin/bun" ]; then
+        curl -fsSL https://bun.sh/install | bash
+      fi
+
+      # 6. Persist environment for interactive and non-interactive shells
+      cat > "$HOME/.config/npm-reflink/env.sh" <<EOF
+      export CARGO_TARGET_DIR="\$HOME/.cache/npm-reflink-target"
+      export NVM_DIR="\$HOME/.nvm"
+      export BUN_INSTALL="\$HOME/.bun"
+      export NPM_REFLINK_NPM10_BIN="/opt/npm-reflink/npm-10/bin"
+      export NPM_REFLINK_NPM11_BIN="/opt/npm-reflink/npm-11/bin"
+      export NPM_REFLINK_NPMLATEST_BIN="/opt/npm-reflink/npm-latest/bin"
+      export PATH="\$HOME/.cargo/bin:${NODE_BIN_DIR}:\$HOME/.bun/bin:\$PATH"
+      EOF
+
+      for rc in "$HOME/.bashrc" "$HOME/.profile"; do
+        touch "$rc"
+        if ! grep -qs 'npm-reflink/env.sh' "$rc"; then
+          printf '\n[ -f "$HOME/.config/npm-reflink/env.sh" ] && . "$HOME/.config/npm-reflink/env.sh"\n' >> "$rc"
+        fi
+      done
+
+probes:
+  - description: "btrfs, xfs, and ext4 disks are mounted with expected filesystems"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      [ "$(findmnt -no FSTYPE /mnt/btrfs)" = "btrfs" ]
+      [ "$(findmnt -no FSTYPE /mnt/xfs)" = "xfs" ]
+      [ "$(findmnt -no FSTYPE /mnt/ext4)" = "ext4" ]
+    hint: |
+      Check /var/log/cloud-init-output.log inside the VM for disk provisioning errors.
+  - description: "Rust, Node 24, npm 10/11/latest, pnpm, bun, and hyperfine are installed"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      # shellcheck disable=SC1091
+      . "$HOME/.config/npm-reflink/env.sh"
+      rustc --version
+      cargo --version
+      node --version | grep -q '^v24\.'
+      npm-10 --version | grep -q '^10\.'
+      npm-11 --version | grep -q '^11\.'
+      npm-latest --version
+      pnpm --version
+      bun --version
+      hyperfine --version
+    hint: |
+      Check /var/log/cloud-init-output.log inside the VM for toolchain installation errors.
