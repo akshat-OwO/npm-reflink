@@ -86,10 +86,11 @@ scripts/bench.sh --lima --clean
 
 Measured on **2026-11-28** using `scripts/bench.sh --quick` (`microsoft/TypeScript` @ `050880ce59e3`, `--ignore-scripts`, cold: 1 run, warm-worktree: 2 runs, repeat: 2 runs, warmup: 0).
 
-- **macOS host (`APFS`):** Apple M5 (10 cores, 24 GiB RAM), macOS 27.0.1 (Build 26A434), `limactl` 2.3.0, `node` v26.13.1, `npm` 11.20.0 (routed by `vp` shim to `npm` 8.19.4 inside TypeScript due to its `"packageManager": "npm@8.19.4"` field), `pnpm` 12.23.0, `bun` 1.4.5, `hyperfine` 2.0.0. Runtime: 3m 38s (plus ~22s initial shallow clone).
+- **macOS host (`APFS`):** Apple M5 (10 cores, 24 GiB RAM), macOS 27.0.1 (Build 26A434), `limactl` 2.3.0, `node` v26.13.1, `npm` 11.20.0, `pnpm` 12.23.0, `bun` 1.4.5, `hyperfine` 2.0.0. Runtime: 3m 58s.
 - **Lima VM (`btrfs`, `xfs`, `ext4`):** Ubuntu 24.04.5 LTS (`aarch64`, Linux 6.8.0-147-generic), 4 vCPU, 6 GiB RAM, `vz`, 3 × 8 GiB sparse raw disks, `node` v24.22.3, `npm` 11.19.1, `pnpm` 12.23.0, `bun` 1.4.5, `hyperfine` 1.18.0. Runtime: 4m 01s across all three mounts combined.
 
 > **Notes:**
+> - Every benchmark worktree has `packageManager`, `volta` and `devEngines.packageManager` removed, so toolchain shims (corepack, vp, volta) run the npm under test; `bench.sh` exits if `npm --version` differs inside a worktree.
 > - `npm-reflink` is skipped in this baseline run because the Extract Hook / CLI hook does not exist yet (issue #9).
 > - The vendored `microsoft/TypeScript` lockfile is currently ineligible for the Fast-Path Install due to root `overrides` (issue #20).
 > - `WordPress/gutenberg` was not included in the `--quick` baseline pass; run `scripts/bench.sh --repo gutenberg --quick` to measure it.
@@ -101,9 +102,9 @@ All values are `hyperfine` means in seconds (`± σ` shown for multi-run scenari
 
 | Filesystem | Scenario | `npm ci` | `npm install` | `pnpm --frozen-lockfile` | `bun install` | `npm-reflink` |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| macOS APFS | `cold` | 3.599 s | 2.816 s | 6.263 s | 2.936 s | skipped (#9) |
-| macOS APFS | `warm-worktree` | 0.818 ± 0.000 s | 0.845 ± 0.005 s | 0.310 ± 0.033 s | 0.171 ± 0.015 s | skipped (#9) |
-| macOS APFS | `repeat` | 1.094 ± 0.013 s | 0.236 ± 0.002 s | 0.082 ± 0.000 s | 0.083 ± 0.033 s | skipped (#9) |
+| macOS APFS | `cold` | 3.132 s | 2.678 s | 4.854 s | 2.751 s | skipped (#9) |
+| macOS APFS | `warm-worktree` | 0.840 ± 0.015 s | 0.833 ± 0.004 s | 0.298 ± 0.019 s | 0.170 ± 0.001 s | skipped (#9) |
+| macOS APFS | `repeat` | 1.092 ± 0.019 s | 0.195 ± 0.011 s | 0.093 ± 0.013 s | 0.081 ± 0.023 s | skipped (#9) |
 | Linux Btrfs (Lima) | `cold` | 5.098 s | 4.169 s | 3.786 s | 5.138 s | skipped (#9) |
 | Linux Btrfs (Lima) | `warm-worktree` | 1.011 ± 0.062 s | 0.976 ± 0.005 s | 0.238 ± 0.070 s | 0.065 ± 0.001 s | skipped (#9) |
 | Linux Btrfs (Lima) | `repeat` | 1.121 ± 0.013 s | 0.162 ± 0.001 s | 0.013 ± 0.001 s | 0.003 ± 0.000 s | skipped (#9) |
@@ -121,9 +122,9 @@ Measured on a fresh worktree install with a pre-warmed cache/store on the same f
 | Filesystem | Tool | `node_modules` `du` (MiB) | Actual `df` delta (MiB) |
 | --- | --- | ---: | ---: |
 | macOS APFS | `npm ci` | 152.7 | 157.9 |
-| macOS APFS | `npm install` | 152.7 | 157.8 |
+| macOS APFS | `npm install` | 152.7 | 157.6 |
 | macOS APFS | `pnpm` | 152.6 | 5.1 |
-| macOS APFS | `bun` | 152.3 | 3.3 |
+| macOS APFS | `bun` | 152.1 | 3.2 |
 | Linux Btrfs (Lima) | `npm ci` | 179.7 | 178.9 |
 | Linux Btrfs (Lima) | `npm install` | 179.7 | 178.9 |
 | Linux Btrfs (Lima) | `pnpm` | 153.8 | 6.1 |

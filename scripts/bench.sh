@@ -172,6 +172,24 @@ reset_worktree() {
   git -C "$repo_dir" worktree prune
   mkdir -p "$(dirname "$wt_dir")"
   git -C "$repo_dir" worktree add --quiet --force --detach "$wt_dir" "$sha"
+  # Every tool installs from the same package.json, without a `packageManager`
+  # pin that shims (corepack, vp, volta) would follow to a different npm.
+  strip_package_manager_field "${wt_dir}/package.json"
+  assert_same_npm "$wt_dir"
+}
+
+# Fails when `npm` inside a worktree is not the npm the harness reports, e.g.
+# because a shim switched versions based on project files.
+assert_same_npm() {
+  local wt_dir="$1"
+  local outside inside
+  outside="$(npm --version 2>/dev/null || echo n/a)"
+  inside="$(cd "$wt_dir" && npm --version 2>/dev/null || echo n/a)"
+  if [ "$outside" != "$inside" ]; then
+    echo "ERROR: npm in ${wt_dir} is ${inside}, but npm outside it is ${outside}." >&2
+    echo "       A toolchain shim is switching npm versions; benchmark results would be wrong." >&2
+    exit 1
+  fi
 }
 
 remove_worktree() {
@@ -186,8 +204,9 @@ remove_worktree() {
   git -C "$repo_dir" worktree prune
 }
 
-# Strip packageManager / devEngines.packageManager in disposable pnpm worktrees
-# so pnpm (and shims like corepack/vp) will not reject a repo pinned to npm.
+# Strip packageManager / volta / devEngines.packageManager in disposable worktrees so
+# toolchain shims (corepack, vp) run the npm under test and pnpm does not reject
+# a repo pinned to npm.
 strip_package_manager_field() {
   local pkg_json="$1"
   if [ -f "$pkg_json" ]; then
@@ -197,6 +216,10 @@ strip_package_manager_field() {
       let changed = false;
       if (Object.prototype.hasOwnProperty.call(p, "packageManager")) {
         delete p.packageManager;
+        changed = true;
+      }
+      if (Object.prototype.hasOwnProperty.call(p, "volta")) {
+        delete p.volta;
         changed = true;
       }
       if (p.devEngines && Object.prototype.hasOwnProperty.call(p.devEngines, "packageManager")) {
