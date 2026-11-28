@@ -1,9 +1,1879 @@
 //! Platform Materialization backends for `npm-reflink`.
+//!
+//! Populates project `node_modules` directories from immutable Package Store entries using the
+//! fastest copy-on-write or linking backend supported by the underlying filesystem:
+//!
+//! - **macOS APFS:** whole-directory `clonefile(src, dst, 0)`
+//! - **Linux Btrfs / XFS (`reflink=1`):** per-file `FICLONE` ioctl
+//! - **Non-CoW filesystems (ext4, tmpfs):** hardlinks to read-only Store Entries for
+//!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`]
+//! - **Cross-device (`EXDEV`) or unsupported clone:** real recursive copy with cached fallback
+//!   diagnostics for `doctor` and `NPM_REFLINK_DEBUG=1`
+
+#![deny(unsafe_code)]
+
+mod sys;
+mod validate;
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use npm_reflink_core::store::{Store, StoreError, TreeCopier};
+use thiserror::Error;
+
+use crate::validate::{
+    CleanupGuard, apply_dir_permissions, apply_file_permissions, create_symlink,
+    lexical_target_within_root, validate_symlink_list,
+};
+
+/// Environment variable that enables fallback diagnostic logging to `stderr` when set to a
+/// non-empty value other than `"0"`.
+pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
+
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Materialization isolation mode for a package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Read-only package (no lifecycle install scripts).
+    ///
+    /// On non-CoW filesystems, may hardlink directly to the read-only Store Entry files.
+    Shared,
+    /// Writable package (for example, `hasInstallScript: true`).
+    ///
+    /// Guarantees owner-write (`u+w`) permissions on materialized files and directories, and
+    /// guarantees writes to the destination never mutate the Store Entry on any filesystem.
+    Mutable,
+}
+
+/// Filesystem backend used to materialize a package tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// macOS APFS directory `clonefile(src, dst, 0)`.
+    Clonefile,
+    /// Linux per-file `FICLONE` copy-on-write ioctl (Btrfs, XFS with `reflink=1`).
+    Reflink,
+    /// Per-file hardlinks to read-only Store Entry files (non-CoW filesystems, [`Mode::Shared`]).
+    Hardlink,
+    /// Recursive byte-for-byte copy fallback.
+    Copy,
+}
+
+impl Backend {
+    /// Returns the canonical lowercase identifier for this backend.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clonefile => "clonefile",
+            Self::Reflink => "reflink",
+            Self::Hardlink => "hardlink",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing a [`Backend`] name fails.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "unknown materialization backend `{value}` (expected clonefile, reflink, hardlink, or copy)"
+)]
+pub struct ParseBackendError {
+    /// The unrecognized backend string.
+    pub value: String,
+}
+
+impl FromStr for Backend {
+    type Err = ParseBackendError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "clonefile" => Ok(Self::Clonefile),
+            "reflink" => Ok(Self::Reflink),
+            "hardlink" => Ok(Self::Hardlink),
+            "copy" => Ok(Self::Copy),
+            _ => Err(ParseBackendError {
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Ordered `(src_dev, dst_dev)` filesystem device pair used as the backend cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DevicePair {
+    /// Device identifier (`st_dev`) of the source tree.
+    pub src_dev: u64,
+    /// Device identifier (`st_dev`) of the destination parent directory.
+    pub dst_dev: u64,
+}
+
+/// Recorded reason why copy-on-write cloning was unavailable for a [`DevicePair`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackReason {
+    /// Source and destination reside on different filesystems / devices (`EXDEV`).
+    CrossDevice {
+        /// Source device identifier (`st_dev`).
+        src_dev: u64,
+        /// Destination device identifier (`st_dev`).
+        dst_dev: u64,
+    },
+    /// The filesystem rejected the copy-on-write clone syscall (for example, ext4 or tmpfs).
+    UnsupportedFilesystem {
+        /// Raw OS error code returned by the clone syscall, if available.
+        raw_os_error: Option<i32>,
+        /// Human-readable OS error description.
+        message: String,
+    },
+    /// This build target has no native copy-on-write clone backend.
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for FallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CrossDevice { src_dev, dst_dev } => {
+                write!(
+                    f,
+                    "cross-device operation (EXDEV: src_dev={src_dev}, dst_dev={dst_dev})"
+                )
+            }
+            Self::UnsupportedFilesystem {
+                raw_os_error: Some(code),
+                message,
+            } => write!(
+                f,
+                "filesystem does not support CoW clone (errno {code}: {message})"
+            ),
+            Self::UnsupportedFilesystem {
+                raw_os_error: None,
+                message,
+            } => write!(f, "filesystem does not support CoW clone ({message})"),
+            Self::UnsupportedPlatform => {
+                write!(f, "platform has no native CoW clone backend")
+            }
+        }
+    }
+}
+
+/// Filesystem Materialization capabilities discovered between two directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Device identifier (`st_dev`) of the first directory.
+    pub src_dev: u64,
+    /// Device identifier (`st_dev`) of the second directory.
+    pub dst_dev: u64,
+    /// Whether both directories reside on the same device (`src_dev == dst_dev`).
+    pub same_device: bool,
+    /// Whether native copy-on-write cloning (`clonefile` or `FICLONE`) succeeded.
+    pub clone_supported: bool,
+    /// Whether hardlinking between the two directories is supported.
+    pub hardlink_supported: bool,
+    /// Backend that will be used for [`Mode::Shared`] Materialization.
+    pub shared_backend: Backend,
+    /// Backend that will be used for [`Mode::Mutable`] Materialization.
+    pub mutable_backend: Backend,
+    /// Reason why copy-on-write cloning is unavailable, if `clone_supported` is `false`.
+    pub fallback_reason: Option<FallbackReason>,
+}
+
+/// Structured errors returned by Materialization and capability probing.
+#[derive(Debug, Error)]
+pub enum FsError {
+    /// Source path does not exist or is not a directory.
+    #[error("materialization source `{path}` is not a directory")]
+    SourceNotDirectory {
+        /// Offending source path.
+        path: PathBuf,
+    },
+
+    /// Destination path already exists.
+    #[error("materialization destination `{path}` already exists")]
+    DestinationExists {
+        /// Offending destination path.
+        path: PathBuf,
+    },
+
+    /// Destination path is invalid (for example, has no parent directory).
+    #[error("invalid materialization destination `{path}`: {reason}")]
+    InvalidDestination {
+        /// Offending destination path.
+        path: PathBuf,
+        /// Explanation of why the destination path is invalid.
+        reason: String,
+    },
+
+    /// Source tree contains an unsupported special file type (FIFO, socket, device node).
+    #[error("unsupported special file type at `{path}` during Materialization")]
+    UnsupportedFileType {
+        /// Path of the unsupported special file.
+        path: PathBuf,
+    },
+
+    /// Source tree contains a symlink that is dangling or resolves outside the package root.
+    #[error("symlink `{link}` escapes the package root or is dangling: {reason}")]
+    UnsafeSymlink {
+        /// Path of the unsafe symlink.
+        link: PathBuf,
+        /// Explanation of why the symlink was rejected.
+        reason: String,
+    },
+
+    /// Failed to query filesystem metadata.
+    #[error("failed to read metadata for `{path}`: {source}")]
+    Metadata {
+        /// Path whose metadata could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// A filesystem operation failed on a single path.
+    #[error("filesystem operation `{operation}` failed on `{path}`: {source}")]
+    Io {
+        /// Short name of the failed filesystem operation.
+        operation: &'static str,
+        /// Offending path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Failed to clone, hardlink, or copy `src` to `dst`.
+    #[error("failed to materialize `{src}` to `{dst}`: {source}")]
+    Copy {
+        /// Source path.
+        src: PathBuf,
+        /// Destination path.
+        dst: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Failed while probing filesystem capabilities between `dir_a` and `dir_b`.
+    #[error("failed to probe filesystem capabilities between `{dir_a}` and `{dir_b}`: {source}")]
+    Probe {
+        /// Source directory probed.
+        dir_a: PathBuf,
+        /// Destination directory probed.
+        dir_b: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl FsError {
+    fn into_io_error(self) -> io::Error {
+        match self {
+            Self::DestinationExists { path } => io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "materialization destination `{}` already exists",
+                    path.display()
+                ),
+            ),
+            Self::SourceNotDirectory { .. }
+            | Self::InvalidDestination { .. }
+            | Self::UnsupportedFileType { .. }
+            | Self::UnsafeSymlink { .. } => io::Error::new(io::ErrorKind::InvalidInput, self),
+            Self::Metadata { source, .. }
+            | Self::Io { source, .. }
+            | Self::Copy { source, .. }
+            | Self::Probe { source, .. } => source,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedClone {
+    Supported(Backend),
+    Unsupported(FallbackReason),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CachedHardlink {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DeviceCacheEntry {
+    clone: Option<CachedClone>,
+    hardlink: CachedHardlink,
+}
+
+#[derive(Debug, Default)]
+struct MaterializerInner {
+    cache: RwLock<BTreeMap<DevicePair, DeviceCacheEntry>>,
+}
+
+/// Platform-aware Materialization engine with per-`(src_dev, dst_dev)` backend caching.
+///
+/// Cloning a `Materializer` shares its underlying device capability cache, so a single instance
+/// can be shared between Package Store Ingestion (via [`TreeCopier`]) and `node_modules`
+/// Materialization.
+#[derive(Debug, Clone, Default)]
+pub struct Materializer {
+    inner: Arc<MaterializerInner>,
+}
+
+impl Materializer {
+    /// Creates a new `Materializer` with an empty device-pair cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Materializes the package directory `src` into the non-existent path `dst` using the best
+    /// backend supported for `(src_dev, dst_dev)` and `mode`.
+    ///
+    /// Returns the [`Backend`] that was actually used.
+    pub fn materialize(&self, src: &Path, dst: &Path, mode: Mode) -> Result<Backend, FsError> {
+        let src_meta = fs::metadata(src).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                FsError::SourceNotDirectory {
+                    path: src.to_path_buf(),
+                }
+            } else {
+                FsError::Metadata {
+                    path: src.to_path_buf(),
+                    source: err,
+                }
+            }
+        })?;
+        if !src_meta.is_dir() {
+            return Err(FsError::SourceNotDirectory {
+                path: src.to_path_buf(),
+            });
+        }
+
+        let dst_parent = existing_parent(dst)?;
+        let dst_parent_meta = fs::metadata(dst_parent).map_err(|source| FsError::Metadata {
+            path: dst_parent.to_path_buf(),
+            source,
+        })?;
+        if !dst_parent_meta.is_dir() {
+            return Err(FsError::InvalidDestination {
+                path: dst.to_path_buf(),
+                reason: format!("parent `{}` is not a directory", dst_parent.display()),
+            });
+        }
+
+        match fs::symlink_metadata(dst) {
+            Ok(_) => {
+                return Err(FsError::DestinationExists {
+                    path: dst.to_path_buf(),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FsError::Metadata {
+                    path: dst.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        let pair = DevicePair {
+            src_dev: sys::device_id(&src_meta),
+            dst_dev: sys::device_id(&dst_parent_meta),
+        };
+
+        self.materialize_for_pair(src, &src_meta, dst, mode, pair)
+    }
+
+    /// Probes filesystem capabilities between existing directories `dir_a` and `dir_b` and caches
+    /// the discovered capability for their `(src_dev, dst_dev)` pair.
+    pub fn probe(&self, dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
+        let caps = probe(dir_a, dir_b)?;
+        let pair = DevicePair {
+            src_dev: caps.src_dev,
+            dst_dev: caps.dst_dev,
+        };
+        let clone_state = if caps.clone_supported {
+            CachedClone::Supported(caps.mutable_backend)
+        } else {
+            CachedClone::Unsupported(
+                caps.fallback_reason
+                    .clone()
+                    .unwrap_or(FallbackReason::UnsupportedPlatform),
+            )
+        };
+        let hardlink_state = if caps.hardlink_supported {
+            CachedHardlink::Supported
+        } else {
+            CachedHardlink::Unsupported
+        };
+
+        let mut cache = self.write_cache();
+        let entry = cache.entry(pair).or_default();
+        entry.clone = Some(clone_state);
+        entry.hardlink = hardlink_state;
+
+        Ok(caps)
+    }
+
+    /// Returns the cached [`FallbackReason`] for `(src_dev, dst_dev)`, if CoW cloning was found
+    /// to be unavailable for that device pair.
+    pub fn fallback_reason(&self, src_dev: u64, dst_dev: u64) -> Option<FallbackReason> {
+        let pair = DevicePair { src_dev, dst_dev };
+        let cache = self.read_cache();
+        match cache.get(&pair).and_then(|e| e.clone.as_ref()) {
+            Some(CachedClone::Unsupported(reason)) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns all cached CoW fallback reasons indexed by [`DevicePair`], ordered deterministically
+    /// for diagnostic reporting (`doctor` and debug logs).
+    pub fn cached_fallbacks(&self) -> BTreeMap<DevicePair, FallbackReason> {
+        let cache = self.read_cache();
+        cache
+            .iter()
+            .filter_map(|(&pair, entry)| match &entry.clone {
+                Some(CachedClone::Unsupported(reason)) => Some((pair, reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn materialize_for_pair(
+        &self,
+        src: &Path,
+        src_meta: &fs::Metadata,
+        dst: &Path,
+        mode: Mode,
+        pair: DevicePair,
+    ) -> Result<Backend, FsError> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(backend) = self.try_macos_clonefile(src, dst, mode, pair)? {
+                return Ok(backend);
+            }
+            let strategy = self.non_cow_strategy(pair, mode);
+            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let cached = self.get_cached(pair);
+            let strategy = match &cached.clone {
+                Some(CachedClone::Supported(Backend::Reflink)) => WalkStrategy::Reflink,
+                None => WalkStrategy::TryReflink,
+                Some(CachedClone::Unsupported(_)) | Some(CachedClone::Supported(_)) => {
+                    self.non_cow_strategy_from_entry(pair, mode, &cached)
+                }
+            };
+            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            self.record_clone_unsupported(pair, FallbackReason::UnsupportedPlatform);
+            let strategy = self.non_cow_strategy(pair, mode);
+            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_macos_clonefile(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mode: Mode,
+        pair: DevicePair,
+    ) -> Result<Option<Backend>, FsError> {
+        let cached = self.get_cached(pair);
+        if matches!(cached.clone, Some(CachedClone::Unsupported(_))) {
+            return Ok(None);
+        }
+
+        match sys::macos::clone_path(src, dst) {
+            Ok(()) => {
+                let mut guard = CleanupGuard::new(dst.to_path_buf());
+                validate::finalize_cloned_tree(dst, mode)?;
+                guard.disarm();
+                self.record_clone_supported(pair, Backend::Clonefile);
+                Ok(Some(Backend::Clonefile))
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(FsError::DestinationExists {
+                    path: dst.to_path_buf(),
+                })
+            }
+            Err(err) if sys::is_clone_fallback_error(&err) => {
+                let reason = classify_fallback(pair, &err);
+                self.record_clone_unsupported(pair, reason);
+                Ok(None)
+            }
+            Err(source) => Err(FsError::Copy {
+                src: src.to_path_buf(),
+                dst: dst.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn non_cow_strategy(&self, pair: DevicePair, mode: Mode) -> WalkStrategy {
+        let cached = self.get_cached(pair);
+        self.non_cow_strategy_from_entry(pair, mode, &cached)
+    }
+
+    fn non_cow_strategy_from_entry(
+        &self,
+        pair: DevicePair,
+        mode: Mode,
+        cached: &DeviceCacheEntry,
+    ) -> WalkStrategy {
+        if mode == Mode::Shared && pair.src_dev == pair.dst_dev {
+            match cached.hardlink {
+                CachedHardlink::Supported => WalkStrategy::Hardlink,
+                CachedHardlink::Unknown => WalkStrategy::TryHardlink,
+                CachedHardlink::Unsupported => WalkStrategy::Copy,
+            }
+        } else {
+            WalkStrategy::Copy
+        }
+    }
+
+    fn materialize_by_walk(
+        &self,
+        src: &Path,
+        src_meta: &fs::Metadata,
+        dst: &Path,
+        mode: Mode,
+        pair: DevicePair,
+        initial_strategy: WalkStrategy,
+    ) -> Result<Backend, FsError> {
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(FsError::DestinationExists {
+                    path: dst.to_path_buf(),
+                });
+            }
+            Err(source) => {
+                return Err(FsError::Io {
+                    operation: "create_dir",
+                    path: dst.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        let mut guard = CleanupGuard::new(dst.to_path_buf());
+        apply_dir_permissions(dst, src_meta)?;
+
+        let mut state = WalkState {
+            mode,
+            pair,
+            strategy: initial_strategy,
+            used_reflink: false,
+            used_hardlink: false,
+            used_copy: false,
+            symlinks: Vec::new(),
+        };
+
+        self.walk_dir(src, dst, Path::new(""), &mut state)?;
+        validate_symlink_list(dst, &state.symlinks)?;
+
+        let backend = self.resolve_walk_backend(dst, &state)?;
+        guard.disarm();
+        Ok(backend)
+    }
+
+    fn walk_dir(
+        &self,
+        src_dir: &Path,
+        dst_dir: &Path,
+        rel_dir: &Path,
+        state: &mut WalkState,
+    ) -> Result<(), FsError> {
+        let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
+        for entry_res in fs::read_dir(src_dir).map_err(|source| FsError::Io {
+            operation: "read_dir",
+            path: src_dir.to_path_buf(),
+            source,
+        })? {
+            let entry = entry_res.map_err(|source| FsError::Io {
+                operation: "read_dir",
+                path: src_dir.to_path_buf(),
+                source,
+            })?;
+            entries.push((entry.file_name(), entry));
+        }
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (name, entry) in entries {
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(&name);
+            let file_type = entry.file_type().map_err(|source| FsError::Metadata {
+                path: src_path.clone(),
+                source,
+            })?;
+
+            if file_type.is_dir() {
+                let meta = entry.metadata().map_err(|source| FsError::Metadata {
+                    path: src_path.clone(),
+                    source,
+                })?;
+                fs::create_dir(&dst_path).map_err(|source| FsError::Io {
+                    operation: "create_dir",
+                    path: dst_path.clone(),
+                    source,
+                })?;
+                apply_dir_permissions(&dst_path, &meta)?;
+                let child_rel = rel_dir.join(&name);
+                self.walk_dir(&src_path, &dst_path, &child_rel, state)?;
+            } else if file_type.is_file() {
+                self.materialize_regular_file(&src_path, &dst_path, state)?;
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(&src_path).map_err(|source| FsError::Io {
+                    operation: "read_link",
+                    path: src_path.clone(),
+                    source,
+                })?;
+                lexical_target_within_root(rel_dir, &target).map_err(|reason| {
+                    FsError::UnsafeSymlink {
+                        link: src_path.clone(),
+                        reason,
+                    }
+                })?;
+                create_symlink(&target, &dst_path).map_err(|source| FsError::Copy {
+                    src: src_path.clone(),
+                    dst: dst_path.clone(),
+                    source,
+                })?;
+                state.symlinks.push((dst_path, target));
+            } else {
+                return Err(FsError::UnsupportedFileType { path: src_path });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn materialize_regular_file(
+        &self,
+        src_path: &Path,
+        dst_path: &Path,
+        state: &mut WalkState,
+    ) -> Result<(), FsError> {
+        match state.strategy {
+            #[cfg(target_os = "linux")]
+            WalkStrategy::TryReflink | WalkStrategy::Reflink => {
+                let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
+                    src: src_path.to_path_buf(),
+                    dst: dst_path.to_path_buf(),
+                    source,
+                })?;
+                let src_meta = src_file.metadata().map_err(|source| FsError::Metadata {
+                    path: src_path.to_path_buf(),
+                    source,
+                })?;
+                let mut dst_file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dst_path)
+                    .map_err(|source| FsError::Copy {
+                        src: src_path.to_path_buf(),
+                        dst: dst_path.to_path_buf(),
+                        source,
+                    })?;
+
+                match sys::linux::ficlone(&src_file, &dst_file) {
+                    Ok(()) => {
+                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.mode)?;
+                        state.used_reflink = true;
+                        if state.strategy == WalkStrategy::TryReflink && src_meta.len() > 0 {
+                            self.record_clone_supported(state.pair, Backend::Reflink);
+                            state.strategy = WalkStrategy::Reflink;
+                        }
+                        Ok(())
+                    }
+                    Err(err) if sys::is_clone_fallback_error(&err) => {
+                        let reason = classify_fallback(state.pair, &err);
+                        self.record_clone_unsupported(state.pair, reason);
+
+                        if state.mode == Mode::Shared
+                            && state.pair.src_dev == state.pair.dst_dev
+                            && !state.used_reflink
+                        {
+                            drop(dst_file);
+                            fs::remove_file(dst_path).map_err(|source| FsError::Io {
+                                operation: "remove_file",
+                                path: dst_path.to_path_buf(),
+                                source,
+                            })?;
+                            state.strategy = WalkStrategy::TryHardlink;
+                            self.materialize_hardlink_or_copy(src_path, dst_path, state)
+                        } else {
+                            state.strategy = WalkStrategy::Copy;
+                            io::copy(&mut src_file, &mut dst_file).map_err(|source| {
+                                FsError::Copy {
+                                    src: src_path.to_path_buf(),
+                                    dst: dst_path.to_path_buf(),
+                                    source,
+                                }
+                            })?;
+                            apply_file_permissions(&dst_file, dst_path, &src_meta, state.mode)?;
+                            state.used_copy = true;
+                            Ok(())
+                        }
+                    }
+                    Err(source) => Err(FsError::Copy {
+                        src: src_path.to_path_buf(),
+                        dst: dst_path.to_path_buf(),
+                        source,
+                    }),
+                }
+            }
+            WalkStrategy::TryHardlink | WalkStrategy::Hardlink => {
+                self.materialize_hardlink_or_copy(src_path, dst_path, state)
+            }
+            WalkStrategy::Copy => {
+                copy_regular_file(src_path, dst_path, state.mode)?;
+                state.used_copy = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn materialize_hardlink_or_copy(
+        &self,
+        src_path: &Path,
+        dst_path: &Path,
+        state: &mut WalkState,
+    ) -> Result<(), FsError> {
+        match fs::hard_link(src_path, dst_path) {
+            Ok(()) => {
+                if state.strategy == WalkStrategy::TryHardlink {
+                    self.record_hardlink(state.pair, CachedHardlink::Supported);
+                    state.strategy = WalkStrategy::Hardlink;
+                }
+                state.used_hardlink = true;
+                Ok(())
+            }
+            Err(err) if sys::is_too_many_links_error(&err) => {
+                // Single inode hit LINK_MAX; copy just this file without disabling hardlinks
+                // for other files on the same device pair.
+                copy_regular_file(src_path, dst_path, state.mode)?;
+                state.used_copy = true;
+                Ok(())
+            }
+            Err(err) if sys::is_hardlink_unsupported_error(&err) => {
+                self.record_hardlink(state.pair, CachedHardlink::Unsupported);
+                state.strategy = WalkStrategy::Copy;
+                copy_regular_file(src_path, dst_path, state.mode)?;
+                state.used_copy = true;
+                Ok(())
+            }
+            Err(source) => Err(FsError::Copy {
+                src: src_path.to_path_buf(),
+                dst: dst_path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    fn resolve_walk_backend(&self, dst: &Path, state: &WalkState) -> Result<Backend, FsError> {
+        if state.used_reflink && !state.used_copy && !state.used_hardlink {
+            return Ok(Backend::Reflink);
+        }
+        if state.used_hardlink && !state.used_copy && !state.used_reflink {
+            return Ok(Backend::Hardlink);
+        }
+        if state.used_copy {
+            return Ok(Backend::Copy);
+        }
+
+        // Source tree contained zero regular files (empty directory or directories/symlinks only).
+        let cached = self.get_cached(state.pair);
+        if let Some(CachedClone::Supported(backend)) = cached.clone {
+            return Ok(backend);
+        }
+        if state.pair.src_dev != state.pair.dst_dev {
+            return Ok(Backend::Copy);
+        }
+
+        // Same device with an empty directory and cold cache: probe `dst` locally so even an
+        // empty package reports the filesystem's true backend.
+        let caps = self.probe(dst, dst)?;
+        Ok(match state.mode {
+            Mode::Shared => caps.shared_backend,
+            Mode::Mutable => caps.mutable_backend,
+        })
+    }
+
+    fn get_cached(&self, pair: DevicePair) -> DeviceCacheEntry {
+        let cache = self.read_cache();
+        cache.get(&pair).cloned().unwrap_or_default()
+    }
+
+    fn record_clone_supported(&self, pair: DevicePair, backend: Backend) {
+        let mut cache = self.write_cache();
+        let entry = cache.entry(pair).or_default();
+        entry.clone = Some(CachedClone::Supported(backend));
+    }
+
+    fn record_clone_unsupported(&self, pair: DevicePair, reason: FallbackReason) {
+        let is_first_for_pair = {
+            let mut cache = self.write_cache();
+            let entry = cache.entry(pair).or_default();
+            let newly_recorded = !matches!(entry.clone, Some(CachedClone::Unsupported(_)));
+            entry.clone = Some(CachedClone::Unsupported(reason.clone()));
+            newly_recorded
+        };
+
+        if is_first_for_pair && is_debug_enabled() {
+            eprintln!(
+                "npm-reflink: copy-on-write fallback for devices ({}, {}): {reason}",
+                pair.src_dev, pair.dst_dev
+            );
+        }
+    }
+
+    fn record_hardlink(&self, pair: DevicePair, status: CachedHardlink) {
+        let mut cache = self.write_cache();
+        let entry = cache.entry(pair).or_default();
+        entry.hardlink = status;
+    }
+
+    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<DevicePair, DeviceCacheEntry>> {
+        self.inner
+            .cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_cache(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<DevicePair, DeviceCacheEntry>> {
+        self.inner
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl TreeCopier for Materializer {
+    fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        // Ingestion must always create an independent tree (CoW clone or real copy, never
+        // hardlinks to `src`), because `Store::ingest_dir` marks the staged tree read-only and
+        // the caller may independently modify or delete `src`.
+        self.materialize(src, dst, Mode::Mutable)
+            .map(|_| ())
+            .map_err(FsError::into_io_error)
+    }
+}
+
+/// Opens a [`Store`] rooted at `root` wired to a platform [`Materializer`] for Ingestion.
+pub fn open_store(root: impl Into<PathBuf>) -> Store {
+    Store::with_copier(root, Materializer::new())
+}
+
+/// Opens the default Package Store (`$NPM_REFLINK_DIR` or `~/.npm-reflink`) wired to a platform
+/// [`Materializer`] for Ingestion.
+pub fn open_default_store() -> Result<Store, Box<StoreError>> {
+    Store::open_default_with_copier(Materializer::new()).map_err(Box::new)
+}
+
+/// Probes filesystem capabilities between existing directories `dir_a` and `dir_b`.
+///
+/// Creates and immediately removes tiny temporary probe files to verify whether copy-on-write
+/// cloning (`clonefile` on macOS, `FICLONE` on Linux) and hardlinking work between the two
+/// directories. If `dir_a` is read-only, falls back to probing from an existing regular file
+/// inside `dir_a`.
+pub fn probe(dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
+    let meta_a = fs::metadata(dir_a).map_err(|source| FsError::Probe {
+        dir_a: dir_a.to_path_buf(),
+        dir_b: dir_b.to_path_buf(),
+        source,
+    })?;
+    if !meta_a.is_dir() {
+        return Err(FsError::Probe {
+            dir_a: dir_a.to_path_buf(),
+            dir_b: dir_b.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("`{}` is not a directory", dir_a.display()),
+            ),
+        });
+    }
+
+    let meta_b = fs::metadata(dir_b).map_err(|source| FsError::Probe {
+        dir_a: dir_a.to_path_buf(),
+        dir_b: dir_b.to_path_buf(),
+        source,
+    })?;
+    if !meta_b.is_dir() {
+        return Err(FsError::Probe {
+            dir_a: dir_a.to_path_buf(),
+            dir_b: dir_b.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("`{}` is not a directory", dir_b.display()),
+            ),
+        });
+    }
+
+    let src_dev = sys::device_id(&meta_a);
+    let dst_dev = sys::device_id(&meta_b);
+    let pair = DevicePair { src_dev, dst_dev };
+    let same_device = src_dev == dst_dev;
+
+    let (probe_src_path, _src_guard) = prepare_probe_source(dir_a, dir_b)?;
+    let probe_dst_path = unique_probe_path(dir_b, "dst");
+    let _dst_guard = ProbeFileGuard::new(probe_dst_path.clone());
+
+    let clone_result =
+        probe_clone(&probe_src_path, &probe_dst_path, pair).map_err(|source| FsError::Probe {
+            dir_a: dir_a.to_path_buf(),
+            dir_b: dir_b.to_path_buf(),
+            source,
+        })?;
+
+    match clone_result {
+        Ok(clone_backend) => Ok(Capabilities {
+            src_dev,
+            dst_dev,
+            same_device,
+            clone_supported: true,
+            hardlink_supported: same_device,
+            shared_backend: clone_backend,
+            mutable_backend: clone_backend,
+            fallback_reason: None,
+        }),
+        Err(reason) => {
+            // Ensure probe destination is clear before testing hardlink.
+            let _ = fs::remove_file(&probe_dst_path);
+
+            let hardlink_supported = if same_device {
+                match fs::hard_link(&probe_src_path, &probe_dst_path) {
+                    Ok(()) => true,
+                    Err(err) if sys::is_hardlink_unsupported_error(&err) => false,
+                    Err(source) => {
+                        return Err(FsError::Probe {
+                            dir_a: dir_a.to_path_buf(),
+                            dir_b: dir_b.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
+            } else {
+                false
+            };
+
+            let shared_backend = if hardlink_supported {
+                Backend::Hardlink
+            } else {
+                Backend::Copy
+            };
+
+            Ok(Capabilities {
+                src_dev,
+                dst_dev,
+                same_device,
+                clone_supported: false,
+                hardlink_supported,
+                shared_backend,
+                mutable_backend: Backend::Copy,
+                fallback_reason: Some(reason),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkStrategy {
+    #[cfg(target_os = "linux")]
+    TryReflink,
+    #[cfg(target_os = "linux")]
+    Reflink,
+    TryHardlink,
+    Hardlink,
+    Copy,
+}
+
+struct WalkState {
+    mode: Mode,
+    pair: DevicePair,
+    strategy: WalkStrategy,
+    used_reflink: bool,
+    used_hardlink: bool,
+    used_copy: bool,
+    symlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+fn copy_regular_file(src_path: &Path, dst_path: &Path, mode: Mode) -> Result<(), FsError> {
+    let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
+        src: src_path.to_path_buf(),
+        dst: dst_path.to_path_buf(),
+        source,
+    })?;
+    let src_meta = src_file.metadata().map_err(|source| FsError::Metadata {
+        path: src_path.to_path_buf(),
+        source,
+    })?;
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst_path)
+        .map_err(|source| FsError::Copy {
+            src: src_path.to_path_buf(),
+            dst: dst_path.to_path_buf(),
+            source,
+        })?;
+    io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
+        src: src_path.to_path_buf(),
+        dst: dst_path.to_path_buf(),
+        source,
+    })?;
+    apply_file_permissions(&dst_file, dst_path, &src_meta, mode)
+}
+
+fn existing_parent(dst: &Path) -> Result<&Path, FsError> {
+    match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(FsError::InvalidDestination {
+            path: dst.to_path_buf(),
+            reason: "destination path has no parent directory".to_owned(),
+        }),
+    }
+}
+
+fn classify_fallback(pair: DevicePair, err: &io::Error) -> FallbackReason {
+    if sys::is_cross_device_error(err) || pair.src_dev != pair.dst_dev {
+        FallbackReason::CrossDevice {
+            src_dev: pair.src_dev,
+            dst_dev: pair.dst_dev,
+        }
+    } else {
+        FallbackReason::UnsupportedFilesystem {
+            raw_os_error: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+}
+
+fn is_debug_enabled() -> bool {
+    std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn unique_probe_path(dir: &Path, tag: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".npm-reflink-probe-{tag}-{pid}-{seq}"))
+}
+
+fn prepare_probe_source(
+    dir_a: &Path,
+    dir_b: &Path,
+) -> Result<(PathBuf, Option<ProbeFileGuard>), FsError> {
+    use std::io::Write as _;
+
+    let probe_src = unique_probe_path(dir_a, "src");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_src)
+    {
+        Ok(mut file) => {
+            let guard = ProbeFileGuard::new(probe_src.clone());
+            // Write a full 4 KiB page so filesystems cannot short-circuit 0-byte or tiny inline
+            // clone calls.
+            file.write_all(&[0x5a; 4096])
+                .map_err(|source| FsError::Probe {
+                    dir_a: dir_a.to_path_buf(),
+                    dir_b: dir_b.to_path_buf(),
+                    source,
+                })?;
+            Ok((probe_src, Some(guard)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            // `dir_a` may be a read-only Store Entry; probe using an existing regular file instead.
+            if let Some(existing) = find_existing_regular_file(dir_a, 4) {
+                Ok((existing, None))
+            } else {
+                Err(FsError::Probe {
+                    dir_a: dir_a.to_path_buf(),
+                    dir_b: dir_b.to_path_buf(),
+                    source: err,
+                })
+            }
+        }
+        Err(source) => Err(FsError::Probe {
+            dir_a: dir_a.to_path_buf(),
+            dir_b: dir_b.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn find_existing_regular_file(dir: &Path, max_depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    let mut empty_fallback = None;
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            let path = entry.path();
+            if entry.metadata().is_ok_and(|m| m.len() > 0) {
+                return Some(path);
+            }
+            if empty_fallback.is_none() {
+                empty_fallback = Some(path);
+            }
+        } else if ft.is_dir() && max_depth > 0 {
+            subdirs.push(entry.path());
+        }
+    }
+
+    for sub in subdirs {
+        if let Some(found) = find_existing_regular_file(&sub, max_depth - 1) {
+            return Some(found);
+        }
+    }
+
+    empty_fallback
+}
+
+#[cfg(target_os = "macos")]
+fn probe_clone(
+    src: &Path,
+    dst: &Path,
+    pair: DevicePair,
+) -> io::Result<Result<Backend, FallbackReason>> {
+    match sys::macos::clone_path(src, dst) {
+        Ok(()) => Ok(Ok(Backend::Clonefile)),
+        Err(err) if sys::is_clone_fallback_error(&err) => Ok(Err(classify_fallback(pair, &err))),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_clone(
+    src: &Path,
+    dst: &Path,
+    pair: DevicePair,
+) -> io::Result<Result<Backend, FallbackReason>> {
+    let src_file = fs::File::open(src)?;
+    let dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    match sys::linux::ficlone(&src_file, &dst_file) {
+        Ok(()) => Ok(Ok(Backend::Reflink)),
+        Err(err) if sys::is_clone_fallback_error(&err) => Ok(Err(classify_fallback(pair, &err))),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_clone(
+    _src: &Path,
+    _dst: &Path,
+    _pair: DevicePair,
+) -> io::Result<Result<Backend, FallbackReason>> {
+    Ok(Err(FallbackReason::UnsupportedPlatform))
+}
+
+struct ProbeFileGuard {
+    path: PathBuf,
+}
+
+impl ProbeFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for ProbeFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
+    use npm_reflink_core::store::{Integrity, StoreEntry};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::validate::remove_tree_force;
+
+    const TEST_ROOT_ENV: &str = "NPM_REFLINK_TEST_ROOT";
+    const TEST_EXPECT_ENV: &str = "NPM_REFLINK_TEST_EXPECT";
+    const TEST_XDEV_ROOT_ENV: &str = "NPM_REFLINK_TEST_XDEV_ROOT";
+
+    struct ForceCleanDir {
+        temp: TempDir,
+    }
+
+    impl ForceCleanDir {
+        fn new() -> Self {
+            Self {
+                temp: TempDir::new().unwrap(),
+            }
+        }
+
+        fn new_in(parent: &Path) -> Self {
+            Self {
+                temp: TempDir::new_in(parent).unwrap(),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.temp.path()
+        }
+    }
+
+    impl Drop for ForceCleanDir {
+        fn drop(&mut self) {
+            let _ = remove_tree_force(self.temp.path());
+        }
+    }
+
+    fn sample_integrity(seed: u8) -> Integrity {
+        let mut bytes = [0u8; 64];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = seed.wrapping_add(i as u8);
+        }
+        Integrity::from_sha512_bytes(bytes)
+    }
+
+    fn create_sample_package(root: &Path, name: &str) {
+        fs::create_dir_all(root.join("lib/nested")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+        fs::write(root.join("lib/index.js"), "module.exports = 42;\n").unwrap();
+        // Include a multi-block payload (128 KiB) so CoW extent sharing is exercised beyond
+        // inline file thresholds.
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(root.join("lib/nested/data.bin"), payload).unwrap();
+        fs::write(root.join("lib/empty.txt"), "").unwrap();
+
+        let bin_path = root.join("bin/cli.js");
+        fs::write(&bin_path, "#!/usr/bin/env node\nconsole.log('hi');\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("../lib/index.js", root.join("bin/link-index.js")).unwrap();
+        }
+    }
+
+    fn ingest_sample_entry(store_root: &Path, name: &str, seed: u8) -> (Store, StoreEntry) {
+        let src_holder = ForceCleanDir::new_in(store_root);
+        let src_dir = src_holder.path().join("pkg");
+        create_sample_package(&src_dir, name);
+        let store = open_store(store_root);
+        let integrity = sample_integrity(seed);
+        let entry = store.ingest_dir(&integrity, &src_dir).unwrap();
+        (store, entry)
+    }
+
+    fn assert_trees_equal(src: &Path, dst: &Path) {
+        let mut src_entries: Vec<_> = fs::read_dir(src)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let mut dst_entries: Vec<_> = fs::read_dir(dst)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        src_entries.sort();
+        dst_entries.sort();
+        assert_eq!(
+            src_entries, dst_entries,
+            "directory entries differ at {dst:?}"
+        );
+
+        for name in src_entries {
+            let s = src.join(&name);
+            let d = dst.join(&name);
+            let s_meta = fs::symlink_metadata(&s).unwrap();
+            let d_meta = fs::symlink_metadata(&d).unwrap();
+            assert_eq!(
+                s_meta.file_type(),
+                d_meta.file_type(),
+                "type mismatch at {d:?}"
+            );
+
+            if s_meta.file_type().is_dir() {
+                assert_trees_equal(&s, &d);
+            } else if s_meta.file_type().is_file() {
+                assert_eq!(
+                    fs::read(&s).unwrap(),
+                    fs::read(&d).unwrap(),
+                    "content mismatch at {d:?}"
+                );
+            } else if s_meta.file_type().is_symlink() {
+                assert_eq!(
+                    fs::read_link(&s).unwrap(),
+                    fs::read_link(&d).unwrap(),
+                    "symlink target mismatch at {d:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_bits(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn verify_materialization_suite(work_root: &Path, expected_shared: Option<Backend>) {
+        let sandbox = ForceCleanDir::new_in(work_root);
+        let store_root = sandbox.path().join("store");
+        let work_dir = sandbox.path().join("project");
+        fs::create_dir_all(&store_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let materializer = Materializer::new();
+        let caps = materializer.probe(&store_root, &work_dir).unwrap();
+        assert!(caps.same_device);
+
+        if let Some(expect) = expected_shared {
+            assert_eq!(caps.shared_backend, expect, "probe shared_backend mismatch");
+            let expected_mutable = match expect {
+                Backend::Clonefile => Backend::Clonefile,
+                Backend::Reflink => Backend::Reflink,
+                Backend::Hardlink | Backend::Copy => Backend::Copy,
+            };
+            assert_eq!(
+                caps.mutable_backend, expected_mutable,
+                "probe mutable_backend mismatch"
+            );
+            assert_eq!(
+                caps.clone_supported,
+                matches!(expect, Backend::Clonefile | Backend::Reflink)
+            );
+            if !caps.clone_supported {
+                assert!(
+                    caps.fallback_reason.is_some(),
+                    "expected recorded fallback_reason on non-CoW filesystem"
+                );
+            }
+        }
+
+        let (_store, entry) = ingest_sample_entry(&store_root, "matrix-pkg", 0x11);
+
+        // 1. Shared Materialization (cold cache on a fresh Materializer)
+        let fresh_mat = Materializer::new();
+        let shared_dst = work_dir.join("node_modules/matrix-pkg-shared");
+        fs::create_dir_all(shared_dst.parent().unwrap()).unwrap();
+        let shared_backend = fresh_mat
+            .materialize(entry.path(), &shared_dst, Mode::Shared)
+            .unwrap();
+        if let Some(expect) = expected_shared {
+            assert_eq!(shared_backend, expect, "Shared backend mismatch");
+        }
+        assert_trees_equal(entry.path(), &shared_dst);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            // Executable bit preserved, non-executable stays non-executable.
+            assert_ne!(mode_bits(&shared_dst.join("bin/cli.js")) & 0o111, 0);
+            assert_eq!(mode_bits(&shared_dst.join("package.json")) & 0o111, 0);
+
+            // Symlink preserved as symlink (not dereferenced).
+            let link = shared_dst.join("bin/link-index.js");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                PathBuf::from("../lib/index.js")
+            );
+
+            if shared_backend == Backend::Hardlink {
+                let store_file_meta =
+                    fs::symlink_metadata(entry.path().join("package.json")).unwrap();
+                let dst_file_meta = fs::symlink_metadata(shared_dst.join("package.json")).unwrap();
+                assert_eq!(
+                    store_file_meta.ino(),
+                    dst_file_meta.ino(),
+                    "Shared hardlink must share inode with Store Entry"
+                );
+                assert!(dst_file_meta.nlink() >= 2);
+                assert_eq!(
+                    mode_bits(&shared_dst.join("package.json")) & 0o222,
+                    0,
+                    "Shared hardlink must point to read-only store file"
+                );
+                assert_eq!(
+                    mode_bits(&shared_dst.join("bin/cli.js")) & 0o222,
+                    0,
+                    "Shared executable hardlink must remain read-only"
+                );
+            }
+        }
+
+        // 2. Second Shared call hits cache and matches backend.
+        let shared_dst_2 = work_dir.join("node_modules/matrix-pkg-shared-2");
+        let shared_backend_2 = fresh_mat
+            .materialize(entry.path(), &shared_dst_2, Mode::Shared)
+            .unwrap();
+        assert_eq!(shared_backend_2, shared_backend);
+
+        // 3. Mutable Materialization from read-only Store Entry
+        let mutable_dst = work_dir.join("node_modules/matrix-pkg-mutable");
+        let mutable_backend = fresh_mat
+            .materialize(entry.path(), &mutable_dst, Mode::Mutable)
+            .unwrap();
+        if let Some(expect) = expected_shared {
+            let expected_mutable = match expect {
+                Backend::Clonefile => Backend::Clonefile,
+                Backend::Reflink => Backend::Reflink,
+                Backend::Hardlink | Backend::Copy => Backend::Copy,
+            };
+            assert_eq!(
+                mutable_backend, expected_mutable,
+                "Mutable backend mismatch"
+            );
+        }
+        assert_ne!(
+            mutable_backend,
+            Backend::Hardlink,
+            "Mutable must never hardlink"
+        );
+        assert_trees_equal(entry.path(), &mutable_dst);
+
+        #[cfg(unix)]
+        {
+            // Owner-write restored on all dirs and files; executable bits preserved.
+            assert_ne!(mode_bits(&mutable_dst) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("lib")) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("lib/nested")) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("package.json")) & 0o200, 0);
+            assert_eq!(mode_bits(&mutable_dst.join("package.json")) & 0o111, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("bin/cli.js")) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("bin/cli.js")) & 0o111, 0);
+
+            // Store Entry remains strictly read-only.
+            assert_eq!(mode_bits(entry.path()) & 0o222, 0);
+            assert_eq!(mode_bits(&entry.path().join("package.json")) & 0o222, 0);
+            assert_eq!(mode_bits(&entry.path().join("bin/cli.js")) & 0o222, 0);
+        }
+
+        // Mutate files and directories in Mutable destination and verify Store Entry is untouched.
+        let original_pkg = fs::read_to_string(entry.path().join("package.json")).unwrap();
+        let original_bin = fs::read(entry.path().join("lib/nested/data.bin")).unwrap();
+        fs::write(mutable_dst.join("package.json"), r#"{"mutated":true}"#).unwrap();
+        fs::write(
+            mutable_dst.join("lib/nested/data.bin"),
+            b"overwritten-bytes",
+        )
+        .unwrap();
+        fs::write(mutable_dst.join("lib/generated.js"), "// build output\n").unwrap();
+        fs::remove_file(mutable_dst.join("lib/index.js")).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(entry.path().join("package.json")).unwrap(),
+            original_pkg,
+            "mutating Mutable package changed Store Entry package.json!"
+        );
+        assert_eq!(
+            fs::read(entry.path().join("lib/nested/data.bin")).unwrap(),
+            original_bin,
+            "mutating Mutable package changed Store Entry data.bin!"
+        );
+        assert!(!entry.path().join("lib/generated.js").exists());
+        assert!(entry.path().join("lib/index.js").exists());
+
+        // 4. Ingestion via Store::with_copier(store_root, Materializer) must never hardlink to src.
+        let ingest_src = work_dir.join("ingest-src");
+        create_sample_package(&ingest_src, "ingested-pkg");
+        let ingest_store = open_store(&store_root);
+        let ingested = ingest_store
+            .ingest_dir(&sample_integrity(0x42), &ingest_src)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let src_ino = fs::symlink_metadata(ingest_src.join("package.json"))
+                .unwrap()
+                .ino();
+            let entry_ino = fs::symlink_metadata(ingested.path().join("package.json"))
+                .unwrap()
+                .ino();
+            assert_ne!(
+                src_ino, entry_ino,
+                "Ingestion must never hardlink Store Entry to mutable source"
+            );
+            assert_ne!(mode_bits(&ingest_src.join("package.json")) & 0o200, 0);
+            assert_eq!(mode_bits(&ingested.path().join("package.json")) & 0o222, 0);
+        }
+        fs::write(ingest_src.join("package.json"), "modified-after-ingest").unwrap();
+        assert_eq!(
+            fs::read_to_string(ingested.path().join("package.json")).unwrap(),
+            r#"{"name":"ingested-pkg","version":"1.0.0"}"#
+        );
+    }
+
     #[test]
-    fn crate_smoke_test() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "npm-reflink-fs");
+    fn backend_parse_and_display_roundtrip() {
+        for (raw, variant) in [
+            ("clonefile", Backend::Clonefile),
+            ("reflink", Backend::Reflink),
+            ("hardlink", Backend::Hardlink),
+            ("copy", Backend::Copy),
+        ] {
+            assert_eq!(variant.as_str(), raw);
+            assert_eq!(variant.to_string(), raw);
+            assert_eq!(raw.parse::<Backend>().unwrap(), variant);
+        }
+        assert!("unknown".parse::<Backend>().is_err());
+    }
+
+    #[test]
+    fn materialize_local_default_tempdir() {
+        let temp = ForceCleanDir::new();
+        verify_materialization_suite(temp.path(), None);
+    }
+
+    #[test]
+    fn materialize_rejects_missing_src_and_existing_dst_without_deleting_dst() {
+        let temp = ForceCleanDir::new();
+        let mat = Materializer::new();
+
+        let missing = temp.path().join("does-not-exist");
+        let dst = temp.path().join("out");
+        assert!(matches!(
+            mat.materialize(&missing, &dst, Mode::Shared).unwrap_err(),
+            FsError::SourceNotDirectory { .. }
+        ));
+
+        let file_src = temp.path().join("file.txt");
+        fs::write(&file_src, "not a dir").unwrap();
+        assert!(matches!(
+            mat.materialize(&file_src, &dst, Mode::Shared).unwrap_err(),
+            FsError::SourceNotDirectory { .. }
+        ));
+
+        let valid_src = temp.path().join("src");
+        create_sample_package(&valid_src, "pkg");
+        let existing_dst = temp.path().join("existing");
+        fs::create_dir_all(&existing_dst).unwrap();
+        fs::write(existing_dst.join("keep.txt"), "do-not-delete").unwrap();
+
+        assert!(matches!(
+            mat.materialize(&valid_src, &existing_dst, Mode::Shared)
+                .unwrap_err(),
+            FsError::DestinationExists { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(existing_dst.join("keep.txt")).unwrap(),
+            "do-not-delete",
+            "pre-existing destination must never be modified or deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_rejects_escaping_chained_and_dangling_symlinks_without_leftovers() {
+        let temp = ForceCleanDir::new();
+        let mat = Materializer::new();
+
+        let bad_rel = temp.path().join("bad-rel");
+        fs::create_dir_all(bad_rel.join("sub")).unwrap();
+        std::os::unix::fs::symlink("../../outside", bad_rel.join("sub/escape")).unwrap();
+        let dst_rel = temp.path().join("dst-rel");
+        assert!(matches!(
+            mat.materialize(&bad_rel, &dst_rel, Mode::Shared)
+                .unwrap_err(),
+            FsError::UnsafeSymlink { .. }
+        ));
+        assert!(!dst_rel.exists());
+
+        let bad_abs = temp.path().join("bad-abs");
+        fs::create_dir_all(&bad_abs).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", bad_abs.join("abs")).unwrap();
+        let dst_abs = temp.path().join("dst-abs");
+        assert!(matches!(
+            mat.materialize(&bad_abs, &dst_abs, Mode::Mutable)
+                .unwrap_err(),
+            FsError::UnsafeSymlink { .. }
+        ));
+        assert!(!dst_abs.exists());
+
+        let chained = temp.path().join("chained");
+        fs::create_dir_all(chained.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", chained.join("sub/back")).unwrap();
+        std::os::unix::fs::symlink("sub/back/..", chained.join("escape")).unwrap();
+        let dst_chained = temp.path().join("dst-chained");
+        assert!(matches!(
+            mat.materialize(&chained, &dst_chained, Mode::Shared)
+                .unwrap_err(),
+            FsError::UnsafeSymlink { .. }
+        ));
+        assert!(!dst_chained.exists());
+
+        let dangling = temp.path().join("dangling");
+        fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink("missing.js", dangling.join("link")).unwrap();
+        let dst_dangling = temp.path().join("dst-dangling");
+        assert!(matches!(
+            mat.materialize(&dangling, &dst_dangling, Mode::Mutable)
+                .unwrap_err(),
+            FsError::UnsafeSymlink { .. }
+        ));
+        assert!(!dst_dangling.exists());
+    }
+
+    #[test]
+    fn probe_handles_read_only_store_entry_source() {
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        let work_dir = temp.path().join("work");
+        fs::create_dir_all(&store_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let (_store, entry) = ingest_sample_entry(&store_root, "ro-probe", 0x55);
+        let caps = probe(entry.path(), &work_dir).unwrap();
+        assert!(caps.same_device);
+    }
+
+    #[test]
+    fn materialize_empty_directory_succeeds() {
+        let temp = ForceCleanDir::new();
+        let empty_src = temp.path().join("empty-src");
+        fs::create_dir(&empty_src).unwrap();
+        let dst = temp.path().join("empty-dst");
+
+        let mat = Materializer::new();
+        let _backend = mat.materialize(&empty_src, &dst, Mode::Shared).unwrap();
+        assert!(dst.is_dir());
+    }
+
+    #[test]
+    fn fs_matrix_expected_backend() {
+        let expect_raw = match env::var(TEST_EXPECT_ENV) {
+            Ok(val) if !val.trim().is_empty() => val,
+            _ => {
+                eprintln!("skipping fs_matrix_expected_backend: {TEST_EXPECT_ENV} is unset");
+                return;
+            }
+        };
+        let expected: Backend = expect_raw.trim().parse().unwrap();
+
+        let root_holder;
+        let root_path = match env::var(TEST_ROOT_ENV) {
+            Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+            _ => {
+                root_holder = ForceCleanDir::new();
+                root_holder.path().to_path_buf()
+            }
+        };
+
+        verify_materialization_suite(&root_path, Some(expected));
+    }
+
+    #[test]
+    fn fs_matrix_cross_device_exdev_falls_back_to_copy() {
+        let xdev_root = match env::var(TEST_XDEV_ROOT_ENV) {
+            Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+            _ => {
+                eprintln!(
+                    "skipping fs_matrix_cross_device_exdev_falls_back_to_copy: {TEST_XDEV_ROOT_ENV} is unset"
+                );
+                return;
+            }
+        };
+
+        let src_holder;
+        let src_base = match env::var(TEST_ROOT_ENV) {
+            Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+            _ => {
+                src_holder = ForceCleanDir::new();
+                src_holder.path().to_path_buf()
+            }
+        };
+
+        let src_sandbox = ForceCleanDir::new_in(&src_base);
+        let dst_sandbox = ForceCleanDir::new_in(&xdev_root);
+
+        let src_dev = sys::device_id(&fs::metadata(src_sandbox.path()).unwrap());
+        let dst_dev = sys::device_id(&fs::metadata(dst_sandbox.path()).unwrap());
+        assert_ne!(
+            src_dev,
+            dst_dev,
+            "{TEST_XDEV_ROOT_ENV} (`{}`) must be on a different filesystem from `{}`",
+            xdev_root.display(),
+            src_base.display()
+        );
+
+        let store_root = src_sandbox.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let (_store, entry) = ingest_sample_entry(&store_root, "xdev-pkg", 0x77);
+
+        let caps = probe(&store_root, dst_sandbox.path()).unwrap();
+        assert!(!caps.same_device);
+        assert!(!caps.clone_supported);
+        assert!(!caps.hardlink_supported);
+        assert_eq!(caps.shared_backend, Backend::Copy);
+        assert_eq!(caps.mutable_backend, Backend::Copy);
+        assert_eq!(
+            caps.fallback_reason,
+            Some(FallbackReason::CrossDevice { src_dev, dst_dev })
+        );
+
+        let mat = Materializer::new();
+        let shared_dst = dst_sandbox.path().join("shared-pkg");
+        let shared_backend = mat
+            .materialize(entry.path(), &shared_dst, Mode::Shared)
+            .unwrap();
+        assert_eq!(shared_backend, Backend::Copy);
+        assert_trees_equal(entry.path(), &shared_dst);
+        assert_eq!(
+            mat.fallback_reason(src_dev, dst_dev),
+            Some(FallbackReason::CrossDevice { src_dev, dst_dev })
+        );
+        assert!(
+            mat.cached_fallbacks()
+                .contains_key(&DevicePair { src_dev, dst_dev })
+        );
+
+        let mutable_dst = dst_sandbox.path().join("mutable-pkg");
+        let mutable_backend = mat
+            .materialize(entry.path(), &mutable_dst, Mode::Mutable)
+            .unwrap();
+        assert_eq!(mutable_backend, Backend::Copy);
+        assert_trees_equal(entry.path(), &mutable_dst);
+
+        #[cfg(unix)]
+        {
+            assert_ne!(mode_bits(&mutable_dst) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("package.json")) & 0o200, 0);
+            assert_ne!(mode_bits(&mutable_dst.join("bin/cli.js")) & 0o111, 0);
+        }
+
+        fs::write(mutable_dst.join("package.json"), "xdev-mutated").unwrap();
+        assert_eq!(
+            fs::read_to_string(entry.path().join("package.json")).unwrap(),
+            r#"{"name":"xdev-pkg","version":"1.0.0"}"#
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apfs_clonefile_shares_extents_and_cow_on_mutable_write() {
+        let root_holder;
+        let root_path = match env::var(TEST_ROOT_ENV) {
+            Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+            _ => {
+                root_holder = ForceCleanDir::new();
+                root_holder.path().to_path_buf()
+            }
+        };
+
+        let sandbox = ForceCleanDir::new_in(&root_path);
+        let store_root = sandbox.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let (_store, entry) = ingest_sample_entry(&store_root, "apfs-cow-pkg", 0x99);
+
+        let mat = Materializer::new();
+        let dst = sandbox.path().join("cloned-mutable");
+        let backend = mat.materialize(entry.path(), &dst, Mode::Mutable).unwrap();
+
+        if env::var(TEST_EXPECT_ENV).ok().as_deref() == Some("clonefile") {
+            assert_eq!(backend, Backend::Clonefile);
+        } else if backend != Backend::Clonefile {
+            eprintln!("skipping APFS extent check: tempdir backend was {backend}");
+            return;
+        }
+
+        let src_bin = entry.path().join("lib/nested/data.bin");
+        let dst_bin = dst.join("lib/nested/data.bin");
+        let src_file = fs::File::open(&src_bin).unwrap();
+        let dst_file = fs::File::open(&dst_bin).unwrap();
+        // Flush so APFS assigns physical extents before querying F_LOG2PHYS_EXT.
+        let _ = src_file.sync_all();
+        let _ = dst_file.sync_all();
+
+        // F_LOG2PHYS_EXT returns the physical device offset of the first extent. On APFS, a fresh
+        // `clonefile` clone shares the exact same physical extent (zero extra data blocks
+        // allocated), and mutating the clone allocates a new extent (different physical offset)
+        // while leaving the store file untouched.
+        match (
+            sys::macos::file_physical_offset(&src_file, 4096),
+            sys::macos::file_physical_offset(&dst_file, 4096),
+        ) {
+            (Ok(src_off), Ok(dst_off_before)) if src_off > 0 && dst_off_before > 0 => {
+                assert_eq!(
+                    src_off, dst_off_before,
+                    "APFS clonefile should share physical extents with zero extra data blocks"
+                );
+
+                drop(dst_file);
+                {
+                    let mut mutable_file = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&dst_bin)
+                        .unwrap();
+                    std::io::Write::write_all(&mut mutable_file, &vec![0xffu8; 128 * 1024])
+                        .unwrap();
+                    mutable_file.sync_all().unwrap();
+                }
+
+                let dst_file_after = fs::File::open(&dst_bin).unwrap();
+                let dst_off_after =
+                    sys::macos::file_physical_offset(&dst_file_after, 4096).unwrap();
+                assert_ne!(
+                    src_off, dst_off_after,
+                    "writing to Mutable APFS clone must allocate a new physical extent (CoW)"
+                );
+                assert_eq!(
+                    sys::macos::file_physical_offset(&src_file, 4096).unwrap(),
+                    src_off
+                );
+                eprintln!(
+                    "APFS F_LOG2PHYS_EXT verified: shared offset={src_off}, post-CoW offset={dst_off_after}"
+                );
+            }
+            (src_res, dst_res) => {
+                eprintln!(
+                    "APFS clonefile returned success (F_LOG2PHYS_EXT unavailable: src={src_res:?}, dst={dst_res:?})"
+                );
+            }
+        }
     }
 }

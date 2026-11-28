@@ -15,6 +15,9 @@ repository = "https://github.com/akshat-OwO/npm-reflink"
 [workspace.dependencies]
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
+libc = "0.2"
+npm-reflink-core = { path = "crates/npm-reflink-core" }
+rustix = { version = "1.1", features = ["fs"] }
 tempfile = "3"
 thiserror = "2"
 

@@ -5,5 +5,18 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+npm-reflink-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -1,0 +1,51 @@
+//! macOS APFS `clonefile(2)` FFI wrapper.
+
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::Path};
+
+/// Clones `src` (file or directory tree) to non-existent `dst` using `clonefile(src, dst, 0)`.
+pub(crate) fn clone_path(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings that remain alive for the
+    // duration of the `clonefile(2)` syscall. Passing flags = 0 requests standard APFS cloning.
+    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path contains interior NUL byte: `{}`", path.display()),
+        )
+    })
+}
+
+/// Queries the physical device offset of byte 0 of `file` via `fcntl(F_LOG2PHYS_EXT)`.
+///
+/// Used in macOS tests to verify APFS copy-on-write extent sharing (identical physical offset
+/// immediately after `clonefile`, diverging after writing to a `Mutable` clone).
+#[cfg(test)]
+pub(crate) fn file_physical_offset(file: &std::fs::File, contig_bytes: i64) -> io::Result<i64> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut l2p = libc::log2phys {
+        l2p_flags: 0,
+        l2p_contigbytes: contig_bytes,
+        l2p_devoffset: 0,
+    };
+
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `&mut l2p` points to a
+    // properly initialized `libc::log2phys` struct expected by `F_LOG2PHYS_EXT`.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l2p) };
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(l2p.l2p_devoffset)
+    }
+}
