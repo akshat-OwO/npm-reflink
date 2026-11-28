@@ -48,7 +48,16 @@ pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Replaces the regular file `path` (already resolved with [`resolve_symlinks`]) with `bytes`
 /// via a sibling temp file and `rename`, keeping the existing file's permissions.
+///
+/// When `path` exists, the temp file is created private (`0o600` on Unix) and only gets the
+/// original permissions after every byte is written, so a private profile is never readable by
+/// others, not even briefly. A new file gets the default permissions (after the umask).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inspect(path, bytes, |_| {})
+}
+
+/// [`write_atomic`], calling `written` with the temp path once it holds every byte.
+fn write_atomic_inspect(path: &Path, bytes: &[u8], written: impl FnOnce(&Path)) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -64,26 +73,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(err) => return Err(err),
     };
 
-    let pid = std::process::id();
-    let mut attempts = 0u32;
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{name}.npm-reflink-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
-                attempts += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    };
-
+    let (tmp, mut file) = create_temp(parent, &name, existing.is_some())?;
     let result = (|| {
         file.write_all(bytes)?;
+        written(&tmp);
         if let Some(perms) = existing {
             file.set_permissions(perms)?;
         }
@@ -97,13 +90,39 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Creates a fresh sibling temp file, private (`0o600` on Unix) when `private` is set.
+fn create_temp(parent: &Path, name: &str, private: bool) -> io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    let mut attempts = 0u32;
+    loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.npm-reflink-{pid}-{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                attempts += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use tempfile::TempDir;
 
-    use super::{resolve_symlinks, write_atomic};
+    use super::{resolve_symlinks, write_atomic, write_atomic_inspect};
 
     #[cfg(unix)]
     #[test]
@@ -129,6 +148,27 @@ mod tests {
         let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1, "no temp left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_for_a_private_profile_is_private_until_renamed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = TempDir::new().unwrap();
+        for original in [0o600, 0o640] {
+            let profile = tmp.path().join(format!("profile-{original:o}"));
+            fs::write(&profile, "export TOKEN=secret\n").unwrap();
+            fs::set_permissions(&profile, fs::Permissions::from_mode(original)).unwrap();
+            let mut temp_mode = None;
+            write_atomic_inspect(&profile, b"export TOKEN=secret\n# block\n", |temp| {
+                temp_mode = Some(mode(temp));
+            })
+            .unwrap();
+            assert_eq!(temp_mode, Some(0o600), "{original:o}");
+            assert_eq!(mode(&profile), original);
+        }
     }
 
     #[test]
