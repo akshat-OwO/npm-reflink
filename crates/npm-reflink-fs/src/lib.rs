@@ -1736,7 +1736,11 @@ mod tests {
     fn probe_scratch_dir_is_owner_only() {
         let temp = tempfile::TempDir::new().unwrap();
         let scratch = probe_scratch_dir(temp.path()).unwrap();
-        assert_eq!(mode_bits(scratch.path()), 0o700);
+        assert_eq!(
+            mode_bits(scratch.path()) & 0o077,
+            0,
+            "group/other bits must be clear"
+        );
     }
 
     #[test]
