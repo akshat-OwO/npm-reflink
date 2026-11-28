@@ -723,7 +723,7 @@ impl Materializer {
                     }
                     Err(err)
                         if sys::is_clone_fallback_error(&err)
-                            && !self.reflink_failure_is_device_wide(state, &err) =>
+                            && !self.reflink_failure_is_device_wide(state, dst_path, &err) =>
                     {
                         // This file cannot be cloned (for example, a Btrfs `nodatacow` file
                         // returns EINVAL) but the device pair still can: copy only this file.
@@ -821,25 +821,44 @@ impl Materializer {
         }
     }
 
-    /// Whether a `FICLONE` failure proves the whole device pair cannot reflink, rather than
-    /// just this file. `EXDEV` and `ENOSYS` always do. `EOPNOTSUPP` does only while no file has
-    /// cloned on this pair yet (ext4 and tmpfs return it for every file, but special inodes can
-    /// return it on a reflink-capable filesystem). `EINVAL` is file-specific (for example, a
-    /// Btrfs `nodatacow` file next to normal ones).
+    /// Whether a `FICLONE` failure means the whole device pair cannot reflink, rather than
+    /// just this file. Decided from evidence, not the errno alone:
+    /// - `EXDEV` and `ENOSYS` always mean the pair cannot clone.
+    /// - Once any file on the pair has cloned, other errors are file-specific (for example a
+    ///   Btrfs `nodatacow` file returns `EINVAL` next to files that clone fine).
+    /// - Before that, a fresh probe file in the destination directory settles it. The first
+    ///   file may itself be the odd one out, so its errno alone is not proof.
     #[cfg(target_os = "linux")]
-    fn reflink_failure_is_device_wide(&self, state: &WalkState, err: &io::Error) -> bool {
+    fn reflink_failure_is_device_wide(
+        &self,
+        state: &WalkState,
+        dst_path: &Path,
+        err: &io::Error,
+    ) -> bool {
         use rustix::io::Errno;
 
+        if matches!(Errno::from_io_error(err), Some(Errno::XDEV | Errno::NOSYS)) {
+            return true;
+        }
         let proven_supported = state.used_reflink
             || matches!(
                 self.get_cached(state.pair).clone,
                 Some(CachedClone::Supported(Backend::Reflink))
             );
-        match Errno::from_io_error(err) {
-            Some(Errno::XDEV | Errno::NOSYS) => true,
-            Some(Errno::OPNOTSUPP) => !proven_supported,
-            _ => false,
+        if proven_supported {
+            return false;
         }
+        // Only a same-device pair can reflink, so probing within the destination directory
+        // tests the same filesystem. Any probe error is treated as "cannot clone".
+        let Some(dst_dir) = dst_path.parent() else {
+            return true;
+        };
+        if state.pair.src_dev != state.pair.dst_dev {
+            return true;
+        }
+        !self
+            .probe(dst_dir, dst_dir)
+            .is_ok_and(|caps| caps.clone_supported)
     }
 
     fn resolve_walk_backend(&self, dst: &Path, state: &WalkState) -> Result<Backend, FsError> {
@@ -1779,6 +1798,66 @@ mod tests {
         let mat = Materializer::new();
         let _backend = mat.materialize(&empty_src, &dst, Mode::Shared).unwrap();
         assert!(dst.is_dir());
+    }
+
+    /// On Btrfs, a `nodatacow` file cannot be reflinked (`EINVAL`) while ordinary files can.
+    /// Only that file should be copied; reflinks must stay enabled for the device pair.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fs_matrix_file_specific_reflink_failure_keeps_reflinks() {
+        if env::var(TEST_EXPECT_ENV).ok().as_deref() != Some("reflink") {
+            eprintln!("skipping: needs {TEST_EXPECT_ENV}=reflink");
+            return;
+        }
+        let Ok(root) = env::var(TEST_ROOT_ENV) else {
+            eprintln!("skipping: {TEST_ROOT_ENV} is unset");
+            return;
+        };
+        let work = tempfile::Builder::new()
+            .prefix("nocow-")
+            .tempdir_in(root.trim())
+            .unwrap();
+        let src = work.path().join("src");
+        fs::create_dir_all(src.join("0nocow")).unwrap();
+        // `0nocow` sorts first, so the failing file comes before any successful reflink and the
+        // decision has to come from the probe rather than an earlier success.
+        // New files in a `+C` directory are created nodatacow. XFS has no such attribute.
+        let chattr = std::process::Command::new("chattr")
+            .arg("+C")
+            .arg(src.join("0nocow"))
+            .status();
+        if !chattr.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: filesystem does not support chattr +C (not Btrfs)");
+            return;
+        }
+        fs::write(src.join("a.js"), vec![b'a'; 8192]).unwrap();
+        fs::write(src.join("0nocow/b.bin"), vec![b'b'; 8192]).unwrap();
+        fs::write(src.join("z.js"), vec![b'z'; 8192]).unwrap();
+
+        let mat = Materializer::new();
+        let dst = work.path().join("dst");
+        let backend = mat.materialize(&src, &dst, Mode::Mutable).unwrap();
+
+        assert_eq!(backend, Backend::Copy, "mixed tree reports Copy");
+        assert_trees_equal(&src, &dst);
+        let pair = DevicePair {
+            src_dev: sys::device_id(&fs::metadata(&src).unwrap()),
+            dst_dev: sys::device_id(&fs::metadata(work.path()).unwrap()),
+        };
+        assert!(
+            mat.fallback_reason(pair.src_dev, pair.dst_dev).is_none(),
+            "a file-specific failure must not disable reflinks for the device pair"
+        );
+
+        // A later package of ordinary files still reflinks.
+        let clean = work.path().join("clean");
+        fs::create_dir_all(&clean).unwrap();
+        fs::write(clean.join("c.js"), vec![b'c'; 8192]).unwrap();
+        let clean_dst = work.path().join("clean-dst");
+        assert_eq!(
+            mat.materialize(&clean, &clean_dst, Mode::Mutable).unwrap(),
+            Backend::Reflink
+        );
     }
 
     #[test]
