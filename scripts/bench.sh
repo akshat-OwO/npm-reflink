@@ -811,8 +811,12 @@ main() {
   # would follow the link while `rm -rf` removed only the link itself. `cd -P`
   # resolves symlinks before `..`, as the kernel does; a logical `cd` would
   # collapse `link/..` first and could pick a different directory.
+  # Command substitution strips trailing newlines, so append a sentinel and
+  # remove it plus `pwd`'s own newline to keep names ending in newlines intact.
   if [ -d "$work_dir" ]; then
-    work_dir="$(cd -P -- "$work_dir" && pwd -P)"
+    work_dir="$(cd -P -- "$work_dir" && pwd -P && printf x)"
+    work_dir="${work_dir%x}"
+    work_dir="${work_dir%?}"
   fi
 
   if [ "$clean_mode" = "1" ]; then
