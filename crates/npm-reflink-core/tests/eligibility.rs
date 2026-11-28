@@ -103,7 +103,17 @@ mod helpers {
         cwd: &Path,
     ) -> Option<BTreeMap<String, (String, String)>> {
         let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let val: serde_json::Value = serde_json::from_str(stdout).unwrap_or_else(|e| {
+        // npm 10 prints `add <name> <version>` lines before the JSON object even with
+        // `--json`; npm 11 prints only the object. Parse from the first line opening it.
+        let json_start = stdout
+            .match_indices('\n')
+            .map(|(i, _)| i + 1)
+            .chain(std::iter::once(0))
+            .filter(|&i| stdout[i..].starts_with('{'))
+            .min()
+            .unwrap_or(0);
+        let json = &stdout[json_start..];
+        let val: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| {
             panic!("failed to parse npm --dry-run --json output ({e}): {stdout:?}")
         });
         let arr = val.get("add").and_then(|v| v.as_array())?;
