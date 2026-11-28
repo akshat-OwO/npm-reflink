@@ -1,0 +1,12 @@
+{
+  "name": "@e2e/app",
+  "version": "1.0.0",
+  "bin": {
+    "e2e-app": "cli.js"
+  },
+  "dependencies": {
+    "@e2e/lib": "1.0.0",
+    "picocolors": "1.1.1",
+    "is-number": "6.0.0"
+  }
+}

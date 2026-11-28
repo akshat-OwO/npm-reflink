@@ -1,0 +1,104 @@
+name: E2E parity
+
+# Called from ci.yml so `ci-ok` covers it; `workflow_dispatch` allows manual runs.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: parity (${{ matrix.platform.name }}, npm ${{ matrix.npm }})
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macos-apfs
+            os: macos-latest
+            fs: apfs
+          # The runner's own disk is ext4: Materialization uses hardlinks there.
+          - name: linux-ext4
+            os: ubuntu-latest
+            fs: ext4
+          - name: linux-btrfs
+            os: ubuntu-latest
+            fs: btrfs
+        npm:
+          - "10"
+          - "11"
+          - latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: e2e-${{ matrix.platform.os }}
+          save-if: ${{ matrix.npm == '10' }}
+
+      - name: Build release binary
+        run: cargo build --release -p npm-reflink-cli
+
+      - name: Install npm ${{ matrix.npm }}
+        run: |
+          set -euo pipefail
+          bin="$(scripts/e2e/install-npm.sh "${{ matrix.npm }}" "$RUNNER_TEMP/npm-${{ matrix.npm }}")"
+          echo "PARITY_NPM_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Mount btrfs loopback filesystem
+        if: matrix.platform.fs == 'btrfs'
+        run: |
+          set -euo pipefail
+          command -v mkfs.btrfs >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends btrfs-progs
+          }
+          IMG="${RUNNER_TEMP}/parity-btrfs.img"
+          MNT="${RUNNER_TEMP}/parity-btrfs"
+          mkdir -p "$MNT"
+          truncate -s 1G "$IMG"
+          mkfs.btrfs -q "$IMG"
+          sudo mount -o loop "$IMG" "$MNT"
+          sudo chown "$(id -u):$(id -g)" "$MNT"
+          df -T "$MNT"
+          echo "PARITY_ROOT=$MNT" >> "$GITHUB_ENV"
+
+      - name: Select work directory
+        if: matrix.platform.fs != 'btrfs'
+        run: |
+          mkdir -p "$RUNNER_TEMP/parity"
+          echo "PARITY_ROOT=$RUNNER_TEMP/parity" >> "$GITHUB_ENV"
+
+      # npm applies the umask to the files it writes and Materialization does not, so pin the
+      # runner default (022) to keep the comparison about npm-reflink rather than the runner.
+      - name: Run vanilla-vs-hook parity
+        run: |
+          set -euo pipefail
+          umask 022
+          scripts/e2e/parity.sh \
+            --npm-bin "$PARITY_NPM_BIN" \
+            --work-dir "$PARITY_ROOT/work" \
+            --evidence "$RUNNER_TEMP/parity-evidence"
+
+      - name: Upload parity evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: parity-${{ matrix.platform.name }}-npm-${{ matrix.npm }}
+          path: ${{ runner.temp }}/parity-evidence
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Unmount btrfs loopback filesystem
+        if: always() && matrix.platform.fs == 'btrfs'
+        run: |
+          sudo umount "${RUNNER_TEMP}/parity-btrfs" || true
+          rm -f "${RUNNER_TEMP}/parity-btrfs.img"

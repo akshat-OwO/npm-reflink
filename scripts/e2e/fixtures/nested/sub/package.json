@@ -1,0 +1,9 @@
+{
+  "name": "e2e-nested-sub",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "ms": "2.1.3",
+    "picocolors": "1.1.1"
+  }
+}

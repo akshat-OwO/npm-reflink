@@ -1,0 +1,12 @@
+{
+  "name": "e2e-hoisted",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@sindresorhus/is": "4.6.0",
+    "debug": "4.3.7",
+    "ms": "2.0.0",
+    "semver": "7.6.3",
+    "which": "2.0.2"
+  }
+}
