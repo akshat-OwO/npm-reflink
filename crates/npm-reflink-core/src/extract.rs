@@ -171,6 +171,8 @@ impl<M: PackageMaterializer> ExtractService<M> {
             path: dest.to_path_buf(),
         })?;
 
+        // Held until the Store Entry has been materialized, so `gc` cannot evict it meanwhile.
+        let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
         let (entry, source) = match self.resolve_entry(integrity) {
             Ok(found) => found,
             Err(reason) => return Ok(ExtractOutcome::Miss(reason)),
@@ -230,6 +232,8 @@ impl<M: PackageMaterializer> ExtractService<M> {
                 path: src.to_path_buf(),
             });
         }
+        // Keeps `gc` from retiring an entry this request finds present or is publishing.
+        let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
         if self.bridge.store().lookup(integrity).is_some() {
             return Ok(IngestOutcome::Present);
         }
