@@ -13,7 +13,7 @@
 //! (`node_modules`) and our own `.npm-reflink-tmp-*` / `.npm-reflink-old-*` siblings.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -80,25 +80,116 @@ pub fn create_staging(target: &Path) -> Result<PathBuf, FsError> {
     })
 }
 
-/// Atomically swaps `staging` into `target` and removes any displaced previous `target`.
+/// Handle representing a single completed swap or displacement whose displaced previous tree has
+/// NOT yet been deleted.
 ///
-/// When `preserve_dot_entries` is `true` (`npm install`), direct user dot-entries from an
-/// existing `target` directory (such as `.cache` or `.vite`, excluding npm-managed `.bin`,
-/// `.package-lock.json`, `.store`, and `.npm-reflink-*`) are moved into the newly committed
-/// `target` before deleting the old tree, and `touch_after_preserve` (e.g. `".package-lock.json"`)
-/// has its mtime updated afterward so `target.mtime <= hidden_lockfile.mtime` holds.
-pub fn commit_staging(
+/// Call [`StagedSwap::commit`] only after all project trees and the root Hidden Lockfile have been
+/// published, or [`StagedSwap::rollback`] on any earlier error to restore `target` (including any
+/// preserved user dot-entries) to its exact prior state.
+#[derive(Debug)]
+pub struct StagedSwap {
+    target: PathBuf,
+    kind: StagedSwapKind,
+}
+
+#[derive(Debug)]
+enum StagedSwapKind {
+    /// `target` did not previously exist and was created by renaming `staging -> target`.
+    Created { staging: PathBuf },
+    /// `target` previously existed and now lives at `displaced`; `moved_dot_entries` lists any
+    /// user dot-entries moved from `displaced` into `target` that must be moved back on rollback.
+    Replaced {
+        displaced: PathBuf,
+        moved_dot_entries: Vec<OsString>,
+    },
+    /// `target` was displaced to `displaced` pending deletion.
+    DisplacedForRemoval { displaced: PathBuf },
+}
+
+impl StagedSwap {
+    /// Returns the live target path affected by this swap.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Finalizes the swap by removing any displaced previous tree.
+    pub fn commit(self) -> Result<(), FsError> {
+        match self.kind {
+            StagedSwapKind::Created { .. } => Ok(()),
+            StagedSwapKind::Replaced { displaced, .. }
+            | StagedSwapKind::DisplacedForRemoval { displaced } => {
+                let _ = validate::remove_tree_force(&displaced);
+                Ok(())
+            }
+        }
+    }
+
+    /// Undoes the swap, restoring `target` (including any moved user dot-entries) to its prior
+    /// state and cleaning up the aborted new tree.
+    pub fn rollback(self) -> Result<(), FsError> {
+        match self.kind {
+            StagedSwapKind::Created { staging } => {
+                // Move the newly created `target` back out of place and remove it.
+                if fs::rename(&self.target, &staging).is_ok() {
+                    let _ = validate::remove_tree_force(&staging);
+                } else {
+                    let _ = validate::remove_tree_force(&self.target);
+                }
+                Ok(())
+            }
+            StagedSwapKind::Replaced {
+                displaced,
+                moved_dot_entries,
+            } => {
+                restore_moved_dot_entries(&self.target, &displaced, &moved_dot_entries);
+                restore_displaced_tree(&displaced, &self.target)?;
+                // `displaced` now holds the aborted new tree; remove it.
+                let _ = validate::remove_tree_force(&displaced);
+                Ok(())
+            }
+            StagedSwapKind::DisplacedForRemoval { displaced } => {
+                fs::rename(&displaced, &self.target).map_err(|source| FsError::Io {
+                    operation: "rollback_remove",
+                    path: self.target,
+                    source,
+                })
+            }
+        }
+    }
+}
+
+/// Atomically swaps `staging` into `target` without deleting the displaced previous tree yet.
+///
+/// Mirrors npm `v11.20.0` (`d12b9434dd010b5fb7044c3cc149cdda317813f8`):
+/// - `npm ci` (`lib/commands/ci.js#L98-L107`) deletes all entries in `node_modules` including
+///   dot-entries such as `.cache` (`preserve_dot_entries = false`).
+/// - `npm install` (`workspaces/arborist/lib/arborist/load-actual.js#L387-L402`,
+///   `workspaces/arborist/lib/arborist/reify.js#L1701`) leaves user dot-entries intact
+///   (`preserve_dot_entries = true`).
+///
+/// If `preserve_dot_entries` is `true` and moving any preserved entry out of the displaced tree
+/// fails (for example, because the displaced directory is read-only), this function moves back any
+/// already-moved entries, restores the displaced tree back into `target` without deleting it, and
+/// returns the error.
+pub fn stage_swap(
     staging: &Path,
     target: &Path,
     preserve_dot_entries: bool,
     touch_after_preserve: Option<&str>,
-) -> Result<(), FsError> {
+) -> Result<StagedSwap, FsError> {
     let (parent, name) = validate_target_path(target)?;
     ensure_our_temp_name(staging)?;
 
     for _attempt in 0..MAX_SWAP_ATTEMPTS {
         match fs::rename(staging, target) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                return Ok(StagedSwap {
+                    target: target.to_path_buf(),
+                    kind: StagedSwapKind::Created {
+                        staging: staging.to_path_buf(),
+                    },
+                });
+            }
             Err(err) if is_target_occupied_error(&err) => {}
             Err(source) => {
                 return Err(FsError::Io {
@@ -114,18 +205,33 @@ pub fn commit_staging(
         match sys::exchange_paths(staging, target) {
             Ok(()) => {
                 // `target` now holds the new tree and `staging` holds the displaced old tree.
-                if preserve_dot_entries {
-                    preserve_user_dot_entries(staging, target, touch_after_preserve);
-                }
-                let _ = validate::remove_tree_force(staging);
-                return Ok(());
+                let moved_dot_entries = if preserve_dot_entries {
+                    match preserve_user_dot_entries(staging, target, touch_after_preserve) {
+                        Ok(moved) => moved,
+                        Err(err) => {
+                            // Roll back: restore the displaced old tree to `target` without
+                            // deleting it, leaving our new tree back at `staging`.
+                            let _ = restore_displaced_tree(staging, target);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                return Ok(StagedSwap {
+                    target: target.to_path_buf(),
+                    kind: StagedSwapKind::Replaced {
+                        displaced: staging.to_path_buf(),
+                        moved_dot_entries,
+                    },
+                });
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // Concurrent run removed `target` between `rename` and `exchange`; retry.
                 continue;
             }
             Err(err) if sys::is_exchange_unsupported_error(&err) => {
-                if let Some(aside) = fallback_three_step_swap(
+                if let Some(swapped) = fallback_three_step_swap(
                     staging,
                     target,
                     parent,
@@ -133,8 +239,7 @@ pub fn commit_staging(
                     preserve_dot_entries,
                     touch_after_preserve,
                 )? {
-                    let _ = validate::remove_tree_force(&aside);
-                    return Ok(());
+                    return Ok(swapped);
                 }
                 // `None` means a concurrent race occurred and we should retry.
                 continue;
@@ -162,6 +267,26 @@ pub fn commit_staging(
     })
 }
 
+/// Atomically swaps `staging` into `target` and removes any displaced previous `target`.
+///
+/// When `preserve_dot_entries` is `true` (`npm install`), direct user dot-entries from an
+/// existing `target` directory (such as `.cache` or `.vite`, excluding npm-managed `.bin`,
+/// `.package-lock.json`, `.store`, and `.npm-reflink-*`) are moved into the newly committed
+/// `target` before deleting the old tree, and `touch_after_preserve` (e.g. `".package-lock.json"`)
+/// has its mtime updated afterward so `target.mtime <= hidden_lockfile.mtime` holds.
+///
+/// If moving a preserved entry fails, the swap is rolled back and the displaced tree is kept
+/// intact.
+pub fn commit_staging(
+    staging: &Path,
+    target: &Path,
+    preserve_dot_entries: bool,
+    touch_after_preserve: Option<&str>,
+) -> Result<(), FsError> {
+    let swapped = stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)?;
+    swapped.commit()
+}
+
 /// Removes an uncommitted staging directory created by [`create_staging`].
 ///
 /// Refuses to delete any path whose filename does not carry our `.npm-reflink-tmp-` or
@@ -175,13 +300,19 @@ pub fn abort_staging(staging: &Path) -> Result<(), FsError> {
     })
 }
 
-/// Removes an obsolete `node_modules` directory (or clears its non-dot entries and npm-managed
-/// artifacts when `preserve_dot_entries` is `true` and user dot-entries exist).
-pub fn remove_target_tree(target: &Path, preserve_dot_entries: bool) -> Result<(), FsError> {
+/// Displaces an obsolete `node_modules` directory so it can be deleted after the full project
+/// commit succeeds or restored on rollback.
+///
+/// Returns `Ok(None)` when `target` does not exist or (in `preserve_dot_entries` mode) already
+/// contains only preserved user dot-entries.
+pub fn stage_remove(
+    target: &Path,
+    preserve_dot_entries: bool,
+) -> Result<Option<StagedSwap>, FsError> {
     let (parent, name) = validate_target_path(target)?;
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(FsError::Metadata {
                 path: target.to_path_buf(),
@@ -190,24 +321,47 @@ pub fn remove_target_tree(target: &Path, preserve_dot_entries: bool) -> Result<(
         }
     };
 
-    if preserve_dot_entries && meta.file_type().is_dir() && dir_has_preserved_dot_entry(target) {
-        clear_non_preserved_entries(target)?;
-        return Ok(());
+    if preserve_dot_entries && meta.file_type().is_dir() {
+        let (has_preserved, has_non_preserved) = inspect_dot_entries(target)?;
+        if has_preserved {
+            if !has_non_preserved {
+                return Ok(None);
+            }
+            // Stage a fresh directory holding only the preserved dot-entries so the swap remains
+            // atomic and reversible on rollback.
+            let empty_staging = create_staging(target)?;
+            match stage_swap(&empty_staging, target, true, None) {
+                Ok(swapped) => return Ok(Some(swapped)),
+                Err(err) => {
+                    let _ = abort_staging(&empty_staging);
+                    return Err(err);
+                }
+            }
+        }
     }
 
     let aside = unique_aside_path(parent, &name);
     match fs::rename(target, &aside) {
-        Ok(()) => {
-            let _ = validate::remove_tree_force(&aside);
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(Some(StagedSwap {
+            target: target.to_path_buf(),
+            kind: StagedSwapKind::DisplacedForRemoval { displaced: aside },
+        })),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(FsError::Io {
             operation: "rename",
             path: target.to_path_buf(),
             source,
         }),
     }
+}
+
+/// Removes an obsolete `node_modules` directory (or clears its non-dot entries and npm-managed
+/// artifacts when `preserve_dot_entries` is `true` and user dot-entries exist).
+pub fn remove_target_tree(target: &Path, preserve_dot_entries: bool) -> Result<(), FsError> {
+    if let Some(swapped) = stage_remove(target, preserve_dot_entries)? {
+        swapped.commit()?;
+    }
+    Ok(())
 }
 
 /// Best-effort cleanup of leftover `.npm-reflink-tmp-<pid>*` and `.npm-reflink-old-<pid>*`
@@ -266,7 +420,7 @@ fn fallback_three_step_swap(
     name: &str,
     preserve_dot_entries: bool,
     touch_after_preserve: Option<&str>,
-) -> Result<Option<PathBuf>, FsError> {
+) -> Result<Option<StagedSwap>, FsError> {
     let aside = unique_aside_path(parent, name);
     match fs::rename(target, &aside) {
         Ok(()) => {}
@@ -282,12 +436,29 @@ fn fallback_three_step_swap(
 
     match fs::rename(staging, target) {
         Ok(()) => {
-            if preserve_dot_entries {
-                preserve_user_dot_entries(&aside, target, touch_after_preserve);
-            }
-            Ok(Some(aside))
+            let moved_dot_entries = if preserve_dot_entries {
+                match preserve_user_dot_entries(&aside, target, touch_after_preserve) {
+                    Ok(moved) => moved,
+                    Err(err) => {
+                        // Roll back: put the staged tree back at `staging` and restore `aside` to
+                        // `target` without deleting `aside`.
+                        let _ = fs::rename(target, staging);
+                        let _ = fs::rename(&aside, target);
+                        return Err(err);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            Ok(Some(StagedSwap {
+                target: target.to_path_buf(),
+                kind: StagedSwapKind::Replaced {
+                    displaced: aside,
+                    moved_dot_entries,
+                },
+            }))
         }
-        Err(err) if is_target_occupied_error(&err) => {
+        Err(err) if !preserve_dot_entries && is_target_occupied_error(&err) => {
             // Another process won `target` in the tiny window; clean up our `aside` (the other
             // process already placed a valid `target`) and retry swapping `staging` in.
             let _ = validate::remove_tree_force(&aside);
@@ -302,6 +473,38 @@ fn fallback_three_step_swap(
                 source,
             })
         }
+    }
+}
+
+/// Restores `displaced` back into `target` (putting whatever currently sits at `target` into
+/// `displaced`), preferring single-syscall exchange and falling back to three-step rename.
+fn restore_displaced_tree(displaced: &Path, target: &Path) -> Result<(), FsError> {
+    match sys::exchange_paths(displaced, target) {
+        Ok(()) => Ok(()),
+        Err(err) if sys::is_exchange_unsupported_error(&err) => {
+            let (parent, name) = validate_target_path(target)?;
+            let tmp_new = unique_aside_path(parent, &name);
+            fs::rename(target, &tmp_new).map_err(|source| FsError::Io {
+                operation: "rollback_rename_new",
+                path: target.to_path_buf(),
+                source,
+            })?;
+            if let Err(source) = fs::rename(displaced, target) {
+                let _ = fs::rename(&tmp_new, target);
+                return Err(FsError::Io {
+                    operation: "rollback_restore_old",
+                    path: target.to_path_buf(),
+                    source,
+                });
+            }
+            let _ = fs::rename(&tmp_new, displaced);
+            Ok(())
+        }
+        Err(source) => Err(FsError::Io {
+            operation: "rollback_exchange",
+            path: target.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -374,89 +577,127 @@ fn is_preserved_user_dot_name(name: &str) -> bool {
         && !name.starts_with(".npm-reflink-")
 }
 
-fn dir_has_preserved_dot_entry(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry_res in rd {
-        if let Ok(entry) = entry_res
-            && let Some(name) = entry.file_name().to_str()
-            && is_preserved_user_dot_name(name)
-        {
-            return true;
-        }
+fn is_preserved_user_dot_os_name(os_name: &OsStr) -> bool {
+    if let Some(name) = os_name.to_str() {
+        return is_preserved_user_dot_name(name);
     }
-    false
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = os_name.as_bytes();
+        bytes.starts_with(b".") && !bytes.starts_with(b".npm-reflink-")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
-fn clear_non_preserved_entries(dir: &Path) -> Result<(), FsError> {
+fn inspect_dot_entries(dir: &Path) -> Result<(bool, bool), FsError> {
     let rd = fs::read_dir(dir).map_err(|source| FsError::Io {
         operation: "read_dir",
         path: dir.to_path_buf(),
         source,
     })?;
+    let mut has_preserved = false;
+    let mut has_non_preserved = false;
     for entry_res in rd {
         let entry = entry_res.map_err(|source| FsError::Io {
             operation: "read_dir",
             path: dir.to_path_buf(),
             source,
         })?;
-        let keep = entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_preserved_user_dot_name);
-        if !keep {
-            validate::remove_tree_force(&entry.path()).map_err(|source| FsError::Io {
-                operation: "remove_tree_force",
-                path: entry.path(),
-                source,
-            })?;
+        if is_preserved_user_dot_os_name(&entry.file_name()) {
+            has_preserved = true;
+        } else {
+            has_non_preserved = true;
         }
     }
-    Ok(())
+    Ok((has_preserved, has_non_preserved))
+}
+
+fn restore_moved_dot_entries(from_dir: &Path, to_dir: &Path, moved: &[OsString]) {
+    for name in moved.iter().rev() {
+        let _ = fs::rename(from_dir.join(name), to_dir.join(name));
+    }
 }
 
 /// Moves direct user dot-entries (e.g. `.cache`, `.vite`) from the displaced `old_dir` into the
 /// newly committed `new_dir`, then refreshes `touch_after_preserve`'s mtime so `new_dir.mtime <=
 /// hidden_lockfile.mtime`.
-fn preserve_user_dot_entries(old_dir: &Path, new_dir: &Path, touch_after_preserve: Option<&str>) {
-    let Ok(meta) = fs::symlink_metadata(old_dir) else {
-        return;
+///
+/// Propagates any `read_dir` or `rename` error (after moving back any already-moved entries) so
+/// the caller can abort and roll back without losing user dot-entries.
+fn preserve_user_dot_entries(
+    old_dir: &Path,
+    new_dir: &Path,
+    touch_after_preserve: Option<&str>,
+) -> Result<Vec<OsString>, FsError> {
+    let meta = match fs::symlink_metadata(old_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(FsError::Metadata {
+                path: old_dir.to_path_buf(),
+                source,
+            });
+        }
     };
     if !meta.file_type().is_dir() {
-        return;
+        return Ok(Vec::new());
     }
-    let Ok(rd) = fs::read_dir(old_dir) else {
-        return;
-    };
+    let rd = fs::read_dir(old_dir).map_err(|source| FsError::Io {
+        operation: "read_dir",
+        path: old_dir.to_path_buf(),
+        source,
+    })?;
 
-    let mut moved_any = false;
+    let mut moved: Vec<OsString> = Vec::new();
     for entry_res in rd {
-        let Ok(entry) = entry_res else {
-            continue;
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(source) => {
+                restore_moved_dot_entries(new_dir, old_dir, &moved);
+                return Err(FsError::Io {
+                    operation: "read_dir",
+                    path: old_dir.to_path_buf(),
+                    source,
+                });
+            }
         };
         let os_name = entry.file_name();
-        let Some(name) = os_name.to_str() else {
-            continue;
-        };
-        if !is_preserved_user_dot_name(name) {
+        if !is_preserved_user_dot_os_name(&os_name) {
             continue;
         }
         let dst = new_dir.join(&os_name);
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue;
+        match fs::symlink_metadata(&dst) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                restore_moved_dot_entries(new_dir, old_dir, &moved);
+                return Err(FsError::Metadata { path: dst, source });
+            }
         }
-        if fs::rename(entry.path(), &dst).is_ok() {
-            moved_any = true;
+        let src = entry.path();
+        if let Err(source) = fs::rename(&src, &dst) {
+            restore_moved_dot_entries(new_dir, old_dir, &moved);
+            return Err(FsError::Io {
+                operation: "preserve_dot_entry",
+                path: src,
+                source,
+            });
         }
+        moved.push(os_name);
     }
 
-    if moved_any
+    if !moved.is_empty()
         && let Some(rel) = touch_after_preserve
         && let Ok(file) = fs::File::open(new_dir.join(rel))
     {
         let _ = file.set_modified(SystemTime::now());
     }
+
+    Ok(moved)
 }
 
 #[cfg(unix)]
@@ -637,5 +878,89 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "leftover swap dirs: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_rolls_back_without_losing_dot_entries_on_readonly_displaced_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+
+        // Check whether this process honors read-only directory permissions (root bypasses DAC).
+        let probe_dir = root.path().join("ro-probe");
+        fs::create_dir(&probe_dir).unwrap();
+        fs::set_permissions(&probe_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let enforced = fs::write(probe_dir.join("x"), "1").is_err();
+        fs::set_permissions(&probe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            eprintln!("skipping readonly displaced dir test (running with DAC override)");
+            return;
+        }
+
+        // 1. Native exchange path (`commit_staging`).
+        let target = root.path().join("node_modules");
+        fs::create_dir_all(target.join(".cache")).unwrap();
+        fs::write(target.join(".cache/data"), "precious").unwrap();
+        fs::write(target.join("old.txt"), "v1").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let staged = create_staging(&target).unwrap();
+        fs::write(staged.join("new.txt"), "v2").unwrap();
+
+        let err = commit_staging(&staged, &target, true, None)
+            .expect_err("commit_staging must fail when moving dot-entries out of readonly dir");
+        assert!(
+            matches!(
+                err,
+                FsError::Io {
+                    operation: "preserve_dot_entry",
+                    ..
+                }
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Previous `node_modules` and `.cache/data` must be restored intact.
+        assert_eq!(
+            fs::read_to_string(target.join(".cache/data")).unwrap(),
+            "precious"
+        );
+        assert_eq!(fs::read_to_string(target.join("old.txt")).unwrap(), "v1");
+        assert!(!target.join("new.txt").exists());
+        assert_eq!(fs::read_to_string(staged.join("new.txt")).unwrap(), "v2");
+        abort_staging(&staged).unwrap();
+
+        // 2. Three-step fallback swap path (`fallback_three_step_swap`).
+        let staged_fb = create_staging(&target).unwrap();
+        fs::write(staged_fb.join("new-fb.txt"), "v3").unwrap();
+        let fb_err =
+            fallback_three_step_swap(&staged_fb, &target, root.path(), "node_modules", true, None)
+                .expect_err("fallback_three_step_swap must fail on readonly displaced dir");
+        assert!(
+            matches!(
+                fb_err,
+                FsError::Io {
+                    operation: "preserve_dot_entry",
+                    ..
+                }
+            ),
+            "unexpected error: {fb_err}"
+        );
+
+        assert_eq!(
+            fs::read_to_string(target.join(".cache/data")).unwrap(),
+            "precious"
+        );
+        assert_eq!(fs::read_to_string(target.join("old.txt")).unwrap(), "v1");
+        assert!(!target.join("new-fb.txt").exists());
+        assert_eq!(
+            fs::read_to_string(staged_fb.join("new-fb.txt")).unwrap(),
+            "v3"
+        );
+        abort_staging(&staged_fb).unwrap();
+
+        // Restore write permission so TempDir cleanup succeeds cleanly.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
