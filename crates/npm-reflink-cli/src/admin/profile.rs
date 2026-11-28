@@ -175,7 +175,7 @@ pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
         };
         let shown = describe(env, &path, &resolved);
         // Delete only a file `enable` created, and through any symlink, never the link itself.
-        if created_by_enable(&bytes) && rest.iter().all(u8::is_ascii_whitespace) {
+        if created_by_enable(&bytes) && rest.is_empty() {
             fs::remove_file(&resolved).map_err(profile_err("delete", &resolved))?;
             let _ = writeln!(out, "  deleted {shown}");
         } else {
@@ -757,6 +757,16 @@ mod tests {
             "{out}"
         );
         assert!(!fish.exists());
+
+        // Whitespace the user added to a file `enable` created is kept.
+        enable(&env, &[Shell::Fish], false, None).unwrap();
+        let mut appended = fs::read(&fish).unwrap();
+        appended.extend_from_slice(b"  \n");
+        fs::write(&fish, &appended).unwrap();
+        let out = disable(&env).unwrap();
+        assert!(out.contains("removed block from"), "{out}");
+        assert_eq!(fs::read(&fish).unwrap(), b"  \n");
+        fs::remove_file(&fish).unwrap();
 
         // A dangling symlink: `enable` creates the target, `disable` deletes only that target.
         std::os::unix::fs::symlink(dotfiles.join("new.fish"), &fish).unwrap();
