@@ -21,6 +21,10 @@ pub const STORE_DIR_ENV: &str = "NPM_REFLINK_DIR";
 /// Default directory name inside the user's home directory when [`STORE_DIR_ENV`] is unset.
 pub const DEFAULT_STORE_DIR_NAME: &str = ".npm-reflink";
 
+/// Name prefix of in-progress staging directories, which live beside their final Store Entry in
+/// the same shard directory. Leftovers (from a crashed process) are safe to delete.
+pub const STAGING_PREFIX: &str = ".tmp-";
+
 /// On-disk schema version directory inside the Package Store root.
 pub const STORE_VERSION_DIR: &str = "v1";
 
@@ -212,6 +216,14 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    /// A staged package contains a symlink that is dangling or resolves outside the package root.
+    #[error("symlink `{link}` for `{integrity}` escapes the package root or is dangling: {reason}")]
+    UnsafeSymlink {
+        integrity: Integrity,
+        link: PathBuf,
+        reason: String,
+    },
+
     /// Failed to apply immutable read-only permissions to a Store Entry or staged tree.
     #[error("failed to set read-only permissions on `{path}` for `{integrity}`: {source}")]
     SetPermissions {
@@ -287,11 +299,11 @@ pub struct PlainCopier;
 impl TreeCopier for PlainCopier {
     fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
         fs::create_dir(dst)?;
-        copy_dir_contents(src, dst, Path::new(""))
+        copy_dir_contents(src, dst)
     }
 }
 
-fn copy_dir_contents(src: &Path, dst: &Path, rel_dir: &Path) -> io::Result<()> {
+fn copy_dir_contents(src: &Path, dst: &Path) -> io::Result<()> {
     let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
@@ -306,14 +318,11 @@ fn copy_dir_contents(src: &Path, dst: &Path, rel_dir: &Path) -> io::Result<()> {
 
         if file_type.is_dir() {
             fs::create_dir(&dst_path)?;
-            let next_rel = rel_dir.join(&name);
-            copy_dir_contents(&src_path, &dst_path, &next_rel)?;
+            copy_dir_contents(&src_path, &dst_path)?;
         } else if file_type.is_file() {
             fs::copy(&src_path, &dst_path)?;
         } else if file_type.is_symlink() {
-            let target = fs::read_link(&src_path)?;
-            validate_symlink_target(rel_dir, &target, &src_path)?;
-            create_symlink(&target, &dst_path)?;
+            create_symlink(&fs::read_link(&src_path)?, &dst_path)?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -328,19 +337,10 @@ fn copy_dir_contents(src: &Path, dst: &Path, rel_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Ensures a symlink inside a package stays within the package root directory.
-fn validate_symlink_target(rel_dir: &Path, target: &Path, symlink_path: &Path) -> io::Result<()> {
-    if target.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "symlink `{}` has absolute target `{}` escaping package root",
-                symlink_path.display(),
-                target.display()
-            ),
-        ));
-    }
-
+/// Lexically checks that `target`, read from a symlink in `rel_dir` (relative to the package
+/// root), never climbs above the package root. This does not follow intermediate symlinks;
+/// [`validate_staged_symlinks`] additionally resolves the full chain.
+fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
@@ -351,27 +351,73 @@ fn validate_symlink_target(rel_dir: &Path, target: &Path, symlink_path: &Path) -
             Component::CurDir => {}
             Component::Normal(_) => depth = depth.saturating_add(1),
             Component::ParentDir => {
-                if depth == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "symlink `{}` points outside package root via `{}`",
-                            symlink_path.display(),
-                            target.display()
-                        ),
-                    ));
-                }
-                depth -= 1;
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    format!(
+                        "target `{}` climbs above the package root",
+                        target.display()
+                    )
+                })?;
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "symlink `{}` has rooted target `{}` escaping package root",
-                        symlink_path.display(),
-                        target.display()
-                    ),
-                ));
+                return Err(format!("target `{}` is absolute", target.display()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Rejects any symlink in the staged tree rooted at `root` that is dangling, lexically climbs
+/// above the root, or resolves (following every intermediate symlink) outside the root.
+///
+/// Runs on the staged tree, so it applies to every [`TreeCopier`].
+fn validate_staged_symlinks(root: &Path, integrity: Integrity) -> Result<(), StoreError> {
+    let canonical_root = fs::canonicalize(root).map_err(|source| StoreError::CopyTree {
+        integrity,
+        src: root.to_path_buf(),
+        dst: root.to_path_buf(),
+        source,
+    })?;
+    validate_symlinks_in(root, Path::new(""), &canonical_root, integrity)
+}
+
+fn validate_symlinks_in(
+    dir: &Path,
+    rel_dir: &Path,
+    canonical_root: &Path,
+    integrity: Integrity,
+) -> Result<(), StoreError> {
+    let io_err = |path: &Path, source: io::Error| StoreError::CopyTree {
+        integrity,
+        src: path.to_path_buf(),
+        dst: path.to_path_buf(),
+        source,
+    };
+
+    for entry_res in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+        let entry = entry_res.map_err(|e| io_err(dir, e))?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| io_err(&path, e))?;
+
+        if file_type.is_dir() {
+            let child_rel = rel_dir.join(entry.file_name());
+            validate_symlinks_in(&path, &child_rel, canonical_root, integrity)?;
+        } else if file_type.is_symlink() {
+            let unsafe_link = |reason: String| StoreError::UnsafeSymlink {
+                integrity,
+                link: path.clone(),
+                reason,
+            };
+            let target = fs::read_link(&path).map_err(|e| io_err(&path, e))?;
+            lexical_target_within_root(rel_dir, &target).map_err(unsafe_link)?;
+            let resolved = fs::canonicalize(&path)
+                .map_err(|e| unsafe_link(format!("cannot resolve `{}`: {e}", target.display())))?;
+            if !resolved.starts_with(canonical_root) {
+                return Err(unsafe_link(format!(
+                    "`{}` resolves to `{}`",
+                    target.display(),
+                    resolved.display()
+                )));
             }
         }
     }
@@ -479,11 +525,6 @@ impl Store {
         self.root.join(STORE_VERSION_DIR).join("entries")
     }
 
-    /// Returns the staging directory (`<root>/v1/tmp`) on the same filesystem as Store Entries.
-    pub fn tmp_dir(&self) -> PathBuf {
-        self.root.join(STORE_VERSION_DIR).join("tmp")
-    }
-
     /// Computes the content-addressed path for a Store Entry:
     /// `<root>/v1/entries/<hex[0..2]>/<hex[2..]>`.
     pub fn entry_path(&self, integrity: &Integrity) -> PathBuf {
@@ -506,8 +547,9 @@ impl Store {
 
     /// Atomically ingests an unpacked package directory `src` into the Package Store.
     ///
-    /// Copies or clones `src` into `v1/tmp/.tmp-<hex16>-<pid>-<rand>`, marks its contents
-    /// read-only (`0o444` files, `0o555` executables and directories), and renames it into
+    /// Copies or clones `src` into `v1/entries/<hex[0..2]>/.tmp-<hex16>-<pid>-<rand>`, rejects
+    /// symlinks that are dangling or escape the package, marks the whole tree read-only (`0o444`
+    /// files, `0o555` executables and directories, including the root), and renames it into
     /// `v1/entries/<hex[0..2]>/<hex[2..]>`. Concurrent Ingestion races for the same integrity
     /// clean up their staging directory and return the winning [`StoreEntry`].
     pub fn ingest_dir(&self, integrity: &Integrity, src: &Path) -> Result<StoreEntry, StoreError> {
@@ -524,21 +566,13 @@ impl Store {
             return Ok(existing);
         }
 
-        let tmp_dir = self.tmp_dir();
-        fs::create_dir_all(&tmp_dir).map_err(|source| StoreError::CreateDir {
+        let final_path = self.entry_path(integrity);
+        let shard_dir = self.shard_dir(integrity);
+        fs::create_dir_all(&shard_dir).map_err(|source| StoreError::CreateDir {
             integrity: *integrity,
-            path: tmp_dir.clone(),
+            path: shard_dir.clone(),
             source,
         })?;
-
-        let final_path = self.entry_path(integrity);
-        if let Some(entry_parent) = final_path.parent() {
-            fs::create_dir_all(entry_parent).map_err(|source| StoreError::CreateDir {
-                integrity: *integrity,
-                path: entry_parent.to_path_buf(),
-                source,
-            })?;
-        }
 
         let staging_path = self.unique_staging_path(integrity);
         let mut guard = StagingGuard::new(staging_path.clone());
@@ -552,19 +586,17 @@ impl Store {
                 source,
             })?;
 
-        // Mark all files and subdirectories read-only before publishing. Ensure the top-level
-        // staging directory itself is writable during `rename` because POSIX `rename(2)` across
-        // different parent directories (`v1/tmp` -> `v1/entries/<shard>`) requires write
-        // permission on the moved directory to update its `..` link (a `TreeCopier` such as
-        // APFS `clonefile` may preserve `0o555` from a read-only source). It is locked to `0o555`
-        // immediately after publish.
+        // The entry must be complete, contained, and read-only before it becomes discoverable,
+        // so validation and every chmod (including the root) happen before the rename. The
+        // staging directory shares the final path's parent, so the rename never has to update
+        // the moved directory's `..` link and needs no write permission on it.
+        validate_staged_symlinks(&staging_path, *integrity)?;
         mark_contents_read_only(&staging_path, *integrity)?;
-        ensure_staging_dir_writable(&staging_path, *integrity)?;
+        ensure_dir_read_only(&staging_path, *integrity)?;
 
         match fs::rename(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
-                ensure_dir_read_only(&final_path, *integrity)?;
                 Ok(StoreEntry {
                     integrity: *integrity,
                     path: final_path,
@@ -600,7 +632,7 @@ impl Store {
     /// Updates the modification time (mtime) of a Store Entry directory for LRU garbage collection.
     pub fn touch(&self, entry: &StoreEntry) -> Result<(), StoreError> {
         let path = entry.path();
-        let file = fs::File::open(path).map_err(|source| StoreError::Touch {
+        let file = open_for_set_times(path).map_err(|source| StoreError::Touch {
             integrity: *entry.integrity(),
             path: path.to_path_buf(),
             source,
@@ -613,6 +645,10 @@ impl Store {
             })
     }
 
+    fn shard_dir(&self, integrity: &Integrity) -> PathBuf {
+        self.entries_dir().join(&integrity.hex()[..2])
+    }
+
     fn unique_staging_path(&self, integrity: &Integrity) -> PathBuf {
         let hex = integrity.hex();
         let hex16 = &hex[..16];
@@ -621,9 +657,29 @@ impl Store {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let name = format!(".tmp-{hex16}-{pid}-{nanos:08x}{seq:08x}");
-        self.tmp_dir().join(name)
+        let name = format!("{STAGING_PREFIX}{hex16}-{pid}-{nanos:08x}{seq:08x}");
+        self.shard_dir(integrity).join(name)
     }
+}
+
+/// Opens a file or directory with enough access to update its timestamps.
+#[cfg(not(windows))]
+fn open_for_set_times(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// Opens a file or directory with enough access to update its timestamps. Directories need
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and `SetFileTime` needs `FILE_WRITE_ATTRIBUTES`.
+#[cfg(windows)]
+fn open_for_set_times(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -745,33 +801,6 @@ fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreErro
         path: path.to_path_buf(),
         source,
     })
-}
-
-#[cfg(unix)]
-fn ensure_staging_dir_writable(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
-        integrity,
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mode = meta.permissions().mode();
-    if mode & 0o200 != 0 {
-        return Ok(());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700)).map_err(|source| {
-        StoreError::SetPermissions {
-            integrity,
-            path: path.to_path_buf(),
-            source,
-        }
-    })
-}
-
-#[cfg(not(unix))]
-fn ensure_staging_dir_writable(_path: &Path, _integrity: Integrity) -> Result<(), StoreError> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -899,6 +928,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = remove_tree_force(self._temp.path());
         }
+    }
+
+    /// Every staging directory left anywhere under the entries dir.
+    fn staging_leftovers(store: &Store) -> Vec<PathBuf> {
+        let Ok(shards) = fs::read_dir(store.entries_dir()) else {
+            return Vec::new();
+        };
+        shards
+            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
+            })
+            .collect()
     }
 
     fn sample_digest(seed: u8) -> [u8; SHA512_DIGEST_LEN] {
@@ -1070,7 +1114,6 @@ mod tests {
             store.entries_dir(),
             PathBuf::from("/tmp/pkg-store/v1/entries")
         );
-        assert_eq!(store.tmp_dir(), PathBuf::from("/tmp/pkg-store/v1/tmp"));
         assert_eq!(
             store.entry_path(&integrity),
             PathBuf::from("/tmp/pkg-store/v1/entries")
@@ -1131,8 +1174,7 @@ mod tests {
         }
 
         // No leftover staging directories.
-        let leftovers: Vec<_> = fs::read_dir(test_store.store.tmp_dir()).unwrap().collect();
-        assert!(leftovers.is_empty());
+        assert!(staging_leftovers(&test_store.store).is_empty());
     }
 
     #[test]
@@ -1158,12 +1200,7 @@ mod tests {
             fs::read_to_string(second.path().join("package.json")).unwrap(),
             r#"{"name":"first","version":"1.0.0"}"#
         );
-        assert!(
-            fs::read_dir(test_store.store.tmp_dir())
-                .unwrap()
-                .next()
-                .is_none()
-        );
+        assert!(staging_leftovers(&test_store.store).is_empty());
     }
 
     #[test]
@@ -1212,8 +1249,7 @@ mod tests {
         let shard_entries: Vec<_> = fs::read_dir(shard_dir).unwrap().collect();
         assert_eq!(shard_entries.len(), 1);
 
-        let leftovers: Vec<_> = fs::read_dir(test_store.store.tmp_dir()).unwrap().collect();
-        assert!(leftovers.is_empty());
+        assert!(staging_leftovers(&test_store.store).is_empty());
 
         #[cfg(unix)]
         {
@@ -1240,7 +1276,7 @@ mod tests {
             .unwrap();
 
         let past = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::open(entry.path())
+        open_for_set_times(entry.path())
             .unwrap()
             .set_modified(past)
             .unwrap();
@@ -1285,14 +1321,9 @@ mod tests {
                 .store
                 .ingest_dir(&integrity, &bad_rel)
                 .unwrap_err();
-            assert!(matches!(err, StoreError::CopyTree { .. }));
+            assert!(matches!(err, StoreError::UnsafeSymlink { .. }));
             assert!(test_store.store.lookup(&integrity).is_none());
-            assert!(
-                fs::read_dir(test_store.store.tmp_dir())
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
+            assert!(staging_leftovers(&test_store.store).is_empty());
 
             let bad_abs = temp.path().join("bad-abs");
             fs::create_dir_all(&bad_abs).unwrap();
@@ -1301,14 +1332,67 @@ mod tests {
                 .store
                 .ingest_dir(&integrity, &bad_abs)
                 .unwrap_err();
-            assert!(matches!(err, StoreError::CopyTree { .. }));
-            assert!(
-                fs::read_dir(test_store.store.tmp_dir())
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
+            assert!(matches!(err, StoreError::UnsafeSymlink { .. }));
+            assert!(staging_leftovers(&test_store.store).is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ingest_rejects_chained_and_dangling_symlinks() {
+        let test_store = TestStore::new();
+        let temp = TempDir::new().unwrap();
+        let integrity = sample_integrity(0xb1);
+
+        // `sub/back -> ..` is safe alone, but `escape -> sub/back/..` resolves to the parent of
+        // the package root even though its lexical depth never goes negative.
+        let chained = temp.path().join("chained");
+        fs::create_dir_all(chained.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", chained.join("sub/back")).unwrap();
+        std::os::unix::fs::symlink("sub/back/..", chained.join("escape")).unwrap();
+        let err = test_store
+            .store
+            .ingest_dir(&integrity, &chained)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::UnsafeSymlink { ref link, .. } if link.ends_with("escape")),
+            "{err}"
+        );
+
+        let dangling = temp.path().join("dangling");
+        fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink("missing.js", dangling.join("link")).unwrap();
+        let err = test_store
+            .store
+            .ingest_dir(&integrity, &dangling)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::UnsafeSymlink { .. }), "{err}");
+
+        assert!(test_store.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&test_store.store).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_root_is_read_only_before_publish() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Replays ingest_dir's pre-publish steps and checks the root is already `0o555` when
+        // the same-parent rename runs, so a published entry is never writable.
+        let test_store = TestStore::new();
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "ro-before-publish");
+        let integrity = sample_integrity(0xb2);
+        let staging = test_store.store.unique_staging_path(&integrity);
+        fs::create_dir_all(staging.parent().unwrap()).unwrap();
+        PlainCopier.copy_tree(src_dir.path(), &staging).unwrap();
+        validate_staged_symlinks(&staging, integrity).unwrap();
+        mark_contents_read_only(&staging, integrity).unwrap();
+        ensure_dir_read_only(&staging, integrity).unwrap();
+        let mode = fs::symlink_metadata(&staging).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
+        fs::rename(&staging, test_store.store.entry_path(&integrity)).unwrap();
+        assert!(test_store.store.lookup(&integrity).is_some());
     }
 
     #[cfg(unix)]
