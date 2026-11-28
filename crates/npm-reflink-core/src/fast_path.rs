@@ -306,6 +306,19 @@ pub struct UnreviewedScript {
     pub scripts: Vec<ScriptEventCommand>,
 }
 
+/// A root or workspace `node_modules` tree published by a `done` run, and whether it existed before
+/// publication. When a required dependency or workspace lifecycle script then fails, the hook uses
+/// this to restore the state npm's reify rollback leaves behind (`_rollbackCreateSparseTree`):
+/// trees that did not exist are removed, and trees that did exist keep only what npm preserves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedTree {
+    /// Path relative to the project root (e.g. `"node_modules"`, `"packages/a/node_modules"`).
+    pub path: String,
+    /// Whether the path existed (as a directory or symlink) before publication.
+    pub existed: bool,
+}
+
 /// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -319,6 +332,8 @@ pub struct FastPathResult {
     pub script_plan: Vec<PlannedScript>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreviewed_scripts: Vec<UnreviewedScript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_trees: Vec<PublishedTree>,
     pub ignore_scripts: bool,
     #[serde(default)]
     pub foreground_scripts: bool,
@@ -345,6 +360,7 @@ impl FastPathResult {
             scripts,
             script_plan,
             unreviewed_scripts,
+            published_trees: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -368,6 +384,7 @@ impl FastPathResult {
             scripts,
             script_plan,
             unreviewed_scripts,
+            published_trees: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -385,6 +402,7 @@ impl FastPathResult {
             scripts: Vec::new(),
             script_plan: Vec::new(),
             unreviewed_scripts: Vec::new(),
+            published_trees: Vec::new(),
             ignore_scripts: false,
             foreground_scripts: false,
             silent: false,
@@ -727,6 +745,8 @@ pub fn run_fast_path(
         ));
     }
 
+    let published_trees: Vec<PublishedTree>;
+
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
     //    `node_modules` entries), before touching any live directory.
     let mut staging_guard = StagingGuard::new(materializer);
@@ -806,6 +826,18 @@ pub fn run_fast_path(
         ) {
             return Ok(res);
         }
+        // Record, under the lock and before any swap, which trees already exist.
+        let tree_existed = |rel: &str| fs::symlink_metadata(opts.cwd.join(rel)).is_ok();
+        published_trees = manifests
+            .workspaces
+            .keys()
+            .map(|ws_rel| format!("{ws_rel}/node_modules"))
+            .chain(std::iter::once("node_modules".to_owned()))
+            .map(|path| PublishedTree {
+                existed: tree_existed(&path),
+                path,
+            })
+            .collect();
         let mut publish_tx = PublishTransaction::new(materializer);
 
         // Phase 1a: Swap/displace workspace nested `node_modules`.
@@ -906,14 +938,16 @@ pub fn run_fast_path(
         timings.emit_debug(FastPathStatus::Done, None, elapsed);
     }
 
-    Ok(FastPathResult::done(
+    let mut result = FastPathResult::done(
         &plan,
         plan.nodes.len(),
         elapsed,
         resolved_scripts.scripts,
         resolved_scripts.script_plan,
         resolved_scripts.unreviewed_scripts,
-    ))
+    );
+    result.published_trees = published_trees;
+    Ok(result)
 }
 
 fn detect_npm_major_from_runtime(runtime: &NpmRuntime) -> Option<u32> {

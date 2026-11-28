@@ -297,6 +297,52 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
   );
 }
 
+// User dot-entries `npm install` keeps in an existing `node_modules` (mirrors
+// `is_preserved_user_dot_name` in `npm-reflink-fs/src/swap.rs`).
+function isPreservedUserDotName(name) {
+  return (
+    name.startsWith('.') &&
+    name !== '.bin' &&
+    name !== '.package-lock.json' &&
+    name !== '.store' &&
+    !name.startsWith('.npm-reflink-')
+  );
+}
+
+// After a required dependency or workspace lifecycle script fails, restore what npm's reify
+// rollback (`_rollbackCreateSparseTree`, run around `[_build]` in
+// `workspaces/arborist/lib/arborist/reify.js`) leaves behind, so a retry runs the scripts again
+// instead of seeing a fresh Hidden Lockfile and reporting a no-op. Trees that did not exist are
+// removed; trees that existed keep only the user dot-entries `install` preserves (`ci` wipes
+// everything). The Hidden Lockfile goes first so an interrupted cleanup can never yield a no-op.
+function rollbackPublishedTrees(fs, path, where, publishedTrees, command) {
+  try {
+    fs.rmSync(path.join(where, 'node_modules', '.package-lock.json'), { force: true });
+  } catch (err) {
+    debugLog(`rollback: could not remove Hidden Lockfile: ${err && err.message}`);
+  }
+  for (const tree of publishedTrees) {
+    if (!tree || typeof tree.path !== 'string') {
+      continue;
+    }
+    const abs = path.join(where, tree.path);
+    try {
+      if (!tree.existed) {
+        fs.rmSync(abs, { recursive: true, force: true });
+        continue;
+      }
+      for (const name of fs.readdirSync(abs)) {
+        if (command === 'install' && isPreservedUserDotName(name)) {
+          continue;
+        }
+        fs.rmSync(path.join(abs, name), { recursive: true, force: true });
+      }
+    } catch (err) {
+      debugLog(`rollback: could not restore ${tree.path}: ${err && err.message}`);
+    }
+  }
+}
+
 (function npmReflinkHook() {
   try {
     // 1. Explicit opt-out: zero requires, immediate return.
@@ -469,6 +515,8 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
     const silent = Boolean(result.silent);
     const quiet = Boolean(result.quiet);
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
+    const publishedTrees =
+      result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
 
     debugLog(
       `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} scripts=${scriptPlan.length} unreviewed=${unreviewedScripts.length} npmMajor=${npmMajor}`,
@@ -587,6 +635,7 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
                 }
                 continue;
               }
+              rollbackPublishedTrees(fs, path, where, publishedTrees, parsed.command);
               throw scriptErr;
             }
 
@@ -601,7 +650,9 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
                 await binLinks({
                   pkg,
                   path: path.resolve(where, item.location),
-                  top: !item.location.includes('/node_modules/'),
+                  // Dependencies and workspace links are never top nodes (`rebuild.js` passes
+                  // `node.isTop || node.globalTop`), and `bin-links` skips local top packages.
+                  top: false,
                   force: false,
                   global: false,
                 });
