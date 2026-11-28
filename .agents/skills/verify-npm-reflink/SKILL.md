@@ -29,7 +29,7 @@ Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<
 $V doctor "$RUN"
 ```
 
-It checks the binary version and git revision, that the hook exists with the same version and records this binary, that the store is writable, that npm resolves the isolated cache and userconfig, and clone support. It then runs `npm-reflink doctor` with the hook loaded. On a binary without that subcommand (before the management commands landed) it runs the `npm-reflink-fs` probe suite (`cargo test -p npm-reflink-fs --lib fs_matrix_expected_backend`) on the run's filesystem and expects the backend that a plain `cp -c` / `cp --reflink=always` / `ln` check found. Every line must be `ok` (a `warn umask` line is expected only for a deliberate `--umask` run); output lands in `doctor.txt`. Run doctor again whenever a drive looks wrong.
+It checks the binary version and git revision, that the hook exists with the same version and records this binary, that the store is writable, that npm resolves the isolated cache and userconfig, and clone support. It then runs `npm-reflink doctor` with the hook loaded. On a binary without that subcommand (before the management commands landed) it runs the `npm-reflink-fs` probe suite (`cargo test -p npm-reflink-fs --lib fs_matrix_expected_backend`) on the run's filesystem and expects the backend that a plain `cp -c` / `cp --reflink=always` / `ln` check found. Every line must be `ok`, with two expected warnings: `npm-reflink doctor` reports `warn filesystem` on a hardlink filesystem such as ext4 (no copy-on-write clones), and `verify.sh` reports `warn umask` for a deliberate `--umask` run. Output lands in `doctor.txt`. Run doctor again whenever a drive looks wrong.
 
 ## 3. Drive
 
