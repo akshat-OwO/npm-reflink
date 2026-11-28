@@ -2262,8 +2262,19 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     );
     assert!(dest.join("index.js").is_file());
 
-    // Once nothing holds the lock, the same collection evicts the entry.
-    let report = materializer.gc().unwrap();
+    // Once nothing holds the lock, the same collection evicts the entry. Other tests in this
+    // process spawn children from parallel threads; a child forked while this test held the
+    // shared lock keeps a copy of that descriptor until it execs, so allow a brief `Busy`.
+    let mut attempts = 0;
+    let report = loop {
+        match materializer.gc() {
+            Err(MaintenanceError::Busy { .. }) if attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => break other.unwrap(),
+        }
+    };
     assert_eq!(report.removed.len(), 1);
     assert!(materializer.store.lookup(&integrity).is_none());
 }
