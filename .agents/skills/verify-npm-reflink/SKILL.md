@@ -85,6 +85,7 @@ Finish with `.verify/SUMMARY.md`: platforms and npm versions covered, which doct
 $V cleanup "$RUN"                                   # host run directory
 $S $V cleanup /mnt/btrfs/verify/run                 # each guest run directory
 $V lima-down                                        # deletes the VM and disks only if this lima-up created them
+                                                    # (also after a failed lima-up, which then refuses to retry until you run it)
 ```
 
 `cleanup` makes the read-only Store Entries writable and deletes only a directory that `launch` marked. Afterwards confirm `.verify/` still holds the evidence, `limactl list` shows no instance this run started, and no `npm`/`node` processes from the run remain. Run cleanup after a failed attempt too.

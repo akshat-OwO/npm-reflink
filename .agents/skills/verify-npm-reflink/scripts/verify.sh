@@ -373,13 +373,18 @@ cmd_cleanup() {
 readonly LIMA_DISKS="npm-reflink-dev-btrfs npm-reflink-dev-xfs npm-reflink-dev-ext4"
 
 lima_exists() {
-  limactl list -q 2>/dev/null | grep -Fxq "$LIMA_INSTANCE"
+  local list
+  list="$(limactl list -q)" || die "cannot list Lima instances; refusing to guess whether ${LIMA_INSTANCE} exists"
+  printf '%s\n' "$list" | grep -Fxq "$LIMA_INSTANCE"
 }
 
+# Prints the sandbox disks that exist. Fails, rather than printing nothing, when Lima cannot list
+# its disks, so a transient error never reads as "no disks".
 lima_existing_disks() {
-  local disk
+  local list disk
+  list="$(limactl disk list)" || return 1
   for disk in $LIMA_DISKS; do
-    if limactl disk list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -Fxq "$disk"; then
+    if printf '%s\n' "$list" | awk 'NR > 1 { print $1 }' | grep -Fxq "$disk"; then
       printf '%s ' "$disk"
     fi
   done
@@ -395,23 +400,38 @@ lima_identity() {
   printf '%s %s\n' "$(stat -c %i "$dir" 2>/dev/null || stat -f %i "$dir")" "$dir"
 }
 
+# The marker records what lima-up owns: `state=pending` plus the disk names before it creates
+# anything, then `state=ready` plus the instance identity once the VM is up.
+marker_get() {
+  sed -n "s/^$1=//p" "$LIMA_MARKER"
+}
+
 cmd_lima_up() {
   command -v limactl >/dev/null 2>&1 || die "limactl is not installed"
-  if [ -f "$LIMA_MARKER" ] && lima_exists && [ "$(lima_identity)" = "$(cat "$LIMA_MARKER")" ]; then
-    log "${LIMA_INSTANCE} was started by an earlier lima-up; reusing it"
-    return 0
+  if [ -f "$LIMA_MARKER" ]; then
+    if [ "$(marker_get state)" = pending ]; then
+      die "an earlier lima-up did not finish; run 'lima-down' to remove what it created, then retry"
+    fi
+    if lima_exists && [ "$(lima_identity)" = "$(marker_get identity)" ]; then
+      log "${LIMA_INSTANCE} was started by an earlier lima-up; reusing it"
+      return 0
+    fi
+    rm -f "$LIMA_MARKER"
   fi
   if lima_exists; then
     die "Lima instance '${LIMA_INSTANCE}' already exists and this skill did not start it; ask the user before driving or deleting it"
   fi
-  local disks
-  disks="$(lima_existing_disks)"
+  local disks identity
+  disks="$(lima_existing_disks)" || die "cannot list Lima disks; refusing to guess which disks exist"
   if [ -n "$disks" ]; then
     die "Lima disks already exist (${disks% }) and this skill did not create them; ask the user before reusing or deleting them"
   fi
-  rm -f "$LIMA_MARKER"
-  "${REPO_ROOT}/scripts/sandbox.sh" up
-  lima_identity > "$LIMA_MARKER" || die "cannot read the identity of ${LIMA_INSTANCE} after starting it"
+  printf 'state=pending\ndisks=%s\n' "$LIMA_DISKS" > "$LIMA_MARKER"
+  "${REPO_ROOT}/scripts/sandbox.sh" up \
+    || die "sandbox.sh up failed; run 'lima-down' to remove what this lima-up created"
+  identity="$(lima_identity)" \
+    || die "cannot read the identity of ${LIMA_INSTANCE}; run 'lima-down' to remove what this lima-up created"
+  printf 'state=ready\nidentity=%s\n' "$identity" > "$LIMA_MARKER"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
 
@@ -428,7 +448,23 @@ cmd_lima_down() {
     log "lima-up did not start ${LIMA_INSTANCE}; leaving it alone"
     return 0
   fi
-  if ! lima_exists || [ "$(lima_identity)" != "$(cat "$LIMA_MARKER")" ]; then
+  if [ "$(marker_get state)" = pending ]; then
+    # lima-up refused to start while the instance or any of these disks existed, so whatever
+    # exists under these names now came from that unfinished run.
+    local existing disk
+    if lima_exists; then
+      limactl stop "$LIMA_INSTANCE" >/dev/null 2>&1 || true
+      limactl delete --force "$LIMA_INSTANCE"
+    fi
+    existing="$(lima_existing_disks)" || die "cannot list Lima disks; keeping the marker so lima-down can retry"
+    for disk in $existing; do
+      limactl disk delete "$disk"
+    done
+    rm -f "$LIMA_MARKER"
+    log "Removed what the unfinished lima-up created"
+    return 0
+  fi
+  if ! lima_exists || [ "$(lima_identity)" != "$(marker_get identity)" ]; then
     rm -f "$LIMA_MARKER"
     log "${LIMA_INSTANCE} is gone or was replaced since lima-up; leaving the instance and disks alone"
     return 0
