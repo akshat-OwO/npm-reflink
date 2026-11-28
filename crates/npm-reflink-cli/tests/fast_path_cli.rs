@@ -1438,6 +1438,181 @@ fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
     assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
 }
 
+#[test]
+fn workspace_named_node_modules_prefix_stages_nested_dependency() {
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+    let fake_node = fake_install.path().join("bin/node");
+    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
+    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
+
+    let (lp1_tgz, lp1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = () => '1.3.0';\n", 0o644),
+    ]);
+    let (lp2_tgz, lp2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"2.0.0","license":"MIT","bin":{"lp":"bin/lp.js"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = () => '2.0.0';\n", 0o644),
+        (
+            "bin/lp.js",
+            b"#!/usr/bin/env node\nconsole.log('lp2');\n",
+            0o755,
+        ),
+    ]);
+    write_cacache_blob(cache_dir.path(), &lp1_int, &lp1_tgz);
+    write_cacache_blob(cache_dir.path(), &lp2_int, &lp2_tgz);
+
+    fs::create_dir_all(project.path().join("node_modules-tools/pkg-b")).unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        r#"{
+  "name": "nm-prefix-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["node_modules-tools/*"],
+  "dependencies": {
+    "left-pad": "^1.3.0"
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("node_modules-tools/pkg-b/package.json"),
+        r#"{
+  "name": "@demo/pkg-b",
+  "version": "1.0.0",
+  "dependencies": {
+    "left-pad": "^2.0.0"
+  }
+}
+"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "nm-prefix-root",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "nm-prefix-root",
+                "version": "1.0.0",
+                "workspaces": ["node_modules-tools/*"],
+                "dependencies": { "left-pad": "^1.3.0" }
+            },
+            "node_modules/@demo/pkg-b": {
+                "resolved": "node_modules-tools/pkg-b",
+                "link": true
+            },
+            "node_modules/left-pad": {
+                "version": "1.3.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                "integrity": lp1_int.to_sri(),
+                "license": "MIT"
+            },
+            "node_modules-tools/pkg-b": {
+                "name": "@demo/pkg-b",
+                "version": "1.0.0",
+                "dependencies": { "left-pad": "^2.0.0" }
+            },
+            "node_modules-tools/pkg-b/node_modules/left-pad": {
+                "version": "2.0.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
+                "integrity": lp2_int.to_sri(),
+                "license": "MIT",
+                "bin": { "lp": "bin/lp.js" }
+            }
+        }
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "ci", "--", "--no-audit"],
+        false,
+    );
+    assert!(
+        out.status.success(),
+        "fast-path ci failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "done", "got: {json}");
+    assert_eq!(json["added"], 3);
+
+    // The nested dependency under `node_modules-tools/pkg-b/node_modules/left-pad` must be intact!
+    assert_eq!(
+        fs::read_to_string(
+            project
+                .path()
+                .join("node_modules-tools/pkg-b/node_modules/left-pad/index.js")
+        )
+        .unwrap(),
+        "module.exports = () => '2.0.0';\n"
+    );
+    assert_eq!(
+        fs::read_link(
+            project
+                .path()
+                .join("node_modules-tools/pkg-b/node_modules/.bin/lp")
+        )
+        .unwrap(),
+        PathBuf::from("../left-pad/bin/lp.js")
+    );
+    assert_eq!(
+        fs::read_link(project.path().join("node_modules/@demo/pkg-b")).unwrap(),
+        PathBuf::from("../../node_modules-tools/pkg-b")
+    );
+
+    // Follow-up `install` must detect the tree as up-to-date (`noop`).
+    let noop_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--no-audit"],
+        false,
+    );
+    assert!(noop_out.status.success());
+    assert_eq!(parse_single_json_stdout(&noop_out)["status"], "noop");
+
+    if npm_version().is_some() {
+        let ls_out = isolated_npm_cmd(project.path(), scratch.path(), cache_dir.path())
+            .args(["ls", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            ls_out.status.success(),
+            "npm ls --all failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ls_out.stdout),
+            String::from_utf8_lossy(&ls_out.stderr)
+        );
+    } else if require_npm_parity() {
+        panic!("`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1");
+    }
+}
+
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
 ///
 /// Run with:

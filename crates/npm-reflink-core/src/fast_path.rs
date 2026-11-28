@@ -423,6 +423,19 @@ pub fn run_fast_path(
                     source,
                 })?;
         } else {
+            let ws_nm_prefix = format!("{ws_nm_rel}/");
+            if plan.nodes.iter().any(|n| n.path.starts_with(&ws_nm_prefix)) {
+                return Err(FastPathError::Io {
+                    operation: "commit_staging",
+                    path: ws_nm_abs,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to delete live workspace tree `{ws_nm_rel}` that has planned nodes without a staging directory"
+                        ),
+                    ),
+                });
+            }
             materializer
                 .remove_target_tree(&ws_nm_abs, preserve_dots)
                 .map_err(|source| FastPathError::Io {
@@ -546,18 +559,40 @@ fn open_cacache_bridge(
 
 /// Identifies the top-level `node_modules` roots that will be populated (`"node_modules"` plus any
 /// `"<ws>/node_modules"` that contains planned nested dependencies).
+///
+/// Matches `"node_modules"` strictly by path component so workspace directories whose names start
+/// with `"node_modules"` (such as `node_modules-tools/pkg-b`) are still staged and swapped.
 fn collect_top_nm_roots(plan: &Plan) -> BTreeSet<String> {
     let mut roots = BTreeSet::new();
     roots.insert("node_modules".to_owned());
     for node in &plan.nodes {
         if let Some(idx) = node.path.find("/node_modules/") {
             let prefix = &node.path[..idx];
-            if !prefix.starts_with("node_modules") && !prefix.contains("/node_modules/") {
+            if !has_node_modules_component(prefix) {
                 roots.insert(format!("{prefix}/node_modules"));
             }
         }
     }
     roots
+}
+
+fn has_node_modules_component(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| seg == "node_modules")
+}
+
+fn resolve_planned_in_staged(
+    cwd: &Path,
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    logical_rel: &str,
+) -> Result<PathBuf, FastPathError> {
+    resolve_in_staged(staged_nm_roots, logical_rel).ok_or_else(|| FastPathError::Io {
+        operation: "resolve_in_staged",
+        path: cwd.join(logical_rel),
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no staged node_modules root covers `{logical_rel}`"),
+        ),
+    })
 }
 
 fn materialize_plan_nodes(
@@ -580,7 +615,7 @@ fn materialize_plan_nodes(
         // parallel workers never race on `create_dir_all`.
         let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for node in &level_nodes {
-            let dst = resolve_in_staged(cwd, staged_nm_roots, &node.path);
+            let dst = resolve_planned_in_staged(cwd, staged_nm_roots, &node.path)?;
             if let Some(parent) = dst.parent() {
                 parent_dirs.insert(parent.to_path_buf());
             }
@@ -600,7 +635,7 @@ fn materialize_plan_nodes(
         let mut link_tasks: Vec<(&PlannedNode, PathBuf, String)> = Vec::new();
 
         for node in level_nodes {
-            let dst = resolve_in_staged(cwd, staged_nm_roots, &node.path);
+            let dst = resolve_planned_in_staged(cwd, staged_nm_roots, &node.path)?;
             match &node.kind {
                 PlannedNodeKind::Package { integrity, .. } => {
                     let parsed = Integrity::parse(integrity)?;
@@ -730,5 +765,49 @@ impl Drop for StagingGuard<'_> {
         for (_, path) in std::mem::take(&mut self.active) {
             let _ = self.materializer.abort_staging(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_top_nm_roots_matches_node_modules_by_path_component() {
+        let pkg = |path: &str| PlannedNode {
+            path: path.to_owned(),
+            name: "pkg".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-x".to_owned(),
+                resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz".to_owned(),
+            },
+            mutable: false,
+            bins: BTreeMap::new(),
+        };
+        let plan = Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            ignore_scripts: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes: vec![
+                pkg("node_modules/a"),
+                pkg("node_modules/a/node_modules/b"),
+                pkg("node_modules-tools/pkg-b/node_modules/left-pad"),
+                pkg("node_modules-tools/pkg-b/node_modules/left-pad/node_modules/deep"),
+                pkg("packages/pkg-c/node_modules/foo"),
+            ],
+        };
+
+        let roots = collect_top_nm_roots(&plan);
+        assert_eq!(
+            roots,
+            BTreeSet::from([
+                "node_modules".to_owned(),
+                "node_modules-tools/pkg-b/node_modules".to_owned(),
+                "packages/pkg-c/node_modules".to_owned(),
+            ])
+        );
     }
 }

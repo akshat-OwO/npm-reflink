@@ -154,8 +154,10 @@ pub fn materialize_bin_links(
     let mut created_bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
     for bin in planned {
-        let staged_link = resolve_in_staged(cwd, staged_nm_roots, &bin.link_rel_path);
-        let staged_bin_dir = resolve_in_staged(cwd, staged_nm_roots, &bin.bin_dir_rel);
+        let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
+            .ok_or_else(|| missing_staged_root_err(cwd, &bin.link_rel_path))?;
+        let staged_bin_dir = resolve_in_staged(staged_nm_roots, &bin.bin_dir_rel)
+            .ok_or_else(|| missing_staged_root_err(cwd, &bin.bin_dir_rel))?;
 
         let (pkg_root, target_abs) = match &bin.workspace_target {
             Some(ws_rel) => {
@@ -164,7 +166,8 @@ pub fn materialize_bin_links(
                 (root, target)
             }
             None => {
-                let root = resolve_in_staged(cwd, staged_nm_roots, &bin.node_path);
+                let root = resolve_in_staged(staged_nm_roots, &bin.node_path)
+                    .ok_or_else(|| missing_staged_root_err(cwd, &bin.node_path))?;
                 let target = join_posix(&root, &bin.target_rel_in_pkg);
                 (root, target)
             }
@@ -236,23 +239,36 @@ pub fn materialize_bin_links(
 }
 
 /// Maps a logical POSIX path relative to `cwd` into the matching staged `node_modules` directory.
+///
+/// Returns `None` if `logical_rel` does not belong to any staged `node_modules` root, so callers
+/// never accidentally write into a live workspace or project directory outside staging.
 pub(crate) fn resolve_in_staged(
-    cwd: &Path,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     logical_rel: &str,
-) -> PathBuf {
+) -> Option<PathBuf> {
     for (nm_rel, staged_root) in staged_nm_roots {
         if logical_rel == nm_rel {
-            return staged_root.clone();
+            return Some(staged_root.clone());
         }
         if let Some(rest) = logical_rel
             .strip_prefix(nm_rel.as_str())
             .and_then(|s| s.strip_prefix('/'))
         {
-            return join_posix(staged_root, rest);
+            return Some(join_posix(staged_root, rest));
         }
     }
-    join_posix(cwd, logical_rel)
+    None
+}
+
+fn missing_staged_root_err(cwd: &Path, logical_rel: &str) -> BinLinksError {
+    BinLinksError::Io {
+        operation: "resolve_in_staged",
+        path: join_posix(cwd, logical_rel),
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no staged node_modules root covers `{logical_rel}`"),
+        ),
+    }
 }
 
 fn validate_bin_name(package: &str, bin_name: &str, target: &str) -> Result<(), BinLinksError> {
