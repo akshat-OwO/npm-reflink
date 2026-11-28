@@ -369,22 +369,50 @@ cmd_cleanup() {
   log "Removed ${run}"
 }
 
+# Disks `scripts/sandbox.sh` attaches to the instance; `sandbox.sh down` deletes them by name.
+readonly LIMA_DISKS="npm-reflink-dev-btrfs npm-reflink-dev-xfs npm-reflink-dev-ext4"
+
 lima_exists() {
   limactl list -q 2>/dev/null | grep -Fxq "$LIMA_INSTANCE"
 }
 
+lima_existing_disks() {
+  local disk
+  for disk in $LIMA_DISKS; do
+    if limactl disk list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -Fxq "$disk"; then
+      printf '%s ' "$disk"
+    fi
+  done
+}
+
+# Identity of the current instance: its Lima directory and that directory's inode, so a VM
+# recreated under the same name after lima-up is not mistaken for the one this run started.
+lima_identity() {
+  local dir
+  dir="$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)" || return 1
+  [ -n "$dir" ] && [ -d "$dir" ] || return 1
+  # GNU stat first: BSD `stat -c` fails, while GNU `stat -f` would describe the filesystem.
+  printf '%s %s\n' "$(stat -c %i "$dir" 2>/dev/null || stat -f %i "$dir")" "$dir"
+}
+
 cmd_lima_up() {
   command -v limactl >/dev/null 2>&1 || die "limactl is not installed"
-  if [ -f "$LIMA_MARKER" ] && lima_exists; then
+  if [ -f "$LIMA_MARKER" ] && lima_exists && [ "$(lima_identity)" = "$(cat "$LIMA_MARKER")" ]; then
     log "${LIMA_INSTANCE} was started by an earlier lima-up; reusing it"
     return 0
   fi
   if lima_exists; then
     die "Lima instance '${LIMA_INSTANCE}' already exists and this skill did not start it; ask the user before driving or deleting it"
   fi
+  local disks
+  disks="$(lima_existing_disks)"
+  if [ -n "$disks" ]; then
+    die "Lima disks already exist (${disks% }) and this skill did not create them; ask the user before reusing or deleting them"
+  fi
+  rm -f "$LIMA_MARKER"
   "${REPO_ROOT}/scripts/sandbox.sh" up
-  printf '%s\n' "$REPO_ROOT" > "$LIMA_MARKER"
-  log "Started ${LIMA_INSTANCE}; lima-down will delete it"
+  lima_identity > "$LIMA_MARKER" || die "cannot read the identity of ${LIMA_INSTANCE} after starting it"
+  log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
 
 cmd_lima_collect() {
@@ -398,6 +426,11 @@ cmd_lima_collect() {
 cmd_lima_down() {
   if [ ! -f "$LIMA_MARKER" ]; then
     log "lima-up did not start ${LIMA_INSTANCE}; leaving it alone"
+    return 0
+  fi
+  if ! lima_exists || [ "$(lima_identity)" != "$(cat "$LIMA_MARKER")" ]; then
+    rm -f "$LIMA_MARKER"
+    log "${LIMA_INSTANCE} is gone or was replaced since lima-up; leaving the instance and disks alone"
     return 0
   fi
   "${REPO_ROOT}/scripts/sandbox.sh" down

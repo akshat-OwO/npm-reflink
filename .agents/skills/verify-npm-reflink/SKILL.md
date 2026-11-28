@@ -55,7 +55,7 @@ scripts/e2e/parity.sh --npm-bin <dir> --work-dir <dir on fs under test> --eviden
 ### Platforms
 
 - **macOS host (APFS):** run as above; `$TMPDIR` is APFS.
-- **Linux (btrfs, xfs, ext4):** use the Lima VM from `scripts/sandbox.sh` (`docs/benchmarks.md`). Start it with `$V lima-up`, which refuses an instance it did not start. In the guest the repo is mounted read-only at `/workspace`, so both the run directory and the evidence go on the mount under test, and are copied back afterwards:
+- **Linux (btrfs, xfs, ext4):** use the Lima VM from `scripts/sandbox.sh` (`docs/benchmarks.md`). Start it with `$V lima-up`, which refuses an instance or disks it did not create. In the guest the repo is mounted read-only at `/workspace`, so both the run directory and the evidence go on the mount under test, and are copied back afterwards:
 
   ```bash
   S="scripts/sandbox.sh shell --"
@@ -84,7 +84,7 @@ Finish with `.verify/SUMMARY.md`: platforms and npm versions covered, which doct
 ```bash
 $V cleanup "$RUN"                                   # host run directory
 $S $V cleanup /mnt/btrfs/verify/run                 # each guest run directory
-$V lima-down                                        # deletes npm-reflink-dev only if lima-up started it
+$V lima-down                                        # deletes the VM and disks only if this lima-up created them
 ```
 
 `cleanup` makes the read-only Store Entries writable and deletes only a directory that `launch` marked. Afterwards confirm `.verify/` still holds the evidence, `limactl list` shows no instance this run started, and no `npm`/`node` processes from the run remain. Run cleanup after a failed attempt too.
