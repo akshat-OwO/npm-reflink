@@ -43,6 +43,15 @@ const ROOT_LIFECYCLE_EVENTS = [
   'postprepare',
 ];
 
+const POST_REIFY_ROOT_LIFECYCLE_EVENTS = [
+  'install',
+  'postinstall',
+  'prepublish',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+
 function isDebugEnabled() {
   const val = process.env.NPM_REFLINK_DEBUG;
   return Boolean(val && val !== '0');
@@ -131,7 +140,21 @@ function resolveBinary(fs, path) {
   return 'npm-reflink';
 }
 
-function hasRootLifecycleScripts(fs, path, cwd) {
+function formatSummaryLine(added, startedAt, quiet) {
+  const elapsedMs = Math.max(0, Date.now() - startedAt);
+  const dur = formatDuration(elapsedMs);
+  let line =
+    added === 0
+      ? `\nup to date in ${dur}`
+      : `\nadded ${added} package${added === 1 ? '' : 's'} in ${dur}`;
+  const isInteractiveTty = Boolean(process.stdout && process.stdout.isTTY);
+  if (isInteractiveTty && !quiet) {
+    line += ' (npm-reflink)';
+  }
+  return line;
+}
+
+function hasRootLifecycleScripts(fs, path, cwd, events) {
   let pkg;
   try {
     pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
@@ -144,7 +167,7 @@ function hasRootLifecycleScripts(fs, path, cwd) {
 
   const scripts = pkg.scripts;
   if (scripts && typeof scripts === 'object') {
-    for (const event of ROOT_LIFECYCLE_EVENTS) {
+    for (const event of events) {
       if (typeof scripts[event] === 'string' && scripts[event].length > 0) {
         return true;
       }
@@ -315,66 +338,86 @@ function hasRootLifecycleScripts(fs, path, cwd) {
     const ignoreScripts = Boolean(result.ignoreScripts);
     const silent = Boolean(result.silent);
     const quiet = Boolean(result.quiet);
-    const scriptShell =
-      typeof result.scriptShell === 'string' && result.scriptShell.length > 0
-        ? result.scriptShell
-        : undefined;
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
 
     debugLog(
       `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} npmMajor=${npmMajor}`,
     );
 
-    // 7. Short-circuit npm's main entrypoint so we can run root lifecycle scripts asynchronously
-    //    via npm's bundled `@npmcli/run-script`, print the summary line, and exit cleanly.
+    // 7. Short-circuit npm's main entrypoint. When root lifecycle scripts must run, load npm
+    //    itself (`new Npm()`, `await npm.load()`, `ExitHandler`) so scripts receive npm's exact
+    //    `set-envs` environment, `NODE_ENV`, display/log rendering across npm 10/11/12, and
+    //    loglevel handling. Otherwise write the summary line directly without npm JS startup.
     const Module = require('node:module');
     const origLoad = Module._load;
     let intercepted = false;
 
+    const lifecycleEvents =
+      npmMajor !== null && npmMajor >= 12
+        ? POST_REIFY_ROOT_LIFECYCLE_EVENTS
+        : ROOT_LIFECYCLE_EVENTS;
+
     const finishFastPath = async () => {
-      if (!ignoreScripts && hasRootLifecycleScripts(fs, path, cwd)) {
-        const runScriptPath = require.resolve('@npmcli/run-script', { paths: [npmDir] });
-        const runScript = require(runScriptPath);
+      if (!ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents)) {
+        const ExitHandler = require(path.join(npmDir, 'lib/cli/exit-handler.js'));
+        const Npm = require(path.join(npmDir, 'lib/npm.js'));
+        const { output } = require(require.resolve('proc-log', { paths: [npmDir] }));
+        const runScript = require(require.resolve('@npmcli/run-script', { paths: [npmDir] }));
+        const { getError } = require(path.join(npmDir, 'lib/utils/error-message.js'));
+        const { outputError } = require(path.join(npmDir, 'lib/utils/output-error.js'));
 
-        const onOutput = (level, ...args) => {
-          if (!silent && level === 'standard' && typeof args[0] === 'string') {
-            process.stdout.write(`${args[0]}\n`);
-          }
-        };
-        process.on('output', onOutput);
+        const exitHandler = new ExitHandler({ process });
+        const npm = new Npm();
+        exitHandler.setNpm(npm);
+        exitHandler.registerUncaughtHandlers();
 
+        let err;
+        let handledByNpmLoad = false;
         try {
-          for (const event of ROOT_LIFECYCLE_EVENTS) {
+          try {
+            await npm.load();
+          } catch (loadErr) {
+            handledByNpmLoad = true;
+            throw loadErr;
+          }
+
+          process.env.npm_command = parsed.command;
+          const where = npm.prefix || cwd;
+          const effectiveScriptShell = npm.config.get('script-shell') || undefined;
+          for (const event of lifecycleEvents) {
             await runScript({
-              path: cwd,
+              path: where,
               args: [],
-              scriptShell,
+              scriptShell: effectiveScriptShell,
               stdio: 'inherit',
               event,
-              env: {
-                ...process.env,
-                npm_command: parsed.command,
-                NPM_REFLINK_ACTIVE_DIRS: nextActiveDirs,
-              },
             });
           }
-        } finally {
-          process.off('output', onOutput);
+
+          if (!npm.silent) {
+            const loglevel = npm.config.get('loglevel');
+            const isQuiet = loglevel === 'warn' || loglevel === 'error';
+            output.standard(formatSummaryLine(added, startedAt, isQuiet));
+          }
+        } catch (e) {
+          err = e;
+          debugLog(`root script failed: ${err && err.message}`);
+          if (!handledByNpmLoad && npm.loaded) {
+            const errorInfo = getError(err, { npm });
+            Object.assign(err, errorInfo);
+            outputError(errorInfo);
+          }
         }
+
+        if (!handledByNpmLoad && npm.loaded) {
+          npm.finish(err);
+        }
+        exitHandler.exit(err);
+        return;
       }
 
       if (!silent) {
-        const elapsedMs = Math.max(0, Date.now() - startedAt);
-        const dur = formatDuration(elapsedMs);
-        let line =
-          added === 0
-            ? `\nup to date in ${dur}`
-            : `\nadded ${added} package${added === 1 ? '' : 's'} in ${dur}`;
-        const isInteractiveTty = Boolean(process.stdout && process.stdout.isTTY);
-        if (isInteractiveTty && !quiet) {
-          line += ' (npm-reflink)';
-        }
-        process.stdout.write(`${line}\n`);
+        process.stdout.write(`${formatSummaryLine(added, startedAt, quiet)}\n`);
       }
 
       process.exitCode = 0;
