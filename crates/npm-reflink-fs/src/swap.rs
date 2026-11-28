@@ -331,7 +331,10 @@ pub fn stage_swap(
     ensure_our_temp_name(staging)?;
 
     for _attempt in 0..MAX_SWAP_ATTEMPTS {
-        match fs::rename(staging, target) {
+        // No-replace rename: a plain `rename` would silently replace an existing empty
+        // `target` directory, which would then be recorded as `Created` and deleted on rollback
+        // instead of being restored.
+        match sys::rename_noreplace(staging, target) {
             Ok(()) => {
                 return Ok(StagedSwap {
                     target: target.to_path_buf(),
@@ -584,7 +587,7 @@ fn fallback_three_step_swap(
         }
     }
 
-    match fs::rename(staging, target) {
+    match sys::rename_noreplace(staging, target) {
         Ok(()) => {
             let moved_dot_entries = if preserve_dot_entries {
                 match preserve_user_dot_entries(&aside, target, touch_after_preserve) {
@@ -922,6 +925,33 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Plain `rename(2)` replaces an existing empty directory, which used to be recorded as
+    /// `Created` and deleted on rollback. It must be displaced and restored instead.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_preexisting_empty_target_with_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for preserve_dot_entries in [false, true] {
+            let root = TempDir::new().unwrap();
+            let target = root.path().join("node_modules");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+
+            let staging = create_staging(&target).unwrap();
+            fs::write(staging.join("a.txt"), "new").unwrap();
+            let swap = stage_swap(&staging, &target, preserve_dot_entries, None).unwrap();
+            assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "new");
+
+            swap.rollback().unwrap();
+            let meta = fs::metadata(&target).unwrap();
+            assert!(meta.is_dir(), "empty target was not restored");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o750);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+            assert!(!staging.exists());
+        }
+    }
+
     #[test]
     fn swap_replaces_symlink_target_without_deleting_symlink_destination() {
         use std::os::unix::fs::symlink;

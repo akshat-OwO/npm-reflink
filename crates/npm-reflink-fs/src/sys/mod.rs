@@ -117,6 +117,31 @@ pub(crate) fn is_too_many_links_error(_err: &io::Error) -> bool {
     false
 }
 
+/// Renames `from` to `to`, failing with `AlreadyExists` instead of replacing an existing `to`
+/// (plain `rename(2)` silently replaces an empty directory). When the filesystem rejects the
+/// no-replace flag, falls back to checking for `to` first, which is safe under the project lock.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let native = macos::rename_noreplace(from, to);
+    #[cfg(target_os = "linux")]
+    let native = linux::rename_noreplace(from, to);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let native = fallback::rename_noreplace(from, to);
+
+    match native {
+        Err(err) if is_exchange_unsupported_error(&err) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "rename target already exists",
+                ));
+            }
+            fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
 /// Atomically exchanges two existing paths when supported by the OS and filesystem.
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]

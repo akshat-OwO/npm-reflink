@@ -42,6 +42,32 @@ pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+/// Renames `from` to `to` only when `to` does not exist, using
+/// `renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL)`. Unlike plain `rename(2)`, an
+/// existing empty directory at `to` fails with `EEXIST` instead of being replaced.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let from_c = path_to_cstring(from)?;
+    let to_c = path_to_cstring(to)?;
+
+    // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings alive for the duration of
+    // `renameatx_np(2)`. `AT_FDCWD` resolves relative paths against the process working directory
+    // and `RENAME_EXCL` makes the call fail with `EEXIST` when `to` exists.
+    let rc = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Returns `true` only when the kernel reports `ESRCH` for `pid`, confirming no process with that
 /// PID exists.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
