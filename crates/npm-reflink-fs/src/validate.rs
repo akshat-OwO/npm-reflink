@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::{FsError, Mode};
+use crate::FsError;
 
 /// Lexically checks that `target`, read from a symlink in `rel_dir` (relative to the package
 /// root), never climbs above the package root and is not absolute.
@@ -59,23 +59,22 @@ pub(crate) fn validate_symlink_list(
     Ok(())
 }
 
-/// Validates all symlinks and file types inside a materialized tree (such as one produced by
-/// macOS `clonefile`), and restores owner-write permissions when `mode == Mode::Mutable`.
+/// Validates all symlinks and file types inside a tree produced by macOS `clonefile`, and
+/// restores owner-write permission on every file and directory. `clonefile` copies the Store
+/// Entry's read-only modes, but a CoW clone is independent of the store, so it gets npm's
+/// normal writable modes in both [`Mode`]s (read-only directories would make `rm -rf
+/// node_modules` fail).
 #[cfg(target_os = "macos")]
-pub(crate) fn finalize_cloned_tree(root: &Path, mode: Mode) -> Result<(), FsError> {
-    if mode == Mode::Mutable {
-        ensure_owner_writable(root)?;
-    }
-
+pub(crate) fn finalize_cloned_tree(root: &Path) -> Result<(), FsError> {
+    ensure_owner_writable(root)?;
     let mut canonical_root: Option<PathBuf> = None;
-    finalize_cloned_dir(root, Path::new(""), mode, &mut canonical_root)
+    finalize_cloned_dir(root, Path::new(""), &mut canonical_root)
 }
 
 #[cfg(target_os = "macos")]
 fn finalize_cloned_dir(
     dir: &Path,
     rel_dir: &Path,
-    mode: Mode,
     canonical_root: &mut Option<PathBuf>,
 ) -> Result<(), FsError> {
     let entries = fs::read_dir(dir).map_err(|source| FsError::Io {
@@ -122,15 +121,11 @@ fn finalize_cloned_dir(
             };
             validate_resolved_symlink(&path, &target, root_canon)?;
         } else if file_type.is_dir() {
-            if mode == Mode::Mutable {
-                ensure_owner_writable(&path)?;
-            }
+            ensure_owner_writable(&path)?;
             let child_rel = rel_dir.join(entry.file_name());
-            finalize_cloned_dir(&path, &child_rel, mode, canonical_root)?;
+            finalize_cloned_dir(&path, &child_rel, canonical_root)?;
         } else if file_type.is_file() {
-            if mode == Mode::Mutable {
-                ensure_owner_writable(&path)?;
-            }
+            ensure_owner_writable(&path)?;
         } else {
             return Err(FsError::UnsupportedFileType { path });
         }
@@ -199,21 +194,18 @@ fn ensure_owner_writable(path: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Applies file permissions derived from `src_meta` onto an open destination file handle.
+/// Applies permissions derived from `src_meta` onto an independent (copied or reflinked)
+/// destination file: same execute bits, plus owner-write, since the file shares no inode with
+/// the Store Entry. Only hardlinks keep the store's read-only modes.
 #[cfg(unix)]
 pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
     dst_path: &Path,
     src_meta: &fs::Metadata,
-    mode: Mode,
 ) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let src_bits = src_meta.permissions().mode() & 0o777;
-    let target_bits = match mode {
-        Mode::Shared => src_bits,
-        Mode::Mutable => src_bits | 0o200,
-    };
+    let target_bits = (src_meta.permissions().mode() & 0o777) | 0o200;
     dst_file
         .set_permissions(fs::Permissions::from_mode(target_bits))
         .map_err(|source| FsError::Io {
@@ -229,13 +221,9 @@ pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
     dst_path: &Path,
     src_meta: &fs::Metadata,
-    mode: Mode,
 ) -> Result<(), FsError> {
     let mut perms = src_meta.permissions();
-    match mode {
-        Mode::Shared => {}
-        Mode::Mutable => perms.set_readonly(false),
-    }
+    perms.set_readonly(false);
     dst_file
         .set_permissions(perms)
         .map_err(|source| FsError::Io {

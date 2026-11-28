@@ -21,10 +21,7 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, RwLock},
 };
 
 use npm_reflink_core::store::{Store, StoreError, TreeCopier};
@@ -39,19 +36,19 @@ use crate::validate::{
 /// non-empty value other than `"0"`.
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 
-static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Materialization isolation mode for a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
-    /// Read-only package (no lifecycle install scripts).
+    /// Package without lifecycle install scripts.
     ///
-    /// On non-CoW filesystems, may hardlink directly to the read-only Store Entry files.
+    /// On non-CoW filesystems, files may be hardlinks to the read-only Store Entry files, so they
+    /// stay read-only. Every other file, and every directory, is owner-writable like an npm
+    /// install, so `node_modules` can be removed or patched normally.
     Shared,
-    /// Writable package (for example, `hasInstallScript: true`).
+    /// Package whose build scripts may write into it (for example, `hasInstallScript: true`).
     ///
-    /// Guarantees owner-write (`u+w`) permissions on materialized files and directories, and
-    /// guarantees writes to the destination never mutate the Store Entry on any filesystem.
+    /// Never hardlinks. Every file and directory is owner-writable, and writes to the destination
+    /// never change the Store Entry on any filesystem.
     Mutable,
 }
 
@@ -392,6 +389,21 @@ impl Materializer {
             }
         }
 
+        // A destination inside the source would make the walk copy its own output forever.
+        // Compare resolved paths so symlinked ancestors cannot hide the overlap.
+        let canonical = |path: &Path| {
+            fs::canonicalize(path).map_err(|source| FsError::Metadata {
+                path: path.to_path_buf(),
+                source,
+            })
+        };
+        if canonical(dst_parent)?.starts_with(canonical(src)?) {
+            return Err(FsError::InvalidDestination {
+                path: dst.to_path_buf(),
+                reason: format!("destination is inside the source `{}`", src.display()),
+            });
+        }
+
         let pair = DevicePair {
             src_dev: sys::device_id(&src_meta),
             dst_dev: sys::device_id(&dst_parent_meta),
@@ -465,7 +477,7 @@ impl Materializer {
     ) -> Result<Backend, FsError> {
         #[cfg(target_os = "macos")]
         {
-            if let Some(backend) = self.try_macos_clonefile(src, dst, mode, pair)? {
+            if let Some(backend) = self.try_macos_clonefile(src, dst, pair)? {
                 return Ok(backend);
             }
             let strategy = self.non_cow_strategy(pair, mode);
@@ -498,7 +510,6 @@ impl Materializer {
         &self,
         src: &Path,
         dst: &Path,
-        mode: Mode,
         pair: DevicePair,
     ) -> Result<Option<Backend>, FsError> {
         let cached = self.get_cached(pair);
@@ -509,7 +520,7 @@ impl Materializer {
         match sys::macos::clone_path(src, dst) {
             Ok(()) => {
                 let mut guard = CleanupGuard::new(dst.to_path_buf());
-                validate::finalize_cloned_tree(dst, mode)?;
+                validate::finalize_cloned_tree(dst)?;
                 guard.disarm();
                 self.record_clone_supported(pair, Backend::Clonefile);
                 Ok(Some(Backend::Clonefile))
@@ -702,12 +713,27 @@ impl Materializer {
 
                 match sys::linux::ficlone(&src_file, &dst_file) {
                     Ok(()) => {
-                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.mode)?;
+                        apply_file_permissions(&dst_file, dst_path, &src_meta)?;
                         state.used_reflink = true;
                         if state.strategy == WalkStrategy::TryReflink && src_meta.len() > 0 {
                             self.record_clone_supported(state.pair, Backend::Reflink);
                             state.strategy = WalkStrategy::Reflink;
                         }
+                        Ok(())
+                    }
+                    Err(err)
+                        if sys::is_clone_fallback_error(&err)
+                            && !self.reflink_failure_is_device_wide(state, &err) =>
+                    {
+                        // This file cannot be cloned (for example, a Btrfs `nodatacow` file
+                        // returns EINVAL) but the device pair still can: copy only this file.
+                        io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
+                            src: src_path.to_path_buf(),
+                            dst: dst_path.to_path_buf(),
+                            source,
+                        })?;
+                        apply_file_permissions(&dst_file, dst_path, &src_meta)?;
+                        state.used_copy = true;
                         Ok(())
                     }
                     Err(err) if sys::is_clone_fallback_error(&err) => {
@@ -735,7 +761,7 @@ impl Materializer {
                                     source,
                                 }
                             })?;
-                            apply_file_permissions(&dst_file, dst_path, &src_meta, state.mode)?;
+                            apply_file_permissions(&dst_file, dst_path, &src_meta)?;
                             state.used_copy = true;
                             Ok(())
                         }
@@ -751,7 +777,7 @@ impl Materializer {
                 self.materialize_hardlink_or_copy(src_path, dst_path, state)
             }
             WalkStrategy::Copy => {
-                copy_regular_file(src_path, dst_path, state.mode)?;
+                copy_regular_file(src_path, dst_path)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -776,14 +802,14 @@ impl Materializer {
             Err(err) if sys::is_too_many_links_error(&err) => {
                 // Single inode hit LINK_MAX; copy just this file without disabling hardlinks
                 // for other files on the same device pair.
-                copy_regular_file(src_path, dst_path, state.mode)?;
+                copy_regular_file(src_path, dst_path)?;
                 state.used_copy = true;
                 Ok(())
             }
             Err(err) if sys::is_hardlink_unsupported_error(&err) => {
                 self.record_hardlink(state.pair, CachedHardlink::Unsupported);
                 state.strategy = WalkStrategy::Copy;
-                copy_regular_file(src_path, dst_path, state.mode)?;
+                copy_regular_file(src_path, dst_path)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -792,6 +818,27 @@ impl Materializer {
                 dst: dst_path.to_path_buf(),
                 source,
             }),
+        }
+    }
+
+    /// Whether a `FICLONE` failure proves the whole device pair cannot reflink, rather than
+    /// just this file. `EXDEV` and `ENOSYS` always do. `EOPNOTSUPP` does only while no file has
+    /// cloned on this pair yet (ext4 and tmpfs return it for every file, but special inodes can
+    /// return it on a reflink-capable filesystem). `EINVAL` is file-specific (for example, a
+    /// Btrfs `nodatacow` file next to normal ones).
+    #[cfg(target_os = "linux")]
+    fn reflink_failure_is_device_wide(&self, state: &WalkState, err: &io::Error) -> bool {
+        use rustix::io::Errno;
+
+        let proven_supported = state.used_reflink
+            || matches!(
+                self.get_cached(state.pair).clone,
+                Some(CachedClone::Supported(Backend::Reflink))
+            );
+        match Errno::from_io_error(err) {
+            Some(Errno::XDEV | Errno::NOSYS) => true,
+            Some(Errno::OPNOTSUPP) => !proven_supported,
+            _ => false,
         }
     }
 
@@ -941,9 +988,16 @@ pub fn probe(dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
     let pair = DevicePair { src_dev, dst_dev };
     let same_device = src_dev == dst_dev;
 
-    let (probe_src_path, _src_guard) = prepare_probe_source(dir_a, dir_b)?;
-    let probe_dst_path = unique_probe_path(dir_b, "dst");
-    let _dst_guard = ProbeFileGuard::new(probe_dst_path.clone());
+    let probe_err = |source: io::Error| FsError::Probe {
+        dir_a: dir_a.to_path_buf(),
+        dir_b: dir_b.to_path_buf(),
+        source,
+    };
+    let (probe_src_path, _src_scratch) = prepare_probe_source(dir_a, dir_b)?;
+    // Probe files live in a freshly created private directory, so cleanup can never remove an
+    // entry the probe did not create.
+    let dst_scratch = probe_scratch_dir(dir_b).map_err(probe_err)?;
+    let probe_dst_path = dst_scratch.path().join("dst");
 
     let clone_result =
         probe_clone(&probe_src_path, &probe_dst_path, pair).map_err(|source| FsError::Probe {
@@ -964,11 +1018,10 @@ pub fn probe(dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
             fallback_reason: None,
         }),
         Err(reason) => {
-            // Ensure probe destination is clear before testing hardlink.
-            let _ = fs::remove_file(&probe_dst_path);
-
+            // A failed clone may have left a partial file; hardlink to a fresh name instead.
+            let link_path = dst_scratch.path().join("link");
             let hardlink_supported = if same_device {
-                match fs::hard_link(&probe_src_path, &probe_dst_path) {
+                match fs::hard_link(&probe_src_path, &link_path) {
                     Ok(()) => true,
                     Err(err) if sys::is_hardlink_unsupported_error(&err) => false,
                     Err(source) => {
@@ -1024,7 +1077,7 @@ struct WalkState {
     symlinks: Vec<(PathBuf, PathBuf)>,
 }
 
-fn copy_regular_file(src_path: &Path, dst_path: &Path, mode: Mode) -> Result<(), FsError> {
+fn copy_regular_file(src_path: &Path, dst_path: &Path) -> Result<(), FsError> {
     let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),
         dst: dst_path.to_path_buf(),
@@ -1048,7 +1101,7 @@ fn copy_regular_file(src_path: &Path, dst_path: &Path, mode: Mode) -> Result<(),
         dst: dst_path.to_path_buf(),
         source,
     })?;
-    apply_file_permissions(&dst_file, dst_path, &src_meta, mode)
+    apply_file_permissions(&dst_file, dst_path, &src_meta)
 }
 
 fn existing_parent(dst: &Path) -> Result<&Path, FsError> {
@@ -1080,35 +1133,37 @@ fn is_debug_enabled() -> bool {
     std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-fn unique_probe_path(dir: &Path, tag: &str) -> PathBuf {
-    let pid = std::process::id();
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".npm-reflink-probe-{tag}-{pid}-{seq}"))
+/// Creates a uniquely named private directory in `dir` for probe files. Dropping the returned
+/// [`tempfile::TempDir`] removes it and only what the probe put inside.
+fn probe_scratch_dir(dir: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".npm-reflink-probe-")
+        .tempdir_in(dir)
 }
 
 fn prepare_probe_source(
     dir_a: &Path,
     dir_b: &Path,
-) -> Result<(PathBuf, Option<ProbeFileGuard>), FsError> {
+) -> Result<(PathBuf, Option<tempfile::TempDir>), FsError> {
     use std::io::Write as _;
 
-    let probe_src = unique_probe_path(dir_a, "src");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe_src)
-    {
-        Ok(mut file) => {
-            let guard = ProbeFileGuard::new(probe_src.clone());
+    let probe_err = |source: io::Error| FsError::Probe {
+        dir_a: dir_a.to_path_buf(),
+        dir_b: dir_b.to_path_buf(),
+        source,
+    };
+    match probe_scratch_dir(dir_a) {
+        Ok(scratch) => {
+            let probe_src = scratch.path().join("src");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_src)
+                .map_err(probe_err)?;
             // Write a full 4 KiB page so filesystems cannot short-circuit 0-byte or tiny inline
             // clone calls.
-            file.write_all(&[0x5a; 4096])
-                .map_err(|source| FsError::Probe {
-                    dir_a: dir_a.to_path_buf(),
-                    dir_b: dir_b.to_path_buf(),
-                    source,
-                })?;
-            Ok((probe_src, Some(guard)))
+            file.write_all(&[0x5a; 4096]).map_err(probe_err)?;
+            Ok((probe_src, Some(scratch)))
         }
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             // `dir_a` may be a read-only Store Entry; probe using an existing regular file instead.
@@ -1199,22 +1254,6 @@ fn probe_clone(
     _pair: DevicePair,
 ) -> io::Result<Result<Backend, FallbackReason>> {
     Ok(Err(FallbackReason::UnsupportedPlatform))
-}
-
-struct ProbeFileGuard {
-    path: PathBuf,
-}
-
-impl ProbeFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for ProbeFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 #[cfg(test)]
@@ -1453,6 +1492,21 @@ mod tests {
             .unwrap();
         assert_eq!(shared_backend_2, shared_backend);
 
+        #[cfg(unix)]
+        {
+            // Directories are always owner-writable, and so is every file that is not a
+            // hardlink into the store, so `rm -rf node_modules` works like after `npm install`.
+            assert_ne!(mode_bits(&shared_dst) & 0o200, 0);
+            assert_ne!(mode_bits(&shared_dst.join("lib")) & 0o200, 0);
+            assert_ne!(mode_bits(&shared_dst.join("lib/nested")) & 0o200, 0);
+            if shared_backend != Backend::Hardlink {
+                assert_ne!(mode_bits(&shared_dst.join("package.json")) & 0o200, 0);
+                assert_ne!(mode_bits(&shared_dst.join("bin/cli.js")) & 0o200, 0);
+            }
+        }
+        fs::remove_dir_all(&shared_dst_2).expect("Shared materialization must be removable");
+        assert!(entry.path().join("package.json").exists());
+
         // 3. Mutable Materialization from read-only Store Entry
         let mutable_dst = work_dir.join("node_modules/matrix-pkg-mutable");
         let mutable_backend = fresh_mat
@@ -1669,6 +1723,32 @@ mod tests {
         let (_store, entry) = ingest_sample_entry(&store_root, "ro-probe", 0x55);
         let caps = probe(entry.path(), &work_dir).unwrap();
         assert!(caps.same_device);
+    }
+
+    #[test]
+    fn materialize_rejects_destination_inside_source() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let src = temp.path().join("pkg");
+        create_sample_package(&src, "self-nesting");
+        let mat = Materializer::new();
+
+        let err = mat
+            .materialize(&src, &src.join("lib/copy"), Mode::Mutable)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidDestination { .. }), "{err}");
+        assert!(!src.join("lib/copy").exists());
+
+        // A symlinked ancestor must not hide the overlap.
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&src, &alias).unwrap();
+            let err = mat
+                .materialize(&src, &alias.join("copy"), Mode::Mutable)
+                .unwrap_err();
+            assert!(matches!(err, FsError::InvalidDestination { .. }), "{err}");
+            assert!(!src.join("copy").exists());
+        }
     }
 
     #[test]
