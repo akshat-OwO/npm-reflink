@@ -263,10 +263,13 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
 
     #[cfg(unix)]
     {
-        // Materialized packages look like pacote's output, and npm's `chmod +x` on a bin target
-        // never reaches a hardlinked Store Entry file.
+        // Materialized packages look like pacote's output (or, on non-CoW filesystems, are
+        // read-only hardlinks into the store), and npm's `chmod +x` on a bin target never
+        // reaches a hardlinked Store Entry file.
         for dest in [nm.join("plain"), empty.clone(), nested.clone()] {
-            assert_eq!(mode(&dest.join("index.js")), 0o644);
+            let index = dest.join("index.js");
+            let expected = if nlink(&index) > 1 { 0o444 } else { 0o644 };
+            assert_eq!(mode(&index), expected);
             assert_eq!(nlink(&dest.join("bin/cli.js")), 1);
             assert_ne!(mode(&dest.join("bin/cli.js")) & 0o200, 0);
         }
@@ -328,7 +331,8 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     let resp = worker
         .call(&json!({"id": "e", "op": "extract", "integrity": copied.to_sri(), "dest": dest}));
     assert_eq!(resp["hit"], true, "{resp}");
-    assert_eq!(snapshot_tree(&dest), snapshot_tree(&src));
+    // Same paths, contents, and modes, allowing read-only hardlinks on non-CoW filesystems.
+    assert_trees_match_npm(&snapshot_tree(&src), &snapshot_tree(&dest), false);
     let resp = worker.call(&json!({"id": "f", "op": "extract", "integrity": nested.to_sri(), "dest": tmp.path().join("project/node_modules/nested")}));
     assert_eq!(resp["hit"], false, "{resp}");
 
