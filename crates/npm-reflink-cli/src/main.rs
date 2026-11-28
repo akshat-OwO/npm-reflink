@@ -131,9 +131,12 @@ fn find_on_path(path_var: Option<&OsString>, name: &str) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    // `metadata` follows symlinks, like `execvp`.
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    // `execvp` (behind `/usr/bin/env`) skips entries this process cannot execute, judged with
+    // its effective IDs, so ask the kernel the same question instead of reading mode bits.
+    // `metadata` follows symlinks like `execvp` does.
+    fs::metadata(path).is_ok_and(|m| m.is_file())
+        && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 #[cfg(not(unix))]

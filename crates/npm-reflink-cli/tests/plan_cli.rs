@@ -117,8 +117,10 @@ fn plan_detects_runtime_from_first_executable_node_on_path() {
         fs::write(&path, contents).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
     };
-    // Decoy: a non-executable `node` first on PATH, whose prefix has no global npmrc.
+    // Decoys: `node` files this process cannot execute, earlier on PATH, whose prefixes have no
+    // global npmrc. `0645` sets execute bits for group and others but not for the owner.
     write("decoy/bin/node", "", 0o644);
+    write("decoy-other-x/bin/node", "", 0o645);
     // Real install: `<prefix>/bin/{node,npm}`, npm's package dir, and `<prefix>/etc/npmrc`.
     write("install/bin/node", "#!/bin/sh\n", 0o755);
     write(
@@ -134,11 +136,18 @@ fn plan_detects_runtime_from_first_executable_node_on_path() {
     )
     .unwrap();
 
-    let path = std::env::join_paths([
-        root.path().join("decoy/bin"),
-        root.path().join("install/bin"),
-    ])
-    .unwrap();
+    // Root may execute any file with an execute bit, so for root npm would run the `0645` decoy
+    // too; leave it off PATH there.
+    let is_root = Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0");
+    let mut dirs = vec![root.path().join("decoy/bin")];
+    if !is_root {
+        dirs.push(root.path().join("decoy-other-x/bin"));
+    }
+    dirs.push(root.path().join("install/bin"));
+    let path = std::env::join_paths(dirs).unwrap();
     let home = TempDir::new().unwrap();
     let out = Command::new(bin_path())
         .args(["plan", "--os", "darwin", "--cpu", "arm64", "--cwd"])

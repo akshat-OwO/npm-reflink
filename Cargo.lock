@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "npm-reflink-core",
+ "rustix",
  "serde_json",
  "tempfile",
 ]
