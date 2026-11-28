@@ -5,28 +5,32 @@
 //! takes the exclusive lock with [`Store::try_evict_guard`] and never waits: when any reader holds
 //! the lock it reports [`EvictLock::Busy`] and deletes nothing.
 //!
-//! The lock is an OS advisory file lock (`File::lock_shared` / `File::try_lock`, which are
-//! `flock(2)` on Unix and `LockFileEx` on Windows) on `<root>/store.lock`. The file is never
-//! unlinked, so every process locks the same inode, and the OS releases the lock if a holder
-//! crashes. On filesystems without advisory locks, readers proceed unguarded and collection
-//! reports [`EvictLock::Unsupported`] so it never deletes without the lock.
+//! The lock is an OS advisory lock (`File::lock_shared` / `File::try_lock`), which the OS releases
+//! if a holder crashes. Its target is [`Store::lock_path`]:
 //!
-//! Readers create the store root and `store.lock` when they can, so even the first install into a
-//! new store is guarded. They never need write access, though: an existing `store.lock` that
-//! cannot be opened for writing is locked read-only. Only a reader that can neither create nor
-//! open the lock file (a store root it cannot write, from before the lock existed) proceeds
-//! unguarded. `gc` must create that same file before it evicts anything, so it cannot evict there
-//! either until a user who can write the root runs it; readers started after that lock the file.
+//! - On Unix, the store root directory itself, opened read-only and locked with `flock(2)`. Any
+//!   caller that can read the store can lock it, so readers never need write access and there is
+//!   no lock file to create, upgrade, or lose.
+//! - Elsewhere, `<root>/store.lock` (`LockFileEx` cannot lock a directory). Readers open it
+//!   read-only when they cannot write it, and proceed unguarded only when they can neither create
+//!   nor open it. `gc` must create that same file before it evicts anything.
+//!
+//! Readers create the store root when it is missing, so even the first install into a new store
+//! holds the lock before it publishes anything. A reader that cannot create a missing root has no
+//! entries to read and cannot publish any, so it proceeds unguarded. On filesystems without
+//! advisory locks, readers proceed unguarded and collection reports [`EvictLock::Unsupported`] so
+//! it never deletes without the lock.
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use crate::store::{Store, StoreError};
 
-/// Name of the lock file in the Package Store root.
+/// Name of the lock file in the Package Store root on platforms that cannot lock a directory.
+#[cfg(not(unix))]
 pub const STORE_LOCK_FILE: &str = "store.lock";
 
 /// Shared hold on the Package Store. While any guard is alive, garbage collection evicts nothing.
@@ -37,7 +41,7 @@ pub struct StoreReadGuard {
 }
 
 impl StoreReadGuard {
-    /// Whether the OS lock is held. `false` only on filesystems without advisory locks.
+    /// Whether the OS lock is held. See the module docs for the cases where it is not.
     pub fn is_locked(&self) -> bool {
         self.file.is_some()
     }
@@ -64,15 +68,19 @@ pub enum EvictLock {
 }
 
 impl Store {
-    /// Path of the store-wide lock file (`<root>/store.lock`).
+    /// Path the store-wide lock is taken on: the store root on Unix, `<root>/store.lock`
+    /// elsewhere.
     pub fn lock_path(&self) -> PathBuf {
-        self.root().join(STORE_LOCK_FILE)
+        #[cfg(unix)]
+        let path = self.root().to_path_buf();
+        #[cfg(not(unix))]
+        let path = self.root().join(STORE_LOCK_FILE);
+        path
     }
 
-    /// Takes the shared store lock, creating the store root when it can. Blocks only while
+    /// Takes the shared store lock, creating the store root when it is missing. Blocks only while
     /// garbage collection holds the exclusive lock, which it does just long enough to scan the
-    /// store and rename expired entries out of the way. Never requires a writable store: see the
-    /// module docs for when the guard is unlocked.
+    /// store and rename expired entries out of the way. Never requires a writable store.
     pub fn read_guard(&self) -> Result<StoreReadGuard, StoreError> {
         let path = self.lock_path();
         let lock_err = |source| StoreError::Lock {
@@ -80,19 +88,14 @@ impl Store {
             source,
         };
         if let Err(err) = fs::create_dir_all(self.root()) {
-            if is_unwritable(&err) {
+            if is_unwritable(&err) && !self.root().is_dir() {
+                // No store and no way to create one: nothing to read or publish.
                 return Ok(StoreReadGuard { file: None });
             }
             return Err(lock_err(err));
         }
-        let file = match open_lock_file(&path) {
-            Ok(file) => file,
-            Err(err) if is_unwritable(&err) => match File::open(&path) {
-                Ok(file) => file,
-                Err(err) if is_unwritable(&err) => return Ok(StoreReadGuard { file: None }),
-                Err(source) => return Err(lock_err(source)),
-            },
-            Err(source) => return Err(lock_err(source)),
+        let Some(file) = open_for_reader(&path).map_err(lock_err)? else {
+            return Ok(StoreReadGuard { file: None });
         };
         match file.lock_shared() {
             Ok(()) => Ok(StoreReadGuard { file: Some(file) }),
@@ -104,7 +107,10 @@ impl Store {
     /// Tries to take the exclusive store lock without blocking. Never creates the store root.
     pub fn try_evict_guard(&self) -> Result<EvictLock, StoreError> {
         let path = self.lock_path();
-        let file = match open_lock_file(&path) {
+        if !self.root().exists() {
+            return Ok(EvictLock::NoStore);
+        }
+        let file = match open_for_evictor(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound && !self.root().exists() => {
                 return Ok(EvictLock::NoStore);
@@ -122,8 +128,34 @@ impl Store {
     }
 }
 
-fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+/// Opens the lock target for a reader. `None` means the reader cannot lock this store.
+#[cfg(unix)]
+fn open_for_reader(root: &std::path::Path) -> io::Result<Option<File>> {
+    File::open(root).map(Some)
+}
+
+/// Opens the lock target for a reader. `None` means the reader cannot lock this store.
+#[cfg(not(unix))]
+fn open_for_reader(path: &std::path::Path) -> io::Result<Option<File>> {
+    match open_for_evictor(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if is_unwritable(&err) => match File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if is_unwritable(&err) => Ok(None),
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn open_for_evictor(root: &std::path::Path) -> io::Result<File> {
+    File::open(root)
+}
+
+#[cfg(not(unix))]
+fn open_for_evictor(path: &std::path::Path) -> io::Result<File> {
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -131,7 +163,7 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Whether opening the lock file failed because it is absent or the store is not writable.
+/// Whether a filesystem operation failed because the target is absent or not writable.
 fn is_unwritable(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -141,12 +173,20 @@ fn is_unwritable(err: &io::Error) -> bool {
     )
 }
 
-/// Whether `err` means the filesystem or OS has no advisory file locks.
+/// Whether `err` means the filesystem or OS cannot take this advisory lock.
 fn is_lock_unsupported(err: &io::Error) -> bool {
+    // A slice, not a pattern: `ENOTSUP` and `EOPNOTSUPP` are the same value on Linux. `EBADF`
+    // is what Linux NFS returns for an exclusive lock on a read-only directory descriptor.
     #[cfg(unix)]
-    // A slice, not a pattern: `ENOTSUP` and `EOPNOTSUPP` are the same value on Linux.
     let os = err.raw_os_error().is_some_and(|code| {
-        [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS, libc::ENOLCK].contains(&code)
+        [
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOLCK,
+            libc::EBADF,
+        ]
+        .contains(&code)
     });
     #[cfg(not(unix))]
     let os = false;
@@ -182,7 +222,6 @@ mod tests {
         };
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
         drop(evict);
-        assert!(store.lock_path().is_file());
     }
 
     #[test]
@@ -194,42 +233,27 @@ mod tests {
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
     }
 
+    /// A store this reader can only read (another user's, or one from before the lock existed)
+    /// is still locked, so a `gc` run by a user who can write it evicts nothing meanwhile.
     #[cfg(unix)]
     #[test]
-    fn readers_of_a_read_only_store_lock_an_existing_file_or_skip_a_missing_one() {
+    fn readers_of_a_read_only_store_still_exclude_the_evictor() {
         use std::{fs, os::unix::fs::PermissionsExt as _};
 
         let tmp = TempDir::new().unwrap();
         let store = Store::new(tmp.path().join("store"));
-        fs::create_dir_all(store.root()).unwrap();
-        let read_only = |mode| {
-            fs::set_permissions(store.root(), fs::Permissions::from_mode(mode)).unwrap();
-        };
+        fs::create_dir_all(store.root().join("v1/entries")).unwrap();
+        fs::set_permissions(store.root(), fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = store.read_guard();
+        let busy = store.try_evict_guard();
+        fs::set_permissions(store.root(), fs::Permissions::from_mode(0o755)).unwrap();
 
-        // A store from before the lock existed, now read-only: the reader proceeds unguarded.
-        read_only(0o555);
-        let unguarded = store.read_guard().unwrap();
-        let root_can_write = fs::write(store.root().join("probe"), b"").is_ok();
-        read_only(0o755);
-        if root_can_write {
-            // Running as root ignores the mode bits, so the reader could create the lock.
-            return;
-        }
-        assert!(!unguarded.is_locked());
-        drop(unguarded);
-
-        // A lock file this reader cannot write (another user's store) is locked read-only and
-        // still excludes the evictor.
-        drop(store.try_evict_guard().unwrap());
-        let lock_mode = |mode| {
-            fs::set_permissions(store.lock_path(), fs::Permissions::from_mode(mode)).unwrap();
-        };
-        lock_mode(0o444);
-        read_only(0o555);
-        let guard = store.read_guard().unwrap();
-        assert!(guard.is_locked());
-        read_only(0o755);
-        lock_mode(0o644);
-        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
+        assert!(guard.unwrap().is_locked());
+        assert!(matches!(busy.unwrap(), EvictLock::Busy));
+        assert_eq!(
+            fs::read_dir(store.root()).unwrap().count(),
+            1,
+            "no lock file"
+        );
     }
 }

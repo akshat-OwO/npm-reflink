@@ -341,10 +341,10 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     worker.finish();
 }
 
-/// A pre-populated store from before the Store Lock, now read-only, still serves hits.
+/// A pre-populated store the worker can only read still serves hits under the Store Lock.
 #[cfg(unix)]
 #[test]
-fn worker_serves_a_read_only_store_without_a_lock_file() {
+fn worker_serves_a_read_only_store() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -356,7 +356,6 @@ fn worker_serves_a_read_only_store_without_a_lock_file() {
     let resp = worker.call(&json!({"id": 1, "op": "ingest", "integrity": integrity.to_sri(), "src": tmp.path().join("unused")}));
     assert_eq!(resp["ok"], true, "{resp}");
     worker.finish();
-    let _ = fs::remove_file(store.join("store.lock"));
 
     let set_mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o555);

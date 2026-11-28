@@ -33,7 +33,7 @@ An immutable unpacked package directory inside the Package Store, uniquely ident
 _Avoid_: cached package, store folder, package blob
 
 **Store Lock**:
-The advisory lock on `<store>/store.lock` that readers of Store Entries hold shared and `npm-reflink gc` takes exclusively without waiting, so garbage collection never deletes an entry an install is reading and reports the store as busy instead.
+The advisory lock on the Package Store root directory (`<store>/store.lock` on Windows) that readers of Store Entries hold shared and `npm-reflink gc` takes exclusively without waiting, so garbage collection never deletes an entry an install is reading and reports the store as busy instead.
 _Avoid_: gc lock, store mutex
 
 **Hidden Lockfile**:
