@@ -11,13 +11,15 @@
 //! crashes. On filesystems without advisory locks, readers proceed unguarded and collection
 //! reports [`EvictLock::Unsupported`] so it never deletes without the lock.
 //!
-//! Readers never need write access: they lock an existing `store.lock` opened read-only when it
-//! cannot be opened for writing. A reader of a store without `store.lock` that it cannot create
-//! (a read-only root, or a store from before the lock existed) proceeds unguarded; `gc` needs the
-//! same file and creates it on its next run.
+//! Readers create the store root and `store.lock` when they can, so even the first install into a
+//! new store is guarded. They never need write access, though: an existing `store.lock` that
+//! cannot be opened for writing is locked read-only. Only a reader that can neither create nor
+//! open the lock file (a store root it cannot write, from before the lock existed) proceeds
+//! unguarded. `gc` must create that same file before it evicts anything, so it cannot evict there
+//! either until a user who can write the root runs it; readers started after that lock the file.
 
 use std::{
-    fs::{File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
 };
@@ -67,16 +69,22 @@ impl Store {
         self.root().join(STORE_LOCK_FILE)
     }
 
-    /// Takes the shared store lock. Blocks only while garbage collection holds the exclusive
-    /// lock, which it does just long enough to scan the store and rename expired entries out of
-    /// the way. Never creates the store root and never requires a writable store: see the module
-    /// docs for when the guard is unlocked.
+    /// Takes the shared store lock, creating the store root when it can. Blocks only while
+    /// garbage collection holds the exclusive lock, which it does just long enough to scan the
+    /// store and rename expired entries out of the way. Never requires a writable store: see the
+    /// module docs for when the guard is unlocked.
     pub fn read_guard(&self) -> Result<StoreReadGuard, StoreError> {
         let path = self.lock_path();
         let lock_err = |source| StoreError::Lock {
             path: path.clone(),
             source,
         };
+        if let Err(err) = fs::create_dir_all(self.root()) {
+            if is_unwritable(&err) {
+                return Ok(StoreReadGuard { file: None });
+            }
+            return Err(lock_err(err));
+        }
         let file = match open_lock_file(&path) {
             Ok(file) => file,
             Err(err) if is_unwritable(&err) => match File::open(&path) {
@@ -160,7 +168,6 @@ mod tests {
             store.try_evict_guard().unwrap(),
             EvictLock::NoStore
         ));
-        std::fs::create_dir_all(store.root()).unwrap();
 
         let first = store.read_guard().unwrap();
         let second = store.read_guard().unwrap();
@@ -179,11 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn readers_never_create_the_root_and_skip_a_missing_lock() {
+    fn the_first_reader_of_a_new_store_creates_and_locks_it() {
         let tmp = TempDir::new().unwrap();
-        let store = Store::new(tmp.path().join("store"));
-        assert!(!store.read_guard().unwrap().is_locked());
-        assert!(!store.root().exists());
+        let store = Store::new(tmp.path().join("new/store"));
+        let guard = store.read_guard().unwrap();
+        assert!(guard.is_locked());
+        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
     }
 
     #[cfg(unix)]

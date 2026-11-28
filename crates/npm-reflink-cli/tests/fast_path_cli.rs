@@ -2165,6 +2165,8 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     let project = TempDir::new().unwrap();
     let scratch = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
+    // The first install into a store that does not exist yet must hold the lock too.
+    let store_root = store_dir.path().join("new-store");
     let cache_dir = TempDir::new().unwrap();
     let fake_install = TempDir::new().unwrap();
 
@@ -2218,14 +2220,14 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
         }),
-        store_dir: Some(store_dir.path().to_path_buf()),
+        store_dir: Some(store_root.clone()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
     };
     let materializer = GcDuringMaterialize {
         inner: Materializer::new(),
-        store: Store::new(store_dir.path()),
+        store: Store::new(&store_root),
         gc_attempts: AtomicUsize::new(0),
     };
 
@@ -2240,12 +2242,12 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     // The Extract Hook holds the same lock while it materializes.
     let extract = npm_reflink_core::extract::ExtractService::new(
         npm_reflink_core::cacache::CacacheBridge::new(
-            Store::new(store_dir.path()),
+            Store::new(&store_root),
             cache_dir.path().join("_cacache"),
         ),
         GcDuringMaterialize {
             inner: Materializer::new(),
-            store: Store::new(store_dir.path()),
+            store: Store::new(&store_root),
             gc_attempts: AtomicUsize::new(0),
         },
     );
