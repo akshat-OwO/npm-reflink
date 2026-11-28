@@ -1,0 +1,734 @@
+//! Fast-Path Install engine (`npm-reflink fast-path`).
+//!
+//! Turns an eligible [`Plan`] into a complete hoisted `node_modules` tree (including workspace
+//! symlinks, workspace nested `node_modules`, `.bin` symlinks, and `node_modules/.package-lock.json`)
+//! via parallel Materialization and atomic directory swap.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{
+    bin_links::{BinLinksError, materialize_bin_links, relative_posix_path, resolve_in_staged},
+    cacache::{CacacheBridge, CacacheError},
+    eligibility::{
+        Eligibility, InstallCommand, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform,
+        evaluate_dir_with_context, node_modules_depth,
+    },
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_NAME, HiddenLockfileError, format_hidden_lockfile, is_tree_up_to_date,
+    },
+    store::{Integrity, Store, StoreError},
+};
+
+/// Environment variable that enables per-phase timing diagnostics on `stderr`.
+pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
+
+/// Reason string returned when one or more planned package integrities are absent from both the
+/// Package Store and npm's `_cacache`.
+pub const CACHE_MISS_REASON: &str = "cache-miss";
+
+/// Filesystem operations required by the Fast-Path Install engine, implemented by
+/// `npm-reflink-fs::Materializer` (with APFS `clonefile`, Linux `FICLONE`, hardlinks, atomic
+/// `RENAME_SWAP`/`RENAME_EXCHANGE`, and stale sibling cleanup).
+pub trait PackageMaterializer: Send + Sync {
+    /// Materializes an immutable Store Entry directory `src` into the non-existent path `dst`.
+    /// When `mutable` is `true` (`hasInstallScript`), never hardlinks.
+    fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()>;
+
+    /// Creates a unique sibling staging directory beside `target` (e.g.
+    /// `node_modules.npm-reflink-tmp-<pid>`).
+    fn create_staging(&self, target: &Path) -> io::Result<PathBuf>;
+
+    /// Atomically swaps `staging` into `target` and removes any displaced previous `target`.
+    ///
+    /// When `preserve_dot_entries` is `true` (`npm install`), direct user dot-entries in an
+    /// existing `target` (such as `.cache` or `.vite`, excluding `.bin`, `.package-lock.json`,
+    /// `.store`, and `.npm-reflink-*`) are preserved across the swap, and `touch_after_preserve`
+    /// (if `Some`) has its mtime updated afterward.
+    fn commit_staging(
+        &self,
+        staging: &Path,
+        target: &Path,
+        preserve_dot_entries: bool,
+        touch_after_preserve: Option<&str>,
+    ) -> io::Result<()>;
+
+    /// Removes an uncommitted staging directory created by [`Self::create_staging`].
+    fn abort_staging(&self, staging: &Path) -> io::Result<()>;
+
+    /// Removes an obsolete `target` `node_modules` directory (or clears its non-dot entries when
+    /// `preserve_dot_entries` is `true` and user dot-entries are present).
+    fn remove_target_tree(&self, target: &Path, preserve_dot_entries: bool) -> io::Result<()>;
+
+    /// Best-effort cleanup of leftover `.npm-reflink-tmp-*` / `.npm-reflink-old-*` siblings beside
+    /// `target` whose owning PID is no longer alive.
+    fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize>;
+}
+
+/// Errors returned for internal Fast-Path failures (which exit non-zero so `hook.cjs` degrades to
+/// vanilla `npm`).
+///
+/// Eligibility rejections and `_cacache` misses are normal decisions returned as
+/// `Ok(FastPathResult { status: FastPathStatus::Fallback, .. })`, not errors.
+#[derive(Debug, Error)]
+pub enum FastPathError {
+    /// Failed to resolve or operate on the Package Store.
+    #[error("Package Store error: {0}")]
+    Store(#[from] Box<StoreError>),
+
+    /// Failed to resolve or unpack from npm's `_cacache`.
+    #[error("Cacache Bridge error: {0}")]
+    Cacache(#[from] Box<CacacheError>),
+
+    /// Failed while generating the Hidden Lockfile.
+    #[error("Hidden Lockfile error: {0}")]
+    HiddenLockfile(#[from] HiddenLockfileError),
+
+    /// Failed while creating or fixing `.bin` links.
+    #[error("bin-links error: {0}")]
+    BinLinks(#[from] BinLinksError),
+
+    /// A Store Entry disappeared after [`CacacheBridge::ensure_all`] reported it present.
+    #[error("missing Store Entry for `{integrity}` at `{path}`")]
+    MissingStoreEntry { integrity: String, path: PathBuf },
+
+    /// Failed to materialize a package directory from the Package Store.
+    #[error("failed to materialize `{package}` from `{src}` to `{dst}`: {source}")]
+    Materialize {
+        package: String,
+        src: PathBuf,
+        dst: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// A filesystem operation failed during staging, symlinking, hidden lockfile writing, or swap.
+    #[error("Fast-Path filesystem operation `{operation}` failed on `{path}`: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<StoreError> for FastPathError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(Box::new(err))
+    }
+}
+
+impl From<CacacheError> for FastPathError {
+    fn from(err: CacacheError) -> Self {
+        Self::Cacache(Box::new(err))
+    }
+}
+
+/// Decision outcome printed by `npm-reflink fast-path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastPathStatus {
+    /// Materialized `node_modules`, linked `.bin`, wrote Hidden Lockfile, and swapped atomically.
+    Done,
+    /// `install` confirmed the existing `node_modules` tree already matches `package-lock.json`.
+    Noop,
+    /// Project, flags, config, runtime, or cache state requires falling back to vanilla `npm`.
+    Fallback,
+}
+
+/// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastPathResult {
+    pub status: FastPathStatus,
+    pub reason: Option<String>,
+    pub added: usize,
+    pub elapsed_ms: u64,
+    pub scripts: Vec<String>,
+}
+
+impl FastPathResult {
+    fn done(added: usize, elapsed: Duration, scripts: Vec<String>) -> Self {
+        Self {
+            status: FastPathStatus::Done,
+            reason: None,
+            added,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts,
+        }
+    }
+
+    fn noop(elapsed: Duration) -> Self {
+        Self {
+            status: FastPathStatus::Noop,
+            reason: None,
+            added: 0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts: Vec::new(),
+        }
+    }
+
+    fn fallback(reason: impl Into<String>, elapsed: Duration) -> Self {
+        Self {
+            status: FastPathStatus::Fallback,
+            reason: Some(reason.into()),
+            added: 0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts: Vec::new(),
+        }
+    }
+}
+
+/// Input options for [`run_fast_path`].
+#[derive(Debug, Clone)]
+pub struct FastPathOptions {
+    /// Project root directory containing `package.json` and `package-lock.json`.
+    pub cwd: PathBuf,
+    /// Active npm major version (optional; reserved for Script Policy in issue #10).
+    pub npm_major: Option<u32>,
+    /// Explicit npm install command (`ci` or `install`). When `None`, split from `npm_argv`.
+    pub command: Option<String>,
+    /// Raw npm CLI arguments (excluding the command when `command` is `Some`).
+    pub npm_argv: Vec<String>,
+    /// Target host runtime platform (`os`, `cpu`, `libc`).
+    pub platform: Platform,
+    /// Process environment snapshot used for npm config loading and cache resolution.
+    pub env: BTreeMap<String, String>,
+    /// User home directory used for npm config and default store/cache resolution.
+    pub home: Option<PathBuf>,
+    /// Active Node.js and npm installation paths; `None` yields `fallback`.
+    pub runtime: Option<NpmRuntime>,
+    /// Explicit Package Store root override (defaults to `$NPM_REFLINK_DIR` or `~/.npm-reflink`).
+    pub store_dir: Option<PathBuf>,
+    /// Explicit `_cacache` directory override (defaults to npm's configured `cache` + `_cacache`).
+    pub cacache_dir: Option<PathBuf>,
+    /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
+    pub debug: bool,
+}
+
+/// Per-phase timings emitted under `NPM_REFLINK_DEBUG=1`.
+#[derive(Debug, Default, Clone, Copy)]
+struct PhaseTimings {
+    plan: Duration,
+    noop_check: Duration,
+    cacache: Duration,
+    materialize: Duration,
+    bin_links: Duration,
+    hidden_lockfile: Duration,
+    swap: Duration,
+    touch: Duration,
+}
+
+impl PhaseTimings {
+    fn emit_debug(&self, status: FastPathStatus, reason: Option<&str>, total: Duration) {
+        let status_str = match status {
+            FastPathStatus::Done => "done",
+            FastPathStatus::Noop => "noop",
+            FastPathStatus::Fallback => "fallback",
+        };
+        let reason_part = reason.map_or_else(String::new, |r| format!(" reason={r:?}"));
+        eprintln!(
+            "[npm-reflink] fast-path status={status_str}{reason_part} plan={:.2}ms noop_check={:.2}ms cacache={:.2}ms materialize={:.2}ms bin_links={:.2}ms hidden_lockfile={:.2}ms swap={:.2}ms touch={:.2}ms total={:.2}ms",
+            ms(self.plan),
+            ms(self.noop_check),
+            ms(self.cacache),
+            ms(self.materialize),
+            ms(self.bin_links),
+            ms(self.hidden_lockfile),
+            ms(self.swap),
+            ms(self.touch),
+            ms(total),
+        );
+    }
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// Returns `true` when `NPM_REFLINK_DEBUG` is enabled in `env`.
+pub fn is_debug_enabled_in(env: &BTreeMap<String, String>) -> bool {
+    env.get(DEBUG_ENV)
+        .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Executes the complete Fast-Path Install pipeline using `materializer`.
+pub fn run_fast_path(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+) -> Result<FastPathResult, FastPathError> {
+    let total_start = Instant::now();
+    let mut timings = PhaseTimings::default();
+
+    // 1. Evaluate eligibility and load lockfile + manifests + npm config once.
+    let t_plan = Instant::now();
+    let evaluated = evaluate_dir_with_context(
+        &opts.cwd,
+        opts.command.as_deref(),
+        &opts.npm_argv,
+        opts.platform.clone(),
+        &opts.env,
+        opts.home.as_deref(),
+        opts.runtime.as_ref(),
+    );
+    timings.plan = t_plan.elapsed();
+
+    let plan = match evaluated.decision {
+        Eligibility::Eligible(plan) => plan,
+        Eligibility::Ineligible(reason) => {
+            let reason_str = reason.to_string();
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
+            }
+            return Ok(FastPathResult::fallback(reason_str, elapsed));
+        }
+    };
+
+    let config = evaluated.config.ok_or_else(|| FastPathError::Io {
+        operation: "load_config",
+        path: opts.cwd.clone(),
+        source: io::Error::other("missing loaded npm config for eligible plan"),
+    })?;
+    let lockfile_raw = evaluated.lockfile_raw.ok_or_else(|| FastPathError::Io {
+        operation: "read_lockfile",
+        path: opts.cwd.join("package-lock.json"),
+        source: io::Error::other("missing loaded lockfile raw JSON for eligible plan"),
+    })?;
+    let manifests = evaluated.manifests.ok_or_else(|| FastPathError::Io {
+        operation: "read_manifests",
+        path: opts.cwd.join("package.json"),
+        source: io::Error::other("missing loaded manifests for eligible plan"),
+    })?;
+
+    // 2. `install` only: fast no-op check against `node_modules/.package-lock.json` before touching
+    //    the Package Store or `_cacache` (matches vanilla `npm install` behavior and stays < 5 ms).
+    if plan.command == InstallCommand::Install {
+        let t_noop = Instant::now();
+        let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
+        timings.noop_check = t_noop.elapsed();
+        if up_to_date {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Noop, None, elapsed);
+            }
+            return Ok(FastPathResult::noop(elapsed));
+        }
+    }
+
+    // 3. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
+    let t_cacache = Instant::now();
+    let integrities = collect_unique_integrities(&plan)?;
+    let store = open_store(opts)?;
+    if !integrities.is_empty() {
+        let bridge = open_cacache_bridge(store.clone(), opts, &config)?;
+        let report = bridge.ensure_all(&integrities)?;
+        timings.cacache = t_cacache.elapsed();
+        if !report.is_complete() {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(CACHE_MISS_REASON), elapsed);
+            }
+            return Ok(FastPathResult::fallback(CACHE_MISS_REASON, elapsed));
+        }
+    } else {
+        timings.cacache = t_cacache.elapsed();
+    }
+
+    let preserve_dots = plan.command == InstallCommand::Install;
+
+    // Handle 0-node projects cleanly (wipe stale `node_modules` without creating an empty tree).
+    if plan.nodes.is_empty() {
+        let t_swap = Instant::now();
+        let root_nm = opts.cwd.join("node_modules");
+        materializer
+            .remove_target_tree(&root_nm, preserve_dots)
+            .map_err(|source| FastPathError::Io {
+                operation: "remove_target_tree",
+                path: root_nm.clone(),
+                source,
+            })?;
+        let _ = materializer.sweep_stale_siblings(&root_nm);
+        for ws_rel in manifests.workspaces.keys() {
+            let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
+            materializer
+                .remove_target_tree(&ws_nm, preserve_dots)
+                .map_err(|source| FastPathError::Io {
+                    operation: "remove_target_tree",
+                    path: ws_nm.clone(),
+                    source,
+                })?;
+            let _ = materializer.sweep_stale_siblings(&ws_nm);
+        }
+        timings.swap = t_swap.elapsed();
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(FastPathStatus::Done, None, elapsed);
+        }
+        return Ok(FastPathResult::done(0, elapsed, Vec::new()));
+    }
+
+    // 4. Create sibling staging directories for root `node_modules` and any workspace that has
+    //    nested `node_modules` entries.
+    let mut staging_guard = StagingGuard::new(materializer);
+    let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    let required_nm_roots = collect_top_nm_roots(&plan);
+    for nm_rel in &required_nm_roots {
+        let target_nm = opts.cwd.join(nm_rel);
+        let staged =
+            materializer
+                .create_staging(&target_nm)
+                .map_err(|source| FastPathError::Io {
+                    operation: "create_staging",
+                    path: target_nm,
+                    source,
+                })?;
+        staging_guard.track(nm_rel.clone(), staged.clone());
+        staged_nm_roots.insert(nm_rel.clone(), staged);
+    }
+
+    // 5. Materialize packages in parallel, depth-by-depth so parent packages always exist before
+    //    nested `node_modules` are created inside them (required by macOS APFS `clonefile`).
+    let t_mat = Instant::now();
+    materialize_plan_nodes(&opts.cwd, &plan, &store, &staged_nm_roots, materializer)?;
+    timings.materialize = t_mat.elapsed();
+
+    // 6. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
+    let t_bins = Instant::now();
+    materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots)?;
+    timings.bin_links = t_bins.elapsed();
+
+    // 7. Swap workspace nested `node_modules` BEFORE writing root `node_modules/.package-lock.json`
+    //    so every workspace directory's mtime is <= the Hidden Lockfile's mtime
+    //    (`workspaces/arborist/lib/shrinkwrap.js#L165-L167`).
+    let t_swap_ws = Instant::now();
+    for ws_rel in manifests.workspaces.keys() {
+        let ws_nm_rel = format!("{ws_rel}/node_modules");
+        let ws_nm_abs = opts.cwd.join(&ws_nm_rel);
+        if let Some(staged_ws) = staging_guard.take(&ws_nm_rel) {
+            materializer
+                .commit_staging(&staged_ws, &ws_nm_abs, preserve_dots, None)
+                .map_err(|source| FastPathError::Io {
+                    operation: "commit_staging",
+                    path: ws_nm_abs.clone(),
+                    source,
+                })?;
+        } else {
+            materializer
+                .remove_target_tree(&ws_nm_abs, preserve_dots)
+                .map_err(|source| FastPathError::Io {
+                    operation: "remove_target_tree",
+                    path: ws_nm_abs.clone(),
+                    source,
+                })?;
+        }
+        let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
+    }
+    timings.swap += t_swap_ws.elapsed();
+
+    // 8. Write Hidden Lockfile inside staged root `node_modules` AFTER all package/bin/workspace
+    //    writes so its mtime is >= every directory mtime in the tree.
+    let t_hidden = Instant::now();
+    let hidden_json = format_hidden_lockfile(&lockfile_raw, &plan, &manifests)?;
+    if let Some(staged_root_nm) = staged_nm_roots.get("node_modules") {
+        let hidden_path = staged_root_nm.join(HIDDEN_LOCKFILE_NAME);
+        write_hidden_lockfile(&hidden_path, &hidden_json)?;
+    }
+    timings.hidden_lockfile = t_hidden.elapsed();
+
+    // 9. Atomically swap root `node_modules` into place and sweep any dead-PID leftovers.
+    let t_swap_root = Instant::now();
+    let root_nm_abs = opts.cwd.join("node_modules");
+    if let Some(staged_root) = staging_guard.take("node_modules") {
+        materializer
+            .commit_staging(
+                &staged_root,
+                &root_nm_abs,
+                preserve_dots,
+                Some(HIDDEN_LOCKFILE_NAME),
+            )
+            .map_err(|source| FastPathError::Io {
+                operation: "commit_staging",
+                path: root_nm_abs.clone(),
+                source,
+            })?;
+    }
+    let _ = materializer.sweep_stale_siblings(&root_nm_abs);
+    timings.swap += t_swap_root.elapsed();
+
+    // 10. Touch Store Entries for LRU garbage collection.
+    let t_touch = Instant::now();
+    integrities
+        .par_iter()
+        .try_for_each(|integrity| -> Result<(), FastPathError> {
+            if let Some(entry) = store.lookup(integrity) {
+                store.touch(&entry)?;
+            }
+            Ok(())
+        })?;
+    timings.touch = t_touch.elapsed();
+
+    // 11. Collect ordered dependency lifecycle scripts (depth-first, path-ordered; empty when
+    //     `--ignore-scripts` is active).
+    let scripts: Vec<String> = if plan.ignore_scripts {
+        Vec::new()
+    } else {
+        plan.nodes
+            .iter()
+            .filter(|n| n.mutable)
+            .map(|n| n.path.clone())
+            .collect()
+    };
+
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        timings.emit_debug(FastPathStatus::Done, None, elapsed);
+    }
+
+    Ok(FastPathResult::done(plan.nodes.len(), elapsed, scripts))
+}
+
+fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, FastPathError> {
+    let mut set: BTreeSet<Integrity> = BTreeSet::new();
+    for node in &plan.nodes {
+        if let PlannedNodeKind::Package { integrity, .. } = &node.kind {
+            set.insert(Integrity::parse(integrity)?);
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn open_store(opts: &FastPathOptions) -> Result<Store, FastPathError> {
+    if let Some(dir) = &opts.store_dir {
+        return Ok(Store::new(dir));
+    }
+    if let Some(env_dir) = opts
+        .env
+        .get(crate::store::STORE_DIR_ENV)
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(Store::new(env_dir));
+    }
+    if let Some(home) = &opts.home {
+        return Ok(Store::new(home.join(crate::store::DEFAULT_STORE_DIR_NAME)));
+    }
+    Ok(Store::open_default()?)
+}
+
+fn open_cacache_bridge(
+    store: Store,
+    opts: &FastPathOptions,
+    config: &crate::eligibility::NpmConfig,
+) -> Result<CacacheBridge, FastPathError> {
+    if let Some(cacache_dir) = &opts.cacache_dir {
+        return Ok(CacacheBridge::new(store, cacache_dir));
+    }
+    if let Some(cache_root) = config.cache_dir(&opts.cwd, opts.home.as_deref()) {
+        return Ok(CacacheBridge::from_npm_cache(store, cache_root));
+    }
+    if let Some(home) = &opts.home {
+        return Ok(CacacheBridge::from_npm_cache(
+            store,
+            home.join(crate::cacache::DEFAULT_NPM_CACHE_DIR_NAME),
+        ));
+    }
+    Ok(CacacheBridge::open_default(store)?)
+}
+
+/// Identifies the top-level `node_modules` roots that will be populated (`"node_modules"` plus any
+/// `"<ws>/node_modules"` that contains planned nested dependencies).
+fn collect_top_nm_roots(plan: &Plan) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    roots.insert("node_modules".to_owned());
+    for node in &plan.nodes {
+        if let Some(idx) = node.path.find("/node_modules/") {
+            let prefix = &node.path[..idx];
+            if !prefix.starts_with("node_modules") && !prefix.contains("/node_modules/") {
+                roots.insert(format!("{prefix}/node_modules"));
+            }
+        }
+    }
+    roots
+}
+
+fn materialize_plan_nodes(
+    cwd: &Path,
+    plan: &Plan,
+    store: &Store,
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    materializer: &dyn PackageMaterializer,
+) -> Result<(), FastPathError> {
+    let mut by_depth: BTreeMap<usize, Vec<&PlannedNode>> = BTreeMap::new();
+    for node in &plan.nodes {
+        by_depth
+            .entry(node_modules_depth(&node.path))
+            .or_default()
+            .push(node);
+    }
+
+    for (_depth, level_nodes) in by_depth {
+        // Pre-create all parent directories (`@scope`, `<parent>/node_modules`) sequentially so
+        // parallel workers never race on `create_dir_all`.
+        let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for node in &level_nodes {
+            let dst = resolve_in_staged(cwd, staged_nm_roots, &node.path);
+            if let Some(parent) = dst.parent() {
+                parent_dirs.insert(parent.to_path_buf());
+            }
+        }
+        for parent in parent_dirs {
+            fs::create_dir_all(&parent).map_err(|source| FastPathError::Io {
+                operation: "create_dir_all",
+                path: parent.clone(),
+                source,
+            })?;
+            set_dir_mode_755(&parent)?;
+        }
+
+        // Partition packages vs links at this depth.
+        let mut pkg_tasks: Vec<(&PlannedNode, PathBuf, PathBuf)> =
+            Vec::with_capacity(level_nodes.len());
+        let mut link_tasks: Vec<(&PlannedNode, PathBuf, String)> = Vec::new();
+
+        for node in level_nodes {
+            let dst = resolve_in_staged(cwd, staged_nm_roots, &node.path);
+            match &node.kind {
+                PlannedNodeKind::Package { integrity, .. } => {
+                    let parsed = Integrity::parse(integrity)?;
+                    let entry =
+                        store
+                            .lookup(&parsed)
+                            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                                integrity: integrity.clone(),
+                                path: store.entry_path(&parsed),
+                            })?;
+                    pkg_tasks.push((node, entry.path().to_path_buf(), dst));
+                }
+                PlannedNodeKind::Link { link_target } => {
+                    let parent_posix = node.path.rsplit_once('/').map_or("", |(p, _)| p);
+                    let rel_target = relative_posix_path(parent_posix, link_target);
+                    link_tasks.push((node, dst, rel_target));
+                }
+            }
+        }
+
+        // Materialize all disjoint packages at this depth in parallel.
+        pkg_tasks
+            .par_iter()
+            .try_for_each(|(node, src, dst)| -> Result<(), FastPathError> {
+                materializer
+                    .materialize_package(src, dst, node.mutable)
+                    .map_err(|source| FastPathError::Materialize {
+                        package: node.path.clone(),
+                        src: src.clone(),
+                        dst: dst.clone(),
+                        source,
+                    })
+            })?;
+
+        // Create workspace symlinks (`link: true`) as relative symlinks (`reify.js#L806-L818`).
+        for (_node, dst, rel_target) in link_tasks {
+            create_dir_symlink(Path::new(&rel_target), &dst)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_hidden_lockfile(path: &Path, content: &str) -> Result<(), FastPathError> {
+    fs::write(path, content).map_err(|source| FastPathError::Io {
+        operation: "write",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|source| {
+            FastPathError::Io {
+                operation: "set_permissions",
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_mode_755(path: &Path) -> Result<(), FastPathError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        FastPathError::Io {
+            operation: "set_permissions",
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_755(_path: &Path) -> Result<(), FastPathError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, dst: &Path) -> Result<(), FastPathError> {
+    std::os::unix::fs::symlink(target, dst).map_err(|source| FastPathError::Io {
+        operation: "symlink",
+        path: dst.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(not(unix))]
+fn create_dir_symlink(_target: &Path, dst: &Path) -> Result<(), FastPathError> {
+    Err(FastPathError::Io {
+        operation: "symlink",
+        path: dst.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            "workspace symlinks are not supported on this platform",
+        ),
+    })
+}
+
+/// RAII guard that cleans up every uncommitted staging directory on error or unwind.
+struct StagingGuard<'a> {
+    materializer: &'a dyn PackageMaterializer,
+    active: BTreeMap<String, PathBuf>,
+}
+
+impl<'a> StagingGuard<'a> {
+    fn new(materializer: &'a dyn PackageMaterializer) -> Self {
+        Self {
+            materializer,
+            active: BTreeMap::new(),
+        }
+    }
+
+    fn track(&mut self, key: String, path: PathBuf) {
+        self.active.insert(key, path);
+    }
+
+    fn take(&mut self, key: &str) -> Option<PathBuf> {
+        self.active.remove(key)
+    }
+}
+
+impl Drop for StagingGuard<'_> {
+    fn drop(&mut self) {
+        for (_, path) in std::mem::take(&mut self.active) {
+            let _ = self.materializer.abort_staging(&path);
+        }
+    }
+}

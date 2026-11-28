@@ -7,7 +7,11 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use npm_reflink_core::eligibility::{NpmRuntime, Platform, evaluate_dir};
+use npm_reflink_core::{
+    eligibility::{NpmRuntime, Platform, evaluate_dir},
+    fast_path::{FastPathOptions, is_debug_enabled_in, run_fast_path},
+};
+use npm_reflink_fs::Materializer;
 
 /// Rust-powered global Package Store for npm.
 #[derive(Debug, Parser)]
@@ -22,10 +26,15 @@ enum Command {
     /// Evaluate Fast-Path Install eligibility and print the decision as JSON.
     #[command(hide = true)]
     Plan(PlanArgs),
+
+    /// Execute Fast-Path Install and print a single JSON decision object on stdout.
+    #[command(hide = true)]
+    FastPath(FastPathArgs),
 }
 
+/// Shared project, platform, and Node/npm runtime arguments reused by `plan` and `fast-path`.
 #[derive(Debug, Args)]
-struct PlanArgs {
+struct RuntimeArgs {
     /// Project directory containing `package.json` and `package-lock.json`.
     #[arg(long, default_value = ".")]
     cwd: PathBuf,
@@ -50,8 +59,32 @@ struct PlanArgs {
     /// package behind `npm` on `PATH`.
     #[arg(long)]
     npm_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
 
     /// Raw npm arguments passed after `--` (for example `-- ci --no-audit`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    npm_argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct FastPathArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
+    /// Active npm major version (passed by `hook.cjs`).
+    #[arg(long)]
+    npm_major: Option<u32>,
+
+    /// npm install command (`ci` or `install`). When omitted, split from `npm_argv`.
+    #[arg(long)]
+    command: Option<String>,
+
+    /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
 }
@@ -61,10 +94,18 @@ fn main() -> ExitCode {
     match cli.command {
         None => ExitCode::SUCCESS,
         Some(Command::Plan(args)) => run_plan(args),
+        Some(Command::FastPath(args)) => run_fast_path_cmd(args),
     }
 }
 
-fn run_plan(args: PlanArgs) -> ExitCode {
+struct ResolvedEnv {
+    platform: Platform,
+    env: BTreeMap<String, String>,
+    home: Option<PathBuf>,
+    runtime: Option<NpmRuntime>,
+}
+
+fn resolve_runtime_env(args: RuntimeArgs) -> (PathBuf, ResolvedEnv) {
     let detected = Platform::detect_best_effort();
     let os = args.os.unwrap_or(detected.os);
     let cpu = args.cpu.unwrap_or(detected.cpu);
@@ -89,13 +130,27 @@ fn run_plan(args: PlanArgs) -> ExitCode {
                 node_exec_path,
                 npm_dir,
             });
+
+    (
+        args.cwd,
+        ResolvedEnv {
+            platform,
+            env,
+            home,
+            runtime,
+        },
+    )
+}
+
+fn run_plan(args: PlanArgs) -> ExitCode {
+    let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let decision = evaluate_dir(
-        &args.cwd,
+        &cwd,
         &args.npm_argv,
-        platform,
-        &env,
-        home.as_deref(),
-        runtime.as_ref(),
+        resolved.platform,
+        &resolved.env,
+        resolved.home.as_deref(),
+        resolved.runtime.as_ref(),
     );
 
     match serde_json::to_string_pretty(&decision) {
@@ -105,6 +160,42 @@ fn run_plan(args: PlanArgs) -> ExitCode {
         }
         Err(err) => {
             eprintln!("failed to serialize plan decision: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
+    let (cwd, resolved) = resolve_runtime_env(args.runtime);
+    let debug = is_debug_enabled_in(&resolved.env);
+    let opts = FastPathOptions {
+        cwd,
+        npm_major: args.npm_major,
+        command: args.command,
+        npm_argv: args.npm_argv,
+        platform: resolved.platform,
+        env: resolved.env,
+        home: resolved.home,
+        runtime: resolved.runtime,
+        store_dir: None,
+        cacache_dir: None,
+        debug,
+    };
+
+    let materializer = Materializer::new();
+    match run_fast_path(&opts, &materializer) {
+        Ok(result) => match serde_json::to_string(&result) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("failed to serialize fast-path result: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("npm-reflink fast-path internal error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -187,10 +278,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_subcommand_is_hidden() {
+    fn plan_and_fast_path_subcommands_are_hidden() {
         let cmd = Cli::command();
         let plan = cmd.find_subcommand("plan").unwrap();
         assert!(plan.is_hide_set());
+        let fast_path = cmd.find_subcommand("fast-path").unwrap();
+        assert!(fast_path.is_hide_set());
     }
 
     #[test]
@@ -216,10 +309,54 @@ mod tests {
         let Some(Command::Plan(args)) = parsed.command else {
             panic!("expected plan subcommand");
         };
-        assert_eq!(args.cwd.to_str(), Some("/tmp/project"));
-        assert_eq!(args.os.as_deref(), Some("linux"));
-        assert_eq!(args.cpu.as_deref(), Some("x64"));
-        assert_eq!(args.libc.as_deref(), Some("glibc"));
+        assert_eq!(args.runtime.cwd.to_str(), Some("/tmp/project"));
+        assert_eq!(args.runtime.os.as_deref(), Some("linux"));
+        assert_eq!(args.runtime.cpu.as_deref(), Some("x64"));
+        assert_eq!(args.runtime.libc.as_deref(), Some("glibc"));
         assert_eq!(args.npm_argv, vec!["ci", "--omit=dev", "--no-audit"]);
+    }
+
+    #[test]
+    fn fast_path_subcommand_parses_all_runtime_and_command_args() {
+        let parsed = Cli::try_parse_from([
+            "npm-reflink",
+            "fast-path",
+            "--cwd",
+            "/tmp/project",
+            "--npm-major",
+            "11",
+            "--command",
+            "ci",
+            "--os",
+            "darwin",
+            "--cpu",
+            "arm64",
+            "--node",
+            "/usr/local/bin/node",
+            "--npm-dir",
+            "/usr/local/lib/node_modules/npm",
+            "--",
+            "--no-audit",
+            "--ignore-scripts",
+        ])
+        .unwrap();
+
+        let Some(Command::FastPath(args)) = parsed.command else {
+            panic!("expected fast-path subcommand");
+        };
+        assert_eq!(args.runtime.cwd.to_str(), Some("/tmp/project"));
+        assert_eq!(args.npm_major, Some(11));
+        assert_eq!(args.command.as_deref(), Some("ci"));
+        assert_eq!(args.runtime.os.as_deref(), Some("darwin"));
+        assert_eq!(args.runtime.cpu.as_deref(), Some("arm64"));
+        assert_eq!(
+            args.runtime.node.as_deref(),
+            Some(std::path::Path::new("/usr/local/bin/node"))
+        );
+        assert_eq!(
+            args.runtime.npm_dir.as_deref(),
+            Some(std::path::Path::new("/usr/local/lib/node_modules/npm"))
+        );
+        assert_eq!(args.npm_argv, vec!["--no-audit", "--ignore-scripts"]);
     }
 }

@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod swap;
 mod sys;
 mod validate;
 
@@ -24,7 +25,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use npm_reflink_core::store::{Store, StoreError, TreeCopier};
+use npm_reflink_core::{
+    fast_path::PackageMaterializer,
+    store::{Store, StoreError, TreeCopier},
+};
 use thiserror::Error;
 
 use crate::validate::{
@@ -953,6 +957,42 @@ impl TreeCopier for Materializer {
         self.materialize(src, dst, Mode::Mutable)
             .map(|_| ())
             .map_err(FsError::into_io_error)
+    }
+}
+
+impl PackageMaterializer for Materializer {
+    fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+        let mode = if mutable { Mode::Mutable } else { Mode::Shared };
+        self.materialize(src, dst, mode)
+            .map(|_| ())
+            .map_err(FsError::into_io_error)
+    }
+
+    fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+        swap::create_staging(target).map_err(FsError::into_io_error)
+    }
+
+    fn commit_staging(
+        &self,
+        staging: &Path,
+        target: &Path,
+        preserve_dot_entries: bool,
+        touch_after_preserve: Option<&str>,
+    ) -> io::Result<()> {
+        swap::commit_staging(staging, target, preserve_dot_entries, touch_after_preserve)
+            .map_err(FsError::into_io_error)
+    }
+
+    fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+        swap::abort_staging(staging).map_err(FsError::into_io_error)
+    }
+
+    fn remove_target_tree(&self, target: &Path, preserve_dot_entries: bool) -> io::Result<()> {
+        swap::remove_target_tree(target, preserve_dot_entries).map_err(FsError::into_io_error)
+    }
+
+    fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+        swap::sweep_stale_siblings(target)
     }
 }
 
