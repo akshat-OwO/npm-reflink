@@ -298,18 +298,16 @@ function loadNpmLifecycleApi(path, npmDir) {
     const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
 
-    // 6. Root lifecycle scripts run through npm's private lifecycle API after the Fast-Path. Check
-    //    it exists before the Fast-Path mutates `node_modules`, so older npm releases fall back.
+    // 6. Root lifecycle scripts run through npm's private lifecycle API after the Fast-Path. When
+    //    npm lacks it, ask Rust to fall back before mutating `node_modules` unless the effective
+    //    config ignores scripts (Rust resolves `ignore-scripts` from CLI, env and `.npmrc`).
     const lifecycleEvents =
       npmMajor !== null && npmMajor >= 12
         ? POST_REIFY_ROOT_LIFECYCLE_EVENTS
         : ROOT_LIFECYCLE_EVENTS;
-    if (
-      hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents) &&
-      !hasNpmLifecycleApi(fs, path, npmDir)
-    ) {
-      debugLog('fallback: npm lifecycle API unavailable for root scripts');
-      return;
+    const lifecycleApiAvailable = hasNpmLifecycleApi(fs, path, npmDir);
+    if (!lifecycleApiAvailable) {
+      debugLog('npm lifecycle API unavailable; root scripts require fallback');
     }
 
     // 7. Dispatch to `npm-reflink fast-path`.
@@ -331,6 +329,9 @@ function loadNpmLifecycleApi(path, npmDir) {
       npmDir,
       '--fallback-on-dep-scripts',
     ];
+    if (!lifecycleApiAvailable) {
+      fpArgs.push('--fallback-on-root-scripts');
+    }
     if (npmMajor !== null) {
       fpArgs.push('--npm-major', String(npmMajor));
     }

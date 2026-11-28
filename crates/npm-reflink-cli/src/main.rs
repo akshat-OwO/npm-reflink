@@ -105,6 +105,11 @@ struct FastPathArgs {
     #[arg(long)]
     fallback_on_dep_scripts: bool,
 
+    /// Fall back before touching `node_modules` if the root manifest has an install lifecycle
+    /// script and scripts are enabled (the caller cannot run root scripts).
+    #[arg(long)]
+    fallback_on_root_scripts: bool,
+
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -226,6 +231,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         store_dir: None,
         cacache_dir: None,
         fallback_on_dep_scripts: args.fallback_on_dep_scripts,
+        fallback_on_root_scripts: args.fallback_on_root_scripts,
         debug,
     };
 

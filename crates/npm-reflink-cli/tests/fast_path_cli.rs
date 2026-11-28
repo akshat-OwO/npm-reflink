@@ -1308,6 +1308,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_dep_scripts: false,
+        fallback_on_root_scripts: false,
         debug: false,
     };
 
@@ -1636,6 +1637,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_dep_scripts: false,
+        fallback_on_root_scripts: false,
         debug: false,
     };
 
@@ -1998,6 +2000,7 @@ fn install_revalidates_tree_published_while_staging() {
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_dep_scripts: false,
+        fallback_on_root_scripts: false,
         debug: false,
     };
 
@@ -2155,6 +2158,7 @@ fn bench_typescript_fast_path() {
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_dep_scripts: false,
+        fallback_on_root_scripts: false,
         debug: false,
     };
     let materializer = Materializer::new();

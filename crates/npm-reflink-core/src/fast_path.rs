@@ -59,6 +59,11 @@ pub const WORKSPACE_INSTALL_SCRIPT_REASON: &str = "workspace-install-script";
 /// reify so Fast-Path hands off to vanilla `npm` without mutating `node_modules`.
 pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
 
+/// Reason string returned when `--fallback-on-root-scripts` is set (the caller cannot run root
+/// lifecycle scripts, for example because npm lacks the private lifecycle API `hook.cjs` loads)
+/// and the root manifest declares an install lifecycle script while `ignore-scripts` is false.
+pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
+
 /// Record of a single staged swap or displacement whose displaced previous tree has not yet been
 /// deleted.
 #[derive(Debug)]
@@ -295,6 +300,10 @@ pub struct FastPathOptions {
     /// Fall back before modifying `node_modules` when any planned dependency has
     /// `hasInstallScript: true` (and `ignore-scripts` is false).
     pub fallback_on_dep_scripts: bool,
+    /// Fall back before modifying `node_modules` when the root manifest declares an install
+    /// lifecycle script or `binding.gyp` (and `ignore-scripts` is false), because the caller
+    /// cannot run root lifecycle scripts after the Fast-Path.
+    pub fallback_on_root_scripts: bool,
     /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
     pub debug: bool,
 }
@@ -411,6 +420,25 @@ pub fn run_fast_path(
             );
         }
         return Ok(FastPathResult::fallback(ROOT_PREINSTALL_REASON, elapsed));
+    }
+
+    // 1a'. The caller cannot run root lifecycle scripts: fall back while scripts are enabled.
+    if opts.fallback_on_root_scripts
+        && !plan.ignore_scripts
+        && manifests.root.has_install_lifecycle_script(&opts.cwd)
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(ROOT_LIFECYCLE_SCRIPT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(
+            ROOT_LIFECYCLE_SCRIPT_REASON,
+            elapsed,
+        ));
     }
 
     // 1b. If the caller does not execute dependency or workspace lifecycle scripts yet, fall back

@@ -1864,9 +1864,9 @@ fn hook_workspace_lifecycle_scripts_fallback_and_ignore_scripts() {
 }
 
 /// On npm releases whose private lifecycle API differs (npm 10.0.0 ships
-/// `lib/utils/exit-handler.js`, not `lib/cli/exit-handler.js`), a project with root lifecycle
-/// scripts must fall back before the Fast-Path mutates `node_modules`, and vanilla npm must run the
-/// scripts. Simulated by copying the active npm and renaming `lib/cli/exit-handler.js` (npm's own
+/// `lib/utils/exit-handler.js`, not `lib/cli/exit-handler.js`), a project with enabled root
+/// lifecycle scripts must fall back before the Fast-Path mutates `node_modules`, and vanilla npm
+/// must run the scripts. With effective `ignore-scripts` the Fast-Path still runs. Simulated by copying the active npm and renaming `lib/cli/exit-handler.js` (npm's own
 /// `lib/cli/entry.js` is patched to the new name so the copy still runs).
 #[test]
 fn hook_falls_back_when_npm_lifecycle_api_is_missing() {
@@ -1925,42 +1925,61 @@ fn hook_falls_back_when_npm_lifecycle_api_is_missing() {
         }),
     );
 
-    let npm_cmd = hooked_npm_cmd(
-        proj.path(),
-        scratch.path(),
-        cache.path(),
-        store.path(),
-        &hook_path,
-        true,
-    );
-    let mut cmd = Command::new("node");
-    cmd.current_dir(proj.path());
-    for (key, val) in npm_cmd.get_envs() {
-        match val {
-            Some(val) => cmd.env(key, val),
-            None => cmd.env_remove(key),
-        };
-    }
-    let out = cmd
-        .arg(old_npm.join("bin/npm-cli.js"))
-        .args(["ci", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
+    let run_old_npm = |args: &[&str]| {
+        let npm_cmd = hooked_npm_cmd(
+            proj.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        );
+        let mut cmd = Command::new("node");
+        cmd.current_dir(proj.path());
+        for (key, val) in npm_cmd.get_envs() {
+            match val {
+                Some(val) => cmd.env(key, val),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = cmd
+            .arg(old_npm.join("bin/npm-cli.js"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "npm with a missing lifecycle API must still install:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
 
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // 1. Scripts enabled: Rust falls back before materialization and vanilla npm runs them.
+    let stderr = run_old_npm(&["ci", "--no-audit", "--no-fund"]);
     assert!(
-        out.status.success(),
-        "npm with a missing lifecycle API must still install:\nstdout: {}\nstderr: {stderr}",
-        String::from_utf8_lossy(&out.stdout)
+        stderr.contains("reason=\"root-lifecycle-script\""),
+        "expected root-lifecycle-script fallback before materialization, got: {stderr}"
     );
     assert!(
-        stderr.contains("[npm-reflink] hook fallback: npm lifecycle API unavailable"),
-        "expected lifecycle API fallback before dispatch, got: {stderr}"
-    );
-    assert!(
-        !stderr.contains("[npm-reflink] fast-path status="),
-        "Fast-Path must not run when the lifecycle API is missing: {stderr}"
+        !stderr.contains("[npm-reflink] fast-path status=done"),
+        "Fast-Path must not publish when root scripts cannot run: {stderr}"
     );
     assert_eq!(fs::read_to_string(&log).unwrap(), "postinstall:ci\n");
+    assert!(proj.path().join("node_modules/alpha-pkg").is_dir());
+
+    // 2. Effective `ignore-scripts`: no lifecycle API is needed, so the Fast-Path takes over.
+    fs::remove_dir_all(proj.path().join("node_modules")).unwrap();
+    let stderr = run_old_npm(&["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+    assert!(
+        stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected Fast-Path with --ignore-scripts, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "postinstall:ci\n",
+        "--ignore-scripts must not run root scripts"
+    );
     assert!(proj.path().join("node_modules/alpha-pkg").is_dir());
 }
