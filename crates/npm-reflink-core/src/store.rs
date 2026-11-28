@@ -261,6 +261,14 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    /// Failed to open or lock the store-wide lock file.
+    #[error("failed to lock the Package Store at `{path}`: {source}")]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// Failed to update the modification timestamp on a Store Entry.
     #[error("failed to update mtime on Store Entry `{path}` for `{integrity}`: {source}")]
     Touch {
@@ -470,7 +478,11 @@ fn home_dir_from_env() -> Option<OsString> {
     }
 }
 
-fn resolve_store_root(
+/// Resolves the Package Store root from a raw [`STORE_DIR_ENV`] value and home directory.
+///
+/// A non-empty `env_dir` wins as-is (relative values stay relative to the process's current
+/// directory); otherwise the root is `<home>/.npm-reflink`.
+pub fn resolve_store_root(
     env_dir: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, StoreError> {
@@ -896,7 +908,7 @@ fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreEr
 }
 
 /// Removes a directory tree even when directories or files inside it are marked read-only.
-fn remove_tree_force(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree_force(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),

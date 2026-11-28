@@ -341,6 +341,47 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     worker.finish();
 }
 
+/// A pre-populated store the worker can only read or traverse still serves hits under the Store
+/// Lock.
+#[cfg(unix)]
+#[test]
+fn worker_serves_a_read_only_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let (tgz, integrity) = pkg_tgz("readonly", "", &[("index.js", b"1\n", 0o644)]);
+    write_cacache_blob(&cache, &integrity, &tgz);
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+    let resp = worker.call(&json!({"id": 1, "op": "ingest", "integrity": integrity.to_sri(), "src": tmp.path().join("unused")}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    worker.finish();
+
+    let set_mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    if fs::write(store.join("probe"), b"").is_ok() {
+        // Running as root ignores the mode bits.
+        set_mode(0o755);
+        return;
+    }
+    set_mode(0o755);
+    // A read-only root, then a search-only root that cannot even be listed.
+    for (n, mode) in [0o555, 0o111].into_iter().enumerate() {
+        set_mode(mode);
+        let mut worker = Worker::spawn(&store, &tmp.path().join("empty/_cacache"));
+        let dest = tmp.path().join(format!("project{n}/node_modules/readonly"));
+        let resp = worker.call(
+            &json!({"id": 2, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}),
+        );
+        worker.finish();
+        set_mode(0o755);
+        assert_eq!(resp["hit"], true, "mode {mode:o}: {resp}");
+        assert_eq!(resp["source"], "store", "mode {mode:o}: {resp}");
+        assert_eq!(fs::read(dest.join("index.js")).unwrap(), b"1\n");
+    }
+}
+
 #[test]
 fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
     let tmp = tempfile::tempdir().unwrap();

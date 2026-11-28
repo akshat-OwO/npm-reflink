@@ -25,11 +25,16 @@ pub fn render_hook(recorded_bin: Option<&Path>) -> Result<String, serde_json::Er
         .replace("'__NPM_REFLINK_BIN__'", &bin_json))
 }
 
+/// Returns where [`ensure_hook_file`] writes the hook: `<home>/.npm-reflink/hook.cjs`.
+pub fn hook_file_path(home: &Path) -> PathBuf {
+    home.join(DEFAULT_STORE_DIR_NAME).join(HOOK_FILENAME)
+}
+
 /// Ensures `<home>/.npm-reflink/hook.cjs` exists and matches the current version and binary path,
 /// writing atomically via a sibling temp file + rename only when missing or different.
 pub fn ensure_hook_file(home: &Path, recorded_bin: Option<&Path>) -> io::Result<PathBuf> {
+    let hook_path = hook_file_path(home);
     let dir = home.join(DEFAULT_STORE_DIR_NAME);
-    let hook_path = dir.join(HOOK_FILENAME);
 
     let rendered = render_hook(recorded_bin)
         .map_err(|err| io::Error::other(format!("failed to render hook.cjs: {err}")))?;

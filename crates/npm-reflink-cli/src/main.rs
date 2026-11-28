@@ -1,3 +1,4 @@
+mod admin;
 mod hook;
 mod worker;
 
@@ -35,6 +36,21 @@ enum Command {
     /// Execute Fast-Path Install and print a single JSON decision object on stdout.
     #[command(hide = true)]
     FastPath(FastPathArgs),
+
+    /// Write the hook and load it from your shell profiles via `NODE_OPTIONS`.
+    Enable(admin::EnableArgs),
+
+    /// Remove the npm-reflink blocks from your shell profiles.
+    Disable(admin::DisableArgs),
+
+    /// Show Package Store usage and whether the hook is active in this shell.
+    Status(admin::StatusArgs),
+
+    /// Delete Store Entries that have not been used recently.
+    Gc(admin::GcArgs),
+
+    /// Check the installation, the store, and npm, and explain what to fix.
+    Doctor(admin::DoctorArgs),
 
     /// Manage the Node.js preload hook (`hook.cjs`).
     Hook(HookArgs),
@@ -155,6 +171,11 @@ fn main() -> ExitCode {
         None => ExitCode::SUCCESS,
         Some(Command::Plan(args)) => run_plan(args),
         Some(Command::FastPath(args)) => run_fast_path_cmd(args),
+        Some(Command::Enable(args)) => admin::run_enable(args),
+        Some(Command::Disable(args)) => admin::run_disable(args),
+        Some(Command::Status(args)) => admin::run_status(args),
+        Some(Command::Gc(args)) => admin::run_gc(args),
+        Some(Command::Doctor(args)) => admin::run_doctor(args),
         Some(Command::Hook(args)) => run_hook_cmd(args),
         Some(Command::RollbackPublication(args)) => run_rollback_publication_cmd(args),
         Some(Command::Worker(args)) => worker::run(worker::WorkerOptions {
