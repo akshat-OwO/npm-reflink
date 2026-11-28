@@ -2266,6 +2266,62 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     assert!(materializer.store.lookup(&integrity).is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn dependency_free_install_needs_no_writable_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"no-deps","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "no-deps",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": { "": { "name": "no-deps", "version": "1.0.0" } }
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    let opts = FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--no-audit".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        fallback_on_root_scripts: false,
+        debug: false,
+    };
+
+    let set_mode = |mode| {
+        fs::set_permissions(store_dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
+    let result = run_fast_path(&opts, &Materializer::new());
+    set_mode(0o755);
+    let result = result.unwrap();
+    assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
+    assert!(!store_dir.path().join("store.lock").exists());
+}
+
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
 ///
 /// Run with:
