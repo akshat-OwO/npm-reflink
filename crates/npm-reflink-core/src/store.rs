@@ -470,7 +470,11 @@ fn home_dir_from_env() -> Option<OsString> {
     }
 }
 
-fn resolve_store_root(
+/// Resolves the Package Store root from a raw [`STORE_DIR_ENV`] value and home directory.
+///
+/// A non-empty `env_dir` wins as-is (relative values stay relative to the process's current
+/// directory); otherwise the root is `<home>/.npm-reflink`.
+pub fn resolve_store_root(
     env_dir: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, StoreError> {

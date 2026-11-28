@@ -486,15 +486,14 @@ mod tests {
     fn env_with(home: &Path, vars: &[(&str, String)]) -> AdminEnv {
         let cwd = home.join("project");
         fs::create_dir_all(&cwd).unwrap();
-        AdminEnv {
-            vars: vars
-                .iter()
+        AdminEnv::for_test(
+            vars.iter()
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect::<BTreeMap<_, _>>(),
-            home: home.to_path_buf(),
-            cwd,
-            macos: false,
-        }
+            home,
+            &cwd,
+            false,
+        )
     }
 
     #[cfg(unix)]
@@ -625,6 +624,25 @@ mod tests {
             "npm-reflink 2.0.0, but the hook was written by 1.0.0"
         );
         assert_eq!(stale[1].level, Level::Ok);
+    }
+
+    #[test]
+    fn relative_store_dir_resolves_against_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let env = env_with(&home, &[("NPM_REFLINK_DIR", "local-store".to_owned())]);
+        let checks = checks(&DoctorInputs {
+            env: &env,
+            bin_version: "1.0.0",
+            bin_path: None,
+            probe: &clones,
+        });
+        assert_eq!(checks[2].level, Level::Ok, "{checks:?}");
+        assert_eq!(
+            checks[2].detail,
+            "~/project/local-store will be created on the first install"
+        );
+        assert_eq!(checks[3].level, Level::Ok, "{checks:?}");
     }
 
     #[cfg(unix)]

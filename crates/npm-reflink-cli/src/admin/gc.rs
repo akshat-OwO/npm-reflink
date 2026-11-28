@@ -176,12 +176,12 @@ mod tests {
             .join(format!("{STAGING_PREFIX}crashed"));
         fs::create_dir(&staging).unwrap();
 
-        let env = AdminEnv {
-            vars: BTreeMap::from([("NPM_REFLINK_DIR".to_owned(), root.display().to_string())]),
-            home: tmp.path().to_path_buf(),
-            cwd: tmp.path().to_path_buf(),
-            macos: false,
-        };
+        let env = AdminEnv::for_test(
+            BTreeMap::from([("NPM_REFLINK_DIR".to_owned(), root.display().to_string())]),
+            tmp.path(),
+            tmp.path(),
+            false,
+        );
         let age: Age = "30d".parse().unwrap();
         // Two hours ahead so the just-created staging dir counts as abandoned.
         let later = now + Duration::from_secs(2 * 3600);
@@ -210,5 +210,39 @@ mod tests {
         );
         assert!(!paths[0].exists() && !paths[1].exists() && !staging.exists());
         assert!(paths[2].is_dir());
+    }
+
+    fn expired_entry(root: &std::path::Path, seed: u8) -> std::path::PathBuf {
+        let entry = Store::new(root)
+            .ingest_with(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
+                fs::create_dir(dst)
+            })
+            .unwrap();
+        fs::File::open(entry.path())
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(90 * 86_400))
+            .unwrap();
+        entry.path().to_path_buf()
+    }
+
+    #[test]
+    fn relative_store_dir_resolves_against_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let entry = expired_entry(&project.join("local-store"), 1);
+        let default = expired_entry(&tmp.path().join(".npm-reflink"), 2);
+        let env = AdminEnv::for_test(
+            BTreeMap::from([("NPM_REFLINK_DIR".to_owned(), "local-store".to_owned())]),
+            tmp.path(),
+            &project,
+            false,
+        );
+
+        let (out, failed) = run(&env, &"30d".parse().unwrap(), false, SystemTime::now()).unwrap();
+        assert!(!failed);
+        assert!(out.starts_with("Removed 1 entry "), "{out}");
+        assert!(out.contains(" from ~/project/local-store;"), "{out}");
+        assert!(!entry.exists());
+        assert!(default.is_dir());
     }
 }

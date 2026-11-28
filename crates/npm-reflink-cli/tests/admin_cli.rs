@@ -260,6 +260,65 @@ fn status_and_gc_use_npm_reflink_dir() {
     assert!(!bad.status.success());
 }
 
+/// Creates an entry under `<store>/v1/entries` last used 60 days ago.
+#[cfg(test)]
+fn old_entry(store: &Path, shard: &str) -> PathBuf {
+    let entry = store.join("v1/entries").join(shard).join("c".repeat(126));
+    fs::create_dir_all(&entry).unwrap();
+    fs::File::open(&entry)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60 * 86_400))
+        .unwrap();
+    entry
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_uses_a_non_utf8_npm_reflink_dir() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let sb = Sandbox::new();
+    let custom = sb.home.join(OsStr::from_bytes(b"store-\xff"));
+    if fs::create_dir(&custom).is_err() {
+        // APFS and some other filesystems reject non-UTF-8 names.
+        return;
+    }
+    let entry = old_entry(&custom, "ab");
+    let default = old_entry(&sb.home.join(".npm-reflink"), "cd");
+
+    let out = sb.ok(&["gc"], &[("NPM_REFLINK_DIR", custom.as_path())]);
+    assert!(out.starts_with("Removed 1 entry"), "{out}");
+    assert!(!entry.exists(), "{out}");
+    assert!(default.is_dir(), "{out}");
+
+    // A configured root that cannot be used fails before anything is deleted.
+    let file = sb.home.join(OsStr::from_bytes(b"file-\xfe"));
+    fs::write(&file, "").unwrap();
+    let bad = sb.run(&["gc"], &[("NPM_REFLINK_DIR", file.as_path())]);
+    assert!(!bad.status.success());
+    assert!(default.is_dir());
+}
+
+#[test]
+fn status_and_gc_resolve_a_relative_npm_reflink_dir_like_installs() {
+    let sb = Sandbox::new();
+    let entry = old_entry(&sb.home.join("local-store"), "ab");
+    let vars = [("NPM_REFLINK_DIR", Path::new("local-store"))];
+    let status = sb.ok(&["status"], &vars);
+    assert!(
+        status.starts_with("Store:    ~/local-store\nEntries:  1\n"),
+        "{status}"
+    );
+    let doctor = sb.ok(&["doctor"], &vars);
+    assert!(
+        doctor.contains("ok    store         ~/local-store is writable"),
+        "{doctor}"
+    );
+    let gone = sb.ok(&["gc"], &vars);
+    assert!(gone.starts_with("Removed 1 entry"), "{gone}");
+    assert!(!entry.exists());
+}
+
 #[test]
 fn doctor_runs_against_the_sandbox() {
     let sb = Sandbox::new();

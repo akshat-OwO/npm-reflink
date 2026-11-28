@@ -105,15 +105,14 @@ mod tests {
     use crate::admin::AdminEnv;
 
     fn env(home: &std::path::Path, vars: &[(&str, String)]) -> AdminEnv {
-        AdminEnv {
-            vars: vars
-                .iter()
+        AdminEnv::for_test(
+            vars.iter()
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect::<BTreeMap<_, _>>(),
-            home: home.to_path_buf(),
-            cwd: home.to_path_buf(),
-            macos: false,
-        }
+            home,
+            home,
+            false,
+        )
     }
 
     #[test]

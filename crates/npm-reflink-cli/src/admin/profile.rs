@@ -422,15 +422,14 @@ mod tests {
     const HOOK: &str = "/home/u/.npm-reflink/hook.cjs";
 
     fn env_in(home: &Path, vars: &[(&str, &str)], macos: bool) -> AdminEnv {
-        AdminEnv {
-            vars: vars
-                .iter()
+        AdminEnv::for_test(
+            vars.iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect::<BTreeMap<_, _>>(),
-            home: home.to_path_buf(),
-            cwd: home.to_path_buf(),
+            home,
+            home,
             macos,
-        }
+        )
     }
 
     #[test]

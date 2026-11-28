@@ -12,6 +12,7 @@ mod status;
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -22,7 +23,7 @@ use clap::Args;
 use miette::Diagnostic;
 use npm_reflink_core::{
     maintenance::MaintenanceError,
-    store::{DEFAULT_STORE_DIR_NAME, STORE_DIR_ENV},
+    store::{STORE_DIR_ENV, resolve_store_root},
 };
 use thiserror::Error;
 
@@ -210,6 +211,8 @@ pub enum AdminError {
 pub struct AdminEnv {
     /// Environment variables (non-UTF-8 entries are dropped).
     pub vars: BTreeMap<String, String>,
+    /// Raw `$NPM_REFLINK_DIR`, kept even when it is not UTF-8.
+    pub store_dir: Option<OsString>,
     /// User home directory.
     pub home: PathBuf,
     /// Current working directory.
@@ -230,6 +233,7 @@ impl AdminEnv {
         let cwd = std::env::current_dir().map_err(AdminError::Cwd)?;
         Ok(Self {
             vars,
+            store_dir: std::env::var_os(STORE_DIR_ENV),
             home,
             cwd,
             macos: cfg!(target_os = "macos"),
@@ -244,10 +248,33 @@ impl AdminEnv {
             .filter(|v| !v.is_empty())
     }
 
-    /// Package Store root: `$NPM_REFLINK_DIR`, else `~/.npm-reflink`.
+    /// Package Store root, resolved like installs do (`$NPM_REFLINK_DIR`, else
+    /// `~/.npm-reflink`) and made absolute against [`Self::cwd`], which is the process's
+    /// current directory outside tests.
     fn store_root(&self) -> PathBuf {
-        self.var(STORE_DIR_ENV)
-            .map_or_else(|| self.home.join(DEFAULT_STORE_DIR_NAME), PathBuf::from)
+        let root = resolve_store_root(self.store_dir.as_deref(), Some(self.home.as_os_str()))
+            .unwrap_or_else(|_| {
+                self.home
+                    .join(npm_reflink_core::store::DEFAULT_STORE_DIR_NAME)
+            });
+        self.cwd.join(root)
+    }
+
+    /// Builds an environment for tests, taking `store_dir` from `vars`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        vars: BTreeMap<String, String>,
+        home: &Path,
+        cwd: &Path,
+        macos: bool,
+    ) -> Self {
+        Self {
+            store_dir: vars.get(STORE_DIR_ENV).map(OsString::from),
+            vars,
+            home: home.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            macos,
+        }
     }
 
     fn hook_path(&self) -> PathBuf {
