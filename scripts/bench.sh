@@ -48,6 +48,8 @@ Options:
   --mount <path>          With --lima, run only on a specific mount point.
   --clean                 Delete the scratch directory (--work-dir, or all
                           /mnt/*/npm-reflink-bench dirs with --lima) and exit.
+                          Only deletes directories bench.sh created (they
+                          hold a .npm-reflink-bench marker).
   -h, --help              Show this help text.
 EOF
 }
@@ -175,13 +177,17 @@ reset_worktree() {
   # Every tool installs from the same package.json, without a `packageManager`
   # pin that shims (corepack, vp, volta) would follow to a different npm.
   strip_package_manager_field "${wt_dir}/package.json"
-  assert_same_npm "$wt_dir"
 }
 
-# Fails when `npm` inside a worktree is not the npm the harness reports, e.g.
-# because a shim switched versions based on project files.
+# For the npm tools, fails when `npm` inside a worktree is not the npm the
+# harness reports, e.g. because a shim switched versions based on project files.
 assert_same_npm() {
-  local wt_dir="$1"
+  local tool="$1"
+  local wt_dir="$2"
+  case "$tool" in
+    npm-ci | npm-install) ;;
+    *) return 0 ;;
+  esac
   local outside inside
   outside="$(npm --version 2>/dev/null || echo n/a)"
   inside="$(cd "$wt_dir" && npm --version 2>/dev/null || echo n/a)"
@@ -297,6 +303,7 @@ run_tool_install() {
   local wt_dir="$2"
   local cache_dir="$3"
 
+  assert_same_npm "$tool" "$wt_dir"
   mkdir -p "$cache_dir"
   case "$tool" in
     npm-ci)
@@ -334,6 +341,7 @@ internal_prepare() {
       rm -rf "$cache_dir"
       mkdir -p "$cache_dir"
       reset_worktree "$repo" "$work_dir" "$wt_dir"
+      assert_same_npm "$tool" "$wt_dir"
       if [ "$tool" = "pnpm" ]; then
         prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
       fi
@@ -341,6 +349,7 @@ internal_prepare() {
     warm-worktree)
       mkdir -p "$cache_dir"
       reset_worktree "$repo" "$work_dir" "$wt_dir"
+      assert_same_npm "$tool" "$wt_dir"
       if [ "$tool" = "pnpm" ]; then
         prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
       fi
@@ -425,6 +434,24 @@ parse_hyperfine_json() {
   ' "$json_file"
 }
 
+# The scratch directory holds this marker so `--clean` only ever deletes a
+# directory the harness created.
+readonly WORK_DIR_MARKER=".npm-reflink-bench"
+
+# Creates the scratch directory, or reuses one the harness created before.
+# Refuses an existing non-empty directory without the marker.
+claim_work_dir() {
+  local dir="$1"
+  if [ -e "$dir" ] && [ ! -f "${dir}/${WORK_DIR_MARKER}" ] \
+    && [ -n "$(ls -A "$dir" 2>/dev/null || true)" ]; then
+    echo "ERROR: '${dir}' exists, is not empty, and was not created by bench.sh." >&2
+    echo "       Pick a new --work-dir; bench.sh only writes to and cleans its own directory." >&2
+    exit 1
+  fi
+  mkdir -p "$dir"
+  touch "${dir}/${WORK_DIR_MARKER}"
+}
+
 run_benchmark_suite() {
   local work_dir="$1"
   local quick="$2"
@@ -439,7 +466,7 @@ run_benchmark_suite() {
   require_cmd hyperfine
   require_cmd node
 
-  mkdir -p "$work_dir"
+  claim_work_dir "$work_dir"
 
   local fs_type
   fs_type="$(fs_type_for_path "$work_dir")"
@@ -773,9 +800,21 @@ main() {
     exit 0
   fi
 
+  # `git -C <clone> worktree add` resolves relative paths against the clone,
+  # so every path built from the scratch directory must be absolute.
+  case "$work_dir" in
+    /*) ;;
+    "") ;;
+    *) work_dir="${PWD}/${work_dir}" ;;
+  esac
+
   if [ "$clean_mode" = "1" ]; then
     if [ -z "$work_dir" ] || [ "$work_dir" = "/" ]; then
       echo "ERROR: refusing to clean unsafe path '${work_dir}'" >&2
+      exit 1
+    fi
+    if [ -e "$work_dir" ] && [ ! -f "${work_dir}/${WORK_DIR_MARKER}" ]; then
+      echo "ERROR: refusing to clean '${work_dir}': it has no ${WORK_DIR_MARKER} marker, so bench.sh did not create it." >&2
       exit 1
     fi
     if [ -d "$work_dir" ]; then

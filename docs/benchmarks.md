@@ -8,7 +8,7 @@ This document describes the Lima Linux testing sandbox (`sandbox/lima/npm-reflin
 
 ### Layout and Disk Lifecycle
 
-- **Repository mount:** The host repository is mounted read-only at `/workspace` over `virtiofs`. Cargo compiles into a VM-local `CARGO_TARGET_DIR` (`$HOME/.cache/npm-reflink-target`) so Linux build artifacts never touch the macOS worktree.
+- **Repository mount:** The host repository is mounted read-only at `/workspace` over `virtiofs`. Cargo compiles into a VM-local `CARGO_TARGET_DIR` (`$HOME/.cache/npm-reflink-target`) so Linux build artifacts never touch the macOS worktree. The instance keeps the mount of the checkout that created it, so `sandbox.sh` refuses to reuse it from another clone or git worktree; run `scripts/sandbox.sh down` first.
 - **Extra filesystem disks:** `scripts/sandbox.sh up` creates three 8 GiB sparse raw Lima disks (`limactl disk create --size 8GiB --format raw`) named `npm-reflink-dev-btrfs`, `npm-reflink-dev-xfs`, and `npm-reflink-dev-ext4`. On first boot the guest formats them as `btrfs`, `xfs` (`-m reflink=1`), and `ext4`, mounts them at `/mnt/btrfs`, `/mnt/xfs`, and `/mnt/ext4`, and records them in `/etc/fstab` by filesystem label (`reflink-btr`, `reflink-xfs`, `reflink-ext`).
 - **Clean teardown:** Using dedicated Lima `additionalDisks` keeps all sandbox state under Lima's managed disk directory. `scripts/sandbox.sh down` stops and deletes only the fixed `npm-reflink-dev` instance and those three disks, leaving no running VMs, no leftover disks, and no files inside the repo.
 - **Provisioned tools:**
@@ -47,7 +47,7 @@ scripts/sandbox.sh down
 
 ### Methodology
 
-- **Scratch directory:** All shallow clones, temporary `git worktree` checkouts, isolated tool caches/stores, and `hyperfine` JSON outputs live outside the repository under `--work-dir` (default: `/tmp/npm-reflink-bench`, or `NPM_REFLINK_BENCH_DIR`; `/mnt/<fs>/npm-reflink-bench` when run via `--lima`). Run `scripts/bench.sh --clean` (or `scripts/bench.sh --lima --clean`) to remove the scratch directory.
+- **Scratch directory:** All shallow clones, temporary `git worktree` checkouts, isolated tool caches/stores, and `hyperfine` JSON outputs live outside the repository under `--work-dir` (default: `/tmp/npm-reflink-bench`, or `NPM_REFLINK_BENCH_DIR`; `/mnt/<fs>/npm-reflink-bench` when run via `--lima`). Relative `--work-dir` paths are resolved against the current directory. `bench.sh` writes a `.npm-reflink-bench` marker into the scratch directory, refuses to use an existing non-empty directory without it, and `--clean` only deletes a directory that has it. Run `scripts/bench.sh --clean` (or `scripts/bench.sh --lima --clean`) to remove the scratch directory.
 - **Same-filesystem stores:** Each tool's cache or store (`npm_config_cache`, `pnpm --store-dir`, `BUN_INSTALL_CACHE_DIR`) is placed inside `--work-dir` on the same mount as the worktrees so copy-on-write clones and hardlinks exercise the filesystem under test without polluting the user's home caches.
 - **Scenarios:**
   - `cold`: Empty tool cache/store + fresh `git worktree add --detach`, then install.

@@ -56,11 +56,35 @@ disk_exists() {
   limactl disk list 2>/dev/null | awk 'NR > 1 {print $1}' | grep -Fxq "$disk"
 }
 
+# Host directory mounted at /workspace in the existing instance.
+instance_repo_dir() {
+  { limactl list "$INSTANCE_NAME" \
+    --format '{{range .Config.Mounts}}{{.Location}}|{{.MountPoint}}{{"\n"}}{{end}}' \
+    2>/dev/null || true; } | awk -F'|' '$2 == "/workspace" { print $1; exit }'
+}
+
+# The instance keeps the mount from the checkout that created it. Refuse to use
+# it from another clone or git worktree, which would test the wrong code.
+require_matching_checkout() {
+  local mounted
+  mounted="$(instance_repo_dir)"
+  if [ -z "$mounted" ]; then
+    echo "ERROR: cannot determine which checkout '${INSTANCE_NAME}' mounts at /workspace." >&2
+    exit 1
+  fi
+  if [ "$(cd "$mounted" 2>/dev/null && pwd -P)" != "$(cd "$REPO_ROOT" && pwd -P)" ]; then
+    echo "ERROR: '${INSTANCE_NAME}' mounts '${mounted}', not this checkout '${REPO_ROOT}'." >&2
+    echo "       Run 'scripts/sandbox.sh down', then 'up' from this checkout." >&2
+    exit 1
+  fi
+}
+
 require_running_instance() {
   if ! instance_exists; then
     echo "ERROR: Lima instance '${INSTANCE_NAME}' does not exist. Run 'scripts/sandbox.sh up' first." >&2
     exit 1
   fi
+  require_matching_checkout
   local status
   status="$(instance_status)"
   if [ "$status" != "Running" ]; then
@@ -88,6 +112,7 @@ cmd_up() {
   done
 
   if instance_exists; then
+    require_matching_checkout
     local status
     status="$(instance_status)"
     if [ "$status" = "Running" ]; then
