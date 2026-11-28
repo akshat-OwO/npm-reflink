@@ -63,6 +63,39 @@ fn fixture_packages() -> Vec<FixturePkg> {
             manifest: json!({"scripts": {"postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'ok')\""}}),
             files: vec![("index.js", b"module.exports = 'scripted';\n", 0o644)],
         },
+        FixturePkg {
+            name: "fresh-arraybin",
+            version: "1.0.0",
+            // npm normalizes array-form bins to `{ basename: target }` and `chmod`s the target.
+            manifest: json!({"bin": ["./bin/array-cli.js"]}),
+            files: vec![(
+                "bin/array-cli.js",
+                b"#!/usr/bin/env node\nconsole.log('array');\n",
+                0o644,
+            )],
+        },
+        FixturePkg {
+            name: "fresh-bundled",
+            version: "1.0.0",
+            // Arborist rebuilds the bundled package too, `chmod`ing its bin in place.
+            manifest: json!({
+                "dependencies": {"inner-cli": "1.0.0"},
+                "bundleDependencies": ["inner-cli"],
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'bundled';\n", 0o644),
+                (
+                    "node_modules/inner-cli/package.json",
+                    br#"{"name":"inner-cli","version":"1.0.0","bin":{"inner-cli":"cli.js"}}"#,
+                    0o644,
+                ),
+                (
+                    "node_modules/inner-cli/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log('inner');\n",
+                    0o644,
+                ),
+            ],
+        },
     ]
 }
 
@@ -291,6 +324,8 @@ const INSTALL_ARGS: &[&str] = &[
     "fresh-pkg@1.0.0",
     "@fresh/scoped",
     "fresh-scripted",
+    "fresh-arraybin",
+    "fresh-bundled",
 ];
 
 #[test]
@@ -308,19 +343,21 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
     let out = h.hooked(&first, INSTALL_ARGS);
     let log = stderr(&out);
     assert!(log.contains("hook extract hook installed"), "{log}");
-    assert_eq!(count(&log, "hook extract miss (not-cached)"), 4, "{log}");
-    assert_eq!(count(&log, "hook ingest cacache"), 4, "{log}");
-    assert_eq!(h.store_entry_count(), 4);
+    assert_eq!(count(&log, "hook extract miss (not-cached)"), 6, "{log}");
+    assert_eq!(count(&log, "hook ingest cacache"), 6, "{log}");
+    assert_eq!(h.store_entry_count(), 6);
 
     // A second project with an empty npm cache is served entirely from the Package Store.
     let out = h.hooked(&second, INSTALL_ARGS);
     let log = stderr(&out);
-    assert_eq!(count(&log, "hook extract hit (store"), 4, "{log}");
+    assert_eq!(count(&log, "hook extract hit (store"), 6, "{log}");
     assert_eq!(count(&log, "hook extract miss"), 0, "{log}");
     assert!(
-        log.contains("hook extract hook: hits=4 misses=0 bypassed=0"),
+        log.contains("hook extract hook: hits=6 misses=0 bypassed=0"),
         "{log}"
     );
+    // npm's bin linking and rebuild after a warm hit must not reach Store Entry inodes.
+    assert_store_pristine(&h.store);
 
     h.vanilla(&vanilla, INSTALL_ARGS);
     assert_project_matches(&vanilla, &first);
@@ -342,7 +379,7 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
     assert_project_matches(&vanilla, &first);
     assert_project_matches(&vanilla, &second);
 
-    assert_eq!(h.store_entry_count(), 5);
+    assert_eq!(h.store_entry_count(), 7);
     assert_store_pristine(&h.store);
 }
 

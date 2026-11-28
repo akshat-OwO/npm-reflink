@@ -10,7 +10,7 @@
 use std::{
     ffi::OsStr,
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use thiserror::Error;
@@ -298,10 +298,13 @@ pub fn staging_path(dest: &Path, tag: &str) -> Option<PathBuf> {
 }
 
 /// Returns `true` when a package must never be hardlinked into the store: it has a `preinstall`,
-/// `install`, or `postinstall` script, a `binding.gyp` (npm's implicit `node-gyp rebuild`), or a
-/// `package.json` that cannot be read.
+/// `install`, or `postinstall` script, a `binding.gyp` (npm's implicit `node-gyp rebuild`), a
+/// bundled `node_modules` (Arborist rebuilds bundled packages too, running their scripts and
+/// `chmod`ing their bins), or a `package.json` that cannot be read.
 pub fn needs_mutable(package_dir: &Path) -> bool {
-    if package_dir.join("binding.gyp").is_file() {
+    if package_dir.join("binding.gyp").is_file()
+        || fs::symlink_metadata(package_dir.join("node_modules")).is_ok()
+    {
         return true;
     }
     let Some(pkg) = read_package_json(package_dir) else {
@@ -321,29 +324,45 @@ pub fn needs_mutable(package_dir: &Path) -> bool {
 }
 
 /// Returns the package-relative bin targets `bin-links` will `chmod`, normalized like
-/// `npm-normalize-package-bin`: the `bin` string or object values, or every file under
-/// `directories.bin` when `bin` is absent. Targets that are absolute or climb out of the package
-/// are dropped.
+/// `npm-normalize-package-bin` and `@npmcli/package-json`: the `bin` string (when the package has
+/// a name), array, or object values, or every file under `directories.bin` when `bin` is absent.
+/// Like npm, a target is resolved against the package root, so `..` segments are clamped to it.
 pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
     let Some(pkg) = read_package_json(package_dir) else {
         return Vec::new();
     };
+    let has_name = pkg
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| !n.is_empty());
     let mut targets = Vec::new();
     match pkg.get("bin") {
-        Some(serde_json::Value::String(target)) => targets.extend(sanitize_rel(target)),
-        Some(serde_json::Value::Object(map)) => {
+        Some(serde_json::Value::String(target)) if has_name => {
+            targets.extend(normalize_bin_target(target));
+        }
+        Some(serde_json::Value::Array(list)) => {
             targets.extend(
-                map.values()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(sanitize_rel),
+                list.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|target| bin_name_is_valid(target))
+                    .filter_map(normalize_bin_target),
             );
         }
-        _ => {
+        Some(serde_json::Value::Object(map)) => {
+            targets.extend(
+                map.iter()
+                    .filter(|(name, _)| bin_name_is_valid(name))
+                    .filter_map(|(_, target)| target.as_str())
+                    .filter_map(normalize_bin_target),
+            );
+        }
+        Some(_) => {}
+        None => {
             let bin_dir = pkg
                 .get("directories")
                 .and_then(|d| d.get("bin"))
                 .and_then(serde_json::Value::as_str)
-                .and_then(sanitize_rel);
+                .and_then(normalize_bin_target);
             if let Some(rel) = bin_dir {
                 collect_files(package_dir, &rel, &mut targets);
             }
@@ -354,21 +373,34 @@ pub fn bin_targets(package_dir: &Path) -> Vec<PathBuf> {
     targets
 }
 
+/// Mirrors npm's `join('/', target).slice(1)`: backslashes become `/`, `.` and empty segments
+/// vanish, and `..` pops a segment but never climbs above the package root.
+fn normalize_bin_target(raw: &str) -> Option<PathBuf> {
+    let unix = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in unix.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.iter().collect())
+}
+
+/// npm drops a bin whose name (or array entry) has no usable basename.
+fn bin_name_is_valid(raw: &str) -> bool {
+    raw.replace(['\\', ':'], "/")
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .is_some_and(|base| base != "." && base != "..")
+}
+
 fn read_package_json(package_dir: &Path) -> Option<serde_json::Value> {
     let bytes = fs::read(package_dir.join("package.json")).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-fn sanitize_rel(raw: &str) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in Path::new(&raw.replace('\\', "/")).components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
@@ -581,10 +613,18 @@ mod tests {
             needs_mutable(pkg),
             "unreadable package.json is treated as mutable"
         );
+
+        write(&pkg.join("package.json"), r#"{"name":"a"}"#);
+        assert!(!needs_mutable(pkg));
+        write(&pkg.join("node_modules/inner/package.json"), "{}");
+        assert!(
+            needs_mutable(pkg),
+            "bundled dependencies are rebuilt by npm and must not share inodes"
+        );
     }
 
     #[test]
-    fn bin_targets_normalize_bin_string_object_and_directories_bin() {
+    fn bin_targets_normalize_bin_string_array_object_and_directories_bin() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path();
 
@@ -596,11 +636,33 @@ mod tests {
 
         write(
             &pkg.join("package.json"),
-            r#"{"name":"a","bin":{"a":"bin/a.js","b":"./bin//b.js","evil":"../x","abs":"/etc/passwd"}}"#,
+            r#"{"name":"a","bin":{"a":"bin/a.js","b":"./bin//b.js","up":"../x","abs":"/etc/cli","win":"bin\\w.js","no":7,"..":"skip.js"}}"#,
         );
         assert_eq!(
             bin_targets(pkg),
-            vec![PathBuf::from("bin/a.js"), PathBuf::from("bin/b.js")]
+            vec![
+                PathBuf::from("bin/a.js"),
+                PathBuf::from("bin/b.js"),
+                PathBuf::from("bin/w.js"),
+                PathBuf::from("etc/cli"),
+                PathBuf::from("x"),
+            ],
+            "npm resolves targets against the package root, clamping `..`"
+        );
+
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":["./bin/one.js","bin/sub/../two.js",3]}"#,
+        );
+        assert_eq!(
+            bin_targets(pkg),
+            vec![PathBuf::from("bin/one.js"), PathBuf::from("bin/two.js")]
+        );
+
+        write(&pkg.join("package.json"), r#"{"bin":"cli.js"}"#);
+        assert!(
+            bin_targets(pkg).is_empty(),
+            "a string bin needs a package name"
         );
 
         write(
