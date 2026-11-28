@@ -37,6 +37,9 @@ const KNOWN_PRE_FLAGS = new Set([
   '--no-dangerously-allow-all-scripts',
 ]);
 
+// Commands that always reify through Arborist, so only the Extract Hook can help them.
+const EXTRACT_ONLY_COMMANDS = new Set(['update', 'up', 'upgrade', 'udpate']);
+
 const ROOT_LIFECYCLE_EVENTS = [
   'preinstall',
   'install',
@@ -112,6 +115,9 @@ function parseNpmCommand(rawArgv) {
   }
   if (command === 'install' || command === 'i' || command === 'add') {
     return { command: 'install', rest };
+  }
+  if (EXTRACT_ONLY_COMMANDS.has(command)) {
+    return { command: 'update', rest, extractOnly: true };
   }
   return null;
 }
@@ -325,6 +331,337 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
   }
 }
 
+// Picks the single SHA-512 digest from an SRI string (`sha512-... sha1-...`). Returns `null` when
+// there is none or more than one distinct SHA-512 digest.
+function pickSha512(integrity) {
+  if (!integrity) {
+    return null;
+  }
+  const digests = new Set(
+    String(integrity)
+      .trim()
+      .split(/\s+/)
+      .map((token) => token.split('?')[0])
+      .filter((token) => token.startsWith('sha512-')),
+  );
+  if (digests.size !== 1) {
+    return null;
+  }
+  const [digest] = digests;
+  return /^sha512-[A-Za-z0-9+/]{86}==$/.test(digest) ? digest : null;
+}
+
+// Talks to one lazily spawned `npm-reflink worker` over NDJSON. Every failure (spawn error, crash,
+// timeout, closed pipe) marks the client dead and resolves pending and future requests with
+// `null`, so callers fall back to npm's own `pacote.extract`. The child is unref'd while idle so
+// it never keeps npm alive, and is killed when npm exits.
+function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
+  const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_WORKER_TIMEOUT_MS || '', 10);
+  const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 60_000;
+  const pending = new Map();
+  let child = null;
+  let exited = false;
+  let nextId = 1;
+  let buffered = '';
+
+  const client = { dead: false, request };
+
+  function setRef(active) {
+    for (const handle of [child, child && child.stdout, child && child.stdin]) {
+      try {
+        if (handle) {
+          if (active) {
+            handle.ref();
+          } else {
+            handle.unref();
+          }
+        }
+      } catch {
+        // Older handles may lack ref/unref; liveness then follows npm's own work.
+      }
+    }
+  }
+
+  // Resolves every pending request with `null` once the worker can no longer write, removing the
+  // staging directory an interrupted extract may have left beside its destination.
+  function settlePending() {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      if (entry.msg.op === 'extract' && child && child.pid) {
+        const staging = path.join(
+          path.dirname(entry.msg.dest),
+          `.npm-reflink-x-${child.pid}-${id}-${path.basename(entry.msg.dest)}`,
+        );
+        try {
+          fs.rmSync(staging, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      entry.resolve(null);
+    }
+    pending.clear();
+  }
+
+  function markDead(reason) {
+    if (!client.dead) {
+      client.dead = true;
+      debugLog(`extract worker unavailable (${reason}); using npm's extract`);
+    }
+    if (exited || !child || !child.pid) {
+      settlePending();
+      return;
+    }
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // The exit handler settles pending requests.
+    }
+  }
+
+  function onData(chunk) {
+    buffered += chunk;
+    let newline = buffered.indexOf('\n');
+    while (newline !== -1) {
+      const line = buffered.slice(0, newline);
+      buffered = buffered.slice(newline + 1);
+      newline = buffered.indexOf('\n');
+      let res;
+      try {
+        res = JSON.parse(line);
+      } catch {
+        markDead('invalid response');
+        return;
+      }
+      const entry = res && pending.get(res.id);
+      if (entry) {
+        pending.delete(res.id);
+        clearTimeout(entry.timer);
+        entry.resolve(res);
+      }
+    }
+    if (pending.size === 0) {
+      setRef(false);
+    }
+  }
+
+  function start() {
+    const args = ['worker'];
+    if (cacheDir) {
+      args.push('--cacache-dir', cacheDir);
+    }
+    child = spawn(bin, args, {
+      stdio: ['pipe', 'pipe', isDebugEnabled() ? 'inherit' : 'ignore'],
+      windowsHide: true,
+    });
+    child.on('error', (err) => markDead(`spawn error ${err && (err.code || err.message)}`));
+    child.on('exit', (code, signal) => {
+      exited = true;
+      markDead(`worker exited with ${signal || code}`);
+      settlePending();
+    });
+    child.stdin.on('error', (err) => markDead(`stdin ${err && (err.code || err.message)}`));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', onData);
+    process.once('exit', () => {
+      try {
+        if (!exited) {
+          child.kill();
+        }
+      } catch {
+        // npm is exiting anyway.
+      }
+    });
+  }
+
+  function request(msg) {
+    if (client.dead) {
+      return Promise.resolve(null);
+    }
+    try {
+      if (!child) {
+        start();
+      }
+    } catch (err) {
+      markDead(`spawn threw ${err && err.message}`);
+      return Promise.resolve(null);
+    }
+    const id = nextId;
+    nextId += 1;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => markDead(`request ${id} timed out after ${timeoutMs}ms`), timeoutMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      pending.set(id, { resolve, timer, msg });
+      setRef(true);
+      try {
+        child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
+      } catch (err) {
+        markDead(`write failed ${err && err.message}`);
+      }
+    });
+  }
+
+  return client;
+}
+
+// `install-strategy=linked` reifies an isolated proxy tree whose `.store` nodes carry `resolved` but
+// no `integrity`. Index `resolved -> sha512` from the ideal tree npm is about to swap out, so those
+// extractions still have a content key. A URL seen with two different digests maps to `null`.
+function indexIdealTreeIntegrity(tree, index) {
+  if (!tree || !tree.inventory || typeof tree.inventory.values !== 'function') {
+    return;
+  }
+  for (const node of tree.inventory.values()) {
+    const resolved = node && node.resolved;
+    const integrity = node && pickSha512(node.integrity);
+    if (typeof resolved !== 'string' || !integrity) {
+      continue;
+    }
+    if (!index.has(resolved)) {
+      index.set(resolved, integrity);
+    } else if (index.get(resolved) !== integrity) {
+      index.set(resolved, null);
+    }
+  }
+}
+
+function patchCreateIsolatedTree(npmDir, index) {
+  let Arborist;
+  try {
+    Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+  } catch (err) {
+    debugLog(`linked integrity index disabled: cannot load arborist (${err && err.message})`);
+    return;
+  }
+  const proto = Arborist && Arborist.prototype;
+  if (!proto) {
+    return;
+  }
+  // npm 10.0.0 calls `this[Symbol.for('createIsolatedTree')](idealTree)`; later releases call
+  // `this.createIsolatedTree()` and read `this.idealTree`.
+  for (const key of ['createIsolatedTree', Symbol.for('createIsolatedTree')]) {
+    const original = proto[key];
+    if (typeof original !== 'function' || original.npmReflinkExtractHook) {
+      continue;
+    }
+    const wrapped = function npmReflinkCreateIsolatedTree(...args) {
+      try {
+        indexIdealTreeIntegrity(args[0] || this.idealTree, index);
+      } catch (err) {
+        debugLog(`linked integrity index failed: ${err && err.message}`);
+      }
+      return original.apply(this, args);
+    };
+    wrapped.npmReflinkExtractHook = true;
+    proto[key] = wrapped;
+  }
+}
+
+// Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
+// are served from the Package Store (or bridged from `_cacache`) by `npm-reflink worker`. On a
+// miss, npm extracts the package itself and the worker ingests it before the promise resolves, so
+// no lifecycle script has touched it yet. Everything else goes straight to the original function.
+function installExtractHook(fs, path, npmDir, bin) {
+  let pacote;
+  let getFetcher;
+  try {
+    const pacotePath = require.resolve('pacote', { paths: [npmDir] });
+    pacote = require(pacotePath);
+    getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;
+  } catch (err) {
+    debugLog(`extract hook disabled: cannot load npm's pacote (${err && err.message})`);
+    return;
+  }
+  if (
+    !pacote ||
+    typeof pacote.extract !== 'function' ||
+    typeof pacote.RegistryFetcher !== 'function' ||
+    typeof pacote.RemoteFetcher !== 'function' ||
+    typeof getFetcher !== 'function'
+  ) {
+    debugLog('extract hook disabled: unsupported pacote API');
+    return;
+  }
+  if (pacote.extract.npmReflinkExtractHook) {
+    return;
+  }
+
+  const { spawn } = require('node:child_process');
+  const originalExtract = pacote.extract;
+  const stats = { hit: 0, miss: 0, bypass: 0 };
+  const linkedIntegrity = new Map();
+  let client = null;
+  patchCreateIsolatedTree(npmDir, linkedIntegrity);
+
+  const extract = function npmReflinkExtract(spec, dest, opts) {
+    const integrity =
+      typeof dest === 'string' && path.isAbsolute(dest) && opts && typeof opts === 'object'
+        ? pickSha512(opts.integrity) ||
+          (typeof opts.resolved === 'string' && linkedIntegrity.get(opts.resolved)) ||
+          null
+        : null;
+    if (!integrity || (client && client.dead)) {
+      stats.bypass += 1;
+      return originalExtract.apply(this, arguments);
+    }
+
+    // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
+    // rejected spec throws exactly as it would without the hook.
+    const fetcher = getFetcher(spec, opts);
+    if (!(fetcher instanceof pacote.RegistryFetcher) && !(fetcher instanceof pacote.RemoteFetcher)) {
+      stats.bypass += 1;
+      return originalExtract.apply(this, arguments);
+    }
+
+    if (!client) {
+      client = createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+      });
+    }
+
+    const self = this;
+    const args = arguments;
+    return (async () => {
+      const res = await client.request({ op: 'extract', integrity, dest, mutable: false });
+      if (res && res.ok && res.hit) {
+        stats.hit += 1;
+        debugLog(`extract hit (${res.source}${res.mutable ? ', mutable' : ''}) ${dest}`);
+        return {
+          resolved: fetcher.resolved,
+          integrity: fetcher.integrity && String(fetcher.integrity),
+          from: fetcher.from,
+        };
+      }
+      stats.miss += 1;
+      debugLog(
+        `extract miss (${res ? res.reason || res.error : 'worker unavailable'}) ${dest}`,
+      );
+      const result = await originalExtract.apply(self, args);
+      // pacote verified (or, without `opts.integrity`, computed) this digest while extracting, so
+      // a linked-index digest that does not match the downloaded tarball is never ingested.
+      if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
+        const ingested = await client.request({ op: 'ingest', integrity, src: dest });
+        debugLog(
+          `ingest ${ingested ? ingested.ingested || `failed: ${ingested.error}` : 'skipped (worker unavailable)'} ${dest}`,
+        );
+      }
+      return result;
+    })();
+  };
+  extract.npmReflinkExtractHook = true;
+  pacote.extract = extract;
+  process.once('exit', () => {
+    debugLog(`extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}`);
+  });
+  debugLog('extract hook installed');
+}
+
 (function npmReflinkHook() {
   try {
     // 1. Explicit opt-out: zero requires, immediate return.
@@ -410,6 +747,12 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
     const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
 
+    const bin = resolveBinary(fs, path);
+    if (parsed.extractOnly) {
+      installExtractHook(fs, path, npmDir, bin);
+      return;
+    }
+
     // 6. Lifecycle scripts and npm 12+ skip warnings run through npm's private lifecycle API after
     //    the Fast-Path. When npm lacks it, ask Rust to fall back before mutating `node_modules`
     //    unless effective `ignore-scripts` is on (or no scripts/warnings apply).
@@ -422,7 +765,6 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
 
     // 7. Dispatch to `npm-reflink fast-path`.
     const debug = isDebugEnabled();
-    const bin = resolveBinary(fs, path);
     const fpArgs = [
       'fast-path',
       '--cwd',
@@ -459,16 +801,22 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
       windowsHide: true,
     });
 
+    // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
+    const fallBackToNpm = (reason) => {
+      debugLog(`fallback: ${reason}`);
+      installExtractHook(fs, path, npmDir, bin);
+    };
+
     if (spawnRes.error) {
       debugLog(`fallback: spawn error (${spawnRes.error.code || spawnRes.error.message})`);
       return;
     }
     if (spawnRes.signal) {
-      debugLog(`fallback: terminated by signal ${spawnRes.signal}`);
+      fallBackToNpm(`terminated by signal ${spawnRes.signal}`);
       return;
     }
     if (spawnRes.status !== 0) {
-      debugLog(`fallback: fast-path exited with status ${spawnRes.status}`);
+      fallBackToNpm(`fast-path exited with status ${spawnRes.status}`);
       return;
     }
 
@@ -476,16 +824,16 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
     try {
       result = JSON.parse((spawnRes.stdout || '').trim());
     } catch (err) {
-      debugLog(`fallback: invalid JSON (${err && err.message})`);
+      fallBackToNpm(`invalid JSON (${err && err.message})`);
       return;
     }
 
     if (!result || typeof result !== 'object') {
-      debugLog('fallback: non-object JSON response');
+      fallBackToNpm('non-object JSON response');
       return;
     }
     if (result.status !== 'done' && result.status !== 'noop') {
-      debugLog(`fallback: status=${result.status} reason=${result.reason || 'unknown'}`);
+      fallBackToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
       return;
     }
 

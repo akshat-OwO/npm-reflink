@@ -4,62 +4,12 @@ mod common;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
 };
 
 use common::*;
 use tempfile::TempDir;
-
-/// Ensures `~/.npm-reflink/hook.cjs` is materialized via `npm-reflink hook path` inside an
-/// isolated `HOME` directory and returns the hook path.
-#[cfg(test)]
-fn write_isolated_hook(home: &Path) -> PathBuf {
-    let out = Command::new(bin_path())
-        .args(["hook", "path"])
-        .env("HOME", home)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "npm-reflink hook path failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let printed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let path = PathBuf::from(&printed);
-    assert_eq!(path, home.join(".npm-reflink/hook.cjs"));
-    assert!(path.is_file(), "hook file should exist at {printed}");
-    path
-}
-
-/// Formats `NODE_OPTIONS` with `--require <hook>`, quoting the path if it contains whitespace.
-fn node_options_for_hook(hook_path: &Path) -> String {
-    let s = hook_path.to_string_lossy();
-    if s.chars().any(char::is_whitespace) {
-        format!("--require \"{s}\"")
-    } else {
-        format!("--require {s}")
-    }
-}
-
-/// Builds an isolated `npm` command with `NODE_OPTIONS=--require <hook>`, isolated store, and
-/// isolated cache/config.
-fn hooked_npm_cmd(
-    cwd: &Path,
-    scratch: &Path,
-    cache_dir: &Path,
-    store_dir: &Path,
-    hook_path: &Path,
-    debug: bool,
-) -> Command {
-    let mut cmd = isolated_npm_cmd(cwd, scratch, cache_dir);
-    cmd.env("NODE_OPTIONS", node_options_for_hook(hook_path))
-        .env("NPM_REFLINK_DIR", store_dir);
-    if debug {
-        cmd.env("NPM_REFLINK_DEBUG", "1");
-    }
-    cmd
-}
 
 /// Creates one or more offline fixture projects sharing the same `LocalTarballRegistry` and a warm
 /// `_cacache`.
@@ -210,17 +160,6 @@ fn skip_without_npm_lifecycle_api(test: &str) -> bool {
     }
     eprintln!("skipping {test}: active npm lacks the lifecycle API, so the hook falls back");
     true
-}
-
-fn assert_npm_available() -> bool {
-    if npm_version().is_some() {
-        return true;
-    }
-    assert!(
-        !require_npm_parity(),
-        "npm not found on PATH while NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
-    );
-    false
 }
 
 #[test]

@@ -1,0 +1,536 @@
+//! Extract Hook end-to-end tests: real npm with `hook.cjs`, a local packument registry, and an
+//! isolated Package Store.
+
+#[cfg(test)]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+use common::*;
+use serde_json::{Value, json};
+
+#[cfg(test)]
+struct FixturePkg {
+    name: &'static str,
+    version: &'static str,
+    manifest: Value,
+    files: Vec<(&'static str, &'static [u8], u32)>,
+}
+
+#[cfg(test)]
+fn fixture_packages() -> Vec<FixturePkg> {
+    vec![
+        FixturePkg {
+            name: "fresh-dep",
+            version: "1.0.0",
+            manifest: json!({"bin": {"fresh-dep": "bin/cli.js"}}),
+            // Not executable in the tarball: npm's `bin-links` `chmod`s it after extraction.
+            files: vec![
+                ("index.js", b"module.exports = 'dep';\n", 0o644),
+                (
+                    "bin/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log('dep');\n",
+                    0o644,
+                ),
+            ],
+        },
+        FixturePkg {
+            name: "fresh-pkg",
+            version: "1.0.0",
+            manifest: json!({"dependencies": {"fresh-dep": "^1.0.0"}}),
+            files: vec![("index.js", b"module.exports = 'v1.0';\n", 0o644)],
+        },
+        FixturePkg {
+            name: "fresh-pkg",
+            version: "1.1.0",
+            manifest: json!({"dependencies": {"fresh-dep": "^1.0.0"}}),
+            files: vec![("index.js", b"module.exports = 'v1.1';\n", 0o644)],
+        },
+        FixturePkg {
+            name: "@fresh/scoped",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("lib/index.js", b"module.exports = 'scoped';\n", 0o644)],
+        },
+        FixturePkg {
+            name: "fresh-scripted",
+            version: "1.0.0",
+            manifest: json!({"scripts": {"postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'ok')\""}}),
+            files: vec![("index.js", b"module.exports = 'scripted';\n", 0o644)],
+        },
+    ]
+}
+
+/// Serves packuments and tarballs for [`fixture_packages`], so npm resolves new packages itself.
+#[cfg(test)]
+fn start_packument_registry() -> LocalTarballRegistry {
+    LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
+        for pkg in fixture_packages() {
+            let mut manifest = pkg.manifest.clone();
+            manifest["name"] = json!(pkg.name);
+            manifest["version"] = json!(pkg.version);
+            manifest["license"] = json!("MIT");
+            let package_json = serde_json::to_vec_pretty(&manifest).unwrap();
+            let mut files: Vec<(&str, &[u8], u32)> = vec![("package.json", &package_json, 0o644)];
+            files.extend(pkg.files.iter().copied());
+            let (tgz, integrity) = build_tgz(&files);
+
+            let basename = pkg.name.rsplit('/').next().unwrap();
+            let tarball_path = format!("/{}/-/{basename}-{}.tgz", pkg.name, pkg.version);
+            manifest["dist"] = json!({
+                "tarball": format!("{base}{tarball_path}"),
+                "integrity": integrity.to_sri(),
+            });
+            if manifest.get("scripts").is_some() {
+                manifest["hasInstallScript"] = json!(true);
+            }
+            routes.insert(tarball_path, tgz);
+
+            let packument = packuments
+                .entry(pkg.name)
+                .or_insert_with(|| json!({"name": pkg.name, "dist-tags": {}, "versions": {}}));
+            packument["versions"][pkg.version] = manifest;
+            packument["dist-tags"]["latest"] = json!(pkg.version);
+        }
+        for (name, packument) in packuments {
+            routes.insert(
+                format!("/{}", name.replace('/', "%2f")),
+                serde_json::to_vec(&packument).unwrap(),
+            );
+        }
+        routes
+    })
+}
+
+#[cfg(test)]
+struct Harness {
+    tmp: tempfile::TempDir,
+    registry: LocalTarballRegistry,
+    hook: PathBuf,
+    store: PathBuf,
+}
+
+#[cfg(test)]
+impl Harness {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = start_packument_registry();
+        let hook = write_isolated_hook(&tmp.path().join("home"));
+        let store = tmp.path().join("store");
+        Self {
+            tmp,
+            registry,
+            hook,
+            store,
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.tmp.path().join(rel)
+    }
+
+    /// Creates an empty project pointing at the fixture registry.
+    fn project(&self, name: &str, npmrc_extra: &str) -> PathBuf {
+        let dir = self.path(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n{npmrc_extra}", self.registry.url("")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            "{\n  \"name\": \"extract-fixture\",\n  \"version\": \"1.0.0\"\n}\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Runs hooked npm with debug logging and its own npm cache, so hits can only come from the
+    /// Package Store.
+    fn hooked(&self, project: &Path, args: &[&str]) -> Output {
+        self.hooked_with(project, args, &[])
+    }
+
+    fn hooked_with(&self, project: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        let cache = project.with_extension("cache");
+        let mut cmd = hooked_npm_cmd(
+            project,
+            self.tmp.path(),
+            &cache,
+            &self.store,
+            &self.hook,
+            true,
+        );
+        cmd.args(args);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().unwrap();
+        assert_success("hooked npm", args, &out);
+        out
+    }
+
+    fn vanilla(&self, project: &Path, args: &[&str]) -> Output {
+        let cache = project.with_extension("cache");
+        let out = isolated_npm_cmd(project, self.tmp.path(), &cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success("vanilla npm", args, &out);
+        out
+    }
+
+    fn store_entry_count(&self) -> usize {
+        let entries = self.store.join("v1/entries");
+        let Ok(shards) = fs::read_dir(entries) else {
+            return 0;
+        };
+        shards
+            .map(|shard| {
+                fs::read_dir(shard.unwrap().path())
+                    .unwrap()
+                    .filter(|e| {
+                        !e.as_ref()
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with('.')
+                    })
+                    .count()
+            })
+            .sum()
+    }
+}
+
+#[cfg(test)]
+fn assert_success(label: &str, args: &[&str], out: &Output) {
+    assert!(
+        out.status.success(),
+        "{label} {args:?} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(test)]
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[cfg(test)]
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+/// Asserts `actual` matches the vanilla project: same `node_modules` tree (contents, modes,
+/// symlinks) and byte-identical `package.json` and `package-lock.json`.
+#[cfg(test)]
+fn assert_project_matches(vanilla: &Path, actual: &Path) {
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&actual.join("node_modules")),
+        false,
+    );
+    for file in ["package.json", "package-lock.json"] {
+        assert_eq!(
+            fs::read_to_string(actual.join(file)).unwrap(),
+            fs::read_to_string(vanilla.join(file)).unwrap(),
+            "{file} differs from vanilla npm in `{}`",
+            actual.display()
+        );
+    }
+}
+
+/// Asserts Store Entries stay read-only and pristine: no lifecycle script output was ingested.
+#[cfg(test)]
+fn assert_store_pristine(store: &Path) {
+    fn walk(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert_ne!(
+                path.file_name().unwrap(),
+                "built.txt",
+                "lifecycle script output leaked into the store: `{}`",
+                path.display()
+            );
+            let meta = fs::symlink_metadata(&path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    meta.permissions().mode() & 0o222,
+                    0,
+                    "Store Entry path `{}` is writable",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                walk(&path);
+            }
+        }
+    }
+    for shard in fs::read_dir(store.join("v1/entries")).unwrap() {
+        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
+            walk(&entry.unwrap().path());
+        }
+    }
+}
+
+#[cfg(test)]
+const INSTALL_ARGS: &[&str] = &[
+    "install",
+    "fresh-pkg@1.0.0",
+    "@fresh/scoped",
+    "fresh-scripted",
+];
+
+#[test]
+fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_install_and_update() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let first = h.project("first", "");
+    let second = h.project("second", "");
+    let vanilla = h.project("vanilla", "");
+
+    // `npm install <new-pkg>` falls back from the Fast-Path; the Extract Hook ingests each
+    // package from the tarball npm just cached.
+    let out = h.hooked(&first, INSTALL_ARGS);
+    let log = stderr(&out);
+    assert!(log.contains("hook extract hook installed"), "{log}");
+    assert_eq!(count(&log, "hook extract miss (not-cached)"), 4, "{log}");
+    assert_eq!(count(&log, "hook ingest cacache"), 4, "{log}");
+    assert_eq!(h.store_entry_count(), 4);
+
+    // A second project with an empty npm cache is served entirely from the Package Store.
+    let out = h.hooked(&second, INSTALL_ARGS);
+    let log = stderr(&out);
+    assert_eq!(count(&log, "hook extract hit (store"), 4, "{log}");
+    assert_eq!(count(&log, "hook extract miss"), 0, "{log}");
+    assert!(
+        log.contains("hook extract hook: hits=4 misses=0 bypassed=0"),
+        "{log}"
+    );
+
+    h.vanilla(&vanilla, INSTALL_ARGS);
+    assert_project_matches(&vanilla, &first);
+    assert_project_matches(&vanilla, &second);
+
+    // `npm update` never reaches the Fast-Path but still goes through the Extract Hook.
+    let log = stderr(&h.hooked(&first, &["update"]));
+    assert!(!log.contains("fast-path"), "{log}");
+    assert_eq!(count(&log, "hook extract miss (not-cached)"), 1, "{log}");
+    assert_eq!(count(&log, "hook ingest cacache"), 1, "{log}");
+    let log = stderr(&h.hooked(&second, &["update"]));
+    assert_eq!(count(&log, "hook extract hit (store"), 1, "{log}");
+    h.vanilla(&vanilla, &["update"]);
+    assert!(
+        fs::read_to_string(vanilla.join("node_modules/fresh-pkg/index.js"))
+            .unwrap()
+            .contains("v1.1")
+    );
+    assert_project_matches(&vanilla, &first);
+    assert_project_matches(&vanilla, &second);
+
+    assert_eq!(h.store_entry_count(), 5);
+    assert_store_pristine(&h.store);
+}
+
+#[test]
+fn extract_hook_serves_linked_install_strategy_and_matches_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let linked = "install-strategy=linked\n";
+    let first = h.project("first", linked);
+    let second = h.project("second", linked);
+    let vanilla = h.project("vanilla", linked);
+    let args = &["install", "fresh-pkg@1.0.0", "@fresh/scoped"];
+
+    // Linked `.store` nodes carry no integrity; the hook recovers it from the ideal tree.
+    let log = stderr(&h.hooked(&first, args));
+    assert_eq!(count(&log, "hook extract miss (not-cached)"), 3, "{log}");
+    assert_eq!(count(&log, "hook ingest cacache"), 3, "{log}");
+    let log = stderr(&h.hooked(&second, args));
+    assert!(
+        log.contains("hook extract hook: hits=3 misses=0 bypassed=0"),
+        "{log}"
+    );
+    h.vanilla(&vanilla, args);
+    assert!(
+        vanilla.join("node_modules/.store").is_dir(),
+        "fixture must use the linked layout"
+    );
+    assert_project_matches(&vanilla, &first);
+    assert_project_matches(&vanilla, &second);
+
+    // `npm ci` from the lockfile is ineligible for the Fast-Path under `linked` and is served
+    // by the Extract Hook.
+    let ci_hooked = h.project("ci-hooked", linked);
+    let ci_vanilla = h.project("ci-vanilla", linked);
+    for dir in [&ci_hooked, &ci_vanilla] {
+        for file in ["package.json", "package-lock.json"] {
+            fs::copy(vanilla.join(file), dir.join(file)).unwrap();
+        }
+    }
+    let log = stderr(&h.hooked(&ci_hooked, &["ci"]));
+    assert!(
+        log.contains("hook extract hook: hits=3 misses=0 bypassed=0"),
+        "{log}"
+    );
+    h.vanilla(&ci_vanilla, &["ci"]);
+    assert_project_matches(&ci_vanilla, &ci_hooked);
+
+    assert_store_pristine(&h.store);
+}
+
+/// The worker either crashes (SIGKILL after answering its first request) or hangs (stages a
+/// partial package and never answers). Both installs must complete through npm's own extract,
+/// leave no staging directories behind, and kill a hung worker.
+#[cfg(unix)]
+#[test]
+fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let warm = h.project("warm", "");
+    h.hooked(&warm, INSTALL_ARGS);
+
+    let fake = h.path("fake-worker.cjs");
+    fs::write(&fake, FAKE_WORKER).unwrap();
+    let vanilla = h.project("vanilla", "");
+    h.vanilla(&vanilla, INSTALL_ARGS);
+
+    for mode in ["crash", "hang"] {
+        let wrapper = h.path(&format!("npm-reflink-{mode}"));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = worker ]; then exec node '{}' {mode} '{}' \"$@\"; fi\nexec '{}' \"$@\"\n",
+            fake.display(),
+            bin_path().display(),
+            bin_path().display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake_log = h.path(&format!("{mode}.log"));
+        let project = h.project(mode, "");
+        let out = {
+            let cache = project.with_extension("cache");
+            let mut cmd = hooked_npm_cmd(&project, h.tmp.path(), &cache, &h.store, &h.hook, true);
+            cmd.args(INSTALL_ARGS)
+                .env("NPM_REFLINK_BIN", &wrapper)
+                .env("FAKE_WORKER_LOG", &fake_log)
+                .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "300");
+            cmd.output().unwrap()
+        };
+        assert_success(mode, INSTALL_ARGS, &out);
+        let log = stderr(&out);
+        let fake_events = fs::read_to_string(&fake_log).unwrap();
+        assert!(log.contains("extract worker unavailable"), "{mode}: {log}");
+        match mode {
+            "crash" => {
+                assert!(fake_events.contains("served 1"), "{fake_events}");
+                assert!(fake_events.contains("crash"), "{fake_events}");
+                assert!(log.contains("worker exited with SIGKILL"), "{log}");
+            }
+            _ => {
+                assert!(fake_events.contains("staged"), "{fake_events}");
+                assert!(log.contains("timed out after 300ms"), "{log}");
+            }
+        }
+        assert_project_matches(&vanilla, &project);
+
+        let pid: i32 = fake_events
+            .lines()
+            .find_map(|l| l.strip_prefix("start pid="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "{mode}: fake worker {pid} still running after npm exited"
+        );
+    }
+    assert_store_pristine(&h.store);
+}
+
+/// Fake `npm-reflink worker` for [`extract_hook_falls_back_when_the_worker_crashes_or_hangs`].
+#[cfg(test)]
+const FAKE_WORKER: &str = r#"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const [mode, real, ...args] = process.argv.slice(2);
+const note = (msg) => fs.appendFileSync(process.env.FAKE_WORKER_LOG, `${msg}\n`);
+note(`start pid=${process.pid}`);
+let buf = '';
+const lines = (chunk, onLine) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\n')) !== -1) {
+    const line = buf.slice(0, i + 1);
+    buf = buf.slice(i + 1);
+    onLine(line);
+  }
+};
+if (mode === 'hang') {
+  // Stage a partial package exactly where the real worker would, then never answer.
+  process.stdin.on('data', (chunk) => lines(chunk, (line) => {
+    const req = JSON.parse(line);
+    if (req.op !== 'extract') return;
+    const staging = path.join(path.dirname(req.dest), `.npm-reflink-x-${process.pid}-${req.id}-${path.basename(req.dest)}`);
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(staging, 'partial'), '');
+    note(`staged ${staging}`);
+  }));
+  setInterval(() => {}, 1000);
+} else {
+  // Let the real worker answer the first request, then die by SIGKILL on the next one.
+  const child = spawn(real, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+  let forwarded = false;
+  let served = false;
+  let wantCrash = false;
+  const crash = () => {
+    note('crash');
+    child.kill('SIGKILL');
+    process.kill(process.pid, 'SIGKILL');
+  };
+  child.stdout.on('data', (chunk) => {
+    process.stdout.write(chunk, () => {
+      served = true;
+      note('served 1');
+      if (wantCrash) crash();
+    });
+  });
+  process.stdin.on('data', (chunk) => lines(chunk, (line) => {
+    if (!forwarded) {
+      forwarded = true;
+      child.stdin.write(line);
+    } else if (served) {
+      crash();
+    } else {
+      wantCrash = true;
+    }
+  }));
+}
+"#;
