@@ -924,7 +924,6 @@ mod tests {
         assert!(!s3.exists());
     }
 
-    #[cfg(unix)]
     /// Plain `rename(2)` replaces an existing empty directory, which used to be recorded as
     /// `Created` and deleted on rollback. It must be displaced and restored instead.
     #[cfg(unix)]
@@ -952,6 +951,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn swap_replaces_symlink_target_without_deleting_symlink_destination() {
         use std::os::unix::fs::symlink;
