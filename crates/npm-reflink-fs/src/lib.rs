@@ -1133,12 +1133,18 @@ fn is_debug_enabled() -> bool {
     std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Creates a uniquely named private directory in `dir` for probe files. Dropping the returned
-/// [`tempfile::TempDir`] removes it and only what the probe put inside.
+/// Creates a uniquely named private directory in `dir` for probe files. On Unix it is created
+/// `0o700` (not `0o777` minus umask), so other users cannot tamper with the probe. Dropping the
+/// returned [`tempfile::TempDir`] removes it and only what the probe put inside.
 fn probe_scratch_dir(dir: &Path) -> io::Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(".npm-reflink-probe-")
-        .tempdir_in(dir)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".npm-reflink-probe-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(dir)
 }
 
 fn prepare_probe_source(
@@ -1723,6 +1729,14 @@ mod tests {
         let (_store, entry) = ingest_sample_entry(&store_root, "ro-probe", 0x55);
         let caps = probe(entry.path(), &work_dir).unwrap();
         assert!(caps.same_device);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_scratch_dir_is_owner_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let scratch = probe_scratch_dir(temp.path()).unwrap();
+        assert_eq!(mode_bits(scratch.path()), 0o700);
     }
 
     #[test]
