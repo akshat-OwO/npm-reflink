@@ -455,21 +455,21 @@ cmd_lima_up() {
       || lima_up_failed "cannot read the identity of Lima disk ${disk}"
     printf 'disk=%s %s\n' "$disk" "$identity" >> "$LIMA_MARKER"
   done
-  local up_log
+  local up_log up_status=0 created=0
   up_log="$(mktemp "${TMPDIR:-/tmp}/npm-reflink-verify-lima-up.XXXXXX")"
-  "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | tee "$up_log" || {
-    rm -f "$up_log"
-    lima_up_failed "sandbox.sh up failed"
-  }
-  # sandbox.sh prints this line only on its create branch; without it the VM was reused, and a
-  # reused VM is not this run's to delete.
-  if ! grep -Fq "Creating and starting Lima instance '${LIMA_INSTANCE}'" "$up_log"; then
-    rm -f "$up_log"
-    lima_up_failed "sandbox.sh up reused an existing ${LIMA_INSTANCE} instead of creating it"
+  "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | tee "$up_log" || up_status=$?
+  # sandbox.sh prints this line only on its create branch, so it proves this run created the VM,
+  # even when a later step (such as the guest readiness check) fails. A reused VM never gets it.
+  if grep -Fq "Creating and starting Lima instance '${LIMA_INSTANCE}'" "$up_log"; then
+    created=1
   fi
   rm -f "$up_log"
-  identity="$(lima_identity)" || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
-  printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+  if [ "$created" = 1 ] && identity="$(lima_identity)"; then
+    printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+  fi
+  [ "$up_status" = 0 ] || lima_up_failed "sandbox.sh up failed"
+  [ "$created" = 1 ] || lima_up_failed "sandbox.sh up reused an existing ${LIMA_INSTANCE} instead of creating it"
+  grep -q '^instance=' "$LIMA_MARKER" || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
   sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
