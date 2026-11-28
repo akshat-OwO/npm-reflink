@@ -1,6 +1,6 @@
 # Rust Engineering Standards
 
-Adapted from production Rust CLI architecture patterns (including `vercel/turborepo`) for `npm-store`.
+Adapted from production Rust CLI architecture patterns (including `vercel/turborepo`) for `npm-reflink`.
 
 ## Workspace & Crate Structure
 
@@ -20,7 +20,7 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
 - **`clippy.toml`:**
   - `allow-unwrap-in-tests = true` and `allow-expect-in-tests = true` so tests stay concise while production code stays panic-free.
   - `disallowed-types = ["std::collections::hash_map::DefaultHasher"]` to prevent non-deterministic cache/store keys.
-- **Formatting (`.rustfmt.toml`):** `max_width = 100`, `imports_granularity = "Crate"`, `group_imports = "StdExternalCrate"`.
+- **Formatting (`.rustfmt.toml`):** `max_width = 100`, `imports_granularity = "Crate"`, `group_imports = "StdExternalCrate"`. The two import options are nightly-only, so format with the nightly pinned in `.github/workflows/ci.yml` (`RUSTFMT_TOOLCHAIN`): `cargo +nightly-2026-11-20 fmt`. Stable `cargo fmt` silently skips them.
 - **Cargo alias (`.cargo/config.toml`):** Define `lint = "clippy --workspace --all-targets -- -D warnings"` and keep all warnings fixed rather than suppressed; any `#[allow(...)]` requires a `reason = "..."` explaining the invariant.
 
 ## Error Handling
@@ -43,4 +43,4 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
 
 - **Pre-allocate on hot paths:** Use `with_capacity` for lockfile package maps, path collections, and buffers; avoid redundant clones inside `rayon` parallel iterators.
 - **Measure before optimizing:** Verify optimizations against real lockfiles (`microsoft/TypeScript`, `WordPress/gutenberg`) and track parse, plan, materialize, bin-link, and hidden-lockfile timings separately.
-- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; run the full gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) before completion.
+- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; run the full gate (`cargo +nightly-2026-11-20 fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) before completion.
