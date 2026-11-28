@@ -31,7 +31,8 @@ fn help_hides_plan_subcommand() {
 fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     let empty_home = TempDir::new().unwrap();
 
-    let run = |fixture: &str, npm_args: &[&str]| -> serde_json::Value {
+    let fake_install = TempDir::new().unwrap();
+    let run_with = |fixture: &str, npm_args: &[&str], runtime: bool| -> serde_json::Value {
         let mut cmd = Command::new(bin_path());
         cmd.arg("plan")
             .arg("--cwd")
@@ -39,8 +40,16 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
             .arg("--os")
             .arg("darwin")
             .arg("--cpu")
-            .arg("arm64")
-            .arg("--")
+            .arg("arm64");
+        if runtime {
+            cmd.arg("--node")
+                .arg(fake_install.path().join("bin/node"))
+                .arg("--npm-dir")
+                .arg(fake_install.path().join("lib/node_modules/npm"));
+        } else {
+            cmd.env("PATH", "");
+        }
+        cmd.arg("--")
             .args(npm_args)
             .env("HOME", empty_home.path())
             .env(
@@ -63,10 +72,20 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
+    let run = |fixture: &str, npm_args: &[&str]| run_with(fixture, npm_args, true);
 
+    let monorepo = run("workspace-monorepo", &["ci", "--no-audit"]);
+    assert_eq!(monorepo["status"], "eligible");
+    assert_eq!(monorepo, run("workspace-monorepo", &["ci", "--no-audit"]));
+
+    // Root `overrides` send TypeScript to npm.
     let ts = run("typescript", &["ci", "--no-audit"]);
-    assert_eq!(ts["status"], "eligible");
-    assert_eq!(ts["detail"]["nodes"].as_array().unwrap().len(), 337);
+    assert_eq!(ts["status"], "ineligible");
+    assert_eq!(ts["detail"]["reason"], "overrides");
+
+    // With no `--node`/`--npm-dir` and nothing on PATH, npm's config files are unknown.
+    let unknown = run_with("workspace-monorepo", &["ci"], false);
+    assert_eq!(unknown["detail"]["reason"], "unknown_npm_runtime");
 
     let gutenberg = run("gutenberg", &["ci"]);
     assert_eq!(gutenberg["status"], "ineligible");

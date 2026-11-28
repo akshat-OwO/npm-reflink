@@ -1,7 +1,13 @@
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use clap::{Args, Parser, Subcommand};
-use npm_reflink_core::eligibility::{Platform, evaluate_dir};
+use npm_reflink_core::eligibility::{NpmRuntime, Platform, evaluate_dir};
 
 /// Rust-powered global Package Store for npm.
 #[derive(Debug, Parser)]
@@ -36,6 +42,15 @@ struct PlanArgs {
     #[arg(long)]
     libc: Option<String>,
 
+    /// Node binary that runs npm (`process.execPath`). Defaults to `node` on `PATH`.
+    #[arg(long)]
+    node: Option<PathBuf>,
+
+    /// npm's package directory (holds npm's `package.json` and builtin `npmrc`). Defaults to the
+    /// package behind `npm` on `PATH`.
+    #[arg(long)]
+    npm_dir: Option<PathBuf>,
+
     /// Raw npm arguments passed after `--` (for example `-- ci --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -63,17 +78,24 @@ fn run_plan(args: PlanArgs) -> ExitCode {
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let home = home_dir_from_env().map(PathBuf::from);
-    let default_global_rc = env
-        .get("PREFIX")
-        .filter(|p| !p.is_empty())
-        .map(|p| PathBuf::from(p).join("etc").join("npmrc"));
+    let path_var = std::env::var_os("PATH");
+    let runtime =
+        args.node
+            .or_else(|| find_on_path(path_var.as_ref(), "node"))
+            .zip(args.npm_dir.or_else(|| {
+                find_on_path(path_var.as_ref(), "npm").and_then(|bin| npm_dir_of(&bin))
+            }))
+            .map(|(node_exec_path, npm_dir)| NpmRuntime {
+                node_exec_path,
+                npm_dir,
+            });
     let decision = evaluate_dir(
         &args.cwd,
         &args.npm_argv,
         platform,
         &env,
         home.as_deref(),
-        default_global_rc.as_deref(),
+        runtime.as_ref(),
     );
 
     match serde_json::to_string_pretty(&decision) {
@@ -86,6 +108,37 @@ fn run_plan(args: PlanArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Returns the first executable named `name` on `path_var`, with symlinks resolved.
+fn find_on_path(path_var: Option<&OsString>, name: &str) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ""]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(path_var?)
+        .flat_map(|dir| {
+            names
+                .iter()
+                .map(move |ext| dir.join(format!("{name}{ext}")))
+        })
+        .find(|candidate| candidate.is_file())
+        .and_then(|found| fs::canonicalize(found).ok())
+}
+
+/// Walks up from npm's resolved bin script to the directory holding npm's own `package.json`.
+fn npm_dir_of(npm_bin: &Path) -> Option<PathBuf> {
+    npm_bin
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            fs::read_to_string(dir.join("package.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|pkg| pkg["name"] == "npm")
+        })
+        .map(Path::to_path_buf)
 }
 
 fn home_dir_from_env() -> Option<OsString> {

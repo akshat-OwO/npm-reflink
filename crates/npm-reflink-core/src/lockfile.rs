@@ -644,6 +644,11 @@ pub struct Manifest<'a> {
         deserialize_with = "borrowed::cow_keyed_map"
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
+
+    /// Root `overrides`, kept only so eligibility can detect them (npm reads them from the root
+    /// manifest alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<serde_json::Value>,
 }
 
 impl<'a> Manifest<'a> {
@@ -699,6 +704,7 @@ impl<'a> Manifest<'a> {
                 .into_iter()
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
+            overrides: self.overrides,
         }
     }
 }
@@ -1046,7 +1052,21 @@ fn glob_could_match_descendant(pattern: &str, dir_posix: &str) -> bool {
         .all(|(d, p)| segment_matches(p, d))
 }
 
+/// Returns whether `pattern` only uses glob syntax that [`glob_matches`] implements the way npm's
+/// `glob`/`minimatch` do. Extglobs (`@(a|b)`, `!(a)`, `+(a)`, `*(a)`, `?(a)`), brace ranges
+/// (`{1..3}`), POSIX classes (`[[:alpha:]]`) and `#` comments are not implemented.
+pub(crate) fn workspace_pattern_supported(pattern: &str) -> bool {
+    let body = pattern.trim_start_matches('!');
+    !(body.contains(['(', ')'])
+        || body.contains("[:")
+        || (body.contains('{') && body.contains(".."))
+        || body.starts_with('#'))
+}
+
 /// Minimatch-compatible glob matcher for POSIX workspace paths (`*`, `?`, `**`, `[...]`, `{a,b}`).
+///
+/// Like `glob`'s default `dot: false` (which `@npmcli/map-workspaces` keeps), wildcards never
+/// match a segment that starts with `.` unless the pattern segment starts with `.` too.
 pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     let expanded = expand_braces(pattern);
     expanded.iter().any(|pat| {
@@ -1107,7 +1127,10 @@ fn match_segments(pat: &[&str], text: &[&str]) -> bool {
         (None, None) => true,
         (Some(&"**"), _) => {
             // `**` matches zero or more path segments.
-            match_segments(&pat[1..], text) || (!text.is_empty() && match_segments(pat, &text[1..]))
+            match_segments(&pat[1..], text)
+                || text
+                    .first()
+                    .is_some_and(|t| !t.starts_with('.') && match_segments(pat, &text[1..]))
         }
         (Some(p), Some(t)) => segment_matches(p, t) && match_segments(&pat[1..], &text[1..]),
         _ => false,
@@ -1115,6 +1138,9 @@ fn match_segments(pat: &[&str], text: &[&str]) -> bool {
 }
 
 fn segment_matches(pat: &str, text: &str) -> bool {
+    if text.starts_with('.') && !pat.starts_with('.') {
+        return false;
+    }
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
     segment_match_chars(&p, &t)

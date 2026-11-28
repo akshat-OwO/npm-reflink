@@ -24,6 +24,7 @@ use crate::{
     lockfile::{
         Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
         matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
+        workspace_pattern_supported,
     },
     store::Integrity,
 };
@@ -232,6 +233,7 @@ enum LocationMode {
 /// Precedence layer from which a config key originated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigSource {
+    Builtin,
     Global,
     User,
     Project,
@@ -242,6 +244,7 @@ enum ConfigSource {
 impl ConfigSource {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Builtin => "builtin",
             Self::Global => "global",
             Self::User => "user",
             Self::Project => "project",
@@ -292,11 +295,46 @@ struct ConfigLayer {
     scoped_registries: BTreeMap<String, String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
+    prefix: Option<String>,
     read_error: Option<(String, String)>,
 }
 
+/// Location of the Node.js and npm installation that runs the install. npm derives its builtin
+/// config file and its default global prefix from these paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpmRuntime {
+    /// Node's `process.execPath`.
+    pub node_exec_path: PathBuf,
+    /// npm's package directory (the directory containing npm's `package.json`).
+    pub npm_dir: PathBuf,
+}
+
+impl NpmRuntime {
+    /// Mirrors `workspaces/config/lib/index.js#L322-L344` (`loadGlobalPrefix`).
+    fn default_global_prefix(
+        &self,
+        env: &BTreeMap<String, String>,
+        platform: &Platform,
+    ) -> PathBuf {
+        if let Some(prefix) = env.get("PREFIX").filter(|p| !p.is_empty()) {
+            return PathBuf::from(prefix);
+        }
+        let exec_dir = self.node_exec_path.parent().unwrap_or(&self.node_exec_path);
+        if platform.os == "win32" {
+            return exec_dir.to_path_buf();
+        }
+        let prefix = exec_dir.parent().unwrap_or(exec_dir);
+        match env.get("DESTDIR").filter(|d| !d.is_empty()) {
+            // `path.join(DESTDIR, prefix)` concatenates even when `prefix` is absolute.
+            Some(destdir) => Path::new(destdir).join(prefix.strip_prefix("/").unwrap_or(prefix)),
+            None => prefix.to_path_buf(),
+        }
+    }
+}
+
 /// Loaded npm configuration layers with npm's precedence:
-/// `CLI flags > npm_config_* env > project .npmrc > user .npmrc > global .npmrc > defaults`.
+/// `CLI flags > npm_config_* env > project .npmrc > user .npmrc > global npmrc > builtin npmrc >
+/// defaults`.
 ///
 /// Mirrors `workspaces/config/lib/index.js#L49-L55, L241-L273, L343-L357, L643-L771`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +342,7 @@ pub struct NpmConfig {
     /// Target host runtime platform (`os`, `cpu`, `libc`).
     pub platform: Platform,
     node_env_production: bool,
+    builtin: ConfigLayer,
     global: ConfigLayer,
     user: ConfigLayer,
     project: ConfigLayer,
@@ -316,6 +355,7 @@ impl NpmConfig {
         Self {
             platform,
             node_env_production: false,
+            builtin: ConfigLayer::default(),
             global: ConfigLayer::default(),
             user: ConfigLayer::default(),
             project: ConfigLayer::default(),
@@ -353,6 +393,7 @@ impl NpmConfig {
         Self {
             platform,
             node_env_production,
+            builtin: ConfigLayer::default(),
             global,
             user,
             project,
@@ -360,27 +401,33 @@ impl NpmConfig {
         }
     }
 
-    /// Loads npm configuration from disk (`project .npmrc`, `user .npmrc`, `global .npmrc`) and
-    /// `npm_config_*` environment variables, following npm's file discovery and precedence rules
-    /// (`workspaces/config/lib/index.js#L252-L264, L664-L771`).
+    /// Loads npm configuration from disk (builtin `<npm>/npmrc`, project `.npmrc`, user
+    /// `.npmrc`, global `npmrc`) and `npm_config_*` environment variables, following npm's file
+    /// discovery and precedence rules (`workspaces/config/lib/index.js#L241-L344, L663-L771`).
     pub fn load(
         cwd: &Path,
         env: &BTreeMap<String, String>,
         home: Option<&Path>,
-        default_global_rc: Option<&Path>,
+        runtime: &NpmRuntime,
         platform: Platform,
     ) -> Self {
         let node_env_production = env.get("NODE_ENV").is_some_and(|v| v == "production");
         let env_layer = parse_env_layer(env);
 
+        // Mirrors `workspaces/config/lib/index.js#L249-L250, L663-L665`: `<npmPath>/npmrc` is
+        // the builtin layer, above defaults and below every other source.
+        let builtin = load_npmrc_file(&runtime.npm_dir.join("npmrc"), env);
+        let expand = |p: &String| expand_config_path(p, cwd, home);
+
         let default_user_path = home.map(|h| h.join(".npmrc"));
-        let env_userconfig = env_layer
-            .userconfig
-            .as_deref()
-            .map(|p| expand_config_path(p, cwd, home));
+        let env_userconfig = env_layer.userconfig.as_ref().map(expand);
+        let builtin_userconfig = builtin.userconfig.as_ref().map(expand);
 
         let project_path = cwd.join(".npmrc");
-        let initial_user_path = env_userconfig.clone().or_else(|| default_user_path.clone());
+        let initial_user_path = env_userconfig
+            .clone()
+            .or_else(|| builtin_userconfig.clone())
+            .or_else(|| default_user_path.clone());
 
         // Mirrors `workspaces/config/lib/index.js#L688`: skip project `.npmrc` when it points to
         // the exact same file as `userconfig`.
@@ -393,38 +440,40 @@ impl NpmConfig {
             load_npmrc_file(&project_path, env)
         };
 
-        // Mirrors `workspaces/config/lib/index.js#L256-L260`: project `.npmrc` can override
-        // `userconfig` when env did not set it.
+        // Mirrors `workspaces/config/lib/index.js#L256-L260`: env, project or builtin config can
+        // override `userconfig`.
         let user_path = env_userconfig
-            .or_else(|| {
-                project
-                    .userconfig
-                    .as_deref()
-                    .map(|p| expand_config_path(p, cwd, home))
-            })
+            .or_else(|| project.userconfig.as_ref().map(expand))
+            .or(builtin_userconfig)
             .or(default_user_path);
         let user = user_path
             .as_deref()
             .map(|p| load_npmrc_file(p, env))
             .unwrap_or_default();
 
-        // Mirrors `workspaces/config/lib/index.js#L259-L263`: env, project, or user config can
-        // override `globalconfig`.
-        let global_path = env_layer
-            .globalconfig
-            .as_deref()
-            .or(project.globalconfig.as_deref())
-            .or(user.globalconfig.as_deref())
-            .map(|p| expand_config_path(p, cwd, home))
-            .or_else(|| default_global_rc.map(Path::to_path_buf));
-        let global = global_path
-            .as_deref()
-            .map(|p| load_npmrc_file(p, env))
-            .unwrap_or_default();
+        // Mirrors `workspaces/config/lib/index.js#L259-L263, L297-L316`: an explicit
+        // `globalconfig` wins; otherwise it defaults to `<prefix>/etc/npmrc`, where `prefix` is
+        // the highest-precedence value loaded so far, falling back to the default global prefix.
+        let layers_so_far = [&env_layer, &project, &user, &builtin];
+        let global_path = layers_so_far
+            .iter()
+            .find_map(|l| l.globalconfig.as_ref())
+            .map(expand)
+            .unwrap_or_else(|| {
+                layers_so_far
+                    .iter()
+                    .find_map(|l| l.prefix.as_ref())
+                    .map(expand)
+                    .unwrap_or_else(|| runtime.default_global_prefix(env, &platform))
+                    .join("etc")
+                    .join("npmrc")
+            });
+        let global = load_npmrc_file(&global_path, env);
 
         Self {
             platform,
             node_env_production,
+            builtin,
             global,
             user,
             project,
@@ -576,6 +625,11 @@ pub enum PlannedNodeKind {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum IneligibleReason {
     MissingCommand,
+    UnknownNpmRuntime,
+    Overrides,
+    UnsupportedWorkspacePattern {
+        pattern: String,
+    },
     UnsupportedCommand {
         command: String,
     },
@@ -674,6 +728,13 @@ impl fmt::Display for IneligibleReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingCommand => f.write_str("no npm command provided"),
+            Self::UnknownNpmRuntime => {
+                f.write_str("node and npm locations are unknown, so npm's config files are unknown")
+            }
+            Self::Overrides => f.write_str("root `package.json` declares `overrides`"),
+            Self::UnsupportedWorkspacePattern { pattern } => {
+                write!(f, "unsupported workspace glob syntax in `{pattern}`")
+            }
             Self::UnsupportedCommand { command } => {
                 write!(f, "unsupported npm command `{command}`")
             }
@@ -789,14 +850,19 @@ pub fn evaluate_dir(
     platform: Platform,
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
-    default_global_rc: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
 ) -> Eligibility {
     let (command, argv) = match split_npm_argv(raw_npm_argv) {
         Ok(parts) => parts,
         Err(reason) => return Eligibility::Ineligible(reason),
     };
 
-    let config = NpmConfig::load(cwd, env, home, default_global_rc, platform);
+    // Without npm's location the builtin and default global config files are unknown, and either
+    // can change the tree.
+    let Some(runtime) = runtime else {
+        return Eligibility::Ineligible(IneligibleReason::UnknownNpmRuntime);
+    };
+    let config = NpmConfig::load(cwd, env, home, runtime, platform);
 
     // Mirrors `workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`:
     // `npm-shrinkwrap.json` takes priority over `package-lock.json` if present.
@@ -1442,8 +1508,8 @@ struct EffectiveConfig {
     scoped_registries: BTreeMap<String, String>,
 }
 
-/// Flattens npm configuration layers in precedence order (`default < global < user < project <
-/// env < cli`) and rejects any unsupported or invalid tree-affecting settings.
+/// Flattens npm configuration layers in precedence order (`default < builtin < global < user <
+/// project < env < cli`) and rejects any unsupported or invalid tree-affecting settings.
 ///
 /// Mirrors `workspaces/config/lib/index.js#L216-L219` and
 /// `workspaces/config/lib/definitions/definitions.js`.
@@ -1452,7 +1518,8 @@ fn flatten_config(
     cli: &ConfigLayer,
     cmd: InstallCommand,
 ) -> Result<EffectiveConfig, IneligibleReason> {
-    let layers: [(ConfigSource, &ConfigLayer); 5] = [
+    let layers: [(ConfigSource, &ConfigLayer); 6] = [
+        (ConfigSource::Builtin, &config.builtin),
         (ConfigSource::Global, &config.global),
         (ConfigSource::User, &config.user),
         (ConfigSource::Project, &config.project),
@@ -2215,6 +2282,11 @@ fn apply_config_entry(
                 layer.globalconfig = Some(p);
             }
         }
+        "prefix" => {
+            if let Some(p) = parse_non_empty_string(&value, env) {
+                layer.prefix = Some(p);
+            }
+        }
         _ => {}
     }
 }
@@ -2469,6 +2541,31 @@ fn check_manifests_in_sync<'a>(
     root_lock: &LockfilePackage<'a>,
     manifests: &ProjectManifests<'_>,
 ) -> Result<BTreeSet<String>, IneligibleReason> {
+    // 0a. Root `overrides` can make npm reject a lockfile whose dependency maps still match
+    //     (`lib/commands/ci.js#L67-L80` rebuilds the ideal tree with overrides applied). Fall
+    //     back to npm until overrides are verified against the locked tree.
+    if manifests
+        .root
+        .overrides
+        .as_ref()
+        .is_some_and(|o| o.as_object().is_none_or(|m| !m.is_empty()))
+    {
+        return Err(IneligibleReason::Overrides);
+    }
+
+    // 0b. Both workspace views below rely on our glob matcher, which does not implement every
+    //     minimatch feature. Fall back when a pattern uses syntax outside the supported subset.
+    let manifest_patterns = manifests.root.workspaces.iter().flat_map(|w| w.patterns());
+    let lock_patterns = root_lock.workspaces.iter().flat_map(|w| w.patterns());
+    if let Some(pattern) = manifest_patterns
+        .chain(lock_patterns)
+        .find(|p| !workspace_pattern_supported(p))
+    {
+        return Err(IneligibleReason::UnsupportedWorkspacePattern {
+            pattern: pattern.to_string(),
+        });
+    }
+
     // 1. Root name & version sync (`validate-lockfile.js#L21`, `node.js#L335`).
     check_name_and_version(
         "",
