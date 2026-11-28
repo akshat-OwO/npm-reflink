@@ -41,6 +41,18 @@ pub fn npm_version() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Returns `false` (skip) when npm is not on `PATH`, unless parity is required.
+pub fn assert_npm_available() -> bool {
+    if npm_version().is_some() {
+        return true;
+    }
+    assert!(
+        !require_npm_parity(),
+        "npm not found on PATH while NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+    );
+    false
+}
+
 pub fn npm_major_version() -> Option<u32> {
     npm_version()?.split('.').next()?.parse().ok()
 }
@@ -188,6 +200,12 @@ pub struct LocalTarballRegistry {
 
 impl LocalTarballRegistry {
     pub fn start(routes: BTreeMap<String, Vec<u8>>) -> Self {
+        Self::start_with(|_| routes)
+    }
+
+    /// Starts the registry, building its routes from the base URL (for packuments whose
+    /// `dist.tarball` must point back at this server).
+    pub fn start_with(build_routes: impl FnOnce(&str) -> BTreeMap<String, Vec<u8>>) -> Self {
         use std::{
             io::{Read as _, Write as _},
             net::TcpListener,
@@ -200,6 +218,8 @@ impl LocalTarballRegistry {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let routes = build_routes(&base_url);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -222,8 +242,13 @@ impl LocalTarballRegistry {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("");
                 if let Some(body) = routes.get(path) {
+                    let content_type = if path.ends_with(".tgz") {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    };
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
@@ -237,7 +262,7 @@ impl LocalTarballRegistry {
         });
 
         Self {
-            base_url: format!("http://{addr}"),
+            base_url,
             addr,
             stop,
             handle: Some(handle),
@@ -280,6 +305,7 @@ pub fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command
         .env_remove("NPM_REFLINK_DEBUG")
         .env_remove("NPM_REFLINK_ACTIVE_DIRS")
         .env_remove("NPM_REFLINK_TIMEOUT_MS")
+        .env_remove("NPM_REFLINK_WORKER_TIMEOUT_MS")
         .env_remove("npm_config_omit")
         .env_remove("npm_config_include")
         .env_remove("npm_config_production")
@@ -288,6 +314,55 @@ pub fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command
         .env_remove("npm_config_silent")
         .env_remove("npm_config_quiet")
         .env_remove("npm_config_json");
+    cmd
+}
+
+/// Ensures `~/.npm-reflink/hook.cjs` is materialized via `npm-reflink hook path` inside an
+/// isolated `HOME` directory and returns the hook path.
+pub fn write_isolated_hook(home: &Path) -> PathBuf {
+    let out = Command::new(bin_path())
+        .args(["hook", "path"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "npm-reflink hook path failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let path = PathBuf::from(&printed);
+    assert_eq!(path, home.join(".npm-reflink/hook.cjs"));
+    assert!(path.is_file(), "hook file should exist at {printed}");
+    path
+}
+
+/// Formats `NODE_OPTIONS` with `--require <hook>`, quoting the path if it contains whitespace.
+pub fn node_options_for_hook(hook_path: &Path) -> String {
+    let s = hook_path.to_string_lossy();
+    if s.chars().any(char::is_whitespace) {
+        format!("--require \"{s}\"")
+    } else {
+        format!("--require {s}")
+    }
+}
+
+/// Builds an isolated `npm` command with `NODE_OPTIONS=--require <hook>`, isolated store, and
+/// isolated cache/config.
+pub fn hooked_npm_cmd(
+    cwd: &Path,
+    scratch: &Path,
+    cache_dir: &Path,
+    store_dir: &Path,
+    hook_path: &Path,
+    debug: bool,
+) -> Command {
+    let mut cmd = isolated_npm_cmd(cwd, scratch, cache_dir);
+    cmd.env("NODE_OPTIONS", node_options_for_hook(hook_path))
+        .env("NPM_REFLINK_DIR", store_dir);
+    if debug {
+        cmd.env("NPM_REFLINK_DEBUG", "1");
+    }
     cmd
 }
 
