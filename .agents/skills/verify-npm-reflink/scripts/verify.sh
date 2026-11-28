@@ -19,11 +19,12 @@ usage() {
 Usage: .agents/skills/verify-npm-reflink/scripts/verify.sh <command> [args...]
 
 Run setup:
-  launch [--run-dir DIR] [--evidence DIR] [--npm-bin DIR] [--no-build]
+  launch [--run-dir DIR] [--evidence DIR] [--npm-bin DIR] [--umask MASK] [--no-build]
       Build target/release/npm-reflink (or $CARGO_TARGET_DIR/release), create an isolated
       run directory, write <run>/env.sh, write the hook under the isolated HOME, and print
       `READY run=<dir> ...`. --run-dir must be new or empty and sit on the filesystem under
-      test. --evidence defaults to <repo>/.verify/<os>-<fs>.
+      test. --evidence defaults to <repo>/.verify/<os>-<fs>. --umask (default 022) is applied
+      to every driven command; npm honors it and Materialization does not.
   doctor <run>
       Check the binary version, hook path and version, store writability, isolation, and
       clone support. Uses `npm-reflink doctor` when the binary has it, else the
@@ -83,12 +84,13 @@ require_run() {
 }
 
 cmd_launch() {
-  local run="" evidence="" npm_bin="" build=1
+  local run="" evidence="" npm_bin="" mask="022" build=1
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --run-dir) run="${2:?}"; shift 2 ;;
       --evidence) evidence="${2:?}"; shift 2 ;;
       --npm-bin) npm_bin="${2:?}"; shift 2 ;;
+      --umask) mask="${2:?}"; shift 2 ;;
       --no-build) build=0; shift ;;
       *) die "unknown launch option '$1'" ;;
     esac
@@ -145,6 +147,8 @@ cmd_launch() {
     printf 'export npm_config_userconfig=%q\n' "${run}/npmrc-user"
     printf 'export npm_config_globalconfig=%q\n' "${run}/npmrc-global"
     printf 'export npm_config_update_notifier=false\n'
+    printf 'export VERIFY_UMASK=%q\n' "$mask"
+    printf 'umask %q\n' "$mask"
     printf 'export NPM_REFLINK_DIR=%q\n' "${run}/store"
     printf 'export PATH=%q\n' "$(dirname "$bin")${npm_bin:+:${npm_bin}}:${PATH}"
     printf 'unset NODE_OPTIONS NPM_REFLINK NPM_REFLINK_BIN NPM_REFLINK_ACTIVE_DIRS NPM_REFLINK_DEBUG\n'
@@ -166,7 +170,7 @@ cmd_launch() {
   npm_version="$(. "${run}/env.sh" && npm --version)"
   printf 'run=%s\nbin=%s\nversion=%s\nhook=%s\nnpm=%s\nnode=%s\nfs=%s\nplatform=%s\numask=%s\ngit=%s\n' \
     "$run" "$bin" "$("$bin" --version)" "$hook" "$npm_version" "$(node --version)" \
-    "${fstype:-unknown}" "$(uname -sm)" "$(umask)" \
+    "${fstype:-unknown}" "$(uname -sm)" "$mask" \
     "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
     > "${evidence}/launch.txt"
   printf 'READY run=%s evidence=%s hook=%s bin=%s npm=%s fs=%s\n' \
@@ -224,6 +228,11 @@ cmd_doctor() {
     report FAIL isolation "npm cache '${cache}', userconfig '${userconfig}', HOME '${HOME}' are not isolated"
   fi
   report ok npm "npm $(npm --version) at $(command -v npm), node $(node --version)"
+  if [ "$(umask)" = "0022" ] || [ "$(umask)" = "022" ]; then
+    report ok umask "022 (npm and Materialization agree on modes)"
+  else
+    report warn umask "$(umask): npm applies it and Materialization does not, so tree modes will differ"
+  fi
 
   local probe="${VERIFY_RUN}/probe" backend="copy"
   mkdir -p "$probe"

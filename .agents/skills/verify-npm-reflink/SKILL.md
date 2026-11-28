@@ -21,7 +21,7 @@ $V launch                                  # macOS host, npm on PATH
 $V launch --npm-bin "$(scripts/e2e/install-npm.sh 10 /tmp/npm-reflink-npm-10)"   # a specific npm
 ```
 
-Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<path> npm=<version> fs=<type>`. Keep `run=` as `$RUN`. `launch` builds `cargo build --release -p npm-reflink-cli`, writes the hook into the isolated HOME (`npm-reflink hook path`), and records `launch.txt` in the evidence directory (default `.verify/<os>-<fs>/`). `--run-dir` must sit on the filesystem under test, since Materialization picks clonefile, reflink, or hardlink from the filesystem shared by the store and the project.
+Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<path> npm=<version> fs=<type>`. Keep `run=` as `$RUN`. Every driven command runs under umask `022` (`--umask` overrides it; see Known parity differences). `launch` builds `cargo build --release -p npm-reflink-cli`, writes the hook into the isolated HOME (`npm-reflink hook path`), and records `launch.txt` in the evidence directory (default `.verify/<os>-<fs>/`). `--run-dir` must sit on the filesystem under test, since Materialization picks clonefile, reflink, or hardlink from the filesystem shared by the store and the project.
 
 ## 2. Doctor
 
@@ -29,7 +29,7 @@ Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<
 $V doctor "$RUN"
 ```
 
-It checks the binary version and git revision, that the hook exists with the same version and records this binary, that the store is writable, that npm resolves the isolated cache and userconfig, and clone support. When the binary has `npm-reflink doctor` (the management commands, PR #26), doctor runs it with the hook loaded. Otherwise it runs the `npm-reflink-fs` probe suite (`cargo test -p npm-reflink-fs --lib fs_matrix_expected_backend`) on the run's filesystem and expects the backend that a plain `cp -c` / `cp --reflink=always` / `ln` check found. Every line must be `ok`; output lands in `doctor.txt`. Run doctor again whenever a drive looks wrong.
+It checks the binary version and git revision, that the hook exists with the same version and records this binary, that the store is writable, that npm resolves the isolated cache and userconfig, and clone support. When the binary has `npm-reflink doctor` (the management commands, PR #26), doctor runs it with the hook loaded. Otherwise it runs the `npm-reflink-fs` probe suite (`cargo test -p npm-reflink-fs --lib fs_matrix_expected_backend`) on the run's filesystem and expects the backend that a plain `cp -c` / `cp --reflink=always` / `ln` check found. Every line must be `ok` (a `warn umask` line is expected only for a deliberate `--umask` run); output lands in `doctor.txt`. Run doctor again whenever a drive looks wrong.
 
 ## 3. Drive
 
@@ -92,5 +92,5 @@ $V lima-down                                        # deletes npm-reflink-dev on
 ## Known parity differences
 
 - **Hardlink backend:** on ext4, files hardlinked from the store keep the Store Entry's read-only mode (`0444`/`0555` where npm writes `0644`/`0755`). `compare-trees.cjs` counts these as `hardlink-readonly` and fails on anything else.
-- **umask:** npm applies the process umask to the files it writes; Materialization does not. Under umask `0002` (the Lima default) every directory and copied or cloned file differs (`0775`→`0755`, `0664`→`0644`). Run parity with `umask 022`, as CI does, and report a run under another umask as this known difference rather than as a pass.
+- **umask:** npm applies the process umask to the files it writes; Materialization does not. Under umask `0002` (the Lima default) every directory and copied or cloned file differs (`0775`→`0755`, `0664`→`0644`). `launch` pins umask `022` for driven commands and CI sets it for `parity.sh`; reproduce the gap with `launch --umask 002` or by running `parity.sh` under umask `002`, and report such a run as this known difference rather than as a pass.
 - **npm 12 and root lifecycle scripts:** npm 12 has no private lifecycle API the hook can call, so a project with root install scripts falls back before touching `node_modules` (`fast-path status=fallback reason="root-preinstall"`), and the install goes through the Extract Hook instead.
