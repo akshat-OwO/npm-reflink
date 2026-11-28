@@ -11,7 +11,7 @@ Apply these invariants to every Rust change; read `docs/agents/rust.md` when add
 
 ### Issue tracker
 
-GitHub Issues on `akshat-OwO/npm-store` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `akshat-OwO/npm-reflink` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
