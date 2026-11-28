@@ -1,0 +1,308 @@
+//! `npm-reflink worker`: the Extract Hook's long-lived NDJSON worker.
+//!
+//! Reads one JSON request per line on stdin and writes one JSON response per line on stdout, in
+//! completion order. Requests run concurrently on a small thread pool. The worker exits once stdin
+//! closes and every accepted request has been answered. stdout carries protocol lines only; logs
+//! go to stderr, and only when `NPM_REFLINK_DEBUG` is set.
+//!
+//! Requests and responses:
+//!
+//! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false}` →
+//!   `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or
+//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`
+//! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs"}` →
+//!   `{"id":2,"ok":true,"ingested":"cacache"}`
+//! - `{"id":3,"op":"ping"}` → `{"id":3,"ok":true}`
+//! - Any failure → `{"id":n,"ok":false,"error":"…"}`
+
+use std::{
+    io::{self, BufRead as _, Write as _},
+    num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{Mutex, mpsc},
+    thread,
+    time::Instant,
+};
+
+use npm_reflink_core::{
+    cacache::CacacheBridge,
+    extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    store::Integrity,
+};
+use npm_reflink_fs::{Materializer, open_default_store, open_store};
+use serde_json::{Value, json};
+
+const MAX_THREADS: usize = 8;
+
+/// Options for [`run`].
+pub struct WorkerOptions {
+    /// Package Store root. Defaults to `$NPM_REFLINK_DIR` or `~/.npm-reflink`.
+    pub store_dir: Option<PathBuf>,
+    /// npm `_cacache` directory. Defaults to npm's default cache.
+    pub cacache_dir: Option<PathBuf>,
+    /// Worker thread count. Defaults to the available parallelism, capped at 8.
+    pub threads: Option<NonZeroUsize>,
+}
+
+/// Runs the worker until stdin closes.
+pub fn run(opts: WorkerOptions) -> ExitCode {
+    let debug = is_debug_enabled();
+    let service = match open_service(&opts) {
+        Ok(service) => service,
+        Err(err) => {
+            eprintln!("npm-reflink worker: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let threads = opts.threads.map_or_else(
+        || thread::available_parallelism().map_or(2, |n| n.get().clamp(2, MAX_THREADS)),
+        NonZeroUsize::get,
+    );
+    if debug {
+        eprintln!(
+            "[npm-reflink] worker pid={} threads={threads} store={} cacache={}",
+            std::process::id(),
+            service.bridge().store().root().display(),
+            service.bridge().cacache_dir().display()
+        );
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let rx = Mutex::new(rx);
+    let stdout = Mutex::new(io::stdout());
+
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let next = rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    let Ok(line) = next else {
+                        break;
+                    };
+                    let response = handle_line(&service, &line, debug);
+                    write_line(&stdout, &response);
+                }
+            });
+        }
+
+        let stdin = io::stdin();
+        for line in stdin.lock().split(b'\n') {
+            let Ok(bytes) = line else {
+                break;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if tx.send(text.to_owned()).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+    });
+
+    ExitCode::SUCCESS
+}
+
+fn open_service(opts: &WorkerOptions) -> Result<ExtractService<Materializer>, String> {
+    let store = match &opts.store_dir {
+        Some(dir) => open_store(dir),
+        None => open_default_store().map_err(|e| e.to_string())?,
+    };
+    let bridge = match &opts.cacache_dir {
+        Some(dir) => CacacheBridge::new(store, dir),
+        None => CacacheBridge::open_default(store).map_err(|e| e.to_string())?,
+    };
+    Ok(ExtractService::new(bridge, Materializer::new()))
+}
+
+fn write_line(stdout: &Mutex<io::Stdout>, response: &Value) {
+    let mut line = response.to_string();
+    line.push('\n');
+    let mut out = stdout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A closed stdout means the hook is gone; stdin closes next and ends the worker.
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(err) => return error_response(Value::Null, &format!("invalid JSON: {err}")),
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let started = Instant::now();
+    let outcome = catch_unwind(AssertUnwindSafe(|| handle_request(service, &request, &id)));
+    let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    if debug {
+        eprintln!(
+            "[npm-reflink] worker {} {} -> {} in {:.2}ms",
+            request.get("op").and_then(Value::as_str).unwrap_or("?"),
+            request
+                .get("dest")
+                .or_else(|| request.get("src"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            response,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    response
+}
+
+fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &Value) -> Value {
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+    match op {
+        "ping" => json!({ "id": id, "ok": true }),
+        "extract" => {
+            let (integrity, dest) = match (parse_integrity(request), absolute_path(request, "dest"))
+            {
+                (Ok(integrity), Ok(dest)) => (integrity, dest),
+                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            };
+            let mutable = request
+                .get("mutable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tag = format!("{}-{}", std::process::id(), id_tag(id));
+            match service.extract(&integrity, &dest, mutable, &tag) {
+                Ok(ExtractOutcome::Hit { source, mutable }) => json!({
+                    "id": id,
+                    "ok": true,
+                    "hit": true,
+                    "source": source.as_str(),
+                    "mutable": mutable,
+                }),
+                Ok(ExtractOutcome::Miss(reason)) => {
+                    let mut response = json!({
+                        "id": id,
+                        "ok": true,
+                        "hit": false,
+                        "reason": reason.as_str(),
+                    });
+                    if let MissReason::BridgeFailed(detail) = &reason {
+                        response["detail"] = Value::String(detail.clone());
+                    }
+                    response
+                }
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
+        "ingest" => {
+            let (integrity, src) = match (parse_integrity(request), absolute_path(request, "src")) {
+                (Ok(integrity), Ok(src)) => (integrity, src),
+                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            };
+            match service.ingest(&integrity, &src) {
+                Ok(outcome) => ingest_response(id, &outcome),
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
+        other => error_response(id.clone(), &format!("unknown op `{other}`")),
+    }
+}
+
+fn ingest_response(id: &Value, outcome: &IngestOutcome) -> Value {
+    json!({ "id": id, "ok": true, "ingested": outcome.as_str() })
+}
+
+fn error_response(id: Value, message: &str) -> Value {
+    json!({ "id": id, "ok": false, "error": message })
+}
+
+/// Formats a request id for staging names, keeping only characters safe in a file name.
+fn id_tag(id: &Value) -> String {
+    let raw = match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect()
+}
+
+fn parse_integrity(request: &Value) -> Result<Integrity, String> {
+    let raw = request
+        .get("integrity")
+        .and_then(Value::as_str)
+        .ok_or("missing `integrity`")?;
+    Integrity::parse(raw).map_err(|e| e.to_string())
+}
+
+fn absolute_path(request: &Value, key: &str) -> Result<PathBuf, String> {
+    let raw = request
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing `{key}`"))?;
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Err(format!("`{key}` must be absolute: `{raw}`"))
+    }
+}
+
+fn is_debug_enabled() -> bool {
+    std::env::var_os("NPM_REFLINK_DEBUG").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_tag_keeps_file_name_safe_characters() {
+        assert_eq!(id_tag(&json!(17)), "17");
+        assert_eq!(id_tag(&json!("a/../b c")), "abc");
+        assert_eq!(id_tag(&Value::Null), "null");
+    }
+
+    #[test]
+    fn requests_with_bad_fields_get_error_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(dir.path().join("store")),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+
+        let resp = handle_line(&service, "{nope", false);
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["id"], Value::Null);
+
+        let resp = handle_line(&service, r#"{"id":1,"op":"bogus"}"#, false);
+        assert_eq!(
+            resp,
+            json!({"id":1,"ok":false,"error":"unknown op `bogus`"})
+        );
+
+        let resp = handle_line(
+            &service,
+            r#"{"id":2,"op":"extract","integrity":"sha1-abc","dest":"/x"}"#,
+            false,
+        );
+        assert_eq!(resp["ok"], false);
+
+        let integrity = format!("sha512-{}", "A".repeat(86) + "==");
+        let resp = handle_line(
+            &service,
+            &json!({"id":3,"op":"extract","integrity":integrity,"dest":"rel/x"}).to_string(),
+            false,
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"].as_str().unwrap().contains("absolute"));
+
+        let resp = handle_line(&service, r#"{"id":4,"op":"ping"}"#, false);
+        assert_eq!(resp, json!({"id":4,"ok":true}));
+    }
+}

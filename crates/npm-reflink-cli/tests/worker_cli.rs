@@ -1,0 +1,387 @@
+//! `npm-reflink worker` NDJSON protocol tests against the real binary.
+
+#[cfg(test)]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead as _, BufReader, Write as _},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use common::*;
+use npm_reflink_core::store::Integrity;
+use serde_json::{Value, json};
+
+#[cfg(test)]
+struct Worker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+#[cfg(test)]
+impl Worker {
+    fn spawn(store: &Path, cacache: &Path) -> Self {
+        let mut child = Command::new(bin_path())
+            .arg("worker")
+            .arg("--store-dir")
+            .arg(store)
+            .arg("--cacache-dir")
+            .arg(cacache)
+            .env_remove("NPM_REFLINK_DEBUG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Reads `n` responses; every stdout line must be a JSON object.
+    fn recv(&mut self, n: usize) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for _ in 0..n {
+            let mut line = String::new();
+            assert_ne!(
+                self.stdout.read_line(&mut line).unwrap(),
+                0,
+                "worker closed stdout"
+            );
+            let value: Value = serde_json::from_str(line.trim_end())
+                .unwrap_or_else(|e| panic!("non-protocol stdout line {line:?}: {e}"));
+            out.insert(value["id"].to_string(), value);
+        }
+        out
+    }
+
+    fn call(&mut self, request: &Value) -> Value {
+        self.send(&request.to_string());
+        self.recv(1).into_values().next().unwrap()
+    }
+
+    /// Closes stdin and asserts the worker exits successfully without further output.
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "worker exited with {status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not exit after stdin closed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut self.stdout, &mut rest).unwrap();
+        assert!(rest.is_empty(), "unexpected stdout after exit: {rest:?}");
+    }
+}
+
+#[cfg(test)]
+fn pkg_tgz(name: &str, extra_json: &str, files: &[(&str, &[u8], u32)]) -> (Vec<u8>, Integrity) {
+    let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"{extra_json}}}"#);
+    let mut all: Vec<(&str, &[u8], u32)> = vec![("package.json", manifest.as_bytes(), 0o644)];
+    all.extend_from_slice(files);
+    build_tgz(&all)
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn nlink(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::symlink_metadata(path).unwrap().nlink()
+}
+
+/// Asserts every Store Entry (and everything inside it) is read-only. Shard directories stay
+/// writable so Ingestion can stage into them.
+#[cfg(unix)]
+#[cfg(test)]
+fn assert_store_read_only(store: &Path) {
+    fn walk(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_symlink() {
+                continue;
+            }
+            assert_eq!(
+                mode(&path) & 0o222,
+                0,
+                "store path `{}` is writable",
+                path.display()
+            );
+            if meta.is_dir() {
+                walk(&path);
+            }
+        }
+    }
+    for shard in fs::read_dir(store.join("v1/entries")).unwrap() {
+        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let entry = entry.unwrap().path();
+            assert_eq!(
+                mode(&entry) & 0o222,
+                0,
+                "Store Entry `{}` is writable",
+                entry.display()
+            );
+            walk(&entry);
+        }
+    }
+}
+
+#[cfg(test)]
+fn staging_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".npm-reflink-"))
+        .collect()
+}
+
+#[test]
+fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let nm = tmp.path().join("project/node_modules");
+    fs::create_dir_all(&nm).unwrap();
+
+    let (plain_tgz, plain) = pkg_tgz(
+        "plain",
+        r#","bin":{"plain":"bin/cli.js"}"#,
+        &[
+            ("index.js", b"module.exports = 1;\n", 0o644),
+            ("bin/cli.js", b"#!/usr/bin/env node\n", 0o644),
+        ],
+    );
+    let (scripted_tgz, scripted) = pkg_tgz(
+        "scripted",
+        r#","scripts":{"postinstall":"node build.js"}"#,
+        &[("build.js", b"\n", 0o644)],
+    );
+    write_cacache_blob(&cache, &plain, &plain_tgz);
+    write_cacache_blob(&cache, &scripted, &scripted_tgz);
+    let unknown = Integrity::from_sha512_bytes([7; 64]);
+
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+
+    // Pipelined requests are all answered, in any order.
+    let requests = [
+        json!({"id": 1, "op": "extract", "integrity": plain.to_sri(), "dest": nm.join("plain"), "mutable": false}),
+        json!({"id": 2, "op": "extract", "integrity": unknown.to_sri(), "dest": nm.join("unknown")}),
+        json!({"id": 3, "op": "ping"}),
+        json!({"id": 4, "op": "extract", "integrity": scripted.to_sri(), "dest": nm.join("scripted")}),
+    ];
+    let batch: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    worker.send(batch.trim_end());
+    let responses = worker.recv(requests.len());
+
+    assert_eq!(
+        responses["1"],
+        json!({"id": 1, "ok": true, "hit": true, "source": "cacache", "mutable": false})
+    );
+    assert_eq!(
+        responses["2"],
+        json!({"id": 2, "ok": true, "hit": false, "reason": "not-cached"})
+    );
+    assert_eq!(responses["3"], json!({"id": 3, "ok": true}));
+    assert_eq!(
+        responses["4"],
+        json!({"id": 4, "ok": true, "hit": true, "source": "cacache", "mutable": true}),
+        "an install script makes the package mutable even when the hook says otherwise"
+    );
+    assert!(
+        !nm.join("unknown").exists(),
+        "a miss must leave dest untouched"
+    );
+    assert_eq!(
+        fs::read(nm.join("plain/index.js")).unwrap(),
+        b"module.exports = 1;\n"
+    );
+
+    // An empty dest (created by npm) is replaced; a dest holding only a concurrently extracted
+    // `node_modules` receives the package next to it.
+    let empty = nm.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let nested = nm.join("nested");
+    fs::create_dir_all(nested.join("node_modules/child")).unwrap();
+    fs::write(nested.join("node_modules/child/package.json"), "{}").unwrap();
+    for (id, dest) in [(5, &empty), (6, &nested)] {
+        let resp = worker
+            .call(&json!({"id": id, "op": "extract", "integrity": plain.to_sri(), "dest": dest}));
+        assert_eq!(resp["hit"], true, "{resp}");
+        assert_eq!(resp["source"], "store");
+        assert!(dest.join("package.json").is_file());
+        assert!(dest.join("bin/cli.js").is_file());
+    }
+    assert!(nested.join("node_modules/child/package.json").is_file());
+
+    // A dest with other content is left for npm to extract.
+    let occupied = nm.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("stale.js"), "stale").unwrap();
+    let resp = worker
+        .call(&json!({"id": 7, "op": "extract", "integrity": plain.to_sri(), "dest": occupied}));
+    assert_eq!(
+        resp,
+        json!({"id": 7, "ok": true, "hit": false, "reason": "dest-occupied"})
+    );
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
+
+    assert!(
+        staging_leftovers(&nm).is_empty(),
+        "{:?}",
+        staging_leftovers(&nm)
+    );
+
+    #[cfg(unix)]
+    {
+        // Materialized packages look like pacote's output, and npm's `chmod +x` on a bin target
+        // never reaches a hardlinked Store Entry file.
+        for dest in [nm.join("plain"), empty.clone(), nested.clone()] {
+            assert_eq!(mode(&dest.join("index.js")), 0o644);
+            assert_eq!(nlink(&dest.join("bin/cli.js")), 1);
+            assert_ne!(mode(&dest.join("bin/cli.js")) & 0o200, 0);
+        }
+        assert_eq!(nlink(&nm.join("scripted/build.js")), 1);
+        assert_store_read_only(&store);
+    }
+
+    worker.finish();
+}
+
+#[test]
+fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let (tgz, bridged) = pkg_tgz("bridged", "", &[("index.js", b"1\n", 0o644)]);
+    write_cacache_blob(&cache, &bridged, &tgz);
+
+    // `src` stands in for npm's own extraction of a package whose tarball is not in `_cacache`.
+    let copied = Integrity::from_sha512_bytes([1; 64]);
+    let src = tmp.path().join("extracted/copied");
+    fs::create_dir_all(src.join("lib")).unwrap();
+    fs::write(
+        src.join("package.json"),
+        r#"{"name":"copied","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(src.join("lib/index.js"), "copied\n").unwrap();
+
+    let nested_src = tmp.path().join("extracted/nested");
+    fs::create_dir_all(nested_src.join("node_modules/dep")).unwrap();
+    fs::write(nested_src.join("package.json"), r#"{"name":"nested"}"#).unwrap();
+    let nested = Integrity::from_sha512_bytes([2; 64]);
+
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+
+    let resp = worker.call(&json!({"id": "a", "op": "ingest", "integrity": bridged.to_sri(), "src": tmp.path().join("unused")}));
+    assert_eq!(
+        resp,
+        json!({"id": "a", "ok": true, "ingested": "cacache"}),
+        "the cached tarball wins over src"
+    );
+
+    let resp =
+        worker.call(&json!({"id": "b", "op": "ingest", "integrity": copied.to_sri(), "src": src}));
+    assert_eq!(resp, json!({"id": "b", "ok": true, "ingested": "copied"}));
+    let resp =
+        worker.call(&json!({"id": "c", "op": "ingest", "integrity": copied.to_sri(), "src": src}));
+    assert_eq!(resp, json!({"id": "c", "ok": true, "ingested": "present"}));
+
+    let resp = worker
+        .call(&json!({"id": "d", "op": "ingest", "integrity": nested.to_sri(), "src": nested_src}));
+    assert_eq!(
+        resp,
+        json!({"id": "d", "ok": true, "ingested": "skipped-nested-node-modules"})
+    );
+
+    let dest = tmp.path().join("project/node_modules/copied");
+    let resp = worker
+        .call(&json!({"id": "e", "op": "extract", "integrity": copied.to_sri(), "dest": dest}));
+    assert_eq!(resp["hit"], true, "{resp}");
+    assert_eq!(snapshot_tree(&dest), snapshot_tree(&src));
+    let resp = worker.call(&json!({"id": "f", "op": "extract", "integrity": nested.to_sri(), "dest": tmp.path().join("project/node_modules/nested")}));
+    assert_eq!(resp["hit"], false, "{resp}");
+
+    #[cfg(unix)]
+    assert_store_read_only(&store);
+    worker.finish();
+}
+
+#[test]
+fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let (tgz, integrity) = pkg_tgz("many", "", &[("index.js", b"1\n", 0o644)]);
+    write_cacache_blob(&cache, &integrity, &tgz);
+    let nm = tmp.path().join("project/node_modules");
+
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+
+    let resp = worker
+        .call(&json!({"id": 1, "op": "extract", "integrity": "sha1-AAAA", "dest": nm.join("x")}));
+    assert_eq!(resp["ok"], false, "{resp}");
+    let resp = worker.call(
+        &json!({"id": 2, "op": "extract", "integrity": integrity.to_sri(), "dest": "relative/x"}),
+    );
+    assert_eq!(resp["ok"], false, "{resp}");
+    let resp = worker.call(&json!({"id": 3, "op": "launch-missiles"}));
+    assert_eq!(resp["ok"], false, "{resp}");
+    worker.send("{not json");
+    let resp = worker.recv(1);
+    assert_eq!(resp["null"]["ok"], false);
+
+    let count = 64;
+    let batch: String = (0..count)
+        .map(|i| {
+            format!(
+                "{}\n",
+                json!({"id": 100 + i, "op": "extract", "integrity": integrity.to_sri(), "dest": nm.join(format!("@scope{}/many", i % 4)).join(i.to_string())})
+            )
+        })
+        .collect();
+    worker.send(batch.trim_end());
+    let responses = worker.recv(count);
+    assert_eq!(responses.len(), count);
+    for i in 0..count {
+        let resp = &responses[&(100 + i).to_string()];
+        assert_eq!(resp["hit"], true, "{resp}");
+    }
+    for i in 0..4 {
+        let scope = nm.join(format!("@scope{i}/many"));
+        assert_eq!(fs::read_dir(&scope).unwrap().count(), count / 4);
+        assert!(staging_leftovers(&scope).is_empty());
+    }
+
+    worker.finish();
+}

@@ -1,4 +1,5 @@
 mod hook;
+mod worker;
 
 use std::{
     collections::BTreeMap,
@@ -42,6 +43,25 @@ enum Command {
     /// `publishedTrees` JSON array from stdin and prints a JSON outcome.
     #[command(hide = true)]
     RollbackPublication(RollbackPublicationArgs),
+
+    /// Serve `hook.cjs` Extract Hook requests as NDJSON over stdin/stdout until stdin closes.
+    #[command(hide = true)]
+    Worker(WorkerArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkerArgs {
+    /// Package Store root. Defaults to `$NPM_REFLINK_DIR` or `~/.npm-reflink`.
+    #[arg(long)]
+    store_dir: Option<PathBuf>,
+
+    /// npm `_cacache` directory to bridge tarballs from. Defaults to npm's default cache.
+    #[arg(long)]
+    cacache_dir: Option<PathBuf>,
+
+    /// Number of request threads. Defaults to the available parallelism, capped at 8.
+    #[arg(long)]
+    threads: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Debug, Args)]
@@ -137,6 +157,11 @@ fn main() -> ExitCode {
         Some(Command::FastPath(args)) => run_fast_path_cmd(args),
         Some(Command::Hook(args)) => run_hook_cmd(args),
         Some(Command::RollbackPublication(args)) => run_rollback_publication_cmd(args),
+        Some(Command::Worker(args)) => worker::run(worker::WorkerOptions {
+            store_dir: args.store_dir,
+            cacache_dir: args.cacache_dir,
+            threads: args.threads,
+        }),
     }
 }
 
@@ -385,6 +410,8 @@ mod tests {
         assert!(plan.is_hide_set());
         let fast_path = cmd.find_subcommand("fast-path").unwrap();
         assert!(fast_path.is_hide_set());
+        let worker = cmd.find_subcommand("worker").unwrap();
+        assert!(worker.is_hide_set());
     }
 
     #[test]
