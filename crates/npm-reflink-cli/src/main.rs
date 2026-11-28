@@ -110,7 +110,9 @@ fn run_plan(args: PlanArgs) -> ExitCode {
     }
 }
 
-/// Returns the first executable named `name` on `path_var`, with symlinks resolved.
+/// Returns the first executable named `name` on `path_var`, with symlinks resolved, the way
+/// npm's `#!/usr/bin/env node` shebang picks one: entries that are not executable files are
+/// skipped.
 fn find_on_path(path_var: Option<&OsString>, name: &str) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ""]
@@ -123,8 +125,20 @@ fn find_on_path(path_var: Option<&OsString>, name: &str) -> Option<PathBuf> {
                 .iter()
                 .map(move |ext| dir.join(format!("{name}{ext}")))
         })
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
         .and_then(|found| fs::canonicalize(found).ok())
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    // `metadata` follows symlinks, like `execvp`.
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// Walks up from npm's resolved bin script to the directory holding npm's own `package.json`.

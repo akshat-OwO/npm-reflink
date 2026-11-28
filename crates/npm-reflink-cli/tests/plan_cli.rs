@@ -99,3 +99,79 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     assert_eq!(out_of_sync["status"], "ineligible");
     assert_eq!(out_of_sync["detail"]["reason"], "manifest_out_of_sync");
 }
+
+/// Automatic runtime detection must skip a non-executable `node` earlier on `PATH`, as npm's
+/// `#!/usr/bin/env node` shebang does, so the default global `npmrc` comes from the real install.
+#[cfg(unix)]
+#[test]
+fn plan_detects_runtime_from_first_executable_node_on_path() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let root = TempDir::new().unwrap();
+    let write = |rel: &str, contents: &str, mode: u32| {
+        let path = root.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Decoy: a non-executable `node` first on PATH, whose prefix has no global npmrc.
+    write("decoy/bin/node", "", 0o644);
+    // Real install: `<prefix>/bin/{node,npm}`, npm's package dir, and `<prefix>/etc/npmrc`.
+    write("install/bin/node", "#!/bin/sh\n", 0o755);
+    write(
+        "install/lib/node_modules/npm/package.json",
+        r#"{ "name": "npm" }"#,
+        0o644,
+    );
+    write("install/lib/node_modules/npm/bin/npm-cli.js", "", 0o755);
+    write("install/etc/npmrc", "omit=dev\n", 0o644);
+    symlink(
+        "../lib/node_modules/npm/bin/npm-cli.js",
+        root.path().join("install/bin/npm"),
+    )
+    .unwrap();
+
+    let path = std::env::join_paths([
+        root.path().join("decoy/bin"),
+        root.path().join("install/bin"),
+    ])
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    let out = Command::new(bin_path())
+        .args(["plan", "--os", "darwin", "--cpu", "arm64", "--cwd"])
+        .arg(fixtures_dir().join("workspace-monorepo"))
+        .args(["--", "ci"])
+        .env("PATH", path)
+        .env("HOME", home.path())
+        .env("npm_config_userconfig", home.path().join("none.npmrc"))
+        .env_remove("npm_config_globalconfig")
+        .env_remove("npm_config_prefix")
+        .env_remove("PREFIX")
+        .env_remove("DESTDIR")
+        .env_remove("NODE_ENV")
+        .env_remove("npm_config_omit")
+        .env_remove("npm_config_include")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["status"], "eligible", "{plan}");
+    let paths: Vec<&str> = plan["detail"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"node_modules/left-pad"), "{paths:?}");
+    assert!(
+        !paths.contains(&"node_modules/shared-tool"),
+        "global omit=dev from the real install was not applied: {paths:?}"
+    );
+}
