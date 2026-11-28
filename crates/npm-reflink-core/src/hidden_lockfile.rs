@@ -589,8 +589,15 @@ pub(crate) fn split_nm_dir_and_entry(loc: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// English-locale-style string ordering mirroring `String.prototype.localeCompare(b, 'en')` for
-/// ASCII keys (`json-stringify-nice/index.js` and `workspaces/arborist/lib/arborist/rebuild.js#L6`).
+/// English-locale string ordering mirroring `Intl.Collator('en')` /
+/// `String.prototype.localeCompare(b, 'en')` across all printable ASCII characters (`0x20..=0x7E`).
+///
+/// Matches the exact comparison used by npm `v11.20.0` (`d12b9434dd010b5fb7044c3cc149cdda317813f8`):
+/// - `@npmcli/arborist` `v9.9.2` `workspaces/arborist/lib/arborist/rebuild.js#L6,L18,L389`
+///   (`const localeCompare = require('@isaacs/string-locale-compare')('en')`)
+/// - `@isaacs/string-locale-compare` `v1.1.0` `index.js#L5-L8` (`new Intl.Collator('en')`)
+/// - `bin-links` `v6.0.2` (`023399ca5c0de380f21076c88c95d8a58f6f77af`) `lib/link-gently.js#L30-L39`
+/// - `json-stringify-nice` `v1.1.4` `index.js#L8` (`ak.localeCompare(bk, 'en')`)
 pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
     let mut ai = a.chars();
     let mut bi = b.chars();
@@ -602,12 +609,10 @@ pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ac), Some(bc)) => {
-                let al = ac.to_ascii_lowercase();
-                let bl = bc.to_ascii_lowercase();
-                if al != bl {
-                    return char_en_rank(al)
-                        .cmp(&char_en_rank(bl))
-                        .then_with(|| al.cmp(&bl));
+                let aw = en_primary_weight(ac);
+                let bw = en_primary_weight(bc);
+                if aw != bw {
+                    return aw.cmp(&bw);
                 }
                 if ac != bc && first_case_diff.is_none() {
                     // In `en` locale, lowercase sorts before uppercase (`'a'.localeCompare('A', 'en') < 0`).
@@ -622,13 +627,44 @@ pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn char_en_rank(c: char) -> u8 {
-    if c.is_ascii_alphabetic() {
-        2
-    } else if c.is_ascii_digit() {
-        1
+/// Primary UCA/CLDR `en` collation weight table for ASCII (`0x00..=0x7F`), verified against Node.js
+/// `new Intl.Collator('en')`. Uppercase ASCII letters share the primary weight of their lowercase
+/// counterparts and are ordered at the tertiary (case) level.
+const ASCII_EN_PRIMARY: [u16; 128] = build_ascii_en_primary();
+
+const fn build_ascii_en_primary() -> [u16; 128] {
+    // Exact UCA/CLDR `en` primary order for all 95 printable ASCII characters (`0x20..=0x7E`),
+    // putting `_` before `-`, punctuation before digits, and digits before letters.
+    const PRINTABLE_ORDER: &[u8] =
+        b" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+
+    let mut table = [0u16; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        table[i] = i as u16;
+        i += 1;
+    }
+
+    let mut rank = 0usize;
+    while rank < PRINTABLE_ORDER.len() {
+        let ch = PRINTABLE_ORDER[rank];
+        let weight = 0x20 + rank as u16;
+        table[ch as usize] = weight;
+        if ch >= b'a' && ch <= b'z' {
+            table[(ch - b'a' + b'A') as usize] = weight;
+        }
+        rank += 1;
+    }
+    // Keep DEL (`0x7F`) distinct from printable weights.
+    table[0x7F] = 0x20 + PRINTABLE_ORDER.len() as u16;
+    table
+}
+
+fn en_primary_weight(c: char) -> u32 {
+    if c.is_ascii() {
+        u32::from(ASCII_EN_PRIMARY[c as usize])
     } else {
-        0
+        0x100 + (c as u32)
     }
 }
 
@@ -834,5 +870,41 @@ mod tests {
         let deps_idx = rendered.find("\"dependencies\"").unwrap();
         let bin_idx = rendered.find("\"bin\"").unwrap();
         assert!(deps_idx < bin_idx, "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn en_locale_cmp_matches_intl_collator_en_for_package_names() {
+        // `_` sorts before `-` in UCA/CLDR `en` collation (opposite of ASCII order).
+        assert_eq!(en_locale_cmp("foo_bar", "foo-bar"), Ordering::Less);
+        assert_eq!(en_locale_cmp("foo-bar", "foo_bar"), Ordering::Greater);
+        assert_eq!(
+            en_locale_cmp("node_modules/foo_bar", "node_modules/foo-bar"),
+            Ordering::Less
+        );
+
+        // Full package-name punctuation, digits, and case order verified against Node.js
+        // `new Intl.Collator('en')`.
+        let expected_order = [
+            "_", "-", ",", ";", "!", ".", "'", "(", ")", "@", "*", "/", "&", "+", "=", "~", "$",
+            "0", "9", "a", "A", "b", "B", "z", "Z",
+        ];
+        for pair in expected_order.windows(2) {
+            assert_eq!(
+                en_locale_cmp(pair[0], pair[1]),
+                Ordering::Less,
+                "expected {:?} < {:?} in en collation",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Case breaks ties only after primary weights match across the entire string.
+        assert_eq!(en_locale_cmp("aA", "Aa"), Ordering::Less);
+        assert_eq!(en_locale_cmp("aB", "Ab"), Ordering::Less);
+        assert_eq!(en_locale_cmp("A_b", "a-b"), Ordering::Less);
+        assert_eq!(
+            en_locale_cmp("node_modules/@a/foo", "node_modules/a"),
+            Ordering::Less
+        );
     }
 }

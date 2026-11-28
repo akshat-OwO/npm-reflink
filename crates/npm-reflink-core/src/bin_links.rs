@@ -1,10 +1,12 @@
 //! Executable `.bin` symlink creation and target fixing mirroring `npm/bin-links` (`v6.0.2`,
-//! commit `023399ca5c0de380f21076c88c95d8a58f6f77af`) and `@npmcli/arborist/lib/arborist/rebuild.js`
-//! (`npm/cli` `v11.20.0`, commit `d12b9434dd010b5fb7044c3cc149cdda317813f8`).
+//! commit `023399ca5c0de380f21076c88c95d8a58f6f77af`), `@npmcli/arborist` `v9.9.2`
+//! (`npm/cli` `v11.20.0`, commit `d12b9434dd010b5fb7044c3cc149cdda317813f8`), and
+//! `@isaacs/string-locale-compare` `v1.1.0`.
 //!
 //! Rules mirrored:
 //! - Regular dependency nodes link bins before workspace link nodes (`rebuild.js#L56-L74, L103-L140`).
-//! - Within each pass, nodes are sorted by `(depth, localeCompare(path, 'en'))` (`rebuild.js#L18, L389`).
+//! - Within each pass, nodes are sorted by `(depth, Intl.Collator('en').compare(a.path, b.path))`
+//!   (`rebuild.js#L6, L18, L389`, `@isaacs/string-locale-compare` `index.js#L5-L8`).
 //! - First package claiming a `.bin/<name>` destination wins (`bin-links/lib/link-gently.js#L30-L39`).
 //! - Bin targets are relative symlinks from `<nm>/.bin/<name>` to `<node_path>/<target>`
 //!   (`bin-links/lib/link-bins.js#L12-L17`, `bin-links/lib/bin-target.js`).
@@ -599,6 +601,44 @@ mod tests {
         assert_eq!(planned[0].symlink_target, "../alpha/bin/a.js");
         assert_eq!(planned[1].link_rel_path, "node_modules/.bin/ws-only");
         assert_eq!(planned[1].symlink_target, "../@aaa/ws/bin/only.js");
+    }
+
+    #[test]
+    fn foo_bar_underscore_wins_bin_conflict_over_foo_bar_hyphen() {
+        let mut dash_bins = BTreeMap::new();
+        dash_bins.insert("tool".to_owned(), "cli.js".to_owned());
+        let mut under_bins = BTreeMap::new();
+        under_bins.insert("tool".to_owned(), "cli.js".to_owned());
+
+        let plan = make_plan(vec![
+            PlannedNode {
+                path: "node_modules/foo-bar".to_owned(),
+                name: "foo-bar".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-x".to_owned(),
+                    resolved: "https://registry.npmjs.org/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: dash_bins,
+            },
+            PlannedNode {
+                path: "node_modules/foo_bar".to_owned(),
+                name: "foo_bar".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: "sha512-y".to_owned(),
+                    resolved: "https://registry.npmjs.org/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(),
+                },
+                mutable: false,
+                bins: under_bins,
+            },
+        ]);
+
+        let planned = plan_bin_links(&plan).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].link_rel_path, "node_modules/.bin/tool");
+        assert_eq!(planned[0].symlink_target, "../foo_bar/cli.js");
     }
 
     #[cfg(unix)]

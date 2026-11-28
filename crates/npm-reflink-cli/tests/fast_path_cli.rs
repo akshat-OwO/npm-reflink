@@ -169,6 +169,87 @@ mod helpers {
         fs::write(blob, bytes).unwrap();
     }
 
+    /// Minimal local HTTP registry serving static tarball paths for offline real-npm parity tests.
+    pub(super) struct LocalTarballRegistry {
+        base_url: String,
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalTarballRegistry {
+        pub(super) fn start(routes: BTreeMap<String, Vec<u8>>) -> Self {
+            use std::{
+                io::{Read as _, Write as _},
+                net::TcpListener,
+                sync::{
+                    Arc,
+                    atomic::{AtomicBool, Ordering},
+                },
+                thread,
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if let Some(body) = routes.get(path) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub(super) fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base_url)
+        }
+    }
+
+    impl Drop for LocalTarballRegistry {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     /// Builds an isolated `npm` command using dedicated user/global configs and cache directory.
     pub(super) fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command {
         let mut cmd = Command::new("npm");
@@ -1188,6 +1269,173 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
             ]
         );
     }
+}
+
+/// Real npm `ci` vs `npm-reflink fast-path` parity test for English locale collation on `.bin`
+/// conflicts: `foo_bar` must win over `foo-bar` when both export `tool`
+/// (`workspaces/arborist/lib/arborist/rebuild.js#L6,L18,L389`).
+#[test]
+fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
+    let Some(npm_ver) = npm_version() else {
+        assert!(
+            !require_npm_parity(),
+            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+        );
+        eprintln!(
+            "real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity: skipping (`npm` not found)"
+        );
+        return;
+    };
+    let npm_major = npm_major_version().unwrap_or(11);
+
+    let (dash_tgz, dash_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"foo-bar","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
+            0o644,
+        ),
+        (
+            "cli.js",
+            b"#!/usr/bin/env node\nconsole.log('foo-bar');\n",
+            0o755,
+        ),
+    ]);
+    let (under_tgz, under_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"foo_bar","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
+            0o644,
+        ),
+        (
+            "cli.js",
+            b"#!/usr/bin/env node\nconsole.log('foo_bar');\n",
+            0o755,
+        ),
+    ]);
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(), dash_tgz);
+    routes.insert("/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(), under_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let write_project = |dir: &std::path::Path| {
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}\n", registry.url("")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+  "name": "bin-conflict-parity",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "foo-bar": "1.0.0",
+    "foo_bar": "1.0.0"
+  }
+}
+"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "bin-conflict-parity",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "bin-conflict-parity",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "foo-bar": "1.0.0",
+                        "foo_bar": "1.0.0"
+                    }
+                },
+                "node_modules/foo_bar": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/foo_bar/-/foo_bar-1.0.0.tgz"),
+                    "integrity": under_int.to_sri(),
+                    "bin": { "tool": "cli.js" }
+                },
+                "node_modules/foo-bar": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/foo-bar/-/foo-bar-1.0.0.tgz"),
+                    "integrity": dash_int.to_sri(),
+                    "bin": { "tool": "cli.js" }
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    write_project(dir_a.path());
+    write_project(dir_b.path());
+
+    let npm_ci = isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        npm_ci.status.success(),
+        "vanilla `npm ci` failed (npm {npm_ver}):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&npm_ci.stdout),
+        String::from_utf8_lossy(&npm_ci.stderr)
+    );
+
+    let active_rt = detect_active_npm_runtime();
+    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
+    let major_str = npm_major.to_string();
+    let fp_out = run_fast_path_cli(
+        dir_b.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        rt_refs,
+        &[
+            "--npm-major",
+            &major_str,
+            "--command",
+            "ci",
+            "--",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+        false,
+    );
+    assert!(
+        fp_out.status.success(),
+        "fast-path failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fp_out.stdout),
+        String::from_utf8_lossy(&fp_out.stderr)
+    );
+    let fp_json = parse_single_json_stdout(&fp_out);
+    assert_eq!(fp_json["status"], "done", "got: {fp_json}");
+
+    assert_eq!(
+        fs::read_link(dir_a.path().join("node_modules/.bin/tool")).unwrap(),
+        PathBuf::from("../foo_bar/cli.js"),
+        "npm {npm_ver} should link foo_bar before foo-bar"
+    );
+    assert_eq!(
+        fs::read_link(dir_b.path().join("node_modules/.bin/tool")).unwrap(),
+        PathBuf::from("../foo_bar/cli.js"),
+        "Fast-Path should link foo_bar before foo-bar"
+    );
+
+    let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
+    let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
+    assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
 }
 
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
