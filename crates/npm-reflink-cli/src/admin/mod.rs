@@ -194,6 +194,11 @@ pub enum AdminError {
         source: io::Error,
     },
 
+    /// An install holds the store lock, so `gc` deleted nothing.
+    #[error("the Package Store at `{root}` is in use by an install; nothing was deleted")]
+    #[diagnostic(help("run `npm-reflink gc` again after the install finishes"))]
+    StoreBusy { root: PathBuf },
+
     /// Walking or cleaning the Package Store failed.
     #[error("failed to scan the Package Store at `{root}`")]
     #[diagnostic(help(

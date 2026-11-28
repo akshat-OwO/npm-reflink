@@ -789,6 +789,9 @@ pub fn run_fast_path(
     let t_cacache = Instant::now();
     let integrities = collect_unique_integrities(&plan)?;
     let store = open_store(opts)?;
+    // Held until the last Store Entry read (and the LRU touch) so `gc` cannot evict an entry
+    // between its lookup and the reads that materialize it.
+    let _store_guard = store.read_guard()?;
     if !integrities.is_empty() {
         let bridge = open_cacache_bridge(store.clone(), opts, &config)?;
         let report = bridge.ensure_all(&integrities)?;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    maintenance::{GcOptions, collect_garbage},
+    maintenance::{GcOptions, MaintenanceError, collect_garbage},
     store::Store,
 };
 
@@ -75,9 +75,12 @@ pub fn run(
             dry_run,
         },
     )
-    .map_err(|source| AdminError::Store {
-        root: root.clone(),
-        source,
+    .map_err(|source| match source {
+        MaintenanceError::Busy { root } => AdminError::StoreBusy { root },
+        source => AdminError::Store {
+            root: root.clone(),
+            source,
+        },
     })?;
 
     let mut out = String::new();
@@ -223,6 +226,27 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(90 * 86_400))
             .unwrap();
         entry.path().to_path_buf()
+    }
+
+    #[test]
+    fn busy_store_is_reported_without_deleting() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("store");
+        let entry = expired_entry(&root, 1);
+        let env = AdminEnv::for_test(
+            BTreeMap::from([("NPM_REFLINK_DIR".to_owned(), root.display().to_string())]),
+            tmp.path(),
+            tmp.path(),
+            false,
+        );
+        let reader = Store::new(&root).read_guard().unwrap();
+        let err = run(&env, &"30d".parse().unwrap(), false, SystemTime::now()).unwrap_err();
+        assert!(
+            matches!(err, crate::admin::AdminError::StoreBusy { .. }),
+            "{err}"
+        );
+        assert!(entry.is_dir());
+        drop(reader);
     }
 
     #[test]

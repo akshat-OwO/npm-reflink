@@ -261,6 +261,14 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    /// Failed to open or lock the store-wide lock file.
+    #[error("failed to lock the Package Store at `{path}`: {source}")]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// Failed to update the modification timestamp on a Store Entry.
     #[error("failed to update mtime on Store Entry `{path}` for `{integrity}`: {source}")]
     Touch {

@@ -13,7 +13,10 @@ use std::{
 
 use thiserror::Error;
 
-use crate::store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store, remove_tree_force};
+use crate::{
+    store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError, remove_tree_force},
+    store_lock::EvictLock,
+};
 
 /// Minimum age before a leftover staging directory counts as abandoned. A live Ingestion
 /// publishes its staging directory within seconds, so anything older belongs to a crashed
@@ -52,6 +55,24 @@ pub enum MaintenanceError {
         #[source]
         source: io::Error,
     },
+
+    /// An install or another reader holds the store lock, so nothing was deleted.
+    #[error("the Package Store at `{root}` is in use by an install")]
+    Busy {
+        /// Package Store root.
+        root: PathBuf,
+    },
+
+    /// The store's filesystem has no advisory file locks, so entries cannot be evicted safely.
+    #[error("the filesystem holding the Package Store at `{root}` does not support file locks")]
+    LockUnsupported {
+        /// Package Store root.
+        root: PathBuf,
+    },
+
+    /// Failed to take the store lock.
+    #[error(transparent)]
+    Lock(#[from] Box<StoreError>),
 
     /// Failed to delete a retired Store Entry or a stale staging directory.
     #[error("failed to delete `{path}`: {source}")]
@@ -163,12 +184,36 @@ pub fn usage(store: &Store) -> Result<StoreUsage, MaintenanceError> {
 /// Deletes Store Entries unused for longer than [`GcOptions::older_than`] and staging
 /// directories abandoned for longer than [`STALE_STAGING_AGE`].
 ///
-/// Each Store Entry is first renamed to a staging name in its own shard, so it disappears from
-/// lookups atomically, then deleted. If an install used the entry between the scan and the
-/// rename, it is renamed back. Staging directories count as abandoned only when both their mtime
-/// and (on Unix) ctime are old, because `clonefile` copies the source's mtime onto a fresh
-/// staging directory.
+/// A real run first takes the exclusive store lock without waiting (see
+/// [`crate::store_lock`]). While any install holds the shared lock it returns
+/// [`MaintenanceError::Busy`] and deletes nothing; on filesystems without file locks it returns
+/// [`MaintenanceError::LockUnsupported`]. A dry run deletes nothing and takes no lock.
+///
+/// Under the lock, the store is scanned and each expired Store Entry is renamed to a staging name
+/// in its own shard, so it disappears from lookups atomically. If an install used the entry
+/// between the scan and the rename, it is renamed back. The lock is then released and the renamed
+/// entries are deleted. Staging directories count as abandoned only when both their mtime and (on
+/// Unix) ctime are old, because `clonefile` copies the source's mtime onto a fresh staging
+/// directory.
 pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, MaintenanceError> {
+    let evict_guard = if opts.dry_run {
+        None
+    } else {
+        match store.try_evict_guard().map_err(Box::new)? {
+            EvictLock::Acquired(guard) => Some(guard),
+            EvictLock::NoStore => return Ok(GcReport::default()),
+            EvictLock::Busy => {
+                return Err(MaintenanceError::Busy {
+                    root: store.root().to_path_buf(),
+                });
+            }
+            EvictLock::Unsupported => {
+                return Err(MaintenanceError::LockUnsupported {
+                    root: store.root().to_path_buf(),
+                });
+            }
+        }
+    };
     let layout = scan(store)?;
     let entry_cutoff = opts.now.checked_sub(opts.older_than).unwrap_or(UNIX_EPOCH);
     let staging_cutoff = opts
@@ -187,6 +232,7 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
     }
     expired.sort_by(|a, b| a.last_used.cmp(&b.last_used).then(a.path.cmp(&b.path)));
 
+    let mut retired: Vec<(EntryInfo, u64, PathBuf)> = Vec::new();
     for entry in expired {
         let mut sizes = TreeSizes::default();
         let bytes = sizes.add_tree(&entry.path).map_or(0, |()| sizes.logical);
@@ -196,16 +242,32 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
             continue;
         }
         match retire_entry(&entry, entry_cutoff) {
-            Ok(true) => {
-                report.removed_bytes += bytes;
-                report.removed.push(entry);
-            }
-            Ok(false) => report.kept += 1,
+            Ok(Some(tombstone)) => retired.push((entry, bytes, tombstone)),
+            Ok(None) => report.kept += 1,
             Err(err) => {
                 report.kept += 1;
                 report.failures.push(err);
             }
         }
+    }
+    // Retired entries are invisible to lookups, so they can be deleted without blocking installs.
+    drop(evict_guard);
+
+    for (entry, bytes, tombstone) in retired {
+        match remove_tree_force(&tombstone) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                report.kept += 1;
+                report.failures.push(MaintenanceError::Remove {
+                    path: tombstone,
+                    source,
+                });
+                continue;
+            }
+        }
+        report.removed_bytes += bytes;
+        report.removed.push(entry);
     }
 
     for staging in layout.staging {
@@ -228,16 +290,19 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
     Ok(report)
 }
 
-/// Renames `entry` to a staging name in its shard, then deletes it. Returns `Ok(false)` when the
-/// entry vanished or was used again (and restored) before it could be removed.
-fn retire_entry(entry: &EntryInfo, cutoff: SystemTime) -> Result<bool, MaintenanceError> {
+/// Renames `entry` to a staging name in its shard and returns that path. Returns `Ok(None)` when
+/// the entry vanished or was used again (and restored) before it could be retired.
+fn retire_entry(
+    entry: &EntryInfo,
+    cutoff: SystemTime,
+) -> Result<Option<PathBuf>, MaintenanceError> {
     let Some(shard) = entry.path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
     let tombstone = shard.join(tombstone_name());
     match fs::rename(&entry.path, &tombstone) {
         Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(MaintenanceError::Retire {
                 path: entry.path.clone(),
@@ -252,17 +317,9 @@ fn retire_entry(entry: &EntryInfo, cutoff: SystemTime) -> Result<bool, Maintenan
     // Restoring fails if an Ingestion re-published the entry meanwhile; deleting the stale copy
     // is then correct.
     if touched_since_scan && fs::rename(&tombstone, &entry.path).is_ok() {
-        return Ok(false);
+        return Ok(None);
     }
-
-    match remove_tree_force(&tombstone) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(source) => Err(MaintenanceError::Remove {
-            path: tombstone,
-            source,
-        }),
-    }
+    Ok(Some(tombstone))
 }
 
 fn tombstone_name() -> String {
@@ -577,6 +634,57 @@ mod tests {
         let fresh_shard = fresh.path().parent().unwrap();
         let expected = if fresh_shard == shard { 1 } else { 0 };
         assert_eq!(leftovers.len(), expected);
+    }
+
+    #[test]
+    fn gc_evicts_nothing_while_an_install_holds_the_store_lock() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let now = SystemTime::now();
+        let old = ingest(&store, 1, "old");
+        set_mtime(old.path(), now - days(40));
+        let opts = GcOptions {
+            older_than: days(30),
+            now,
+            dry_run: false,
+        };
+
+        // An install between its entry lookup and its source reads.
+        let reader = store.read_guard().unwrap();
+        let looked_up = store.lookup(&integrity(1)).unwrap();
+        let err = collect_garbage(&store, &opts).unwrap_err();
+        assert!(matches!(err, MaintenanceError::Busy { .. }), "{err}");
+        assert!(fs::read(looked_up.path().join("lib/index.js")).is_ok());
+        // A dry run only reports, so it does not need the lock.
+        let dry = collect_garbage(
+            &store,
+            &GcOptions {
+                dry_run: true,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.removed.len(), 1);
+        assert!(old.path().is_dir());
+        drop(reader);
+
+        let report = collect_garbage(&store, &opts).unwrap();
+        assert_eq!(report.removed.len(), 1);
+        assert!(!old.path().exists());
+    }
+
+    #[test]
+    fn gc_of_a_missing_store_creates_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("absent");
+        let opts = GcOptions {
+            older_than: days(30),
+            now: SystemTime::now(),
+            dry_run: false,
+        };
+        let report = collect_garbage(&Store::new(&root), &opts).unwrap();
+        assert!(report.removed.is_empty() && report.failures.is_empty());
+        assert!(!root.exists());
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod lockfile;
 pub mod maintenance;
 pub mod policy;
 pub mod store;
+pub mod store_lock;
 
 #[cfg(test)]
 mod tests {

@@ -2074,6 +2074,174 @@ fn install_revalidates_tree_published_while_staging() {
     );
 }
 
+/// Runs `gc` from inside `materialize_package`, after the install looked its Store Entries up
+/// and before it reads them, and checks that the install's store lock keeps `gc` from evicting.
+#[test]
+fn gc_cannot_evict_entries_an_install_is_materializing() {
+    use std::{
+        io,
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use npm_reflink_core::{
+        fast_path::{PackageMaterializer, SwapHandle},
+        maintenance::{GcOptions, MaintenanceError, collect_garbage},
+    };
+
+    struct GcDuringMaterialize {
+        inner: Materializer,
+        store: Store,
+        gc_attempts: AtomicUsize,
+    }
+
+    impl GcDuringMaterialize {
+        fn gc(&self) -> Result<npm_reflink_core::maintenance::GcReport, MaintenanceError> {
+            collect_garbage(
+                &self.store,
+                &GcOptions {
+                    older_than: Duration::ZERO,
+                    now: SystemTime::now() + Duration::from_secs(86_400),
+                    dry_run: false,
+                },
+            )
+        }
+    }
+
+    impl PackageMaterializer for GcDuringMaterialize {
+        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+            let err = self.gc().unwrap_err();
+            assert!(matches!(err, MaintenanceError::Busy { .. }), "{err}");
+            self.gc_attempts.fetch_add(1, Ordering::SeqCst);
+            assert!(src.join("index.js").is_file(), "gc evicted the source");
+            self.inner.materialize_package(src, dst, mutable)
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            self.inner.create_staging(target)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            self.inner.acquire_project_lock(root_target)
+        }
+
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            preserve_dot_entries: bool,
+            touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            self.inner
+                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+        }
+
+        fn stage_remove(
+            &self,
+            target: &Path,
+            preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            self.inner.stage_remove(target, preserve_dot_entries)
+        }
+
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.commit_swap(handle)
+        }
+
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.rollback_swap(handle)
+        }
+
+        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+            self.inner.abort_staging(staging)
+        }
+
+        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+            self.inner.sweep_stale_siblings(target)
+        }
+    }
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+
+    let (tgz, integrity) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &integrity, &tgz);
+    fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"gc-race","version":"1.0.0","private":true,"dependencies":{"left-pad":"1.3.0"}}"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "gc-race",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "gc-race",
+                "version": "1.0.0",
+                "dependencies": { "left-pad": "1.3.0" }
+            },
+            "node_modules/left-pad": {
+                "version": "1.3.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                "integrity": integrity.to_sri()
+            }
+        }
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let opts = FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--no-audit".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        fallback_on_root_scripts: false,
+        debug: false,
+    };
+    let materializer = GcDuringMaterialize {
+        inner: Materializer::new(),
+        store: Store::new(store_dir.path()),
+        gc_attempts: AtomicUsize::new(0),
+    };
+
+    let result = run_fast_path(&opts, &materializer).unwrap();
+    assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
+    assert_eq!(materializer.gc_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read_to_string(project.path().join("node_modules/left-pad/index.js")).unwrap(),
+        "module.exports = 1;\n"
+    );
+
+    // Once the install has released the lock, the same collection evicts the entry.
+    let report = materializer.gc().unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(materializer.store.lookup(&integrity).is_none());
+}
+
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
 ///
 /// Run with:
