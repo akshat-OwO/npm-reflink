@@ -740,6 +740,90 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
     );
 }
 
+#[test]
+fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let default_cfg = NpmConfig::new(platform.clone());
+
+    let cases = [
+        ("allow-scripts", "foo", "--allow-scripts=foo"),
+        ("strict-allow-scripts", "true", "--strict-allow-scripts"),
+        (
+            "dangerously-allow-all-scripts",
+            "true",
+            "--dangerously-allow-all-scripts",
+        ),
+        ("allow-scripts-pending", "true", "--allow-scripts-pending"),
+        ("allow-scripts-pin", "false", "--no-allow-scripts-pin"),
+        ("allow-git", "none", "--allow-git=none"),
+        ("allow-remote", "none", "--allow-remote=none"),
+        ("allow-directory", "none", "--allow-directory=none"),
+        ("allow-file", "none", "--allow-file=none"),
+    ];
+
+    for (key, value, cli_flag) in cases {
+        // 1. CLI flag after command (`ci` and `install`, including alongside `--ignore-scripts`).
+        for cmd in ["ci", "install"] {
+            for argv in [&[cli_flag][..], &[cli_flag, "--ignore-scripts"][..]] {
+                let res = Eligibility::evaluate(cmd, argv, &default_cfg, &lock, &manifests);
+                assert!(
+                    matches!(
+                        res,
+                        Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+                    ),
+                    "expected CLI `{cmd} {argv:?}` to trigger UnsupportedFlag, got: {res:?}"
+                );
+            }
+        }
+
+        // 2. Pre-command CLI flag rejected by `split_npm_argv`.
+        let split_res =
+            npm_reflink_core::eligibility::split_npm_argv(&[cli_flag.to_owned(), "ci".to_owned()]);
+        assert!(
+            matches!(split_res, Err(IneligibleReason::UnsupportedFlag { .. })),
+            "expected pre-command `{cli_flag}` to be rejected, got: {split_res:?}"
+        );
+
+        // 3. `.npmrc` config key.
+        let rc = format!("{key} = {value}");
+        let cfg_rc = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+        for argv in [&[][..], &["--ignore-scripts"][..]] {
+            let res = Eligibility::evaluate("ci", argv, &cfg_rc, &lock, &manifests);
+            assert!(
+                matches!(
+                    res,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                        key: ref k,
+                        ..
+                    }) if k == key
+                ),
+                "expected `.npmrc` `{rc}` (argv={argv:?}) to trigger UnsupportedConfigOption({key}), got: {res:?}"
+            );
+        }
+
+        // 4. `npm_config_*` environment variable.
+        let mut env = BTreeMap::new();
+        env.insert(
+            format!("npm_config_{}", key.replace('-', "_")),
+            value.to_owned(),
+        );
+        let cfg_env = NpmConfig::from_sources(None, None, None, &env, platform.clone());
+        let res = Eligibility::evaluate("ci", &[], &cfg_env, &lock, &manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                    key: ref k,
+                    ..
+                }) if k == key
+            ),
+            "expected env for `{key}={value}` to trigger UnsupportedConfigOption({key}), got: {res:?}"
+        );
+    }
+}
+
 // ============================================================================
 // Platform Filtering, Optional Sets, Omit (`devOptional`), Non-Registry, Manifest Sync
 // ============================================================================

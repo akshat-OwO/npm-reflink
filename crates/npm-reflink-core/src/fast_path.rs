@@ -46,6 +46,24 @@ pub const EXISTING_TREE_REASON: &str = "existing-tree";
 /// cannot be staged safely).
 pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
 
+/// Reason string returned when `--fallback-on-dep-scripts` is set and at least one planned
+/// dependency declares `hasInstallScript: true` (while `ignore-scripts` is false).
+pub const HAS_INSTALL_SCRIPT_REASON: &str = "has-install-script";
+
+/// Reason string returned when `--fallback-on-dep-scripts` is set and at least one linked
+/// workspace in the plan declares an install lifecycle script or `binding.gyp` (while
+/// `ignore-scripts` is false).
+pub const WORKSPACE_INSTALL_SCRIPT_REASON: &str = "workspace-install-script";
+
+/// Reason string returned on npm 12+ when an enabled root `preinstall` script must run before
+/// reify so Fast-Path hands off to vanilla `npm` without mutating `node_modules`.
+pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
+
+/// Reason string returned when `--fallback-on-root-scripts` is set (the caller cannot run root
+/// lifecycle scripts, for example because npm lacks the private lifecycle API `hook.cjs` loads)
+/// and the root manifest declares an install lifecycle script while `ignore-scripts` is false.
+pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
+
 /// Record of a single staged swap or displacement whose displaced previous tree has not yet been
 /// deleted.
 #[derive(Debug)]
@@ -205,26 +223,39 @@ pub struct FastPathResult {
     pub added: usize,
     pub elapsed_ms: u64,
     pub scripts: Vec<String>,
+    pub ignore_scripts: bool,
+    pub silent: bool,
+    pub quiet: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_shell: Option<String>,
 }
 
 impl FastPathResult {
-    fn done(added: usize, elapsed: Duration, scripts: Vec<String>) -> Self {
+    fn done(plan: &Plan, added: usize, elapsed: Duration, scripts: Vec<String>) -> Self {
         Self {
             status: FastPathStatus::Done,
             reason: None,
             added,
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
+            ignore_scripts: plan.ignore_scripts,
+            silent: plan.loglevel == "silent",
+            quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
+            script_shell: plan.script_shell.clone(),
         }
     }
 
-    fn noop(elapsed: Duration) -> Self {
+    fn noop(plan: &Plan, elapsed: Duration) -> Self {
         Self {
             status: FastPathStatus::Noop,
             reason: None,
             added: 0,
             elapsed_ms: elapsed.as_millis() as u64,
             scripts: Vec::new(),
+            ignore_scripts: plan.ignore_scripts,
+            silent: plan.loglevel == "silent",
+            quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
+            script_shell: plan.script_shell.clone(),
         }
     }
 
@@ -235,6 +266,10 @@ impl FastPathResult {
             added: 0,
             elapsed_ms: elapsed.as_millis() as u64,
             scripts: Vec::new(),
+            ignore_scripts: false,
+            silent: false,
+            quiet: false,
+            script_shell: None,
         }
     }
 }
@@ -262,6 +297,13 @@ pub struct FastPathOptions {
     pub store_dir: Option<PathBuf>,
     /// Explicit `_cacache` directory override (defaults to npm's configured `cache` + `_cacache`).
     pub cacache_dir: Option<PathBuf>,
+    /// Fall back before modifying `node_modules` when any planned dependency has
+    /// `hasInstallScript: true` (and `ignore-scripts` is false).
+    pub fallback_on_dep_scripts: bool,
+    /// Fall back before modifying `node_modules` when the root manifest declares an install
+    /// lifecycle script or `binding.gyp` (and `ignore-scripts` is false), because the caller
+    /// cannot run root lifecycle scripts after the Fast-Path.
+    pub fallback_on_root_scripts: bool,
     /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
     pub debug: bool,
 }
@@ -361,6 +403,78 @@ pub fn run_fast_path(
         source: io::Error::other("missing loaded manifests for eligible plan"),
     })?;
 
+    // 1a. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
+    //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
+    //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
+    //     twice on fallback.
+    if opts.npm_major.is_some_and(|m| m >= 12)
+        && !plan.ignore_scripts
+        && manifests.root.has_preinstall_script()
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(ROOT_PREINSTALL_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(ROOT_PREINSTALL_REASON, elapsed));
+    }
+
+    // 1a'. The caller cannot run root lifecycle scripts: fall back while scripts are enabled.
+    if opts.fallback_on_root_scripts
+        && !plan.ignore_scripts
+        && manifests.root.has_install_lifecycle_script(&opts.cwd)
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(ROOT_LIFECYCLE_SCRIPT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(
+            ROOT_LIFECYCLE_SCRIPT_REASON,
+            elapsed,
+        ));
+    }
+
+    // 1b. If the caller does not execute dependency or workspace lifecycle scripts yet, fall back
+    //     BEFORE modifying `node_modules` so `npm install` never sees a fresh Hidden Lockfile and
+    //     skips dependency/workspace scripts.
+    if opts.fallback_on_dep_scripts && !plan.ignore_scripts && plan.nodes.iter().any(|n| n.mutable)
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(HAS_INSTALL_SCRIPT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(HAS_INSTALL_SCRIPT_REASON, elapsed));
+    }
+
+    if opts.fallback_on_dep_scripts
+        && !plan.ignore_scripts
+        && has_workspace_lifecycle_scripts(&opts.cwd, &plan, &manifests)
+    {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(WORKSPACE_INSTALL_SCRIPT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(
+            WORKSPACE_INSTALL_SCRIPT_REASON,
+            elapsed,
+        ));
+    }
+
     let required_nm_roots = collect_top_nm_roots(&plan);
 
     // 2. `install` only: fast no-op check against `node_modules/.package-lock.json` before touching
@@ -377,7 +491,7 @@ pub fn run_fast_path(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Noop, None, elapsed);
             }
-            return Ok(FastPathResult::noop(elapsed));
+            return Ok(FastPathResult::noop(&plan, elapsed));
         }
         if has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots) {
             let elapsed = total_start.elapsed();
@@ -488,7 +602,7 @@ pub fn run_fast_path(
         if opts.debug {
             timings.emit_debug(FastPathStatus::Done, None, elapsed);
         }
-        return Ok(FastPathResult::done(0, elapsed, Vec::new()));
+        return Ok(FastPathResult::done(&plan, 0, elapsed, Vec::new()));
     }
 
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
@@ -656,14 +770,14 @@ pub fn run_fast_path(
         })?;
     timings.touch = t_touch.elapsed();
 
-    // 11. Collect ordered dependency lifecycle scripts (depth-first, path-ordered; empty when
-    //     `--ignore-scripts` is active).
+    // 11. Collect ordered dependency and workspace lifecycle scripts (depth-first, path-ordered;
+    //     empty when `--ignore-scripts` is active).
     let scripts: Vec<String> = if plan.ignore_scripts {
         Vec::new()
     } else {
         plan.nodes
             .iter()
-            .filter(|n| n.mutable)
+            .filter(|n| n.mutable || node_has_workspace_lifecycle_scripts(&opts.cwd, n, &manifests))
             .map(|n| n.path.clone())
             .collect()
     };
@@ -673,7 +787,36 @@ pub fn run_fast_path(
         timings.emit_debug(FastPathStatus::Done, None, elapsed);
     }
 
-    Ok(FastPathResult::done(plan.nodes.len(), elapsed, scripts))
+    Ok(FastPathResult::done(
+        &plan,
+        plan.nodes.len(),
+        elapsed,
+        scripts,
+    ))
+}
+
+fn node_has_workspace_lifecycle_scripts(
+    cwd: &Path,
+    node: &PlannedNode,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+) -> bool {
+    let PlannedNodeKind::Link { link_target } = &node.kind else {
+        return false;
+    };
+    manifests
+        .workspaces
+        .get(link_target)
+        .is_some_and(|m| m.has_install_lifecycle_script(&cwd.join(link_target)))
+}
+
+fn has_workspace_lifecycle_scripts(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+) -> bool {
+    plan.nodes
+        .iter()
+        .any(|node| node_has_workspace_lifecycle_scripts(cwd, node, manifests))
 }
 
 enum LockOutcome {
@@ -749,7 +892,7 @@ fn revalidate_under_lock(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Noop, None, elapsed);
             }
-            Some(FastPathResult::noop(elapsed))
+            Some(FastPathResult::noop(plan, elapsed))
         }
     }
 }
@@ -1203,6 +1346,8 @@ mod tests {
             command: InstallCommand::Ci,
             lockfile_version: 3,
             ignore_scripts: false,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes: vec![

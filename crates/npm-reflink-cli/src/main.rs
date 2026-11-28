@@ -1,3 +1,5 @@
+mod hook;
+
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -30,6 +32,21 @@ enum Command {
     /// Execute Fast-Path Install and print a single JSON decision object on stdout.
     #[command(hide = true)]
     FastPath(FastPathArgs),
+
+    /// Manage the Node.js preload hook (`hook.cjs`).
+    Hook(HookArgs),
+}
+
+#[derive(Debug, Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    command: HookCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Ensure `~/.npm-reflink/hook.cjs` is up to date and print its path.
+    Path,
 }
 
 /// Shared project, platform, and Node/npm runtime arguments reused by `plan` and `fast-path`.
@@ -84,6 +101,15 @@ struct FastPathArgs {
     #[arg(long)]
     command: Option<String>,
 
+    /// Fall back before touching `node_modules` if any dependency has `hasInstallScript: true`.
+    #[arg(long)]
+    fallback_on_dep_scripts: bool,
+
+    /// Fall back before touching `node_modules` if the root manifest has an install lifecycle
+    /// script and scripts are enabled (the caller cannot run root scripts).
+    #[arg(long)]
+    fallback_on_root_scripts: bool,
+
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -95,6 +121,31 @@ fn main() -> ExitCode {
         None => ExitCode::SUCCESS,
         Some(Command::Plan(args)) => run_plan(args),
         Some(Command::FastPath(args)) => run_fast_path_cmd(args),
+        Some(Command::Hook(args)) => run_hook_cmd(args),
+    }
+}
+
+fn run_hook_cmd(args: HookArgs) -> ExitCode {
+    match args.command {
+        HookCommand::Path => {
+            let Some(home) = home_dir_from_env().map(PathBuf::from) else {
+                eprintln!("npm-reflink hook path: could not determine home directory");
+                return ExitCode::FAILURE;
+            };
+            let current_exe = std::env::current_exe()
+                .ok()
+                .map(|p| fs::canonicalize(&p).unwrap_or(p));
+            match hook::ensure_hook_file(&home, current_exe.as_deref()) {
+                Ok(path) => {
+                    println!("{}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("npm-reflink hook path: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -179,6 +230,8 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         runtime: resolved.runtime,
         store_dir: None,
         cacache_dir: None,
+        fallback_on_dep_scripts: args.fallback_on_dep_scripts,
+        fallback_on_root_scripts: args.fallback_on_root_scripts,
         debug,
     };
 
@@ -358,5 +411,16 @@ mod tests {
             Some(std::path::Path::new("/usr/local/lib/node_modules/npm"))
         );
         assert_eq!(args.npm_argv, vec!["--no-audit", "--ignore-scripts"]);
+    }
+
+    #[test]
+    fn hook_path_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["npm-reflink", "hook", "path"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Hook(super::HookArgs {
+                command: super::HookCommand::Path
+            }))
+        ));
     }
 }
