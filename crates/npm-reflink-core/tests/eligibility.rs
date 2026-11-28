@@ -1,0 +1,1652 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    time::Instant,
+};
+
+use npm_reflink_core::{
+    eligibility::{
+        Eligibility, IneligibleReason, InstallCommand, NpmConfig, NpmRuntime, OmitType,
+        PlannedNodeKind, Platform, evaluate_dir,
+    },
+    lockfile::{Lockfile, ProjectManifests},
+};
+use tempfile::TempDir;
+
+#[cfg(test)]
+mod helpers {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    use npm_reflink_core::lockfile::ProjectManifests;
+    use tempfile::TempDir;
+
+    pub(super) fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+    }
+
+    pub(super) fn load_fixture_lock_and_manifests(
+        name: &str,
+    ) -> (String, ProjectManifests<'static>) {
+        let dir = fixtures_dir().join(name);
+        let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+        let manifests = ProjectManifests::load_from_dir(&dir).unwrap();
+        (raw, manifests)
+    }
+
+    pub(super) fn empty_env() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let target = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &target);
+            } else if ty.is_file() {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// CI sets `NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1` in its npm@latest pass, so exact-path
+    /// parity there can never be skipped silently (missing `npm`, or a `--dry-run --json` report
+    /// without an `add` array).
+    fn path_parity_required() -> bool {
+        std::env::var_os("NPM_REFLINK_REQUIRE_NPM_PATH_PARITY").is_some_and(|v| v == "1")
+    }
+
+    pub(super) fn npm_available() -> bool {
+        let available = Command::new("npm")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            available || !path_parity_required(),
+            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+        );
+        available
+    }
+
+    /// Reports a skipped exact-path comparison, or fails when CI requires it.
+    pub(super) fn skip_path_parity(test: &str) {
+        let why = "installed npm's `--dry-run --json` report has no `add` array (npm 10 prints \
+                   only counts)";
+        assert!(
+            !path_parity_required(),
+            "{test}: exact-path parity required but {why}"
+        );
+        eprintln!("{test}: skipping exact-path parity: {why}");
+    }
+
+    /// Runs `npm ci --dry-run --ignore-scripts --offline --no-audit --no-fund <extra_args>` in `cwd`
+    /// with an isolated `HOME` / `npm_config_userconfig` / cache directory.
+    pub(super) fn run_real_npm_ci_dry_run(cwd: &Path, extra_args: &[&str]) -> std::process::Output {
+        let scratch = TempDir::new().unwrap();
+        let mut cmd = Command::new("npm");
+        cmd.current_dir(cwd)
+            .arg("ci")
+            .arg("--dry-run")
+            .arg("--ignore-scripts")
+            .arg("--offline")
+            .arg("--no-audit")
+            .arg("--no-fund")
+            .args(extra_args)
+            .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+            .env(
+                "npm_config_globalconfig",
+                scratch.path().join("empty-global.npmrc"),
+            )
+            .env("npm_config_cache", scratch.path().join("cache"))
+            .env("npm_config_update_notifier", "false")
+            .env_remove("NODE_ENV")
+            .env_remove("npm_config_omit")
+            .env_remove("npm_config_include")
+            .env_remove("npm_config_production")
+            .env_remove("npm_config_install_strategy")
+            .env_remove("npm_config_loglevel")
+            .env_remove("npm_config_silent")
+            .env_remove("npm_config_quiet")
+            .env_remove("npm_config_json");
+        cmd.output().unwrap()
+    }
+
+    pub(super) fn parse_npm_dry_run_json_paths(
+        stdout: &str,
+        cwd: &Path,
+    ) -> Option<BTreeMap<String, (String, String)>> {
+        let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        // npm 10 prints `add <name> <version>` lines before the JSON object even with
+        // `--json`; npm 11 prints only the object. Parse from the first line opening it.
+        let json_start = stdout
+            .match_indices('\n')
+            .map(|(i, _)| i + 1)
+            .chain(std::iter::once(0))
+            .filter(|&i| stdout[i..].starts_with('{'))
+            .min()
+            .unwrap_or(0);
+        let json = &stdout[json_start..];
+        let val: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| {
+            panic!("failed to parse npm --dry-run --json output ({e}): {stdout:?}")
+        });
+        let arr = val.get("add").and_then(|v| v.as_array())?;
+        let mut out = BTreeMap::new();
+        for item in arr {
+            let name = item["name"].as_str().unwrap().to_owned();
+            let version = item["version"].as_str().unwrap().to_owned();
+            let abs_path = PathBuf::from(item["path"].as_str().unwrap());
+            let rel = abs_path
+                .strip_prefix(&canonical_cwd)
+                .or_else(|_| abs_path.strip_prefix(cwd))
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, (name, version));
+        }
+        Some(out)
+    }
+
+    /// Removes `packageManager` and `volta` fields from a temp copy of `package.json` so
+    /// toolchain shims (`vp`, `corepack`, `volta`) run the active npm version rather than
+    /// downloading or downgrading to a pinned historical npm version.
+    pub(super) fn strip_package_manager_pins(pkg_json_path: &Path) {
+        let raw = fs::read_to_string(pkg_json_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("packageManager");
+            obj.remove("volta");
+        }
+        fs::write(pkg_json_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    }
+
+    /// Sets (or replaces) a top-level field in a `package.json`.
+    pub(super) fn set_manifest_field(pkg_json_path: &Path, key: &str, value: serde_json::Value) {
+        let raw = fs::read_to_string(pkg_json_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val[key] = value;
+        fs::write(pkg_json_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    }
+
+    /// Copies the TypeScript fixture without its root `overrides` (which send it to npm) and
+    /// without toolchain pins. npm accepts this lockfile with or without the override and plans
+    /// the same 337 packages.
+    pub(super) fn typescript_copy_without_overrides() -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("typescript"), tmp.path());
+        let pkg = tmp.path().join("package.json");
+        strip_package_manager_pins(&pkg);
+        let raw = fs::read_to_string(&pkg).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val.as_object_mut().unwrap().remove("overrides");
+        fs::write(&pkg, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+        tmp
+    }
+}
+
+use helpers::*;
+
+/// A runtime whose builtin and default global config files do not exist.
+fn no_npm_runtime() -> NpmRuntime {
+    NpmRuntime {
+        node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
+        npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+    }
+}
+
+// ============================================================================
+// Golden Fixture Tests
+// ============================================================================
+
+#[test]
+fn golden_typescript_is_eligible_and_filters_platforms_deterministically() {
+    let dir = fixtures_dir().join("typescript");
+    let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    let lock = Lockfile::parse(&raw).unwrap();
+    let mut manifests = ProjectManifests::load_from_dir(&dir).unwrap();
+    // Root overrides send the project to npm; see `root_overrides_fall_back_to_npm`.
+    manifests.root.overrides = None;
+
+    // Verify zero-copy borrowing on the real TypeScript lockfile.
+    let packages = lock.packages.as_ref().unwrap();
+    let (sample_key, sample_pkg) = packages.get_key_value("node_modules/esbuild").unwrap();
+    assert!(matches!(sample_key, Cow::Borrowed(_)));
+    assert!(matches!(sample_pkg.version, Some(Cow::Borrowed(_))));
+    assert!(matches!(sample_pkg.integrity, Some(Cow::Borrowed(_))));
+
+    let darwin = Platform::new("darwin", "arm64", None::<String>);
+    let cfg_darwin = NpmConfig::new(darwin.clone());
+    let decision = Eligibility::evaluate("ci", &[], &cfg_darwin, &lock, &manifests);
+    let Eligibility::Eligible(plan_darwin) = decision else {
+        panic!("expected TypeScript to be eligible on darwin/arm64, got: {decision:?}");
+    };
+
+    assert_eq!(plan_darwin.command, InstallCommand::Ci);
+    assert_eq!(plan_darwin.lockfile_version, 2);
+    assert_eq!(plan_darwin.nodes.len(), 337);
+
+    let darwin_paths: BTreeSet<&str> = plan_darwin.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert!(darwin_paths.contains("node_modules/fsevents"));
+    assert!(darwin_paths.contains("node_modules/@esbuild/darwin-arm64"));
+    assert!(!darwin_paths.contains("node_modules/@esbuild/linux-x64"));
+    assert!(!darwin_paths.contains("node_modules/@esbuild/win32-x64"));
+
+    let mutable_paths: Vec<&str> = plan_darwin
+        .nodes
+        .iter()
+        .filter(|n| n.mutable)
+        .map(|n| n.path.as_str())
+        .collect();
+    assert_eq!(
+        mutable_paths,
+        vec![
+            "node_modules/dprint",
+            "node_modules/esbuild",
+            "node_modules/fsevents"
+        ]
+    );
+
+    let esbuild_node = plan_darwin
+        .nodes
+        .iter()
+        .find(|n| n.path == "node_modules/esbuild")
+        .unwrap();
+    assert_eq!(
+        esbuild_node.bins.get("esbuild").map(String::as_str),
+        Some("bin/esbuild")
+    );
+
+    // Determinism: repeated evaluation produces identical JSON.
+    let decision2 = Eligibility::evaluate("ci", &[], &cfg_darwin, &lock, &manifests);
+    assert_eq!(
+        serde_json::to_string(&Eligibility::Eligible(plan_darwin)).unwrap(),
+        serde_json::to_string(&decision2).unwrap()
+    );
+
+    // Linux glibc includes linux-x64 platform binaries and skips darwin/win32 ones.
+    let linux = Platform::new("linux", "x64", Some("glibc"));
+    let cfg_linux = NpmConfig::new(linux);
+    let Eligibility::Eligible(plan_linux) =
+        Eligibility::evaluate("ci", &[], &cfg_linux, &lock, &manifests)
+    else {
+        panic!("expected TypeScript to be eligible on linux/x64/glibc");
+    };
+    let linux_paths: BTreeSet<&str> = plan_linux.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert!(!linux_paths.contains("node_modules/fsevents"));
+    assert!(linux_paths.contains("node_modules/@esbuild/linux-x64"));
+    assert!(!linux_paths.contains("node_modules/@esbuild/darwin-arm64"));
+}
+
+#[test]
+fn golden_gutenberg_is_ineligible_due_to_install_strategy_linked() {
+    let dir = fixtures_dir().join("gutenberg");
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let decision = evaluate_dir(
+        &dir,
+        &["ci".to_owned()],
+        platform,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(
+        decision,
+        Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+            strategy: "linked".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn golden_workspace_monorepo_is_eligible_with_links_bins_nested_and_platform_filter() {
+    let dir = fixtures_dir().join("workspace-monorepo");
+    let darwin = Platform::new("darwin", "arm64", None::<String>);
+    let decision = evaluate_dir(
+        &dir,
+        &["ci".to_owned()],
+        darwin,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected workspace-monorepo to be eligible, got: {decision:?}");
+    };
+
+    let paths: Vec<&str> = plan.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "node_modules/@demo/pkg-a",
+            "node_modules/@demo/pkg-b",
+            "node_modules/left-pad",
+            "node_modules/native-addon",
+            "node_modules/shared-tool",
+            "packages/pkg-b/node_modules/left-pad",
+        ]
+    );
+
+    let pkg_a = plan
+        .nodes
+        .iter()
+        .find(|n| n.path == "node_modules/@demo/pkg-a")
+        .unwrap();
+    assert_eq!(
+        pkg_a.kind,
+        PlannedNodeKind::Link {
+            link_target: "packages/pkg-a".to_owned()
+        }
+    );
+    assert_eq!(
+        pkg_a.bins.get("demo-a").map(String::as_str),
+        Some("bin/cli.js")
+    );
+    assert!(!pkg_a.mutable);
+
+    let native = plan
+        .nodes
+        .iter()
+        .find(|n| n.path == "node_modules/native-addon")
+        .unwrap();
+    assert!(native.mutable);
+
+    // On Windows, `win-only-opt` is included.
+    let win = Platform::new("win32", "x64", None::<String>);
+    let Eligibility::Eligible(win_plan) = evaluate_dir(
+        &dir,
+        &["ci".to_owned()],
+        win,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    ) else {
+        panic!("expected workspace-monorepo eligible on win32");
+    };
+    assert!(
+        win_plan
+            .nodes
+            .iter()
+            .any(|n| n.path == "node_modules/win-only-opt")
+    );
+}
+
+#[test]
+fn golden_out_of_sync_git_dep_and_v1_lockfile_are_ineligible() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    let out_of_sync = evaluate_dir(
+        &fixtures_dir().join("out-of-sync"),
+        &["ci".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(matches!(
+        out_of_sync,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+    ));
+
+    let git_dep = evaluate_dir(
+        &fixtures_dir().join("git-dep"),
+        &["ci".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(matches!(
+        git_dep,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+
+    let v1 = evaluate_dir(
+        &fixtures_dir().join("v1-lockfile"),
+        &["ci".to_owned()],
+        platform,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(
+        v1,
+        Eligibility::Ineligible(IneligibleReason::UnsupportedLockfileVersion { version: Some(1) })
+    );
+}
+
+// ============================================================================
+// CLI Command & Safe Flag Allowlist Tests
+// ============================================================================
+
+#[test]
+fn cli_commands_and_safe_flag_allowlist() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+
+    for cmd in ["ci", "clean-install", "install", "i", "add"] {
+        let res = Eligibility::evaluate(
+            cmd,
+            &[
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--prefer-offline",
+                "--offline",
+                "--loglevel",
+                "warn",
+                "--silent",
+                "-s",
+                "--quiet",
+                "-q",
+                "--omit=dev",
+                "--include=optional",
+                "--production",
+                "--no-save",
+                "--no-progress",
+                "--foreground-scripts",
+            ],
+            &cfg,
+            &lock,
+            &manifests,
+        );
+        let Eligibility::Eligible(plan) = res else {
+            panic!("expected `{cmd}` with safe flags to be eligible, got: {res:?}");
+        };
+        assert!(plan.ignore_scripts);
+        assert_eq!(plan.omit, BTreeSet::from([OmitType::Dev]));
+        // `shared-tool` is `dev: true` and must be omitted.
+        assert!(
+            !plan
+                .nodes
+                .iter()
+                .any(|n| n.path == "node_modules/shared-tool")
+        );
+    }
+
+    for bad_cmd in ["update", "uninstall", "audit", "run", "exec", "pack"] {
+        let res = Eligibility::evaluate(bad_cmd, &[], &cfg, &lock, &manifests);
+        assert!(matches!(
+            res,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedCommand { .. })
+        ));
+    }
+
+    // Positional package arguments make both `install` and `ci` ineligible.
+    for (cmd, argv) in [
+        ("install", vec!["lodash"]),
+        ("i", vec!["--no-audit", "lodash@4"]),
+        ("add", vec!["--", "lodash"]),
+        ("ci", vec!["lodash"]),
+    ] {
+        let res = Eligibility::evaluate(cmd, &argv, &cfg, &lock, &manifests);
+        assert!(matches!(
+            res,
+            Eligibility::Ineligible(IneligibleReason::PositionalArguments { .. })
+        ));
+    }
+
+    // Unsupported flags are rejected.
+    for bad_flag in [
+        "-g",
+        "--global",
+        "-w",
+        "--workspace=pkg-a",
+        "--workspaces=false",
+        "--dry-run",
+        "--package-lock-only",
+        "--force",
+        "-f",
+        "--legacy-peer-deps",
+        "--install-strategy=linked",
+        "--unknown-flag",
+        "--audit",
+        "--fund",
+        "--save",
+        "--progress",
+    ] {
+        let res = Eligibility::evaluate("ci", &[bad_flag], &cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+            ),
+            "expected `{bad_flag}` to be rejected as UnsupportedFlag, got: {res:?}"
+        );
+    }
+
+    // Invalid flag values are rejected.
+    for bad_argv in [
+        vec!["--loglevel=bogus"],
+        vec!["--loglevel"],
+        vec!["--omit=bogus"],
+        vec!["--include=bogus"],
+        vec!["--ignore-scripts=maybe"],
+    ] {
+        let res = Eligibility::evaluate("ci", &bad_argv, &cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::InvalidFlagValue { .. })
+            ),
+            "expected `{bad_argv:?}` to fail with InvalidFlagValue, got: {res:?}"
+        );
+    }
+}
+
+// ============================================================================
+// npm Config Precedence, `.npmrc`, Env Expansion, and Invalid Values
+// ============================================================================
+
+#[test]
+fn npm_config_disk_precedence_and_userconfig_env() {
+    let tmp = TempDir::new().unwrap();
+    let project_dir = tmp.path().join("project");
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), &project_dir);
+
+    let global_rc = tmp.path().join("global.npmrc");
+    let user_rc = tmp.path().join("custom-user.npmrc");
+    let project_rc = project_dir.join(".npmrc");
+
+    fs::write(&global_rc, "install-strategy = nested\nomit[] = peer\n").unwrap();
+    fs::write(
+        &user_rc,
+        "install-strategy = shallow\nignore-scripts = true\n",
+    )
+    .unwrap();
+    fs::write(
+        &project_rc,
+        "install-strategy = ${MY_STRAT}\nomit[] = dev\n",
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("MY_STRAT".to_owned(), "hoisted".to_owned());
+    env.insert(
+        "npm_config_userconfig".to_owned(),
+        user_rc.display().to_string(),
+    );
+    env.insert(
+        "NPM_CONFIG_GLOBALCONFIG".to_owned(),
+        global_rc.display().to_string(),
+    );
+
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let decision = evaluate_dir(
+        &project_dir,
+        &["ci".to_owned()],
+        platform.clone(),
+        &env,
+        Some(tmp.path()),
+        Some(&no_npm_runtime()),
+    );
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected project hoisted + user ignore-scripts to be eligible, got: {decision:?}");
+    };
+    assert!(plan.ignore_scripts);
+    assert_eq!(plan.omit, BTreeSet::from([OmitType::Dev]));
+
+    // CLI `--include=dev` overrides project `.npmrc` `omit[] = dev`.
+    let Eligibility::Eligible(plan_inc) = evaluate_dir(
+        &project_dir,
+        &["ci".to_owned(), "--include=dev".to_owned()],
+        platform.clone(),
+        &env,
+        Some(tmp.path()),
+        Some(&no_npm_runtime()),
+    ) else {
+        panic!("expected eligible with --include=dev");
+    };
+    assert!(plan_inc.omit.is_empty());
+
+    // Env overrides project `.npmrc`.
+    env.insert(
+        "NPM_CONFIG_INSTALL_STRATEGY".to_owned(),
+        "linked".to_owned(),
+    );
+    let env_override = evaluate_dir(
+        &project_dir,
+        &["ci".to_owned()],
+        platform,
+        &env,
+        Some(tmp.path()),
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(
+        env_override,
+        Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+            strategy: "linked".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    // `package-lock=false` makes `install` ineligible, while `npm ci` ignores it (`ci.js#L54`).
+    let cfg_no_lock = NpmConfig::from_sources(
+        None,
+        None,
+        Some("package-lock = false"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(matches!(
+        Eligibility::evaluate("install", &[], &cfg_no_lock, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "package-lock"
+    ));
+    assert!(Eligibility::evaluate("ci", &[], &cfg_no_lock, &lock, &manifests).is_eligible());
+
+    // Other tree-affecting config flags in `.npmrc` make both `ci` and `install` ineligible.
+    for (rc, expected_key) in [
+        ("install-links = true", "install-links"),
+        ("legacy-peer-deps = true", "legacy-peer-deps"),
+        ("global = true", "global"),
+        ("location = global", "location"),
+        ("dry-run = true", "dry-run"),
+        ("package-lock-only = true", "package-lock-only"),
+        ("force = true", "force"),
+        ("workspaces = false", "workspaces"),
+        ("workspace[] = @demo/pkg-a", "workspace"),
+        ("bin-links = false", "bin-links"),
+        ("engine-strict = true", "engine-strict"),
+        ("strict-allow-scripts = true", "strict-allow-scripts"),
+    ] {
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone());
+        let res = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+                    if key == expected_key
+            ),
+            "expected `{rc}` to trigger UnsupportedConfigOption({expected_key}), got: {res:?}"
+        );
+    }
+
+    // `legacy-bundling=true` -> nested, `global-style=true` -> shallow.
+    let cfg_nested = NpmConfig::from_sources(
+        None,
+        None,
+        Some("legacy-bundling = true"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert_eq!(
+        Eligibility::evaluate("ci", &[], &cfg_nested, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+            strategy: "nested".to_owned(),
+        })
+    );
+
+    let cfg_shallow = NpmConfig::from_sources(
+        None,
+        None,
+        Some("global-style = true"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert_eq!(
+        Eligibility::evaluate("ci", &[], &cfg_shallow, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+            strategy: "shallow".to_owned(),
+        })
+    );
+
+    // `NODE_ENV=production` defaults `omit` to `[Dev]`, overridden by `--no-production`.
+    let mut prod_env = BTreeMap::new();
+    prod_env.insert("NODE_ENV".to_owned(), "production".to_owned());
+    let cfg_prod = NpmConfig::from_sources(None, None, None, &prod_env, platform.clone());
+    let Eligibility::Eligible(plan_prod) =
+        Eligibility::evaluate("ci", &[], &cfg_prod, &lock, &manifests)
+    else {
+        panic!("expected eligible under NODE_ENV=production");
+    };
+    assert_eq!(plan_prod.omit, BTreeSet::from([OmitType::Dev]));
+
+    let Eligibility::Eligible(plan_no_prod) =
+        Eligibility::evaluate("ci", &["--no-production"], &cfg_prod, &lock, &manifests)
+    else {
+        panic!("expected eligible under --no-production");
+    };
+    assert!(plan_no_prod.omit.is_empty());
+
+    // `os` config override affects optional package filtering (`build-ideal-tree.js#L220`).
+    let cfg_win_override =
+        NpmConfig::from_sources(None, None, Some("os = win32"), &empty_env(), platform);
+    let Eligibility::Eligible(plan_win_override) =
+        Eligibility::evaluate("ci", &[], &cfg_win_override, &lock, &manifests)
+    else {
+        panic!("expected eligible with os=win32 override");
+    };
+    assert!(
+        plan_win_override
+            .nodes
+            .iter()
+            .any(|n| n.path == "node_modules/win-only-opt")
+    );
+}
+
+// ============================================================================
+// Platform Filtering, Optional Sets, Omit (`devOptional`), Non-Registry, Manifest Sync
+// ============================================================================
+
+#[test]
+fn optional_set_prunes_transitive_optional_deps_and_preserves_shared_deps() {
+    let lock_json = r#"{
+        "name": "opt-set-demo",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {
+                "name": "opt-set-demo",
+                "version": "1.0.0",
+                "dependencies": {
+                    "required-a": "1.0.0"
+                },
+                "optionalDependencies": {
+                    "win-opt": "1.0.0"
+                }
+            },
+            "node_modules/required-a": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/required-a/-/required-a-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "dependencies": {
+                    "shared-leaf": "1.0.0"
+                }
+            },
+            "node_modules/shared-leaf": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/shared-leaf/-/shared-leaf-1.0.0.tgz",
+                "integrity": "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=="
+            },
+            "node_modules/win-opt": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/win-opt/-/win-opt-1.0.0.tgz",
+                "integrity": "sha512-AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg==",
+                "optional": true,
+                "os": ["win32"],
+                "dependencies": {
+                    "opt-only-child": "1.0.0",
+                    "shared-leaf": "1.0.0"
+                }
+            },
+            "node_modules/opt-only-child": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/opt-only-child/-/opt-only-child-1.0.0.tgz",
+                "integrity": "sha512-AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==",
+                "optional": true
+            }
+        }
+    }"#;
+    let pkg_json = r#"{
+        "name": "opt-set-demo",
+        "version": "1.0.0",
+        "dependencies": { "required-a": "1.0.0" },
+        "optionalDependencies": { "win-opt": "1.0.0" }
+    }"#;
+
+    let lock = Lockfile::parse(lock_json).unwrap();
+    let manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+
+    let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+    let Eligibility::Eligible(plan) = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests)
+    else {
+        panic!("expected eligible");
+    };
+    let paths: Vec<&str> = plan.nodes.iter().map(|n| n.path.as_str()).collect();
+    // `win-opt` AND its exclusive child `opt-only-child` are skipped; `shared-leaf` is kept.
+    assert_eq!(
+        paths,
+        vec!["node_modules/required-a", "node_modules/shared-leaf"]
+    );
+}
+
+#[test]
+fn required_incompatible_platform_and_dev_optional_omit_rules() {
+    let lock_json = r#"{
+        "name": "platform-demo",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {
+                "name": "platform-demo",
+                "version": "1.0.0",
+                "dependencies": {
+                    "linux-only": "1.0.0"
+                },
+                "devDependencies": {
+                    "dev-pkg": "1.0.0"
+                },
+                "optionalDependencies": {
+                    "opt-pkg": "1.0.0"
+                }
+            },
+            "node_modules/linux-only": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/linux-only/-/linux-only-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "os": ["linux"],
+                "libc": ["glibc"]
+            },
+            "node_modules/dev-pkg": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/dev-pkg/-/dev-pkg-1.0.0.tgz",
+                "integrity": "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+                "dev": true,
+                "dependencies": {
+                    "dev-opt-shared": "1.0.0"
+                }
+            },
+            "node_modules/opt-pkg": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/opt-pkg/-/opt-pkg-1.0.0.tgz",
+                "integrity": "sha512-AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg==",
+                "optional": true,
+                "dependencies": {
+                    "dev-opt-shared": "1.0.0"
+                }
+            },
+            "node_modules/dev-opt-shared": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/dev-opt-shared/-/dev-opt-shared-1.0.0.tgz",
+                "integrity": "sha512-AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==",
+                "devOptional": true
+            }
+        }
+    }"#;
+    let pkg_json = r#"{
+        "name": "platform-demo",
+        "version": "1.0.0",
+        "dependencies": { "linux-only": "1.0.0" },
+        "devDependencies": { "dev-pkg": "1.0.0" },
+        "optionalDependencies": { "opt-pkg": "1.0.0" }
+    }"#;
+
+    let lock = Lockfile::parse(lock_json).unwrap();
+    let manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+
+    // On macOS or Linux musl, required `linux-only` fails platform check -> Ineligible.
+    let cfg_darwin = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_darwin, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatiblePlatform { ref path, .. })
+            if path == "node_modules/linux-only"
+    ));
+
+    let cfg_musl = NpmConfig::new(Platform::new("linux", "x64", Some("musl")));
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_musl, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatiblePlatform { ref path, .. })
+            if path == "node_modules/linux-only"
+    ));
+
+    // On Linux glibc, eligible. Check `devOptional` omit semantics (`node.js#L513`).
+    let cfg_glibc = NpmConfig::new(Platform::new("linux", "x64", Some("glibc")));
+    let Eligibility::Eligible(omit_dev) =
+        Eligibility::evaluate("ci", &["--omit=dev"], &cfg_glibc, &lock, &manifests)
+    else {
+        panic!("expected eligible on linux/glibc");
+    };
+    let paths_dev: Vec<&str> = omit_dev.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert!(paths_dev.contains(&"node_modules/dev-opt-shared"));
+    assert!(!paths_dev.contains(&"node_modules/dev-pkg"));
+
+    let Eligibility::Eligible(omit_both) = Eligibility::evaluate(
+        "ci",
+        &["--omit=dev", "--omit=optional"],
+        &cfg_glibc,
+        &lock,
+        &manifests,
+    ) else {
+        panic!("expected eligible on linux/glibc with --omit=dev --omit=optional");
+    };
+    let paths_both: Vec<&str> = omit_both.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert_eq!(paths_both, vec!["node_modules/linux-only"]);
+}
+
+#[test]
+fn rejects_file_tarball_remote_url_missing_integrity_sha1_and_accepts_custom_registry() {
+    let base_pkg =
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } }"#;
+    let manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(base_pkg).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    // 1. Custom scoped registry -> eligible when `@corp:registry` is configured.
+    let custom_reg_lock = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } },
+            "node_modules/@corp/foo": {
+                "version": "1.0.0",
+                "resolved": "https://npm.corp.example/registry/@corp/foo/-/foo-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            }
+        }
+    }"#;
+    let lock = Lockfile::parse(custom_reg_lock).unwrap();
+
+    // Without `@corp:registry`, arbitrary host is rejected as non-registry remote URL.
+    let default_cfg = NpmConfig::new(platform.clone());
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &default_cfg, &lock, &manifests),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+
+    // With `@corp:registry`, accepted!
+    let corp_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("@corp:registry = https://npm.corp.example/registry/"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(Eligibility::evaluate("ci", &[], &corp_cfg, &lock, &manifests).is_eligible());
+
+    // 2. File tarball -> NonRegistryResolved.
+    let file_tgz_lock = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } },
+            "node_modules/@corp/foo": {
+                "version": "1.0.0",
+                "resolved": "file:vendor/foo-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            }
+        }
+    }"#;
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &[],
+            &default_cfg,
+            &Lockfile::parse(file_tgz_lock).unwrap(),
+            &manifests
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+
+    // 3. Missing integrity -> MissingIntegrity.
+    let no_int_lock = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } },
+            "node_modules/@corp/foo": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/@corp/foo/-/foo-1.0.0.tgz"
+            }
+        }
+    }"#;
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &[],
+            &default_cfg,
+            &Lockfile::parse(no_int_lock).unwrap(),
+            &manifests
+        ),
+        Eligibility::Ineligible(IneligibleReason::MissingIntegrity { .. })
+    ));
+
+    // 4. SHA-1 only integrity -> UnsupportedIntegrity.
+    let sha1_lock = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } },
+            "node_modules/@corp/foo": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/@corp/foo/-/foo-1.0.0.tgz",
+                "integrity": "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }
+        }
+    }"#;
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &[],
+            &default_cfg,
+            &Lockfile::parse(sha1_lock).unwrap(),
+            &manifests
+        ),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedIntegrity { .. })
+    ));
+}
+
+#[test]
+fn rejects_workspace_manifest_drift_and_untracked_workspace() {
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    // Baseline is eligible.
+    assert!(
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime())
+        )
+        .is_eligible()
+    );
+
+    // Edit workspace dependency spec -> ManifestOutOfSync.
+    let pkg_a_path = tmp.path().join("packages/pkg-a/package.json");
+    let orig = fs::read_to_string(&pkg_a_path).unwrap();
+    fs::write(&pkg_a_path, orig.replace("^1.3.0", "^1.4.0")).unwrap();
+    let res = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(matches!(
+        res,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "packages/pkg-a"
+    ));
+
+    // Restore pkg-a and add an untracked workspace on disk -> WorkspaceOutOfSync.
+    fs::write(&pkg_a_path, orig).unwrap();
+    let pkg_c_dir = tmp.path().join("packages/pkg-c");
+    fs::create_dir_all(&pkg_c_dir).unwrap();
+    fs::write(
+        pkg_c_dir.join("package.json"),
+        r#"{ "name": "@demo/pkg-c", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let res_ws = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        platform,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(matches!(
+        res_ws,
+        Eligibility::Ineligible(IneligibleReason::WorkspaceOutOfSync { .. })
+    ));
+}
+
+// ============================================================================
+// Real `npm` Parity Tests (skipped cleanly if `npm` is absent)
+// ============================================================================
+
+#[test]
+fn real_npm_parity_typescript_matches_exact_package_paths() {
+    if !npm_available() {
+        eprintln!(
+            "skipping real_npm_parity_typescript_matches_exact_package_paths: `npm` not found"
+        );
+        return;
+    }
+
+    let tmp = typescript_copy_without_overrides();
+    let host = Platform::detect_best_effort();
+
+    // 1. Default `npm ci --dry-run --json` vs our Plan (exact path -> (name, version) equality).
+    let out = run_real_npm_ci_dry_run(tmp.path(), &["--json"]);
+    assert!(
+        out.status.success(),
+        "real npm ci --dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some(npm_pkgs) =
+        parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out.stdout), tmp.path())
+    else {
+        skip_path_parity("real_npm_parity_typescript_matches_exact_package_paths");
+        return;
+    };
+
+    let Eligibility::Eligible(plan) = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        host.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    ) else {
+        panic!("expected TypeScript to be eligible");
+    };
+
+    let our_pkgs: BTreeMap<String, (String, String)> = plan
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.path.clone(),
+                (node.name.clone(), node.version.clone().unwrap_or_default()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        our_pkgs, npm_pkgs,
+        "our Fast-Path Plan must match real npm ci --dry-run path-for-path"
+    );
+
+    // 2. `--omit=optional` parity.
+    let out_no_opt = run_real_npm_ci_dry_run(tmp.path(), &["--omit=optional", "--json"]);
+    assert!(out_no_opt.status.success());
+    let npm_no_opt =
+        parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out_no_opt.stdout), tmp.path())
+            .unwrap();
+
+    let Eligibility::Eligible(plan_no_opt) = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned(), "--omit=optional".to_owned()],
+        host.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    ) else {
+        panic!("expected TypeScript --omit=optional eligible");
+    };
+    let our_no_opt: BTreeMap<String, (String, String)> = plan_no_opt
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.path.clone(),
+                (node.name.clone(), node.version.clone().unwrap_or_default()),
+            )
+        })
+        .collect();
+    assert_eq!(our_no_opt, npm_no_opt);
+
+    // 3. `--omit=dev` parity (TypeScript only has devDependencies -> 0 packages).
+    let out_no_dev = run_real_npm_ci_dry_run(tmp.path(), &["--omit=dev", "--json"]);
+    assert!(out_no_dev.status.success());
+    let npm_no_dev =
+        parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out_no_dev.stdout), tmp.path())
+            .unwrap();
+    let Eligibility::Eligible(plan_no_dev) = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned(), "--omit=dev".to_owned()],
+        host,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    ) else {
+        panic!("expected TypeScript --omit=dev eligible");
+    };
+    assert!(npm_no_dev.is_empty());
+    assert!(plan_no_dev.nodes.is_empty());
+}
+
+#[test]
+fn real_npm_parity_rejects_out_of_sync_and_workspace_drift_and_bad_platform() {
+    if !npm_available() {
+        eprintln!("skipping real_npm_parity_rejects_*: `npm` not found");
+        return;
+    }
+
+    let host = Platform::detect_best_effort();
+
+    // 1. Root out-of-sync fixture: both real npm ci and npm-reflink reject it.
+    let tmp_oos = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("out-of-sync"), tmp_oos.path());
+    let npm_oos = run_real_npm_ci_dry_run(tmp_oos.path(), &[]);
+    assert!(
+        !npm_oos.status.success(),
+        "expected real npm ci to reject out-of-sync fixture"
+    );
+    assert!(matches!(
+        evaluate_dir(
+            tmp_oos.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime())
+        ),
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+    ));
+
+    // 2. Workspace drift: both real npm ci and npm-reflink reject it.
+    let tmp_ws = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp_ws.path());
+    let pkg_a = tmp_ws.path().join("packages/pkg-a/package.json");
+    let orig = fs::read_to_string(&pkg_a).unwrap();
+    fs::write(&pkg_a, orig.replace("^1.3.0", "^9.9.9")).unwrap();
+    let npm_ws = run_real_npm_ci_dry_run(tmp_ws.path(), &[]);
+    assert!(
+        !npm_ws.status.success(),
+        "expected real npm ci to reject workspace out-of-sync"
+    );
+    assert!(matches!(
+        evaluate_dir(
+            tmp_ws.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime())
+        ),
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+    ));
+
+    // 3. Required package with incompatible OS: both real npm ci (`EBADPLATFORM`) and npm-reflink reject it.
+    let tmp_plat = TempDir::new().unwrap();
+    fs::write(
+        tmp_plat.path().join("package.json"),
+        r#"{ "name": "bad-plat", "version": "1.0.0", "dependencies": { "impossible": "1.0.0" } }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_plat.path().join("package-lock.json"),
+        r#"{
+            "name": "bad-plat",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "bad-plat", "version": "1.0.0", "dependencies": { "impossible": "1.0.0" } },
+                "node_modules/impossible": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/impossible/-/impossible-1.0.0.tgz",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                    "os": ["plan9-impossible-os"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let npm_plat = run_real_npm_ci_dry_run(tmp_plat.path(), &[]);
+    assert!(
+        !npm_plat.status.success(),
+        "expected real npm ci to fail with EBADPLATFORM"
+    );
+    assert!(matches!(
+        evaluate_dir(
+            tmp_plat.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime())
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatiblePlatform { .. })
+    ));
+
+    // 4. `package-lock=false` in `.npmrc`: real `npm ci` ignores it (`ci.js#L54`) and succeeds.
+    let tmp_pl = typescript_copy_without_overrides();
+    fs::write(tmp_pl.path().join(".npmrc"), "package-lock = false\n").unwrap();
+    let npm_pl = run_real_npm_ci_dry_run(tmp_pl.path(), &[]);
+    assert!(
+        npm_pl.status.success(),
+        "expected real npm ci to succeed even with package-lock=false: {}",
+        String::from_utf8_lossy(&npm_pl.stderr)
+    );
+    assert!(
+        evaluate_dir(
+            tmp_pl.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime())
+        )
+        .is_eligible()
+    );
+    assert!(matches!(
+        evaluate_dir(tmp_pl.path(), &["install".to_owned()], host, &empty_env(), None, Some(&no_npm_runtime())),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "package-lock"
+    ));
+}
+
+/// Benchmarks parse + evaluate of the vendored TypeScript lockfile. Run in release mode with:
+/// `cargo test --release -p npm-reflink-core --test eligibility bench_typescript_parse_and_evaluate -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_typescript_parse_and_evaluate() {
+    let dir = fixtures_dir().join("typescript");
+    let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    let mut manifests = ProjectManifests::load_from_dir(&dir).unwrap();
+    // Root overrides send the project to npm; measure the full evaluation without them.
+    manifests.root.overrides = None;
+    let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+
+    // Warmup
+    for _ in 0..5 {
+        let lock = Lockfile::parse(&raw).unwrap();
+        let res = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert!(res.is_eligible());
+    }
+
+    let iters = 100u32;
+    let start = Instant::now();
+    for _ in 0..iters {
+        let lock = Lockfile::parse(&raw).unwrap();
+        let res = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert!(res.is_eligible());
+    }
+    let elapsed = start.elapsed();
+    let per_iter_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(iters);
+    eprintln!(
+        "TypeScript lockfile parse + evaluate: {per_iter_ms:.3} ms/iter ({iters} iterations, total {:.2} ms)",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert!(
+        per_iter_ms < 10.0,
+        "expected TypeScript parse + evaluate < 10 ms in release mode, got {per_iter_ms:.3} ms"
+    );
+}
+
+// ============================================================================
+// Overrides, workspace glob syntax and global config discovery
+// ============================================================================
+
+fn monorepo_plan_paths(
+    dir: &std::path::Path,
+    env: &BTreeMap<String, String>,
+    runtime: &NpmRuntime,
+) -> BTreeSet<String> {
+    let decision = evaluate_dir(
+        dir,
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        env,
+        None,
+        Some(runtime),
+    );
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected workspace-monorepo to be eligible, got: {decision:?}");
+    };
+    plan.nodes.into_iter().map(|n| n.path).collect()
+}
+
+#[test]
+fn unknown_npm_runtime_is_ineligible() {
+    let decision = evaluate_dir(
+        &fixtures_dir().join("workspace-monorepo"),
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        &empty_env(),
+        None,
+        None,
+    );
+    assert_eq!(
+        decision,
+        Eligibility::Ineligible(IneligibleReason::UnknownNpmRuntime)
+    );
+}
+
+#[test]
+fn root_overrides_fall_back_to_npm() {
+    // The pristine TypeScript fixture declares `"typescript@*": "$typescript"`.
+    let decision = evaluate_dir(
+        &fixtures_dir().join("typescript"),
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(
+        decision,
+        Eligibility::Ineligible(IneligibleReason::Overrides)
+    );
+
+    // An empty `overrides` object changes nothing in npm and stays eligible.
+    let tmp = typescript_copy_without_overrides();
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "overrides",
+        serde_json::json!({}),
+    );
+    assert!(
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        )
+        .is_eligible()
+    );
+
+    // An override added after the lockfile was generated: the dependency maps still match, but
+    // real npm rejects the lockfile, and so must we.
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "overrides",
+        serde_json::json!({ "has-flag": "3.0.0" }),
+    );
+    assert_eq!(
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        ),
+        Eligibility::Ineligible(IneligibleReason::Overrides)
+    );
+    if npm_available() {
+        // `has-flag` is only a transitive dependency, so this is lockfile drift rather than an
+        // override/direct-dependency conflict. Online npm reports the lockfile out of sync;
+        // offline it fails trying to re-resolve `has-flag` instead of using the locked tree.
+        let out = run_real_npm_ci_dry_run(tmp.path(), &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && (stderr.contains("in sync")
+                    || (stderr.contains("ENOTCACHED") && stderr.contains("has-flag"))),
+            "expected real npm ci to reject a lockfile that predates an override: {stderr}"
+        );
+    } else {
+        eprintln!("skipping real npm override check: `npm` not found");
+    }
+}
+
+#[test]
+fn unsupported_workspace_glob_syntax_falls_back() {
+    for pattern in [
+        "packages/@(pkg-a|pkg-b)",
+        "packages/!(pkg-c)",
+        "packages/+(pkg-a)",
+        "packages/pkg-{1..3}",
+        "packages/[[:alpha:]]*",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+        set_manifest_field(
+            &tmp.path().join("package.json"),
+            "workspaces",
+            serde_json::json!([pattern]),
+        );
+        let decision = evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        );
+        assert_eq!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedWorkspacePattern {
+                pattern: pattern.to_owned()
+            }),
+            "pattern {pattern}"
+        );
+    }
+}
+
+#[test]
+fn workspace_wildcards_skip_dot_directories_like_npm() {
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    let hidden = tmp.path().join("packages/.hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::write(
+        hidden.join("package.json"),
+        r#"{ "name": "@demo/hidden", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+
+    // `packages/*` must not pick up `packages/.hidden`, so the lockfile stays in sync.
+    monorepo_plan_paths(tmp.path(), &empty_env(), &no_npm_runtime());
+    if npm_available() {
+        let out = run_real_npm_ci_dry_run(tmp.path(), &[]);
+        assert!(
+            out.status.success(),
+            "expected real npm ci to ignore a dot-directory workspace: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn global_config_follows_prefix_builtin_and_node_location() {
+    let project = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), project.path());
+    let baseline = monorepo_plan_paths(project.path(), &empty_env(), &no_npm_runtime());
+    assert!(baseline.contains("node_modules/shared-tool"));
+
+    let omit_dev_npmrc = |dir: &std::path::Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("npmrc"), "omit=dev\n").unwrap();
+    };
+
+    // 1. `npm_config_prefix` moves the default global config to `<prefix>/etc/npmrc`.
+    let prefix = TempDir::new().unwrap();
+    omit_dev_npmrc(&prefix.path().join("etc"));
+    let mut env = empty_env();
+    env.insert(
+        "NPM_CONFIG_PREFIX".to_owned(),
+        prefix.path().display().to_string(),
+    );
+    let with_prefix = monorepo_plan_paths(project.path(), &env, &no_npm_runtime());
+    assert!(!with_prefix.contains("node_modules/shared-tool"));
+
+    // 2. `PREFIX` sets the default global prefix when no config sets `prefix`.
+    let mut env = empty_env();
+    env.insert("PREFIX".to_owned(), prefix.path().display().to_string());
+    let with_env_prefix = monorepo_plan_paths(project.path(), &env, &no_npm_runtime());
+    assert!(!with_env_prefix.contains("node_modules/shared-tool"));
+
+    // 3. Otherwise the prefix is two levels above node (`<prefix>/bin/node`).
+    let install = TempDir::new().unwrap();
+    omit_dev_npmrc(&install.path().join("etc"));
+    let runtime = NpmRuntime {
+        node_exec_path: install.path().join("bin/node"),
+        npm_dir: install.path().join("lib/node_modules/npm"),
+    };
+    let with_node_prefix = monorepo_plan_paths(project.path(), &empty_env(), &runtime);
+    assert!(!with_node_prefix.contains("node_modules/shared-tool"));
+
+    // 4. npm's builtin `<npm>/npmrc` applies below every other layer.
+    let npm_install = TempDir::new().unwrap();
+    omit_dev_npmrc(&npm_install.path().join("lib/node_modules/npm"));
+    let runtime = NpmRuntime {
+        node_exec_path: npm_install.path().join("bin/node"),
+        npm_dir: npm_install.path().join("lib/node_modules/npm"),
+    };
+    let with_builtin = monorepo_plan_paths(project.path(), &empty_env(), &runtime);
+    assert!(!with_builtin.contains("node_modules/shared-tool"));
+    // ...and the project `.npmrc` still wins over it.
+    fs::write(project.path().join(".npmrc"), "omit=\n").unwrap();
+    let project_wins = monorepo_plan_paths(project.path(), &empty_env(), &runtime);
+    assert_eq!(project_wins, baseline);
+}
+
+#[test]
+fn real_npm_parity_global_config_from_prefix() {
+    if !npm_available() {
+        eprintln!("skipping real_npm_parity_global_config_from_prefix: `npm` not found");
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), project.path());
+    let prefix = TempDir::new().unwrap();
+    fs::create_dir_all(prefix.path().join("etc")).unwrap();
+    fs::write(prefix.path().join("etc/npmrc"), "omit=dev\n").unwrap();
+
+    // Same isolation as `run_real_npm_ci_dry_run`, but without pinning `globalconfig`, so npm
+    // derives it from `npm_config_prefix`.
+    let scratch = TempDir::new().unwrap();
+    let out = std::process::Command::new("npm")
+        .current_dir(project.path())
+        .args([
+            "ci",
+            "--dry-run",
+            "--ignore-scripts",
+            "--offline",
+            "--no-audit",
+            "--no-fund",
+            "--json",
+        ])
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env("npm_config_cache", scratch.path().join("cache"))
+        .env("npm_config_update_notifier", "false")
+        .env("npm_config_prefix", prefix.path())
+        .env_remove("npm_config_globalconfig")
+        .env_remove("NODE_ENV")
+        .env_remove("npm_config_omit")
+        .env_remove("npm_config_include")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "real npm ci --dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut env = empty_env();
+    env.insert(
+        "npm_config_prefix".to_owned(),
+        prefix.path().display().to_string(),
+    );
+    let ours = monorepo_plan_paths(project.path(), &env, &no_npm_runtime());
+    assert!(!ours.contains("node_modules/shared-tool"));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(npm_pkgs) = parse_npm_dry_run_json_paths(&stdout, project.path()) else {
+        skip_path_parity("real_npm_parity_global_config_from_prefix");
+        return;
+    };
+    let npm_paths: BTreeSet<String> = npm_pkgs.into_keys().collect();
+    assert!(
+        !npm_paths.contains("node_modules/shared-tool"),
+        "npm kept the dev dependency: {npm_paths:?}"
+    );
+    assert_eq!(ours, npm_paths);
+}

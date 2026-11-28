@@ -1,0 +1,7 @@
+{
+  "name": "git-dep-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "my-git-pkg": "git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567"
+  }
+}

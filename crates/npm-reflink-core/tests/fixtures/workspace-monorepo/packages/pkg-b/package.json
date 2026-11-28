@@ -1,0 +1,8 @@
+{
+  "name": "@demo/pkg-b",
+  "version": "1.0.0",
+  "dependencies": {
+    "left-pad": "^2.0.0",
+    "native-addon": "^1.0.0"
+  }
+}
