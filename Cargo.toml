@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/npm-store-core",
-  "crates/npm-store-fs",
-  "crates/npm-store-cli",
+  "crates/npm-reflink-core",
+  "crates/npm-reflink-fs",
+  "crates/npm-reflink-cli",
 ]
 
 [workspace.package]
@@ -14,8 +14,6 @@ repository = "https://github.com/akshat-OwO/npm-store"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
-npm-store-core = { path = "crates/npm-store-core" }
-npm-store-fs = { path = "crates/npm-store-fs" }
 
 [workspace.lints.rust]
 unexpected_cfgs = "warn"

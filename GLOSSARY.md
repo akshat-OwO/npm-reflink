@@ -1,4 +1,4 @@
-# npm-store
+# npm-reflink
 
 A Rust-powered global package store that accelerates local `npm` installs and deduplicates `node_modules` disk usage across git worktrees and repositories without replacing `npm` or changing developer commands.
 

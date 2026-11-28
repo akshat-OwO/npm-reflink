@@ -1,12 +1,12 @@
 [package]
-name = "npm-store-cli"
+name = "npm-reflink-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "npm-store"
+name = "npm-reflink"
 path = "src/main.rs"
 
 [dependencies]

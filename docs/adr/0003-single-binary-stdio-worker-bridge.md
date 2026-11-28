@@ -1,6 +1,6 @@
 # Single Rust binary with persistent stdio worker instead of N-API
 
-`hook.cjs` communicates with Rust via a single standalone `npm-store` binary—invoked once via `spawnSync` for a Fast-Path Install, and kept alive as a single persistent stdio NDJSON worker process for the duration of an Extract Hook run—rather than compiling and shipping a native N-API (`.node`) addon.
+`hook.cjs` communicates with Rust via a single standalone `npm-reflink` binary—invoked once via `spawnSync` for a Fast-Path Install, and kept alive as a single persistent stdio NDJSON worker process for the duration of an Extract Hook run—rather than compiling and shipping a native N-API (`.node`) addon.
 
 ## Considered Options
 

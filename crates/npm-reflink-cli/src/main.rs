@@ -2,7 +2,7 @@ use clap::Parser;
 
 /// Rust-powered global Package Store for npm.
 #[derive(Debug, Parser)]
-#[command(name = "npm-store", version, about)]
+#[command(name = "npm-reflink", version, about)]
 struct Cli {}
 
 fn main() {
@@ -22,7 +22,7 @@ mod tests {
 
     #[test]
     fn cli_parses_no_args() {
-        let parsed = Cli::try_parse_from(["npm-store"]);
+        let parsed = Cli::try_parse_from(["npm-reflink"]);
         assert!(parsed.is_ok());
     }
 }

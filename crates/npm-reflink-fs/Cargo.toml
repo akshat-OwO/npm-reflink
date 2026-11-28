@@ -1,5 +1,5 @@
 [package]
-name = "npm-store-fs"
+name = "npm-reflink-fs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

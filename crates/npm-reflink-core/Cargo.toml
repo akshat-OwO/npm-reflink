@@ -1,5 +1,5 @@
 [package]
-name = "npm-store-core"
+name = "npm-reflink-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -4,7 +4,7 @@ We intercept `npm` invocations using a `NODE_OPTIONS=--require` preload hook rat
 
 ## Considered Options
 
-- **Standalone CLI (`npm-store ci`)**: Rejected because it requires changing developer commands and acts like another package manager.
+- **Standalone CLI (`npm-reflink ci`)**: Rejected because it requires changing developer commands and acts like another package manager.
 - **`$PATH` shim for `npm`**: Rejected because it conflicts with version/shim managers (`nvm`, `vp`, `fnm`, `volta`).
 - **Git `post-checkout` hook only**: Rejected as primary mechanism because `npm ci` deletes `node_modules` before reifying and repo-local `core.hooksPath` (e.g., Husky) overrides global git hooks.
-- **`NODE_OPTIONS=--require` preload hook (chosen)**: Zero `$PATH` changes, inherits into automated worktree scripts and IDEs, and degrades safely to vanilla `npm` if unset or bypassed via `NPM_STORE=0`.
+- **`NODE_OPTIONS=--require` preload hook (chosen)**: Zero `$PATH` changes, inherits into automated worktree scripts and IDEs, and degrades safely to vanilla `npm` if unset or bypassed via `NPM_REFLINK=0`.
