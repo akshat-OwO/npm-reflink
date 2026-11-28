@@ -36,6 +36,11 @@ pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 /// Package Store and npm's `_cacache`.
 pub const CACHE_MISS_REASON: &str = "cache-miss";
 
+/// Reason string returned for `npm install` when an existing `node_modules` tree fails the no-op
+/// check and requires partial reconciliation (so Fast-Path hands off to vanilla `npm` without
+/// deleting script-generated outputs inside unchanged packages).
+pub const EXISTING_TREE_REASON: &str = "existing-tree";
+
 /// Reason string returned when the plan cannot be committed atomically under the project-level
 /// publication lock (for example, locking is unsupported on the filesystem or a workspace root
 /// cannot be staged safely).
@@ -356,8 +361,13 @@ pub fn run_fast_path(
         source: io::Error::other("missing loaded manifests for eligible plan"),
     })?;
 
+    let required_nm_roots = collect_top_nm_roots(&plan);
+
     // 2. `install` only: fast no-op check against `node_modules/.package-lock.json` before touching
     //    the Package Store or `_cacache` (matches vanilla `npm install` behavior and stays < 5 ms).
+    //    If the no-op check fails and an existing tree is present (anything beyond what npm itself
+    //    ignores, such as user dot-dirs like `.cache`), hand off to vanilla `npm` before mutating
+    //    anything so unchanged packages keep script-generated build outputs.
     if plan.command == InstallCommand::Install {
         let t_noop = Instant::now();
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
@@ -369,11 +379,21 @@ pub fn run_fast_path(
             }
             return Ok(FastPathResult::noop(elapsed));
         }
+        if has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots) {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(EXISTING_TREE_REASON),
+                    elapsed,
+                );
+            }
+            return Ok(FastPathResult::fallback(EXISTING_TREE_REASON, elapsed));
+        }
     }
 
     // 3. Validate that every root and workspace target in the plan can be staged and committed
     //    safely under our project-level publication protocol before touching disk or caches.
-    let required_nm_roots = collect_top_nm_roots(&plan);
     if !can_commit_plan_safely(&opts.cwd, &plan, &manifests, &required_nm_roots) {
         let elapsed = total_start.elapsed();
         if opts.debug {
@@ -668,6 +688,70 @@ fn acquire_project_lock_or_fallback(
             path: root_nm_abs.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Returns `true` when root `node_modules` or any workspace `node_modules` already contains state
+/// that `npm install` would reconcile incrementally rather than replacing wholesale.
+///
+/// Mirrors `workspaces/arborist/lib/arborist/load-actual.js#L387-L402` and `reify.js#L1701`
+/// (`npm/cli` `v11.20.0`, `d12b9434dd010b5fb7044c3cc149cdda317813f8`): a missing `node_modules` or
+/// one containing only ignored user dot-entries (such as `.cache` or `.vite`, excluding npm's own
+/// `.bin`, `.package-lock.json`, and `.store`) has no existing package tree to reconcile.
+fn has_existing_tree_to_reconcile(
+    cwd: &Path,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    required_nm_roots: &BTreeSet<String>,
+) -> bool {
+    let mut nm_dirs: BTreeSet<String> = required_nm_roots.clone();
+    nm_dirs.insert("node_modules".to_owned());
+    for ws_rel in manifests.workspaces.keys() {
+        nm_dirs.insert(format!("{ws_rel}/node_modules"));
+    }
+
+    nm_dirs
+        .iter()
+        .any(|nm_rel| dir_has_existing_tree(&cwd.join(nm_rel)))
+}
+
+fn dir_has_existing_tree(nm_abs: &Path) -> bool {
+    let meta = match fs::symlink_metadata(nm_abs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !meta.file_type().is_dir() {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(nm_abs) else {
+        return true;
+    };
+    for entry_res in rd {
+        let Ok(entry) = entry_res else {
+            return true;
+        };
+        if !is_ignored_user_dot_entry(&entry.file_name()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignored_user_dot_entry(os_name: &std::ffi::OsStr) -> bool {
+    if let Some(name) = os_name.to_str() {
+        return name.starts_with('.')
+            && !matches!(name, ".bin" | ".package-lock.json" | ".store")
+            && !name.starts_with(".npm-reflink-");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = os_name.as_bytes();
+        bytes.starts_with(b".") && !bytes.starts_with(b".npm-reflink-")
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -1076,5 +1160,33 @@ mod tests {
                 "packages/pkg-c/node_modules".to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn dir_has_existing_tree_ignores_only_absent_empty_or_user_dot_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nm = tmp.path().join("node_modules");
+
+        // Absent `node_modules` -> no existing tree.
+        assert!(!dir_has_existing_tree(&nm));
+
+        // Empty `node_modules` -> no existing tree.
+        fs::create_dir(&nm).unwrap();
+        assert!(!dir_has_existing_tree(&nm));
+
+        // User tool dot-entries ignored by npm (`.cache`, `.vite`) -> no existing tree.
+        fs::create_dir(nm.join(".cache")).unwrap();
+        fs::write(nm.join(".cache/data"), "ok").unwrap();
+        assert!(!dir_has_existing_tree(&nm));
+
+        // npm-managed `.package-lock.json` -> existing tree.
+        fs::write(nm.join(".package-lock.json"), "{}").unwrap();
+        assert!(dir_has_existing_tree(&nm));
+        fs::remove_file(nm.join(".package-lock.json")).unwrap();
+        assert!(!dir_has_existing_tree(&nm));
+
+        // Real package directory -> existing tree.
+        fs::create_dir(nm.join("left-pad")).unwrap();
+        assert!(dir_has_existing_tree(&nm));
     }
 }

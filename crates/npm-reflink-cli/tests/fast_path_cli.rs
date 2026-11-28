@@ -927,8 +927,9 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert_eq!(noop_res["status"], "noop");
     assert_eq!(noop_res["added"], 0);
 
-    // Extra non-dot entry + user `.cache` dir + stale workspace `node_modules` entry:
-    // `install` must NOT noop, must remove extras, and must preserve `.cache` (matching npm).
+    // Extra non-dot entry + user `.cache` dir + stale workspace `node_modules` entry on an
+    // existing tree: `install` must NOT noop and must return `fallback` (`existing-tree`) before
+    // mutating anything so unchanged packages never lose build output.
     fs::create_dir_all(project.path().join("node_modules/extra-pkg")).unwrap();
     fs::write(
         project.path().join("node_modules/extra-pkg/package.json"),
@@ -950,29 +951,16 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     );
     assert!(inst_out.status.success());
     let inst_res = parse_single_json_stdout(&inst_out);
-    assert_eq!(inst_res["status"], "done");
+    assert_eq!(inst_res["status"], "fallback");
+    assert_eq!(inst_res["reason"], "existing-tree");
+    assert_eq!(inst_res["added"], 0);
     assert_eq!(inst_res["scripts"], serde_json::json!([]));
-    assert!(!project.path().join("node_modules/extra-pkg").exists());
-    assert!(
-        !project
-            .path()
-            .join("packages/pkg-a/node_modules/stale")
-            .exists()
-    );
-    assert_eq!(
-        fs::read_to_string(project.path().join("node_modules/.cache/keep")).unwrap(),
-        "yes",
-        "`npm install` must preserve user dot-dirs like `.cache`"
-    );
+    assert!(project.path().join("node_modules/extra-pkg").exists());
+    assert!(project.path().join("node_modules/.cache/keep").exists());
 
-    // Confirm `touch` updated the Store Entry's mtime during the full install above.
-    let touched_mtime = fs::metadata(&entry_path).unwrap().modified().unwrap();
-    assert!(
-        touched_mtime > old_time,
-        "Store Entry mtime should be touched for LRU GC"
-    );
-
-    // Deleting a `.bin` symlink must invalidate `noop`.
+    // Deleting a `.bin` symlink on an existing tree must also invalidate `noop` and fall back.
+    fs::remove_dir_all(project.path().join("node_modules/extra-pkg")).unwrap();
+    fs::remove_dir_all(project.path().join("packages/pkg-a/node_modules")).unwrap();
     fs::remove_file(project.path().join("node_modules/.bin/shared-tool")).unwrap();
     let repair_out = run_fast_path_cli(
         project.path(),
@@ -984,12 +972,41 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
         false,
     );
     assert!(repair_out.status.success());
-    assert_eq!(parse_single_json_stdout(&repair_out)["status"], "done");
+    let repair_res = parse_single_json_stdout(&repair_out);
+    assert_eq!(repair_res["status"], "fallback");
+    assert_eq!(repair_res["reason"], "existing-tree");
+
+    // `install` on a fresh tree that has ONLY user dot-dirs (like `.cache`) takes the Fast-Path,
+    // preserves `.cache`, and updates Store Entry LRU mtime.
+    fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    fs::remove_dir_all(project.path().join("packages/pkg-b/node_modules")).unwrap();
+    fs::create_dir_all(project.path().join("node_modules/.cache")).unwrap();
+    fs::write(project.path().join("node_modules/.cache/keep"), "yes").unwrap();
+
+    let fresh_inst_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(fresh_inst_out.status.success());
+    let fresh_inst_res = parse_single_json_stdout(&fresh_inst_out);
+    assert_eq!(fresh_inst_res["status"], "done");
+    assert_eq!(fresh_inst_res["scripts"], serde_json::json!([]));
+    assert_eq!(
+        fs::read_to_string(project.path().join("node_modules/.cache/keep")).unwrap(),
+        "yes",
+        "`npm install` on a fresh tree must preserve user dot-dirs like `.cache`"
+    );
+
+    // Confirm `touch` updated the Store Entry's mtime during the full install above.
+    let touched_mtime = fs::metadata(&entry_path).unwrap().modified().unwrap();
     assert!(
-        project
-            .path()
-            .join("node_modules/.bin/shared-tool")
-            .exists()
+        touched_mtime > old_time,
+        "Store Entry mtime should be touched for LRU GC"
     );
 
     // `ci` must wipe `.cache` as well (matching vanilla `npm ci`).
@@ -2244,6 +2261,152 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
                 "2.0.0"
             );
         }
+    }
+}
+
+/// Regression test for Pullfrog review finding 1: when an existing install has an unchanged
+/// dependency with script-generated build output (`generated.js`) and an extraneous package to
+/// prune, `npm install --ignore-scripts` prunes the extra package while keeping `generated.js`.
+/// Fast-Path `install` must return `fallback` (`existing-tree`) before touching anything.
+#[test]
+fn install_on_existing_tree_with_extraneous_package_falls_back_preserving_build_output() {
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+    let fake_node = fake_install.path().join("bin/node");
+    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
+    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
+
+    let (builder_tgz, builder_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"builder-dep","version":"1.0.0","scripts":{"install":"node -e \"require('fs').writeFileSync('generated.js','built')\""}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = require('./generated.js');\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &builder_int, &builder_tgz);
+
+    fs::write(
+        project.path().join("package.json"),
+        r#"{
+  "name": "preserve-build-output",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "builder-dep": "1.0.0"
+  }
+}
+"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "preserve-build-output",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "preserve-build-output",
+                "version": "1.0.0",
+                "dependencies": { "builder-dep": "1.0.0" }
+            },
+            "node_modules/builder-dep": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/builder-dep/-/builder-dep-1.0.0.tgz",
+                "integrity": builder_int.to_sri(),
+                "hasInstallScript": true
+            }
+        }
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Fresh `install` succeeds on the empty project.
+    let init_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--no-audit"],
+        false,
+    );
+    assert!(init_out.status.success());
+    let init_json = parse_single_json_stdout(&init_out);
+    assert_eq!(init_json["status"], "done");
+    assert_eq!(
+        init_json["scripts"],
+        serde_json::json!(["node_modules/builder-dep"])
+    );
+
+    // 2. Simulate the dependency's install script creating `generated.js`, then plant an
+    //    extraneous package `node_modules/extra-pkg` that causes the no-op check to fail.
+    let generated = project.path().join("node_modules/builder-dep/generated.js");
+    fs::write(&generated, "module.exports = 'compiled-artifact';\n").unwrap();
+    fs::create_dir_all(project.path().join("node_modules/extra-pkg")).unwrap();
+    fs::write(
+        project.path().join("node_modules/extra-pkg/package.json"),
+        r#"{"name":"extra-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    // 3. Fast-Path `install --ignore-scripts` must return `fallback` (`existing-tree`) without
+    //    touching `generated.js` or mutating the tree.
+    let fp_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(fp_out.status.success());
+    let fp_json = parse_single_json_stdout(&fp_out);
+    assert_eq!(fp_json["status"], "fallback", "got: {fp_json}");
+    assert_eq!(fp_json["reason"], "existing-tree");
+    assert_eq!(fp_json["added"], 0);
+    assert_eq!(fp_json["scripts"], serde_json::json!([]));
+    assert_eq!(
+        fs::read_to_string(&generated).unwrap(),
+        "module.exports = 'compiled-artifact';\n",
+        "Fast-Path fallback must leave unchanged dependency build output intact"
+    );
+    assert!(
+        project.path().join("node_modules/extra-pkg").exists(),
+        "Fast-Path fallback must not mutate node_modules"
+    );
+
+    // 4. Confirm vanilla `npm install --offline --ignore-scripts` prunes `extra-pkg` while keeping
+    //    `generated.js` intact.
+    if npm_version().is_some() {
+        let npm_out = isolated_npm_cmd(project.path(), scratch.path(), cache_dir.path())
+            .args(["install", "--offline", "--ignore-scripts"])
+            .output()
+            .unwrap();
+        assert!(
+            npm_out.status.success(),
+            "vanilla `npm install` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&npm_out.stdout),
+            String::from_utf8_lossy(&npm_out.stderr)
+        );
+        assert!(
+            !project.path().join("node_modules/extra-pkg").exists(),
+            "npm install should prune extraneous package"
+        );
+        assert_eq!(
+            fs::read_to_string(&generated).unwrap(),
+            "module.exports = 'compiled-artifact';\n",
+            "npm install --ignore-scripts keeps build output of unchanged dependency"
+        );
+    } else if require_npm_parity() {
+        panic!("`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1");
     }
 }
 
