@@ -26,7 +26,7 @@ Preconditions:
 - **First worktree.** Add a worktree and install with the hook. Run `git -C "$P" worktree add -q --detach ../wt1`, then `$V drive "$RUN" fp-wt1 --cwd "$RUN/projects/wt1" -- npm ci --no-audit --no-fund`. The drive line shows `fast_path=done`; `fp-wt1.stderr` has `hook dispatch version=… status=done added=7`.
 - **Second worktree.** Repeat on a new worktree with the store now warm. Run `git -C "$P" worktree add -q --detach ../wt2` and `$V drive "$RUN" fp-wt2 --cwd "$RUN/projects/wt2" -- npm ci --no-audit --no-fund`. `fast_path=done`, and `df_delta_kb` is a small fraction of `du_kb`.
 - **Parity.** Compare each worktree's `node_modules` with the vanilla tree. Run `$V tree "$RUN" "$RUN/projects/wt2/node_modules" fp-wt2` and `$V compare "$RUN" fp-vanilla fp-wt2`. The summary line has `differences=0` (ext4 also reports `hardlink-readonly=<n>`).
-- **Lockfile untouched.** Run `git -C "$RUN/projects/wt2" status --porcelain`. The output is empty.
+- **Lockfile untouched.** Run `git -C "$RUN/projects/wt2" status --porcelain --untracked-files=no`. The output is empty (the fixture has no `.gitignore`, so `node_modules/` itself shows as untracked without the flag).
 - **Proof.** Keep `fp-vanilla.*`, `fp-wt1.*`, `fp-wt2.*`, and `fp-wt2.compare.txt`. For `npm ls` parity on all fixtures, run `scripts/e2e/parity.sh` (see `SKILL.md`), which compares `npm ls --all --json` for every step.
 
 ## Gotchas

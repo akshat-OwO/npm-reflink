@@ -320,7 +320,7 @@ cmd_drive() {
   end="$(now_ms)"
   after="$(df_used_kb "$run")"
   local du_kb fast
-  du_kb="$(du -sk "${cwd}/node_modules" 2>/dev/null | awk '{ print $1 }')"
+  du_kb="$( { du -sk "${cwd}/node_modules" 2>/dev/null || true; } | awk '{ print $1 }')"
   fast="$(sed -n 's/.*fast-path status=\([a-z_]*\).*/\1/p' "${prefix}.stderr" | head -n 1)"
   printf 'exit=%s\nms=%s\ndf_delta_kb=%s\ndu_kb=%s\nfast_path=%s\n' \
     "$status" "$((end - start))" "$((after - before))" "${du_kb:-0}" "${fast:--}" > "${prefix}.metrics"

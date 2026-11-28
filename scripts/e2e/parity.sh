@@ -206,7 +206,7 @@ run_npm() {
   after="$(df_used_kb "$WORK_DIR")"
   LAST_MS=$((end - start))
   LAST_DF=$((after - before))
-  LAST_DU="$(du -sk "${dir}/node_modules" 2>/dev/null | awk '{ print $1 }')"
+  LAST_DU="$( { du -sk "${dir}/node_modules" 2>/dev/null || true; } | awk '{ print $1 }')"
   [ -n "$LAST_DU" ] || LAST_DU=0
   LAST_HOOK="-"
   if [ "$mode" = "hook" ]; then
