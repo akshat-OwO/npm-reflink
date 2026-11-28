@@ -807,6 +807,11 @@ main() {
     "") ;;
     *) work_dir="${PWD}/${work_dir}" ;;
   esac
+  # Work on the real directory: with a symlinked --work-dir, the marker check
+  # would follow the link while `rm -rf` removed only the link itself.
+  if [ -d "$work_dir" ]; then
+    work_dir="$(cd "$work_dir" && pwd -P)"
+  fi
 
   if [ "$clean_mode" = "1" ]; then
     if [ -z "$work_dir" ] || [ "$work_dir" = "/" ]; then
