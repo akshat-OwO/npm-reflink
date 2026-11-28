@@ -302,6 +302,7 @@ struct ConfigLayer {
     cpu: Option<ConfigValue<Option<String>>>,
     libc: Option<ConfigValue<Option<String>>>,
     ignore_scripts: Option<ConfigValue<bool>>,
+    foreground_scripts: Option<ConfigValue<bool>>,
     install_links: Option<ConfigValue<bool>>,
     legacy_peer_deps: Option<ConfigValue<bool>>,
     package_lock: Option<ConfigValue<bool>>,
@@ -536,6 +537,203 @@ impl NpmConfig {
             .find_map(|layer| layer.cache.as_ref())
             .map(|raw| expand_config_path(raw, cwd, home))
     }
+
+    /// Resolves script-policy settings across all config layers (`builtin < global < user <
+    /// project < env < cli`) for [`crate::policy::ScriptPolicy::resolve`].
+    pub(crate) fn resolve_script_policy_config(&self, argv: &[&str]) -> LayeredScriptConfig {
+        let mut cli = ConfigLayer::default();
+        let mut cli_allow_scripts = false;
+        let mut idx = 0usize;
+        let mut end_of_opts = false;
+
+        while idx < argv.len() {
+            let arg = argv[idx];
+            idx += 1;
+            if end_of_opts {
+                continue;
+            }
+            if arg == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                continue;
+            }
+            let (flag, eq_val) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg, None),
+            };
+            match flag {
+                "--ignore-scripts" => match parse_cli_bool(flag, eq_val, true) {
+                    Ok(v) => cli.ignore_scripts = Some(ConfigValue::Valid(v)),
+                    Err(_) => {
+                        return LayeredScriptConfig::fallback("invalid-ignore-scripts-flag");
+                    }
+                },
+                "--no-ignore-scripts" => {
+                    if eq_val.is_some() {
+                        return LayeredScriptConfig::fallback("invalid-ignore-scripts-flag");
+                    }
+                    cli.ignore_scripts = Some(ConfigValue::Valid(false));
+                }
+                "--strict-allow-scripts" => match parse_cli_bool(flag, eq_val, true) {
+                    Ok(v) => cli.strict_allow_scripts = Some(ConfigValue::Valid(v)),
+                    Err(_) => {
+                        return LayeredScriptConfig::fallback("invalid-strict-allow-scripts-flag");
+                    }
+                },
+                "--no-strict-allow-scripts" => {
+                    if eq_val.is_some() {
+                        return LayeredScriptConfig::fallback("invalid-strict-allow-scripts-flag");
+                    }
+                    cli.strict_allow_scripts = Some(ConfigValue::Valid(false));
+                }
+                "--dangerously-allow-all-scripts" => match parse_cli_bool(flag, eq_val, true) {
+                    Ok(v) => cli.dangerously_allow_all_scripts = Some(ConfigValue::Valid(v)),
+                    Err(_) => {
+                        return LayeredScriptConfig::fallback(
+                            "invalid-dangerously-allow-all-scripts-flag",
+                        );
+                    }
+                },
+                "--no-dangerously-allow-all-scripts" => {
+                    if eq_val.is_some() {
+                        return LayeredScriptConfig::fallback(
+                            "invalid-dangerously-allow-all-scripts-flag",
+                        );
+                    }
+                    cli.dangerously_allow_all_scripts = Some(ConfigValue::Valid(false));
+                }
+                "--allow-scripts" => {
+                    let val = match eq_val {
+                        Some(v) => v,
+                        None => {
+                            if let Some(&next) = argv.get(idx) {
+                                idx += 1;
+                                next
+                            } else {
+                                ""
+                            }
+                        }
+                    };
+                    if val.split(',').any(|p| !p.trim().is_empty()) {
+                        cli_allow_scripts = true;
+                    }
+                }
+                "--loglevel" | "--omit" | "--include" if eq_val.is_none() => {
+                    idx = idx.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+
+        let layers: [(ConfigSource, &ConfigLayer); 6] = [
+            (ConfigSource::Builtin, &self.builtin),
+            (ConfigSource::Global, &self.global),
+            (ConfigSource::User, &self.user),
+            (ConfigSource::Project, &self.project),
+            (ConfigSource::Env, &self.env),
+            (ConfigSource::Cli, &cli),
+        ];
+
+        for (_, layer) in &layers {
+            if layer.read_error.is_some() {
+                return LayeredScriptConfig::fallback("config-read-error");
+            }
+        }
+
+        let Ok(ignore_scripts) = resolve_bool(
+            &layers,
+            "ignore-scripts",
+            |l| l.ignore_scripts.as_ref(),
+            false,
+        ) else {
+            return LayeredScriptConfig::fallback("invalid-ignore-scripts-config");
+        };
+        let Ok(strict_allow_scripts) = resolve_bool(
+            &layers,
+            "strict-allow-scripts",
+            |l| l.strict_allow_scripts.as_ref(),
+            false,
+        ) else {
+            return LayeredScriptConfig::fallback("invalid-strict-allow-scripts-config");
+        };
+        let Ok(dangerously_allow_all_scripts) = resolve_bool(
+            &layers,
+            "dangerously-allow-all-scripts",
+            |l| l.dangerously_allow_all_scripts.as_ref(),
+            false,
+        ) else {
+            return LayeredScriptConfig::fallback("invalid-dangerously-allow-all-scripts-config");
+        };
+
+        let env_allow_scripts = match &self.env.allow_scripts {
+            Some(ConfigValue::Valid(items)) => items
+                .iter()
+                .flat_map(|s| s.split(','))
+                .any(|p| !p.trim().is_empty()),
+            Some(ConfigValue::Invalid { .. }) => {
+                return LayeredScriptConfig::fallback("invalid-allow-scripts-config");
+            }
+            None => false,
+        };
+
+        // Mirrors `resolve-allow-scripts.js#L21-L34, L110`: first non-empty `.npmrc` layer in
+        // `project > user > global > builtin` order wins.
+        let mut rc_allow_scripts: Option<Vec<String>> = None;
+        for rc_layer in [&self.project, &self.user, &self.global, &self.builtin] {
+            match &rc_layer.allow_scripts {
+                Some(ConfigValue::Valid(items)) => {
+                    let non_empty: Vec<String> = items
+                        .iter()
+                        .flat_map(|s| s.split(','))
+                        .map(|p| p.trim().to_owned())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    if !non_empty.is_empty() {
+                        rc_allow_scripts = Some(non_empty);
+                        break;
+                    }
+                }
+                Some(ConfigValue::Invalid { .. }) => {
+                    return LayeredScriptConfig::fallback("invalid-allow-scripts-config");
+                }
+                None => {}
+            }
+        }
+
+        LayeredScriptConfig {
+            ignore_scripts,
+            strict_allow_scripts,
+            dangerously_allow_all_scripts,
+            cli_or_env_allow_scripts: cli_allow_scripts || env_allow_scripts,
+            rc_allow_scripts,
+            fallback_reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LayeredScriptConfig {
+    pub ignore_scripts: bool,
+    pub strict_allow_scripts: bool,
+    pub dangerously_allow_all_scripts: bool,
+    pub cli_or_env_allow_scripts: bool,
+    pub rc_allow_scripts: Option<Vec<String>>,
+    pub fallback_reason: Option<String>,
+}
+
+impl LayeredScriptConfig {
+    fn fallback(reason: &str) -> Self {
+        Self {
+            ignore_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            cli_or_env_allow_scripts: false,
+            rc_allow_scripts: None,
+            fallback_reason: Some(reason.to_owned()),
+        }
+    }
 }
 
 fn load_npmrc_file(path: &Path, env: &BTreeMap<String, String>) -> ConfigLayer {
@@ -630,6 +828,16 @@ pub struct Plan {
     pub lockfile_version: u32,
     /// Effective `ignore-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
     pub ignore_scripts: bool,
+    /// Effective `foreground-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
+    #[serde(default)]
+    pub foreground_scripts: bool,
+    /// Effective `strict-allow-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
+    #[serde(default)]
+    pub strict_allow_scripts: bool,
+    /// Effective `dangerously-allow-all-scripts` setting after merging CLI, env, `.npmrc`, and
+    /// defaults.
+    #[serde(default)]
+    pub dangerously_allow_all_scripts: bool,
     /// Effective npm `loglevel` after merging CLI, env, `.npmrc`, and defaults.
     #[serde(default = "default_loglevel")]
     pub loglevel: String,
@@ -665,6 +873,22 @@ pub struct PlannedNode {
     pub kind: PlannedNodeKind,
     /// Whether this node requires a mutable copy (mirrors `hasInstallScript`).
     pub mutable: bool,
+    /// `true` when reachable only through `optionalDependencies` / optional peers.
+    #[serde(default)]
+    pub optional: bool,
+    /// `true` when reachable only through `devDependencies`.
+    #[serde(default)]
+    pub dev: bool,
+    /// `true` when reachable only through `peerDependencies`.
+    #[serde(default)]
+    pub peer: bool,
+    /// `true` when reachable only through the overlap of dev and optional subtrees.
+    #[serde(default)]
+    pub dev_optional: bool,
+    /// For `optional: true` nodes, the lockfile paths belonging to Arborist's `optionalSet(node)`
+    /// (including `path` itself) that must be removed if this optional node's install script fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_set: Vec<String>,
     /// Normalized executable bin entries (`bin_name -> relative_target_path`), sorted
     /// deterministically.
     pub bins: BTreeMap<String, String>,
@@ -913,6 +1137,7 @@ pub struct EvaluatedDir {
     pub config: Option<NpmConfig>,
     pub lockfile_raw: Option<String>,
     pub manifests: Option<ProjectManifests<'static>>,
+    pub argv: Vec<String>,
 }
 
 /// Evaluates Fast-Path Install eligibility for a project directory on disk.
@@ -951,6 +1176,7 @@ pub fn evaluate_dir_with_context(
         config: None,
         lockfile_raw: None,
         manifests: None,
+        argv: Vec::new(),
     };
 
     let (command, argv) = match explicit_command {
@@ -1016,6 +1242,7 @@ pub fn evaluate_dir_with_context(
         config: Some(config),
         lockfile_raw: Some(lock_raw),
         manifests: Some(manifests),
+        argv,
     }
 }
 
@@ -1104,6 +1331,10 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
             | "--progress"
             | "--foreground-scripts"
             | "--no-foreground-scripts"
+            | "--strict-allow-scripts"
+            | "--no-strict-allow-scripts"
+            | "--dangerously-allow-all-scripts"
+            | "--no-dangerously-allow-all-scripts"
     )
 }
 
@@ -1272,6 +1503,11 @@ fn evaluate_inner(
                     link_target: target,
                 },
                 mutable: false,
+                optional: entry.optional,
+                dev: entry.dev,
+                peer: entry.peer,
+                dev_optional: entry.dev_optional,
+                optional_set: Vec::new(),
                 bins,
             });
             continue;
@@ -1348,6 +1584,19 @@ fn evaluate_inner(
         })?;
 
         let bins = entry.normalized_bins(Some(&folder_name));
+        let optional_set = if entry.optional {
+            compute_optional_set(loc_str, &graph, &inert, &workspace_paths)
+                .into_iter()
+                .filter(|p| {
+                    packages
+                        .get(*p)
+                        .is_some_and(|e| !should_omit(e, &effective.omit))
+                })
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         nodes.push(PlannedNode {
             path: loc_str.to_owned(),
@@ -1358,6 +1607,11 @@ fn evaluate_inner(
                 resolved: resolved.to_owned(),
             },
             mutable: entry.has_install_script,
+            optional: entry.optional,
+            dev: entry.dev,
+            peer: entry.peer,
+            dev_optional: entry.dev_optional,
+            optional_set,
             bins,
         });
     }
@@ -1373,6 +1627,9 @@ fn evaluate_inner(
         command: cmd,
         lockfile_version,
         ignore_scripts: effective.ignore_scripts,
+        foreground_scripts: effective.foreground_scripts,
+        strict_allow_scripts: effective.strict_allow_scripts,
+        dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
         loglevel: effective.loglevel,
         script_shell: effective.script_shell,
         omit: effective.omit,
@@ -1489,11 +1746,35 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
                     });
                 }
             }
-            "--prefer-offline" | "--offline" | "--foreground-scripts" => {
+            "--prefer-offline" | "--offline" => {
                 let _ = parse_cli_bool(flag, eq_val, true)?;
             }
-            "--no-prefer-offline" | "--no-offline" | "--no-foreground-scripts" => {
+            "--no-prefer-offline" | "--no-offline" => {
                 reject_eq_val(flag, eq_val)?;
+            }
+            "--foreground-scripts" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                layer.foreground_scripts = Some(ConfigValue::Valid(val));
+            }
+            "--no-foreground-scripts" => {
+                reject_eq_val(flag, eq_val)?;
+                layer.foreground_scripts = Some(ConfigValue::Valid(false));
+            }
+            "--strict-allow-scripts" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                layer.strict_allow_scripts = Some(ConfigValue::Valid(val));
+            }
+            "--no-strict-allow-scripts" => {
+                reject_eq_val(flag, eq_val)?;
+                layer.strict_allow_scripts = Some(ConfigValue::Valid(false));
+            }
+            "--dangerously-allow-all-scripts" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(val));
+            }
+            "--no-dangerously-allow-all-scripts" => {
+                reject_eq_val(flag, eq_val)?;
+                layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(false));
             }
             "--production" => {
                 let val = parse_cli_bool(flag, eq_val, true)?;
@@ -1624,6 +1905,9 @@ struct EffectiveConfig {
     cpu: Option<String>,
     libc: Option<String>,
     ignore_scripts: bool,
+    foreground_scripts: bool,
+    strict_allow_scripts: bool,
+    dangerously_allow_all_scripts: bool,
     loglevel: String,
     script_shell: Option<String>,
     registry: String,
@@ -1825,46 +2109,50 @@ fn flatten_config(
         false,
     )?;
 
+    let foreground_scripts = resolve_bool(
+        &layers,
+        "foreground-scripts",
+        |l| l.foreground_scripts.as_ref(),
+        false,
+    )?;
+
     let strict_allow_scripts = resolve_bool(
         &layers,
         "strict-allow-scripts",
         |l| l.strict_allow_scripts.as_ref(),
         false,
     )?;
-    if strict_allow_scripts {
-        return Err(IneligibleReason::UnsupportedConfigOption {
-            key: "strict-allow-scripts".to_owned(),
-            value: "true".to_owned(),
-            detail: "`strict-allow-scripts` requires npm's allowScripts preflight".to_owned(),
-        });
-    }
 
-    let allow_scripts = resolve_value(
+    let dangerously_allow_all_scripts = resolve_bool(
+        &layers,
+        "dangerously-allow-all-scripts",
+        |l| l.dangerously_allow_all_scripts.as_ref(),
+        false,
+    )?;
+
+    // Validate `allow-scripts` across all layers. Passing `allow-scripts` via CLI or env throws
+    // `EALLOWSCRIPTS` in project-scoped npm installs (`lib/utils/resolve-allow-scripts.js#L116`),
+    // so reject env/cli here; `.npmrc` layers are handled by `policy::ScriptPolicy::resolve`.
+    let _allow_scripts = resolve_value(
         &layers,
         "allow-scripts",
         |l| l.allow_scripts.as_ref(),
         Vec::new(),
     )?;
-    if !allow_scripts.is_empty() {
-        return Err(IneligibleReason::UnsupportedConfigOption {
-            key: "allow-scripts".to_owned(),
-            value: allow_scripts.join(","),
-            detail: "`allow-scripts` config requires npm script policy handling".to_owned(),
-        });
-    }
-
-    if resolve_bool(
-        &layers,
-        "dangerously-allow-all-scripts",
-        |l| l.dangerously_allow_all_scripts.as_ref(),
-        false,
-    )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
-            key: "dangerously-allow-all-scripts".to_owned(),
-            value: "true".to_owned(),
-            detail: "`dangerously-allow-all-scripts` requires npm script policy handling"
-                .to_owned(),
-        });
+    if let Some(env_allow) = &config.env.allow_scripts {
+        let items = unwrap_config_value("allow-scripts", ConfigSource::Env, env_allow)?;
+        if items
+            .iter()
+            .flat_map(|s| s.split(','))
+            .any(|p| !p.trim().is_empty())
+        {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-scripts".to_owned(),
+                value: items.join(","),
+                detail: "`allow-scripts` via env is rejected by npm in project-scoped installs"
+                    .to_owned(),
+            });
+        }
     }
 
     if resolve_bool(
@@ -1988,6 +2276,9 @@ fn flatten_config(
         cpu,
         libc,
         ignore_scripts,
+        foreground_scripts,
+        strict_allow_scripts,
+        dangerously_allow_all_scripts,
         loglevel,
         script_shell,
         registry,
@@ -2423,6 +2714,9 @@ fn apply_config_entry(
         }
         "ignore-scripts" => {
             layer.ignore_scripts = Some(parse_bool_value(&value, env));
+        }
+        "foreground-scripts" => {
+            layer.foreground_scripts = Some(parse_bool_value(&value, env));
         }
         "install-links" => {
             layer.install_links = Some(parse_bool_value(&value, env));

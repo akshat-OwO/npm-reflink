@@ -658,6 +658,14 @@ pub struct Manifest<'a> {
     /// Optional `gypfile` setting (`gypfile: false` suppresses implicit `binding.gyp` rebuilds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gypfile: Option<serde_json::Value>,
+
+    /// Optional `allowScripts` policy object (`package.json#allowScripts`, npm 11.20+ / 12+).
+    #[serde(
+        default,
+        rename = "allowScripts",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_scripts: Option<serde_json::Value>,
 }
 
 /// Lifecycle script names that npm can execute on install/rebuild (arborist `rebuild.js` runs
@@ -729,6 +737,7 @@ impl<'a> Manifest<'a> {
             overrides: self.overrides,
             scripts: own_cow_map(self.scripts),
             gypfile: self.gypfile,
+            allow_scripts: self.allow_scripts,
         }
     }
 
@@ -752,6 +761,62 @@ impl<'a> Manifest<'a> {
         }
         !matches!(self.gypfile, Some(serde_json::Value::Bool(false)))
             && package_dir.join("binding.gyp").is_file()
+    }
+
+    /// Resolves the ordered install-relevant lifecycle scripts (`preinstall`, `install`,
+    /// `postinstall`, plus `prepare` when `include_prepare` is `true`, plus synthetic
+    /// `install = "node-gyp rebuild"` when `binding.gyp` exists and neither `preinstall` nor
+    /// `install` is defined and `gypfile !== false`).
+    ///
+    /// Mirrors `@npmcli/arborist/lib/arborist/rebuild.js#L280-L291` and
+    /// `@npmcli/arborist/lib/install-scripts.js#L50-L72`.
+    pub fn resolve_install_scripts(
+        &self,
+        package_dir: &Path,
+        include_prepare: bool,
+    ) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        let has_preinstall = self
+            .scripts
+            .get("preinstall")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| {
+                out.push(("preinstall", cmd.as_ref().to_owned()));
+            })
+            .is_some();
+
+        let has_install = self
+            .scripts
+            .get("install")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| {
+                out.push(("install", cmd.as_ref().to_owned()));
+            })
+            .is_some();
+
+        if !has_preinstall
+            && !has_install
+            && !matches!(self.gypfile, Some(serde_json::Value::Bool(false)))
+            && package_dir.join("binding.gyp").is_file()
+        {
+            out.push(("install", "node-gyp rebuild".to_owned()));
+        }
+
+        if let Some(cmd) = self
+            .scripts
+            .get("postinstall")
+            .filter(|cmd| !cmd.is_empty())
+        {
+            out.push(("postinstall", cmd.as_ref().to_owned()));
+        }
+
+        if include_prepare
+            && let Some(cmd) = self.scripts.get("prepare").filter(|cmd| !cmd.is_empty())
+        {
+            out.push(("prepare", cmd.as_ref().to_owned()));
+        }
+
+        out
     }
 }
 
