@@ -28,10 +28,116 @@ pub const SWAP_TMP_MARKER: &str = ".npm-reflink-tmp-";
 /// Marker embedded in sibling displaced-old directory names (`<target>.npm-reflink-old-<pid>-<seq>`).
 pub const SWAP_OLD_MARKER: &str = ".npm-reflink-old-";
 
+/// Suffix for the project-level publication lock file (`<target>.npm-reflink-lock`) placed in the
+/// parent directory of the project's root `node_modules`.
+pub const LOCK_MARKER: &str = ".npm-reflink-lock";
+
 const MAX_SWAP_ATTEMPTS: usize = 16;
 const MAX_STAGING_ATTEMPTS: usize = 64;
 
 static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusive project-level publication lock held across multi-tree swaps.
+///
+/// Backed by an OS advisory file lock (`File::lock`, `flock(2)` on Unix) on
+/// `<root_nm_parent>/node_modules.npm-reflink-lock`. Released automatically when dropped or if the
+/// process crashes. On Unix, the lock file is unlinked while still locked and acquisitions verify
+/// `(st_dev, st_ino)` so unlinking cannot race with concurrent waiters.
+#[derive(Debug)]
+pub struct ProjectLock {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    _file: fs::File,
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(meta) = fs::symlink_metadata(&self.path)
+                && (meta.dev(), meta.ino()) == self.inode
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+        // `self._file` drops immediately after `drop(&mut self)` returns, releasing the OS lock.
+    }
+}
+
+/// Acquires the exclusive project-level publication lock beside `root_target` (in its parent
+/// directory).
+pub fn acquire_project_lock(root_target: &Path) -> Result<ProjectLock, FsError> {
+    let (parent, name) = validate_target_path(root_target)?;
+    let lock_path = parent.join(format!("{name}{LOCK_MARKER}"));
+
+    loop {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| FsError::Io {
+                operation: "open_project_lock",
+                path: lock_path.clone(),
+                source,
+            })?;
+
+        file.lock().map_err(|source| {
+            let source = if sys::is_lock_unsupported_error(&source) {
+                io::Error::new(io::ErrorKind::Unsupported, source)
+            } else {
+                source
+            };
+            FsError::Io {
+                operation: "lock_project",
+                path: lock_path.clone(),
+                source,
+            }
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let fd_meta = file.metadata().map_err(|source| FsError::Metadata {
+                path: lock_path.clone(),
+                source,
+            })?;
+            let fd_id = (fd_meta.dev(), fd_meta.ino());
+            match fs::symlink_metadata(&lock_path) {
+                Ok(path_meta) if (path_meta.dev(), path_meta.ino()) == fd_id => {
+                    return Ok(ProjectLock {
+                        path: lock_path,
+                        inode: fd_id,
+                        _file: file,
+                    });
+                }
+                Ok(_) => {
+                    // Replaced by another holder after an unlink; retry on the live inode.
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Unlinked by the previous holder right before releasing; retry.
+                    continue;
+                }
+                Err(source) => {
+                    return Err(FsError::Metadata {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            return Ok(ProjectLock { _file: file });
+        }
+    }
+}
 
 /// Creates a fresh sibling staging directory beside `target` (for example
 /// `node_modules.npm-reflink-tmp-<pid>`).
@@ -110,6 +216,50 @@ impl StagedSwap {
     /// Returns the live target path affected by this swap.
     pub fn target(&self) -> &Path {
         &self.target
+    }
+
+    /// Converts this swap record into the core crate's [`npm_reflink_core::fast_path::SwapHandle`].
+    pub(crate) fn into_handle(self) -> npm_reflink_core::fast_path::SwapHandle {
+        use npm_reflink_core::fast_path::{SwapHandle, SwapHandleKind};
+        let kind = match self.kind {
+            StagedSwapKind::Created { staging } => SwapHandleKind::Created { staging },
+            StagedSwapKind::Replaced {
+                displaced,
+                moved_dot_entries,
+            } => SwapHandleKind::Replaced {
+                displaced,
+                moved_dot_entries,
+            },
+            StagedSwapKind::DisplacedForRemoval { displaced } => {
+                SwapHandleKind::DisplacedForRemoval { displaced }
+            }
+        };
+        SwapHandle {
+            target: self.target,
+            kind,
+        }
+    }
+
+    /// Reconstructs a `StagedSwap` from the core crate's [`npm_reflink_core::fast_path::SwapHandle`].
+    pub(crate) fn from_handle(handle: npm_reflink_core::fast_path::SwapHandle) -> Self {
+        use npm_reflink_core::fast_path::SwapHandleKind;
+        let kind = match handle.kind {
+            SwapHandleKind::Created { staging } => StagedSwapKind::Created { staging },
+            SwapHandleKind::Replaced {
+                displaced,
+                moved_dot_entries,
+            } => StagedSwapKind::Replaced {
+                displaced,
+                moved_dot_entries,
+            },
+            SwapHandleKind::DisplacedForRemoval { displaced } => {
+                StagedSwapKind::DisplacedForRemoval { displaced }
+            }
+        };
+        Self {
+            target: handle.target,
+            kind,
+        }
     }
 
     /// Finalizes the swap by removing any displaced previous tree.
@@ -962,5 +1112,52 @@ mod tests {
 
         // Restore write permission so TempDir cleanup succeeds cleanly.
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn project_lock_serializes_threads_recovers_after_stale_file_and_cleans_up_on_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = Arc::new(TempDir::new().unwrap());
+        let target = root.path().join("node_modules");
+        let lock_file = root.path().join(format!("node_modules{LOCK_MARKER}"));
+
+        // Simulate a stale lock file left behind by a crashed process (unlocked).
+        fs::write(&lock_file, b"").unwrap();
+        {
+            let _guard = acquire_project_lock(&target).unwrap();
+            assert!(lock_file.exists());
+        }
+        #[cfg(unix)]
+        assert!(
+            !lock_file.exists(),
+            "lock file should be removed when ProjectLock drops"
+        );
+
+        // Verify strict mutual exclusion across concurrent threads.
+        let in_critical = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let root = Arc::clone(&root);
+            let in_critical = Arc::clone(&in_critical);
+            let max_concurrent = Arc::clone(&max_concurrent);
+            handles.push(thread::spawn(move || {
+                let target = root.path().join("node_modules");
+                for _ in 0..5 {
+                    let _guard = acquire_project_lock(&target).unwrap();
+                    let active = in_critical.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_concurrent.fetch_max(active, Ordering::SeqCst);
+                    thread::sleep(std::time::Duration::from_millis(2));
+                    in_critical.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        #[cfg(unix)]
+        assert!(!lock_file.exists());
     }
 }

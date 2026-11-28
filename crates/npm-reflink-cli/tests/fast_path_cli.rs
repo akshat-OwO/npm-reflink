@@ -1613,6 +1613,640 @@ fn workspace_named_node_modules_prefix_stages_nested_dependency() {
     }
 }
 
+/// Injects a failure after all workspace swaps have completed (when swapping root `node_modules`)
+/// and verifies every workspace tree and root `node_modules` rolls back to its exact prior state.
+#[test]
+fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
+    use std::{
+        io,
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+
+    struct FailOnRootSwap {
+        inner: Materializer,
+        root_nm: PathBuf,
+        workspace_swapped: AtomicBool,
+    }
+
+    impl PackageMaterializer for FailOnRootSwap {
+        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable)
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            self.inner.create_staging(target)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            self.inner.acquire_project_lock(root_target)
+        }
+
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            preserve_dot_entries: bool,
+            touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            if target == self.root_nm {
+                assert!(
+                    self.workspace_swapped.load(Ordering::SeqCst),
+                    "workspace swap must have completed before root swap failure is injected"
+                );
+                return Err(io::Error::other("injected failure after workspace swaps"));
+            }
+            let handle = self.inner.stage_swap(
+                staging,
+                target,
+                preserve_dot_entries,
+                touch_after_preserve,
+            )?;
+            self.workspace_swapped.store(true, Ordering::SeqCst);
+            Ok(handle)
+        }
+
+        fn stage_remove(
+            &self,
+            target: &Path,
+            preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            self.inner.stage_remove(target, preserve_dot_entries)
+        }
+
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.commit_swap(handle)
+        }
+
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.rollback_swap(handle)
+        }
+
+        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+            self.inner.abort_staging(staging)
+        }
+
+        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+            self.inner.sweep_stale_siblings(target)
+        }
+    }
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+
+    let (lp1_tgz, lp1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'v1';\n", 0o644),
+    ]);
+    let (lp2_tgz, lp2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'v2';\n", 0o644),
+    ]);
+    let (lp3_tgz, lp3_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"3.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'v3';\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &lp1_int, &lp1_tgz);
+    write_cacache_blob(cache_dir.path(), &lp2_int, &lp2_tgz);
+    write_cacache_blob(cache_dir.path(), &lp3_int, &lp3_tgz);
+
+    fs::create_dir_all(project.path().join("packages/pkg-a")).unwrap();
+    fs::create_dir_all(project.path().join("packages/pkg-b")).unwrap();
+    fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"atomic-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"left-pad":"^1.3.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("packages/pkg-a/package.json"),
+        r#"{"name":"@demo/pkg-a","version":"1.0.0","dependencies":{"left-pad":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("packages/pkg-b/package.json"),
+        r#"{"name":"@demo/pkg-b","version":"1.0.0","dependencies":{"left-pad":"^2.0.0"}}"#,
+    )
+    .unwrap();
+
+    let write_lock = |pkg_a_has_nested: bool,
+                      pkg_b_ver: &str,
+                      pkg_b_int: &npm_reflink_core::store::Integrity| {
+        let mut pkgs = serde_json::Map::new();
+        pkgs.insert(
+            "".to_owned(),
+            serde_json::json!({
+                "name": "atomic-root",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "left-pad": "^1.3.0" }
+            }),
+        );
+        pkgs.insert(
+            "node_modules/@demo/pkg-a".to_owned(),
+            serde_json::json!({ "resolved": "packages/pkg-a", "link": true }),
+        );
+        pkgs.insert(
+            "node_modules/@demo/pkg-b".to_owned(),
+            serde_json::json!({ "resolved": "packages/pkg-b", "link": true }),
+        );
+        pkgs.insert(
+            "node_modules/left-pad".to_owned(),
+            serde_json::json!({
+                "version": "1.3.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                "integrity": lp1_int.to_sri()
+            }),
+        );
+        pkgs.insert(
+            "packages/pkg-a".to_owned(),
+            serde_json::json!({
+                "name": "@demo/pkg-a",
+                "version": "1.0.0",
+                "dependencies": if pkg_a_has_nested {
+                    serde_json::json!({ "left-pad": "^2.0.0" })
+                } else {
+                    serde_json::json!({})
+                }
+            }),
+        );
+        if pkg_a_has_nested {
+            pkgs.insert(
+                "packages/pkg-a/node_modules/left-pad".to_owned(),
+                serde_json::json!({
+                    "version": "2.0.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
+                    "integrity": lp2_int.to_sri()
+                }),
+            );
+        }
+        pkgs.insert(
+            "packages/pkg-b".to_owned(),
+            serde_json::json!({
+                "name": "@demo/pkg-b",
+                "version": "1.0.0",
+                "dependencies": { "left-pad": format!("^{pkg_b_ver}") }
+            }),
+        );
+        pkgs.insert(
+            "packages/pkg-b/node_modules/left-pad".to_owned(),
+            serde_json::json!({
+                "version": pkg_b_ver,
+                "resolved": format!("https://registry.npmjs.org/left-pad/-/left-pad-{pkg_b_ver}.tgz"),
+                "integrity": pkg_b_int.to_sri()
+            }),
+        );
+        let lock = serde_json::json!({
+            "name": "atomic-root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": pkgs
+        });
+        fs::write(
+            project.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let make_opts = || FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--ignore-scripts".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        debug: false,
+    };
+
+    // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
+    write_lock(true, "2.0.0", &lp2_int);
+    let real_mat = Materializer::new();
+    let res1 = run_fast_path(&make_opts(), &real_mat).unwrap();
+    assert_eq!(res1.status, FastPathStatus::Done);
+
+    let before_root = snapshot_tree(&project.path().join("node_modules"));
+    let before_ws_a = snapshot_tree(&project.path().join("packages/pkg-a/node_modules"));
+    let before_ws_b = snapshot_tree(&project.path().join("packages/pkg-b/node_modules"));
+
+    // 2. Switch lockfile to Plan 2 (pkg-a loses its nested dep, pkg-b upgrades to v3) and inject a
+    //    failure right after workspace swaps (on the root swap).
+    fs::write(
+        project.path().join("packages/pkg-a/package.json"),
+        r#"{"name":"@demo/pkg-a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("packages/pkg-b/package.json"),
+        r#"{"name":"@demo/pkg-b","version":"1.0.0","dependencies":{"left-pad":"^3.0.0"}}"#,
+    )
+    .unwrap();
+    write_lock(false, "3.0.0", &lp3_int);
+
+    let failing_mat = FailOnRootSwap {
+        inner: Materializer::new(),
+        root_nm: project.path().join("node_modules"),
+        workspace_swapped: AtomicBool::new(false),
+    };
+    let err = run_fast_path(&make_opts(), &failing_mat)
+        .expect_err("injected failure on root swap must return Err");
+    assert!(
+        err.to_string().contains("injected failure"),
+        "unexpected error: {err}"
+    );
+    assert!(failing_mat.workspace_swapped.load(Ordering::SeqCst));
+
+    // Every single tree (root, pkg-a which was displaced for removal, and pkg-b which was swapped)
+    // must be 100% back to its exact previous state!
+    assert_eq!(
+        snapshot_tree(&project.path().join("node_modules")),
+        before_root
+    );
+    assert_eq!(
+        snapshot_tree(&project.path().join("packages/pkg-a/node_modules")),
+        before_ws_a
+    );
+    assert_eq!(
+        snapshot_tree(&project.path().join("packages/pkg-b/node_modules")),
+        before_ws_b
+    );
+
+    // No leftover staging, aside, or lock files should remain anywhere in project or workspaces.
+    for dir in [
+        project.path().to_path_buf(),
+        project.path().join("packages/pkg-a"),
+        project.path().join("packages/pkg-b"),
+    ] {
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| {
+                let n = e.ok()?.file_name().to_string_lossy().into_owned();
+                if n.contains(".npm-reflink-") {
+                    Some(n)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover files in {}: {leftovers:?}",
+            dir.display()
+        );
+    }
+}
+
+/// Two overlapping Fast-Path runs with different plans (different root package AND different
+/// workspace nested dependency) must serialize publication and always end in one consistent plan.
+#[test]
+fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
+    use std::{
+        io,
+        path::Path,
+        sync::{Arc, Barrier, mpsc},
+        thread,
+    };
+
+    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+
+    struct SynchronizedMaterializer {
+        inner: Materializer,
+        root_nm: PathBuf,
+        /// Fires once when `create_staging` is called for root `node_modules` (after plan parsing).
+        on_staged: Option<mpsc::Sender<()>>,
+        /// Both runs meet here right before acquiring the project lock so they overlap maximally.
+        before_lock: Arc<Barrier>,
+        /// Sleep briefly after workspace swap to maximize interleaving pressure if locking broke.
+        pause_after_ws_swap: Duration,
+    }
+
+    impl PackageMaterializer for SynchronizedMaterializer {
+        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable)
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            let staged = self.inner.create_staging(target)?;
+            if target == self.root_nm
+                && let Some(tx) = &self.on_staged
+            {
+                let _ = tx.send(());
+            }
+            Ok(staged)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            self.before_lock.wait();
+            self.inner.acquire_project_lock(root_target)
+        }
+
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            preserve_dot_entries: bool,
+            touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            let handle = self.inner.stage_swap(
+                staging,
+                target,
+                preserve_dot_entries,
+                touch_after_preserve,
+            )?;
+            if target != self.root_nm && !self.pause_after_ws_swap.is_zero() {
+                thread::sleep(self.pause_after_ws_swap);
+            }
+            Ok(handle)
+        }
+
+        fn stage_remove(
+            &self,
+            target: &Path,
+            preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            let handle = self.inner.stage_remove(target, preserve_dot_entries)?;
+            if target != self.root_nm && !self.pause_after_ws_swap.is_zero() {
+                thread::sleep(self.pause_after_ws_swap);
+            }
+            Ok(handle)
+        }
+
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.commit_swap(handle)
+        }
+
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.rollback_swap(handle)
+        }
+
+        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+            self.inner.abort_staging(staging)
+        }
+
+        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+            self.inner.sweep_stale_siblings(target)
+        }
+    }
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+
+    let (alpha_tgz, alpha_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"alpha","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'alpha';\n", 0o644),
+    ]);
+    let (beta_tgz, beta_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"beta","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'beta';\n", 0o644),
+    ]);
+    let (lp1_tgz, lp1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = '1.3.0';\n", 0o644),
+    ]);
+    let (lp2_tgz, lp2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = '2.0.0';\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &alpha_int, &alpha_tgz);
+    write_cacache_blob(cache_dir.path(), &beta_int, &beta_tgz);
+    write_cacache_blob(cache_dir.path(), &lp1_int, &lp1_tgz);
+    write_cacache_blob(cache_dir.path(), &lp2_int, &lp2_tgz);
+
+    fs::create_dir_all(project.path().join("packages/pkg-b")).unwrap();
+
+    let write_plan_a = || {
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"race-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"alpha":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("packages/pkg-b/package.json"),
+            r#"{"name":"@demo/pkg-b","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "race-root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "race-root",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": { "alpha": "1.0.0" }
+                },
+                "node_modules/@demo/pkg-b": { "resolved": "packages/pkg-b", "link": true },
+                "node_modules/alpha": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+                    "integrity": alpha_int.to_sri()
+                },
+                "packages/pkg-b": {
+                    "name": "@demo/pkg-b",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "1.3.0" }
+                },
+                "packages/pkg-b/node_modules/left-pad": {
+                    "version": "1.3.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                    "integrity": lp1_int.to_sri()
+                }
+            }
+        });
+        fs::write(
+            project.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let write_plan_b = || {
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"race-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"beta":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("packages/pkg-b/package.json"),
+            r#"{"name":"@demo/pkg-b","version":"1.0.0","dependencies":{"left-pad":"2.0.0"}}"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "race-root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "race-root",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": { "beta": "1.0.0" }
+                },
+                "node_modules/@demo/pkg-b": { "resolved": "packages/pkg-b", "link": true },
+                "node_modules/beta": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/beta/-/beta-1.0.0.tgz",
+                    "integrity": beta_int.to_sri()
+                },
+                "packages/pkg-b": {
+                    "name": "@demo/pkg-b",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "2.0.0" }
+                },
+                "packages/pkg-b/node_modules/left-pad": {
+                    "version": "2.0.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
+                    "integrity": lp2_int.to_sri()
+                }
+            }
+        });
+        fs::write(
+            project.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let make_opts = || FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--ignore-scripts".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        debug: false,
+    };
+
+    for _round in 0..4 {
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+
+        write_plan_a();
+        let opts_a = make_opts();
+        let mat_a = SynchronizedMaterializer {
+            inner: Materializer::new(),
+            root_nm: project.path().join("node_modules"),
+            on_staged: Some(tx),
+            before_lock: Arc::clone(&barrier),
+            pause_after_ws_swap: Duration::from_millis(15),
+        };
+        let handle_a = thread::spawn(move || run_fast_path(&opts_a, &mat_a).unwrap());
+
+        // Wait until Run A has parsed Plan A and begun staging before mutating project files to Plan B.
+        rx.recv().unwrap();
+
+        write_plan_b();
+        let opts_b = make_opts();
+        let mat_b = SynchronizedMaterializer {
+            inner: Materializer::new(),
+            root_nm: project.path().join("node_modules"),
+            on_staged: None,
+            before_lock: Arc::clone(&barrier),
+            pause_after_ws_swap: Duration::from_millis(15),
+        };
+        let handle_b = thread::spawn(move || run_fast_path(&opts_b, &mat_b).unwrap());
+
+        assert_eq!(handle_a.join().unwrap().status, FastPathStatus::Done);
+        assert_eq!(handle_b.join().unwrap().status, FastPathStatus::Done);
+
+        // Final state must match EITHER Plan A completely OR Plan B completely (never mixed!).
+        let has_alpha = project.path().join("node_modules/alpha").is_dir();
+        let has_beta = project.path().join("node_modules/beta").is_dir();
+        assert_ne!(
+            has_alpha, has_beta,
+            "root node_modules must contain exactly one of alpha or beta"
+        );
+        let ws_lp = fs::read_to_string(
+            project
+                .path()
+                .join("packages/pkg-b/node_modules/left-pad/index.js"),
+        )
+        .unwrap();
+        let hidden: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(project.path().join("node_modules/.package-lock.json")).unwrap(),
+        )
+        .unwrap();
+        let hidden_pkgs = hidden["packages"].as_object().unwrap();
+
+        if has_alpha {
+            assert_eq!(
+                ws_lp, "module.exports = '1.3.0';\n",
+                "mixed Plan A root with Plan B workspace!"
+            );
+            assert!(hidden_pkgs.contains_key("node_modules/alpha"));
+            assert!(!hidden_pkgs.contains_key("node_modules/beta"));
+            assert_eq!(
+                hidden_pkgs["packages/pkg-b/node_modules/left-pad"]["version"],
+                "1.3.0"
+            );
+        } else {
+            assert_eq!(
+                ws_lp, "module.exports = '2.0.0';\n",
+                "mixed Plan B root with Plan A workspace!"
+            );
+            assert!(hidden_pkgs.contains_key("node_modules/beta"));
+            assert!(!hidden_pkgs.contains_key("node_modules/alpha"));
+            assert_eq!(
+                hidden_pkgs["packages/pkg-b/node_modules/left-pad"]["version"],
+                "2.0.0"
+            );
+        }
+    }
+}
+
 /// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
 ///
 /// Run with:

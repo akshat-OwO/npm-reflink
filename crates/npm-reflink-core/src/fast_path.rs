@@ -6,9 +6,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rayon::prelude::*;
@@ -35,9 +36,37 @@ pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 /// Package Store and npm's `_cacache`.
 pub const CACHE_MISS_REASON: &str = "cache-miss";
 
+/// Reason string returned when the plan cannot be committed atomically under the project-level
+/// publication lock (for example, locking is unsupported on the filesystem or a workspace root
+/// cannot be staged safely).
+pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
+
+/// Record of a single staged swap or displacement whose displaced previous tree has not yet been
+/// deleted.
+#[derive(Debug)]
+pub struct SwapHandle {
+    pub target: PathBuf,
+    pub kind: SwapHandleKind,
+}
+
+/// Strategy-specific rollback/commit metadata for a [`SwapHandle`].
+#[derive(Debug)]
+pub enum SwapHandleKind {
+    /// `target` did not previously exist and was created by renaming `staging -> target`.
+    Created { staging: PathBuf },
+    /// `target` previously existed and now lives at `displaced`; `moved_dot_entries` lists any
+    /// user dot-entries moved from `displaced` into `target` that must be restored on rollback.
+    Replaced {
+        displaced: PathBuf,
+        moved_dot_entries: Vec<OsString>,
+    },
+    /// `target` was displaced to `displaced` pending deletion.
+    DisplacedForRemoval { displaced: PathBuf },
+}
+
 /// Filesystem operations required by the Fast-Path Install engine, implemented by
 /// `npm-reflink-fs::Materializer` (with APFS `clonefile`, Linux `FICLONE`, hardlinks, atomic
-/// `RENAME_SWAP`/`RENAME_EXCHANGE`, and stale sibling cleanup).
+/// `RENAME_SWAP`/`RENAME_EXCHANGE`, project-level locking, and stale sibling cleanup).
 pub trait PackageMaterializer: Send + Sync {
     /// Materializes an immutable Store Entry directory `src` into the non-existent path `dst`.
     /// When `mutable` is `true` (`hasInstallScript`), never hardlinks.
@@ -47,26 +76,44 @@ pub trait PackageMaterializer: Send + Sync {
     /// `node_modules.npm-reflink-tmp-<pid>`).
     fn create_staging(&self, target: &Path) -> io::Result<PathBuf>;
 
-    /// Atomically swaps `staging` into `target` and removes any displaced previous `target`.
+    /// Acquires an exclusive project-level publication lock in the parent directory of
+    /// `root_target`. The lock is released when the returned guard is dropped or on process crash.
+    fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>>;
+
+    /// Atomically swaps `staging` into `target` WITHOUT deleting the displaced previous tree yet.
     ///
     /// When `preserve_dot_entries` is `true` (`npm install`), direct user dot-entries in an
     /// existing `target` (such as `.cache` or `.vite`, excluding `.bin`, `.package-lock.json`,
     /// `.store`, and `.npm-reflink-*`) are preserved across the swap, and `touch_after_preserve`
-    /// (if `Some`) has its mtime updated afterward.
-    fn commit_staging(
+    /// (if `Some`) has its mtime updated afterward. If preserving any entry fails, the swap is
+    /// rolled back and an error is returned without deleting the displaced tree.
+    fn stage_swap(
         &self,
         staging: &Path,
         target: &Path,
         preserve_dot_entries: bool,
         touch_after_preserve: Option<&str>,
-    ) -> io::Result<()>;
+    ) -> io::Result<SwapHandle>;
+
+    /// Displaces an obsolete `target` `node_modules` directory without deleting it yet so it can
+    /// be restored on rollback or deleted on commit. Returns `Ok(None)` if `target` does not exist
+    /// or needs no changes.
+    fn stage_remove(
+        &self,
+        target: &Path,
+        preserve_dot_entries: bool,
+    ) -> io::Result<Option<SwapHandle>>;
+
+    /// Finalizes a swap or displacement returned by [`Self::stage_swap`] or [`Self::stage_remove`]
+    /// by deleting any displaced previous tree.
+    fn commit_swap(&self, handle: SwapHandle) -> io::Result<()>;
+
+    /// Rolls back a swap or displacement returned by [`Self::stage_swap`] or [`Self::stage_remove`],
+    /// restoring `target` (including any preserved user dot-entries) to its exact prior state.
+    fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()>;
 
     /// Removes an uncommitted staging directory created by [`Self::create_staging`].
     fn abort_staging(&self, staging: &Path) -> io::Result<()>;
-
-    /// Removes an obsolete `target` `node_modules` directory (or clears its non-dot entries when
-    /// `preserve_dot_entries` is `true` and user dot-entries are present).
-    fn remove_target_tree(&self, target: &Path, preserve_dot_entries: bool) -> io::Result<()>;
 
     /// Best-effort cleanup of leftover `.npm-reflink-tmp-*` / `.npm-reflink-old-*` siblings beside
     /// `target` whose owning PID is no longer alive.
@@ -324,7 +371,22 @@ pub fn run_fast_path(
         }
     }
 
-    // 3. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
+    // 3. Validate that every root and workspace target in the plan can be staged and committed
+    //    safely under our project-level publication protocol before touching disk or caches.
+    let required_nm_roots = collect_top_nm_roots(&plan);
+    if !can_commit_plan_safely(&opts.cwd, &plan, &manifests, &required_nm_roots) {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(UNSAFE_COMMIT_REASON),
+                elapsed,
+            );
+        }
+        return Ok(FastPathResult::fallback(UNSAFE_COMMIT_REASON, elapsed));
+    }
+
+    // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
     let t_cacache = Instant::now();
     let integrities = collect_unique_integrities(&plan)?;
     let store = open_store(opts)?;
@@ -344,30 +406,53 @@ pub fn run_fast_path(
     }
 
     let preserve_dots = plan.command == InstallCommand::Install;
+    let root_nm_abs = opts.cwd.join("node_modules");
 
-    // Handle 0-node projects cleanly (wipe stale `node_modules` without creating an empty tree).
+    // Handle 0-node projects cleanly under the project-level publication lock with rollback.
     if plan.nodes.is_empty() {
         let t_swap = Instant::now();
-        let root_nm = opts.cwd.join("node_modules");
-        materializer
-            .remove_target_tree(&root_nm, preserve_dots)
-            .map_err(|source| FastPathError::Io {
-                operation: "remove_target_tree",
-                path: root_nm.clone(),
-                source,
-            })?;
-        let _ = materializer.sweep_stale_siblings(&root_nm);
+        let _project_lock = match acquire_project_lock_or_fallback(
+            materializer,
+            &root_nm_abs,
+            &timings,
+            opts.debug,
+            total_start,
+        )? {
+            LockOutcome::Acquired(guard) => guard,
+            LockOutcome::Fallback(res) => return Ok(res),
+        };
+        let mut publish_tx = PublishTransaction::new(materializer);
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
-            materializer
-                .remove_target_tree(&ws_nm, preserve_dots)
-                .map_err(|source| FastPathError::Io {
-                    operation: "remove_target_tree",
-                    path: ws_nm.clone(),
-                    source,
-                })?;
+            if let Some(handle) =
+                materializer
+                    .stage_remove(&ws_nm, preserve_dots)
+                    .map_err(|source| FastPathError::Io {
+                        operation: "stage_remove",
+                        path: ws_nm.clone(),
+                        source,
+                    })?
+            {
+                publish_tx.push(handle);
+            }
+        }
+        if let Some(handle) = materializer
+            .stage_remove(&root_nm_abs, preserve_dots)
+            .map_err(|source| FastPathError::Io {
+                operation: "stage_remove",
+                path: root_nm_abs.clone(),
+                source,
+            })?
+        {
+            publish_tx.push(handle);
+        }
+        publish_tx.commit();
+        let _ = materializer.sweep_stale_siblings(&root_nm_abs);
+        for ws_rel in manifests.workspaces.keys() {
+            let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
             let _ = materializer.sweep_stale_siblings(&ws_nm);
         }
+        drop(_project_lock);
         timings.swap = t_swap.elapsed();
         let elapsed = total_start.elapsed();
         if opts.debug {
@@ -376,12 +461,11 @@ pub fn run_fast_path(
         return Ok(FastPathResult::done(0, elapsed, Vec::new()));
     }
 
-    // 4. Create sibling staging directories for root `node_modules` and any workspace that has
-    //    nested `node_modules` entries.
+    // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
+    //    `node_modules` entries), before touching any live directory.
     let mut staging_guard = StagingGuard::new(materializer);
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
 
-    let required_nm_roots = collect_top_nm_roots(&plan);
     for nm_rel in &required_nm_roots {
         let target_nm = opts.cwd.join(nm_rel);
         let staged =
@@ -396,87 +480,128 @@ pub fn run_fast_path(
         staged_nm_roots.insert(nm_rel.clone(), staged);
     }
 
-    // 5. Materialize packages in parallel, depth-by-depth so parent packages always exist before
+    // 6. Materialize packages in parallel, depth-by-depth so parent packages always exist before
     //    nested `node_modules` are created inside them (required by macOS APFS `clonefile`).
     let t_mat = Instant::now();
     materialize_plan_nodes(&opts.cwd, &plan, &store, &staged_nm_roots, materializer)?;
     timings.materialize = t_mat.elapsed();
 
-    // 6. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
+    // 7. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
     let t_bins = Instant::now();
     materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots)?;
     timings.bin_links = t_bins.elapsed();
 
-    // 7. Swap workspace nested `node_modules` BEFORE writing root `node_modules/.package-lock.json`
-    //    so every workspace directory's mtime is <= the Hidden Lockfile's mtime
-    //    (`workspaces/arborist/lib/shrinkwrap.js#L165-L167`).
-    let t_swap_ws = Instant::now();
-    for ws_rel in manifests.workspaces.keys() {
-        let ws_nm_rel = format!("{ws_rel}/node_modules");
-        let ws_nm_abs = opts.cwd.join(&ws_nm_rel);
-        if let Some(staged_ws) = staging_guard.take(&ws_nm_rel) {
-            materializer
-                .commit_staging(&staged_ws, &ws_nm_abs, preserve_dots, None)
-                .map_err(|source| FastPathError::Io {
-                    operation: "commit_staging",
-                    path: ws_nm_abs.clone(),
-                    source,
-                })?;
-        } else {
-            let ws_nm_prefix = format!("{ws_nm_rel}/");
-            if plan.nodes.iter().any(|n| n.path.starts_with(&ws_nm_prefix)) {
-                return Err(FastPathError::Io {
-                    operation: "commit_staging",
-                    path: ws_nm_abs,
-                    source: io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to delete live workspace tree `{ws_nm_rel}` that has planned nodes without a staging directory"
-                        ),
-                    ),
-                });
-            }
-            materializer
-                .remove_target_tree(&ws_nm_abs, preserve_dots)
-                .map_err(|source| FastPathError::Io {
-                    operation: "remove_target_tree",
-                    path: ws_nm_abs.clone(),
-                    source,
-                })?;
-        }
-        let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
-    }
-    timings.swap += t_swap_ws.elapsed();
-
-    // 8. Write Hidden Lockfile inside staged root `node_modules` AFTER all package/bin/workspace
-    //    writes so its mtime is >= every directory mtime in the tree.
+    // 8. Format and write Hidden Lockfile inside staged root `node_modules` BEFORE swapping any
+    //    live workspace or root tree so formatting/write errors never leave partial state.
     let t_hidden = Instant::now();
     let hidden_json = format_hidden_lockfile(&lockfile_raw, &plan, &manifests)?;
-    if let Some(staged_root_nm) = staged_nm_roots.get("node_modules") {
+    let staged_hidden_path = if let Some(staged_root_nm) = staged_nm_roots.get("node_modules") {
         let hidden_path = staged_root_nm.join(HIDDEN_LOCKFILE_NAME);
         write_hidden_lockfile(&hidden_path, &hidden_json)?;
-    }
+        Some(hidden_path)
+    } else {
+        None
+    };
     timings.hidden_lockfile = t_hidden.elapsed();
 
-    // 9. Atomically swap root `node_modules` into place and sweep any dead-PID leftovers.
-    let t_swap_root = Instant::now();
-    let root_nm_abs = opts.cwd.join("node_modules");
-    if let Some(staged_root) = staging_guard.take("node_modules") {
-        materializer
-            .commit_staging(
+    // 9. Serialize multi-tree publication with a project-level lock in `cwd`, swap every workspace
+    //    and the root tree WITHOUT deleting displaced trees yet, and delete displaced trees only
+    //    after the root commit and Hidden Lockfile succeed. On any error, `publish_tx` rolls back
+    //    every completed swap in reverse order while the lock is still held.
+    let t_swap = Instant::now();
+    {
+        let _project_lock = match acquire_project_lock_or_fallback(
+            materializer,
+            &root_nm_abs,
+            &timings,
+            opts.debug,
+            total_start,
+        )? {
+            LockOutcome::Acquired(guard) => guard,
+            LockOutcome::Fallback(res) => return Ok(res),
+        };
+        let mut publish_tx = PublishTransaction::new(materializer);
+
+        // Phase 1a: Swap/displace workspace nested `node_modules`.
+        for ws_rel in manifests.workspaces.keys() {
+            let ws_nm_rel = format!("{ws_rel}/node_modules");
+            let ws_nm_abs = opts.cwd.join(&ws_nm_rel);
+            if let Some(staged_ws) = staging_guard.take(&ws_nm_rel) {
+                match materializer.stage_swap(&staged_ws, &ws_nm_abs, preserve_dots, None) {
+                    Ok(handle) => publish_tx.push(handle),
+                    Err(source) => {
+                        staging_guard.track(ws_nm_rel, staged_ws);
+                        return Err(FastPathError::Io {
+                            operation: "stage_swap",
+                            path: ws_nm_abs,
+                            source,
+                        });
+                    }
+                }
+            } else {
+                let ws_nm_prefix = format!("{ws_nm_rel}/");
+                if plan.nodes.iter().any(|n| n.path.starts_with(&ws_nm_prefix)) {
+                    return Err(FastPathError::Io {
+                        operation: "stage_swap",
+                        path: ws_nm_abs,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to delete live workspace tree `{ws_nm_rel}` that has planned nodes without a staging directory"
+                            ),
+                        ),
+                    });
+                }
+                if let Some(handle) = materializer
+                    .stage_remove(&ws_nm_abs, preserve_dots)
+                    .map_err(|source| FastPathError::Io {
+                        operation: "stage_remove",
+                        path: ws_nm_abs.clone(),
+                        source,
+                    })?
+                {
+                    publish_tx.push(handle);
+                }
+            }
+        }
+
+        // Phase 1b: Refresh staged root Hidden Lockfile mtime AFTER workspace swaps so every
+        // workspace directory's mtime is <= the Hidden Lockfile's mtime
+        // (`workspaces/arborist/lib/shrinkwrap.js#L165-L167`).
+        if let Some(hidden_path) = &staged_hidden_path {
+            touch_file_now(hidden_path)?;
+        }
+
+        // Phase 1c: Atomically swap root `node_modules` into place.
+        if let Some(staged_root) = staging_guard.take("node_modules") {
+            match materializer.stage_swap(
                 &staged_root,
                 &root_nm_abs,
                 preserve_dots,
                 Some(HIDDEN_LOCKFILE_NAME),
-            )
-            .map_err(|source| FastPathError::Io {
-                operation: "commit_staging",
-                path: root_nm_abs.clone(),
-                source,
-            })?;
+            ) {
+                Ok(handle) => publish_tx.push(handle),
+                Err(source) => {
+                    staging_guard.track("node_modules".to_owned(), staged_root);
+                    return Err(FastPathError::Io {
+                        operation: "stage_swap",
+                        path: root_nm_abs,
+                        source,
+                    });
+                }
+            }
+        }
+
+        // Phase 2: All swaps and Hidden Lockfile succeeded — now delete displaced previous trees
+        // and sweep any dead-PID leftovers while still holding the project lock.
+        publish_tx.commit();
+        let _ = materializer.sweep_stale_siblings(&root_nm_abs);
+        for ws_rel in manifests.workspaces.keys() {
+            let ws_nm_abs = opts.cwd.join(ws_rel).join("node_modules");
+            let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
+        }
     }
-    let _ = materializer.sweep_stale_siblings(&root_nm_abs);
-    timings.swap += t_swap_root.elapsed();
+    timings.swap = t_swap.elapsed();
 
     // 10. Touch Store Entries for LRU garbage collection.
     let t_touch = Instant::now();
@@ -508,6 +633,111 @@ pub fn run_fast_path(
     }
 
     Ok(FastPathResult::done(plan.nodes.len(), elapsed, scripts))
+}
+
+enum LockOutcome {
+    Acquired(Box<dyn Send>),
+    Fallback(FastPathResult),
+}
+
+fn acquire_project_lock_or_fallback(
+    materializer: &dyn PackageMaterializer,
+    root_nm_abs: &Path,
+    timings: &PhaseTimings,
+    debug: bool,
+    total_start: Instant,
+) -> Result<LockOutcome, FastPathError> {
+    match materializer.acquire_project_lock(root_nm_abs) {
+        Ok(guard) => Ok(LockOutcome::Acquired(guard)),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            let elapsed = total_start.elapsed();
+            if debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(UNSAFE_COMMIT_REASON),
+                    elapsed,
+                );
+            }
+            Ok(LockOutcome::Fallback(FastPathResult::fallback(
+                UNSAFE_COMMIT_REASON,
+                elapsed,
+            )))
+        }
+        Err(source) => Err(FastPathError::Io {
+            operation: "acquire_project_lock",
+            path: root_nm_abs.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Validates that every workspace and `node_modules` root referenced by `plan` and `manifests` can
+/// be staged beside its parent and committed atomically under the project-level publication lock.
+fn can_commit_plan_safely(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    required_nm_roots: &BTreeSet<String>,
+) -> bool {
+    let mut known_ws_nm_roots: BTreeSet<String> = BTreeSet::new();
+    for ws_rel in manifests.workspaces.keys() {
+        if !is_safe_workspace_rel(ws_rel) {
+            return false;
+        }
+        if !cwd.join(ws_rel).is_dir() {
+            return false;
+        }
+        known_ws_nm_roots.insert(format!("{ws_rel}/node_modules"));
+    }
+
+    for nm_rel in required_nm_roots {
+        if nm_rel == "node_modules" {
+            continue;
+        }
+        // Every non-root staged `node_modules` must belong to a declared workspace so Phase 1a
+        // swaps it cleanly under the project lock.
+        if !known_ws_nm_roots.contains(nm_rel) {
+            return false;
+        }
+    }
+
+    for node in &plan.nodes {
+        let covered = required_nm_roots.iter().any(|nm_rel| {
+            node.path == *nm_rel
+                || node
+                    .path
+                    .strip_prefix(nm_rel.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !covered {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_safe_workspace_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.ends_with('/')
+        && rel
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg != "node_modules")
+}
+
+fn touch_file_now(path: &Path) -> Result<(), FastPathError> {
+    let file = fs::File::open(path).map_err(|source| FastPathError::Io {
+        operation: "open",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.set_modified(SystemTime::now())
+        .map_err(|source| FastPathError::Io {
+            operation: "set_modified",
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, FastPathError> {
@@ -764,6 +994,43 @@ impl Drop for StagingGuard<'_> {
     fn drop(&mut self) {
         for (_, path) in std::mem::take(&mut self.active) {
             let _ = self.materializer.abort_staging(&path);
+        }
+    }
+}
+
+/// RAII transaction guard over multi-tree swaps.
+///
+/// Unless [`Self::commit`] is called after every workspace swap, Hidden Lockfile update, and root
+/// swap succeed, [`Drop`] rolls back every completed swap in reverse order without deleting any
+/// displaced previous tree.
+struct PublishTransaction<'a> {
+    materializer: &'a dyn PackageMaterializer,
+    swaps: Vec<SwapHandle>,
+}
+
+impl<'a> PublishTransaction<'a> {
+    fn new(materializer: &'a dyn PackageMaterializer) -> Self {
+        Self {
+            materializer,
+            swaps: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, handle: SwapHandle) {
+        self.swaps.push(handle);
+    }
+
+    fn commit(mut self) {
+        for handle in self.swaps.drain(..) {
+            let _ = self.materializer.commit_swap(handle);
+        }
+    }
+}
+
+impl Drop for PublishTransaction<'_> {
+    fn drop(&mut self) {
+        for handle in self.swaps.drain(..).rev() {
+            let _ = self.materializer.rollback_swap(handle);
         }
     }
 }

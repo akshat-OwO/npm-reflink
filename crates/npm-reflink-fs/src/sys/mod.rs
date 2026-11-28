@@ -158,6 +158,31 @@ pub(crate) fn is_exchange_unsupported_error(err: &io::Error) -> bool {
     }
 }
 
+/// Returns `true` when `err` indicates that advisory file locking (`flock`) is unsupported by the
+/// underlying filesystem or OS.
+pub(crate) fn is_lock_unsupported_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::ENOLCK)
+        ) || err.kind() == io::ErrorKind::Unsupported
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            rustix::io::Errno::from_io_error(err),
+            Some(
+                rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::NOLCK
+            )
+        ) || err.kind() == io::ErrorKind::Unsupported
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        err.kind() == io::ErrorKind::Unsupported
+    }
+}
+
 /// Returns `true` when `pid` is confirmed to no longer correspond to a running process.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     #[cfg(target_os = "macos")]

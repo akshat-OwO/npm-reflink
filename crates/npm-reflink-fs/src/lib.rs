@@ -26,7 +26,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    fast_path::PackageMaterializer,
+    fast_path::{PackageMaterializer, SwapHandle},
     store::{Store, StoreError, TreeCopier},
 };
 use thiserror::Error;
@@ -972,23 +972,47 @@ impl PackageMaterializer for Materializer {
         swap::create_staging(target).map_err(FsError::into_io_error)
     }
 
-    fn commit_staging(
+    fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+        let lock = swap::acquire_project_lock(root_target).map_err(FsError::into_io_error)?;
+        Ok(Box::new(lock))
+    }
+
+    fn stage_swap(
         &self,
         staging: &Path,
         target: &Path,
         preserve_dot_entries: bool,
         touch_after_preserve: Option<&str>,
-    ) -> io::Result<()> {
-        swap::commit_staging(staging, target, preserve_dot_entries, touch_after_preserve)
+    ) -> io::Result<SwapHandle> {
+        swap::stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+            .map(swap::StagedSwap::into_handle)
+            .map_err(FsError::into_io_error)
+    }
+
+    fn stage_remove(
+        &self,
+        target: &Path,
+        preserve_dot_entries: bool,
+    ) -> io::Result<Option<SwapHandle>> {
+        swap::stage_remove(target, preserve_dot_entries)
+            .map(|opt| opt.map(swap::StagedSwap::into_handle))
+            .map_err(FsError::into_io_error)
+    }
+
+    fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+        swap::StagedSwap::from_handle(handle)
+            .commit()
+            .map_err(FsError::into_io_error)
+    }
+
+    fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+        swap::StagedSwap::from_handle(handle)
+            .rollback()
             .map_err(FsError::into_io_error)
     }
 
     fn abort_staging(&self, staging: &Path) -> io::Result<()> {
         swap::abort_staging(staging).map_err(FsError::into_io_error)
-    }
-
-    fn remove_target_tree(&self, target: &Path, preserve_dot_entries: bool) -> io::Result<()> {
-        swap::remove_target_tree(target, preserve_dot_entries).map_err(FsError::into_io_error)
     }
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
