@@ -186,6 +186,13 @@ dependencies = [
 [[package]]
 name = "npm-reflink-fs"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "npm-reflink-core",
+ "rustix",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "once_cell"

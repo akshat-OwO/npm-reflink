@@ -60,15 +60,137 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  fs-linux:
+    name: fs (${{ matrix.os }}, ${{ matrix.fs.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+        fs:
+          - name: btrfs
+            expect: reflink
+          - name: xfs
+            expect: reflink
+          - name: ext4
+            expect: hardlink
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install filesystem tools
+        run: |
+          set -euo pipefail
+          pkgs=()
+          case "${{ matrix.fs.name }}" in
+            btrfs) command -v mkfs.btrfs >/dev/null 2>&1 || pkgs+=(btrfs-progs) ;;
+            xfs)   command -v mkfs.xfs   >/dev/null 2>&1 || pkgs+=(xfsprogs) ;;
+            ext4)  command -v mkfs.ext4  >/dev/null 2>&1 || pkgs+=(e2fsprogs) ;;
+          esac
+          command -v mkfs.ext4 >/dev/null 2>&1 || pkgs+=(e2fsprogs)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Create and mount loopback filesystems
+        run: |
+          set -euo pipefail
+          IMG_MAIN="${RUNNER_TEMP}/fs-main.img"
+          IMG_XDEV="${RUNNER_TEMP}/fs-xdev.img"
+          MNT_MAIN="${RUNNER_TEMP}/mnt-main"
+          MNT_XDEV="${RUNNER_TEMP}/mnt-xdev"
+
+          mkdir -p "$MNT_MAIN" "$MNT_XDEV"
+          truncate -s 350M "$IMG_MAIN"
+          truncate -s 64M "$IMG_XDEV"
+
+          case "${{ matrix.fs.name }}" in
+            btrfs) mkfs.btrfs -q "$IMG_MAIN" ;;
+            xfs)   mkfs.xfs -q -m reflink=1 "$IMG_MAIN" ;;
+            ext4)  mkfs.ext4 -q "$IMG_MAIN" ;;
+          esac
+          mkfs.ext4 -q "$IMG_XDEV"
+
+          sudo mount -o loop "$IMG_MAIN" "$MNT_MAIN"
+          sudo mount -o loop "$IMG_XDEV" "$MNT_XDEV"
+          sudo chown "$(id -u):$(id -g)" "$MNT_MAIN" "$MNT_XDEV"
+
+          df -T "$MNT_MAIN" "$MNT_XDEV"
+          echo "NPM_REFLINK_TEST_ROOT=$MNT_MAIN" >> "$GITHUB_ENV"
+          echo "NPM_REFLINK_TEST_XDEV_ROOT=$MNT_XDEV" >> "$GITHUB_ENV"
+
+      - name: Run filesystem materialization tests
+        env:
+          NPM_REFLINK_TEST_EXPECT: ${{ matrix.fs.expect }}
+        run: cargo test -p npm-reflink-fs -- --nocapture
+
+      - name: Unmount loopback filesystems
+        if: always()
+        run: |
+          sudo umount "${RUNNER_TEMP}/mnt-main" || true
+          sudo umount "${RUNNER_TEMP}/mnt-xdev" || true
+          rm -f "${RUNNER_TEMP}/fs-main.img" "${RUNNER_TEMP}/fs-xdev.img"
+
+  fs-macos:
+    name: fs (macos-latest, apfs)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create second APFS volume for EXDEV tests
+        run: |
+          set -euo pipefail
+          MAIN_ROOT="${RUNNER_TEMP}/apfs-main"
+          XDEV_DMG="${RUNNER_TEMP}/apfs-xdev.dmg"
+          XDEV_MNT="${RUNNER_TEMP}/apfs-xdev-mnt"
+
+          mkdir -p "$MAIN_ROOT" "$XDEV_MNT"
+          hdiutil create -size 64m -fs APFS -volname npm-reflink-xdev -ov "$XDEV_DMG"
+          hdiutil attach "$XDEV_DMG" -mountpoint "$XDEV_MNT" -nobrowse -quiet
+
+          df -h "$MAIN_ROOT" "$XDEV_MNT"
+          echo "NPM_REFLINK_TEST_ROOT=$MAIN_ROOT" >> "$GITHUB_ENV"
+          echo "NPM_REFLINK_TEST_XDEV_ROOT=$XDEV_MNT" >> "$GITHUB_ENV"
+
+      - name: Run filesystem materialization tests
+        env:
+          NPM_REFLINK_TEST_EXPECT: clonefile
+        run: cargo test -p npm-reflink-fs -- --nocapture
+
+      - name: Detach second APFS volume
+        if: always()
+        run: |
+          hdiutil detach "${RUNNER_TEMP}/apfs-xdev-mnt" -force || true
+          rm -f "${RUNNER_TEMP}/apfs-xdev.dmg"
+
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [fmt, check]
+    needs: [fmt, check, fs-linux, fs-macos]
     if: always()
     steps:
       - name: Verify all CI jobs succeeded
         run: |
-          if [ "${{ needs.fmt.result }}" != "success" ] || [ "${{ needs.check.result }}" != "success" ]; then
-            echo "CI failed (fmt: ${{ needs.fmt.result }}, check: ${{ needs.check.result }})"
+          if [ "${{ needs.fmt.result }}" != "success" ] \
+            || [ "${{ needs.check.result }}" != "success" ] \
+            || [ "${{ needs.fs-linux.result }}" != "success" ] \
+            || [ "${{ needs.fs-macos.result }}" != "success" ]; then
+            echo "CI failed (fmt: ${{ needs.fmt.result }}, check: ${{ needs.check.result }}, fs-linux: ${{ needs.fs-linux.result }}, fs-macos: ${{ needs.fs-macos.result }})"
             exit 1
           fi
