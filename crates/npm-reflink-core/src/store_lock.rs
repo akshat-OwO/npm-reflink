@@ -113,10 +113,10 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 /// Whether `err` means the filesystem or OS has no advisory file locks.
 fn is_lock_unsupported(err: &io::Error) -> bool {
     #[cfg(unix)]
-    let os = matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::ENOLCK)
-    );
+    // A slice, not a pattern: `ENOTSUP` and `EOPNOTSUPP` are the same value on Linux.
+    let os = err.raw_os_error().is_some_and(|code| {
+        [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS, libc::ENOLCK].contains(&code)
+    });
     #[cfg(not(unix))]
     let os = false;
     os || err.kind() == io::ErrorKind::Unsupported
