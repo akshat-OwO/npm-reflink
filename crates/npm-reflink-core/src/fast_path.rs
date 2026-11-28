@@ -66,6 +66,20 @@ pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
 /// script would run (or npm 12+ unreviewed-script reporting is required).
 pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 
+/// Reason string returned on platforms without stable file identities (see [`FsIdentity`]) when a
+/// required dependency or workspace lifecycle script would run: rollback after a failure could not
+/// prove the tree is still this run's, so npm runs the install and keeps it retryable.
+pub const NO_ROLLBACK_IDENTITY_REASON: &str = "no-rollback-identity";
+
+/// Whether this platform records [`FsIdentity`] values, which [`rollback_publication`] requires.
+const ROLLBACK_IDENTITY_SUPPORTED: bool = cfg!(unix);
+
+/// Returns `true` when a failure in `script_plan` would require [`rollback_publication`]: any
+/// required (non-optional) dependency or workspace script. Optional failures are pruned instead.
+fn script_plan_needs_rollback(script_plan: &[PlannedScript]) -> bool {
+    script_plan.iter().any(|script| !script.optional)
+}
+
 /// Reason string returned on npm 11+ when a non-root workspace manifest declares `allowScripts`
 /// (npm ignores it and emits `warnWorkspaceAllowScripts`).
 pub const WORKSPACE_ALLOW_SCRIPTS_REASON: &str = "workspace-allow-scripts";
@@ -803,6 +817,9 @@ pub fn run_fast_path(
             return Ok(emit_fallback(&reason, &timings));
         }
     };
+    if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
+        return Ok(emit_fallback(NO_ROLLBACK_IDENTITY_REASON, &timings));
+    }
 
     let preserve_dots = plan.command == InstallCommand::Install;
     let root_nm_abs = opts.cwd.join("node_modules");
@@ -2057,6 +2074,27 @@ impl Drop for PublishTransaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_plan_needs_rollback_only_for_required_scripts() {
+        let script = |optional: bool| -> PlannedScript {
+            serde_json::from_value(serde_json::json!({
+                "location": "node_modules/dep",
+                "cwdRel": "node_modules/dep",
+                "event": "install",
+                "optional": optional
+            }))
+            .unwrap()
+        };
+        assert!(!script_plan_needs_rollback(&[]));
+        assert!(!script_plan_needs_rollback(&[script(true)]));
+        assert!(script_plan_needs_rollback(&[script(true), script(false)]));
+        assert_eq!(ROLLBACK_IDENTITY_SUPPORTED, cfg!(unix));
+        assert_eq!(
+            fs_identity(Path::new(env!("CARGO_MANIFEST_DIR"))).is_some(),
+            ROLLBACK_IDENTITY_SUPPORTED
+        );
+    }
 
     #[test]
     fn collect_top_nm_roots_matches_node_modules_by_path_component() {
