@@ -1,0 +1,3400 @@
+//! Fast-Path Install eligibility evaluation, npm config loading, and deterministic installation
+//! planning.
+//!
+//! This module acts as a correctness gate: a false `Eligible` verdict would cause a Fast-Path
+//! Install to materialize a `node_modules` tree that differs from npm's own tree. Whenever any
+//! flag, config value, manifest entry, or lockfile feature is unsupported, ambiguous, or
+//! unparseable, evaluation returns [`Eligibility::Ineligible`] with a structured reason so npm
+//! runs normally.
+//!
+//! Mirrored npm 11 rules cite exact file and line ranges in `npm/cli` (`v11.20.0`, commit
+//! `d12b9434dd010b5fb7044c3cc149cdda317813f8`) and `npm/npm-install-checks` (commit
+//! `fcba600c2e4d26ca1722faf9640e5b259a7088cc`).
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    lockfile::{
+        Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
+        matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
+    },
+    store::Integrity,
+};
+
+const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
+
+/// Target runtime platform passed by the caller (`hook.cjs` or CLI flags).
+///
+/// Mirrors `npm-install-checks/lib/current-env.js`: `os` is Node's `process.platform`, `cpu` is
+/// Node's `process.arch`, and `libc` is `"glibc"`, `"musl"`, or `None` (always `None` on
+/// non-Linux platforms).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Platform {
+    pub os: String,
+    pub cpu: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub libc: Option<String>,
+}
+
+impl Platform {
+    /// Creates an explicit [`Platform`] descriptor.
+    pub fn new(
+        os: impl Into<String>,
+        cpu: impl Into<String>,
+        libc: Option<impl Into<String>>,
+    ) -> Self {
+        Self {
+            os: os.into(),
+            cpu: cpu.into(),
+            libc: libc.map(Into::into),
+        }
+    }
+
+    /// Best-effort host platform detection for the `npm-reflink plan` debug subcommand when
+    /// `--os`/`--cpu`/`--libc` are omitted.
+    ///
+    /// On Linux, inspects `/usr/bin/ldd` (mirroring
+    /// `npm-install-checks/lib/current-env.js#L17-L31`) instead of guessing from how the Rust
+    /// binary was compiled (a musl-linked binary can run on a glibc host).
+    pub fn detect_best_effort() -> Self {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        }
+        .to_owned();
+
+        let cpu = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            "x86" => "ia32",
+            "powerpc" => "ppc",
+            "powerpc64" => "ppc64",
+            other => other,
+        }
+        .to_owned();
+
+        let libc = if os == "linux" {
+            detect_linux_libc_from_ldd()
+        } else {
+            None
+        };
+
+        Self { os, cpu, libc }
+    }
+}
+
+/// Mirrors `npm-install-checks/lib/current-env.js#L17-L31` (`getFamilyFromFilesystem`).
+fn detect_linux_libc_from_ldd() -> Option<String> {
+    let content = fs::read_to_string("/usr/bin/ldd").ok()?;
+    if content.contains("musl") {
+        Some("musl".to_owned())
+    } else if content.contains("GNU C Library") {
+        Some("glibc".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Eligible npm install command family.
+///
+/// Mirrors `npm/cli` `lib/utils/cmd-list.js#L81-L146` (`ci` / `clean-install` and `install` / `i` /
+/// `add`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallCommand {
+    Ci,
+    Install,
+}
+
+impl InstallCommand {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ci" | "clean-install" => Some(Self::Ci),
+            "install" | "i" | "add" => Some(Self::Install),
+            _ => None,
+        }
+    }
+}
+
+/// Dependency types supported by npm's `--omit` configuration.
+///
+/// Mirrors `workspaces/config/lib/definitions/definitions.js#L1603-L1627`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmitType {
+    Dev,
+    Optional,
+    Peer,
+}
+
+impl OmitType {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "dev" => Some(Self::Dev),
+            "optional" => Some(Self::Optional),
+            "peer" => Some(Self::Peer),
+            _ => None,
+        }
+    }
+}
+
+/// Dependency types supported by npm's `--include` configuration.
+///
+/// Mirrors `workspaces/config/lib/definitions/definitions.js#L1011-L1027`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncludeType {
+    Prod,
+    Dev,
+    Optional,
+    Peer,
+}
+
+impl IncludeType {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "prod" => Some(Self::Prod),
+            "dev" => Some(Self::Dev),
+            "optional" => Some(Self::Optional),
+            "peer" => Some(Self::Peer),
+            _ => None,
+        }
+    }
+
+    fn as_omit_type(self) -> Option<OmitType> {
+        match self {
+            Self::Prod => None,
+            Self::Dev => Some(OmitType::Dev),
+            Self::Optional => Some(OmitType::Optional),
+            Self::Peer => Some(OmitType::Peer),
+        }
+    }
+}
+
+/// npm `install-strategy` configuration values.
+///
+/// Mirrors `workspaces/config/lib/definitions/definitions.js#L1203-L1223`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallStrategy {
+    Hoisted,
+    Nested,
+    Shallow,
+    Linked,
+}
+
+impl InstallStrategy {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hoisted" => Some(Self::Hoisted),
+            "nested" => Some(Self::Nested),
+            "shallow" => Some(Self::Shallow),
+            "linked" => Some(Self::Linked),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hoisted => "hoisted",
+            Self::Nested => "nested",
+            Self::Shallow => "shallow",
+            Self::Linked => "linked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnlyMode {
+    Prod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlsoMode {
+    Dev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocationMode {
+    Global,
+    User,
+    Project,
+}
+
+/// Precedence layer from which a config key originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    Global,
+    User,
+    Project,
+    Env,
+    Cli,
+}
+
+impl ConfigSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Env => "env",
+            Self::Cli => "cli",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigValue<T> {
+    Valid(T),
+    Invalid { raw: String, reason: String },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ConfigLayer {
+    install_strategy: Option<ConfigValue<InstallStrategy>>,
+    legacy_bundling: Option<ConfigValue<bool>>,
+    global_style: Option<ConfigValue<bool>>,
+    omit: Option<ConfigValue<Vec<OmitType>>>,
+    include: Option<ConfigValue<Vec<IncludeType>>>,
+    production: Option<ConfigValue<Option<bool>>>,
+    only: Option<ConfigValue<Option<OnlyMode>>>,
+    also: Option<ConfigValue<Option<AlsoMode>>>,
+    dev: Option<ConfigValue<bool>>,
+    optional: Option<ConfigValue<Option<bool>>>,
+    os: Option<ConfigValue<Option<String>>>,
+    cpu: Option<ConfigValue<Option<String>>>,
+    libc: Option<ConfigValue<Option<String>>>,
+    ignore_scripts: Option<ConfigValue<bool>>,
+    install_links: Option<ConfigValue<bool>>,
+    legacy_peer_deps: Option<ConfigValue<bool>>,
+    package_lock: Option<ConfigValue<bool>>,
+    shrinkwrap: Option<ConfigValue<bool>>,
+    package_lock_only: Option<ConfigValue<bool>>,
+    dry_run: Option<ConfigValue<bool>>,
+    force: Option<ConfigValue<bool>>,
+    global: Option<ConfigValue<bool>>,
+    location: Option<ConfigValue<LocationMode>>,
+    workspace: Option<ConfigValue<Vec<String>>>,
+    workspaces: Option<ConfigValue<Option<bool>>>,
+    bin_links: Option<ConfigValue<bool>>,
+    engine_strict: Option<ConfigValue<bool>>,
+    strict_allow_scripts: Option<ConfigValue<bool>>,
+    allow_scripts: Option<ConfigValue<Vec<String>>>,
+    registry: Option<String>,
+    scoped_registries: BTreeMap<String, String>,
+    userconfig: Option<String>,
+    globalconfig: Option<String>,
+    read_error: Option<(String, String)>,
+}
+
+/// Loaded npm configuration layers with npm's precedence:
+/// `CLI flags > npm_config_* env > project .npmrc > user .npmrc > global .npmrc > defaults`.
+///
+/// Mirrors `workspaces/config/lib/index.js#L49-L55, L241-L273, L343-L357, L643-L771`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpmConfig {
+    /// Target host runtime platform (`os`, `cpu`, `libc`).
+    pub platform: Platform,
+    node_env_production: bool,
+    global: ConfigLayer,
+    user: ConfigLayer,
+    project: ConfigLayer,
+    env: ConfigLayer,
+}
+
+impl NpmConfig {
+    /// Creates a default [`NpmConfig`] with no `.npmrc` files or `npm_config_*` env overrides.
+    pub fn new(platform: Platform) -> Self {
+        Self {
+            platform,
+            node_env_production: false,
+            global: ConfigLayer::default(),
+            user: ConfigLayer::default(),
+            project: ConfigLayer::default(),
+            env: ConfigLayer::default(),
+        }
+    }
+
+    /// Returns a copy of this configuration with its target [`Platform`] replaced.
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    /// Constructs an [`NpmConfig`] directly from optional in-memory `.npmrc` contents and
+    /// environment variables (useful for unit tests without touching the filesystem).
+    pub fn from_sources(
+        global_rc: Option<&str>,
+        user_rc: Option<&str>,
+        project_rc: Option<&str>,
+        env: &BTreeMap<String, String>,
+        platform: Platform,
+    ) -> Self {
+        let node_env_production = env.get("NODE_ENV").is_some_and(|v| v == "production");
+        let env_layer = parse_env_layer(env);
+        let project = project_rc
+            .map(|raw| parse_npmrc_layer(raw, env))
+            .unwrap_or_default();
+        let user = user_rc
+            .map(|raw| parse_npmrc_layer(raw, env))
+            .unwrap_or_default();
+        let global = global_rc
+            .map(|raw| parse_npmrc_layer(raw, env))
+            .unwrap_or_default();
+
+        Self {
+            platform,
+            node_env_production,
+            global,
+            user,
+            project,
+            env: env_layer,
+        }
+    }
+
+    /// Loads npm configuration from disk (`project .npmrc`, `user .npmrc`, `global .npmrc`) and
+    /// `npm_config_*` environment variables, following npm's file discovery and precedence rules
+    /// (`workspaces/config/lib/index.js#L252-L264, L664-L771`).
+    pub fn load(
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        default_global_rc: Option<&Path>,
+        platform: Platform,
+    ) -> Self {
+        let node_env_production = env.get("NODE_ENV").is_some_and(|v| v == "production");
+        let env_layer = parse_env_layer(env);
+
+        let default_user_path = home.map(|h| h.join(".npmrc"));
+        let env_userconfig = env_layer
+            .userconfig
+            .as_deref()
+            .map(|p| expand_config_path(p, cwd, home));
+
+        let project_path = cwd.join(".npmrc");
+        let initial_user_path = env_userconfig.clone().or_else(|| default_user_path.clone());
+
+        // Mirrors `workspaces/config/lib/index.js#L688`: skip project `.npmrc` when it points to
+        // the exact same file as `userconfig`.
+        let same_as_user = initial_user_path
+            .as_deref()
+            .is_some_and(|u| paths_refer_to_same_location(&project_path, u));
+        let project = if same_as_user {
+            ConfigLayer::default()
+        } else {
+            load_npmrc_file(&project_path, env)
+        };
+
+        // Mirrors `workspaces/config/lib/index.js#L256-L260`: project `.npmrc` can override
+        // `userconfig` when env did not set it.
+        let user_path = env_userconfig
+            .or_else(|| {
+                project
+                    .userconfig
+                    .as_deref()
+                    .map(|p| expand_config_path(p, cwd, home))
+            })
+            .or(default_user_path);
+        let user = user_path
+            .as_deref()
+            .map(|p| load_npmrc_file(p, env))
+            .unwrap_or_default();
+
+        // Mirrors `workspaces/config/lib/index.js#L259-L263`: env, project, or user config can
+        // override `globalconfig`.
+        let global_path = env_layer
+            .globalconfig
+            .as_deref()
+            .or(project.globalconfig.as_deref())
+            .or(user.globalconfig.as_deref())
+            .map(|p| expand_config_path(p, cwd, home))
+            .or_else(|| default_global_rc.map(Path::to_path_buf));
+        let global = global_path
+            .as_deref()
+            .map(|p| load_npmrc_file(p, env))
+            .unwrap_or_default();
+
+        Self {
+            platform,
+            node_env_production,
+            global,
+            user,
+            project,
+            env: env_layer,
+        }
+    }
+}
+
+fn load_npmrc_file(path: &Path, env: &BTreeMap<String, String>) -> ConfigLayer {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_npmrc_layer(&raw, env),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => ConfigLayer::default(),
+        Err(err) => ConfigLayer {
+            read_error: Some((path.display().to_string(), err.to_string())),
+            ..ConfigLayer::default()
+        },
+    }
+}
+
+fn expand_config_path(raw: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home_dir) = home
+    {
+        return home_dir.join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Fast-Path Install eligibility decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+pub enum Eligibility {
+    /// The install is eligible for Fast-Path materialization using the attached [`Plan`].
+    Eligible(Plan),
+    /// The install must fall back to vanilla npm for the stated reason.
+    Ineligible(IneligibleReason),
+}
+
+impl Eligibility {
+    /// Returns `true` when this decision is [`Eligibility::Eligible`].
+    pub fn is_eligible(&self) -> bool {
+        matches!(self, Self::Eligible(_))
+    }
+
+    /// Evaluates whether an npm install invocation is eligible for Fast-Path materialization.
+    ///
+    /// Uses `config.platform` as the target runtime platform.
+    pub fn evaluate(
+        command: &str,
+        argv: &[&str],
+        config: &NpmConfig,
+        lockfile: &Lockfile<'_>,
+        manifests: &ProjectManifests<'_>,
+    ) -> Self {
+        Self::evaluate_for_platform(command, argv, config, &config.platform, lockfile, manifests)
+    }
+
+    /// Evaluates eligibility against an explicit runtime [`Platform`].
+    pub fn evaluate_for_platform(
+        command: &str,
+        argv: &[&str],
+        config: &NpmConfig,
+        platform: &Platform,
+        lockfile: &Lockfile<'_>,
+        manifests: &ProjectManifests<'_>,
+    ) -> Self {
+        match evaluate_inner(command, argv, config, platform, lockfile, manifests) {
+            Ok(plan) => Self::Eligible(plan),
+            Err(reason) => Self::Ineligible(reason),
+        }
+    }
+}
+
+/// Deterministic Fast-Path Install execution plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// Resolved install command family (`ci` or `install`).
+    pub command: InstallCommand,
+    /// Lockfile format version (`2` or `3`).
+    pub lockfile_version: u32,
+    /// Effective `ignore-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
+    pub ignore_scripts: bool,
+    /// Effective omitted dependency classes after merging `omit`, `include`, `production`, etc.
+    pub omit: BTreeSet<OmitType>,
+    /// Target runtime platform used for evaluation.
+    pub platform: Platform,
+    /// Every node to materialize or symlink, deterministically ordered by `(depth, path)` so
+    /// parent packages always precede nested `node_modules`.
+    pub nodes: Vec<PlannedNode>,
+}
+
+/// A single package directory or workspace symlink to place during Fast-Path Install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedNode {
+    /// Lockfile key (POSIX relative path from project root, e.g. `node_modules/lodash` or
+    /// `packages/pkg-b/node_modules/left-pad`).
+    pub path: String,
+    /// Package name (from lockfile `name` or derived from `path`).
+    pub name: String,
+    /// Package version when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Package Store reference or workspace symlink target.
+    #[serde(flatten)]
+    pub kind: PlannedNodeKind,
+    /// Whether this node requires a mutable copy (mirrors `hasInstallScript`).
+    pub mutable: bool,
+    /// Normalized executable bin entries (`bin_name -> relative_target_path`), sorted
+    /// deterministically.
+    pub bins: BTreeMap<String, String>,
+}
+
+/// Distinguishes content-addressed Package Store nodes from workspace symlinks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlannedNodeKind {
+    Package {
+        /// Canonical SHA-512 SRI digest validated via [`Integrity::parse`].
+        integrity: String,
+        /// Registry tarball URL from `package-lock.json`.
+        resolved: String,
+    },
+    Link {
+        /// Workspace directory path relative to the project root (POSIX path).
+        link_target: String,
+    },
+}
+
+/// Structured reason why an install is ineligible for Fast-Path materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum IneligibleReason {
+    MissingCommand,
+    UnsupportedCommand {
+        command: String,
+    },
+    PositionalArguments {
+        args: Vec<String>,
+    },
+    UnsupportedFlag {
+        flag: String,
+    },
+    InvalidFlagValue {
+        flag: String,
+        value: String,
+        detail: String,
+    },
+    ConfigReadError {
+        path: String,
+        detail: String,
+    },
+    InvalidConfig {
+        key: String,
+        value: String,
+        source: String,
+        detail: String,
+    },
+    UnsupportedInstallStrategy {
+        strategy: String,
+    },
+    UnsupportedConfigOption {
+        key: String,
+        value: String,
+        detail: String,
+    },
+    MissingLockfile {
+        path: String,
+    },
+    InvalidLockfile {
+        detail: String,
+    },
+    InvalidManifest {
+        detail: String,
+    },
+    UnsupportedLockfileVersion {
+        version: Option<u32>,
+    },
+    MissingPackagesMap,
+    MissingRootEntry,
+    InvalidLocation {
+        path: String,
+        detail: String,
+    },
+    ManifestOutOfSync {
+        path: String,
+        detail: String,
+    },
+    WorkspaceOutOfSync {
+        detail: String,
+    },
+    BundledDependency {
+        path: String,
+    },
+    NestedShrinkwrap {
+        path: String,
+    },
+    ExtraneousPackage {
+        path: String,
+    },
+    NonWorkspaceLink {
+        path: String,
+        target: String,
+    },
+    MissingLinkTarget {
+        path: String,
+        target: String,
+    },
+    IncompatiblePlatform {
+        path: String,
+        detail: String,
+    },
+    NonRegistryResolved {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved: Option<String>,
+        detail: String,
+    },
+    MissingIntegrity {
+        path: String,
+    },
+    UnsupportedIntegrity {
+        path: String,
+        integrity: String,
+        detail: String,
+    },
+}
+
+impl fmt::Display for IneligibleReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCommand => f.write_str("no npm command provided"),
+            Self::UnsupportedCommand { command } => {
+                write!(f, "unsupported npm command `{command}`")
+            }
+            Self::PositionalArguments { args } => {
+                write!(f, "positional package arguments are not eligible: {args:?}")
+            }
+            Self::UnsupportedFlag { flag } => write!(f, "unsupported CLI flag `{flag}`"),
+            Self::InvalidFlagValue {
+                flag,
+                value,
+                detail,
+            } => write!(f, "invalid value `{value}` for flag `{flag}`: {detail}"),
+            Self::ConfigReadError { path, detail } => {
+                write!(f, "failed to read npm config `{path}`: {detail}")
+            }
+            Self::InvalidConfig {
+                key,
+                value,
+                source,
+                detail,
+            } => write!(
+                f,
+                "invalid npm config `{key}={value}` from {source}: {detail}"
+            ),
+            Self::UnsupportedInstallStrategy { strategy } => {
+                write!(
+                    f,
+                    "unsupported install-strategy `{strategy}` (only `hoisted` is eligible)"
+                )
+            }
+            Self::UnsupportedConfigOption { key, value, detail } => {
+                write!(f, "unsupported config `{key}={value}`: {detail}")
+            }
+            Self::MissingLockfile { path } => write!(f, "missing lockfile at `{path}`"),
+            Self::InvalidLockfile { detail } => write!(f, "invalid lockfile: {detail}"),
+            Self::InvalidManifest { detail } => write!(f, "invalid manifest: {detail}"),
+            Self::UnsupportedLockfileVersion { version } => {
+                write!(f, "unsupported lockfileVersion `{version:?}`")
+            }
+            Self::MissingPackagesMap => f.write_str("lockfile is missing `packages` map"),
+            Self::MissingRootEntry => f.write_str("lockfile `packages` map is missing root `\"\"`"),
+            Self::InvalidLocation { path, detail } => {
+                write!(f, "invalid lockfile path `{path}`: {detail}")
+            }
+            Self::ManifestOutOfSync { path, detail } => {
+                write!(
+                    f,
+                    "manifest `{path}` is out of sync with lockfile: {detail}"
+                )
+            }
+            Self::WorkspaceOutOfSync { detail } => {
+                write!(f, "workspaces are out of sync with lockfile: {detail}")
+            }
+            Self::BundledDependency { path } => {
+                write!(f, "bundled dependency at `{path}` is not eligible in v1")
+            }
+            Self::NestedShrinkwrap { path } => {
+                write!(f, "nested shrinkwrap at `{path}` is not eligible in v1")
+            }
+            Self::ExtraneousPackage { path } => {
+                write!(f, "extraneous lockfile entry at `{path}`")
+            }
+            Self::NonWorkspaceLink { path, target } => {
+                write!(
+                    f,
+                    "non-workspace link `{path}` -> `{target}` is not eligible in v1"
+                )
+            }
+            Self::MissingLinkTarget { path, target } => {
+                write!(
+                    f,
+                    "link `{path}` points to missing lockfile target `{target}`"
+                )
+            }
+            Self::IncompatiblePlatform { path, detail } => {
+                write!(
+                    f,
+                    "required package `{path}` is incompatible with platform: {detail}"
+                )
+            }
+            Self::NonRegistryResolved {
+                path,
+                resolved,
+                detail,
+            } => write!(
+                f,
+                "non-registry resolved `{resolved:?}` for `{path}`: {detail}"
+            ),
+            Self::MissingIntegrity { path } => {
+                write!(f, "missing integrity for `{path}`")
+            }
+            Self::UnsupportedIntegrity {
+                path,
+                integrity,
+                detail,
+            } => write!(
+                f,
+                "unsupported integrity `{integrity}` for `{path}`: {detail}"
+            ),
+        }
+    }
+}
+
+/// Evaluates Fast-Path Install eligibility for a project directory on disk.
+///
+/// Loads `npm-shrinkwrap.json` (preferred over `package-lock.json`, mirroring
+/// `workspaces/arborist/lib/shrinkwrap.js#L469-L473`), `package.json` and workspace manifests,
+/// and npm config files, then splits `raw_npm_argv` into `(command, argv)` and calls
+/// [`Eligibility::evaluate`].
+pub fn evaluate_dir(
+    cwd: &Path,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    default_global_rc: Option<&Path>,
+) -> Eligibility {
+    let (command, argv) = match split_npm_argv(raw_npm_argv) {
+        Ok(parts) => parts,
+        Err(reason) => return Eligibility::Ineligible(reason),
+    };
+
+    let config = NpmConfig::load(cwd, env, home, default_global_rc, platform);
+
+    // Mirrors `workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`:
+    // `npm-shrinkwrap.json` takes priority over `package-lock.json` if present.
+    let shrinkwrap_path = cwd.join("npm-shrinkwrap.json");
+    let lock_path = if shrinkwrap_path.is_file() {
+        shrinkwrap_path
+    } else {
+        cwd.join("package-lock.json")
+    };
+
+    let lock_raw = match fs::read_to_string(&lock_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Eligibility::Ineligible(IneligibleReason::MissingLockfile {
+                path: lock_path.display().to_string(),
+            });
+        }
+        Err(err) => {
+            return Eligibility::Ineligible(IneligibleReason::InvalidLockfile {
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return Eligibility::Ineligible(IneligibleReason::InvalidLockfile {
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    let manifests = match ProjectManifests::load_from_dir(cwd) {
+        Ok(m) => m,
+        Err(err) => {
+            return Eligibility::Ineligible(IneligibleReason::InvalidManifest {
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests)
+}
+
+/// Splits raw npm CLI arguments (e.g. `["--offline", "ci", "--no-audit"]`) into
+/// `(command, remaining_argv)`.
+///
+/// Handles flags placed before the subcommand as npm's `nopt` CLI parser does. Any non-allowlisted
+/// flag encountered before the command is rejected immediately so it cannot be mistaken for a
+/// subcommand.
+pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), IneligibleReason> {
+    let mut command: Option<String> = None;
+    let mut rest: Vec<String> = Vec::with_capacity(raw_argv.len());
+    let mut idx = 0usize;
+
+    while idx < raw_argv.len() {
+        let arg = &raw_argv[idx];
+        if command.is_some() {
+            rest.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            return Err(IneligibleReason::MissingCommand);
+        }
+
+        if arg.starts_with('-') {
+            // Check whether this pre-command flag takes a separate next argument.
+            if matches!(arg.as_str(), "--loglevel" | "--omit" | "--include") {
+                rest.push(arg.clone());
+                if let Some(val) = raw_argv.get(idx + 1) {
+                    rest.push(val.clone());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                // Unknown or boolean pre-command flag: keep it in `rest` so CLI flag validation
+                // checks it against the allowlist (and rejects unsupported flags with the right
+                // reason instead of swallowing the command).
+                if !is_known_pre_command_bool_or_eq_flag(arg) {
+                    return Err(IneligibleReason::UnsupportedFlag { flag: arg.clone() });
+                }
+                rest.push(arg.clone());
+                idx += 1;
+            }
+        } else {
+            command = Some(arg.clone());
+            idx += 1;
+        }
+    }
+
+    let Some(cmd) = command else {
+        return Err(IneligibleReason::MissingCommand);
+    };
+
+    Ok((cmd, rest))
+}
+
+fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(k, _)| k);
+    matches!(
+        name,
+        "--ignore-scripts"
+            | "--no-ignore-scripts"
+            | "--no-audit"
+            | "--audit"
+            | "--no-fund"
+            | "--fund"
+            | "--prefer-offline"
+            | "--no-prefer-offline"
+            | "--offline"
+            | "--no-offline"
+            | "--loglevel"
+            | "--silent"
+            | "-s"
+            | "--quiet"
+            | "-q"
+            | "--omit"
+            | "--include"
+            | "--production"
+            | "--no-production"
+            | "--no-save"
+            | "--save"
+            | "--no-progress"
+            | "--progress"
+            | "--foreground-scripts"
+            | "--no-foreground-scripts"
+    )
+}
+
+fn evaluate_inner(
+    command: &str,
+    argv: &[&str],
+    config: &NpmConfig,
+    platform: &Platform,
+    lockfile: &Lockfile<'_>,
+    manifests: &ProjectManifests<'_>,
+) -> Result<Plan, IneligibleReason> {
+    // 1. Eligible command check (`lib/utils/cmd-list.js#L81-L146`).
+    let cmd =
+        InstallCommand::parse(command).ok_or_else(|| IneligibleReason::UnsupportedCommand {
+            command: command.to_owned(),
+        })?;
+
+    // 2. CLI flag allowlist and positional argument check.
+    let cli_layer = parse_cli_flags(argv)?;
+
+    // 3. Flatten and validate effective npm config across all precedence layers.
+    let effective = flatten_config(config, &cli_layer, cmd)?;
+
+    // 4. Lockfile version and basic structure (`workspaces/arborist/lib/shrinkwrap.js#L510-L550`).
+    let lockfile_version = match lockfile.lockfile_version {
+        Some(v @ (2 | 3)) => v,
+        other => return Err(IneligibleReason::UnsupportedLockfileVersion { version: other }),
+    };
+
+    let packages = lockfile
+        .packages
+        .as_ref()
+        .ok_or(IneligibleReason::MissingPackagesMap)?;
+    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
+
+    // 5. Path containment check for all lockfile keys and link targets
+    // (`workspaces/arborist/lib/arborist/load-virtual.js#L174-L197`).
+    for (loc, entry) in packages {
+        if !loc.is_empty() {
+            validate_contained_relpath(loc.as_ref(), loc.as_ref())?;
+        }
+        if entry.link {
+            let target =
+                entry
+                    .resolved
+                    .as_deref()
+                    .ok_or_else(|| IneligibleReason::MissingLinkTarget {
+                        path: loc.to_string(),
+                        target: String::new(),
+                    })?;
+            validate_contained_relpath(target, loc.as_ref())?;
+        }
+    }
+
+    // 6. Manifest and workspace sync check
+    // (`workspaces/arborist/lib/arborist/load-virtual.js#L113-L171, L202-L231`,
+    // `workspaces/arborist/lib/node.js#L884-L947`, `lib/utils/validate-lockfile.js#L7-L27`).
+    let workspace_paths = check_manifests_in_sync(packages, root_lock, manifests)?;
+
+    // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
+    let graph = build_lockfile_graph(packages, &workspace_paths);
+
+    // 8. Platform filtering for optional packages and optionalSet propagation
+    // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L192-L229`,
+    // `workspaces/arborist/lib/optional-set.js#L12-L30`,
+    // `workspaces/arborist/lib/gather-dep-set.js#L10-L41`).
+    let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
+    let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
+    let opt_libc = match effective.libc.as_deref() {
+        Some(l) => Some(l),
+        None if opt_os == "linux" => platform.libc.as_deref(),
+        None => None,
+    };
+
+    let host_libc = if platform.os == "linux" {
+        platform.libc.as_deref()
+    } else {
+        None
+    };
+
+    let mut inert: BTreeSet<&str> = BTreeSet::new();
+    for (loc, entry) in packages {
+        if loc.is_empty() || entry.link || workspace_paths.contains(loc.as_ref()) {
+            continue;
+        }
+        if entry.optional
+            && !inert.contains(loc.as_ref())
+            && !check_platform_entry(entry, opt_os, opt_cpu, opt_libc)
+        {
+            let set = compute_optional_set(loc.as_ref(), &graph, &inert, &workspace_paths);
+            inert.extend(set);
+        }
+    }
+
+    // 9. Validate every materialized entry and assemble the deterministic Plan.
+    let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if loc_str.is_empty() || workspace_paths.contains(loc_str) {
+            continue;
+        }
+
+        if entry.extraneous {
+            return Err(IneligibleReason::ExtraneousPackage {
+                path: loc_str.to_owned(),
+            });
+        }
+
+        if inert.contains(loc_str) {
+            continue;
+        }
+
+        // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
+        if should_omit(entry, &effective.omit) {
+            continue;
+        }
+
+        if entry.link {
+            let target_raw =
+                entry
+                    .resolved
+                    .as_deref()
+                    .ok_or_else(|| IneligibleReason::MissingLinkTarget {
+                        path: loc_str.to_owned(),
+                        target: String::new(),
+                    })?;
+            let target = normalize_relpath(target_raw);
+
+            let Some(target_entry) = packages.get(target.as_str()) else {
+                return Err(IneligibleReason::MissingLinkTarget {
+                    path: loc_str.to_owned(),
+                    target,
+                });
+            };
+
+            if !workspace_paths.contains(target.as_str()) {
+                return Err(IneligibleReason::NonWorkspaceLink {
+                    path: loc_str.to_owned(),
+                    target,
+                });
+            }
+
+            let derived_name = name_from_folder(loc_str).unwrap_or_default();
+            let ws_name = target_entry
+                .name
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| name_from_folder(&target))
+                .unwrap_or_else(|| derived_name.clone());
+
+            let bins = manifests
+                .workspaces
+                .get(&target)
+                .and_then(|m| {
+                    m.bin
+                        .as_ref()
+                        .map(|b| crate::lockfile::normalize_bin_field(b, Some(&ws_name)))
+                })
+                .unwrap_or_else(|| target_entry.normalized_bins(Some(&ws_name)));
+
+            nodes.push(PlannedNode {
+                path: loc_str.to_owned(),
+                name: derived_name,
+                version: target_entry.version.as_deref().map(str::to_owned),
+                kind: PlannedNodeKind::Link {
+                    link_target: target,
+                },
+                mutable: false,
+                bins,
+            });
+            continue;
+        }
+
+        // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory.
+        if !is_inside_node_modules(loc_str) {
+            return Err(IneligibleReason::InvalidLocation {
+                path: loc_str.to_owned(),
+                detail: "non-workspace package entry is outside `node_modules`".to_owned(),
+            });
+        }
+
+        // Bundled deps and nested shrinkwraps require tarball inspection during reify
+        // (`workspaces/arborist/lib/arborist/reify.js#L657-L685, L1046-L1142`).
+        if entry.in_bundle || entry.has_bundle_dependencies() {
+            return Err(IneligibleReason::BundledDependency {
+                path: loc_str.to_owned(),
+            });
+        }
+        if entry.has_shrinkwrap {
+            return Err(IneligibleReason::NestedShrinkwrap {
+                path: loc_str.to_owned(),
+            });
+        }
+
+        // Required (non-optional) platform check against host platform
+        // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L197, L213`).
+        if !entry.optional && !check_platform_entry(entry, &platform.os, &platform.cpu, host_libc) {
+            return Err(IneligibleReason::IncompatiblePlatform {
+                path: loc_str.to_owned(),
+                detail: format!(
+                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
+                    platform.os, platform.cpu, host_libc, entry.os, entry.cpu, entry.libc
+                ),
+            });
+        }
+
+        let folder_name = name_from_folder(loc_str).unwrap_or_default();
+        let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
+
+        // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
+        let resolved =
+            entry
+                .resolved
+                .as_deref()
+                .ok_or_else(|| IneligibleReason::NonRegistryResolved {
+                    path: loc_str.to_owned(),
+                    resolved: None,
+                    detail: "missing `resolved` URL".to_owned(),
+                })?;
+        validate_registry_resolved(
+            loc_str,
+            pkg_name,
+            resolved,
+            &effective,
+            graph.incoming_specs.get(loc_str),
+        )?;
+
+        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`).
+        let raw_integrity = entry
+            .integrity
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| IneligibleReason::MissingIntegrity {
+                path: loc_str.to_owned(),
+            })?;
+        let parsed_integrity = Integrity::parse(raw_integrity).map_err(|err| {
+            IneligibleReason::UnsupportedIntegrity {
+                path: loc_str.to_owned(),
+                integrity: raw_integrity.to_owned(),
+                detail: err.to_string(),
+            }
+        })?;
+
+        let bins = entry.normalized_bins(Some(&folder_name));
+
+        nodes.push(PlannedNode {
+            path: loc_str.to_owned(),
+            name: folder_name,
+            version: entry.version.as_deref().map(str::to_owned),
+            kind: PlannedNodeKind::Package {
+                integrity: parsed_integrity.to_sri(),
+                resolved: resolved.to_owned(),
+            },
+            mutable: entry.has_install_script,
+            bins,
+        });
+    }
+
+    // Deterministic parent-before-child ordering (depth first, then lexicographical path).
+    nodes.sort_by(|a, b| {
+        node_modules_depth(&a.path)
+            .cmp(&node_modules_depth(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok(Plan {
+        command: cmd,
+        lockfile_version,
+        ignore_scripts: effective.ignore_scripts,
+        omit: effective.omit,
+        platform: platform.clone(),
+        nodes,
+    })
+}
+
+// ============================================================================
+// CLI Flag Parsing (Safe Allowlist)
+// ============================================================================
+
+const VALID_LOGLEVELS: &[&str] = &[
+    "silent", "error", "warn", "notice", "http", "info", "verbose", "silly",
+];
+
+fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
+    let mut layer = ConfigLayer::default();
+    let mut omit_vals: Vec<OmitType> = Vec::new();
+    let mut include_vals: Vec<IncludeType> = Vec::new();
+    let mut saw_omit = false;
+    let mut saw_include = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut end_of_opts = false;
+
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let arg = argv[idx];
+        idx += 1;
+
+        if end_of_opts {
+            positionals.push(arg.to_owned());
+            continue;
+        }
+
+        if arg == "--" {
+            end_of_opts = true;
+            continue;
+        }
+
+        if !arg.starts_with('-') || arg == "-" {
+            positionals.push(arg.to_owned());
+            continue;
+        }
+
+        // Exact short flags allowed by the safe allowlist (`definitions/index.js#L44-L47`).
+        match arg {
+            "-s" | "--silent" | "-q" | "--quiet" => continue,
+            _ => {}
+        }
+
+        let (flag, eq_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+
+        match flag {
+            "--ignore-scripts" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                layer.ignore_scripts = Some(ConfigValue::Valid(val));
+            }
+            "--no-ignore-scripts" => {
+                reject_eq_val(flag, eq_val)?;
+                layer.ignore_scripts = Some(ConfigValue::Valid(false));
+            }
+            "--no-audit" => {
+                reject_eq_val(flag, eq_val)?;
+            }
+            "--audit" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                if val {
+                    return Err(IneligibleReason::UnsupportedFlag {
+                        flag: arg.to_owned(),
+                    });
+                }
+            }
+            "--no-fund" => {
+                reject_eq_val(flag, eq_val)?;
+            }
+            "--fund" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                if val {
+                    return Err(IneligibleReason::UnsupportedFlag {
+                        flag: arg.to_owned(),
+                    });
+                }
+            }
+            "--no-save" => {
+                reject_eq_val(flag, eq_val)?;
+            }
+            "--save" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                if val {
+                    return Err(IneligibleReason::UnsupportedFlag {
+                        flag: arg.to_owned(),
+                    });
+                }
+            }
+            "--no-progress" => {
+                reject_eq_val(flag, eq_val)?;
+            }
+            "--progress" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                if val {
+                    return Err(IneligibleReason::UnsupportedFlag {
+                        flag: arg.to_owned(),
+                    });
+                }
+            }
+            "--prefer-offline" | "--offline" | "--foreground-scripts" => {
+                let _ = parse_cli_bool(flag, eq_val, true)?;
+            }
+            "--no-prefer-offline" | "--no-offline" | "--no-foreground-scripts" => {
+                reject_eq_val(flag, eq_val)?;
+            }
+            "--production" => {
+                let val = parse_cli_bool(flag, eq_val, true)?;
+                layer.production = Some(ConfigValue::Valid(Some(val)));
+            }
+            "--no-production" => {
+                reject_eq_val(flag, eq_val)?;
+                layer.production = Some(ConfigValue::Valid(Some(false)));
+            }
+            "--loglevel" => {
+                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
+                if !VALID_LOGLEVELS.contains(&val) {
+                    return Err(IneligibleReason::InvalidFlagValue {
+                        flag: flag.to_owned(),
+                        value: val.to_owned(),
+                        detail: format!("expected one of: {}", VALID_LOGLEVELS.join(", ")),
+                    });
+                }
+            }
+            "--omit" => {
+                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
+                let parsed =
+                    OmitType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
+                        flag: flag.to_owned(),
+                        value: val.to_owned(),
+                        detail: "expected one of: dev, optional, peer".to_owned(),
+                    })?;
+                saw_omit = true;
+                omit_vals.push(parsed);
+            }
+            "--include" => {
+                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
+                let parsed =
+                    IncludeType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
+                        flag: flag.to_owned(),
+                        value: val.to_owned(),
+                        detail: "expected one of: prod, dev, optional, peer".to_owned(),
+                    })?;
+                saw_include = true;
+                include_vals.push(parsed);
+            }
+            _ => {
+                return Err(IneligibleReason::UnsupportedFlag {
+                    flag: arg.to_owned(),
+                });
+            }
+        }
+    }
+
+    if !positionals.is_empty() {
+        return Err(IneligibleReason::PositionalArguments { args: positionals });
+    }
+
+    if saw_omit {
+        layer.omit = Some(ConfigValue::Valid(omit_vals));
+    }
+    if saw_include {
+        layer.include = Some(ConfigValue::Valid(include_vals));
+    }
+
+    Ok(layer)
+}
+
+fn parse_cli_bool(
+    flag: &str,
+    eq_val: Option<&str>,
+    bare_default: bool,
+) -> Result<bool, IneligibleReason> {
+    match eq_val {
+        None | Some("") => Ok(bare_default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(IneligibleReason::InvalidFlagValue {
+            flag: flag.to_owned(),
+            value: other.to_owned(),
+            detail: "expected `true` or `false`".to_owned(),
+        }),
+    }
+}
+
+fn reject_eq_val(flag: &str, eq_val: Option<&str>) -> Result<(), IneligibleReason> {
+    if let Some(val) = eq_val {
+        return Err(IneligibleReason::InvalidFlagValue {
+            flag: flag.to_owned(),
+            value: val.to_owned(),
+            detail: "negated flag does not accept a value".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn take_cli_value<'a>(
+    flag: &str,
+    eq_val: Option<&'a str>,
+    argv: &[&'a str],
+    idx: &mut usize,
+) -> Result<&'a str, IneligibleReason> {
+    if let Some(val) = eq_val {
+        if val.is_empty() {
+            return Err(IneligibleReason::InvalidFlagValue {
+                flag: flag.to_owned(),
+                value: String::new(),
+                detail: "flag requires a non-empty value".to_owned(),
+            });
+        }
+        return Ok(val);
+    }
+    let Some(&next) = argv.get(*idx) else {
+        return Err(IneligibleReason::InvalidFlagValue {
+            flag: flag.to_owned(),
+            value: String::new(),
+            detail: "missing flag value".to_owned(),
+        });
+    };
+    *idx += 1;
+    Ok(next)
+}
+
+// ============================================================================
+// Effective Config Flattening
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct EffectiveConfig {
+    omit: BTreeSet<OmitType>,
+    os: Option<String>,
+    cpu: Option<String>,
+    libc: Option<String>,
+    ignore_scripts: bool,
+    registry: String,
+    scoped_registries: BTreeMap<String, String>,
+}
+
+/// Flattens npm configuration layers in precedence order (`default < global < user < project <
+/// env < cli`) and rejects any unsupported or invalid tree-affecting settings.
+///
+/// Mirrors `workspaces/config/lib/index.js#L216-L219` and
+/// `workspaces/config/lib/definitions/definitions.js`.
+fn flatten_config(
+    config: &NpmConfig,
+    cli: &ConfigLayer,
+    cmd: InstallCommand,
+) -> Result<EffectiveConfig, IneligibleReason> {
+    let layers: [(ConfigSource, &ConfigLayer); 5] = [
+        (ConfigSource::Global, &config.global),
+        (ConfigSource::User, &config.user),
+        (ConfigSource::Project, &config.project),
+        (ConfigSource::Env, &config.env),
+        (ConfigSource::Cli, cli),
+    ];
+
+    for (_, layer) in &layers {
+        if let Some((path, detail)) = &layer.read_error {
+            return Err(IneligibleReason::ConfigReadError {
+                path: path.clone(),
+                detail: detail.clone(),
+            });
+        }
+    }
+
+    // 1. Install strategy (`definitions.js#L947-L964, L1203-L1223, L1260-L1279`).
+    // Checked first so projects like Gutenberg (`install-strategy = "linked"`) report the primary
+    // strategy mismatch rather than secondary flags like `engine-strict`.
+    let mut install_strategy = InstallStrategy::Hoisted;
+    for (source, layer) in &layers {
+        if let Some(val) = &layer.install_strategy {
+            install_strategy = unwrap_config_value("install-strategy", *source, val)?;
+        }
+        if let Some(val) = &layer.legacy_bundling
+            && unwrap_config_value("legacy-bundling", *source, val)?
+        {
+            install_strategy = InstallStrategy::Nested;
+        }
+        if let Some(val) = &layer.global_style
+            && unwrap_config_value("global-style", *source, val)?
+        {
+            install_strategy = InstallStrategy::Shallow;
+        }
+    }
+    if install_strategy != InstallStrategy::Hoisted {
+        return Err(IneligibleReason::UnsupportedInstallStrategy {
+            strategy: install_strategy.as_str().to_owned(),
+        });
+    }
+
+    // 2. Global / dry-run / package-lock-only / force / install-links / legacy-peer-deps /
+    //    workspace filters / bin-links / engine-strict.
+    let global = resolve_bool(&layers, "global", |l| l.global.as_ref(), false)?;
+    let location = resolve_value(
+        &layers,
+        "location",
+        |l| l.location.as_ref(),
+        LocationMode::User,
+    )?;
+    if global || location == LocationMode::Global {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: if global { "global" } else { "location" }.to_owned(),
+            value: if global { "true" } else { "global" }.to_owned(),
+            detail: "global installs are not eligible for Fast-Path".to_owned(),
+        });
+    }
+
+    if resolve_bool(&layers, "dry-run", |l| l.dry_run.as_ref(), false)? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "dry-run".to_owned(),
+            value: "true".to_owned(),
+            detail: "dry-run installs are not eligible for Fast-Path".to_owned(),
+        });
+    }
+
+    if resolve_bool(
+        &layers,
+        "package-lock-only",
+        |l| l.package_lock_only.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "package-lock-only".to_owned(),
+            value: "true".to_owned(),
+            detail: "package-lock-only installs are not eligible for Fast-Path".to_owned(),
+        });
+    }
+
+    if resolve_bool(&layers, "force", |l| l.force.as_ref(), false)? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "force".to_owned(),
+            value: "true".to_owned(),
+            detail: "`force` alters engine/platform and conflict checks".to_owned(),
+        });
+    }
+
+    if resolve_bool(
+        &layers,
+        "install-links",
+        |l| l.install_links.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "install-links".to_owned(),
+            value: "true".to_owned(),
+            detail: "`install-links` packs local directory dependencies instead of linking"
+                .to_owned(),
+        });
+    }
+
+    if resolve_bool(
+        &layers,
+        "legacy-peer-deps",
+        |l| l.legacy_peer_deps.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "legacy-peer-deps".to_owned(),
+            value: "true".to_owned(),
+            detail: "`legacy-peer-deps` alters peer dependency resolution".to_owned(),
+        });
+    }
+
+    let workspace_filter =
+        resolve_value(&layers, "workspace", |l| l.workspace.as_ref(), Vec::new())?;
+    if !workspace_filter.is_empty() {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "workspace".to_owned(),
+            value: workspace_filter.join(","),
+            detail: "workspace-filtered installs are not eligible for Fast-Path".to_owned(),
+        });
+    }
+
+    let workspaces_opt = resolve_value(&layers, "workspaces", |l| l.workspaces.as_ref(), None)?;
+    if workspaces_opt == Some(false) {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "workspaces".to_owned(),
+            value: "false".to_owned(),
+            detail: "`workspaces=false` alters workspace tree filtering".to_owned(),
+        });
+    }
+
+    if !resolve_bool(&layers, "bin-links", |l| l.bin_links.as_ref(), true)? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "bin-links".to_owned(),
+            value: "false".to_owned(),
+            detail: "`bin-links=false` disables executable linking".to_owned(),
+        });
+    }
+
+    if resolve_bool(
+        &layers,
+        "engine-strict",
+        |l| l.engine_strict.as_ref(),
+        false,
+    )? {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "engine-strict".to_owned(),
+            value: "true".to_owned(),
+            detail: "`engine-strict` requires semver engine enforcement against active Node/npm"
+                .to_owned(),
+        });
+    }
+
+    // `package-lock` / deprecated `shrinkwrap` (`definitions.js#L1715-L1729, L2327-L2340`).
+    // `npm ci` forces `packageLock: true` (`lib/commands/ci.js#L54`), whereas `npm install`
+    // skips `package-lock.json` when `package-lock=false` (`build-ideal-tree.js#L316`).
+    let mut package_lock = true;
+    for (source, layer) in &layers {
+        if let Some(val) = &layer.package_lock {
+            package_lock = unwrap_config_value("package-lock", *source, val)?;
+        }
+        if let Some(val) = &layer.shrinkwrap {
+            package_lock = unwrap_config_value("shrinkwrap", *source, val)?;
+        }
+    }
+    if !package_lock && cmd == InstallCommand::Install {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "package-lock".to_owned(),
+            value: "false".to_owned(),
+            detail: "`npm install` ignores `package-lock.json` when `package-lock=false`"
+                .to_owned(),
+        });
+    }
+
+    let ignore_scripts = resolve_bool(
+        &layers,
+        "ignore-scripts",
+        |l| l.ignore_scripts.as_ref(),
+        false,
+    )?;
+
+    let strict_allow_scripts = resolve_bool(
+        &layers,
+        "strict-allow-scripts",
+        |l| l.strict_allow_scripts.as_ref(),
+        false,
+    )?;
+    if strict_allow_scripts && !ignore_scripts {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "strict-allow-scripts".to_owned(),
+            value: "true".to_owned(),
+            detail: "`strict-allow-scripts` requires npm's allowScripts preflight".to_owned(),
+        });
+    }
+
+    let allow_scripts = resolve_value(
+        &layers,
+        "allow-scripts",
+        |l| l.allow_scripts.as_ref(),
+        Vec::new(),
+    )?;
+    if !allow_scripts.is_empty() && !ignore_scripts {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-scripts".to_owned(),
+            value: allow_scripts.join(","),
+            detail: "`allow-scripts` config requires npm script policy handling".to_owned(),
+        });
+    }
+
+    // 3. Omit / include / production / only / also / dev / optional
+    // (`definitions.js#L23-L56`, `buildOmitList`).
+    let default_omit = if config.node_env_production {
+        vec![OmitType::Dev]
+    } else {
+        Vec::new()
+    };
+    let mut omit_list = resolve_value(&layers, "omit", |l| l.omit.as_ref(), default_omit)?;
+    let mut include_list = resolve_value(&layers, "include", |l| l.include.as_ref(), Vec::new())?;
+    let production = resolve_value(&layers, "production", |l| l.production.as_ref(), None)?;
+    let only = resolve_value(&layers, "only", |l| l.only.as_ref(), None)?;
+    let also = resolve_value(&layers, "also", |l| l.also.as_ref(), None)?;
+    let dev = resolve_bool(&layers, "dev", |l| l.dev.as_ref(), false)?;
+    let optional = resolve_value(&layers, "optional", |l| l.optional.as_ref(), None)?;
+
+    if only == Some(OnlyMode::Prod) || production == Some(true) {
+        omit_list.push(OmitType::Dev);
+    } else if production == Some(false) {
+        include_list.push(IncludeType::Dev);
+    }
+    if also == Some(AlsoMode::Dev) || dev {
+        include_list.push(IncludeType::Dev);
+    }
+    if optional == Some(false) {
+        omit_list.push(OmitType::Optional);
+    } else if optional == Some(true) {
+        include_list.push(IncludeType::Optional);
+    }
+
+    let include_omit_set: BTreeSet<OmitType> = include_list
+        .into_iter()
+        .filter_map(IncludeType::as_omit_type)
+        .collect();
+    let omit: BTreeSet<OmitType> = omit_list
+        .into_iter()
+        .filter(|t| !include_omit_set.contains(t))
+        .collect();
+
+    // 4. Platform overrides (`os`, `cpu`, `libc`).
+    let os = resolve_value(&layers, "os", |l| l.os.as_ref(), None)?;
+    let cpu = resolve_value(&layers, "cpu", |l| l.cpu.as_ref(), None)?;
+    let libc = resolve_value(&layers, "libc", |l| l.libc.as_ref(), None)?;
+
+    // 5. Registry URLs for validating lockfile `resolved` tarballs.
+    let mut registry = DEFAULT_REGISTRY.to_owned();
+    let mut scoped_registries = BTreeMap::new();
+    for (_, layer) in &layers {
+        if let Some(reg) = &layer.registry {
+            registry = reg.clone();
+        }
+        for (scope, reg) in &layer.scoped_registries {
+            scoped_registries.insert(scope.clone(), reg.clone());
+        }
+    }
+
+    Ok(EffectiveConfig {
+        omit,
+        os,
+        cpu,
+        libc,
+        ignore_scripts,
+        registry,
+        scoped_registries,
+    })
+}
+
+fn unwrap_config_value<T: Clone>(
+    key: &str,
+    source: ConfigSource,
+    val: &ConfigValue<T>,
+) -> Result<T, IneligibleReason> {
+    match val {
+        ConfigValue::Valid(v) => Ok(v.clone()),
+        ConfigValue::Invalid { raw, reason } => Err(IneligibleReason::InvalidConfig {
+            key: key.to_owned(),
+            value: raw.clone(),
+            source: source.as_str().to_owned(),
+            detail: reason.clone(),
+        }),
+    }
+}
+
+fn resolve_bool(
+    layers: &[(ConfigSource, &ConfigLayer)],
+    key: &str,
+    get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<bool>>,
+    default: bool,
+) -> Result<bool, IneligibleReason> {
+    resolve_value(layers, key, get, default)
+}
+
+fn resolve_value<T: Clone>(
+    layers: &[(ConfigSource, &ConfigLayer)],
+    key: &str,
+    get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<T>>,
+    default: T,
+) -> Result<T, IneligibleReason> {
+    let mut current = default;
+    for (source, layer) in layers {
+        if let Some(val) = get(layer) {
+            current = unwrap_config_value(key, *source, val)?;
+        }
+    }
+    Ok(current)
+}
+
+// ============================================================================
+// `.npmrc` INI Parser, `${VAR}` Expansion, and `npm_config_*` Env Loader
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum IniValue {
+    Bool(bool),
+    Null,
+    String(String),
+    Array(Vec<IniScalar>),
+}
+
+#[derive(Debug, Clone)]
+enum IniScalar {
+    Bool(bool),
+    Null,
+    String(String),
+}
+
+/// Parses an `.npmrc` file into a [`ConfigLayer`], mirroring `ini/lib/ini.js`,
+/// `workspaces/config/lib/env-replace.js`, and `workspaces/config/lib/parse-field.js`.
+fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
+    let mut entries: BTreeMap<String, IniValue> = BTreeMap::new();
+    let mut in_section = false;
+
+    for line in raw.split(['\r', '\n']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        // Section header `[section]` (`ini/lib/ini.js#L112, L124-L134`). Keys under a section are
+        // nested under `out[section]` in npm's `ini`, not at top-level config.
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+
+        let (raw_key_part, raw_val_opt) = match line.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (line, None),
+        };
+
+        let key_unescaped = ini_unsafe(raw_key_part);
+        let is_array = key_unescaped.len() > 2 && key_unescaped.ends_with("[]");
+        let base_key = if is_array {
+            &key_unescaped[..key_unescaped.len() - 2]
+        } else {
+            key_unescaped.as_str()
+        };
+        if base_key.is_empty() || base_key == "__proto__" {
+            continue;
+        }
+        let key = env_replace(base_key, env);
+
+        let scalar = match raw_val_opt {
+            None => IniScalar::Bool(true),
+            Some(v) => {
+                let unescaped = ini_unsafe(v);
+                match unescaped.as_str() {
+                    "true" => IniScalar::Bool(true),
+                    "false" => IniScalar::Bool(false),
+                    "null" => IniScalar::Null,
+                    _ => IniScalar::String(unescaped),
+                }
+            }
+        };
+
+        // Mirrors `ini/lib/ini.js#L156-L170`: `key[]` promotes the key to an array and any
+        // subsequent assignment (with or without `[]`) appends to it.
+        if is_array {
+            match entries.get_mut(&key) {
+                Some(IniValue::Array(arr)) => arr.push(scalar),
+                Some(existing) => {
+                    let prev = match existing.clone() {
+                        IniValue::Bool(b) => IniScalar::Bool(b),
+                        IniValue::Null => IniScalar::Null,
+                        IniValue::String(s) => IniScalar::String(s),
+                        IniValue::Array(mut arr) => {
+                            arr.push(scalar);
+                            *existing = IniValue::Array(arr);
+                            continue;
+                        }
+                    };
+                    *existing = IniValue::Array(vec![prev, scalar]);
+                }
+                None => {
+                    entries.insert(key, IniValue::Array(vec![scalar]));
+                }
+            }
+        } else if let Some(IniValue::Array(arr)) = entries.get_mut(&key) {
+            arr.push(scalar);
+        } else {
+            let val = match scalar {
+                IniScalar::Bool(b) => IniValue::Bool(b),
+                IniScalar::Null => IniValue::Null,
+                IniScalar::String(s) => IniValue::String(s),
+            };
+            entries.insert(key, val);
+        }
+    }
+
+    let mut layer = ConfigLayer::default();
+    for (key, value) in entries {
+        apply_config_entry(&mut layer, &key, value, env);
+    }
+    layer
+}
+
+/// Parses `npm_config_*` environment variables into a [`ConfigLayer`], mirroring
+/// `workspaces/config/lib/index.js#L343-L357` and `workspaces/config/lib/parse-field.js#L35-L37`.
+fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
+    let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    for (env_key, env_val) in env {
+        if env_val.is_empty() {
+            continue;
+        }
+        let Some(rest) = strip_prefix_ignore_ascii_case(env_key, "npm_config_") else {
+            continue;
+        };
+        let key = if rest.starts_with("//") {
+            rest.to_owned()
+        } else {
+            // Mirrors `key.replace(/(?!^)_/g, '-').toLowerCase()` (`config/lib/index.js#L351-L352`).
+            let mut out = String::with_capacity(rest.len());
+            for (idx, ch) in rest.chars().enumerate() {
+                if idx > 0 && ch == '_' {
+                    out.push('-');
+                } else {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+            out
+        };
+        normalized.insert(key, env_val.clone());
+    }
+
+    let mut layer = ConfigLayer::default();
+    for (key, raw_val) in normalized {
+        let key_expanded = env_replace(&key, env);
+        apply_config_entry(&mut layer, &key_expanded, IniValue::String(raw_val), env);
+    }
+    layer
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Mirrors `ini/lib/ini.js#L212-L271` (`unsafe` value decoder).
+fn ini_unsafe(raw: &str) -> String {
+    let val = raw.trim();
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        if val.starts_with('\'') {
+            let inner = &val[1..val.len() - 1];
+            return serde_json::from_str::<String>(inner).unwrap_or_else(|_| inner.to_owned());
+        }
+        return serde_json::from_str::<String>(val).unwrap_or_else(|_| val.to_owned());
+    }
+
+    let mut esc = false;
+    let mut unesc = String::with_capacity(val.len());
+    for ch in val.chars() {
+        if esc {
+            if matches!(ch, '\\' | ';' | '#') {
+                unesc.push(ch);
+            } else {
+                unesc.push('\\');
+                unesc.push(ch);
+            }
+            esc = false;
+        } else if matches!(ch, ';' | '#') {
+            break;
+        } else if ch == '\\' {
+            esc = true;
+        } else {
+            unesc.push(ch);
+        }
+    }
+    if esc {
+        unesc.push('\\');
+    }
+    unesc.trim().to_owned()
+}
+
+/// Expands `${VAR}` and `${VAR?}` placeholders with backslash escape semantics, mirroring
+/// `workspaces/config/lib/env-replace.js#L4-L16`.
+pub(crate) fn env_replace(input: &str, env: &BTreeMap<String, String>) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Count a contiguous run of backslashes potentially preceding `${...}`.
+        let mut bs_end = i;
+        while bs_end < bytes.len() && bytes[bs_end] == b'\\' {
+            bs_end += 1;
+        }
+        let bs_count = bs_end - i;
+
+        if bs_end + 2 < bytes.len()
+            && bytes[bs_end] == b'$'
+            && bytes[bs_end + 1] == b'{'
+            && let Some((name, optional, close_idx)) = parse_env_expr(input, bs_end + 2)
+        {
+            if bs_count % 2 == 1 {
+                // Odd number of backslashes escapes the expression: emit `(bs_count - 1) / 2`
+                // backslashes followed by literal `${...}`.
+                for _ in 0..(bs_count - 1) / 2 {
+                    out.push('\\');
+                }
+                out.push_str(&input[bs_end..=close_idx]);
+            } else {
+                for _ in 0..(bs_count / 2) {
+                    out.push('\\');
+                }
+                if let Some(val) = env.get(name) {
+                    out.push_str(val);
+                } else if !optional {
+                    out.push_str("${");
+                    out.push_str(name);
+                    out.push('}');
+                }
+            }
+            i = close_idx + 1;
+            continue;
+        }
+
+        // Not a valid `${...}` expression; copy the backslashes (if any) or the next UTF-8 char.
+        if bs_count > 0 {
+            out.push_str(&input[i..bs_end]);
+            i = bs_end;
+        } else if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Parses `NAME}` or `NAME?}` starting at `start`, rejecting `$`, `{`, `}`, `?` inside `NAME`
+/// (matching `/([^${}?]+)(\?)?\}/` in `env-replace.js#L4`).
+fn parse_env_expr(input: &str, start: usize) -> Option<(&str, bool, usize)> {
+    let rest = &input[start..];
+    for (offset, ch) in rest.char_indices() {
+        match ch {
+            '}' => {
+                if offset == 0 {
+                    return None;
+                }
+                return Some((&rest[..offset], false, start + offset));
+            }
+            '?' => {
+                if offset == 0 {
+                    return None;
+                }
+                if rest[offset + 1..].starts_with('}') {
+                    return Some((&rest[..offset], true, start + offset + 1));
+                }
+                return None;
+            }
+            '$' | '{' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn apply_config_entry(
+    layer: &mut ConfigLayer,
+    key: &str,
+    value: IniValue,
+    env: &BTreeMap<String, String>,
+) {
+    // Scoped registries (`@scope:registry=...`) (`definitions/index.js#L17`).
+    if key.starts_with('@')
+        && key.len() > ":registry".len()
+        && key[key.len() - ":registry".len()..].eq_ignore_ascii_case(":registry")
+    {
+        if let Some(url) = parse_non_empty_string(&value, env) {
+            let scope = key[..key.len() - ":registry".len()].to_ascii_lowercase();
+            layer.scoped_registries.insert(scope, url);
+        }
+        return;
+    }
+
+    match key {
+        "install-strategy" => {
+            layer.install_strategy = Some(parse_enum_value(
+                &value,
+                env,
+                InstallStrategy::parse,
+                "expected one of: hoisted, nested, shallow, linked",
+            ));
+        }
+        "legacy-bundling" => {
+            layer.legacy_bundling = Some(parse_bool_value(&value, env));
+        }
+        "global-style" => {
+            layer.global_style = Some(parse_bool_value(&value, env));
+        }
+        "omit" => {
+            layer.omit = Some(parse_list_enum_value(
+                &value,
+                env,
+                OmitType::parse,
+                "expected each item to be one of: dev, optional, peer",
+            ));
+        }
+        "include" => {
+            layer.include = Some(parse_list_enum_value(
+                &value,
+                env,
+                IncludeType::parse,
+                "expected each item to be one of: prod, dev, optional, peer",
+            ));
+        }
+        "production" => {
+            layer.production = Some(parse_nullable_bool_value(&value, env));
+        }
+        "only" => {
+            layer.only = Some(parse_nullable_enum_value(
+                &value,
+                env,
+                |s| match s {
+                    "prod" | "production" => Some(OnlyMode::Prod),
+                    _ => None,
+                },
+                "expected `null`, `prod`, or `production`",
+            ));
+        }
+        "also" => {
+            layer.also = Some(parse_nullable_enum_value(
+                &value,
+                env,
+                |s| match s {
+                    "dev" | "development" => Some(AlsoMode::Dev),
+                    _ => None,
+                },
+                "expected `null`, `dev`, or `development`",
+            ));
+        }
+        "dev" => {
+            layer.dev = Some(parse_bool_value(&value, env));
+        }
+        "optional" => {
+            layer.optional = Some(parse_nullable_bool_value(&value, env));
+        }
+        "os" => {
+            layer.os = Some(parse_nullable_string_value(&value, env));
+        }
+        "cpu" => {
+            layer.cpu = Some(parse_nullable_string_value(&value, env));
+        }
+        "libc" => {
+            layer.libc = Some(parse_nullable_string_value(&value, env));
+        }
+        "ignore-scripts" => {
+            layer.ignore_scripts = Some(parse_bool_value(&value, env));
+        }
+        "install-links" => {
+            layer.install_links = Some(parse_bool_value(&value, env));
+        }
+        "legacy-peer-deps" => {
+            layer.legacy_peer_deps = Some(parse_bool_value(&value, env));
+        }
+        "package-lock" => {
+            layer.package_lock = Some(parse_bool_value(&value, env));
+        }
+        "shrinkwrap" => {
+            layer.shrinkwrap = Some(parse_bool_value(&value, env));
+        }
+        "package-lock-only" => {
+            layer.package_lock_only = Some(parse_bool_value(&value, env));
+        }
+        "dry-run" => {
+            layer.dry_run = Some(parse_bool_value(&value, env));
+        }
+        "force" => {
+            layer.force = Some(parse_bool_value(&value, env));
+        }
+        "global" => {
+            layer.global = Some(parse_bool_value(&value, env));
+        }
+        "location" => {
+            layer.location = Some(parse_enum_value(
+                &value,
+                env,
+                |s| match s {
+                    "global" => Some(LocationMode::Global),
+                    "user" => Some(LocationMode::User),
+                    "project" => Some(LocationMode::Project),
+                    _ => None,
+                },
+                "expected one of: global, user, project",
+            ));
+        }
+        "workspace" => {
+            layer.workspace = Some(parse_string_list_value(&value, env));
+        }
+        "workspaces" => {
+            layer.workspaces = Some(parse_nullable_bool_value(&value, env));
+        }
+        "bin-links" => {
+            layer.bin_links = Some(parse_bool_value(&value, env));
+        }
+        "engine-strict" => {
+            layer.engine_strict = Some(parse_bool_value(&value, env));
+        }
+        "strict-allow-scripts" => {
+            layer.strict_allow_scripts = Some(parse_bool_value(&value, env));
+        }
+        "allow-scripts" => {
+            layer.allow_scripts = Some(parse_string_list_value(&value, env));
+        }
+        "registry" => {
+            if let Some(url) = parse_non_empty_string(&value, env) {
+                layer.registry = Some(url);
+            }
+        }
+        "userconfig" => {
+            if let Some(p) = parse_non_empty_string(&value, env) {
+                layer.userconfig = Some(p);
+            }
+        }
+        "globalconfig" => {
+            if let Some(p) = parse_non_empty_string(&value, env) {
+                layer.globalconfig = Some(p);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ini_value_display(val: &IniValue) -> String {
+    match val {
+        IniValue::Bool(b) => b.to_string(),
+        IniValue::Null => "null".to_owned(),
+        IniValue::String(s) => s.clone(),
+        IniValue::Array(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .map(|s| match s {
+                    IniScalar::Bool(b) => b.to_string(),
+                    IniScalar::Null => "null".to_owned(),
+                    IniScalar::String(st) => st.clone(),
+                })
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+    }
+}
+
+fn parse_bool_value(val: &IniValue, env: &BTreeMap<String, String>) -> ConfigValue<bool> {
+    match val {
+        IniValue::Bool(b) => ConfigValue::Valid(*b),
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            match expanded.trim() {
+                "" | "true" => ConfigValue::Valid(true),
+                "false" => ConfigValue::Valid(false),
+                other => ConfigValue::Invalid {
+                    raw: other.to_owned(),
+                    reason: "expected boolean `true` or `false`".to_owned(),
+                },
+            }
+        }
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: "expected boolean `true` or `false`".to_owned(),
+        },
+    }
+}
+
+fn parse_nullable_bool_value(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+) -> ConfigValue<Option<bool>> {
+    match val {
+        IniValue::Null => ConfigValue::Valid(None),
+        IniValue::Bool(b) => ConfigValue::Valid(Some(*b)),
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            match expanded.trim() {
+                "null" | "undefined" => ConfigValue::Valid(None),
+                "" | "true" => ConfigValue::Valid(Some(true)),
+                "false" => ConfigValue::Valid(Some(false)),
+                other => ConfigValue::Invalid {
+                    raw: other.to_owned(),
+                    reason: "expected `true`, `false`, or `null`".to_owned(),
+                },
+            }
+        }
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: "expected `true`, `false`, or `null`".to_owned(),
+        },
+    }
+}
+
+fn parse_nullable_string_value(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+) -> ConfigValue<Option<String>> {
+    match val {
+        IniValue::Null => ConfigValue::Valid(None),
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            let trimmed = expanded.trim();
+            if trimmed.is_empty() || trimmed == "null" {
+                ConfigValue::Valid(None)
+            } else {
+                ConfigValue::Valid(Some(trimmed.to_owned()))
+            }
+        }
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: "expected a string or `null`".to_owned(),
+        },
+    }
+}
+
+fn parse_non_empty_string(val: &IniValue, env: &BTreeMap<String, String>) -> Option<String> {
+    match val {
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            let trimmed = expanded.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_enum_value<T>(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+    parse: impl Fn(&str) -> Option<T>,
+    reason: &str,
+) -> ConfigValue<T> {
+    match val {
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            let trimmed = expanded.trim();
+            match parse(trimmed) {
+                Some(v) => ConfigValue::Valid(v),
+                None => ConfigValue::Invalid {
+                    raw: trimmed.to_owned(),
+                    reason: reason.to_owned(),
+                },
+            }
+        }
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: reason.to_owned(),
+        },
+    }
+}
+
+fn parse_nullable_enum_value<T>(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+    parse: impl Fn(&str) -> Option<T>,
+    reason: &str,
+) -> ConfigValue<Option<T>> {
+    match val {
+        IniValue::Null => ConfigValue::Valid(None),
+        IniValue::String(s) => {
+            let expanded = env_replace(s.trim(), env);
+            let trimmed = expanded.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
+                return ConfigValue::Valid(None);
+            }
+            match parse(trimmed) {
+                Some(v) => ConfigValue::Valid(Some(v)),
+                None => ConfigValue::Invalid {
+                    raw: trimmed.to_owned(),
+                    reason: reason.to_owned(),
+                },
+            }
+        }
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: reason.to_owned(),
+        },
+    }
+}
+
+fn parse_list_enum_value<T>(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+    parse: impl Fn(&str) -> Option<T>,
+    reason: &str,
+) -> ConfigValue<Vec<T>> {
+    let raw_items = extract_list_strings(val, env);
+    let Ok(items) = raw_items else {
+        return ConfigValue::Invalid {
+            raw: ini_value_display(val),
+            reason: reason.to_owned(),
+        };
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse(trimmed) {
+            Some(v) => out.push(v),
+            None => {
+                return ConfigValue::Invalid {
+                    raw: trimmed.to_owned(),
+                    reason: reason.to_owned(),
+                };
+            }
+        }
+    }
+    ConfigValue::Valid(out)
+}
+
+fn parse_string_list_value(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+) -> ConfigValue<Vec<String>> {
+    match extract_list_strings(val, env) {
+        Ok(items) => ConfigValue::Valid(
+            items
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+        Err(()) => ConfigValue::Invalid {
+            raw: ini_value_display(val),
+            reason: "expected a string or list of strings".to_owned(),
+        },
+    }
+}
+
+/// Extracts a list of strings from either an `IniValue::Array` (`key[]` in `.npmrc`) or a
+/// `\n\n`-delimited string (mirrors `workspaces/config/lib/parse-field.js#L35-L37`).
+fn extract_list_strings(val: &IniValue, env: &BTreeMap<String, String>) -> Result<Vec<String>, ()> {
+    match val {
+        IniValue::String(s) => Ok(s
+            .trim()
+            .split("\n\n")
+            .map(|part| env_replace(part.trim(), env))
+            .collect()),
+        IniValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    IniScalar::String(s) => out.push(env_replace(s.trim(), env)),
+                    IniScalar::Bool(_) | IniScalar::Null => return Err(()),
+                }
+            }
+            Ok(out)
+        }
+        IniValue::Bool(_) | IniValue::Null => Err(()),
+    }
+}
+
+// ============================================================================
+// Manifest & Workspace Sync Check
+// ============================================================================
+
+/// Verifies that the root `package.json` and every workspace `package.json` match the lockfile's
+/// root/workspace entries and workspace links.
+///
+/// Mirrors:
+/// - `workspaces/arborist/lib/arborist/load-virtual.js#L113-L171` (`#checkRootEdges`)
+/// - `workspaces/arborist/lib/arborist/load-virtual.js#L202-L231` (`#resolveLinks`)
+/// - `workspaces/arborist/lib/node.js#L884-L947` (`#loadWorkspaces`, `[_loadDeps]`)
+/// - `lib/utils/validate-lockfile.js#L7-L27`
+/// - `@npmcli/map-workspaces/lib/index.js#L186-L224` (`mapWorkspaces.virtual`)
+fn check_manifests_in_sync<'a>(
+    packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    root_lock: &LockfilePackage<'a>,
+    manifests: &ProjectManifests<'_>,
+) -> Result<BTreeSet<String>, IneligibleReason> {
+    // 1. Root name & version sync (`validate-lockfile.js#L21`, `node.js#L335`).
+    check_name_and_version(
+        "",
+        manifests.root.name.as_deref(),
+        manifests.root.version.as_deref(),
+        root_lock.name.as_deref(),
+        root_lock.version.as_deref(),
+        None,
+    )?;
+
+    // 2. Workspace map sync: compare workspaces discovered on disk against lockfile virtual
+    //    workspaces (`load-virtual.js#L141-L150`, `map-workspaces/lib/index.js#L186-L224`).
+    let disk_ws_by_name = workspace_map_from_manifests(&manifests.workspaces)?;
+    let lock_ws_by_name = workspace_map_from_lockfile(packages, root_lock)?;
+
+    if disk_ws_by_name != lock_ws_by_name {
+        return Err(IneligibleReason::WorkspaceOutOfSync {
+            detail: format!(
+                "workspace set mismatch: disk={disk_ws_by_name:?}, lockfile={lock_ws_by_name:?}"
+            ),
+        });
+    }
+
+    // 3. Root manifest dependency maps sync (`load-virtual.js#L121-L170`, `node.js#L884-L947`).
+    compare_manifest_dep_maps(
+        "",
+        &manifests.root.dependencies,
+        &manifests.root.dev_dependencies,
+        &manifests.root.optional_dependencies,
+        &manifests.root.peer_dependencies,
+        &manifests.root.peer_dependencies_meta,
+        &root_lock.dependencies,
+        &root_lock.dev_dependencies,
+        &root_lock.optional_dependencies,
+        &root_lock.peer_dependencies,
+        &root_lock.peer_dependencies_meta,
+    )?;
+
+    // 4. Every workspace manifest must match its lockfile entry AND have its workspace link.
+    let mut workspace_paths = BTreeSet::new();
+    for (ws_name, ws_rel_path) in &disk_ws_by_name {
+        let Some(ws_manifest) = manifests.workspaces.get(ws_rel_path) else {
+            return Err(IneligibleReason::WorkspaceOutOfSync {
+                detail: format!("missing manifest for workspace `{ws_name}` at `{ws_rel_path}`"),
+            });
+        };
+        let Some(ws_lock) = packages.get(ws_rel_path.as_str()) else {
+            return Err(IneligibleReason::WorkspaceOutOfSync {
+                detail: format!("workspace `{ws_rel_path}` missing from lockfile `packages`"),
+            });
+        };
+        if ws_lock.link {
+            return Err(IneligibleReason::WorkspaceOutOfSync {
+                detail: format!(
+                    "workspace target `{ws_rel_path}` unexpectedly marked `link: true`"
+                ),
+            });
+        }
+
+        // Verify the workspace symlink exists in `node_modules/<ws_name>` pointing to `ws_rel_path`.
+        let expected_link_loc = format!("node_modules/{ws_name}");
+        let link_ok = packages.get(expected_link_loc.as_str()).is_some_and(|l| {
+            l.link
+                && l.resolved
+                    .as_deref()
+                    .is_some_and(|r| normalize_relpath(r) == *ws_rel_path)
+        });
+        if !link_ok {
+            return Err(IneligibleReason::WorkspaceOutOfSync {
+                detail: format!(
+                    "missing or mismatched workspace link `{expected_link_loc}` -> `{ws_rel_path}`"
+                ),
+            });
+        }
+
+        let fallback_name = name_from_folder(ws_rel_path);
+        check_name_and_version(
+            ws_rel_path,
+            ws_manifest.name.as_deref(),
+            ws_manifest.version.as_deref(),
+            ws_lock.name.as_deref(),
+            ws_lock.version.as_deref(),
+            fallback_name.as_deref(),
+        )?;
+
+        compare_manifest_dep_maps(
+            ws_rel_path,
+            &ws_manifest.dependencies,
+            &ws_manifest.dev_dependencies,
+            &ws_manifest.optional_dependencies,
+            &ws_manifest.peer_dependencies,
+            &ws_manifest.peer_dependencies_meta,
+            &ws_lock.dependencies,
+            &ws_lock.dev_dependencies,
+            &ws_lock.optional_dependencies,
+            &ws_lock.peer_dependencies,
+            &ws_lock.peer_dependencies_meta,
+        )?;
+
+        workspace_paths.insert(ws_rel_path.clone());
+    }
+
+    Ok(workspace_paths)
+}
+
+fn check_name_and_version(
+    path: &str,
+    manifest_name: Option<&str>,
+    manifest_version: Option<&str>,
+    lock_name: Option<&str>,
+    lock_version: Option<&str>,
+    fallback_name: Option<&str>,
+) -> Result<(), IneligibleReason> {
+    let m_name = manifest_name.or(fallback_name).unwrap_or("");
+    let l_name = lock_name.or(fallback_name).unwrap_or("");
+    if m_name != l_name {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: path.to_owned(),
+            detail: format!("name mismatch: package.json has `{m_name}`, lockfile has `{l_name}`"),
+        });
+    }
+
+    // Mirrors `workspaces/arborist/lib/node.js#L334-L336`: missing version is `""`.
+    let m_ver = manifest_version.unwrap_or("");
+    let l_ver = lock_version.unwrap_or("");
+    if m_ver != l_ver {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: path.to_owned(),
+            detail: format!("version mismatch: package.json has `{m_ver}`, lockfile has `{l_ver}`"),
+        });
+    }
+    Ok(())
+}
+
+fn workspace_map_from_manifests(
+    workspaces: &BTreeMap<String, Manifest<'_>>,
+) -> Result<BTreeMap<String, String>, IneligibleReason> {
+    let mut by_name = BTreeMap::new();
+    for (rel_path, manifest) in workspaces {
+        let norm = normalize_relpath(rel_path);
+        let name = manifest
+            .name
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| name_from_folder(&norm))
+            .ok_or_else(|| IneligibleReason::WorkspaceOutOfSync {
+                detail: format!("cannot determine workspace name for `{norm}`"),
+            })?;
+        if let Some(prev) = by_name.insert(name.clone(), norm.clone()) {
+            return Err(IneligibleReason::WorkspaceOutOfSync {
+                detail: format!("duplicate workspace `{name}` at `{prev}` and `{norm}`"),
+            });
+        }
+    }
+    Ok(by_name)
+}
+
+/// Mirrors `@npmcli/map-workspaces/lib/index.js#L186-L224` (`mapWorkspaces.virtual`).
+fn workspace_map_from_lockfile<'a>(
+    packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    root_lock: &LockfilePackage<'a>,
+) -> Result<BTreeMap<String, String>, IneligibleReason> {
+    let mut by_name = BTreeMap::new();
+    let Some(ws_field) = &root_lock.workspaces else {
+        return Ok(by_name);
+    };
+    let raw_patterns: Vec<&str> = ws_field.patterns().iter().map(Cow::as_ref).collect();
+    let patterns = parse_workspace_patterns(&raw_patterns);
+    if patterns.patterns.is_empty() {
+        return Ok(by_name);
+    }
+
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if loc_str.is_empty() || entry.link {
+            continue;
+        }
+        let norm = normalize_relpath(loc_str);
+        if !matches_workspace_patterns(&patterns, &norm) {
+            continue;
+        }
+        let name = entry
+            .name
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| name_from_folder(&norm))
+            .ok_or_else(|| IneligibleReason::WorkspaceOutOfSync {
+                detail: format!("cannot determine lockfile workspace name for `{norm}`"),
+            })?;
+        by_name.insert(name, norm);
+    }
+    Ok(by_name)
+}
+
+/// Compares the dependency sections of a `package.json` manifest against its corresponding
+/// lockfile entry, mirroring `workspaces/arborist/lib/arborist/load-virtual.js#L121-L170`
+/// (`#checkRootEdges`) and `@npmcli/package-json`'s `optionalDedupe` step:
+/// - Keys present in `optionalDependencies` are removed from `dependencies` (`load-virtual.js#L137-L139`).
+/// - `peerDependencies` are partitioned into `peer` and `peerOptional` via `peerDependenciesMeta`
+///   (`load-virtual.js#L128-L135`).
+/// - `dependencies`, `devDependencies`, `optionalDependencies`, `peer`, and `peerOptional` must
+///   each match exactly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "compares the five dependency sections of manifest vs lockfile directly"
+)]
+fn compare_manifest_dep_maps(
+    path: &str,
+    m_deps: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    m_dev: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    m_opt: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    m_peer: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    m_peer_meta: &BTreeMap<Cow<'_, str>, crate::lockfile::PeerDependencyMeta>,
+    l_deps: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    l_dev: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    l_opt: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    l_peer: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    l_peer_meta: &BTreeMap<Cow<'_, str>, crate::lockfile::PeerDependencyMeta>,
+) -> Result<(), IneligibleReason> {
+    let m_prod: BTreeMap<&str, &str> = m_deps
+        .iter()
+        .filter(|(k, _)| !m_opt.contains_key(k.as_ref()))
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    let l_prod: BTreeMap<&str, &str> = l_deps
+        .iter()
+        .filter(|(k, _)| !l_opt.contains_key(k.as_ref()))
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    compare_dep_section(path, "dependencies", &m_prod, &l_prod)?;
+
+    let m_dev_map: BTreeMap<&str, &str> = m_dev
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    let l_dev_map: BTreeMap<&str, &str> = l_dev
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    compare_dep_section(path, "devDependencies", &m_dev_map, &l_dev_map)?;
+
+    let m_opt_map: BTreeMap<&str, &str> = m_opt
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    let l_opt_map: BTreeMap<&str, &str> = l_opt
+        .iter()
+        .map(|(k, v)| (k.as_ref(), v.as_ref()))
+        .collect();
+    compare_dep_section(path, "optionalDependencies", &m_opt_map, &l_opt_map)?;
+
+    let (m_peer_req, m_peer_opt) = split_peer_deps(m_peer, m_peer_meta);
+    let (l_peer_req, l_peer_opt) = split_peer_deps(l_peer, l_peer_meta);
+    compare_dep_section(path, "peerDependencies", &m_peer_req, &l_peer_req)?;
+    compare_dep_section(
+        path,
+        "peerDependencies (optional)",
+        &m_peer_opt,
+        &l_peer_opt,
+    )?;
+
+    Ok(())
+}
+
+fn split_peer_deps<'a>(
+    peers: &'a BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    meta: &'a BTreeMap<Cow<'a, str>, crate::lockfile::PeerDependencyMeta>,
+) -> (BTreeMap<&'a str, &'a str>, BTreeMap<&'a str, &'a str>) {
+    let mut required = BTreeMap::new();
+    let mut optional = BTreeMap::new();
+    for (name, spec) in peers {
+        if meta.get(name.as_ref()).is_some_and(|m| m.optional) {
+            optional.insert(name.as_ref(), spec.as_ref());
+        } else {
+            required.insert(name.as_ref(), spec.as_ref());
+        }
+    }
+    (required, optional)
+}
+
+fn compare_dep_section(
+    path: &str,
+    section: &str,
+    manifest_map: &BTreeMap<&str, &str>,
+    lock_map: &BTreeMap<&str, &str>,
+) -> Result<(), IneligibleReason> {
+    for (&name, &m_spec) in manifest_map {
+        match lock_map.get(name) {
+            None => {
+                return Err(IneligibleReason::ManifestOutOfSync {
+                    path: path.to_owned(),
+                    detail: format!("{section} entry `{name}` (`{m_spec}`) missing from lockfile"),
+                });
+            }
+            Some(&l_spec) if l_spec != m_spec => {
+                return Err(IneligibleReason::ManifestOutOfSync {
+                    path: path.to_owned(),
+                    detail: format!(
+                        "{section} entry `{name}` mismatch: package.json has `{m_spec}`, lockfile has `{l_spec}`"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for (&name, &l_spec) in lock_map {
+        if !manifest_map.contains_key(name) {
+            return Err(IneligibleReason::ManifestOutOfSync {
+                path: path.to_owned(),
+                detail: format!(
+                    "lockfile {section} entry `{name}` (`{l_spec}`) removed from package.json"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Dependency Graph, Optional-Set Pruning, Omit & Platform Checks
+// ============================================================================
+
+struct LockfileGraph<'a> {
+    edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
+    edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
+    incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+fn build_lockfile_graph<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+) -> LockfileGraph<'a> {
+    let mut edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
+    let mut edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
+    let mut incoming_specs: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+
+    for (loc, entry) in packages {
+        if entry.link {
+            continue;
+        }
+        let loc_str = loc.as_ref();
+        let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
+
+        // Compute effective edge specs for this node (`node.js#L894-L947`).
+        let mut dep_specs: BTreeMap<&'a str, (&'a str, bool)> = BTreeMap::new();
+        for (name, spec) in &entry.peer_dependencies {
+            let is_opt = entry
+                .peer_dependencies_meta
+                .get(name.as_ref())
+                .is_some_and(|m| m.optional);
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
+        }
+        for (name, spec) in &entry.dependencies {
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+        }
+        for (name, spec) in &entry.optional_dependencies {
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), true));
+        }
+        if is_top {
+            for (name, spec) in &entry.dev_dependencies {
+                dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+            }
+        }
+
+        for (dep_name, (spec, is_optional)) in dep_specs {
+            if let Some(target_loc) = resolve_dep_location(packages, loc_str, dep_name) {
+                edges_out
+                    .entry(loc_str)
+                    .or_default()
+                    .push((target_loc, is_optional));
+                edges_in
+                    .entry(target_loc)
+                    .or_default()
+                    .push((loc_str, is_optional));
+                incoming_specs.entry(target_loc).or_default().push(spec);
+            }
+        }
+    }
+
+    LockfileGraph {
+        edges_out,
+        edges_in,
+        incoming_specs,
+    }
+}
+
+/// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry, following
+/// workspace symlinks (`workspaces/arborist/lib/node.js#L1571-L1588`).
+fn resolve_dep_location<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+) -> Option<&'a str> {
+    let mut cur = from_loc;
+    loop {
+        let candidate = if cur.is_empty() {
+            format!("node_modules/{dep_name}")
+        } else {
+            format!("{cur}/node_modules/{dep_name}")
+        };
+        if let Some((key, pkg)) = packages.get_key_value(candidate.as_str()) {
+            if pkg.link
+                && let Some(target) = pkg.resolved.as_deref()
+                && let Some((target_key, _)) = packages.get_key_value(target)
+            {
+                return Some(target_key.as_ref());
+            }
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
+}
+
+fn parent_resolve_dir(loc: &str) -> &str {
+    match loc.rsplit_once("/node_modules/") {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+/// Computes the set of optional nodes to mark `inert` when `start` fails platform checks.
+///
+/// Mirrors `workspaces/arborist/lib/optional-set.js#L12-L30` and
+/// `workspaces/arborist/lib/gather-dep-set.js#L10-L41`.
+fn compute_optional_set<'a>(
+    start: &'a str,
+    graph: &LockfileGraph<'a>,
+    inert: &BTreeSet<&'a str>,
+    workspace_paths: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    // 1. Walk up non-optional incoming edges to find the optional boundary (`optional-set.js#L18-L25`).
+    let mut boundary: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+    boundary.insert(start);
+    queue.push_back(start);
+
+    while let Some(node) = queue.pop_front() {
+        if let Some(in_edges) = graph.edges_in.get(node) {
+            for &(from, is_optional) in in_edges {
+                if !is_optional
+                    && !from.is_empty()
+                    && !workspace_paths.contains(from)
+                    && boundary.insert(from)
+                {
+                    queue.push_back(from);
+                }
+            }
+        }
+    }
+
+    // 2. Forward-gather transitive dependencies (`gather-dep-set.js#L15-L21`).
+    let mut deps: BTreeSet<&'a str> = boundary.clone();
+    let mut expand: VecDeque<&'a str> = boundary.iter().copied().collect();
+    while let Some(node) = expand.pop_front() {
+        if let Some(out_edges) = graph.edges_out.get(node) {
+            for &(to, _) in out_edges {
+                // `edgeFilter`: `!boundary.has(edge.to) && !inert.has(edge.from)`.
+                if !boundary.contains(to) && !inert.contains(node) && deps.insert(to) {
+                    expand.push_back(to);
+                }
+            }
+        }
+    }
+
+    // 3. Remove nodes that have an active dependent outside `deps` (`gather-dep-set.js#L26-L38`).
+    let mut changed = true;
+    while changed && !deps.is_empty() {
+        changed = false;
+        let snapshot: Vec<&'a str> = deps.iter().copied().collect();
+        for dep in snapshot {
+            if boundary.contains(dep) {
+                continue;
+            }
+            let has_external_dependent = graph.edges_in.get(dep).is_some_and(|in_edges| {
+                in_edges
+                    .iter()
+                    .any(|&(from, _)| !deps.contains(from) && !inert.contains(from))
+            });
+            if has_external_dependent {
+                deps.remove(dep);
+                changed = true;
+            }
+        }
+    }
+
+    deps
+}
+
+/// Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`Node#shouldOmit`).
+fn should_omit(entry: &LockfilePackage<'_>, omit: &BTreeSet<OmitType>) -> bool {
+    if omit.is_empty() {
+        return false;
+    }
+    (entry.peer && omit.contains(&OmitType::Peer))
+        || (entry.dev && omit.contains(&OmitType::Dev))
+        || (entry.optional && omit.contains(&OmitType::Optional))
+        || (entry.dev_optional
+            && omit.contains(&OmitType::Optional)
+            && omit.contains(&OmitType::Dev))
+}
+
+/// Mirrors `npm-install-checks/lib/index.js#L25-L83` (`checkPlatform` and `checkList`).
+fn check_platform_entry(
+    entry: &LockfilePackage<'_>,
+    os: &str,
+    cpu: &str,
+    libc: Option<&str>,
+) -> bool {
+    let os_ok = entry
+        .os
+        .as_ref()
+        .is_none_or(|list| check_platform_list(os, list));
+    let cpu_ok = entry
+        .cpu
+        .as_ref()
+        .is_none_or(|list| check_platform_list(cpu, list));
+    let libc_ok = match &entry.libc {
+        None => true,
+        // Mirrors `npm-install-checks/lib/index.js#L37-L39`: if `target.libc` is set and the
+        // environment has no libc (e.g. macOS/Windows), `libcOk` is always `false`.
+        Some(_) if libc.is_none() => false,
+        Some(list) => libc.is_some_and(|l| check_platform_list(l, list)),
+    };
+    os_ok && cpu_ok && libc_ok
+}
+
+fn check_platform_list(value: &str, list: &StringOrList<'_>) -> bool {
+    let items = list.as_slice_iter();
+    if items.len() == 1 && items[0] == "any" {
+        return true;
+    }
+    let mut negated = 0usize;
+    let mut matched = false;
+    for entry in &items {
+        if let Some(test) = entry.strip_prefix('!') {
+            negated += 1;
+            if value == test {
+                return false;
+            }
+        } else if value == *entry {
+            matched = true;
+        }
+    }
+    matched || negated == items.len()
+}
+
+// ============================================================================
+// Registry URL & Path Containment Validation
+// ============================================================================
+
+/// Validates that `resolved` is a registry tarball URL (not git, file tarball, or arbitrary remote
+/// URL), mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
+/// (`#isRegistryResolvedTarball`) and `workspaces/arborist/lib/node.js#L590-L600`
+/// (`isRegistryDependency`).
+fn validate_registry_resolved(
+    loc: &str,
+    pkg_name: &str,
+    resolved: &str,
+    effective: &EffectiveConfig,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    // Reject non-registry dependency specifiers (git, file, remote URL) on incoming edges.
+    if let Some(specs) = incoming_specs {
+        for &spec in specs {
+            if is_non_registry_spec(spec) {
+                return Err(IneligibleReason::NonRegistryResolved {
+                    path: loc.to_owned(),
+                    resolved: Some(resolved.to_owned()),
+                    detail: format!("incoming dependency spec `{spec}` is not a registry spec"),
+                });
+            }
+        }
+    }
+
+    // Must be an `http://` or `https://` URL (rejects `git+...`, `git://`, `file:...`, etc.).
+    let Some(resolved_url) = ParsedHttpUrl::parse(resolved) else {
+        return Err(IneligibleReason::NonRegistryResolved {
+            path: loc.to_owned(),
+            resolved: Some(resolved.to_owned()),
+            detail: "resolved value is not an HTTP(S) registry tarball URL".to_owned(),
+        });
+    };
+
+    // Reject git URLs hosted over HTTPS (e.g. `https://github.com/foo/bar.git#deadbeef`).
+    if resolved_url.path.ends_with(".git") || resolved.contains('#') {
+        return Err(IneligibleReason::NonRegistryResolved {
+            path: loc.to_owned(),
+            resolved: Some(resolved.to_owned()),
+            detail: "resolved URL appears to be a git repository".to_owned(),
+        });
+    }
+
+    // Determine configured registry for this package's scope (mirroring `pickRegistry`).
+    let configured_registry = pkg_name
+        .split_once('/')
+        .filter(|(scope, _)| scope.starts_with('@'))
+        .and_then(|(scope, _)| {
+            effective
+                .scoped_registries
+                .get(&scope.to_ascii_lowercase())
+                .map(String::as_str)
+        })
+        .unwrap_or(effective.registry.as_str());
+
+    let matches_configured = ParsedHttpUrl::parse(configured_registry)
+        .is_some_and(|reg| resolved_url.matches_registry(&reg));
+
+    // Also allow the default public npm registry URL (`https://registry.npmjs.org/<pkg>/-/<file>.tgz`)
+    // since npm treats `registry.npmjs.org` as a magic default registry host that is rewritten via
+    // `replace-registry-host` (`reify.js#L989-L1039`).
+    let matches_default_npm = ParsedHttpUrl::parse(DEFAULT_REGISTRY)
+        .is_some_and(|reg| resolved_url.matches_registry(&reg))
+        && resolved_url.path.contains("/-/");
+
+    if !matches_configured && !matches_default_npm {
+        return Err(IneligibleReason::NonRegistryResolved {
+            path: loc.to_owned(),
+            resolved: Some(resolved.to_owned()),
+            detail: format!(
+                "resolved URL does not match configured registry `{configured_registry}`"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Returns `true` if a `package.json` dependency specifier is clearly non-registry (`git`,
+/// `github:`, `file:`, `http://`, `https://`, etc.).
+fn is_non_registry_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    // Unwrap `npm:<name>@<subspec>` aliases before classifying.
+    let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
+        match rest.rfind('@') {
+            Some(at) if at > 0 => &rest[at + 1..],
+            _ => return false,
+        }
+    } else {
+        trimmed
+    };
+
+    let lower = inner.to_ascii_lowercase();
+    lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("gist:")
+        || lower.starts_with("file:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("link:")
+        || lower.starts_with("workspace:")
+        // Hosted git shorthand like `user/repo` or `user/repo#branch` (not a scoped package).
+        || (!inner.starts_with('@') && inner.contains('/'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHttpUrl<'a> {
+    scheme: &'a str,
+    host: String,
+    port: u16,
+    path: &'a str,
+}
+
+impl<'a> ParsedHttpUrl<'a> {
+    fn parse(input: &'a str) -> Option<Self> {
+        let (scheme, default_port, rest) = if let Some(r) = input.strip_prefix("https://") {
+            ("https", 443, r)
+        } else {
+            let r = input.strip_prefix("http://")?;
+            ("http", 80, r)
+        };
+
+        // Strip query and fragment from path comparison.
+        let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
+        let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
+
+        let (authority, path) = match before_query.find('/') {
+            Some(idx) => (&before_query[..idx], &before_query[idx..]),
+            None => (before_query, "/"),
+        };
+        if authority.is_empty() {
+            return None;
+        }
+        // Strip optional `user:pass@` userinfo.
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        if hostport.is_empty() {
+            return None;
+        }
+
+        let (host, port) = if hostport.starts_with('[') {
+            let close = hostport.find(']')?;
+            let host = &hostport[..=close];
+            let port_part = &hostport[close + 1..];
+            let port = if let Some(p) = port_part.strip_prefix(':') {
+                p.parse::<u16>().ok()?
+            } else if port_part.is_empty() {
+                default_port
+            } else {
+                return None;
+            };
+            (host.to_ascii_lowercase(), port)
+        } else if let Some((h, p)) = hostport.rsplit_once(':') {
+            if h.is_empty() {
+                return None;
+            }
+            let port = p.parse::<u16>().ok()?;
+            (h.to_ascii_lowercase(), port)
+        } else {
+            (hostport.to_ascii_lowercase(), default_port)
+        };
+
+        Some(Self {
+            scheme,
+            host,
+            port,
+            path,
+        })
+    }
+
+    fn matches_registry(&self, registry: &Self) -> bool {
+        if self.scheme != registry.scheme
+            || self.host != registry.host
+            || self.port != registry.port
+        {
+            return false;
+        }
+        let reg_path = registry.path.trim_end_matches('/');
+        if reg_path.is_empty() {
+            return self.path.starts_with('/');
+        }
+        self.path == reg_path || self.path.starts_with(&format!("{reg_path}/"))
+    }
+}
+
+/// Validates that a relative lockfile path stays strictly inside the project root and does not
+/// collapse back to `""`, mirroring `workspaces/arborist/lib/arborist/load-virtual.js#L174-L197`.
+fn validate_contained_relpath(raw: &str, context_loc: &str) -> Result<(), IneligibleReason> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(IneligibleReason::InvalidLocation {
+            path: context_loc.to_owned(),
+            detail: "path is empty or contains NUL".to_owned(),
+        });
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || has_windows_drive_prefix(raw) {
+        return Err(IneligibleReason::InvalidLocation {
+            path: context_loc.to_owned(),
+            detail: format!("`{raw}` must be a relative path"),
+        });
+    }
+
+    let mut depth: usize = 0;
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| IneligibleReason::InvalidLocation {
+                        path: context_loc.to_owned(),
+                        detail: format!("`{raw}` escapes the project root"),
+                    })?;
+            }
+            _ => depth = depth.saturating_add(1),
+        }
+    }
+
+    if depth == 0 {
+        return Err(IneligibleReason::InvalidLocation {
+            path: context_loc.to_owned(),
+            detail: format!("`{raw}` collapses to project root"),
+        });
+    }
+
+    Ok(())
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_relpath(raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
+}
+
+fn is_inside_node_modules(loc: &str) -> bool {
+    loc.starts_with("node_modules/") || loc.contains("/node_modules/")
+}
+
+fn node_modules_depth(loc: &str) -> usize {
+    let mut count = 0usize;
+    if loc.starts_with("node_modules/") {
+        count += 1;
+    }
+    count + loc.matches("/node_modules/").count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_platform() -> Platform {
+        Platform::new("darwin", "arm64", None::<String>)
+    }
+
+    #[test]
+    fn env_replace_mirrors_npm_semantics() {
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar".to_owned());
+        env.insert("EMPTY".to_owned(), String::new());
+
+        assert_eq!(env_replace("${FOO}", &env), "bar");
+        assert_eq!(env_replace("pre-${FOO}-post", &env), "pre-bar-post");
+        assert_eq!(env_replace("${MISSING}", &env), "${MISSING}");
+        assert_eq!(env_replace("${MISSING?}", &env), "");
+        assert_eq!(env_replace("${EMPTY}", &env), "");
+        assert_eq!(env_replace(r"\${FOO}", &env), "${FOO}");
+        assert_eq!(env_replace(r"\\${FOO}", &env), r"\bar");
+        assert_eq!(env_replace(r"\\\${FOO}", &env), r"\${FOO}");
+    }
+
+    #[test]
+    fn npmrc_ini_handles_quotes_comments_arrays_and_sections() {
+        let mut env = BTreeMap::new();
+        env.insert("STRAT".to_owned(), "hoisted".to_owned());
+        let rc = r#"
+            # leading comment
+            ; semicolon comment
+            install-strategy = "${STRAT}"
+            omit[] = dev ; inline comment
+            omit[] = optional # hash comment
+            ignore-scripts
+            [ignored-section]
+            install-strategy = linked
+        "#;
+        let layer = parse_npmrc_layer(rc, &env);
+        assert_eq!(
+            layer.install_strategy,
+            Some(ConfigValue::Valid(InstallStrategy::Hoisted))
+        );
+        assert_eq!(
+            layer.omit,
+            Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
+        );
+        assert_eq!(layer.ignore_scripts, Some(ConfigValue::Valid(true)));
+    }
+
+    #[test]
+    fn config_precedence_cli_over_env_over_project_over_user_over_global() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "NPM_CONFIG_INSTALL_STRATEGY".to_owned(),
+            "hoisted".to_owned(),
+        );
+        env.insert("npm_config_omit".to_owned(), "dev\n\npeer".to_owned());
+
+        let cfg = NpmConfig::from_sources(
+            Some("install-strategy = nested\nignore-scripts = true"),
+            Some("install-strategy = shallow"),
+            Some("install-strategy = linked\nomit[] = optional"),
+            &env,
+            test_platform(),
+        );
+
+        let cli = parse_cli_flags(&["--omit=optional", "--no-ignore-scripts"]).unwrap();
+        let eff = flatten_config(&cfg, &cli, InstallCommand::Ci).unwrap();
+        assert!(!eff.ignore_scripts);
+        assert_eq!(eff.omit, BTreeSet::from([OmitType::Optional]));
+    }
+
+    #[test]
+    fn invalid_tree_config_value_is_ineligible_not_default() {
+        let env = BTreeMap::new();
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            Some("install-strategy = bogus"),
+            &env,
+            test_platform(),
+        );
+        let cli = ConfigLayer::default();
+        let err = flatten_config(&cfg, &cli, InstallCommand::Ci).unwrap_err();
+        assert!(matches!(
+            err,
+            IneligibleReason::InvalidConfig { ref key, ref value, .. }
+                if key == "install-strategy" && value == "bogus"
+        ));
+    }
+
+    #[test]
+    fn platform_check_mirrors_npm_install_checks() {
+        let pkg = LockfilePackage {
+            os: Some(StringOrList::List(vec![Cow::Borrowed("!win32")])),
+            cpu: Some(StringOrList::List(vec![
+                Cow::Borrowed("x64"),
+                Cow::Borrowed("arm64"),
+            ])),
+            libc: Some(StringOrList::Single(Cow::Borrowed("glibc"))),
+            ..LockfilePackage::default()
+        };
+
+        assert!(check_platform_entry(&pkg, "linux", "arm64", Some("glibc")));
+        assert!(!check_platform_entry(&pkg, "linux", "arm64", Some("musl")));
+        // Non-Linux (libc = None) MUST fail whenever target specifies libc.
+        assert!(!check_platform_entry(&pkg, "darwin", "arm64", None));
+        assert!(!check_platform_entry(&pkg, "win32", "x64", Some("glibc")));
+
+        let any_pkg = LockfilePackage {
+            os: Some(StringOrList::List(vec![Cow::Borrowed("any")])),
+            ..LockfilePackage::default()
+        };
+        assert!(check_platform_entry(&any_pkg, "win32", "ia32", None));
+    }
+}
