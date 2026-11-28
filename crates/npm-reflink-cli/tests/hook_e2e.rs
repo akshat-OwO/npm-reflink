@@ -3684,3 +3684,157 @@ fn hook_typescript_fast_path_esbuild_and_dprint_work() {
         String::from_utf8_lossy(&dprint_out.stdout)
     );
 }
+
+/// A failed install must roll back only its own publication. Here the first install's required
+/// dependency script blocks until a second `npm ci --ignore-scripts` has published a new tree on
+/// the Fast-Path, then fails. The second install's tree and Hidden Lockfile must survive.
+#[test]
+#[cfg(unix)]
+fn hook_failed_build_rollback_spares_overlapping_install() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_failed_build_rollback_spares_overlapping_install") {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let gate = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (bad_tgz, bad_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"gated-bad","version":"1.0.0","license":"MIT","scripts":{"install":"node gate.js"}}"#,
+            0o644,
+        ),
+        (
+            "gate.js",
+            b"const fs = require('node:fs');\nconst path = require('node:path');\nconst dir = process.env.NPM_REFLINK_TEST_GATE;\nif (dir) {\n  fs.writeFileSync(path.join(dir, 'started'), '');\n  const end = Date.now() + 60000;\n  while (!fs.existsSync(path.join(dir, 'release')) && Date.now() < end) {\n    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);\n  }\n}\nprocess.exit(37);\n",
+            0o644,
+        ),
+    ]);
+    write_cacache_blob(cache.path(), &bad_int, &bad_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/gated-bad/-/gated-bad-1.0.0.tgz".to_owned(), bad_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let dir = proj.path();
+    fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "overlap-fixture",
+            "version": "1.0.0",
+            "dependencies": { "gated-bad": "^1.0.0" },
+            "allowScripts": { "gated-bad": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "overlap-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "overlap-fixture",
+                    "version": "1.0.0",
+                    "dependencies": { "gated-bad": "^1.0.0" }
+                },
+                "node_modules/gated-bad": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/gated-bad/-/gated-bad-1.0.0.tgz"),
+                    "integrity": bad_int.to_sri(),
+                    "hasInstallScript": true,
+                    "license": "MIT"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. First install publishes, then blocks inside the required dependency script.
+    let mut first = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    );
+    first
+        .env("NPM_REFLINK_TEST_GATE", gate.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let first = first.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gate.path().join("started").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "first install never reached its script"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. A second install publishes a new tree on the Fast-Path while the first is blocked.
+    let second = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second.status.success(),
+        "second install failed: {second_stderr}"
+    );
+    assert!(
+        second_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected the second install on the Fast-Path: {second_stderr}"
+    );
+    let hidden = dir.join("node_modules/.package-lock.json");
+    let second_hidden = fs::read_to_string(&hidden).unwrap();
+
+    // 3. Release the first install's script, which now fails.
+    fs::write(gate.path().join("release"), "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(37),
+        "first install: {first_stderr}"
+    );
+    assert!(
+        first_stderr.contains("\"reason\":\"superseded\""),
+        "rollback must detect the newer publication: {first_stderr}"
+    );
+
+    assert!(
+        dir.join("node_modules/gated-bad/gate.js").is_file(),
+        "the second install's tree must survive the first install's rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(&hidden).ok().as_deref(),
+        Some(second_hidden.as_str()),
+        "the second install's Hidden Lockfile must survive the first install's rollback"
+    );
+}

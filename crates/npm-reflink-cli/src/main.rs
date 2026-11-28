@@ -10,8 +10,10 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
-    eligibility::{NpmRuntime, Platform, evaluate_dir},
-    fast_path::{FastPathOptions, is_debug_enabled_in, run_fast_path},
+    eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir},
+    fast_path::{
+        FastPathOptions, PublishedTree, is_debug_enabled_in, rollback_publication, run_fast_path,
+    },
 };
 use npm_reflink_fs::Materializer;
 
@@ -35,6 +37,22 @@ enum Command {
 
     /// Manage the Node.js preload hook (`hook.cjs`).
     Hook(HookArgs),
+
+    /// Roll back a Fast-Path publication after a required lifecycle script failed. Reads the
+    /// `publishedTrees` JSON array from stdin and prints a JSON outcome.
+    #[command(hide = true)]
+    RollbackPublication(RollbackPublicationArgs),
+}
+
+#[derive(Debug, Args)]
+struct RollbackPublicationArgs {
+    /// Project root containing the published `node_modules`.
+    #[arg(long)]
+    cwd: PathBuf,
+
+    /// npm install command that published the trees (`ci` or `install`).
+    #[arg(long)]
+    command: String,
 }
 
 #[derive(Debug, Args)]
@@ -118,6 +136,41 @@ fn main() -> ExitCode {
         Some(Command::Plan(args)) => run_plan(args),
         Some(Command::FastPath(args)) => run_fast_path_cmd(args),
         Some(Command::Hook(args)) => run_hook_cmd(args),
+        Some(Command::RollbackPublication(args)) => run_rollback_publication_cmd(args),
+    }
+}
+
+fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> ExitCode {
+    let command = match args.command.as_str() {
+        "ci" | "clean-install" => InstallCommand::Ci,
+        "install" | "i" | "add" => InstallCommand::Install,
+        other => {
+            eprintln!("npm-reflink rollback-publication: unsupported command `{other}`");
+            return ExitCode::FAILURE;
+        }
+    };
+    let trees: Vec<PublishedTree> = match serde_json::from_reader(std::io::stdin().lock()) {
+        Ok(trees) => trees,
+        Err(err) => {
+            eprintln!("npm-reflink rollback-publication: invalid published trees JSON: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rollback_publication(&args.cwd, command, &trees, &Materializer::new()) {
+        Ok(outcome) => match serde_json::to_string(&outcome) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("failed to serialize rollback outcome: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("npm-reflink rollback-publication internal error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

@@ -317,6 +317,140 @@ pub struct PublishedTree {
     pub path: String,
     /// Whether the path existed (as a directory or symlink) before publication.
     pub existed: bool,
+    /// Identity of the tree this run published, recorded under the project lock. Rollback only
+    /// touches a tree whose current identity still matches, so it never deletes a newer
+    /// publication. `None` on platforms without stable file identities, where rollback is skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<FsIdentity>,
+    /// Identity of the root Hidden Lockfile this run published (root tree only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<FsIdentity>,
+}
+
+/// Stable filesystem identity (`st_dev`, `st_ino`) of a published path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Returns the identity of `path` without following a final symlink.
+fn fs_identity(path: &Path) -> Option<FsIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(FsIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Result of [`rollback_publication`], printed as JSON by `npm-reflink rollback-publication`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackOutcome {
+    /// Whether this run's publication was rolled back.
+    pub rolled_back: bool,
+    /// Why nothing was rolled back (`superseded`, `no-identity`, `no-root-tree`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Restores what npm's reify rollback (`_rollbackCreateSparseTree` around `[_build]` in
+/// `workspaces/arborist/lib/arborist/reify.js`) leaves behind after a required dependency or
+/// workspace lifecycle script fails, so a retry runs the scripts again instead of reporting a
+/// no-op.
+///
+/// Runs under the project lock and only when the root tree and root Hidden Lockfile still have the
+/// identities this run published; an overlapping install that published since is left untouched.
+/// The Hidden Lockfile is removed first so an interrupted rollback never yields a no-op. Trees that
+/// did not exist are removed; trees that existed are emptied, keeping the user dot-entries
+/// `install` preserves (`ci` wipes everything).
+pub fn rollback_publication(
+    cwd: &Path,
+    command: InstallCommand,
+    trees: &[PublishedTree],
+    materializer: &dyn PackageMaterializer,
+) -> Result<RollbackOutcome, FastPathError> {
+    let skipped = |reason: &str| RollbackOutcome {
+        rolled_back: false,
+        reason: Some(reason.to_owned()),
+    };
+    let Some(root) = trees.iter().find(|t| t.path == "node_modules") else {
+        return Ok(skipped("no-root-tree"));
+    };
+    let (Some(root_identity), Some(lockfile_identity)) = (root.identity, root.lockfile) else {
+        return Ok(skipped("no-identity"));
+    };
+
+    let root_nm = cwd.join("node_modules");
+    let hidden_lockfile = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let _project_lock = materializer
+        .acquire_project_lock(&root_nm)
+        .map_err(|source| FastPathError::Io {
+            operation: "acquire_project_lock",
+            path: root_nm.clone(),
+            source,
+        })?;
+
+    if fs_identity(&root_nm) != Some(root_identity)
+        || fs_identity(&hidden_lockfile) != Some(lockfile_identity)
+    {
+        return Ok(skipped("superseded"));
+    }
+
+    fs::remove_file(&hidden_lockfile).map_err(|source| FastPathError::Io {
+        operation: "remove_hidden_lockfile",
+        path: hidden_lockfile.clone(),
+        source,
+    })?;
+
+    let preserve_dots = command == InstallCommand::Install;
+    // Workspace trees first, the root last (publication order reversed).
+    let ordered = trees
+        .iter()
+        .filter(|t| t.path != "node_modules")
+        .chain(std::iter::once(root));
+    for tree in ordered {
+        let target = cwd.join(&tree.path);
+        if tree.identity.is_none() || fs_identity(&target) != tree.identity {
+            continue;
+        }
+        if let Some(handle) = materializer
+            .stage_remove(&target, tree.existed && preserve_dots)
+            .map_err(|source| FastPathError::Io {
+                operation: "stage_remove",
+                path: target.clone(),
+                source,
+            })?
+        {
+            materializer
+                .commit_swap(handle)
+                .map_err(|source| FastPathError::Io {
+                    operation: "commit_swap",
+                    path: target.clone(),
+                    source,
+                })?;
+        }
+        if tree.existed && fs::symlink_metadata(&target).is_err() {
+            fs::create_dir_all(&target).map_err(|source| FastPathError::Io {
+                operation: "create_dir",
+                path: target.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(RollbackOutcome {
+        rolled_back: true,
+        reason: None,
+    })
 }
 
 /// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
@@ -745,7 +879,7 @@ pub fn run_fast_path(
         ));
     }
 
-    let published_trees: Vec<PublishedTree>;
+    let mut published_trees: Vec<PublishedTree>;
 
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
     //    `node_modules` entries), before touching any live directory.
@@ -836,6 +970,8 @@ pub fn run_fast_path(
             .map(|path| PublishedTree {
                 existed: tree_existed(&path),
                 path,
+                identity: None,
+                lockfile: None,
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer);
@@ -913,6 +1049,13 @@ pub fn run_fast_path(
         // Phase 2: All swaps and Hidden Lockfile succeeded — now delete displaced previous trees
         // and sweep any dead-PID leftovers while still holding the project lock.
         publish_tx.commit();
+        // Record what this run published while still holding the lock (see `rollback_publication`).
+        for tree in &mut published_trees {
+            tree.identity = fs_identity(&opts.cwd.join(&tree.path));
+            if tree.path == "node_modules" {
+                tree.lockfile = fs_identity(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
+            }
+        }
         let _ = materializer.sweep_stale_siblings(&root_nm_abs);
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm_abs = opts.cwd.join(ws_rel).join("node_modules");

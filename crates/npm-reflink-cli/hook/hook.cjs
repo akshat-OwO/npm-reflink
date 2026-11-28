@@ -297,49 +297,31 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
   );
 }
 
-// User dot-entries `npm install` keeps in an existing `node_modules` (mirrors
-// `is_preserved_user_dot_name` in `npm-reflink-fs/src/swap.rs`).
-function isPreservedUserDotName(name) {
-  return (
-    name.startsWith('.') &&
-    name !== '.bin' &&
-    name !== '.package-lock.json' &&
-    name !== '.store' &&
-    !name.startsWith('.npm-reflink-')
-  );
-}
-
-// After a required dependency or workspace lifecycle script fails, restore what npm's reify
-// rollback (`_rollbackCreateSparseTree`, run around `[_build]` in
-// `workspaces/arborist/lib/arborist/reify.js`) leaves behind, so a retry runs the scripts again
-// instead of seeing a fresh Hidden Lockfile and reporting a no-op. Trees that did not exist are
-// removed; trees that existed keep only the user dot-entries `install` preserves (`ci` wipes
-// everything). The Hidden Lockfile goes first so an interrupted cleanup can never yield a no-op.
-function rollbackPublishedTrees(fs, path, where, publishedTrees, command) {
-  try {
-    fs.rmSync(path.join(where, 'node_modules', '.package-lock.json'), { force: true });
-  } catch (err) {
-    debugLog(`rollback: could not remove Hidden Lockfile: ${err && err.message}`);
+// After a required dependency or workspace lifecycle script fails, ask Rust to restore what npm's
+// reify rollback leaves behind, so a retry runs the scripts again instead of seeing a fresh Hidden
+// Lockfile and reporting a no-op. Rust takes the project lock and rolls back only trees whose
+// identity still matches this run's publication, so an overlapping install is never deleted.
+function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) {
+  if (publishedTrees.length === 0) {
+    return;
   }
-  for (const tree of publishedTrees) {
-    if (!tree || typeof tree.path !== 'string') {
-      continue;
+  try {
+    const res = spawnSync(bin, ['rollback-publication', '--cwd', where, '--command', command], {
+      encoding: 'utf8',
+      input: JSON.stringify(publishedTrees),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 120_000,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) {
+      debugLog(
+        `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}): ${res.stderr || ''}`,
+      );
+      return;
     }
-    const abs = path.join(where, tree.path);
-    try {
-      if (!tree.existed) {
-        fs.rmSync(abs, { recursive: true, force: true });
-        continue;
-      }
-      for (const name of fs.readdirSync(abs)) {
-        if (command === 'install' && isPreservedUserDotName(name)) {
-          continue;
-        }
-        fs.rmSync(path.join(abs, name), { recursive: true, force: true });
-      }
-    } catch (err) {
-      debugLog(`rollback: could not restore ${tree.path}: ${err && err.message}`);
-    }
+    debugLog(`rollback: ${(res.stdout || '').trim()}`);
+  } catch (err) {
+    debugLog(`rollback: failed: ${err && err.message}`);
   }
 }
 
@@ -635,7 +617,7 @@ function rollbackPublishedTrees(fs, path, where, publishedTrees, command) {
                 }
                 continue;
               }
-              rollbackPublishedTrees(fs, path, where, publishedTrees, parsed.command);
+              rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
               throw scriptErr;
             }
 
