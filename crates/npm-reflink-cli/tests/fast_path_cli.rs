@@ -2074,8 +2074,9 @@ fn install_revalidates_tree_published_while_staging() {
     );
 }
 
-/// Runs `gc` from inside `materialize_package`, after the install looked its Store Entries up
-/// and before it reads them, and checks that the install's store lock keeps `gc` from evicting.
+/// Runs `gc` from inside `materialize_package`, after a Fast-Path Install or an Extract Hook
+/// request looked its Store Entry up and before it reads it, and checks that the Store Lock keeps
+/// `gc` from evicting.
 #[test]
 fn gc_cannot_evict_entries_an_install_is_materializing() {
     use std::{
@@ -2236,7 +2237,30 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         "module.exports = 1;\n"
     );
 
-    // Once the install has released the lock, the same collection evicts the entry.
+    // The Extract Hook holds the same lock while it materializes.
+    let extract = npm_reflink_core::extract::ExtractService::new(
+        npm_reflink_core::cacache::CacacheBridge::new(
+            Store::new(store_dir.path()),
+            cache_dir.path().join("_cacache"),
+        ),
+        GcDuringMaterialize {
+            inner: Materializer::new(),
+            store: Store::new(store_dir.path()),
+            gc_attempts: AtomicUsize::new(0),
+        },
+    );
+    let dest = scratch.path().join("extract/node_modules/left-pad");
+    let outcome = extract.extract(&integrity, &dest, false, "t1").unwrap();
+    assert!(
+        matches!(
+            outcome,
+            npm_reflink_core::extract::ExtractOutcome::Hit { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert!(dest.join("index.js").is_file());
+
+    // Once nothing holds the lock, the same collection evicts the entry.
     let report = materializer.gc().unwrap();
     assert_eq!(report.removed.len(), 1);
     assert!(materializer.store.lookup(&integrity).is_none());
