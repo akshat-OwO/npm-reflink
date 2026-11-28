@@ -402,9 +402,11 @@ lima_identity() {
   dir_identity "$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)"
 }
 
-lima_disk_identity() {
+# disk_identity <inventory> <name>: identity of disk <name> in a `limactl disk list --json`
+# inventory, or failure when the inventory does not list it.
+disk_identity() {
   local line
-  line="$(limactl disk list --json 2>/dev/null | grep -F "\"name\":\"$1\"")" || return 1
+  line="$(printf '%s\n' "$1" | grep -F "\"name\":\"$2\"")" || return 1
   dir_identity "$(printf '%s\n' "$line" | sed -n 's/.*"dir":"\([^"]*\)".*/\1/p')"
 }
 
@@ -415,12 +417,9 @@ marker_get() {
   sed -n "s/^$1=//p" "$LIMA_MARKER"
 }
 
-# Records the instance if this run got as far as creating it, then stops with the message.
+# Stops a failed lima-up. The instance is recorded only after `sandbox.sh up` succeeds: after a
+# failure this run cannot prove the VM under that name is its own, so lima-down leaves it.
 lima_up_failed() {
-  local identity
-  if lima_exists && identity="$(lima_identity)"; then
-    printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
-  fi
   die "$1; run 'lima-down' to remove what this lima-up created"
 }
 
@@ -452,7 +451,8 @@ cmd_lima_up() {
   printf 'state=starting\n' > "$LIMA_MARKER"
   for disk in $LIMA_DISKS; do
     limactl disk create "$disk" --size "$size" --format "$format" || lima_up_failed "creating Lima disk ${disk} failed"
-    identity="$(lima_disk_identity "$disk")" || lima_up_failed "cannot read the identity of Lima disk ${disk}"
+    identity="$(disk_identity "$(limactl disk list --json)" "$disk")" \
+      || lima_up_failed "cannot read the identity of Lima disk ${disk}"
     printf 'disk=%s %s\n' "$disk" "$identity" >> "$LIMA_MARKER"
   done
   "${REPO_ROOT}/scripts/sandbox.sh" up || lima_up_failed "sandbox.sh up failed"
@@ -475,31 +475,33 @@ cmd_lima_down() {
     log "lima-up did not start ${LIMA_INSTANCE}; leaving it alone"
     return 0
   fi
-  local recorded name identity kept=0
+  # Any failure below keeps the marker, so lima-down can be re-run; deleted resources are skipped.
+  local recorded inventory name identity kept=0
   recorded="$(marker_get instance)"
   if lima_exists; then
     if [ -n "$recorded" ] && [ "$(lima_identity)" = "$recorded" ]; then
       limactl stop "$LIMA_INSTANCE" >/dev/null 2>&1 || true
-      limactl delete --force "$LIMA_INSTANCE"
+      limactl delete --force "$LIMA_INSTANCE" || die "cannot delete ${LIMA_INSTANCE}; keeping the marker so lima-down can retry"
       log "Deleted ${LIMA_INSTANCE}"
     else
-      log "${LIMA_INSTANCE} was not created by this lima-up (or was replaced); leaving it alone"
+      log "${LIMA_INSTANCE} is not one this lima-up recorded (it may be from a failed start, or a replacement); leaving it alone"
       kept=1
     fi
   fi
+  inventory="$(limactl disk list --json)" || die "cannot list Lima disks; keeping the marker so lima-down can retry"
   while read -r name identity; do
     [ -n "$name" ] || continue
-    if [ "$(lima_disk_identity "$name")" = "$identity" ]; then
-      limactl disk delete "$name"
+    if [ "$(disk_identity "$inventory" "$name")" = "$identity" ]; then
+      limactl disk delete "$name" || die "cannot delete Lima disk ${name}; keeping the marker so lima-down can retry"
       log "Deleted Lima disk ${name}"
-    elif limactl disk list --json 2>/dev/null | grep -Fq "\"name\":\"${name}\""; then
+    elif printf '%s\n' "$inventory" | grep -Fq "\"name\":\"${name}\""; then
       log "Lima disk ${name} was replaced since lima-up; leaving it alone"
       kept=1
     fi
   done <<< "$(marker_get disk)"
   rm -f "$LIMA_MARKER"
   if [ "$kept" != 0 ]; then
-    log "Left resources this run did not create; ask the user before deleting them"
+    log "Left resources this run did not record; ask the user before deleting them"
   fi
 }
 
