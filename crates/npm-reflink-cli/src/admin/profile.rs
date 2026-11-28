@@ -36,7 +36,8 @@ const FISH_FILE: &str = "npm-reflink.fish";
 pub enum Shell {
     /// `$ZDOTDIR/.zshrc` (default `~/.zshrc`).
     Zsh,
-    /// `~/.bashrc`, plus `~/.bash_profile` on macOS when it does not source `~/.bashrc`.
+    /// `~/.bashrc`, plus an existing `~/.bash_profile` on macOS when it does not source
+    /// `~/.bashrc`.
     Bash,
     /// `~/.config/fish/conf.d/npm-reflink.fish`.
     Fish,
@@ -222,11 +223,9 @@ fn enable_targets(env: &AdminEnv, shells: &[Shell]) -> Result<Vec<(Shell, PathBu
                 Some(bytes) => !sources_bashrc(&bytes),
                 None => false,
             };
-        // On macOS a login shell reads only `~/.bash_profile`; don't create `~/.bashrc` when
-        // that profile gets the block anyway.
-        if exists(&bashrc) || !profile_needs_block {
-            targets.push((Shell::Bash, bashrc));
-        }
+        // Interactive non-login shells read only `~/.bashrc`, and on macOS login shells read
+        // only `~/.bash_profile`, so both get the block.
+        targets.push((Shell::Bash, bashrc));
         if profile_needs_block {
             targets.push((Shell::Bash, bash_profile));
         }
@@ -648,12 +647,15 @@ mod tests {
             vec![(Shell::Bash, home.join(".bashrc"))]
         );
 
-        // macOS without `.bashrc`: only the login profile gets the block.
+        // macOS without `.bashrc`: non-login shells still need it, so both get the block.
         fs::remove_file(home.join(".bashrc")).unwrap();
         fs::write(home.join(".bash_profile"), "export A=1\n").unwrap();
         assert_eq!(
             enable_targets(&env, &[Shell::Bash]).unwrap(),
-            vec![(Shell::Bash, home.join(".bash_profile"))]
+            vec![
+                (Shell::Bash, home.join(".bashrc")),
+                (Shell::Bash, home.join(".bash_profile")),
+            ]
         );
 
         let bare = env_in(home, &[("SHELL", "/bin/tcsh")], false);
@@ -670,6 +672,37 @@ mod tests {
                 Path::new("/xdg/fish/conf.d/npm-reflink.fish").into()
             )]
         );
+    }
+
+    #[test]
+    fn macos_bash_gets_bashrc_and_login_profile_and_disable_restores_both() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let profile = home.join(".bash_profile");
+        fs::write(&profile, "export A=1\n").unwrap();
+        let env = env_in(home, &[("SHELL", "/bin/zsh")], true);
+
+        let out = enable(&env, &[Shell::Bash], false, None).unwrap();
+        assert!(out.contains("created   ~/.bashrc\n"), "{out}");
+        assert!(out.contains("updated   ~/.bash_profile\n"), "{out}");
+        let hook = env.hook_path();
+        for path in [home.join(".bashrc"), profile.clone()] {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&require_fragment(&hook)),
+                "{}",
+                path.display()
+            );
+        }
+
+        let out = disable(&env).unwrap();
+        assert!(out.contains("deleted ~/.bashrc\n"), "{out}");
+        assert!(
+            out.contains("removed block from ~/.bash_profile\n"),
+            "{out}"
+        );
+        assert!(!home.join(".bashrc").exists());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "export A=1\n");
     }
 
     #[cfg(unix)]
