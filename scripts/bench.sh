@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Benchmark harness for npm-reflink comparing npm ci, npm install, pnpm, bun,
-# and (once implemented in issue #9) npm-reflink across pinned commits of
-# microsoft/TypeScript and WordPress/gutenberg.
+# and npm-reflink (`npm ci` with the hook loaded) across pinned commits of
+# microsoft/TypeScript, WordPress/gutenberg, and microsoft/vscode.
 #
 # Runs natively on macOS or Linux, or inside the npm-reflink-dev Lima VM across
 # /mnt/btrfs, /mnt/xfs, and /mnt/ext4 via --lima.
@@ -22,6 +22,15 @@ readonly TS_REPO_URL="https://github.com/microsoft/TypeScript.git"
 readonly TS_COMMIT="050880ce59e30b356b686bd3144efe24f875ebc8"
 readonly GUTENBERG_REPO_URL="https://github.com/WordPress/gutenberg.git"
 readonly GUTENBERG_COMMIT="b57a0d1f92ff5e7de75be1d371f0870da903b3a2"
+# `1.148.0`. VS Code moved to pnpm in `1.146.0` and ships no `package-lock.json`,
+# so the harness generates one (see ensure_npm_lockfile).
+readonly VSCODE_REPO_URL="https://github.com/microsoft/vscode.git"
+readonly VSCODE_COMMIT="661626d0e72f97806550790a98fb87116c9db825"
+
+# The npm-reflink binary under test, and the hook it writes into the scratch
+# directory. Set in main and run_benchmark_suite.
+NPM_REFLINK_BENCH_BIN="${NPM_REFLINK_BENCH_BIN:-}"
+NPM_REFLINK_HOOK=""
 
 usage() {
   cat <<EOF
@@ -31,8 +40,8 @@ Options:
   --quick                 Fast pass: defaults to the 'typescript' repo with
                           reduced hyperfine runs (cold: 1, warm-worktree: 2,
                           repeat: 2; warmup: 0). Target: < 10 minutes.
-  --repo <name>           Repo to benchmark: typescript, gutenberg, or all
-                          (default: all; typescript when --quick is set).
+  --repo <name>           Repo to benchmark: typescript, gutenberg, vscode,
+                          or all (default: all; typescript when --quick is set).
   --scenario <name>       Scenario: cold, warm-worktree, repeat, or all
                           (default: all).
   --tool <name>           Tool: npm-ci, npm-install, pnpm, bun, npm-reflink,
@@ -43,6 +52,11 @@ Options:
   --runs <n>              Override hyperfine --runs for warm-worktree & repeat.
   --cold-runs <n>         Override hyperfine --runs for cold scenario.
   --warmup <n>            Override hyperfine --warmup for warm-worktree & repeat.
+  --npm-reflink-bin <path>
+                          npm-reflink binary to benchmark (default:
+                          \$NPM_REFLINK_BENCH_BIN, else the release build in
+                          \${CARGO_TARGET_DIR:-target}/release/npm-reflink).
+                          Not forwarded with --lima; the VM uses its own build.
   --lima                  Run inside the npm-reflink-dev Lima VM on /mnt/btrfs,
                           /mnt/xfs, and /mnt/ext4 (or --mount <path>).
   --mount <path>          With --lima, run only on a specific mount point.
@@ -58,6 +72,7 @@ repo_url() {
   case "$1" in
     typescript) echo "$TS_REPO_URL" ;;
     gutenberg)  echo "$GUTENBERG_REPO_URL" ;;
+    vscode)     echo "$VSCODE_REPO_URL" ;;
     *)
       echo "ERROR: unknown repo '$1'" >&2
       exit 1
@@ -69,11 +84,22 @@ repo_commit() {
   case "$1" in
     typescript) echo "$TS_COMMIT" ;;
     gutenberg)  echo "$GUTENBERG_COMMIT" ;;
+    vscode)     echo "$VSCODE_COMMIT" ;;
     *)
       echo "ERROR: unknown repo '$1'" >&2
       exit 1
       ;;
   esac
+}
+
+# Deletes a directory tree the harness created. npm-reflink Store Entries are
+# read-only, so restore owner write permission first. `chmod -R` does not
+# follow symlinks met during the walk, so nothing outside the tree changes.
+remove_tree() {
+  local dir="$1"
+  [ -e "$dir" ] || return 0
+  chmod -R u+w "$dir" 2>/dev/null || true
+  rm -rf "$dir"
 }
 
 require_cmd() {
@@ -169,7 +195,7 @@ reset_worktree() {
   sha="$(repo_commit "$repo")"
 
   if [ -e "$wt_dir" ]; then
-    git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || rm -rf "$wt_dir"
+    git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || remove_tree "$wt_dir"
   fi
   git -C "$repo_dir" worktree prune
   mkdir -p "$(dirname "$wt_dir")"
@@ -177,6 +203,72 @@ reset_worktree() {
   # Every tool installs from the same package.json, without a `packageManager`
   # pin that shims (corepack, vp, volta) would follow to a different npm.
   strip_package_manager_field "${wt_dir}/package.json"
+  # Node version pins make the same shims switch Node, and with it npm.
+  rm -f "${wt_dir}/.nvmrc" "${wt_dir}/.node-version"
+  apply_generated_npm_lockfile "$repo" "$work_dir" "$wt_dir"
+}
+
+# Repos without a package-lock.json of their own, for which the harness
+# generates one.
+repo_generates_npm_lockfile() {
+  [ "$1" = "vscode" ]
+}
+
+# For a repo without a package-lock.json, removes its pnpm files and copies in
+# the generated lockfile (once ensure_npm_lockfile made it), so every tool
+# installs the root package.json's tree from the same lockfile: npm and
+# npm-reflink directly, pnpm via `pnpm import`, and bun by migrating it.
+# The tree has peer conflicts that the repo's pnpm settings ignore, so npm
+# needs `legacy-peer-deps=true`, the setting VS Code's own `.npmrc` carried
+# until it moved to pnpm. npm-reflink's Fast-Path does not support it, so
+# npm-reflink installs through npm with the Extract Hook here.
+apply_generated_npm_lockfile() {
+  local repo="$1"
+  local work_dir="$2"
+  local wt_dir="$3"
+  repo_generates_npm_lockfile "$repo" || return 0
+  rm -f "${wt_dir}/pnpm-lock.yaml" "${wt_dir}/pnpm-workspace.yaml" "${wt_dir}/.pnpmfile.mjs" \
+    "${wt_dir}/.pnpmfile.cjs"
+  printf 'legacy-peer-deps=true\n' >"${wt_dir}/.npmrc"
+  local lock="${work_dir}/npm-locks/${repo}/package-lock.json"
+  if [ -f "$lock" ]; then
+    cp "$lock" "${wt_dir}/package-lock.json"
+  fi
+}
+
+# Generates package-lock.json once per scratch directory with
+# `npm install --package-lock-only`, under the `.npmrc` that
+# apply_generated_npm_lockfile writes. It records npm's resolution of the root
+# package.json on the day it ran. pnpm-only settings in pnpm-workspace.yaml
+# (overrides, patches, packageExtensions) do not apply. Delete
+# npm-locks/<repo>/ under the scratch directory to regenerate it.
+ensure_npm_lockfile() {
+  local repo="$1"
+  local work_dir="$2"
+  repo_generates_npm_lockfile "$repo" || return 0
+  local lock_dest="${work_dir}/npm-locks/${repo}/package-lock.json"
+  if [ -f "$lock_dest" ]; then
+    return 0
+  fi
+
+  local gen_wt="${work_dir}/worktrees/${repo}/npm-lock-gen"
+  echo "==> Generating package-lock.json for ${repo} via 'npm install --package-lock-only'"
+  reset_worktree "$repo" "$work_dir" "$gen_wt"
+  (
+    cd "$gen_wt"
+    npm_config_cache="${work_dir}/caches/npm-lock-gen" \
+      npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null
+  )
+  mkdir -p "$(dirname "$lock_dest")"
+  cp "${gen_wt}/package-lock.json" "$lock_dest"
+  remove_worktree "$repo" "$work_dir" "$gen_wt"
+  rm -rf "${work_dir}/caches/npm-lock-gen"
+  # shellcheck disable=SC2016 # The single-quoted program is JavaScript, not shell.
+  node -e '
+    const l = require(process.argv[1]);
+    const n = Object.keys(l.packages).filter((k) => k).length;
+    console.log(`    lockfileVersion ${l.lockfileVersion}, ${n} packages`);
+  ' "$lock_dest"
 }
 
 # For the npm tools, fails when `npm` inside a worktree is not the npm the
@@ -185,7 +277,7 @@ assert_same_npm() {
   local tool="$1"
   local wt_dir="$2"
   case "$tool" in
-    npm-ci | npm-install) ;;
+    npm-ci | npm-install | npm-reflink) ;;
     *) return 0 ;;
   esac
   local outside inside
@@ -205,7 +297,7 @@ remove_worktree() {
   local repo_dir="${work_dir}/repos/${repo}"
 
   if [ -e "$wt_dir" ]; then
-    git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || rm -rf "$wt_dir"
+    git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || remove_tree "$wt_dir"
   fi
   git -C "$repo_dir" worktree prune
 }
@@ -291,6 +383,10 @@ tool_install_cmd() {
       printf 'cd %q && BUN_INSTALL_CACHE_DIR=%q bun install --ignore-scripts' \
         "$wt_dir" "$cache_dir"
       ;;
+    npm-reflink)
+      printf 'cd %q && env -u NPM_REFLINK -u NPM_REFLINK_BIN -u NPM_REFLINK_DEBUG NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "--require ${NPM_REFLINK_HOOK}" "${cache_dir}/store" "${cache_dir}/npm"
+      ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
       exit 1
@@ -319,6 +415,11 @@ run_tool_install() {
     bun)
       (cd "$wt_dir" && BUN_INSTALL_CACHE_DIR="$cache_dir" bun install --ignore-scripts >/dev/null)
       ;;
+    npm-reflink)
+      (cd "$wt_dir" && env -u NPM_REFLINK -u NPM_REFLINK_BIN -u NPM_REFLINK_DEBUG \
+        NODE_OPTIONS="--require ${NPM_REFLINK_HOOK}" NPM_REFLINK_DIR="${cache_dir}/store" \
+        npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+      ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
       exit 1
@@ -338,7 +439,7 @@ internal_prepare() {
 
   case "$scenario" in
     cold)
-      rm -rf "$cache_dir"
+      remove_tree "$cache_dir"
       mkdir -p "$cache_dir"
       reset_worktree "$repo" "$work_dir" "$wt_dir"
       assert_same_npm "$tool" "$wt_dir"
@@ -378,6 +479,40 @@ warm_cache_for_tool() {
   fi
   run_tool_install "$tool" "$warm_wt" "$cache_dir"
   remove_worktree "$repo" "$work_dir" "$warm_wt"
+}
+
+# Writes the hook for NPM_REFLINK_BENCH_BIN under the scratch directory, never
+# the real ~/.npm-reflink, and sets NPM_REFLINK_HOOK to its path.
+ensure_npm_reflink_hook() {
+  local work_dir="$1"
+  local hook_home="${work_dir}/npm-reflink-hook/home"
+  mkdir -p "$hook_home"
+  NPM_REFLINK_HOOK="$(HOME="$hook_home" "$NPM_REFLINK_BENCH_BIN" hook path)"
+  if [ ! -f "$NPM_REFLINK_HOOK" ]; then
+    echo "ERROR: '${NPM_REFLINK_BENCH_BIN} hook path' did not write a hook." >&2
+    exit 1
+  fi
+}
+
+# With a warm store, installs one more worktree with NPM_REFLINK_DEBUG=1 and
+# prints the hook's decision, so the log shows whether the timed runs take the
+# Fast-Path Install or fall back to npm with the Extract Hook, and why.
+report_npm_reflink_path() {
+  local repo="$1"
+  local work_dir="$2"
+  local cache_dir="${work_dir}/caches/${repo}/npm-reflink"
+  local probe_wt="${work_dir}/worktrees/${repo}/probe-npm-reflink"
+  local log="${work_dir}/results/${repo}-npm-reflink-path.log"
+  mkdir -p "$(dirname "$log")"
+  reset_worktree "$repo" "$work_dir" "$probe_wt"
+  (cd "$probe_wt" && env -u NPM_REFLINK -u NPM_REFLINK_BIN NPM_REFLINK_DEBUG=1 \
+    NODE_OPTIONS="--require ${NPM_REFLINK_HOOK}" NPM_REFLINK_DIR="${cache_dir}/store" \
+    npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund \
+    >/dev/null 2>"$log")
+  remove_worktree "$repo" "$work_dir" "$probe_wt"
+  echo "  -> npm-reflink path with a warm store (${log}):"
+  grep -E 'fast-path status=|extract hook: hits=' "$log" | sed 's/^/       /' || \
+    echo "       (no hook output: the hook did not load)"
 }
 
 measure_disk_usage() {
@@ -477,14 +612,14 @@ run_benchmark_suite() {
       if [ "$quick" = "1" ]; then
         repos=("typescript")
       else
-        repos=("typescript" "gutenberg")
+        repos=("typescript" "gutenberg" "vscode")
       fi
       ;;
-    typescript|gutenberg)
+    typescript|gutenberg|vscode)
       repos=("$repo_filter")
       ;;
     *)
-      echo "ERROR: invalid --repo '${repo_filter}' (expected typescript, gutenberg, or all)" >&2
+      echo "ERROR: invalid --repo '${repo_filter}' (expected typescript, gutenberg, vscode, or all)" >&2
       exit 1
       ;;
   esac
@@ -504,17 +639,12 @@ run_benchmark_suite() {
   esac
 
   local tools=()
-  local include_npm_reflink=0
   case "$tool_filter" in
     all)
-      tools=("npm-ci" "npm-install" "pnpm" "bun")
-      include_npm_reflink=1
+      tools=("npm-ci" "npm-install" "pnpm" "bun" "npm-reflink")
       ;;
-    npm-ci|npm-install|pnpm|bun)
+    npm-ci|npm-install|pnpm|bun|npm-reflink)
       tools=("$tool_filter")
-      ;;
-    npm-reflink)
-      include_npm_reflink=1
       ;;
     *)
       echo "ERROR: invalid --tool '${tool_filter}' (expected npm-ci, npm-install, pnpm, bun, npm-reflink, or all)" >&2
@@ -529,6 +659,15 @@ run_benchmark_suite() {
         npm-ci|npm-install) require_cmd npm ;;
         pnpm) require_cmd pnpm ;;
         bun)  require_cmd bun ;;
+        npm-reflink)
+          require_cmd npm
+          if [ ! -x "$NPM_REFLINK_BENCH_BIN" ]; then
+            echo "ERROR: npm-reflink binary '${NPM_REFLINK_BENCH_BIN}' not found." >&2
+            echo "       Run 'cargo build --release -p npm-reflink-cli' or pass --npm-reflink-bin." >&2
+            exit 1
+          fi
+          ensure_npm_reflink_hook "$work_dir"
+          ;;
       esac
     done
   fi
@@ -536,9 +675,6 @@ run_benchmark_suite() {
   local tools_display="(none)"
   if [ "${#tools[@]}" -gt 0 ]; then
     tools_display="${tools[*]}"
-  fi
-  if [ "$include_npm_reflink" = "1" ]; then
-    tools_display="${tools_display} npm-reflink(skipped)"
   fi
 
   echo "========================================================================"
@@ -550,12 +686,10 @@ run_benchmark_suite() {
   echo "  Tools:     ${tools_display}"
   echo "  Runs:      cold=${cold_runs}, warm/repeat=${warm_runs} (warmup=${warmup_runs})"
   echo "  Versions:  node=$(node --version) npm=$(npm --version 2>/dev/null || echo n/a) pnpm=$(pnpm --version 2>/dev/null || echo n/a) bun=$(bun --version 2>/dev/null || echo n/a) hyperfine=$(hyperfine --version | awk '{print $2}')"
-  echo "========================================================================"
-
-  if [ "$include_npm_reflink" = "1" ]; then
-    echo ""
-    echo "Note: skipping npm-reflink (Extract Hook / Fast-Path CLI hook not yet implemented; see issue #9)."
+  if [ -n "$NPM_REFLINK_HOOK" ]; then
+    echo "  npm-reflink: $("$NPM_REFLINK_BENCH_BIN" --version) (${NPM_REFLINK_BENCH_BIN}), hook ${NPM_REFLINK_HOOK}"
   fi
+  echo "========================================================================"
 
   if [ "${#tools[@]}" -eq 0 ]; then
     return 0
@@ -567,6 +701,7 @@ run_benchmark_suite() {
   local repo scenario tool
   for repo in "${repos[@]}"; do
     ensure_repo_clone "$repo" "$work_dir"
+    ensure_npm_lockfile "$repo" "$work_dir"
 
     for tool in "${tools[@]}"; do
       if [ "$tool" = "pnpm" ]; then
@@ -601,6 +736,9 @@ run_benchmark_suite() {
           warm-worktree)
             if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
               warm_cache_for_tool "$repo" "$tool" "$work_dir"
+            fi
+            if [ "$tool" = "npm-reflink" ]; then
+              report_npm_reflink_path "$repo" "$work_dir"
             fi
             ;;
           repeat)
@@ -657,9 +795,6 @@ run_benchmark_suite() {
     while IFS=$'\t' read -r sc tl mean sd min max; do
       printf '| %s | %s | %s | %s | %s | %s |\n' "$sc" "$tl" "$mean" "$sd" "$min" "$max"
     done < "$timing_tsv"
-    if [ "$include_npm_reflink" = "1" ]; then
-      echo "| all | npm-reflink | skipped (issue #9) | - | - | - |"
-    fi
 
     echo ""
     echo "| Tool | node_modules \`du\` (MiB) | \`df\` delta (MiB) |"
@@ -667,9 +802,6 @@ run_benchmark_suite() {
     while IFS=$'\t' read -r tl du_mib df_mib _raw_kib; do
       printf '| %s | %s | %s |\n' "$tl" "$du_mib" "$df_mib"
     done < "$disk_tsv"
-    if [ "$include_npm_reflink" = "1" ]; then
-      echo "| npm-reflink | skipped (issue #9) | skipped (issue #9) |"
-    fi
   done
 }
 
@@ -767,6 +899,10 @@ main() {
         forward_args+=("$1" "$warmup_runs")
         shift 2
         ;;
+      --npm-reflink-bin)
+        NPM_REFLINK_BENCH_BIN="${2:-}"
+        shift 2
+        ;;
       --lima)
         lima_mode=1
         shift
@@ -830,12 +966,20 @@ main() {
     fi
     if [ -d "$work_dir" ]; then
       echo "Removing benchmark scratch directory '${work_dir}'..."
-      rm -rf "$work_dir"
+      remove_tree "$work_dir"
     else
       echo "Benchmark scratch directory '${work_dir}' does not exist."
     fi
     exit 0
   fi
+
+  if [ -z "$NPM_REFLINK_BENCH_BIN" ]; then
+    NPM_REFLINK_BENCH_BIN="${CARGO_TARGET_DIR:-${SCRIPT_DIR}/../target}/release/npm-reflink"
+  fi
+  case "$NPM_REFLINK_BENCH_BIN" in
+    /*) ;;
+    *) NPM_REFLINK_BENCH_BIN="${PWD}/${NPM_REFLINK_BENCH_BIN}" ;;
+  esac
 
   if [ -z "$warm_runs" ]; then
     if [ "$quick" = "1" ]; then warm_runs=2; else warm_runs=5; fi
