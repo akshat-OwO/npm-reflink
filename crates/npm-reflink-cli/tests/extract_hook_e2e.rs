@@ -570,6 +570,99 @@ fn extract_hook_matches_vanilla_under_umask_0002_and_npmrc_umask() {
     }
 }
 
+/// npm 12 manifest extensions change only the manifests Arborist resolves, so the Extract Hook
+/// still serves every package npm extracts. `npm ci` then falls back from the Fast-Path on npm 12,
+/// and both installs match vanilla npm on every version.
+#[test]
+fn extract_hook_matches_vanilla_with_manifest_extensions() {
+    if !assert_npm_available() {
+        return;
+    }
+    let reads_extensions = npm_major_version().is_some_and(|major| major >= 12);
+    let h = Harness::new();
+    let setup = |name: &str| {
+        let dir = h.project(name, "");
+        let mut manifest: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        manifest["packageExtensions"] =
+            json!({ "fresh-pkg@1": { "dependencies": { "@fresh/scoped": "^1.0.0" } } });
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".npm-extension.cjs"),
+            "module.exports = { transformManifest (pkg) {\n  \
+             if (pkg.name !== 'fresh-dep') return pkg\n  \
+             return { ...pkg, dependencies: { ...pkg.dependencies, 'fresh-arraybin': '^1.0.0' } }\n\
+             } }\n",
+        )
+        .unwrap();
+        dir
+    };
+    let args = &["install", "fresh-pkg@1.0.0"];
+    let first = setup("first");
+    let vanilla = setup("vanilla");
+
+    let log = stderr(&h.hooked(&first, args));
+    let extracted = if reads_extensions { 4 } else { 2 };
+    assert_eq!(
+        count(&log, "hook extract miss (not-cached)"),
+        extracted,
+        "{log}"
+    );
+    assert_eq!(count(&log, "hook ingest cacache"), extracted, "{log}");
+    h.vanilla(&vanilla, args);
+    assert_project_matches(&vanilla, &first);
+    // npm 12 really applied both extensions, so the comparison covers extended edges.
+    for dep in ["@fresh/scoped", "fresh-arraybin"] {
+        assert_eq!(
+            vanilla.join("node_modules").join(dep).is_dir(),
+            reads_extensions,
+            "{dep}"
+        );
+    }
+    let lock: Value =
+        serde_json::from_str(&fs::read_to_string(vanilla.join("package-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        lock["packages"][""]["packageExtensionsHash"].is_string(),
+        reads_extensions,
+        "{lock:#}"
+    );
+
+    // `npm ci` from that lockfile: npm 12 falls back and the Extract Hook serves every package
+    // from the Package Store; npm 10 and 11 ignore the extensions and take the Fast-Path.
+    let copy_project = |name: &str| {
+        let dir = h.project(name, "");
+        for file in ["package.json", "package-lock.json", ".npm-extension.cjs"] {
+            fs::copy(vanilla.join(file), dir.join(file)).unwrap();
+        }
+        dir
+    };
+    let ci_hooked = copy_project("ci-hooked");
+    let ci_vanilla = copy_project("ci-vanilla");
+    let log = stderr(&h.hooked(&ci_hooked, &["ci"]));
+    if reads_extensions {
+        assert!(
+            log.contains(
+                "fallback: status=fallback reason=npm manifest extensions are not eligible"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains("hook extract hook: hits=4 misses=0 bypassed=0"),
+            "{log}"
+        );
+    } else {
+        assert!(log.contains("fast-path status=done"), "{log}");
+    }
+    h.vanilla(&ci_vanilla, &["ci"]);
+    assert_project_matches(&ci_vanilla, &ci_hooked);
+    assert_store_pristine(&h.store);
+}
+
 /// The worker either crashes (SIGKILL after answering its first request) or hangs (stages a
 /// partial package and never answers). Both installs must complete through npm's own extract,
 /// leave no staging directories behind, and kill a hung worker.

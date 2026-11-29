@@ -330,6 +330,8 @@ struct ConfigLayer {
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
+    /// Raw `extension-file` value (npm 12+); `Some(None)` when the layer sets it to `null`.
+    extension_file: Option<Option<String>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     cache: Option<String>,
@@ -350,6 +352,35 @@ pub struct NpmRuntime {
 }
 
 impl NpmRuntime {
+    /// Major version from npm's own `package.json`, or `None` when it cannot be read.
+    pub fn npm_major(&self) -> Option<u32> {
+        let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
+            return None;
+        }
+        val.get("version")
+            .and_then(serde_json::Value::as_str)?
+            .split('.')
+            .next()?
+            .parse::<u32>()
+            .ok()
+            .filter(|&m| m > 0)
+    }
+
+    /// Whether this npm may read manifest extensions (root `packageExtensions` and
+    /// `.npm-extension` files), which npm 12.0.0 introduced. An unknown version counts as yes, as
+    /// does an older npm that ships Arborist's extension modules.
+    pub(crate) fn reads_manifest_extensions(&self) -> bool {
+        if self.npm_major().is_none_or(|major| major >= 12) {
+            return true;
+        }
+        let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        ["package-extensions.js", "npm-extension.js"]
+            .iter()
+            .any(|file| fs::symlink_metadata(arborist_lib.join(file)).is_ok())
+    }
+
     /// Mirrors `workspaces/config/lib/index.js#L322-L344` (`loadGlobalPrefix`).
     fn default_global_prefix(
         &self,
@@ -538,6 +569,22 @@ impl NpmConfig {
             .iter()
             .find_map(|layer| layer.cache.as_ref())
             .map(|raw| expand_config_path(raw, cwd, home))
+    }
+
+    /// Returns the highest-precedence config source that sets `extension-file`, with its raw value.
+    /// `None` when no layer sets it or the winning layer sets it to `null`.
+    /// The CLI flag is not covered here: `--extension-file` is an unsupported flag.
+    pub(crate) fn extension_file_setting(&self) -> Option<(&'static str, &str)> {
+        [
+            (ConfigSource::Env, &self.env),
+            (ConfigSource::Project, &self.project),
+            (ConfigSource::User, &self.user),
+            (ConfigSource::Global, &self.global),
+            (ConfigSource::Builtin, &self.builtin),
+        ]
+        .into_iter()
+        .find_map(|(source, layer)| layer.extension_file.as_ref().map(|value| (source, value)))
+        .and_then(|(source, value)| value.as_deref().map(|value| (source.as_str(), value)))
     }
 
     /// Resolves script-policy settings across all config layers (`builtin < global < user <
@@ -926,6 +973,11 @@ pub enum IneligibleReason {
     UnsupportedOverride {
         detail: String,
     },
+    /// npm manifest extension state (root `packageExtensions`, a `.npm-extension` file, the
+    /// `extension-file` config, or the lockfile state they record) is present.
+    ManifestExtension {
+        detail: String,
+    },
     OverrideConflict {
         name: String,
         spec: String,
@@ -1043,6 +1095,12 @@ impl fmt::Display for IneligibleReason {
             }
             Self::UnsupportedOverride { detail } => {
                 write!(f, "root `overrides` cannot be verified: {detail}")
+            }
+            Self::ManifestExtension { detail } => {
+                write!(
+                    f,
+                    "npm manifest extensions are not eligible in v1: {detail}"
+                )
             }
             Self::OverrideConflict {
                 name,
@@ -1190,8 +1248,8 @@ pub struct EvaluatedDir {
 
 /// Evaluates Fast-Path Install eligibility for a project directory on disk.
 ///
-/// Loads `npm-shrinkwrap.json` (preferred over `package-lock.json`, mirroring
-/// `workspaces/arborist/lib/shrinkwrap.js#L469-L473`), `package.json` and workspace manifests,
+/// Loads the lockfile npm would read (`npm-shrinkwrap.json` before `package-lock.json` on npm 10
+/// and 11, only `package-lock.json` on npm 12+), `package.json` and workspace manifests,
 /// and npm config files, then splits `raw_npm_argv` into `(command, argv)` and calls
 /// [`Eligibility::evaluate`].
 pub fn evaluate_dir(
@@ -1242,13 +1300,26 @@ pub fn evaluate_dir_with_context(
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
 
-    // Mirrors `workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`:
-    // `npm-shrinkwrap.json` takes priority over `package-lock.json` if present.
+    // npm 10 and 11 prefer `npm-shrinkwrap.json` over `package-lock.json`
+    // (`workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`). npm 12 no longer loads a
+    // project-root `npm-shrinkwrap.json` at all (npm `v12.0.0` release notes). With npm's
+    // version unknown, a present shrinkwrap leaves the active lockfile unknown.
     let shrinkwrap_path = cwd.join("npm-shrinkwrap.json");
-    let lock_path = if shrinkwrap_path.is_file() {
-        shrinkwrap_path
-    } else {
+    let lock_path = if !shrinkwrap_path.is_file() {
         cwd.join("package-lock.json")
+    } else {
+        match runtime.npm_major() {
+            Some(major) if major >= 12 => cwd.join("package-lock.json"),
+            Some(_) => shrinkwrap_path,
+            None => {
+                return ineligible(IneligibleReason::InvalidLockfile {
+                    detail:
+                        "`npm-shrinkwrap.json` is present but npm's version is unknown: npm 12 \
+                             ignores it, earlier versions prefer it over `package-lock.json`"
+                            .to_owned(),
+                });
+            }
+        }
     };
 
     let lock_raw = match fs::read_to_string(&lock_path) {
@@ -1282,6 +1353,14 @@ pub fn evaluate_dir_with_context(
             });
         }
     };
+
+    // npm 12 validates manifest extension state against the lockfile in `npm ci`
+    // (`lib/commands/ci.js#L95-L107`, npm `v12.2.3`), and `npm install` re-resolves under it.
+    if let Err(reason) = crate::manifest_extensions::check_manifest_extensions(
+        cwd, runtime, &config, &lockfile, &manifests,
+    ) {
+        return ineligible(reason);
+    }
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let decision = Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests);
@@ -2896,6 +2975,16 @@ fn apply_config_entry(
         }
         "script-shell" => {
             layer.script_shell = Some(parse_nullable_string_value(&value, env));
+        }
+        "extension-file" => {
+            // Its type is `[null, path]` with a `null` default, and npm acts only on a non-null
+            // value (`lib/npm.js#L121-L132`), so a `.npmrc` `null` unsets it and masks lower
+            // layers. An env string `null` stays a path: `parse-field.js` turns `'null'` into
+            // `null` only for non-path types.
+            layer.extension_file = Some(match &value {
+                IniValue::Null => None,
+                other => Some(ini_value_display(other)),
+            });
         }
         "umask" => {
             layer.umask = Some(parse_enum_value(

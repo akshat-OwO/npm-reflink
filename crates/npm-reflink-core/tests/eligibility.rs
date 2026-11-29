@@ -92,16 +92,32 @@ mod helpers {
     /// Runs `npm ci --dry-run --ignore-scripts --offline --no-audit --no-fund <extra_args>` in `cwd`
     /// with an isolated `HOME` / `npm_config_userconfig` / cache directory.
     pub(super) fn run_real_npm_ci_dry_run(cwd: &Path, extra_args: &[&str]) -> std::process::Output {
+        let mut args = vec![
+            "ci",
+            "--dry-run",
+            "--ignore-scripts",
+            "--offline",
+            "--no-audit",
+            "--no-fund",
+        ];
+        args.extend_from_slice(extra_args);
+        run_real_npm(cwd, &args)
+    }
+
+    /// The version of `npm` on `PATH`, or `None` when it cannot run.
+    pub(super) fn npm_version_on_path() -> Option<String> {
+        let out = Command::new("npm").arg("--version").output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Runs `npm <args>` in `cwd` with isolated user and global config files and cache directory.
+    pub(super) fn run_real_npm(cwd: &Path, args: &[&str]) -> std::process::Output {
         let scratch = TempDir::new().unwrap();
         let mut cmd = Command::new("npm");
         cmd.current_dir(cwd)
-            .arg("ci")
-            .arg("--dry-run")
-            .arg("--ignore-scripts")
-            .arg("--offline")
-            .arg("--no-audit")
-            .arg("--no-fund")
-            .args(extra_args)
+            .args(args)
             .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
             .env(
                 "npm_config_globalconfig",
@@ -117,7 +133,9 @@ mod helpers {
             .env_remove("npm_config_loglevel")
             .env_remove("npm_config_silent")
             .env_remove("npm_config_quiet")
-            .env_remove("npm_config_json");
+            .env_remove("npm_config_json")
+            .env_remove("npm_config_extension_file")
+            .env_remove("npm_config_ignore_extension");
         cmd.output().unwrap()
     }
 
@@ -193,6 +211,47 @@ fn no_npm_runtime() -> NpmRuntime {
     NpmRuntime {
         node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
         npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+    }
+}
+
+/// A runtime whose npm reports `version` and that has no builtin or global config files.
+#[cfg(test)]
+fn npm_runtime_with_version(version: &str) -> (TempDir, NpmRuntime) {
+    let install = TempDir::new().unwrap();
+    let npm_dir = install.path().join("lib/node_modules/npm");
+    fs::create_dir_all(&npm_dir).unwrap();
+    fs::write(
+        npm_dir.join("package.json"),
+        serde_json::json!({ "name": "npm", "version": version }).to_string(),
+    )
+    .unwrap();
+    let runtime = NpmRuntime {
+        node_exec_path: install.path().join("bin/node"),
+        npm_dir,
+    };
+    (install, runtime)
+}
+
+/// Sets (or replaces) a field on one `packages` entry of a `package-lock.json`.
+#[cfg(test)]
+fn set_lock_entry_field(
+    lock_path: &std::path::Path,
+    loc: &str,
+    key: &str,
+    value: serde_json::Value,
+) {
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(lock_path).unwrap()).unwrap();
+    lock["packages"][loc][key] = value;
+    fs::write(lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+}
+
+fn manifest_extension_detail(decision: &Eligibility) -> Option<String> {
+    match decision {
+        Eligibility::Ineligible(IneligibleReason::ManifestExtension { detail }) => {
+            Some(detail.clone())
+        }
+        _ => None,
     }
 }
 
@@ -1955,4 +2014,596 @@ fn real_npm_parity_global_config_from_prefix() {
         "npm kept the dev dependency: {npm_paths:?}"
     );
     assert_eq!(ours, npm_paths);
+}
+
+/// Every kind of npm 12 manifest extension state falls back when npm may read it (npm 12 or an
+/// unknown version). npm 10 and 11 never read root `packageExtensions`, `extension-file` or
+/// `.npm-extension` files, so those stay eligible there, while lockfile extension state falls back
+/// on every version.
+#[test]
+fn manifest_extension_state_falls_back_by_npm_version() {
+    type Setup = fn(&std::path::Path);
+    // (case, setup, falls back on npm 10 and 11 too, expected reason fragment)
+    let cases: Vec<(&str, Setup, bool, &str)> = vec![
+        (
+            "root packageExtensions rule",
+            |dir| {
+                set_manifest_field(
+                    &dir.join("package.json"),
+                    "packageExtensions",
+                    serde_json::json!({ "left-pad@^1": { "peerDependencies": { "ms": "*" } } }),
+                );
+            },
+            false,
+            "the root `package.json` declares `packageExtensions`",
+        ),
+        (
+            "empty root packageExtensions",
+            |dir| {
+                set_manifest_field(
+                    &dir.join("package.json"),
+                    "packageExtensions",
+                    serde_json::json!({}),
+                );
+            },
+            false,
+            "declares `packageExtensions`",
+        ),
+        (
+            "null root packageExtensions",
+            |dir| {
+                set_manifest_field(
+                    &dir.join("package.json"),
+                    "packageExtensions",
+                    serde_json::Value::Null,
+                );
+            },
+            false,
+            "declares `packageExtensions`",
+        ),
+        (
+            "root .npm-extension.mjs",
+            |dir| fs::write(dir.join(".npm-extension.mjs"), "export {}\n").unwrap(),
+            false,
+            "`.npm-extension.mjs` is present at the project root",
+        ),
+        (
+            "root .npm-extension.cjs directory",
+            |dir| fs::create_dir(dir.join(".npm-extension.cjs")).unwrap(),
+            false,
+            "`.npm-extension.cjs` is present at the project root",
+        ),
+        (
+            "workspace .npm-extension.cjs",
+            |dir| fs::write(dir.join("packages/pkg-b/.npm-extension.cjs"), "\n").unwrap(),
+            false,
+            "`.npm-extension.cjs` is present in workspace `packages/pkg-b`",
+        ),
+        (
+            "extension-file in project config",
+            |dir| fs::write(dir.join(".npmrc"), "extension-file=tools/ext.cjs\n").unwrap(),
+            false,
+            "`extension-file` is set to `tools/ext.cjs` in project config",
+        ),
+        (
+            "lockfile root packageExtensionsHash",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "",
+                    "packageExtensionsHash",
+                    serde_json::json!("sha512-AAAA"),
+                );
+            },
+            true,
+            "the lockfile root entry records `packageExtensionsHash`",
+        ),
+        (
+            "lockfile root npmExtensionHash",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "",
+                    "npmExtensionHash",
+                    serde_json::Value::Null,
+                );
+            },
+            true,
+            "the lockfile root entry records `npmExtensionHash`",
+        ),
+        (
+            "lockfile packageExtensionsApplied",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "node_modules/left-pad",
+                    "packageExtensionsApplied",
+                    serde_json::json!({ "selector": "left-pad" }),
+                );
+            },
+            true,
+            "lockfile entry `node_modules/left-pad` records `packageExtensionsApplied`",
+        ),
+        (
+            "lockfile npmExtensionApplied",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "packages/pkg-b/node_modules/left-pad",
+                    "npmExtensionApplied",
+                    serde_json::json!({ "dependencies": ["ms"] }),
+                );
+            },
+            true,
+            "lockfile entry `packages/pkg-b/node_modules/left-pad` records `npmExtensionApplied`",
+        ),
+    ];
+
+    let npm10 = npm_runtime_with_version("10.9.11");
+    let npm11 = npm_runtime_with_version("11.21.3");
+    let npm12 = npm_runtime_with_version("12.2.3");
+    let npm13_pre = npm_runtime_with_version("13.0.0-pre.0");
+    let runtimes = [
+        ("npm 10", &npm10.1, false),
+        ("npm 11", &npm11.1, false),
+        ("npm 12", &npm12.1, true),
+        ("npm 13 prerelease", &npm13_pre.1, true),
+        ("unknown npm", &no_npm_runtime(), true),
+    ];
+    let evaluate = |dir: &std::path::Path, runtime: &NpmRuntime, env: &BTreeMap<String, String>| {
+        evaluate_dir(
+            dir,
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            env,
+            None,
+            Some(runtime),
+        )
+    };
+
+    for (runtime_name, runtime, reads_extensions) in &runtimes {
+        let pristine = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), pristine.path());
+        assert!(
+            evaluate(pristine.path(), runtime, &empty_env()).is_eligible(),
+            "{runtime_name}: the fixture without extension state must stay eligible"
+        );
+
+        for (case, setup, on_every_npm, fragment) in &cases {
+            let tmp = TempDir::new().unwrap();
+            copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+            setup(tmp.path());
+            let decision = evaluate(tmp.path(), runtime, &empty_env());
+            if *reads_extensions || *on_every_npm {
+                let detail = manifest_extension_detail(&decision)
+                    .unwrap_or_else(|| panic!("{runtime_name}, {case}: {decision:?}"));
+                assert!(
+                    detail.contains(fragment),
+                    "{runtime_name}, {case}: {detail}"
+                );
+            } else {
+                assert!(
+                    decision.is_eligible(),
+                    "{runtime_name}, {case}: npm without manifest extensions must stay eligible, \
+                     got {decision:?}"
+                );
+            }
+        }
+
+        // `extension-file` from env, user, global or builtin config makes npm 12 throw
+        // `ENPMEXTENSIONCONFIG`; npm 10 and 11 do not know the key. An env `null` is the path
+        // `<cwd>/null`, since npm parses only non-path `'null'` strings to `null`.
+        for value in [".npm-extension.mjs", "null"] {
+            let mut env = empty_env();
+            env.insert("npm_config_extension_file".to_owned(), value.to_owned());
+            let decision = evaluate(pristine.path(), runtime, &env);
+            if *reads_extensions {
+                let detail = manifest_extension_detail(&decision).unwrap_or_else(|| {
+                    panic!("{runtime_name}, env extension-file={value}: {decision:?}")
+                });
+                assert!(detail.contains("in env config"), "{detail}");
+            } else {
+                assert!(decision.is_eligible(), "{runtime_name}: {decision:?}");
+            }
+        }
+
+        let mut user_env = empty_env();
+        let user_rc = TempDir::new().unwrap();
+        fs::write(user_rc.path().join("npmrc"), "extension-file=ext.mjs\n").unwrap();
+        user_env.insert(
+            "npm_config_userconfig".to_owned(),
+            user_rc.path().join("npmrc").display().to_string(),
+        );
+        let decision = evaluate(pristine.path(), runtime, &user_env);
+        assert_eq!(
+            manifest_extension_detail(&decision).is_some(),
+            *reads_extensions,
+            "{runtime_name}, user extension-file: {decision:?}"
+        );
+
+        // `extension-file=null` unsets it (npm only acts on a non-null value), and a project-level
+        // `null` masks a user-level path.
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+        fs::write(tmp.path().join(".npmrc"), "extension-file=null\n").unwrap();
+        assert!(
+            evaluate(tmp.path(), runtime, &empty_env()).is_eligible(),
+            "{runtime_name}, null project extension-file"
+        );
+        assert!(
+            evaluate(tmp.path(), runtime, &user_env).is_eligible(),
+            "{runtime_name}, null project extension-file over a user path"
+        );
+
+        // `--extension-file` and `--ignore-extension` are unsupported flags on every version.
+        for flag in ["--extension-file=ext.mjs", "--ignore-extension"] {
+            let decision = evaluate_dir(
+                pristine.path(),
+                &["ci".to_owned(), flag.to_owned()],
+                Platform::new("darwin", "arm64", None::<String>),
+                &empty_env(),
+                None,
+                Some(runtime),
+            );
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+                ),
+                "{runtime_name}, {flag}: {decision:?}"
+            );
+        }
+    }
+
+    // `ignore-extension` and `ignore-scripts` leave the root file in play: `npm ci` still hashes it.
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    fs::write(tmp.path().join(".npm-extension.mjs"), "export {}\n").unwrap();
+    fs::write(
+        tmp.path().join(".npmrc"),
+        "ignore-extension=true\nignore-scripts=true\n",
+    )
+    .unwrap();
+    assert!(manifest_extension_detail(&evaluate(tmp.path(), &npm12.1, &empty_env())).is_some());
+
+    // An npm 11 that ships Arborist's extension modules is treated like npm 12.
+    let backport = npm_runtime_with_version("11.99.0");
+    let arborist_lib = backport.1.npm_dir.join("node_modules/@npmcli/arborist/lib");
+    fs::create_dir_all(&arborist_lib).unwrap();
+    fs::write(arborist_lib.join("package-extensions.js"), "").unwrap();
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    fs::write(tmp.path().join(".npm-extension.cjs"), "\n").unwrap();
+    assert!(manifest_extension_detail(&evaluate(tmp.path(), &backport.1, &empty_env())).is_some());
+    assert!(evaluate(tmp.path(), &npm11.1, &empty_env()).is_eligible());
+}
+
+/// A dangling `.npm-extension.mjs` symlink falls back: npm 12 treats it as absent, but the gate
+/// does not resolve extension paths.
+#[cfg(unix)]
+#[test]
+fn dangling_npm_extension_symlink_falls_back_on_npm_12() {
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    std::os::unix::fs::symlink("missing.mjs", tmp.path().join(".npm-extension.mjs")).unwrap();
+    let npm12 = npm_runtime_with_version("12.2.3");
+    let decision = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        &empty_env(),
+        None,
+        Some(&npm12.1),
+    );
+    let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
+    assert!(detail.contains("`.npm-extension.mjs` is present at the project root"));
+}
+
+/// npm 10 and 11 read a root `npm-shrinkwrap.json` before `package-lock.json`; npm 12 ignores it
+/// and reads `package-lock.json`. With npm's version unknown, a shrinkwrap falls back.
+#[test]
+fn root_shrinkwrap_is_read_only_before_npm_12() {
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    let lock_path = tmp.path().join("package-lock.json");
+    fs::copy(&lock_path, tmp.path().join("npm-shrinkwrap.json")).unwrap();
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock["lockfileVersion"] = serde_json::json!(4);
+    fs::write(&lock_path, lock.to_string()).unwrap();
+
+    let evaluate = |runtime: &NpmRuntime| {
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(runtime),
+        )
+    };
+    for version in ["10.9.11", "11.21.3"] {
+        let (_install, runtime) = npm_runtime_with_version(version);
+        let decision = evaluate(&runtime);
+        assert!(decision.is_eligible(), "npm {version}: {decision:?}");
+    }
+    for version in ["12.2.3", "13.0.0-pre.0"] {
+        let (_install, runtime) = npm_runtime_with_version(version);
+        let decision = evaluate(&runtime);
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedLockfileVersion { .. })
+            ),
+            "npm {version}: {decision:?}"
+        );
+    }
+    let decision = evaluate(&no_npm_runtime());
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::InvalidLockfile { detail })
+                if detail.contains("`npm-shrinkwrap.json` is present")
+        ),
+        "unknown npm: {decision:?}"
+    );
+
+    // Stale extension state only in a v3 `package-lock.json` falls back on npm 12, which reads it,
+    // and stays eligible on npm 11, which reads the clean shrinkwrap.
+    lock["lockfileVersion"] = serde_json::json!(3);
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "npmExtensionHash",
+        serde_json::json!("sha512-AAAA"),
+    );
+    let (_npm12, runtime) = npm_runtime_with_version("12.2.3");
+    let decision = evaluate(&runtime);
+    let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
+    assert!(detail.contains("`npmExtensionHash`"), "{detail}");
+    let (_npm11, runtime) = npm_runtime_with_version("11.21.3");
+    assert!(evaluate(&runtime).is_eligible());
+}
+
+/// Adds manifest extension state after the lockfile was generated and checks that the gate and
+/// real `npm ci --dry-run` agree for the `npm` on `PATH`: npm 12 rejects each stale case and the
+/// gate falls back, while npm 10 and 11 accept them and the gate matches their tree.
+#[test]
+fn real_npm_parity_manifest_extensions() {
+    if !npm_available() {
+        eprintln!("skipping real_npm_parity_manifest_extensions: `npm` not found");
+        return;
+    }
+    let Some(version) = npm_version_on_path() else {
+        panic!("`npm --version` failed");
+    };
+    let major: u32 = version.split('.').next().unwrap().parse().unwrap();
+    let reads_extensions = major >= 12;
+    let (_install, runtime) = npm_runtime_with_version(&version);
+    let host = Platform::detect_best_effort();
+
+    enum Rejection {
+        /// Stale extension state: npm 12 rejects with this message.
+        Stale(&'static str),
+        /// The lockfile carries extension state that the project no longer has.
+        StaleLockState(&'static str),
+    }
+    type Setup = fn(&std::path::Path);
+    let cases: Vec<(&str, Setup, Rejection)> = vec![
+        (
+            "packageExtensions added after locking",
+            |dir| {
+                set_manifest_field(
+                    &dir.join("package.json"),
+                    "packageExtensions",
+                    serde_json::json!({ "left-pad": { "dependencies": { "ms": "^2.1.3" } } }),
+                );
+            },
+            Rejection::Stale("Missing: packageExtensions state from lock file"),
+        ),
+        (
+            "empty packageExtensions added after locking",
+            |dir| {
+                set_manifest_field(
+                    &dir.join("package.json"),
+                    "packageExtensions",
+                    serde_json::json!({}),
+                );
+            },
+            Rejection::Stale("Missing: packageExtensions state from lock file"),
+        ),
+        (
+            ".npm-extension.mjs added after locking",
+            |dir| {
+                fs::write(
+                    dir.join(".npm-extension.mjs"),
+                    "export function transformManifest (pkg) { return pkg }\n",
+                )
+                .unwrap();
+            },
+            Rejection::Stale("Missing: .npm-extension state from lock file"),
+        ),
+        (
+            "extension-file added to project config after locking",
+            |dir| {
+                fs::create_dir(dir.join("tools")).unwrap();
+                fs::write(
+                    dir.join("tools/ext.cjs"),
+                    "module.exports = { transformManifest: pkg => pkg }\n",
+                )
+                .unwrap();
+                fs::write(dir.join(".npmrc"), "extension-file=tools/ext.cjs\n").unwrap();
+            },
+            Rejection::Stale("Missing: .npm-extension state from lock file"),
+        ),
+        (
+            ".npm-extension removed after locking",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "",
+                    "npmExtensionHash",
+                    serde_json::json!("sha512-AAAA"),
+                );
+            },
+            Rejection::StaleLockState(
+                "Invalid: lock file records .npm-extension state but no .npm-extension file is \
+                 present",
+            ),
+        ),
+        (
+            "packageExtensions removed after locking",
+            |dir| {
+                set_lock_entry_field(
+                    &dir.join("package-lock.json"),
+                    "",
+                    "packageExtensionsHash",
+                    serde_json::json!("sha512-AAAA"),
+                );
+            },
+            Rejection::StaleLockState(
+                "Invalid: lock file records packageExtensions state but package.json has none",
+            ),
+        ),
+    ];
+
+    for (case, setup, rejection) in cases {
+        let tmp = typescript_copy();
+        setup(tmp.path());
+        let decision = evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&runtime),
+        );
+        let out = run_real_npm_ci_dry_run(tmp.path(), &["--json"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lock_state = matches!(rejection, Rejection::StaleLockState(_));
+        if reads_extensions {
+            let (Rejection::Stale(message) | Rejection::StaleLockState(message)) = rejection;
+            assert!(
+                !out.status.success() && stderr.contains("EUSAGE") && stderr.contains(message),
+                "npm {version}, {case}: expected npm ci to reject the lockfile: {stderr}"
+            );
+        } else {
+            assert!(
+                out.status.success(),
+                "npm {version}, {case}: expected npm ci to ignore manifest extensions: {stderr}"
+            );
+        }
+        if reads_extensions || lock_state {
+            assert!(
+                manifest_extension_detail(&decision).is_some(),
+                "npm {version}, {case}: expected the gate to fall back, got {decision:?}"
+            );
+            continue;
+        }
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("npm {version}, {case}: expected the gate to stay eligible, got {decision:?}");
+        };
+        let Some(npm_pkgs) =
+            parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out.stdout), tmp.path())
+        else {
+            skip_path_parity("real_npm_parity_manifest_extensions");
+            continue;
+        };
+        let our_pkgs: BTreeMap<String, (String, String)> = plan
+            .nodes
+            .into_iter()
+            .map(|n| (n.path, (n.name, n.version.unwrap_or_default())))
+            .collect();
+        assert_eq!(
+            our_pkgs, npm_pkgs,
+            "npm {version}, {case}: plan differs from npm"
+        );
+    }
+
+    // A workspace's own `.npm-extension` file makes npm 12 warn; npm 10 and 11 ignore it.
+    let mono = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), mono.path());
+    fs::write(
+        mono.path().join("packages/pkg-a/.npm-extension.mjs"),
+        "export function transformManifest (pkg) { return pkg }\n",
+    )
+    .unwrap();
+    let out = run_real_npm_ci_dry_run(mono.path(), &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "npm {version}: {stderr}");
+    let warned = stderr.contains("\".npm-extension\" in workspace pkg-a is ignored");
+    assert_eq!(warned, reads_extensions, "npm {version}: {stderr}");
+    let decision = evaluate_dir(
+        mono.path(),
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        &empty_env(),
+        None,
+        Some(&runtime),
+    );
+    assert_eq!(
+        manifest_extension_detail(&decision).is_some(),
+        reads_extensions,
+        "npm {version}, workspace .npm-extension: {decision:?}"
+    );
+
+    // Extension state that npm 12 itself locked is up to date, so npm accepts it; the gate still
+    // falls back because it does not verify extensions.
+    if !reads_extensions {
+        eprintln!(
+            "npm {version} cannot lock manifest extension state; skipping the up-to-date case"
+        );
+        return;
+    }
+    let tmp = typescript_copy();
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "packageExtensions",
+        serde_json::json!({ "left-pad": { "dependencies": { "ms": "^2.1.3" } } }),
+    );
+    fs::write(
+        tmp.path().join(".npm-extension.mjs"),
+        "export function transformManifest (pkg) { return pkg }\n",
+    )
+    .unwrap();
+    let relock = run_real_npm(
+        tmp.path(),
+        &[
+            "install",
+            "--package-lock-only",
+            "--offline",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+    assert!(
+        relock.status.success(),
+        "npm {version}: relock failed: {}",
+        String::from_utf8_lossy(&relock.stderr)
+    );
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join("package-lock.json")).unwrap())
+            .unwrap();
+    assert!(
+        lock["packages"][""]["packageExtensionsHash"].is_string(),
+        "{lock:#}"
+    );
+    assert!(lock["packages"][""]["npmExtensionHash"].is_string());
+    let out = run_real_npm_ci_dry_run(tmp.path(), &[]);
+    assert!(
+        out.status.success(),
+        "npm {version}: expected npm ci to accept up-to-date extension state: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let decision = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        host,
+        &empty_env(),
+        None,
+        Some(&runtime),
+    );
+    let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
+    assert!(detail.contains("`packageExtensionsHash`"), "{detail}");
 }
