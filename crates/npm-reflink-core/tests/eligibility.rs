@@ -2346,6 +2346,23 @@ fn root_shrinkwrap_is_read_only_before_npm_12() {
         ),
         "unknown npm: {decision:?}"
     );
+
+    // Stale extension state only in a v3 `package-lock.json` falls back on npm 12, which reads it,
+    // and stays eligible on npm 11, which reads the clean shrinkwrap.
+    lock["lockfileVersion"] = serde_json::json!(3);
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "npmExtensionHash",
+        serde_json::json!("sha512-AAAA"),
+    );
+    let (_npm12, runtime) = npm_runtime_with_version("12.2.3");
+    let decision = evaluate(&runtime);
+    let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
+    assert!(detail.contains("`npmExtensionHash`"), "{detail}");
+    let (_npm11, runtime) = npm_runtime_with_version("11.21.3");
+    assert!(evaluate(&runtime).is_eligible());
 }
 
 /// Adds manifest extension state after the lockfile was generated and checks that the gate and
