@@ -48,6 +48,13 @@ impl Umask {
         self.0 & 0o111 != 0
     }
 
+    /// Returns `true` when this umask clears a read or execute bit of the group or other class.
+    /// A Store Entry file is readable by everyone (`0o444` plus its execute bits), so a hardlink
+    /// to it would grant access that npm's own file, extracted under this umask, withholds.
+    pub const fn hides_from_group_or_other(self) -> bool {
+        self.0 & 0o055 != 0
+    }
+
     /// Mode npm gives a regular file extracted with the execute bits `exec_bits`:
     /// `((0o666 | exec_bits) & !umask) | 0o600`. Only the execute bits of `exec_bits` count, so
     /// each class keeps its own (a `0o744` tarball entry becomes `0o764` under umask `0o002`).

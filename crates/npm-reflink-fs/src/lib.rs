@@ -886,6 +886,13 @@ impl Materializer {
         dst_path: &Path,
         state: &mut WalkState,
     ) -> Result<(), FsError> {
+        // A hardlink shares the world-readable Store Entry inode. When the mask withholds group or
+        // other access, npm's file would be more private than the link, so copy this file instead.
+        if state.umask.hides_from_group_or_other() {
+            copy_regular_file(src_path, dst_path, state.umask)?;
+            state.used_copy = true;
+            return Ok(());
+        }
         match fs::hard_link(src_path, dst_path) {
             Ok(()) => {
                 if state.strategy == WalkStrategy::TryHardlink {
@@ -1637,8 +1644,9 @@ mod tests {
         let (_store, entry) = ingest_sample_entry(&store_root, "matrix-pkg", 0x11);
 
         // 1. Shared Materialization (cold cache on a fresh Materializer). The umask is passed in
-        // rather than set on the process, so parallel tests never see it.
-        let umask = Umask::new(0o027);
+        // rather than set on the process, so parallel tests never see it. It withholds no group or
+        // other access, so non-CoW filesystems still hardlink (see the masked-access test).
+        let umask = Umask::new(0o002);
         let fresh_mat = Materializer::with_umask(umask);
         let shared_dst = work_dir.join("node_modules/matrix-pkg-shared");
         fs::create_dir_all(shared_dst.parent().unwrap()).unwrap();
@@ -1707,12 +1715,12 @@ mod tests {
             // hardlink into the store, so `rm -rf node_modules` works like after `npm install`.
             // Hardlinks keep the Store Entry's read-only modes.
             for dir in ["", "lib", "lib/nested", "bin"] {
-                assert_eq!(mode_bits(&shared_dst.join(dir)), 0o750, "dir `{dir}`");
+                assert_eq!(mode_bits(&shared_dst.join(dir)), 0o775, "dir `{dir}`");
             }
             let (file_mode, exec_mode, owner_exec_mode) = if shared_backend == Backend::Hardlink {
                 (0o444, 0o555, 0o544)
             } else {
-                (0o640, 0o750, 0o740)
+                (0o664, 0o775, 0o764)
             };
             assert_eq!(mode_bits(&shared_dst.join("package.json")), file_mode);
             assert_eq!(mode_bits(&shared_dst.join("lib/empty.txt")), file_mode);
@@ -1749,13 +1757,13 @@ mod tests {
         {
             // npm's modes under the umask on every dir and file; executable bits preserved.
             for dir in ["", "lib", "lib/nested", "bin"] {
-                assert_eq!(mode_bits(&mutable_dst.join(dir)), 0o750, "dir `{dir}`");
+                assert_eq!(mode_bits(&mutable_dst.join(dir)), 0o775, "dir `{dir}`");
             }
-            assert_eq!(mode_bits(&mutable_dst.join("package.json")), 0o640);
-            assert_eq!(mode_bits(&mutable_dst.join("lib/nested/data.bin")), 0o640);
-            assert_eq!(mode_bits(&mutable_dst.join("bin/cli.js")), 0o750);
+            assert_eq!(mode_bits(&mutable_dst.join("package.json")), 0o664);
+            assert_eq!(mode_bits(&mutable_dst.join("lib/nested/data.bin")), 0o664);
+            assert_eq!(mode_bits(&mutable_dst.join("bin/cli.js")), 0o775);
             // Only the owner's execute bit survives from the `0o744` source file.
-            assert_eq!(mode_bits(&mutable_dst.join("bin/owner.sh")), 0o740);
+            assert_eq!(mode_bits(&mutable_dst.join("bin/owner.sh")), 0o764);
 
             // The Store Entry keeps each class's execute bit.
             assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), 0o555);
@@ -2175,6 +2183,51 @@ mod tests {
         assert_eq!(
             mat.materialize(&clean, &clean_dst, Mode::Mutable).unwrap(),
             Backend::Reflink
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fs_matrix_masked_group_or_other_access_copies_instead_of_hardlinking() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if env::var(TEST_EXPECT_ENV).ok().as_deref() != Some("hardlink") {
+            eprintln!("skipping: needs {TEST_EXPECT_ENV}=hardlink");
+            return;
+        }
+        let Ok(root) = env::var(TEST_ROOT_ENV) else {
+            eprintln!("skipping: {TEST_ROOT_ENV} is unset");
+            return;
+        };
+        let work = tempfile::Builder::new()
+            .prefix("masked-")
+            .tempdir_in(root.trim())
+            .unwrap();
+        // A Store Entry: read-only for everyone, one executable.
+        let src = work.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.js"), b"module.exports = 1;\n").unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(src.join("index.js"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mat = Materializer::with_umask(Umask::new(0o002));
+        // npm `umask=0044`: pacote writes `0o620` and `0o731`, so a `0o444` link would leak reads.
+        let dst = work.path().join("masked");
+        let backend = mat
+            .materialize_with_npm_umask(&src, &dst, Mode::Shared, Umask::new(0o044))
+            .unwrap();
+        assert_eq!(backend, Backend::Copy);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst.join("index.js")), 0o620);
+        assert_eq!(mode(&dst.join("run.sh")), 0o731);
+        assert_eq!(fs::metadata(src.join("index.js")).unwrap().nlink(), 1);
+
+        // Without such a mask the same tree still hardlinks.
+        let linked = work.path().join("linked");
+        assert_eq!(
+            mat.materialize(&src, &linked, Mode::Shared).unwrap(),
+            Backend::Hardlink
         );
     }
 
