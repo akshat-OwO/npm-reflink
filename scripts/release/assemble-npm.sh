@@ -57,7 +57,10 @@ cp "${PACKAGE_SRC}/bin/npm-reflink.js" "${stage}/bin/npm-reflink.js"
 chmod 0755 "${stage}/bin/npm-reflink.js"
 cp "${REPO_ROOT}/LICENSE" "${stage}/LICENSE"
 # npm renders the README outside the repository, so repository-relative image paths would break.
-sed "s#src=\"assets/#src=\"${RAW_BASE}assets/#g" "${REPO_ROOT}/README.md" >"${stage}/README.md"
+sed -E \
+  -e "s#src=\"assets/#src=\"${RAW_BASE}assets/#g" \
+  -e "s#(!\[[^]]*\]\()(benchmarks/)#\1${RAW_BASE}\2#g" \
+  "${REPO_ROOT}/README.md" >"${stage}/README.md"
 
 # Stamp the staged manifest only; the checkout keeps its placeholder.
 # shellcheck disable=SC2016 # The single-quoted program is JavaScript, not shell.

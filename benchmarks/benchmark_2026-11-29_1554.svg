@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 466" width="880" height="466" role="img" aria-labelledby="t d">
+<title id="t">Installing into a fresh git worktree of microsoft/TypeScript</title>
+<desc id="d">macOS APFS: Install time (seconds): npm + npm-reflink 0.31, npm ci 0.90, pnpm 0.33, bun 0.24; New disk per worktree (MiB): npm + npm-reflink 3.5, npm ci 158, pnpm 5.1, bun 3.3. Linux Btrfs: Install time (seconds): npm + npm-reflink 0.13, npm ci 0.99, pnpm 0.20, bun 0.073; New disk per worktree (MiB): npm + npm-reflink 19, npm ci 179, pnpm 6.3, bun 3.8. Linux XFS (reflink=1): Install time (seconds): npm + npm-reflink 0.10, npm ci 1.08, pnpm 0.079, bun 0.032; New disk per worktree (MiB): npm + npm-reflink 4.0, npm ci 184, pnpm 2.4, bun 1.0. Linux ext4: Install time (seconds): npm + npm-reflink 0.031, npm ci 1.06, pnpm 0.080, bun 0.018; New disk per worktree (MiB): npm + npm-reflink 5.3, npm ci 185, pnpm 9.7, bun 5.0</desc>
+<style>
+svg{--surface:#ffffff;--ink:#1f2328;--ink-2:#59636e;--grid:#e7e7e7;--axis:#c2c2c2;--s0:#257de0;--s1:#f47230;--s2:#00b894;--s3:#f2a600}
+@media (prefers-color-scheme: dark){svg{--surface:#0d1117;--ink:#e6edf3;--ink-2:#9198a1;--grid:#262c36;--axis:#3d444d;--s0:#338ced;--s1:#e76624;--s2:#00a888;--s3:#d28e05}}
+text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;fill:var(--ink)}
+.t2{fill:var(--ink-2)}.num{font-variant-numeric:tabular-nums}
+</style>
+<rect width="880" height="466" rx="8" fill="var(--surface)"/>
+<text x="24" y="38" font-size="16" font-weight="600">Installing into a fresh git worktree of microsoft/TypeScript</text>
+<text x="24" y="58" font-size="12" class="t2">395 packages, warm cache or store, scripts/bench.sh --quick on 2026-11-29. Lower is better.</text>
+<rect x="24" y="72" width="10" height="10" rx="2" fill="var(--s0)"/>
+<text x="40" y="81" font-size="12">npm + npm-reflink</text>
+<rect x="181" y="72" width="10" height="10" rx="2" fill="var(--s1)"/>
+<text x="197" y="81" font-size="12">npm ci</text>
+<rect x="261" y="72" width="10" height="10" rx="2" fill="var(--s2)"/>
+<text x="277" y="81" font-size="12">pnpm</text>
+<rect x="327" y="72" width="10" height="10" rx="2" fill="var(--s3)"/>
+<text x="343" y="81" font-size="12">bun</text>
+<text x="24" y="159" font-size="12">macOS APFS</text>
+<text x="24" y="235" font-size="12">Linux Btrfs</text>
+<text x="24" y="311" font-size="12">Linux XFS (reflink=1)</text>
+<text x="24" y="387" font-size="12">Linux ext4</text>
+<text x="174" y="112" font-size="12" font-weight="600">Install time (seconds)</text>
+<line x1="174" x2="174" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="174" y="432" font-size="11" text-anchor="middle" class="t2 num">0</text>
+<line x1="229.8" x2="229.8" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="229.8" y="432" font-size="11" text-anchor="middle" class="t2 num">0.25</text>
+<line x1="285.6" x2="285.6" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="285.6" y="432" font-size="11" text-anchor="middle" class="t2 num">0.5</text>
+<line x1="341.4" x2="341.4" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="341.4" y="432" font-size="11" text-anchor="middle" class="t2 num">0.75</text>
+<line x1="397.20000000000005" x2="397.20000000000005" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="397.20000000000005" y="432" font-size="11" text-anchor="middle" class="t2 num">1</text>
+<line x1="453" x2="453" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="453" y="432" font-size="11" text-anchor="middle" class="t2 num">1.25</text>
+<line x1="174" x2="174" y1="122" y2="416" stroke="var(--axis)" stroke-width="1"/>
+<path d="M174,128H238.29919999999998Q242.29919999999998,128 242.29919999999998,132V136Q242.29919999999998,140 238.29919999999998,140H174Z" fill="var(--s0)"><title>macOS APFS, npm + npm-reflink: 0.31</title></path>
+<text x="247.29919999999998" y="138" font-size="10.5" class="num" font-weight="600">0.31</text>
+<path d="M174,142H371.1032Q375.1032,142 375.1032,146V150Q375.1032,154 371.1032,154H174Z" fill="var(--s1)"><title>macOS APFS, npm ci: 0.90</title></path>
+<text x="380.1032" y="152" font-size="10.5" class="num t2">0.90</text>
+<path d="M174,156H243.87920000000003Q247.87920000000003,156 247.87920000000003,160V164Q247.87920000000003,168 243.87920000000003,168H174Z" fill="var(--s2)"><title>macOS APFS, pnpm: 0.33</title></path>
+<text x="252.87920000000003" y="166" font-size="10.5" class="num t2">0.33</text>
+<path d="M174,170H222.6752Q226.6752,170 226.6752,174V178Q226.6752,182 222.6752,182H174Z" fill="var(--s3)"><title>macOS APFS, bun: 0.24</title></path>
+<text x="231.6752" y="180" font-size="10.5" class="num t2">0.24</text>
+<path d="M174,204H199.2392Q203.2392,204 203.2392,208V212Q203.2392,216 199.2392,216H174Z" fill="var(--s0)"><title>Linux Btrfs, npm + npm-reflink: 0.13</title></path>
+<text x="208.2392" y="214" font-size="10.5" class="num" font-weight="600">0.13</text>
+<path d="M174,218H390.52160000000003Q394.52160000000003,218 394.52160000000003,222V226Q394.52160000000003,230 390.52160000000003,230H174Z" fill="var(--s1)"><title>Linux Btrfs, npm ci: 0.99</title></path>
+<text x="399.52160000000003" y="228" font-size="10.5" class="num t2">0.99</text>
+<path d="M174,232H215.5328Q219.5328,232 219.5328,236V240Q219.5328,244 215.5328,244H174Z" fill="var(--s2)"><title>Linux Btrfs, pnpm: 0.20</title></path>
+<text x="224.5328" y="242" font-size="10.5" class="num t2">0.20</text>
+<path d="M174,246H186.2936Q190.2936,246 190.2936,250V254Q190.2936,258 186.2936,258H174Z" fill="var(--s3)"><title>Linux Btrfs, bun: 0.073</title></path>
+<text x="195.2936" y="256" font-size="10.5" class="num t2">0.073</text>
+<path d="M174,280H192.5432Q196.5432,280 196.5432,284V288Q196.5432,292 192.5432,292H174Z" fill="var(--s0)"><title>Linux XFS (reflink=1), npm + npm-reflink: 0.10</title></path>
+<text x="201.5432" y="290" font-size="10.5" class="num" font-weight="600">0.10</text>
+<path d="M174,294H410.8328Q414.8328,294 414.8328,298V302Q414.8328,306 410.8328,306H174Z" fill="var(--s1)"><title>Linux XFS (reflink=1), npm ci: 1.08</title></path>
+<text x="419.8328" y="304" font-size="10.5" class="num t2">1.08</text>
+<path d="M174,308H187.6328Q191.6328,308 191.6328,312V316Q191.6328,320 187.6328,320H174Z" fill="var(--s2)"><title>Linux XFS (reflink=1), pnpm: 0.079</title></path>
+<text x="196.6328" y="318" font-size="10.5" class="num t2">0.079</text>
+<path d="M174,322H177.1424Q181.1424,322 181.1424,326V330Q181.1424,334 177.1424,334H174Z" fill="var(--s3)"><title>Linux XFS (reflink=1), bun: 0.032</title></path>
+<text x="186.1424" y="332" font-size="10.5" class="num t2">0.032</text>
+<path d="M174,356H176.9192Q180.9192,356 180.9192,360V364Q180.9192,368 176.9192,368H174Z" fill="var(--s0)"><title>Linux ext4, npm + npm-reflink: 0.031</title></path>
+<text x="185.9192" y="366" font-size="10.5" class="num" font-weight="600">0.031</text>
+<path d="M174,370H407.0384Q411.0384,370 411.0384,374V378Q411.0384,382 407.0384,382H174Z" fill="var(--s1)"><title>Linux ext4, npm ci: 1.06</title></path>
+<text x="416.0384" y="380" font-size="10.5" class="num t2">1.06</text>
+<path d="M174,384H187.856Q191.856,384 191.856,388V392Q191.856,396 187.856,396H174Z" fill="var(--s2)"><title>Linux ext4, pnpm: 0.080</title></path>
+<text x="196.856" y="394" font-size="10.5" class="num t2">0.080</text>
+<path d="M174,398H174.0176Q178.0176,398 178.0176,402V406Q178.0176,410 174.0176,410H174Z" fill="var(--s3)"><title>Linux ext4, bun: 0.018</title></path>
+<text x="183.0176" y="408" font-size="10.5" class="num t2">0.018</text>
+<text x="533" y="112" font-size="12" font-weight="600">New disk per worktree (MiB)</text>
+<line x1="533" x2="533" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="533" y="432" font-size="11" text-anchor="middle" class="t2 num">0</text>
+<line x1="602.75" x2="602.75" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="602.75" y="432" font-size="11" text-anchor="middle" class="t2 num">50</text>
+<line x1="672.5" x2="672.5" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="672.5" y="432" font-size="11" text-anchor="middle" class="t2 num">100</text>
+<line x1="742.25" x2="742.25" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="742.25" y="432" font-size="11" text-anchor="middle" class="t2 num">150</text>
+<line x1="812" x2="812" y1="122" y2="416" stroke="var(--grid)" stroke-width="1"/>
+<text x="812" y="432" font-size="11" text-anchor="middle" class="t2 num">200</text>
+<line x1="533" x2="533" y1="122" y2="416" stroke="var(--axis)" stroke-width="1"/>
+<path d="M533,128H533.8825Q537.8825,128 537.8825,132V136Q537.8825,140 533.8825,140H533Z" fill="var(--s0)"><title>macOS APFS, npm + npm-reflink: 3.5</title></path>
+<text x="542.8825" y="138" font-size="10.5" class="num" font-weight="600">3.5</text>
+<path d="M533,142H749.131Q753.131,142 753.131,146V150Q753.131,154 749.131,154H533Z" fill="var(--s1)"><title>macOS APFS, npm ci: 158</title></path>
+<text x="758.131" y="152" font-size="10.5" class="num t2">158</text>
+<path d="M533,156H536.1145Q540.1145,156 540.1145,160V164Q540.1145,168 536.1145,168H533Z" fill="var(--s2)"><title>macOS APFS, pnpm: 5.1</title></path>
+<text x="545.1145" y="166" font-size="10.5" class="num t2">5.1</text>
+<path d="M533,170H533.6035Q537.6035,170 537.6035,174V178Q537.6035,182 533.6035,182H533Z" fill="var(--s3)"><title>macOS APFS, bun: 3.3</title></path>
+<text x="542.6035" y="180" font-size="10.5" class="num t2">3.3</text>
+<path d="M533,204H555.6445Q559.6445,204 559.6445,208V212Q559.6445,216 555.6445,216H533Z" fill="var(--s0)"><title>Linux Btrfs, npm + npm-reflink: 19</title></path>
+<text x="564.6445" y="214" font-size="10.5" class="num" font-weight="600">19</text>
+<path d="M533,218H778.9839999999999Q782.9839999999999,218 782.9839999999999,222V226Q782.9839999999999,230 778.9839999999999,230H533Z" fill="var(--s1)"><title>Linux Btrfs, npm ci: 179</title></path>
+<text x="787.9839999999999" y="228" font-size="10.5" class="num t2">179</text>
+<path d="M533,232H537.7885Q541.7885,232 541.7885,236V240Q541.7885,244 537.7885,244H533Z" fill="var(--s2)"><title>Linux Btrfs, pnpm: 6.3</title></path>
+<text x="546.7885" y="242" font-size="10.5" class="num t2">6.3</text>
+<path d="M533,246H534.301Q538.301,246 538.301,250V254Q538.301,258 534.301,258H533Z" fill="var(--s3)"><title>Linux Btrfs, bun: 3.8</title></path>
+<text x="543.301" y="256" font-size="10.5" class="num t2">3.8</text>
+<path d="M533,280H534.58Q538.58,280 538.58,284V288Q538.58,292 534.58,292H533Z" fill="var(--s0)"><title>Linux XFS (reflink=1), npm + npm-reflink: 4.0</title></path>
+<text x="543.58" y="290" font-size="10.5" class="num" font-weight="600">4.0</text>
+<path d="M533,294H785.2615000000001Q789.2615000000001,294 789.2615000000001,298V302Q789.2615000000001,306 785.2615000000001,306H533Z" fill="var(--s1)"><title>Linux XFS (reflink=1), npm ci: 184</title></path>
+<text x="794.2615000000001" y="304" font-size="10.5" class="num t2">184</text>
+<path d="M533,308H533Q536.348,308 536.348,311.348V316.652Q536.348,320 533,320H533Z" fill="var(--s2)"><title>Linux XFS (reflink=1), pnpm: 2.4</title></path>
+<text x="541.348" y="318" font-size="10.5" class="num t2">2.4</text>
+<path d="M533,322H533Q534.5,322 534.5,323.5V332.5Q534.5,334 533,334H533Z" fill="var(--s3)"><title>Linux XFS (reflink=1), bun: 1.0</title></path>
+<text x="539.5" y="332" font-size="10.5" class="num t2">1.0</text>
+<path d="M533,356H536.3935Q540.3935,356 540.3935,360V364Q540.3935,368 536.3935,368H533Z" fill="var(--s0)"><title>Linux ext4, npm + npm-reflink: 5.3</title></path>
+<text x="545.3935" y="366" font-size="10.5" class="num" font-weight="600">5.3</text>
+<path d="M533,370H786.517Q790.517,370 790.517,374V378Q790.517,382 786.517,382H533Z" fill="var(--s1)"><title>Linux ext4, npm ci: 185</title></path>
+<text x="795.517" y="380" font-size="10.5" class="num t2">185</text>
+<path d="M533,384H542.5315Q546.5315,384 546.5315,388V392Q546.5315,396 542.5315,396H533Z" fill="var(--s2)"><title>Linux ext4, pnpm: 9.7</title></path>
+<text x="551.5315" y="394" font-size="10.5" class="num t2">9.7</text>
+<path d="M533,398H535.975Q539.975,398 539.975,402V406Q539.975,410 535.975,410H533Z" fill="var(--s3)"><title>Linux ext4, bun: 5.0</title></path>
+<text x="544.975" y="408" font-size="10.5" class="num t2">5.0</text>
+<text x="24" y="454" font-size="11" class="t2">hyperfine means of 2 runs. Disk is the df block delta for one new worktree. Linux runs are in a Lima VM on an Apple M5.</text>
+</svg>
