@@ -200,6 +200,28 @@ FAKE_NPM_OUT="npm error code ETIMEDOUT" FAKE_NPM_STATUS=1
 run 0.1.0
 expect_fail "an npm failure stops the release" "could not query npm"
 
+# --- Publish rerun (--allow-published) --------------------------------------------------------
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_TAGS="$A\trefs/tags/v0.1.0\n"
+run --allow-published --sha "$A" 0.1.0
+expect_ok "a rerun accepts a version already on npm" version=0.1.0 dist_tag=latest make_latest=true
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_TAGS="$A\trefs/tags/v0.2.0\n"
+run --allow-published 0.1.0
+expect_fail "a rerun after a newer stable release is refused" "move npm's 'latest' backwards"
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_TAGS="$B\trefs/tags/v0.1.0\n"
+run --allow-published --sha "$A" 0.1.0
+expect_fail "a rerun still refuses a tag at another commit" "not at the dispatched commit"
+
+reset
+FAKE_NPM_OUT="npm error code ETIMEDOUT" FAKE_NPM_STATUS=1
+run --allow-published 0.1.0
+expect_fail "a rerun still stops on an npm failure" "could not query npm"
+
 # --- Git tags ----------------------------------------------------------------------------------
 
 reset

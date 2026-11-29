@@ -5,7 +5,11 @@ set -euo pipefail
 # that must not be published. Used by the `preflight` job of .github/workflows/release.yml;
 # tested by scripts/release/resolve.test.sh.
 #
-# Usage: scripts/release/resolve.sh [--package NAME] [--remote REMOTE] [--sha SHA] VERSION
+# Usage: scripts/release/resolve.sh [--package NAME] [--remote REMOTE] [--sha SHA]
+#                                   [--allow-published] VERSION
+#
+# --allow-published skips the "already on npm" refusal and keeps every other check. The publish
+# job uses it to recheck ordering on a rerun, after an earlier attempt may have published.
 #
 # Prints `key=value` lines (version, tag, dist_tag, is_prerelease, make_latest, name,
 # notes_start_tag) on stdout, and appends them to $GITHUB_OUTPUT when it is set.
@@ -14,7 +18,7 @@ set -euo pipefail
 # access. The tests replace both commands with stubs on PATH.
 
 usage() {
-  sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -25,6 +29,7 @@ die() {
 package="npm-reflink"
 remote="origin"
 sha=""
+allow_published=false
 version=""
 
 while [ "$#" -gt 0 ]; do
@@ -32,6 +37,7 @@ while [ "$#" -gt 0 ]; do
     --package) [ "$#" -ge 2 ] || die "--package needs a value"; package="$2"; shift 2 ;;
     --remote) [ "$#" -ge 2 ] || die "--remote needs a value"; remote="$2"; shift 2 ;;
     --sha) [ "$#" -ge 2 ] || die "--sha needs a value"; sha="$2"; shift 2 ;;
+    --allow-published) allow_published=true; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *)
@@ -97,7 +103,7 @@ if [ "$view_status" -ne 0 ]; then
     die "could not query npm for ${package}@${version}"
   fi
 fi
-if [ -n "$view_out" ]; then
+if [ -n "$view_out" ] && [ "$allow_published" = false ]; then
   die "${package}@${version} is already on npm; versions are immutable, release a new one"
 fi
 
