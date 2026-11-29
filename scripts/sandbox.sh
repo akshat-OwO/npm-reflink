@@ -127,8 +127,12 @@ cmd_up() {
       --name="$INSTANCE_NAME" \
       --param "repoDir=${REPO_ROOT}" \
       "$TEMPLATE_PATH"
-    # verify.sh claims the VM on this line; print it only once create succeeded.
-    echo "Created Lima instance '${INSTANCE_NAME}'."
+    # verify.sh claims the VM on this line, by the inode of the directory create just made, so a
+    # replacement created under the same name before startup is never mistaken for it.
+    local dir inode
+    dir="$(limactl list --format '{{.Dir}}' "$INSTANCE_NAME")"
+    inode="$(stat -c %i "$dir" 2>/dev/null || stat -f %i "$dir")"
+    echo "Created Lima instance '${INSTANCE_NAME}' (inode ${inode} at ${dir})."
     limactl start --yes "$INSTANCE_NAME"
   fi
 

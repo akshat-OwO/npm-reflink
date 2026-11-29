@@ -455,22 +455,24 @@ cmd_lima_up() {
       || lima_up_failed "cannot read the identity of Lima disk ${disk}"
     printf 'disk=%s %s\n' "$disk" "$identity" >> "$LIMA_MARKER"
   done
-  local up_log up_status=0 created=0
-  up_log="$(mktemp "${TMPDIR:-/tmp}/npm-reflink-verify-lima-up.XXXXXX")"
-  "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | tee "$up_log" || up_status=$?
-  # sandbox.sh prints this line only after its own `limactl create` succeeds, so it proves this run
-  # created the VM, even when startup or the guest readiness check fails afterwards. A reused VM, or
-  # a create rejected because another process took the name first, never gets it.
-  if grep -Fq "Created Lima instance '${LIMA_INSTANCE}'." "$up_log"; then
-    created=1
-  fi
-  rm -f "$up_log"
-  if [ "$created" = 1 ] && identity="$(lima_identity)"; then
-    printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
-  fi
+  # sandbox.sh prints the create line only after its own `limactl create` succeeds, with the
+  # identity of the directory create made. Recording it the moment it streams past means this run
+  # owns that VM even if startup or the guest readiness check fails, or this script is killed, later.
+  # A reused VM, or a create rejected because another process took the name first, never prints it,
+  # and a VM that replaces this one under the same name has a different identity.
+  local up_status=0 pattern
+  pattern="s/^Created Lima instance '${LIMA_INSTANCE}' (inode \\([0-9][0-9]*\\) at \\(.*\\))\\.$/\\1 \\2/p"
+  "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | while IFS= read -r line; do
+    identity="$(printf '%s\n' "$line" | sed -n "$pattern")"
+    if [ -n "$identity" ]; then
+      printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+    fi
+    # A failed write of the log must not end the loop before a later create line is recorded.
+    printf '%s\n' "$line" || true
+  done || up_status=$?
   [ "$up_status" = 0 ] || lima_up_failed "sandbox.sh up failed"
-  [ "$created" = 1 ] || lima_up_failed "sandbox.sh up reused an existing ${LIMA_INSTANCE} instead of creating it"
-  grep -q '^instance=' "$LIMA_MARKER" || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
+  grep -q '^instance=' "$LIMA_MARKER" \
+    || lima_up_failed "sandbox.sh up did not create ${LIMA_INSTANCE} (it reused one or could not identify it)"
   sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
