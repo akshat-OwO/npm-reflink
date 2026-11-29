@@ -242,11 +242,15 @@ fn check_overridden_edges<'a>(
         if applied.is_empty() {
             continue;
         }
-        let Some(target) = resolve_dep_location(packages, from, name) else {
-            continue;
-        };
-        let Some(entry) = packages.get(target) else {
-            continue;
+        // An overridden edge with no locked target makes npm resolve it during `npm ci`, which then
+        // rejects the lockfile for the missing entry (`lib/utils/validate-lockfile.js`).
+        let Some((target, entry)) = resolve_dep_location(packages, from, name)
+            .and_then(|target| packages.get(target).map(|entry| (target, entry)))
+        else {
+            return Err(unsupported(format!(
+                "an override applies to `{from}`'s dependency `{name}`, which the lockfile does \
+                 not lock"
+            )));
         };
         for &id in &applied {
             if let Some((spec, dep_spec)) = tree.applied_spec(Some(id), name)
@@ -599,7 +603,9 @@ fn is_registry_name(name: &str) -> bool {
         },
         None => name,
     };
+    // `validate-npm-package-name` blocks these names, and Arborist validates every override key.
     name.len() <= 214
+        && !matches!(name, "node_modules" | "favicon.ico")
         && valid_part(bare)
         && !(name == bare
             && [".tgz", ".tar.gz", ".tar"]
@@ -845,6 +851,14 @@ mod tests {
             (json!({ "C": "1.5.0" }), "override key `C`"),
             (json!({ "../c": "1.5.0" }), "override key `../c`"),
             (json!({ "c.tgz": "1.5.0" }), "override key `c.tgz`"),
+            (
+                json!({ "favicon.ico": "1.0.0" }),
+                "override key `favicon.ico`",
+            ),
+            (
+                json!({ "node_modules": "1.0.0" }),
+                "override key `node_modules`",
+            ),
             (json!({ "c": "latest" }), "value `latest`"),
             (json!({ "c": "github:user/c" }), "value `github:user/c`"),
             (json!({ "c": "file:../c" }), "value `file:../c`"),
@@ -873,5 +887,17 @@ mod tests {
         assert_eq!(verify_with(&tree, json!({ "c": "^1.5.0" }), &[]), Ok(()));
         // An empty object is ignored like npm does.
         assert_eq!(verify(json!({})), Ok(()));
+    }
+
+    #[test]
+    fn an_overridden_edge_without_a_locked_target_is_unsupported() {
+        // A stale lockfile that records `a`'s optional edge but never locked its target.
+        let mut tree = hoisted_tree();
+        tree["node_modules/a"]["optionalDependencies"] = json!({ "fsevents": "^2" });
+        assert_eq!(verify_with(&tree, json!({ "c": "^1.5.0" }), &[]), Ok(()));
+        assert_unsupported(
+            verify_with(&tree, json!({ "fsevents": "2.3.3" }), &[]),
+            "dependency `fsevents`, which the lockfile does not lock",
+        );
     }
 }
