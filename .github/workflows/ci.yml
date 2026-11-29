@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+  # release.yml reruns this gate on the commit it releases.
+  workflow_call:
 
 permissions:
   contents: read
@@ -210,10 +212,49 @@ jobs:
     name: e2e
     uses: ./.github/workflows/e2e.yml
 
+  # The release scripts and npm launcher run only when someone dispatches release.yml, so test
+  # them here, and pack and install the npm package with this runner's binary on every change.
+  release-scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Lint shell scripts
+        run: shellcheck install.sh scripts/release/*.sh
+
+      - name: Test the release resolve script
+        run: scripts/release/resolve.test.sh
+
+      - name: Test the npm launcher
+        run: node --test scripts/release/launcher.test.cjs
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # The release workflow's stamp, build, archive, assemble, and verify steps, with a
+      # prerelease version and only this runner's target.
+      - name: Pack and install the npm package
+        run: |
+          set -euo pipefail
+          version=0.0.0-ci.1
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          scripts/release/stamp-version.sh "$version"
+          cargo build --release --locked -p npm-reflink-cli
+          scripts/release/archive.sh "$target" target/release/npm-reflink "$RUNNER_TEMP/archives"
+          tarball="$(scripts/release/assemble-npm.sh --version "$version" \
+            --archives "$RUNNER_TEMP/archives" --out "$RUNNER_TEMP/npm-dist" --targets "$target" | tail -n 1)"
+          scripts/release/verify-package.sh --tarball "$tarball" --version "$version" \
+            --archives "$RUNNER_TEMP/archives"
+
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [fmt, check, fs-linux, fs-macos, e2e]
+    needs: [fmt, check, fs-linux, fs-macos, e2e, release-scripts]
     if: always()
     steps:
       - name: Verify all CI jobs succeeded
@@ -222,7 +263,8 @@ jobs:
             || [ "${{ needs.check.result }}" != "success" ] \
             || [ "${{ needs.fs-linux.result }}" != "success" ] \
             || [ "${{ needs.fs-macos.result }}" != "success" ] \
-            || [ "${{ needs.e2e.result }}" != "success" ]; then
-            echo "CI failed (fmt: ${{ needs.fmt.result }}, check: ${{ needs.check.result }}, fs-linux: ${{ needs.fs-linux.result }}, fs-macos: ${{ needs.fs-macos.result }}, e2e: ${{ needs.e2e.result }})"
+            || [ "${{ needs.e2e.result }}" != "success" ] \
+            || [ "${{ needs.release-scripts.result }}" != "success" ]; then
+            echo "CI failed (fmt: ${{ needs.fmt.result }}, check: ${{ needs.check.result }}, fs-linux: ${{ needs.fs-linux.result }}, fs-macos: ${{ needs.fs-macos.result }}, e2e: ${{ needs.e2e.result }}, release-scripts: ${{ needs.release-scripts.result }})"
             exit 1
           fi
