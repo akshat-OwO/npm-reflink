@@ -50,12 +50,13 @@ work="$(cd "$work" && pwd -P)"
 
 prefix="${work}/prefix"
 mkdir -p "${work}/home" "${work}/npm-cache" "$prefix"
-: >"${work}/npmrc"
+: >"${work}/npmrc-user"
+: >"${work}/npmrc-global"
 export HOME="${work}/home"
 export NPM_REFLINK_DIR="${HOME}/.npm-reflink"
 export npm_config_cache="${work}/npm-cache"
-export npm_config_userconfig="${work}/npmrc"
-export npm_config_globalconfig="${work}/npmrc"
+export npm_config_userconfig="${work}/npmrc-user"
+export npm_config_globalconfig="${work}/npmrc-global"
 export SHELL=/bin/bash
 unset NODE_OPTIONS ZDOTDIR XDG_CONFIG_HOME NPM_REFLINK_BIN NPM_REFLINK NPM_REFLINK_DEBUG
 cd "$work"
