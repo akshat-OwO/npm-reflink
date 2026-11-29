@@ -15,7 +15,7 @@ npm install --global npm-reflink
 npm-reflink enable
 ```
 
-Then open a new shell. Your projects need no changes. There's no config file, nothing in `package.json`, and nothing to commit. Every `npm ci` and `npm install` on the machine goes through npm-reflink.
+Then open a new shell. Your projects need no changes. There's no config file, nothing in `package.json`, and nothing to commit. `enable` sets `NODE_OPTIONS` in your shell profile, so `npm ci` and `npm install` go through npm-reflink when they run from that shell. npm started by an IDE, a service, or another user without that setting runs as plain npm.
 
 `npm-reflink doctor` checks the setup. `NPM_REFLINK=0 npm ci` skips npm-reflink for one command, and `npm-reflink disable` removes it.
 
@@ -25,7 +25,7 @@ It runs on macOS and Linux (arm64 and x86_64) with npm 10 to 12. For the install
 
 ![Install time and new disk per worktree for npm ci, npm with npm-reflink, pnpm, and bun on macOS APFS, Linux Btrfs, XFS, and ext4](benchmarks/benchmark_2026-11-29_1554.svg)
 
-npm-reflink is 3 to 34 times faster than `npm ci` in a fresh worktree, and its disk use per worktree is within a few MiB of pnpm and bun everywhere except Btrfs. bun is still faster. The full tables, including `microsoft/vscode`, are in [benchmarks/benchmark_2026-11-29_1554.md](benchmarks/benchmark_2026-11-29_1554.md). Older runs live in [benchmarks/](benchmarks/).
+The chart is a fresh worktree of `microsoft/TypeScript` with a warm cache or store and `--ignore-scripts`. There, npm-reflink is 3 to 34 times faster than `npm ci`, and its disk use per worktree is within a few MiB of pnpm and bun everywhere except Btrfs. bun is still faster. On `microsoft/vscode`, where npm-reflink falls back to npm's install with the Extract Hook, it's 2.75 times faster. A cold install with empty caches is no faster than `npm ci`, and was slower on ext4. The full tables, including `microsoft/vscode`, are in [benchmarks/benchmark_2026-11-29_1554.md](benchmarks/benchmark_2026-11-29_1554.md). Older runs live in [benchmarks/](benchmarks/).
 
 ## Documentation
 

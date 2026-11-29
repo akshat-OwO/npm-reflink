@@ -45,6 +45,8 @@ const H = TOP + plotH + 56;
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 function niceTicks(max) {
+  // An all-zero panel still needs a positive axis to draw its zero bars on.
+  if (!(max > 0)) return [0, 1];
   const raw = max / 5;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
