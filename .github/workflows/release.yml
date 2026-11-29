@@ -293,7 +293,7 @@ jobs:
 
       # Packs and validates the publish without uploading, with the real job's command and flags.
       - name: Publish to npm (dry run)
-        run: npm publish "npm-dist/npm-reflink-${VERSION}.tgz" --dry-run --access public --ignore-scripts --tag "$DIST_TAG"
+        run: npm publish "./npm-dist/npm-reflink-${VERSION}.tgz" --dry-run --access public --ignore-scripts --tag "$DIST_TAG"
 
   publish:
     name: Publish
@@ -367,7 +367,7 @@ jobs:
       # failing on an immutable version. Any other tarball under this version is an error.
       - name: Publish to npm
         run: |
-          tarball="npm-dist/npm-reflink-${VERSION}.tgz"
+          tarball="./npm-dist/npm-reflink-${VERSION}.tgz"
           local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
           published="$(npm view "npm-reflink@${VERSION}" dist.integrity 2>/dev/null || true)"
           if [ "$published" = "$local_integrity" ]; then
