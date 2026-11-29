@@ -109,8 +109,9 @@ Users install it with `npm i -g npm-reflink@alpha`.
 
 - The version is not a semantic version, or it has `+build` metadata.
 - The version is already on npm.
-- The version is stable and a higher stable tag exists. Publishing it to `latest` would move
-  that dist-tag backwards.
+- The version is stable, and a higher stable tag exists or npm's `latest` dist-tag is higher.
+  Publishing it to `latest` would move that dist-tag backwards. npm is checked too because a
+  release that published and then failed to push its tag leaves npm ahead of the tags.
 - The prerelease identifier cannot be an npm dist-tag. Examples are `1.0.0-1`, `1.0.0-x.1`,
   `1.0.0-latest.1`, and identifiers with uppercase letters.
 - The tag `v<version>` already exists at another commit.

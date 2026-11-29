@@ -3,7 +3,9 @@ set -euo pipefail
 
 # Tests for scripts/release/resolve.sh. `npm` and `git` are replaced by stubs on PATH, so the
 # tests need no network:
-#   FAKE_NPM_OUT / FAKE_NPM_STATUS  output and exit status of `npm view`
+#   FAKE_NPM_OUT / FAKE_NPM_STATUS  output and exit status of `npm view <pkg>@<version> version`
+#   FAKE_NPM_LATEST / FAKE_NPM_LATEST_STATUS
+#                                   output and exit status of `npm view <pkg> dist-tags.latest`
 #   FAKE_TAGS                       `git ls-remote --tags` output (`<sha>\trefs/tags/<tag>` lines)
 #   FAKE_GIT_STATUS                 exit status of `git ls-remote`
 #
@@ -18,6 +20,10 @@ trap 'rm -rf "$STUBS"' EXIT
 cat >"$STUBS/npm" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" = view ] || { echo "unexpected npm call: $*" >&2; exit 99; }
+if [ "${3:-}" = dist-tags.latest ]; then
+  printf '%s' "${FAKE_NPM_LATEST:-}"
+  exit "${FAKE_NPM_LATEST_STATUS:-0}"
+fi
 printf '%s' "${FAKE_NPM_OUT:-}"
 exit "${FAKE_NPM_STATUS:-0}"
 EOF
@@ -86,7 +92,8 @@ expect_fail() {
 }
 
 reset() {
-  export FAKE_NPM_OUT="" FAKE_NPM_STATUS=0 FAKE_TAGS="" FAKE_GIT_STATUS=0
+  export FAKE_NPM_OUT="" FAKE_NPM_STATUS=0 FAKE_NPM_LATEST="" FAKE_NPM_LATEST_STATUS=0 \
+    FAKE_TAGS="" FAKE_GIT_STATUS=0
 }
 
 A=1111111111111111111111111111111111111111
@@ -221,6 +228,41 @@ reset
 FAKE_NPM_OUT="npm error code ETIMEDOUT" FAKE_NPM_STATUS=1
 run --allow-published 0.1.0
 expect_fail "a rerun still stops on an npm failure" "could not query npm"
+
+reset
+FAKE_NPM_LATEST="0.2.0"
+run --allow-published 0.1.0
+expect_fail "a rerun after npm's latest moved ahead of the tags is refused" "npm's 'latest' is 0.2.0"
+
+reset
+FAKE_NPM_LATEST="0.3.0"
+run 0.2.0
+expect_fail "a stable below npm's latest is refused" "npm's 'latest' is 0.3.0"
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_NPM_LATEST="0.1.0" FAKE_TAGS="$A\trefs/tags/v0.1.0\n"
+run --allow-published --sha "$A" 0.1.0
+expect_ok "a rerun of the version npm already has as latest is accepted" make_latest=true
+
+reset
+FAKE_NPM_LATEST="0.0.0"
+run 0.1.0
+expect_ok "the 0.0.0 placeholder on latest is older" version=0.1.0 make_latest=true
+
+reset
+FAKE_NPM_LATEST="2.0.0"
+run 1.5.0-rc.1
+expect_ok "prereleases do not check npm's latest" dist_tag=rc make_latest=false
+
+reset
+FAKE_NPM_LATEST="npm error code ETIMEDOUT" FAKE_NPM_LATEST_STATUS=1
+run 0.1.0
+expect_fail "an npm failure reading latest stops the release" "could not query npm for the 'latest'"
+
+reset
+FAKE_NPM_LATEST="npm error code E404" FAKE_NPM_LATEST_STATUS=1
+run 0.1.0
+expect_ok "an unpublished package has no latest" version=0.1.0
 
 # --- Git tags ----------------------------------------------------------------------------------
 

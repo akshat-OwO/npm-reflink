@@ -169,6 +169,23 @@ if [ "$is_prerelease" = false ]; then
   if [ -n "$newer_stable" ]; then
     die "stable release $newer_stable is newer than $version; publishing would move npm's 'latest' backwards"
   fi
+  # npm can be ahead of the tags: a release that published and then failed to push its tag
+  # leaves no `v*` tag behind, so ask npm for its current `latest` as well.
+  set +e
+  latest_out="$(npm view "$package" dist-tags.latest 2>&1)"
+  latest_status=$?
+  set -e
+  if [ "$latest_status" -ne 0 ]; then
+    if [[ "$latest_out" == *E404* ]]; then
+      latest_out=""
+    else
+      printf '%s\n' "$latest_out" >&2
+      die "could not query npm for the 'latest' dist-tag of ${package}"
+    fi
+  fi
+  if [[ "$latest_out" =~ $stable_re ]] && [ "$(compare_core "$latest_out" "$core")" = 2 ]; then
+    die "npm's 'latest' is ${latest_out}, newer than $version; publishing would move npm's 'latest' backwards"
+  fi
   make_latest=true
   notes_start_tag="$prev_stable"
 else
