@@ -166,6 +166,9 @@ struct FastPathArgs {
 }
 
 fn main() -> ExitCode {
+    // Read the umask while the process has a single thread: on macOS reading it briefly
+    // replaces it, which must not race with threads creating files.
+    npm_reflink_fs::process_umask();
     let cli = Cli::parse();
     match cli.command {
         None => ExitCode::SUCCESS,

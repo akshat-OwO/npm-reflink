@@ -21,6 +21,11 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Targets without Unix permission bits have no umask to apply.
+pub(crate) fn read_umask() -> u32 {
+    0
+}
+
 pub(crate) fn is_pid_dead(_pid: u32) -> bool {
     false
 }

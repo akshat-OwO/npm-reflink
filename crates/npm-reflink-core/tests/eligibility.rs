@@ -879,6 +879,93 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     assert!(cli_plan.foreground_scripts);
 }
 
+/// npm's `umask` config reaches the Plan from `.npmrc` and `npm_config_umask` with npm's parsing
+/// (`@npmcli/config` `lib/umask.js`). A value that clears execute bits, an invalid value, and the
+/// `--umask` flag all fall back to npm.
+#[test]
+fn npm_umask_config_reaches_the_plan_or_falls_back() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    let plan_umask = |project_rc: Option<&str>, env: &[(&str, &str)]| {
+        let env: BTreeMap<String, String> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let cfg = NpmConfig::from_sources(None, None, project_rc, &env, platform.clone());
+        Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests)
+    };
+
+    let Eligibility::Eligible(plan) = plan_umask(None, &[]) else {
+        panic!("default config must stay eligible");
+    };
+    assert_eq!(plan.npm_umask, 0);
+
+    for (rc, expected) in [
+        ("umask=0022\n", 0o022),
+        ("umask = 022\n", 0o022),
+        ("umask=0o002\n", 0o002),
+        // A decimal value: npm reads `18` as `0o22`.
+        ("umask=18\n", 0o022),
+        ("umask=00\n", 0),
+    ] {
+        let Eligibility::Eligible(plan) = plan_umask(Some(rc), &[]) else {
+            panic!("`{rc}` must stay eligible");
+        };
+        assert_eq!(plan.npm_umask, expected, "`{rc}`");
+    }
+
+    // `npm_config_umask` beats the project `.npmrc`.
+    let Eligibility::Eligible(plan) =
+        plan_umask(Some("umask=0022\n"), &[("npm_config_umask", "002")])
+    else {
+        panic!("env umask must stay eligible");
+    };
+    assert_eq!(plan.npm_umask, 0o002);
+
+    // Clearing an execute bit changes how pacote marks package bins, so npm extracts.
+    for (rc, env) in [
+        (Some("umask=027\n"), &[][..]),
+        (None, &[("npm_config_umask", "0077")][..]),
+    ] {
+        let res = plan_umask(rc, env);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+                    if key == "umask"
+            ),
+            "{rc:?} {env:?}: {res:?}"
+        );
+    }
+
+    // npm rejects a lone `0`, so a project cannot rely on its value.
+    for rc in ["umask=0\n", "umask=abc\n", "umask=0x12\n", "umask=true\n"] {
+        let res = plan_umask(Some(rc), &[]);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::InvalidConfig { ref key, .. })
+                    if key == "umask"
+            ),
+            "`{rc}`: {res:?}"
+        );
+    }
+
+    let default_cfg = NpmConfig::new(platform.clone());
+    for argv in [&["--umask=022"][..], &["--umask", "022"][..]] {
+        let res = Eligibility::evaluate("ci", argv, &default_cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+            ),
+            "{argv:?}: {res:?}"
+        );
+    }
+}
+
 // ============================================================================
 // Platform Filtering, Optional Sets, Omit (`devOptional`), Non-Registry, Manifest Sync
 // ============================================================================

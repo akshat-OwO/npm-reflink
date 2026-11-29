@@ -88,6 +88,20 @@ pub(crate) fn is_pid_dead(pid: u32) -> bool {
     }
 }
 
+/// Reads the process umask with `umask(2)`, which can only read it by setting it: sets a
+/// temporary mask and immediately restores the previous one.
+///
+/// A file another thread creates between the two calls gets the temporary mask. It is `0o077`,
+/// so such a file is never more open than the owner alone. Callers read the umask once at
+/// startup, before starting threads.
+pub(crate) fn read_umask() -> u32 {
+    // SAFETY: `umask(2)` cannot fail and touches no memory; it only swaps the process mask.
+    let previous = unsafe { libc::umask(0o077) };
+    // SAFETY: as above; this restores the mask read by the first call.
+    unsafe { libc::umask(previous) };
+    u32::from(previous)
+}
+
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(

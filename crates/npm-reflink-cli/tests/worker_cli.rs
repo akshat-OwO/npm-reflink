@@ -26,13 +26,25 @@ struct Worker {
 #[cfg(test)]
 impl Worker {
     fn spawn(store: &Path, cacache: &Path) -> Self {
-        let mut child = Command::new(bin_path())
-            .arg("worker")
+        Self::spawn_with(store, cacache, None)
+    }
+
+    /// Spawns the worker, under the process umask `umask` when given (set only in the child).
+    fn spawn_with(store: &Path, cacache: &Path, umask: Option<&str>) -> Self {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("worker")
             .arg("--store-dir")
             .arg(store)
             .arg("--cacache-dir")
             .arg(cacache)
-            .env_remove("NPM_REFLINK_DEBUG")
+            .env_remove("NPM_REFLINK_DEBUG");
+        #[cfg(unix)]
+        if let Some(umask) = umask {
+            cmd = under_umask(&cmd, umask);
+        }
+        #[cfg(not(unix))]
+        let _ = umask;
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -142,7 +154,7 @@ fn assert_store_read_only(store: &Path) {
             }
         }
     }
-    for shard in fs::read_dir(store.join("v1/entries")).unwrap() {
+    for shard in fs::read_dir(store.join("v2/entries")).unwrap() {
         for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
             let entry = entry.unwrap().path();
             assert_eq!(
@@ -337,6 +349,82 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     assert_eq!(resp["hit"], false, "{resp}");
 
     #[cfg(unix)]
+    assert_store_read_only(&store);
+    worker.finish();
+}
+
+/// Ingestion from npm's extracted directory keeps each file's execute bits only when neither
+/// npm's `umask` config nor the process umask cleared one; otherwise it stores nothing. Extract
+/// hits apply npm's `umask` config to the package contents but not to the package root.
+#[cfg(unix)]
+#[test]
+fn worker_ingests_copies_only_under_masks_that_keep_execute_bits() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache/_cacache");
+    // npm's extraction of `scripts/owner.sh` (`0o744` in the tarball) under umask 0002.
+    let src = tmp.path().join("extracted/modes");
+    fs::create_dir_all(src.join("scripts")).unwrap();
+    fs::write(src.join("package.json"), r#"{"name":"modes"}"#).unwrap();
+    fs::write(src.join("scripts/owner.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(
+        src.join("scripts/owner.sh"),
+        fs::Permissions::from_mode(0o764),
+    )
+    .unwrap();
+    let integrity = |seed: u8| Integrity::from_sha512_bytes([seed; 64]).to_sri();
+
+    // A mask that clears execute bits, from either source, stores nothing.
+    let mut worker = Worker::spawn_with(&store, &cache, Some("027"));
+    let resp =
+        worker.call(&json!({"id": 1, "op": "ingest", "integrity": integrity(7), "src": src}));
+    assert_eq!(
+        resp,
+        json!({"id": 1, "ok": true, "ingested": "skipped-masked-modes"})
+    );
+    worker.finish();
+
+    let mut worker = Worker::spawn_with(&store, &cache, Some("0002"));
+    let resp = worker.call(
+        &json!({"id": 2, "op": "ingest", "integrity": integrity(7), "src": src, "umask": 0o011}),
+    );
+    assert_eq!(
+        resp,
+        json!({"id": 2, "ok": true, "ingested": "skipped-masked-modes"})
+    );
+    let resp = worker.call(
+        &json!({"id": 3, "op": "ingest", "integrity": integrity(7), "src": src, "umask": 0o022}),
+    );
+    assert_eq!(resp, json!({"id": 3, "ok": true, "ingested": "copied"}));
+    let entry = store
+        .join("v2/entries")
+        .join(&Integrity::from_sha512_bytes([7; 64]).hex()[..2])
+        .join(&Integrity::from_sha512_bytes([7; 64]).hex()[2..]);
+    assert_eq!(mode(&entry.join("scripts/owner.sh")), 0o544);
+
+    // (request umask, package root, package dir, owner-only executable)
+    for (n, (umask, root, dir, owner_exec)) in
+        [(0, 0o775, 0o775, 0o764), (0o022, 0o775, 0o755, 0o744)]
+            .into_iter()
+            .enumerate()
+    {
+        let dest = tmp.path().join(format!("project-{n}/node_modules/modes"));
+        let resp = worker.call(&json!({
+            "id": 10 + n, "op": "extract", "integrity": integrity(7), "dest": dest,
+            "mutable": true, "umask": umask,
+        }));
+        assert_eq!(resp["hit"], true, "{resp}");
+        assert_eq!(mode(&dest), root, "umask {umask:#o} package root");
+        assert_eq!(
+            mode(&dest.join("scripts")),
+            dir,
+            "umask {umask:#o} package dir"
+        );
+        assert_eq!(mode(&dest.join("package.json")), 0o666 & !0o002 & !umask);
+        assert_eq!(mode(&dest.join("scripts/owner.sh")), owner_exec);
+    }
     assert_store_read_only(&store);
     worker.finish();
 }

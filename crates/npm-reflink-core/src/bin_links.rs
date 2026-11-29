@@ -29,6 +29,7 @@ use thiserror::Error;
 use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind, node_modules_depth},
     hidden_lockfile::{en_locale_cmp, join_posix, split_nm_dir_and_entry},
+    umask::Umask,
 };
 
 static BIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -141,7 +142,7 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
 
 /// Materializes all planned `.bin` symlinks inside their respective staged `node_modules`
 /// directories and runs `fix_bin` (`chmod +x` and CRLF shebang normalization) on each linked
-/// target.
+/// target. `.bin` directories and bin targets get the modes npm derives from `umask`.
 ///
 /// `staged_nm_roots` maps each logical top-level `node_modules` POSIX path (e.g. `"node_modules"`
 /// or `"packages/pkg-b/node_modules"`) to its live sibling staging directory on disk.
@@ -149,6 +150,7 @@ pub fn materialize_bin_links(
     cwd: &Path,
     plan: &Plan,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
+    umask: Umask,
 ) -> Result<(), BinLinksError> {
     let planned = plan_bin_links(plan)?;
     let mut created_bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -228,11 +230,11 @@ pub fn materialize_bin_links(
                 path: staged_bin_dir.clone(),
                 source,
             })?;
-            set_dir_mode_755(&staged_bin_dir)?;
+            set_dir_mode(&staged_bin_dir, umask)?;
         }
 
         create_file_symlink(Path::new(&bin.symlink_target), &staged_link)?;
-        fix_bin_target(&target_abs)?;
+        fix_bin_target(&target_abs, umask)?;
     }
 
     Ok(())
@@ -356,19 +358,19 @@ pub(crate) fn relative_posix_path(from_dir: &str, to_path: &str) -> String {
     out.join("/")
 }
 
-/// Mirrors `bin-links/lib/fix-bin.js`: ensures the bin target is executable and strips `\r` from
-/// Windows CRLF shebang lines (`#!...\r\n`).
+/// Mirrors `bin-links/lib/fix-bin.js`: sets the bin target to npm's executable mode
+/// (`0o777 & !umask`) and strips `\r` from Windows CRLF shebang lines (`#!...\r\n`).
 ///
 /// If the target is hardlinked to an immutable Package Store entry (`nlink > 1`), never modifies
 /// or chmods the shared inode in place; instead atomically replaces the destination file with a
 /// private copy if a modification is needed.
-fn fix_bin_target(path: &Path) -> Result<(), BinLinksError> {
+fn fix_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     if is_windows_hashbang_file(path)? {
-        rewrite_dos2unix_hashbang(path)?;
+        rewrite_dos2unix_hashbang(path, umask)?;
         return Ok(());
     }
 
-    ensure_executable_without_mutating_store(path)
+    ensure_executable_without_mutating_store(path, umask)
 }
 
 /// Mirrors `bin-links/lib/fix-bin.js#L11-L29` (`isWindowsHashBang` / `isWindowsHashbangFile`).
@@ -393,7 +395,7 @@ fn is_windows_hashbang_file(path: &Path) -> Result<bool, BinLinksError> {
 
 /// Mirrors `bin-links/lib/fix-bin.js#L31-L33` (`dos2Unix`): replaces the first `#!...\r\n` with
 /// `#!...\n` via an atomic sibling write+rename (which also breaks any hardlink).
-fn rewrite_dos2unix_hashbang(path: &Path) -> Result<(), BinLinksError> {
+fn rewrite_dos2unix_hashbang(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     let mut bytes = fs::read(path).map_err(|source| BinLinksError::Io {
         operation: "read",
         path: path.to_path_buf(),
@@ -406,11 +408,14 @@ fn rewrite_dos2unix_hashbang(path: &Path) -> Result<(), BinLinksError> {
     {
         bytes.remove(nl_pos - 1);
     }
-    atomic_replace_executable_file(path, &bytes)
+    atomic_replace_executable_file(path, &bytes, umask)
 }
 
 #[cfg(unix)]
-fn ensure_executable_without_mutating_store(path: &Path) -> Result<(), BinLinksError> {
+fn ensure_executable_without_mutating_store(
+    path: &Path,
+    umask: Umask,
+) -> Result<(), BinLinksError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let meta = fs::metadata(path).map_err(|source| BinLinksError::Io {
@@ -425,9 +430,9 @@ fn ensure_executable_without_mutating_store(path: &Path) -> Result<(), BinLinksE
     let mode = meta.permissions().mode() & 0o777;
     if meta.nlink() > 1 {
         // Hardlinked to the read-only Package Store: never chmod the shared inode.
-        // If already executable (`0o555`), keep the hardlink intact; otherwise break it with a
-        // private executable copy.
-        if mode & 0o111 != 0 {
+        // If already executable for everyone (`0o555`), keep the hardlink intact; otherwise break
+        // it with a private executable copy.
+        if mode & 0o111 == 0o111 {
             return Ok(());
         }
         let bytes = fs::read(path).map_err(|source| BinLinksError::Io {
@@ -435,11 +440,12 @@ fn ensure_executable_without_mutating_store(path: &Path) -> Result<(), BinLinksE
             path: path.to_path_buf(),
             source,
         })?;
-        return atomic_replace_executable_file(path, &bytes);
+        return atomic_replace_executable_file(path, &bytes, umask);
     }
 
-    if mode != 0o755 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+    let exec_mode = umask.exec_mode();
+    if mode != exec_mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(exec_mode)).map_err(|source| {
             BinLinksError::Io {
                 operation: "set_permissions",
                 path: path.to_path_buf(),
@@ -451,16 +457,25 @@ fn ensure_executable_without_mutating_store(path: &Path) -> Result<(), BinLinksE
 }
 
 #[cfg(not(unix))]
-fn ensure_executable_without_mutating_store(_path: &Path) -> Result<(), BinLinksError> {
+fn ensure_executable_without_mutating_store(
+    _path: &Path,
+    _umask: Umask,
+) -> Result<(), BinLinksError> {
     Ok(())
 }
 
-fn atomic_replace_executable_file(path: &Path, bytes: &[u8]) -> Result<(), BinLinksError> {
+fn atomic_replace_executable_file(
+    path: &Path,
+    bytes: &[u8],
+    umask: Umask,
+) -> Result<(), BinLinksError> {
     let parent = path.parent().ok_or_else(|| BinLinksError::Io {
         operation: "parent",
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "bin target has no parent"),
     })?;
+    #[cfg(not(unix))]
+    let _ = umask;
     let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
     let write_res = (|| -> io::Result<()> {
@@ -468,7 +483,7 @@ fn atomic_replace_executable_file(path: &Path, bytes: &[u8]) -> Result<(), BinLi
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(umask.exec_mode()))?;
         }
         fs::rename(&tmp, path)?;
         Ok(())
@@ -485,9 +500,9 @@ fn atomic_replace_executable_file(path: &Path, bytes: &[u8]) -> Result<(), BinLi
 }
 
 #[cfg(unix)]
-fn set_dir_mode_755(path: &Path) -> Result<(), BinLinksError> {
+fn set_dir_mode(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+    fs::set_permissions(path, fs::Permissions::from_mode(umask.dir_mode())).map_err(|source| {
         BinLinksError::Io {
             operation: "set_permissions",
             path: path.to_path_buf(),
@@ -497,7 +512,7 @@ fn set_dir_mode_755(path: &Path) -> Result<(), BinLinksError> {
 }
 
 #[cfg(not(unix))]
-fn set_dir_mode_755(_path: &Path) -> Result<(), BinLinksError> {
+fn set_dir_mode(_path: &Path, _umask: Umask) -> Result<(), BinLinksError> {
     Ok(())
 }
 
@@ -541,6 +556,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             loglevel: "notice".to_owned(),
             script_shell: None,
+            npm_umask: 0,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
@@ -722,7 +738,9 @@ mod tests {
         let mut roots = BTreeMap::new();
         roots.insert("node_modules".to_owned(), staged_nm.clone());
 
-        let err = materialize_bin_links(tmp.path(), &evil_plan, &roots).unwrap_err();
+        // A umask other than the usual 022, passed in so the process umask stays untouched.
+        let umask = Umask::new(0o027);
+        let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, umask).unwrap_err();
         assert!(matches!(err, BinLinksError::UnsafeTarget { .. }), "{err}");
 
         // Now verify CRLF hashbang conversion and chmod +x.
@@ -750,12 +768,17 @@ mod tests {
             optional_set: Vec::new(),
             bins: good_bins,
         }]);
-        materialize_bin_links(tmp.path(), &good_plan, &roots).unwrap();
+        materialize_bin_links(tmp.path(), &good_plan, &roots, umask).unwrap();
 
         let content = fs::read(&cli_path).unwrap();
         assert_eq!(content, b"#!/usr/bin/env node\nconsole.log('ok')\r\n");
         let mode = fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+        assert_eq!(mode, 0o750);
+        let bin_dir_mode = fs::metadata(staged_nm.join(".bin"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(bin_dir_mode & 0o777, 0o750);
         assert_eq!(
             fs::read_link(staged_nm.join(".bin/good")).unwrap(),
             PathBuf::from("../good/bin/cli.js")

@@ -7,7 +7,7 @@ use std::{fs, io, path::Path};
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "FFI wrapper for macOS clonefile(2), renameatx_np(2), kill(2), and APFS extent inspection"
+    reason = "FFI wrapper for macOS clonefile(2), renameatx_np(2), kill(2), umask(2), and APFS extent inspection"
 )]
 pub(crate) mod macos;
 
@@ -205,6 +205,22 @@ pub(crate) fn is_lock_unsupported_error(err: &io::Error) -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         err.kind() == io::ErrorKind::Unsupported
+    }
+}
+
+/// Reads the process umask (`0o022` style permission bits).
+pub(crate) fn read_umask() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_umask()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_umask()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        fallback::read_umask()
     }
 }
 

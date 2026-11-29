@@ -1,6 +1,6 @@
 //! Package Store maintenance: usage statistics and garbage collection of Store Entries.
 //!
-//! Both operations walk only the store's own layout (`<root>/v1/entries/<hex[0..2]>/<hex[2..]>`
+//! Both operations walk only the store's own layout (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`
 //! plus [`STAGING_PREFIX`] staging directories beside them) and never follow symlinks.
 
 use std::{
@@ -31,7 +31,7 @@ static TOMBSTONE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Errors returned by Package Store maintenance operations.
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
-    /// `v1` or `v1/entries` is a symlink or not a directory, so walking it could leave the store.
+    /// `v2` or `v2/entries` is a symlink or not a directory, so walking it could leave the store.
     #[error("Package Store layout directory `{path}` is a symlink or not a directory")]
     UnsafeLayout {
         /// Offending layout directory.
@@ -349,7 +349,7 @@ struct Layout {
     staging: Vec<StagingDir>,
 }
 
-/// Walks `<root>/v1/entries` in sorted order without following symlinks. Anything that is not a
+/// Walks `<root>/v2/entries` in sorted order without following symlinks. Anything that is not a
 /// shard directory, a Store Entry directory, or a staging directory is ignored.
 fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     let mut layout = Layout::default();

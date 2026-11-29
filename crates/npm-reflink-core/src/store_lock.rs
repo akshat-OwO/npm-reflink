@@ -259,7 +259,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let store = Store::new(tmp.path().join("store"));
-        fs::create_dir_all(store.root().join("v1/entries")).unwrap();
+        fs::create_dir_all(store.root().join("v2/entries")).unwrap();
         let chmod = |path: &std::path::Path, mode| {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         };

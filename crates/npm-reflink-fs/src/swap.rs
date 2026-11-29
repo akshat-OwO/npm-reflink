@@ -20,6 +20,8 @@ use std::{
     time::SystemTime,
 };
 
+use npm_reflink_core::umask::Umask;
+
 use crate::{FsError, sys, validate};
 
 /// Marker embedded in sibling staging directory names (`<target>.npm-reflink-tmp-<pid>`).
@@ -144,8 +146,9 @@ pub fn acquire_project_lock(root_target: &Path) -> Result<ProjectLock, FsError> 
 ///
 /// The first attempt uses `<name>.npm-reflink-tmp-<pid>` directly; if that path already exists
 /// (for instance, from a concurrent thread in the same PID or a leftover from a crashed earlier
-/// run with a recycled PID), subsequent attempts append `-<seq>`.
-pub fn create_staging(target: &Path) -> Result<PathBuf, FsError> {
+/// run with a recycled PID), subsequent attempts append `-<seq>`. The directory becomes
+/// `target`, so it gets npm's directory mode under `umask`.
+pub fn create_staging(target: &Path, umask: Umask) -> Result<PathBuf, FsError> {
     let (parent, name) = validate_target_path(target)?;
     let pid = std::process::id();
 
@@ -159,7 +162,7 @@ pub fn create_staging(target: &Path) -> Result<PathBuf, FsError> {
         let candidate = parent.join(candidate_name);
         match fs::create_dir(&candidate) {
             Ok(()) => {
-                set_dir_mode_755(&candidate)?;
+                validate::apply_dir_permissions(&candidate, umask)?;
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -457,10 +460,12 @@ pub fn abort_staging(staging: &Path) -> Result<(), FsError> {
 /// commit succeeds or restored on rollback.
 ///
 /// Returns `Ok(None)` when `target` does not exist or (in `preserve_dot_entries` mode) already
-/// contains only preserved user dot-entries.
+/// contains only preserved user dot-entries. A directory swapped in to keep those entries gets
+/// npm's directory mode under `umask`.
 pub fn stage_remove(
     target: &Path,
     preserve_dot_entries: bool,
+    umask: Umask,
 ) -> Result<Option<StagedSwap>, FsError> {
     let (parent, name) = validate_target_path(target)?;
     let meta = match fs::symlink_metadata(target) {
@@ -482,7 +487,7 @@ pub fn stage_remove(
             }
             // Stage a fresh directory holding only the preserved dot-entries so the swap remains
             // atomic and reversible on rollback.
-            let empty_staging = create_staging(target)?;
+            let empty_staging = create_staging(target, umask)?;
             match stage_swap(&empty_staging, target, true, None) {
                 Ok(swapped) => return Ok(Some(swapped)),
                 Err(err) => {
@@ -510,8 +515,12 @@ pub fn stage_remove(
 
 /// Removes an obsolete `node_modules` directory (or clears its non-dot entries and npm-managed
 /// artifacts when `preserve_dot_entries` is `true` and user dot-entries exist).
-pub fn remove_target_tree(target: &Path, preserve_dot_entries: bool) -> Result<(), FsError> {
-    if let Some(swapped) = stage_remove(target, preserve_dot_entries)? {
+pub fn remove_target_tree(
+    target: &Path,
+    preserve_dot_entries: bool,
+    umask: Umask,
+) -> Result<(), FsError> {
+    if let Some(swapped) = stage_remove(target, preserve_dot_entries, umask)? {
         swapped.commit()?;
     }
     Ok(())
@@ -853,21 +862,6 @@ fn preserve_user_dot_entries(
     Ok(moved)
 }
 
-#[cfg(unix)]
-fn set_dir_mode_755(path: &Path) -> Result<(), FsError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| FsError::Io {
-        operation: "set_permissions",
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-#[cfg(not(unix))]
-fn set_dir_mode_755(_path: &Path) -> Result<(), FsError> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{sync::Arc, thread};
@@ -876,13 +870,41 @@ mod tests {
 
     use super::*;
 
+    /// Umask passed to staging in tests, so no test changes the process umask.
+    const TEST_UMASK: Umask = Umask::new(0o022);
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_dirs_get_npm_directory_mode_under_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("node_modules");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let staging = create_staging(&target, Umask::new(0o002)).unwrap();
+        assert_eq!(mode(&staging), 0o775);
+        commit_staging(&staging, &target, false, None).unwrap();
+
+        // Removing every package while keeping a user dot-entry swaps in a fresh directory.
+        fs::create_dir(target.join("pkg")).unwrap();
+        fs::create_dir(target.join(".cache")).unwrap();
+        let swapped = stage_remove(&target, true, Umask::new(0o027))
+            .unwrap()
+            .unwrap();
+        swapped.commit().unwrap();
+        assert!(target.join(".cache").is_dir());
+        assert!(!target.join("pkg").exists());
+        assert_eq!(mode(&target), 0o750);
+    }
+
     #[test]
     fn swap_into_fresh_and_existing_target_preserves_or_wipes_dot_entries() {
         let root = TempDir::new().unwrap();
         let target = root.path().join("node_modules");
 
         // Fresh install: target does not exist yet.
-        let s1 = create_staging(&target).unwrap();
+        let s1 = create_staging(&target, TEST_UMASK).unwrap();
         assert!(
             s1.file_name()
                 .unwrap()
@@ -903,7 +925,7 @@ mod tests {
         fs::write(target.join(".cache/data"), "keep-me").unwrap();
 
         // Install mode (`preserve_dot_entries = true`): removes `extra-pkg`, keeps `.cache`.
-        let s2 = create_staging(&target).unwrap();
+        let s2 = create_staging(&target, TEST_UMASK).unwrap();
         fs::write(s2.join("a.txt"), "v2").unwrap();
         fs::write(s2.join(".package-lock.json"), "{}\n").unwrap();
         commit_staging(&s2, &target, true, Some(".package-lock.json")).unwrap();
@@ -916,7 +938,7 @@ mod tests {
         assert!(!s2.exists());
 
         // CI mode (`preserve_dot_entries = false`): wipes `.cache` too.
-        let s3 = create_staging(&target).unwrap();
+        let s3 = create_staging(&target, TEST_UMASK).unwrap();
         fs::write(s3.join("a.txt"), "v3").unwrap();
         commit_staging(&s3, &target, false, None).unwrap();
         assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "v3");
@@ -937,7 +959,7 @@ mod tests {
             fs::create_dir(&target).unwrap();
             fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
 
-            let staging = create_staging(&target).unwrap();
+            let staging = create_staging(&target, TEST_UMASK).unwrap();
             fs::write(staging.join("a.txt"), "new").unwrap();
             let swap = stage_swap(&staging, &target, preserve_dot_entries, None).unwrap();
             assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "new");
@@ -964,7 +986,7 @@ mod tests {
         let target = root.path().join("node_modules");
         symlink(&outside, &target).unwrap();
 
-        let staged = create_staging(&target).unwrap();
+        let staged = create_staging(&target, TEST_UMASK).unwrap();
         fs::write(staged.join("ok.txt"), "real").unwrap();
         commit_staging(&staged, &target, false, None).unwrap();
 
@@ -1022,7 +1044,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let target = root.path().join("node_modules");
                 for iter in 0..4usize {
-                    let staged = create_staging(&target).unwrap();
+                    let staged = create_staging(&target, TEST_UMASK).unwrap();
                     let payload = format!("worker-{worker}-iter-{iter}");
                     fs::write(staged.join("id.txt"), &payload).unwrap();
                     fs::write(staged.join("check.txt"), &payload).unwrap();
@@ -1085,7 +1107,7 @@ mod tests {
         fs::write(target.join("old.txt"), "v1").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
 
-        let staged = create_staging(&target).unwrap();
+        let staged = create_staging(&target, TEST_UMASK).unwrap();
         fs::write(staged.join("new.txt"), "v2").unwrap();
 
         let err = commit_staging(&staged, &target, true, None)
@@ -1112,7 +1134,7 @@ mod tests {
         abort_staging(&staged).unwrap();
 
         // 2. Three-step fallback swap path (`fallback_three_step_swap`).
-        let staged_fb = create_staging(&target).unwrap();
+        let staged_fb = create_staging(&target, TEST_UMASK).unwrap();
         fs::write(staged_fb.join("new-fb.txt"), "v3").unwrap();
         let fb_err =
             fallback_three_step_swap(&staged_fb, &target, root.path(), "node_modules", true, None)

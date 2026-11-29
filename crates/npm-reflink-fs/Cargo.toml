@@ -14,7 +14,7 @@ thiserror.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true
