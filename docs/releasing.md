@@ -146,8 +146,9 @@ scripts/release/verify-package.sh --tarball /tmp/rel/npm/npm-reflink-0.1.0.tgz -
 - **In `publish`, after `npm publish`:** select **Re-run failed jobs**. The publish step detects
   that npm already has this exact tarball and skips it. The tag and GitHub Release steps then
   run again. The tag step accepts a tag that already exists at the dispatched commit. The
-  rerun first runs `resolve.sh --allow-published` again, so it stops if a newer stable version
-  was released in the meantime.
+  rerun first runs `resolve.sh --allow-published` again. If a newer stable version was released
+  in the meantime, the rerun stops when this version is not on npm yet. When it is, the rerun
+  finishes the tag and GitHub Release without marking the release latest.
 - **If the GitHub Release exists but is incomplete:** delete it with `gh release delete v<version>`
   (keep the tag), then re-run the failed jobs.
 

@@ -323,9 +323,11 @@ jobs:
       # "Re-run failed jobs" reuses preflight's outputs from the original attempt. If a newer
       # stable version was released in between, publishing this one with `--tag latest` or
       # `--latest` would move both latest pointers backwards, so check ordering again against the
-      # current tags. `--allow-published` accepts a version an earlier attempt already uploaded;
-      # the publish step below checks that it is this exact tarball.
-      - name: Recheck release ordering
+      # current tags and npm's `latest`. `--allow-published` accepts a version an earlier attempt
+      # already uploaded (the publish step below checks that it is this exact tarball); if it is
+      # no longer the newest, its release finishes with make_latest=false.
+      - id: recheck
+        name: Recheck release ordering
         run: scripts/release/resolve.sh --allow-published --sha "$GITHUB_SHA" "$VERSION"
 
       - name: Install Node
@@ -402,7 +404,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ needs.preflight.outputs.name }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
-          MAKE_LATEST: ${{ needs.preflight.outputs.make_latest }}
+          # From the recheck, not preflight, so a rerun never takes "latest" from a newer release.
+          MAKE_LATEST: ${{ steps.recheck.outputs.make_latest }}
           NOTES_START_TAG: ${{ needs.preflight.outputs.notes_start_tag }}
         run: |
           notes_args=()

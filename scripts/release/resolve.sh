@@ -8,8 +8,10 @@ set -euo pipefail
 # Usage: scripts/release/resolve.sh [--package NAME] [--remote REMOTE] [--sha SHA]
 #                                   [--allow-published] VERSION
 #
-# --allow-published skips the "already on npm" refusal and keeps every other check. The publish
-# job uses it to recheck ordering on a rerun, after an earlier attempt may have published.
+# --allow-published skips the "already on npm" refusal. The publish job uses it to recheck
+# ordering on a rerun, after an earlier attempt may have published. A version that is already on
+# npm but no longer the newest stable resolves with make_latest=false, so the rerun can finish
+# its tag and GitHub Release without taking "latest" from the newer release.
 #
 # Prints `key=value` lines (version, tag, dist_tag, is_prerelease, make_latest, name,
 # notes_start_tag) on stdout, and appends them to $GITHUB_OUTPUT when it is set.
@@ -103,8 +105,10 @@ if [ "$view_status" -ne 0 ]; then
     die "could not query npm for ${package}@${version}"
   fi
 fi
-if [ -n "$view_out" ] && [ "$allow_published" = false ]; then
-  die "${package}@${version} is already on npm; versions are immutable, release a new one"
+published=false
+if [ -n "$view_out" ]; then
+  [ "$allow_published" = true ] || die "${package}@${version} is already on npm; versions are immutable, release a new one"
+  published=true
 fi
 
 # Tags come from the remote, not the checkout: Actions checks out a single commit without tags.
@@ -166,8 +170,9 @@ fi
 if [ "$is_prerelease" = false ]; then
   # Publishing with `--tag latest` moves npm's `latest` to this version even when it is lower,
   # which would downgrade every `npm i -g npm-reflink`.
+  newer=""
   if [ -n "$newer_stable" ]; then
-    die "stable release $newer_stable is newer than $version; publishing would move npm's 'latest' backwards"
+    newer="stable release $newer_stable is newer than $version"
   fi
   # npm can be ahead of the tags: a release that published and then failed to push its tag
   # leaves no `v*` tag behind, so ask npm for its current `latest` as well.
@@ -183,10 +188,19 @@ if [ "$is_prerelease" = false ]; then
       die "could not query npm for the 'latest' dist-tag of ${package}"
     fi
   fi
-  if [[ "$latest_out" =~ $stable_re ]] && [ "$(compare_core "$latest_out" "$core")" = 2 ]; then
-    die "npm's 'latest' is ${latest_out}, newer than $version; publishing would move npm's 'latest' backwards"
+  if [ -z "$newer" ] && [[ "$latest_out" =~ $stable_re ]] \
+    && [ "$(compare_core "$latest_out" "$core")" = 2 ]; then
+    newer="npm's 'latest' is ${latest_out}, newer than $version"
   fi
   make_latest=true
+  if [ -n "$newer" ]; then
+    # An earlier attempt already published this version, so npm's `latest` cannot move: the
+    # publish step skips an identical tarball. Finish the release without marking it latest.
+    [ "$published" = true ] || die "${newer}; publishing would move npm's 'latest' backwards"
+    printf 'resolve: %s; %s is already on npm, so its release will not be marked latest\n' \
+      "$newer" "$version" >&2
+    make_latest=false
+  fi
   notes_start_tag="$prev_stable"
 else
   make_latest=false

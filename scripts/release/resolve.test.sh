@@ -215,9 +215,24 @@ run --allow-published --sha "$A" 0.1.0
 expect_ok "a rerun accepts a version already on npm" version=0.1.0 dist_tag=latest make_latest=true
 
 reset
+FAKE_TAGS="$A\trefs/tags/v0.2.0\n"
+run --allow-published 0.1.0
+expect_fail "an unpublished rerun after a newer stable release is refused" "move npm's 'latest' backwards"
+
+reset
 FAKE_NPM_OUT="0.1.0" FAKE_TAGS="$A\trefs/tags/v0.2.0\n"
 run --allow-published 0.1.0
-expect_fail "a rerun after a newer stable release is refused" "move npm's 'latest' backwards"
+expect_ok "a published rerun after a newer stable tag finishes without latest" make_latest=false
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_NPM_LATEST="0.2.0"
+run --allow-published 0.1.0
+expect_ok "a published rerun after npm's latest moved finishes without latest" make_latest=false
+
+reset
+FAKE_NPM_OUT="0.1.0" FAKE_NPM_LATEST="0.2.0"
+run 0.1.0
+expect_fail "without --allow-published a published version is still refused" "already on npm"
 
 reset
 FAKE_NPM_OUT="0.1.0" FAKE_TAGS="$B\trefs/tags/v0.1.0\n"
