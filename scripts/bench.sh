@@ -32,6 +32,13 @@ readonly VSCODE_COMMIT="661626d0e72f97806550790a98fb87116c9db825"
 NPM_REFLINK_BENCH_BIN="${NPM_REFLINK_BENCH_BIN:-}"
 NPM_REFLINK_HOOK=""
 
+# A shell set up by `npm-reflink enable` preloads the user's hook through
+# NODE_OPTIONS, and every timed command inherits this environment. Clear it so
+# the npm, pnpm and bun baselines run unhooked and npm-reflink runs load only
+# the hook set below. Other NODE_OPTIONS flags go too, so every tool starts
+# Node the same way.
+unset NODE_OPTIONS NPM_REFLINK NPM_REFLINK_BIN NPM_REFLINK_DEBUG NPM_REFLINK_DIR
+
 usage() {
   cat <<EOF
 Usage: scripts/bench.sh [options]
@@ -384,8 +391,8 @@ tool_install_cmd() {
         "$wt_dir" "$cache_dir"
       ;;
     npm-reflink)
-      printf 'cd %q && env -u NPM_REFLINK -u NPM_REFLINK_BIN -u NPM_REFLINK_DEBUG NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "--require ${NPM_REFLINK_HOOK}" "${cache_dir}/store" "${cache_dir}/npm"
+      printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "${cache_dir}/npm"
       ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
@@ -416,8 +423,7 @@ run_tool_install() {
       (cd "$wt_dir" && BUN_INSTALL_CACHE_DIR="$cache_dir" bun install --ignore-scripts >/dev/null)
       ;;
     npm-reflink)
-      (cd "$wt_dir" && env -u NPM_REFLINK -u NPM_REFLINK_BIN -u NPM_REFLINK_DEBUG \
-        NODE_OPTIONS="--require ${NPM_REFLINK_HOOK}" NPM_REFLINK_DIR="${cache_dir}/store" \
+      (cd "$wt_dir" && NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
         npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
       ;;
     *)
@@ -481,6 +487,16 @@ warm_cache_for_tool() {
   remove_worktree "$repo" "$work_dir" "$warm_wt"
 }
 
+# NODE_OPTIONS value that preloads the hook. Node splits NODE_OPTIONS on spaces
+# outside double quotes and unescapes `\` and `"` inside them, so quote the
+# path for a --work-dir that contains spaces.
+hook_node_options() {
+  local path="$NPM_REFLINK_HOOK"
+  path="${path//\\/\\\\}"
+  path="${path//\"/\\\"}"
+  printf -- '--require "%s"' "$path"
+}
+
 # Writes the hook for NPM_REFLINK_BENCH_BIN under the scratch directory, never
 # the real ~/.npm-reflink, and sets NPM_REFLINK_HOOK to its path.
 ensure_npm_reflink_hook() {
@@ -505,8 +521,8 @@ report_npm_reflink_path() {
   local log="${work_dir}/results/${repo}-npm-reflink-path.log"
   mkdir -p "$(dirname "$log")"
   reset_worktree "$repo" "$work_dir" "$probe_wt"
-  (cd "$probe_wt" && env -u NPM_REFLINK -u NPM_REFLINK_BIN NPM_REFLINK_DEBUG=1 \
-    NODE_OPTIONS="--require ${NPM_REFLINK_HOOK}" NPM_REFLINK_DIR="${cache_dir}/store" \
+  (cd "$probe_wt" && NPM_REFLINK_DEBUG=1 \
+    NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
     npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund \
     >/dev/null 2>"$log")
   remove_worktree "$repo" "$work_dir" "$probe_wt"
