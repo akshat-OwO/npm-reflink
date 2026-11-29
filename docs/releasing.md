@@ -1,0 +1,140 @@
+# Releasing
+
+A release publishes the `npm-reflink` npm package and creates a GitHub Release with six
+prebuilt binaries. The workflow is `.github/workflows/release.yml`. It runs only when someone
+dispatches it. Pushing a tag does not start a release.
+
+## What a release produces
+
+- npm: `npm-reflink@<version>`. A stable version goes to the `latest` dist-tag. A prerelease
+  goes to the dist-tag named after its first prerelease identifier, so `0.2.0-alpha.1` goes to
+  `alpha`.
+- git: the tag `v<version>` on the dispatched commit.
+- GitHub Release `v<version>`, with notes generated from the merged pull requests. These are the
+  assets:
+  - `npm-reflink-<target>.tar.gz` and `npm-reflink-<target>.tar.gz.sha256` for each target:
+    `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+    `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`.
+  - `npm-reflink-<version>.tgz`, the npm tarball.
+
+Versions are never committed. `main` carries `0.0.0` in `Cargo.toml` and
+`npm/npm-reflink/package.json`. `scripts/release/stamp-version.sh` writes the release version
+over it in each job that builds.
+
+## Before the first release
+
+The maintainer does these steps once:
+
+1. Publish a placeholder version of `npm-reflink` by hand, so the package name exists.
+2. On npmjs.com, add a trusted publisher for the package. Use repository
+   `akshat-OwO/npm-reflink`, workflow `release.yml`, and environment `release`.
+3. In the repository settings, create the `release` environment.
+
+The publish job authenticates through OIDC. There is no `NPM_TOKEN` secret.
+
+## Do a dry run
+
+A dry run builds, packs, and verifies everything, and runs `npm publish --dry-run`. It does not
+publish to npm, push a tag, or create a GitHub Release. Do a dry run before every real release.
+
+1. Start the run:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.1.0 -f dry_run=true
+   ```
+
+2. Watch it until it finishes:
+
+   ```sh
+   gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+   ```
+
+3. Make sure that nothing was published:
+
+   ```sh
+   npm view npm-reflink versions
+   git ls-remote --tags origin v0.1.0
+   gh release view v0.1.0
+   ```
+
+   The version list must not contain `0.1.0`. The tag lookup must print nothing, and
+   `gh release view` must report that the release was not found.
+
+A dry run can target any branch, for example `--ref my-branch`.
+
+## Do a real release
+
+1. Do a dry run of the same version on `main`, and make sure that it passes.
+2. Start the release:
+
+   ```sh
+   gh workflow run release.yml --ref main -f version=0.1.0 -f dry_run=false
+   ```
+
+3. If the `release` environment requires approval, approve the `Publish` job.
+4. When the run finishes, check the results:
+
+   ```sh
+   npm view npm-reflink dist-tags
+   gh release view v0.1.0
+   ```
+
+A real release runs only from `main`. For a prerelease, use a version such as `0.2.0-alpha.1`.
+Users install it with `npm i -g npm-reflink@alpha`.
+
+## Jobs
+
+| Job | What it does |
+| --- | --- |
+| `preflight` | Runs `scripts/release/resolve.sh` to resolve the tag, dist-tag, and release flags. |
+| `quality` | Runs the whole CI workflow (`ci.yml`) on the dispatched commit. |
+| `build` | Builds and smoke-tests the six binaries, then archives them with checksums. |
+| `package` | Vendors every binary into the npm package and runs `npm pack`. |
+| `verify` | Installs the tarball with `npm i -g` on macOS and Linux (x64 and arm64), then runs `--version`, `doctor`, `enable`, and `install.sh`. It also checks that the hook records the native binary. |
+| `publish` | Publishes to npm, pushes the tag, and creates the GitHub Release. |
+
+`preflight` stops the run if one of these conditions is true:
+
+- The version is not a semantic version, or it has `+build` metadata.
+- The version is already on npm.
+- The version is stable and a higher stable tag exists. Publishing it to `latest` would move
+  that dist-tag backwards.
+- The prerelease identifier cannot be an npm dist-tag. Examples are `1.0.0-1`, `1.0.0-x.1`,
+  `1.0.0-latest.1`, and identifiers with uppercase letters.
+- The tag `v<version>` already exists at another commit.
+- The run is a real release from a branch other than `main`.
+
+`scripts/release/resolve.test.sh` tests these rules. CI runs the test in the `release scripts`
+job, together with the launcher tests and a pack-and-install check with the runner's own
+binary.
+
+## Run the steps locally
+
+The jobs call scripts that also run on a workstation. For example, to build and check a macOS
+package:
+
+```sh
+scripts/release/stamp-version.sh 0.1.0
+cargo build --release --locked -p npm-reflink-cli --target aarch64-apple-darwin
+git checkout -- Cargo.toml Cargo.lock npm/npm-reflink/package.json
+scripts/release/archive.sh aarch64-apple-darwin target/aarch64-apple-darwin/release/npm-reflink /tmp/rel/archives
+scripts/release/assemble-npm.sh --version 0.1.0 --archives /tmp/rel/archives --out /tmp/rel/npm \
+  --targets aarch64-apple-darwin
+scripts/release/verify-package.sh --tarball /tmp/rel/npm/npm-reflink-0.1.0.tgz --version 0.1.0 \
+  --archives /tmp/rel/archives
+```
+
+`verify-package.sh` uses a temporary HOME, npm cache, and npm config. It does not change your
+`~/.npm-reflink`, shell profiles, or npm settings. Delete `/tmp/rel` when you are done.
+
+## If a release fails
+
+- **Before `publish`:** nothing was published. Fix the cause, and dispatch the release again.
+- **In `publish`, after `npm publish`:** select **Re-run failed jobs**. The publish step detects
+  that npm already has this exact tarball and skips it. The tag and GitHub Release steps then
+  run again. The tag step accepts a tag that already exists at the dispatched commit.
+- **If the GitHub Release exists but is incomplete:** delete it with `gh release delete v<version>`
+  (keep the tag), then re-run the failed jobs.
+
+npm versions are immutable. If a published version is broken, release a new patch version.
+Do not unpublish it.
