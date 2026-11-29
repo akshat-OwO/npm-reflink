@@ -20,7 +20,10 @@ use std::{
     time::SystemTime,
 };
 
-use npm_reflink_core::umask::Umask;
+use npm_reflink_core::{
+    fs_ops::{assert_dir_writable_for_rename, rename_managed},
+    umask::Umask,
+};
 
 use crate::{FsError, sys, validate};
 
@@ -283,7 +286,7 @@ impl StagedSwap {
         match self.kind {
             StagedSwapKind::Created { staging } => {
                 // Move the newly created `target` back out of place and remove it.
-                if fs::rename(&self.target, &staging).is_ok() {
+                if rename_managed(&self.target, &staging).is_ok() {
                     let _ = validate::remove_tree_force(&staging);
                 } else {
                     let _ = validate::remove_tree_force(&self.target);
@@ -337,6 +340,7 @@ pub fn stage_swap(
         // No-replace rename: a plain `rename` would silently replace an existing empty
         // `target` directory, which would then be recorded as `Created` and deleted on rollback
         // instead of being restored.
+        assert_dir_writable_for_rename(staging);
         match sys::rename_noreplace(staging, target) {
             Ok(()) => {
                 return Ok(StagedSwap {
@@ -596,6 +600,7 @@ fn fallback_three_step_swap(
         }
     }
 
+    assert_dir_writable_for_rename(staging);
     match sys::rename_noreplace(staging, target) {
         Ok(()) => {
             let moved_dot_entries = if preserve_dot_entries {
@@ -604,7 +609,7 @@ fn fallback_three_step_swap(
                     Err(err) => {
                         // Roll back: put the staged tree back at `staging` and restore `aside` to
                         // `target` without deleting `aside`.
-                        let _ = fs::rename(target, staging);
+                        let _ = rename_managed(target, staging);
                         let _ = fs::rename(&aside, target);
                         return Err(err);
                     }
@@ -646,20 +651,20 @@ fn restore_displaced_tree(displaced: &Path, target: &Path) -> Result<(), FsError
         Err(err) if sys::is_exchange_unsupported_error(&err) => {
             let (parent, name) = validate_target_path(target)?;
             let tmp_new = unique_aside_path(parent, &name);
-            fs::rename(target, &tmp_new).map_err(|source| FsError::Io {
+            rename_managed(target, &tmp_new).map_err(|source| FsError::Io {
                 operation: "rollback_rename_new",
                 path: target.to_path_buf(),
                 source,
             })?;
             if let Err(source) = fs::rename(displaced, target) {
-                let _ = fs::rename(&tmp_new, target);
+                let _ = rename_managed(&tmp_new, target);
                 return Err(FsError::Io {
                     operation: "rollback_restore_old",
                     path: target.to_path_buf(),
                     source,
                 });
             }
-            let _ = fs::rename(&tmp_new, displaced);
+            let _ = rename_managed(&tmp_new, displaced);
             Ok(())
         }
         Err(source) => Err(FsError::Io {

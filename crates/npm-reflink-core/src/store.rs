@@ -573,10 +573,11 @@ impl Store {
     /// Atomically ingests an unpacked package directory `src` into the Package Store.
     ///
     /// Copies or clones `src` into `v2/entries/<hex[0..2]>/.tmp-<hex16>-<pid>-<rand>`, rejects
-    /// symlinks that are dangling or escape the package, marks the whole tree read-only (files
-    /// `0o444` plus their own execute bits, directories `0o555`, including the root), and renames
-    /// it into `v2/entries/<hex[0..2]>/<hex[2..]>`. Concurrent Ingestion races for the same integrity
-    /// clean up their staging directory and return the winning [`StoreEntry`].
+    /// symlinks that are dangling or escape the package, marks all contents read-only (files
+    /// `0o444` plus their own execute bits, subdirectories `0o555`), keeps the staging root
+    /// owner-writable through the atomic rename into `v2/entries/<hex[0..2]>/<hex[2..]>`, and
+    /// seals the published root directory to `0o555`. Concurrent Ingestion races for the same
+    /// integrity clean up their staging directory and return the winning [`StoreEntry`].
     pub fn ingest_dir(&self, integrity: &Integrity, src: &Path) -> Result<StoreEntry, StoreError> {
         let is_src_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
         if !is_src_dir {
@@ -595,8 +596,9 @@ impl Store {
     /// The `dst` path passed to `fill` does not yet exist, while its parent shard directory is
     /// guaranteed to exist; `fill` must create `dst` as a directory and populate its contents.
     /// After `fill` succeeds, the staged tree is validated against dangling or escaping symlinks,
-    /// marked read-only (files `0o444` plus their own execute bits, directories `0o555`, including
-    /// the root), and atomically renamed into its content-addressed Store Entry path.
+    /// its contents are marked read-only (files `0o444` plus their own execute bits,
+    /// subdirectories `0o555`), the staging root is kept owner-writable across the atomic rename
+    /// into its content-addressed Store Entry path, and the published root is sealed to `0o555`.
     ///
     /// If the Store Entry already exists before staging, `fill` is not called. Concurrent
     /// Ingestion races for the same integrity clean up the losing staging directory and return the
@@ -654,17 +656,24 @@ impl Store {
             )));
         }
 
-        // The entry must be complete, contained, and read-only before it becomes discoverable,
-        // so validation and every chmod (including the root) happen before the rename. The
-        // staging directory shares the final path's parent, so the rename never has to update
-        // the moved directory's `..` link and needs no write permission on it.
+        // Validate containment and mark all contents read-only before publication so no file or
+        // subdirectory is ever discoverable while writable. Keep the staging root itself
+        // owner-writable across `rename(2)` (restoring write permission if a custom `TreeCopier`
+        // preserved `0o555` on the root), because macOS <= 15 and classic BSD kernels check
+        // `VWRITE` on a moved directory even for same-parent renames and fail with `EACCES`. Seal
+        // the published root to `0o555` immediately after the rename succeeds.
         validate_staged_symlinks(&staging_path, *integrity)?;
         mark_contents_read_only(&staging_path, *integrity)?;
-        ensure_dir_read_only(&staging_path, *integrity)?;
+        ensure_dir_owner_writable(&staging_path).map_err(|source| StoreError::SetPermissions {
+            integrity: *integrity,
+            path: staging_path.clone(),
+            source,
+        })?;
 
-        match fs::rename(&staging_path, &final_path) {
+        match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
+                ensure_dir_read_only(&final_path, *integrity)?;
                 Ok(StoreEntry {
                     integrity: *integrity,
                     path: final_path,
@@ -872,44 +881,61 @@ fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreErro
     })
 }
 
-#[cfg(unix)]
 fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
+    seal_dir_read_only(path).map_err(|source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),
         source,
-    })?;
-    if meta.permissions().mode() & 0o777 == 0o555 {
-        return Ok(());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o555)).map_err(|source| {
-        StoreError::SetPermissions {
-            integrity,
-            path: path.to_path_buf(),
-            source,
-        }
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let meta = fs::symlink_metadata(path)?;
+    if meta.permissions().mode() & 0o777 == 0o555 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o555))
+}
+
 #[cfg(not(unix))]
-fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
-    let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
-        integrity,
-        path: path.to_path_buf(),
-        source,
-    })?;
+pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
     let mut perms = meta.permissions();
     if perms.readonly() {
         return Ok(());
     }
     perms.set_readonly(true);
-    fs::set_permissions(path, perms).map_err(|source| StoreError::SetPermissions {
-        integrity,
-        path: path.to_path_buf(),
-        source,
-    })
+    fs::set_permissions(path, perms)
+}
+
+/// Ensures `path` has owner write permission so `rename(2)` succeeds on macOS <= 15 and classic
+/// BSD kernels (which check `VWRITE` on a moved directory even for same-parent renames).
+///
+/// On Unix, `chmod(2)` updates `ctime` without altering `mtime`, so callers relying on `mtime`
+/// (such as LRU garbage collection) remain unaffected.
+#[cfg(unix)]
+pub(crate) fn ensure_dir_owner_writable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let meta = fs::symlink_metadata(path)?;
+    if meta.permissions().mode() & 0o200 != 0 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_dir_owner_writable(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return Ok(());
+    }
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms)
 }
 
 /// Removes a directory tree even when directories or files inside it are marked read-only.
@@ -1443,24 +1469,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn staged_root_is_read_only_before_publish() {
+    fn staged_contents_are_read_only_before_publish_and_root_seals_after_rename() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        // Replays ingest_dir's pre-publish steps and checks the root is already `0o555` when
-        // the same-parent rename runs, so a published entry is never writable.
+        // Replays ingest_dir's publish sequence: all staged contents are already read-only before
+        // publication, while the staging root stays owner-writable across `rename(2)` (required on
+        // macOS <= 15 and classic BSD kernels) and is sealed to `0o555` immediately after publish.
         let test_store = TestStore::new();
         let src_dir = TempDir::new().unwrap();
         create_sample_package(src_dir.path(), "ro-before-publish");
         let integrity = sample_integrity(0xb2);
         let staging = test_store.store.unique_staging_path(&integrity);
+        let final_path = test_store.store.entry_path(&integrity);
         fs::create_dir_all(staging.parent().unwrap()).unwrap();
         PlainCopier.copy_tree(src_dir.path(), &staging).unwrap();
         validate_staged_symlinks(&staging, integrity).unwrap();
         mark_contents_read_only(&staging, integrity).unwrap();
-        ensure_dir_read_only(&staging, integrity).unwrap();
-        let mode = fs::symlink_metadata(&staging).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o555);
-        fs::rename(&staging, test_store.store.entry_path(&integrity)).unwrap();
+        ensure_dir_owner_writable(&staging).unwrap();
+
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_ne!(
+            mode(&staging) & 0o200,
+            0,
+            "staging root must stay owner-writable across rename"
+        );
+        assert_eq!(mode(&staging.join("package.json")), 0o444);
+        assert_eq!(mode(&staging.join("lib")), 0o555);
+        assert_eq!(mode(&staging.join("lib/index.js")), 0o444);
+        assert_eq!(mode(&staging.join("bin")), 0o555);
+        assert_eq!(mode(&staging.join("bin/cli.js")), 0o555);
+
+        crate::fs_ops::rename_managed(&staging, &final_path).unwrap();
+        ensure_dir_read_only(&final_path, integrity).unwrap();
+        assert_eq!(mode(&final_path), 0o555);
         assert!(test_store.store.lookup(&integrity).is_some());
     }
 

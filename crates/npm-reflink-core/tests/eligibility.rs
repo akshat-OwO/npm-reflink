@@ -800,10 +800,6 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     let always_unsupported = [
         ("allow-scripts-pending", "true", "--allow-scripts-pending"),
         ("allow-scripts-pin", "false", "--no-allow-scripts-pin"),
-        ("allow-git", "none", "--allow-git=none"),
-        ("allow-remote", "none", "--allow-remote=none"),
-        ("allow-directory", "none", "--allow-directory=none"),
-        ("allow-file", "none", "--allow-file=none"),
     ];
 
     for (key, value, cli_flag) in always_unsupported {
@@ -865,6 +861,103 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
             "expected env for `{key}={value}` to trigger UnsupportedConfigOption({key}), got: {res:?}"
         );
     }
+
+    // `allow-git`, `allow-remote`, `allow-directory`, and `allow-file` only govern non-registry
+    // sources, so valid `.npmrc` and `npm_config_*` values stay eligible on registry-only and
+    // workspace-linked lockfiles, while invalid values and CLI flags still fall back to npm.
+    let (ts_raw, ts_manifests) = load_fixture_lock_and_manifests("typescript");
+    let ts_lock = Lockfile::parse(&ts_raw).unwrap();
+    let (git_raw, git_manifests) = load_fixture_lock_and_manifests("git-dep");
+    let git_lock = Lockfile::parse(&git_raw).unwrap();
+
+    for key in ["allow-git", "allow-remote", "allow-directory", "allow-file"] {
+        let cli_flag = format!("--{key}=none");
+        for cmd in ["ci", "install"] {
+            for argv in [
+                &[cli_flag.as_str()][..],
+                &[cli_flag.as_str(), "--ignore-scripts"][..],
+            ] {
+                let res = Eligibility::evaluate(cmd, argv, &default_cfg, &lock, &manifests);
+                assert!(
+                    matches!(
+                        res,
+                        Eligibility::Ineligible(IneligibleReason::UnsupportedFlag { .. })
+                    ),
+                    "expected CLI `{cmd} {argv:?}` to trigger UnsupportedFlag, got: {res:?}"
+                );
+            }
+        }
+        let split_res = npm_reflink_core::eligibility::split_npm_argv(&[cli_flag, "ci".to_owned()]);
+        assert!(
+            matches!(split_res, Err(IneligibleReason::UnsupportedFlag { .. })),
+            "expected pre-command `--{key}=none` to be rejected, got: {split_res:?}"
+        );
+
+        for value in ["all", "none", "root"] {
+            let rc = format!("{key} = {value}");
+            let cfg_rc =
+                NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+            let mut env = BTreeMap::new();
+            env.insert(
+                format!("npm_config_{}", key.replace('-', "_")),
+                value.to_owned(),
+            );
+            let cfg_env = NpmConfig::from_sources(None, None, None, &env, platform.clone());
+
+            for (label, cfg) in [("rc", &cfg_rc), ("env", &cfg_env)] {
+                for cmd in ["ci", "install"] {
+                    assert!(
+                        Eligibility::evaluate(cmd, &[], cfg, &lock, &manifests).is_eligible(),
+                        "expected workspace-monorepo with {label} `{key}={value}` ({cmd}) to be eligible"
+                    );
+                    assert!(
+                        Eligibility::evaluate(cmd, &[], cfg, &ts_lock, &ts_manifests).is_eligible(),
+                        "expected typescript with {label} `{key}={value}` ({cmd}) to be eligible"
+                    );
+                }
+            }
+        }
+
+        // Invalid values in `.npmrc` or env still fall back with `InvalidConfig`.
+        let bad_rc = format!("{key} = bogus");
+        let cfg_bad_rc =
+            NpmConfig::from_sources(None, None, Some(&bad_rc), &empty_env(), platform.clone());
+        assert!(
+            matches!(
+                Eligibility::evaluate("ci", &[], &cfg_bad_rc, &lock, &manifests),
+                Eligibility::Ineligible(IneligibleReason::InvalidConfig { key: ref k, .. })
+                    if k == key
+            ),
+            "expected invalid `.npmrc` `{bad_rc}` to trigger InvalidConfig"
+        );
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert(
+            format!("npm_config_{}", key.replace('-', "_")),
+            "bogus".to_owned(),
+        );
+        let cfg_bad_env = NpmConfig::from_sources(None, None, None, &bad_env, platform.clone());
+        assert!(
+            matches!(
+                Eligibility::evaluate("ci", &[], &cfg_bad_env, &lock, &manifests),
+                Eligibility::Ineligible(IneligibleReason::InvalidConfig { key: ref k, .. })
+                    if k == key
+            ),
+            "expected invalid env `{key}=bogus` to trigger InvalidConfig"
+        );
+    }
+
+    // Lockfiles with non-registry dependencies still fall back even with `allow-git = all`.
+    let cfg_allow_git_all = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-git = all\nallow-remote = all\nallow-directory = all\nallow-file = all"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_allow_git_all, &git_lock, &git_manifests),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
 
     // `allow-scripts` via CLI or env throws `EALLOWSCRIPTS` on project installs and must fall back,
     // while `.npmrc` `allow-scripts` is parsed for `ScriptPolicy::resolve`.

@@ -547,7 +547,7 @@ enum Placement {
 /// one `rename`. A `dest` that holds only a `node_modules` directory (created by a concurrent
 /// nested extraction) receives the staged entries one by one.
 fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> {
-    let rename_err = match fs::rename(staging, dest) {
+    let rename_err = match crate::fs_ops::rename_managed(staging, dest) {
         Ok(()) => return Ok(Placement::Placed),
         Err(err) => err,
     };
@@ -574,10 +574,12 @@ fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> 
             source,
         })?;
         let target = dest.join(entry.file_name());
-        fs::rename(entry.path(), &target).map_err(|source| ExtractError::Io {
-            action: "move staged entry to",
-            path: target,
-            source,
+        crate::fs_ops::rename_managed(&entry.path(), &target).map_err(|source| {
+            ExtractError::Io {
+                action: "move staged entry to",
+                path: target,
+                source,
+            }
         })?;
     }
     fs::remove_dir(staging).map_err(|source| ExtractError::Io {

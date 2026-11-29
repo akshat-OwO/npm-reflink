@@ -247,14 +247,6 @@ impl AllowSourceMode {
             _ => None,
         }
     }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::None => "none",
-            Self::Root => "root",
-        }
-    }
 }
 
 /// Precedence layer from which a config key originated.
@@ -2311,6 +2303,13 @@ fn flatten_config(
         });
     }
 
+    // `allow-git`, `allow-remote`, `allow-directory`, and `allow-file` only govern non-registry
+    // dependencies (`git`, remote tarball URLs, local directories, and local tarballs — see
+    // `workspaces/arborist/lib/arborist/build-ideal-tree.js` `#checkAllow` and
+    // `workspaces/arborist/lib/arborist/reify.js` `#isRegistryResolvedTarball`). Fast-Path
+    // already rejects non-registry dependencies and only symlinks in-sync workspace links (which
+    // bypass `#checkAllow` and `pacote.extract`), so any valid setting cannot alter an eligible
+    // registry-only install. Still resolve every layer so invalid values fall back to npm.
     for (key, getter) in [
         (
             "allow-git",
@@ -2323,13 +2322,7 @@ fn flatten_config(
         }),
         ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
     ] {
-        if let Some(mode) = resolve_optional_value(&layers, key, getter)? {
-            return Err(IneligibleReason::UnsupportedConfigOption {
-                key: key.to_owned(),
-                value: mode.as_str().to_owned(),
-                detail: format!("`{key}` requires npm's dependency source policy checks"),
-            });
-        }
+        let _ = resolve_optional_value(&layers, key, getter)?;
     }
 
     if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
