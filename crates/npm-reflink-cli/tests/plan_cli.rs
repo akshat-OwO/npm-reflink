@@ -78,10 +78,9 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     assert_eq!(monorepo["status"], "eligible");
     assert_eq!(monorepo, run("workspace-monorepo", &["ci", "--no-audit"]));
 
-    // Root `overrides` send TypeScript to npm.
+    // TypeScript's root `overrides` hold for its locked tree.
     let ts = run("typescript", &["ci", "--no-audit"]);
-    assert_eq!(ts["status"], "ineligible");
-    assert_eq!(ts["detail"]["reason"], "overrides");
+    assert_eq!(ts["status"], "eligible");
 
     // With no `--node`/`--npm-dir` and nothing on PATH, npm's config files are unknown.
     let unknown = run_with("workspace-monorepo", &["ci"], false);

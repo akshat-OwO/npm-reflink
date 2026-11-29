@@ -42,7 +42,7 @@ scripts/sandbox.sh down
 
 | Repo key | Upstream repository | Pinned commit | Lockfile packages | Fast-Path status |
 | --- | --- | --- | ---: | --- |
-| `typescript` | `microsoft/TypeScript` | `050880ce59e30b356b686bd3144efe24f875ebc8` (`v6.0.3`) | 395 | Currently ineligible due to root `overrides` (`"typescript@*": "$typescript"`); tracked in issue #20 |
+| `typescript` | `microsoft/TypeScript` | `050880ce59e30b356b686bd3144efe24f875ebc8` (`v6.0.3`) | 395 | Eligible (root `overrides` `"typescript@*": "$typescript"` verified against the locked tree) |
 | `gutenberg` | `WordPress/gutenberg` | `b57a0d1f92ff5e7de75be1d371f0870da903b3a2` | 3,413 | Ineligible (`install-strategy = "linked"` in `.npmrc`) |
 
 ### Methodology
@@ -92,7 +92,7 @@ Measured on **2026-11-28** using `scripts/bench.sh --quick` (`microsoft/TypeScri
 > **Notes:**
 > - Every benchmark worktree has `packageManager`, `volta` and `devEngines.packageManager` removed, so toolchain shims (corepack, vp, volta) run the npm under test; `bench.sh` exits if `npm --version` differs inside a worktree.
 > - `npm-reflink` is skipped in this baseline run because the Extract Hook / CLI hook does not exist yet (issue #9).
-> - The vendored `microsoft/TypeScript` lockfile is currently ineligible for the Fast-Path Install due to root `overrides` (issue #20).
+> - When this baseline was measured, root `overrides` made the vendored `microsoft/TypeScript` lockfile ineligible for the Fast-Path Install (issue #20).
 > - `WordPress/gutenberg` was not included in the `--quick` baseline pass; run `scripts/bench.sh --repo gutenberg --quick` to measure it.
 > - On `btrfs` and `ext4`, `bun` repeat installs finished in `< 5 ms`, where `hyperfine` warns that shell startup overhead limits sub-5ms precision.
 

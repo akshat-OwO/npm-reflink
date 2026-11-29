@@ -57,9 +57,15 @@ fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
     assert_eq!(json["added"], 0);
     assert_eq!(json["scripts"], serde_json::json!([]));
 
-    // 2. Pristine TypeScript fixture with root `overrides` -> fallback with exit 0.
+    // 2. TypeScript with a root override its lockfile predates -> fallback with exit 0.
+    let stale = typescript_copy();
+    let pkg = stale.path().join("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pkg).unwrap()).unwrap();
+    manifest["overrides"] = serde_json::json!({ "has-flag": "3.0.0" });
+    fs::write(&pkg, manifest.to_string()).unwrap();
     let out = run_fast_path_cli(
-        &fixtures_dir().join("typescript"),
+        stale.path(),
         store.path(),
         cache.path(),
         scratch.path(),
@@ -514,9 +520,8 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     }
 }
 
-/// Real npm `ci` vs `npm-reflink fast-path` parity test on the TypeScript fixture (with root
-/// `overrides` removed because issue #20 keeps root overrides on vanilla npm; npm installs the
-/// exact same 337-package tree either way).
+/// Real npm `ci` vs `npm-reflink fast-path` parity test on the pristine TypeScript fixture, root
+/// `overrides` included.
 ///
 /// Compares every path, file content, mode, symlink target, `.bin` link, and Hidden Lockfile,
 /// then verifies `npm ls --all` exits 0 and `npm install` reports `up to date` without changing
@@ -533,8 +538,8 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
     };
     let npm_major = npm_major_version().unwrap_or(11);
 
-    let dir_a = typescript_copy_without_overrides();
-    let dir_b = typescript_copy_without_overrides();
+    let dir_a = typescript_copy();
+    let dir_b = typescript_copy();
     let scratch = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
@@ -2342,7 +2347,7 @@ fn dependency_free_install_needs_no_writable_store() {
 #[test]
 #[ignore]
 fn bench_typescript_fast_path() {
-    let warm_dir = typescript_copy_without_overrides();
+    let warm_dir = typescript_copy();
     let scratch = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
@@ -2362,7 +2367,7 @@ fn bench_typescript_fast_path() {
     let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
 
     // Warm the Package Store once via a first Fast-Path run.
-    let warmup_worktree = typescript_copy_without_overrides();
+    let warmup_worktree = typescript_copy();
     let out = run_fast_path_cli(
         warmup_worktree.path(),
         store_dir.path(),
@@ -2379,7 +2384,7 @@ fn bench_typescript_fast_path() {
     // Measure fresh-worktree Fast-Path installs (warm Package Store, fresh directory, full CLI).
     let mut fresh_ms = Vec::new();
     for _ in 0..5 {
-        let wt = typescript_copy_without_overrides();
+        let wt = typescript_copy();
         let t0 = Instant::now();
         let out = run_fast_path_cli(
             wt.path(),

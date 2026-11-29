@@ -144,17 +144,15 @@ pub fn active_npm_has_lifecycle_api() -> bool {
     })
 }
 
-/// Copies the TypeScript fixture without root `overrides` (which send the pristine fixture to
-/// vanilla npm; issue #20) and without toolchain pins (`packageManager`/`volta`). npm installs
-/// the exact same 337-package tree either way.
-pub fn typescript_copy_without_overrides() -> TempDir {
+/// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins
+/// (`packageManager`/`volta`).
+pub fn typescript_copy() -> TempDir {
     let tmp = TempDir::new().unwrap();
     copy_dir_recursive(&fixtures_dir().join("typescript"), tmp.path());
     let pkg = tmp.path().join("package.json");
     let raw = fs::read_to_string(&pkg).unwrap();
     let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let obj = val.as_object_mut().unwrap();
-    obj.remove("overrides");
     obj.remove("packageManager");
     obj.remove("volta");
     fs::write(&pkg, serde_json::to_string_pretty(&val).unwrap()).unwrap();
