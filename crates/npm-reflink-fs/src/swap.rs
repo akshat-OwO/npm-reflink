@@ -1140,6 +1140,10 @@ mod tests {
             id, check,
             "final node_modules must be internally consistent"
         );
+        assert!(
+            id.starts_with("worker-"),
+            "final node_modules must be a published worker tree, not the seed: {id:?}"
+        );
 
         // No leftover staging or aside directories should remain.
         let leftovers: Vec<String> = fs::read_dir(root.path())
