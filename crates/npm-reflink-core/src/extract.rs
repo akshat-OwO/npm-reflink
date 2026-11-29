@@ -547,7 +547,7 @@ enum Placement {
 /// one `rename`. A `dest` that holds only a `node_modules` directory (created by a concurrent
 /// nested extraction) receives the staged entries one by one.
 fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> {
-    let rename_err = match fs::rename(staging, dest) {
+    let rename_err = match crate::fs_ops::rename_managed(staging, dest) {
         Ok(()) => return Ok(Placement::Placed),
         Err(err) => err,
     };
@@ -574,10 +574,12 @@ fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> 
             source,
         })?;
         let target = dest.join(entry.file_name());
-        fs::rename(entry.path(), &target).map_err(|source| ExtractError::Io {
-            action: "move staged entry to",
-            path: target,
-            source,
+        crate::fs_ops::rename_managed(&entry.path(), &target).map_err(|source| {
+            ExtractError::Io {
+                action: "move staged entry to",
+                path: target,
+                source,
+            }
         })?;
     }
     fs::remove_dir(staging).map_err(|source| ExtractError::Io {
@@ -817,5 +819,126 @@ mod tests {
             Placement::Occupied
         ));
         assert!(!dest.join("package.json").exists());
+    }
+
+    #[test]
+    fn extract_cache_hit_reseals_unsealed_store_entry_root() {
+        use crate::{
+            fast_path::SwapHandle,
+            store::{PlainCopier, Store, TreeCopier},
+        };
+
+        struct TestMaterializer;
+        impl PackageMaterializer for TestMaterializer {
+            fn materialize_package(
+                &self,
+                src: &Path,
+                dst: &Path,
+                _mutable: bool,
+                _npm_umask: Umask,
+            ) -> io::Result<()> {
+                PlainCopier.copy_tree(src, dst)
+            }
+
+            fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+                PlainCopier.copy_tree(src, dst)
+            }
+
+            fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+                Ok(Box::new(()))
+            }
+
+            fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+                let p = target.with_file_name(".staging");
+                fs::create_dir_all(&p)?;
+                Ok(p)
+            }
+
+            fn stage_swap(
+                &self,
+                _staging: &Path,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+                _touch_after_preserve: Option<&str>,
+            ) -> io::Result<SwapHandle> {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unused in extract test",
+                ))
+            }
+
+            fn stage_remove(
+                &self,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+            ) -> io::Result<Option<SwapHandle>> {
+                Ok(None)
+            }
+
+            fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+                Ok(0)
+            }
+
+            fn umask(&self) -> Umask {
+                Umask::default()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        let integrity = Integrity::from_sha512_bytes([0x66; 64]);
+        let entry = store
+            .ingest_with(&integrity, |dst| {
+                fs::create_dir(dst)?;
+                fs::write(
+                    dst.join("package.json"),
+                    r#"{"name":"demo","version":"1.0.0"}"#,
+                )
+            })
+            .unwrap();
+
+        // Simulate an interrupted publish leaving the Store Entry root writable.
+        crate::store::ensure_dir_owner_writable(entry.path()).unwrap();
+
+        let bridge = CacacheBridge::new(store.clone(), dir.path().join("cacache"));
+        let service = ExtractService::new(bridge, TestMaterializer);
+        let dest = dir.path().join("node_modules/demo");
+        let outcome = service
+            .extract(&integrity, &dest, false, "1-1", Umask::default())
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ExtractOutcome::Hit {
+                source: EntrySource::Store,
+                mutable: false,
+            }
+        );
+        assert!(dest.join("package.json").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(entry.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o555,
+                "Extract Hook cache hit must leave the Store Entry root sealed 0o555"
+            );
+        }
     }
 }

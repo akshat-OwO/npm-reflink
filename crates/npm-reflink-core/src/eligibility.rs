@@ -334,6 +334,7 @@ struct ConfigLayer {
     extension_file: Option<Option<String>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
+    replace_registry_host: Option<ConfigValue<String>>,
     cache: Option<String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
@@ -2043,8 +2044,10 @@ struct EffectiveConfig {
     loglevel: String,
     script_shell: Option<String>,
     npm_umask: Umask,
+    allow_remote: Option<AllowSourceMode>,
     registry: String,
     scoped_registries: BTreeMap<String, String>,
+    replace_registry_host: String,
 }
 
 /// Flattens npm configuration layers in precedence order (`default < builtin < global < user <
@@ -2311,26 +2314,28 @@ fn flatten_config(
         });
     }
 
+    // `allow-git`, `allow-directory`, and `allow-file` only govern non-registry dependencies
+    // (`git`, local directories, and local tarballs — see `build-ideal-tree.js` `#checkAllow`).
+    // Fast-Path rejects non-registry dependencies and only symlinks in-sync workspace links (which
+    // bypass `#checkAllow` and `pacote.extract`), so any valid value cannot alter an eligible
+    // install. `allow-remote` also exempts registry tarballs only when `#isRegistryResolvedTarball`
+    // holds (`reify.js#L971-L987`), so retain its resolved value for per-package validation below.
+    // Resolve every key across all layers so invalid values still fall back to npm.
     for (key, getter) in [
         (
             "allow-git",
             (|l: &ConfigLayer| l.allow_git.as_ref())
                 as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
         ),
-        ("allow-remote", |l: &ConfigLayer| l.allow_remote.as_ref()),
         ("allow-directory", |l: &ConfigLayer| {
             l.allow_directory.as_ref()
         }),
         ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
     ] {
-        if let Some(mode) = resolve_optional_value(&layers, key, getter)? {
-            return Err(IneligibleReason::UnsupportedConfigOption {
-                key: key.to_owned(),
-                value: mode.as_str().to_owned(),
-                detail: format!("`{key}` requires npm's dependency source policy checks"),
-            });
-        }
+        let _ = resolve_optional_value(&layers, key, getter)?;
     }
+    let allow_remote =
+        resolve_optional_value(&layers, "allow-remote", |l| l.allow_remote.as_ref())?;
 
     if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
         return Err(IneligibleReason::UnsupportedConfigOption {
@@ -2405,7 +2410,7 @@ fn flatten_config(
     let cpu = resolve_value(&layers, "cpu", |l| l.cpu.as_ref(), None)?;
     let libc = resolve_value(&layers, "libc", |l| l.libc.as_ref(), None)?;
 
-    // 5. Registry URLs for validating lockfile `resolved` tarballs.
+    // 5. Registry URLs and `replace-registry-host` for validating lockfile `resolved` tarballs.
     let mut registry = DEFAULT_REGISTRY.to_owned();
     let mut scoped_registries = BTreeMap::new();
     for (_, layer) in &layers {
@@ -2416,6 +2421,12 @@ fn flatten_config(
             scoped_registries.insert(scope.clone(), reg.clone());
         }
     }
+    let replace_registry_host = resolve_value(
+        &layers,
+        "replace-registry-host",
+        |l| l.replace_registry_host.as_ref(),
+        "npmjs".to_owned(),
+    )?;
 
     Ok(EffectiveConfig {
         omit,
@@ -2429,8 +2440,10 @@ fn flatten_config(
         loglevel,
         script_shell,
         npm_umask,
+        allow_remote,
         registry,
         scoped_registries,
+        replace_registry_host,
     })
 }
 
@@ -2999,6 +3012,9 @@ fn apply_config_entry(
                 layer.registry = Some(url);
             }
         }
+        "replace-registry-host" => {
+            layer.replace_registry_host = Some(parse_replace_registry_host_value(&value, env));
+        }
         "cache" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
                 layer.cache = Some(p);
@@ -3039,6 +3055,19 @@ fn ini_value_display(val: &IniValue) -> String {
                 .collect();
             format!("[{}]", items.join(", "))
         }
+    }
+}
+
+fn parse_replace_registry_host_value(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+) -> ConfigValue<String> {
+    match val {
+        IniValue::String(s) => ConfigValue::Valid(env_replace(s.trim(), env).trim().to_owned()),
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: "expected `npmjs`, `never`, `always`, a hostname, or a URL".to_owned(),
+        },
     }
 }
 
@@ -3901,17 +3930,50 @@ fn validate_registry_resolved(
         })
         .unwrap_or(effective.registry.as_str());
 
-    let matches_configured = ParsedHttpUrl::parse(configured_registry)
-        .is_some_and(|reg| resolved_url.matches_registry(&reg));
+    // Mirror `workspaces/arborist/lib/arborist/reify.js#L971-L1039` (`#isRegistryResolvedTarball`
+    // and `#registryResolved`): apply `replace-registry-host` against the unscoped `registry`
+    // before comparing the effective fetch URL to `pickRegistry(pkg_name)`. `None` means the
+    // rewrite outcome is indeterminate (e.g., an internationalized or non-standard URL that Node's
+    // `new URL(...)` normalizes differently), so `matches_effective_configured` stays `false` and
+    // Fast-Path defers to npm.
+    let effective_url = apply_replace_registry_host(
+        &resolved_url,
+        &effective.registry,
+        &effective.replace_registry_host,
+    );
+    let matches_effective_configured = effective_url
+        .as_ref()
+        .zip(ParsedHttpUrl::parse(configured_registry).as_ref())
+        .is_some_and(|(eff, reg)| eff.matches_registry(reg));
+    let has_incoming_edges = incoming_specs.is_some_and(|specs| !specs.is_empty());
 
-    // Also allow the default public npm registry URL (`https://registry.npmjs.org/<pkg>/-/<file>.tgz`)
-    // since npm treats `registry.npmjs.org` as a magic default registry host that is rewritten via
-    // `replace-registry-host` (`reify.js#L989-L1039`).
-    let matches_default_npm = ParsedHttpUrl::parse(DEFAULT_REGISTRY)
-        .is_some_and(|reg| resolved_url.matches_registry(&reg))
+    // Under a restrictive `allow-remote` (`none` or `root`), npm only exempts a tarball from
+    // `EALLOWREMOTE` when `#isRegistryResolvedTarball(node)` holds: `node.isRegistryDependency`
+    // (at least one incoming registry edge) AND the effective post-rewrite URL matches
+    // `pickRegistry(node.name)`. Defer to npm whenever that exemption cannot be established.
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_remote
+        && !(has_incoming_edges && matches_effective_configured)
+    {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-remote".to_owned(),
+            value: mode.as_str().to_owned(),
+            detail: format!(
+                "cannot establish npm's registry exemption for `{loc}` (`{resolved}`) against \
+                 configured registry `{configured_registry}` with `replace-registry-host={}`",
+                effective.replace_registry_host
+            ),
+        });
+    }
+
+    // Even when `allow-remote` is unset, npm 12 defaults it to `none`. Only accept an unrewritten
+    // canonical `registry.npmjs.org` pin against a different configured registry when
+    // `allow-remote=all` explicitly disables npm's remote-tarball gate.
+    let matches_default_npm = effective.allow_remote == Some(AllowSourceMode::All)
+        && ParsedHttpUrl::parse(DEFAULT_REGISTRY)
+            .is_some_and(|reg| resolved_url.matches_registry(&reg))
         && resolved_url.path.contains("/-/");
 
-    if !matches_configured && !matches_default_npm {
+    if !matches_effective_configured && !matches_default_npm {
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -3955,15 +4017,18 @@ fn is_non_registry_spec(spec: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedHttpUrl<'a> {
-    scheme: &'a str,
+struct ParsedHttpUrl {
+    scheme: String,
     host: String,
     port: u16,
-    path: &'a str,
+    path: String,
 }
 
-impl<'a> ParsedHttpUrl<'a> {
-    fn parse(input: &'a str) -> Option<Self> {
+impl ParsedHttpUrl {
+    fn parse(input: &str) -> Option<Self> {
+        if input.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
         let (scheme, default_port, rest) = if let Some(r) = input.strip_prefix("https://") {
             ("https", 443, r)
         } else {
@@ -3975,7 +4040,8 @@ impl<'a> ParsedHttpUrl<'a> {
         let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
         let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
 
-        let (authority, path) = match before_query.find('/') {
+        // In WHATWG special-scheme URLs (`http:` / `https:`), both `/` and `\` start the path.
+        let (authority, raw_path) = match before_query.find(['/', '\\']) {
             Some(idx) => (&before_query[..idx], &before_query[idx..]),
             None => (before_query, "/"),
         };
@@ -4010,14 +4076,24 @@ impl<'a> ParsedHttpUrl<'a> {
             (hostport.to_ascii_lowercase(), default_port)
         };
 
+        // Defer to npm on non-ASCII or percent-encoded hosts rather than diverging from WHATWG
+        // IDNA / punycode host normalization.
+        if !host.is_ascii() || host.contains('%') {
+            return None;
+        }
+
         Some(Self {
-            scheme,
+            scheme: scheme.to_owned(),
             host,
             port,
-            path,
+            path: normalize_url_path(raw_path),
         })
     }
 
+    /// Checks whether this normalized URL falls under `registry`'s origin and slash-terminated
+    /// base path, mirroring `workspaces/arborist/lib/arborist/reify.js#L981-L983`:
+    /// `const registryPath = registry.pathname.replace(/\/?$/, '/')`
+    /// `resolvedURL.origin === registry.origin && (registryPath === '/' || resolvedURL.pathname.startsWith(registryPath))`.
     fn matches_registry(&self, registry: &Self) -> bool {
         if self.scheme != registry.scheme
             || self.host != registry.host
@@ -4025,12 +4101,140 @@ impl<'a> ParsedHttpUrl<'a> {
         {
             return false;
         }
-        let reg_path = registry.path.trim_end_matches('/');
-        if reg_path.is_empty() {
+        if registry.path == "/" {
             return self.path.starts_with('/');
         }
-        self.path == reg_path || self.path.starts_with(&format!("{reg_path}/"))
+        if registry.path.ends_with('/') {
+            self.path.starts_with(registry.path.as_str())
+        } else {
+            self.path
+                .strip_prefix(registry.path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }
     }
+}
+
+fn is_single_dot_segment(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn is_double_dot_segment(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+/// Normalizes an HTTP(S) URL pathname according to WHATWG special-scheme URL rules:
+/// treats `\` as `/`, resolves `.` / `..` (including `%2e` encodings), preserves repeated slashes,
+/// and keeps a trailing `/` when the final segment is a dot segment.
+fn normalize_url_path(raw: &str) -> String {
+    let trimmed = raw.strip_prefix(['/', '\\']).unwrap_or(raw);
+    let mut segments: Vec<&str> = Vec::new();
+    let mut iter = trimmed.split(['/', '\\']).peekable();
+    while let Some(seg) = iter.next() {
+        let is_last = iter.peek().is_none();
+        if is_double_dot_segment(seg) {
+            segments.pop();
+            if is_last {
+                segments.push("");
+            }
+        } else if is_single_dot_segment(seg) {
+            if is_last {
+                segments.push("");
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn has_path_prefix(pathname: &str, prefix: &str) -> bool {
+    pathname == prefix
+        || pathname
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Applies npm's `replace-registry-host` rewrite to `resolved_url` and normalizes the resulting
+/// pathname, mirroring `workspaces/arborist/lib/arborist/index.js#L128-L130` and
+/// `workspaces/arborist/lib/arborist/reify.js#L978, L996-L1034` (`#registryResolved`).
+///
+/// Returns `None` when the rewrite cannot be established reliably (for example, when `registry`
+/// or a URL-valued `replace-registry-host` uses an internationalized or otherwise unsupported
+/// host form that Node's `new URL(...)` may normalize), so callers defer to npm instead of
+/// assuming a no-op rewrite.
+fn apply_replace_registry_host(
+    resolved_url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    // npm's `#registryResolved` parses `new URL(this.registry)` unconditionally before checking
+    // whether `replaceRegistryHost` matches (`reify.js#L1000`). If `registry` cannot be parsed
+    // cleanly here (e.g. an IDNA host or invalid URL), treat the rewrite as indeterminate.
+    let reg = ParsedHttpUrl::parse(registry)?;
+
+    let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
+        "registry.npmjs.org"
+    } else {
+        replace_registry_host
+    };
+    if rrh == "never" {
+        return Some(resolved_url.clone());
+    }
+
+    let (host_matches, match_path) = if rrh == "always" {
+        (true, None)
+    } else if rrh.contains("://") || rrh.contains('/') || rrh.contains('\\') {
+        // URL-valued selector: if we cannot parse it cleanly, we cannot prove it will not match
+        // in Node's `new URL(rrh)`.
+        let match_url = ParsedHttpUrl::parse(rrh)?;
+        let mp = match_url
+            .path
+            .strip_suffix('/')
+            .unwrap_or(match_url.path.as_str());
+        let mp = (!mp.is_empty()).then_some(mp.to_owned());
+        (resolved_url.host.eq_ignore_ascii_case(&match_url.host), mp)
+    } else {
+        // Bare hostname selector: defer if it uses non-ASCII, percent-encoding, whitespace, or a
+        // scheme/port separator that Node's URL parser could interpret differently.
+        if !rrh.is_ascii()
+            || rrh.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || rrh.contains('%')
+            || rrh.contains(':')
+        {
+            return None;
+        }
+        (resolved_url.host.eq_ignore_ascii_case(rrh), None)
+    };
+
+    let path_matches = match_path
+        .as_deref()
+        .is_none_or(|mp| has_path_prefix(&resolved_url.path, mp));
+    if !host_matches || !path_matches {
+        return Some(resolved_url.clone());
+    }
+
+    let reg_path = reg.path.strip_suffix('/').unwrap_or(reg.path.as_str());
+    let raw_new_path = if let Some(mp) = match_path.as_deref() {
+        format!("{reg_path}{}", &resolved_url.path[mp.len()..])
+    } else if !reg_path.is_empty() && !has_path_prefix(&resolved_url.path, reg_path) {
+        format!("{reg_path}{}", resolved_url.path)
+    } else {
+        resolved_url.path.clone()
+    };
+
+    Some(ParsedHttpUrl {
+        scheme: reg.scheme,
+        host: reg.host,
+        port: reg.port,
+        path: normalize_url_path(&raw_new_path),
+    })
 }
 
 /// Validates that a relative lockfile path stays strictly inside the project root and does not
@@ -4221,5 +4425,45 @@ mod tests {
             ..LockfilePackage::default()
         };
         assert!(check_platform_entry(&any_pkg, "win32", "ia32", None));
+    }
+
+    #[test]
+    fn parsed_http_url_normalizes_paths_and_requires_slash_terminated_registry_prefix() {
+        let reg_sub = ParsedHttpUrl::parse("https://registry.npmjs.org/npm/").unwrap();
+        let escaped =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/../semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!escaped.matches_registry(&reg_sub));
+
+        let pct_escaped =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/%2e%2e/semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(pct_escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!pct_escaped.matches_registry(&reg_sub));
+
+        let backslash_escaped =
+            ParsedHttpUrl::parse(r"https://registry.npmjs.org/npm\..\semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(backslash_escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!backslash_escaped.matches_registry(&reg_sub));
+
+        // Registry path equal to the tarball path (with or without trailing slash) must not match
+        // a pin without the trailing slash, matching `reify.js#L981-L983`.
+        let reg_exact =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz/").unwrap();
+        let pin =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz").unwrap();
+        assert!(!pin.matches_registry(&reg_exact));
+
+        let reg_no_slash =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz").unwrap();
+        assert!(!pin.matches_registry(&reg_no_slash));
+
+        // Valid subpath under the registry base still matches.
+        let valid_sub =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert!(valid_sub.matches_registry(&reg_sub));
     }
 }

@@ -6,6 +6,7 @@ pub mod cacache;
 pub mod eligibility;
 pub mod extract;
 pub mod fast_path;
+pub mod fs_ops;
 pub mod hidden_lockfile;
 pub mod lockfile;
 pub mod maintenance;

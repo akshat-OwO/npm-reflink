@@ -14,7 +14,11 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError, remove_tree_force},
+    fs_ops::rename_managed,
+    store::{
+        Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError, ensure_dir_owner_writable,
+        remove_tree_force, seal_dir_read_only,
+    },
     store_lock::EvictLock,
 };
 
@@ -299,11 +303,28 @@ fn retire_entry(
     let Some(shard) = entry.path.parent() else {
         return Ok(None);
     };
-    let tombstone = shard.join(tombstone_name());
-    match fs::rename(&entry.path, &tombstone) {
+    // Restore owner write permission (`0o700`) before renaming: Store Entries are sealed to
+    // `0o555`, and macOS <= 15 / classic BSD kernels fail `rename(2)` on a read-only directory
+    // with `EACCES` even for same-parent renames. `chmod(2)` does not alter `mtime`, so the
+    // `touched_since_scan` check below stays accurate.
+    match ensure_dir_owner_writable(&entry.path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
+            return Err(MaintenanceError::Retire {
+                path: entry.path.clone(),
+                source,
+            });
+        }
+    }
+
+    let tombstone = shard.join(tombstone_name());
+    match rename_managed(&entry.path, &tombstone) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            // Best-effort re-seal if the live entry is still in place after a failed rename.
+            let _ = seal_dir_read_only(&entry.path);
             return Err(MaintenanceError::Retire {
                 path: entry.path.clone(),
                 source,
@@ -315,8 +336,19 @@ fn retire_entry(
         .and_then(|m| m.modified())
         .is_ok_and(|mtime| mtime >= cutoff);
     // Restoring fails if an Ingestion re-published the entry meanwhile; deleting the stale copy
-    // is then correct.
-    if touched_since_scan && fs::rename(&tombstone, &entry.path).is_ok() {
+    // is then correct. The tombstone is still owner-writable across the restore rename, then
+    // re-sealed back to `0o555` once restored.
+    if touched_since_scan && rename_managed(&tombstone, &entry.path).is_ok() {
+        match seal_dir_read_only(&entry.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(MaintenanceError::Retire {
+                    path: entry.path.clone(),
+                    source,
+                });
+            }
+        }
         return Ok(None);
     }
     Ok(Some(tombstone))
@@ -789,5 +821,103 @@ mod tests {
         let rest = path.file_name().unwrap().to_str().unwrap();
         assert_eq!(integrity_from_hex(shard, rest), Some(int));
         assert_eq!(integrity_from_hex(shard, "zz"), None);
+    }
+
+    #[test]
+    fn retire_entry_makes_entry_writable_before_rename() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let now = SystemTime::now();
+        let entry = ingest(&store, 0x51, "retire-me");
+        let old_time = now - days(40);
+        set_mtime(entry.path(), old_time);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let before_mode = fs::symlink_metadata(entry.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(before_mode, 0o555);
+        }
+
+        let info = EntryInfo {
+            integrity: *entry.integrity(),
+            path: entry.path().to_path_buf(),
+            last_used: old_time,
+        };
+        let cutoff = now - days(30);
+        let tombstone = retire_entry(&info, cutoff)
+            .unwrap()
+            .expect("expired entry should retire to a tombstone");
+
+        assert!(!entry.path().exists());
+        assert!(tombstone.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(&tombstone)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_ne!(
+                mode & 0o200,
+                0,
+                "retired tombstone should be owner-writable across the rename"
+            );
+        }
+
+        remove_tree_force(&tombstone).unwrap();
+    }
+
+    #[test]
+    fn retire_entry_restores_touched_entry_and_reseals_read_only() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let now = SystemTime::now();
+        let entry = ingest(&store, 0x52, "touched-in-flight");
+        let old_time = now - days(40);
+        // Simulate an install touching the entry after scan recorded `old_time`.
+        let touched_time = now - days(1);
+        set_mtime(entry.path(), touched_time);
+
+        let info = EntryInfo {
+            integrity: *entry.integrity(),
+            path: entry.path().to_path_buf(),
+            last_used: old_time,
+        };
+        let cutoff = now - days(30);
+        let retired = retire_entry(&info, cutoff).unwrap();
+        assert!(retired.is_none(), "touched entry must be restored");
+        assert!(entry.path().is_dir());
+
+        let mtime_after = fs::symlink_metadata(entry.path())
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            mtime_after >= cutoff,
+            "chmod and rename round-trip must preserve the recent mtime"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(entry.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555, "restored Store Entry must be re-sealed 0o555");
+        }
+
+        // No tombstone left in the shard.
+        let shard = entry.path().parent().unwrap();
+        let shard_entries: Vec<_> = fs::read_dir(shard).unwrap().collect();
+        assert_eq!(shard_entries.len(), 1);
     }
 }

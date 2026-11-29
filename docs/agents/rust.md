@@ -30,7 +30,8 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
 
 ## Filesystem, Concurrency & Safety
 
-- **Atomic store publication:** Always unpack or assemble into a sibling temporary directory (`.tmp-<hash>-<pid>`) on the same filesystem, then `std::fs::rename` into the final content-addressed path. Handle `AlreadyExists` races gracefully when parallel worktrees populate the same package concurrently.
+- **Atomic store publication:** Always unpack or assemble into a sibling temporary directory (`.tmp-<hash>-<pid>`) on the same filesystem, then rename into the final content-addressed path. Handle `AlreadyExists` races gracefully when parallel worktrees populate the same package concurrently.
+- **Keep managed directories writable through `rename(2)`:** macOS <= 15 (Sequoia and earlier) and classic BSD kernels check `VWRITE` on a moved directory during `rename(2)` even when source and destination share the same parent directory, failing with `EACCES` on `0o555` directories (while Linux and macOS 27 relax the check). Always keep `npm-reflink`-managed directories owner-writable (`0o700`/`0o755`) across any `rename(2)` — seal Store Entries to `0o555` only *after* publication, and restore owner write permission (`0o700`) before `gc` retirement renames (re-sealing to `0o555` if restored). Route all managed directory renames through `npm_reflink_core::fs_ops::rename_managed` (or call `assert_dir_writable_for_rename` before platform-specific rename syscalls) so Unix debug builds catch violations immediately. Do not assert on pre-existing user-owned directories (e.g. a user's `node_modules`).
 - **Platform abstraction for CoW / linking:** Route all materialization through a small cross-platform backend trait:
   - macOS APFS: directory `clonefile(src, dst, 0)` (depth-ordered so parent packages clone before nested `node_modules`)
   - Linux Btrfs/XFS: per-file `FICLONE`
