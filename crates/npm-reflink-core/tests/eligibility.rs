@@ -1064,6 +1064,29 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
             if key == "allow-remote"
     ));
 
+    // 3b. When the default `registry` or a URL-valued `replace-registry-host` uses a host form we
+    //     cannot normalize (e.g. an internationalized domain name that Node's `new URL` rewrites
+    //     via IDNA), Fast-Path must defer to npm even when a scoped registry matches the original
+    //     unrewritten pin.
+    for rc in [
+        "registry = https://bücher.example/\n@corp:registry = https://registry.npmjs.org/\nallow-remote = none\n",
+        "registry = https://mirror.example.com/\n@corp:registry = https://registry.npmjs.org/\nreplace-registry-host = https://registry.npmjs.org%2e/\nallow-remote = none\n",
+    ] {
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone());
+        let res = Eligibility::evaluate("ci", &[], &cfg, &scoped_pub_lock, &scoped_pub_manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                    ref key,
+                    ref value,
+                    ..
+                }) if key == "allow-remote" && value == "none"
+            ),
+            "expected indeterminate rewrite `{rc}` to defer to npm under allow-remote=none, got: {res:?}"
+        );
+    }
+
     // 4. A lockfile entry with no incoming dependency edges fails `node.isRegistryDependency` in
     //    npm (`edgesIn.size === 0`), so restrictive `allow-remote` must fall back.
     let orphan_manifest = serde_json::json!({ "name": "app", "version": "1.0.0" }).to_string();

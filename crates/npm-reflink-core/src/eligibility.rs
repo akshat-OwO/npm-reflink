@@ -3932,14 +3932,19 @@ fn validate_registry_resolved(
 
     // Mirror `workspaces/arborist/lib/arborist/reify.js#L971-L1039` (`#isRegistryResolvedTarball`
     // and `#registryResolved`): apply `replace-registry-host` against the unscoped `registry`
-    // before comparing the effective fetch URL to `pickRegistry(pkg_name)`.
+    // before comparing the effective fetch URL to `pickRegistry(pkg_name)`. `None` means the
+    // rewrite outcome is indeterminate (e.g., an internationalized or non-standard URL that Node's
+    // `new URL(...)` normalizes differently), so `matches_effective_configured` stays `false` and
+    // Fast-Path defers to npm.
     let effective_url = apply_replace_registry_host(
         &resolved_url,
         &effective.registry,
         &effective.replace_registry_host,
     );
-    let matches_effective_configured = ParsedHttpUrl::parse(configured_registry)
-        .is_some_and(|reg| effective_url.matches_registry(&reg));
+    let matches_effective_configured = effective_url
+        .as_ref()
+        .zip(ParsedHttpUrl::parse(configured_registry).as_ref())
+        .is_some_and(|(eff, reg)| eff.matches_registry(reg));
     let has_incoming_edges = incoming_specs.is_some_and(|specs| !specs.is_empty());
 
     // Under a restrictive `allow-remote` (`none` or `root`), npm only exempts a tarball from
@@ -4159,39 +4164,64 @@ fn has_path_prefix(pathname: &str, prefix: &str) -> bool {
 /// Applies npm's `replace-registry-host` rewrite to `resolved_url` and normalizes the resulting
 /// pathname, mirroring `workspaces/arborist/lib/arborist/index.js#L128-L130` and
 /// `workspaces/arborist/lib/arborist/reify.js#L978, L996-L1034` (`#registryResolved`).
+///
+/// Returns `None` when the rewrite cannot be established reliably (for example, when `registry`
+/// or a URL-valued `replace-registry-host` uses an internationalized or otherwise unsupported
+/// host form that Node's `new URL(...)` may normalize), so callers defer to npm instead of
+/// assuming a no-op rewrite.
 fn apply_replace_registry_host(
     resolved_url: &ParsedHttpUrl,
     registry: &str,
     replace_registry_host: &str,
-) -> ParsedHttpUrl {
+) -> Option<ParsedHttpUrl> {
+    // npm's `#registryResolved` parses `new URL(this.registry)` unconditionally before checking
+    // whether `replaceRegistryHost` matches (`reify.js#L1000`). If `registry` cannot be parsed
+    // cleanly here (e.g. an IDNA host or invalid URL), treat the rewrite as indeterminate.
+    let reg = ParsedHttpUrl::parse(registry)?;
+
     let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
         "registry.npmjs.org"
     } else {
         replace_registry_host
     };
     if rrh == "never" {
-        return resolved_url.clone();
+        return Some(resolved_url.clone());
     }
 
-    let Some(reg) = ParsedHttpUrl::parse(registry) else {
-        return resolved_url.clone();
+    let (host_matches, match_path) = if rrh == "always" {
+        (true, None)
+    } else if rrh.contains("://") || rrh.contains('/') || rrh.contains('\\') {
+        // URL-valued selector: if we cannot parse it cleanly, we cannot prove it will not match
+        // in Node's `new URL(rrh)`.
+        let match_url = ParsedHttpUrl::parse(rrh)?;
+        let mp = match_url
+            .path
+            .strip_suffix('/')
+            .unwrap_or(match_url.path.as_str());
+        let mp = (!mp.is_empty()).then_some(mp.to_owned());
+        (resolved_url.host.eq_ignore_ascii_case(&match_url.host), mp)
+    } else {
+        // Bare hostname selector: defer if it uses non-ASCII, percent-encoding, whitespace, or a
+        // scheme/port separator that Node's URL parser could interpret differently.
+        if !rrh.is_ascii()
+            || rrh.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || rrh.contains('%')
+            || rrh.contains(':')
+        {
+            return None;
+        }
+        (resolved_url.host.eq_ignore_ascii_case(rrh), None)
     };
 
-    let match_url = ParsedHttpUrl::parse(rrh);
-    let match_host = match_url.as_ref().map_or(rrh, |u| u.host.as_str());
-    let match_path = match_url
-        .as_ref()
-        .map(|u| u.path.strip_suffix('/').unwrap_or(u.path.as_str()))
-        .filter(|p| !p.is_empty());
-
-    let host_matches = rrh == "always" || resolved_url.host.eq_ignore_ascii_case(match_host);
-    let path_matches = match_path.is_none_or(|mp| has_path_prefix(&resolved_url.path, mp));
+    let path_matches = match_path
+        .as_deref()
+        .is_none_or(|mp| has_path_prefix(&resolved_url.path, mp));
     if !host_matches || !path_matches {
-        return resolved_url.clone();
+        return Some(resolved_url.clone());
     }
 
     let reg_path = reg.path.strip_suffix('/').unwrap_or(reg.path.as_str());
-    let raw_new_path = if let Some(mp) = match_path {
+    let raw_new_path = if let Some(mp) = match_path.as_deref() {
         format!("{reg_path}{}", &resolved_url.path[mp.len()..])
     } else if !reg_path.is_empty() && !has_path_prefix(&resolved_url.path, reg_path) {
         format!("{reg_path}{}", resolved_url.path)
@@ -4199,12 +4229,12 @@ fn apply_replace_registry_host(
         resolved_url.path.clone()
     };
 
-    ParsedHttpUrl {
+    Some(ParsedHttpUrl {
         scheme: reg.scheme,
         host: reg.host,
         port: reg.port,
         path: normalize_url_path(&raw_new_path),
-    }
+    })
 }
 
 /// Validates that a relative lockfile path stays strictly inside the project root and does not
