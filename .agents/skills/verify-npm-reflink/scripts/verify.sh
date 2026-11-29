@@ -446,7 +446,9 @@ cmd_lima_up() {
       log "${LIMA_INSTANCE} was started by an earlier lima-up; reusing it"
       return 0
     fi
-    rm -f "$LIMA_MARKER"
+    # The VM is gone or no longer this run's. Keep the marker: it still records the disks this run
+    # created, and lima-down needs it to remove them.
+    die "${LIMA_INSTANCE} from an earlier lima-up is gone or was replaced; run 'lima-down' to remove what that run created, then retry"
   fi
   if lima_exists; then
     die "Lima instance '${LIMA_INSTANCE}' already exists and this skill did not start it; ask the user before driving or deleting it"
