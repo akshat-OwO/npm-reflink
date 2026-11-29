@@ -797,11 +797,8 @@ impl Materializer {
                     path: src_path.to_path_buf(),
                     source,
                 })?;
-                let mut dst_file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dst_path)
-                    .map_err(|source| FsError::Copy {
+                let mut dst_file =
+                    create_private_file(dst_path).map_err(|source| FsError::Copy {
                         src: src_path.to_path_buf(),
                         dst: dst_path.to_path_buf(),
                         source,
@@ -1291,21 +1288,31 @@ fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(
         path: src_path.to_path_buf(),
         source,
     })?;
-    let mut dst_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst_path)
-        .map_err(|source| FsError::Copy {
-            src: src_path.to_path_buf(),
-            dst: dst_path.to_path_buf(),
-            source,
-        })?;
+    let mut dst_file = create_private_file(dst_path).map_err(|source| FsError::Copy {
+        src: src_path.to_path_buf(),
+        dst: dst_path.to_path_buf(),
+        source,
+    })?;
     io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),
         dst: dst_path.to_path_buf(),
         source,
     })?;
     apply_file_permissions(&dst_file, dst_path, &src_meta, umask)
+}
+
+/// Creates the new file `path` readable and writable only by its owner, so no other user can open
+/// it before [`apply_file_permissions`] gives it npm's mode, which may be more restrictive than
+/// the process umask alone.
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn existing_parent(dst: &Path) -> Result<&Path, FsError> {
@@ -2184,6 +2191,16 @@ mod tests {
             mat.materialize(&clean, &clean_dst, Mode::Mutable).unwrap(),
             Backend::Reflink
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn copies_start_owner_only_before_getting_npm_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let file = create_private_file(&dir.path().join("new.js")).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

@@ -72,9 +72,12 @@ pub(crate) fn finalize_cloned_tree(
     root_umask: Umask,
     umask: Umask,
 ) -> Result<(), FsError> {
-    set_npm_mode(root, true, root_umask)?;
+    // The clone's entries still carry the Store Entry's world-readable modes, so keep its root
+    // owner-only (`0o700`) until every entry inside has npm's mode under `umask`.
+    set_npm_mode(root, true, Umask::new(0o077))?;
     let mut canonical_root: Option<PathBuf> = None;
-    finalize_cloned_dir(root, Path::new(""), &mut canonical_root, umask)
+    finalize_cloned_dir(root, Path::new(""), &mut canonical_root, umask)?;
+    set_npm_mode(root, true, root_umask)
 }
 
 #[cfg(target_os = "macos")]
