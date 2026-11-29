@@ -374,6 +374,23 @@ pub fn run_fast_path_cli(
     extra_args: &[&str],
     debug: bool,
 ) -> std::process::Output {
+    fast_path_cli_cmd(
+        cwd, store_dir, cache_dir, scratch, runtime, extra_args, debug,
+    )
+    .output()
+    .unwrap()
+}
+
+/// Builds the `npm-reflink fast-path` command [`run_fast_path_cli`] runs.
+pub fn fast_path_cli_cmd(
+    cwd: &Path,
+    store_dir: &Path,
+    cache_dir: &Path,
+    scratch: &Path,
+    runtime: Option<(&Path, &Path)>,
+    extra_args: &[&str],
+    debug: bool,
+) -> Command {
     let mut cmd = Command::new(bin_path());
     cmd.arg("fast-path").arg("--cwd").arg(cwd);
     if let Some((node_path, npm_dir)) = runtime {
@@ -400,7 +417,43 @@ pub fn run_fast_path_cli(
     } else {
         cmd.env_remove("NPM_REFLINK_DEBUG");
     }
-    cmd.output().unwrap()
+    cmd
+}
+
+/// Returns the umask the test process runs under, read in a `/bin/sh` child so the test process
+/// never changes its own (shared by every test thread).
+#[cfg(unix)]
+pub fn inherited_umask() -> npm_reflink_core::umask::Umask {
+    let out = Command::new("/bin/sh")
+        .args(["-c", "umask"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "`umask` failed in /bin/sh");
+    let text = String::from_utf8_lossy(&out.stdout);
+    npm_reflink_core::umask::Umask::new(u32::from_str_radix(text.trim(), 8).unwrap())
+}
+
+/// Rebuilds `cmd` to run through `/bin/sh` under `umask`, keeping its program, arguments,
+/// environment, and working directory. Only the child gets the umask; the test process (shared
+/// by every test thread) keeps its own.
+#[cfg(unix)]
+pub fn under_umask(cmd: &Command, umask: &str) -> Command {
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped
+        .arg("-c")
+        .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    wrapped
 }
 
 /// Parses stdout and asserts it contains exactly one JSON object (no stray text).
@@ -587,8 +640,7 @@ pub fn assert_trees_match_npm(
         match (npm_entry, fp_entry) {
             (TreeEntry::Dir { mode: npm_mode }, TreeEntry::Dir { mode: fp_mode }) => {
                 assert_eq!(
-                    fp_mode & !0o020,
-                    npm_mode & !0o020,
+                    fp_mode, npm_mode,
                     "directory mode mismatch at `{rel}`: npm={npm_mode:#o}, fast-path={fp_mode:#o}"
                 );
             }
@@ -625,16 +677,16 @@ pub fn assert_trees_match_npm(
                             "hardlinked file mode changed at `{rel}`: before={nm:#o}, after={fm:#o}"
                         );
                     } else {
+                        // A hardlink keeps the Store Entry's read-only mode, whatever the umask.
+                        let store_mode = if nm & 0o111 != 0 { 0o555 } else { 0o444 };
                         assert_eq!(
-                            (fm | 0o200) & 0o755,
-                            (nm | 0o200) & 0o755,
+                            *fm, store_mode,
                             "hardlinked file mode mismatch at `{rel}`: npm={nm:#o}, fast-path={fm:#o}"
                         );
                     }
                 } else {
                     assert_eq!(
-                        fm & !0o020,
-                        nm & !0o020,
+                        fm, nm,
                         "file mode mismatch at `{rel}`: npm={nm:#o}, fast-path={fm:#o}"
                     );
                 }

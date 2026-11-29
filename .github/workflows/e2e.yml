@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   parity:
-    name: parity (${{ matrix.platform.name }}, npm ${{ matrix.npm }})
+    name: parity (${{ matrix.platform.name }}, npm ${{ matrix.npm }}, umask ${{ matrix.umask }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 20
     strategy:
@@ -31,6 +31,11 @@ jobs:
           - "10"
           - "11"
           - latest
+        # npm and Materialization both apply the umask: 022 is the runner default, 0002 is
+        # Ubuntu's default user umask.
+        umask:
+          - "022"
+          - "0002"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,7 +47,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: e2e-${{ matrix.platform.os }}
-          save-if: ${{ matrix.npm == '10' }}
+          save-if: ${{ matrix.npm == '10' && matrix.umask == '022' }}
 
       - name: Build release binary
         run: cargo build --release -p npm-reflink-cli
@@ -77,12 +82,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parity"
           echo "PARITY_ROOT=$RUNNER_TEMP/parity" >> "$GITHUB_ENV"
 
-      # npm applies the umask to the files it writes and Materialization does not, so pin the
-      # runner default (022) to keep the comparison about npm-reflink rather than the runner.
-      - name: Run vanilla-vs-hook parity
+      - name: Run vanilla-vs-hook parity (umask ${{ matrix.umask }})
         run: |
           set -euo pipefail
-          umask 022
+          umask "${{ matrix.umask }}"
           scripts/e2e/parity.sh \
             --npm-bin "$PARITY_NPM_BIN" \
             --work-dir "$PARITY_ROOT/work" \
@@ -92,7 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: parity-${{ matrix.platform.name }}-npm-${{ matrix.npm }}
+          name: parity-${{ matrix.platform.name }}-npm-${{ matrix.npm }}-umask-${{ matrix.umask }}
           path: ${{ runner.temp }}/parity-evidence
           if-no-files-found: ignore
           retention-days: 14

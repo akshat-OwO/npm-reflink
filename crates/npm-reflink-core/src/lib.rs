@@ -14,6 +14,7 @@ mod overrides;
 pub mod policy;
 pub mod store;
 pub mod store_lock;
+pub mod umask;
 
 #[cfg(test)]
 mod tests {

@@ -41,8 +41,8 @@ Options:
   -h, --help          Show this help text.
 
 Trees are compared by scripts/e2e/compare-trees.cjs (exact match except hardlinked files that
-keep the Package Store's read-only mode). The npm processes inherit the caller's umask; npm
-applies it and Materialization does not, so run with umask 022 for parity (CI does).
+keep the Package Store's read-only mode). The npm processes inherit the caller's umask, which
+npm and Materialization both apply; CI runs every cell under umask 022 and 0002.
 
 Steps per fixture (each hooked step is compared with the matching vanilla tree):
   ci-cold-store   npm ci with a warm npm cache and an empty Package Store.

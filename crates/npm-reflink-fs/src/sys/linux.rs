@@ -36,6 +36,31 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
+/// Reads the process umask from the `Umask:` line of `/proc/self/status` (Linux 4.7+), which
+/// leaves the mask unchanged. Without it, falls back to `umask(2)`, which can only read the mask
+/// by setting it: a file another thread creates between the two calls gets the temporary `0o077`,
+/// so callers read the umask once at startup, before starting threads.
+pub(crate) fn read_umask() -> u32 {
+    if let Some(bits) = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(parse_status_umask)
+    {
+        return bits;
+    }
+    let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    rustix::process::umask(previous);
+    previous.as_raw_mode()
+}
+
+/// Parses the octal `Umask:` field of a `/proc/<pid>/status` file.
+pub(crate) fn parse_status_umask(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+}
+
 /// Returns `true` when `/proc` is mounted and no process directory exists for `pid`.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     if pid == 0 {

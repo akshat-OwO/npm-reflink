@@ -24,7 +24,7 @@ Run setup:
       run directory, write <run>/env.sh, write the hook under the isolated HOME, and print
       `READY run=<dir> ...`. --run-dir must be new or empty and sit on the filesystem under
       test. --evidence defaults to <repo>/.verify/<os>-<fs>. --umask (default 022) is applied
-      to every driven command; npm honors it and Materialization does not.
+      to every driven command; npm and Materialization both apply it.
   doctor <run>
       Check the binary version, hook path and version, store writability, isolation, and
       clone support. Uses `npm-reflink doctor` when the binary has it, else the
@@ -228,11 +228,7 @@ cmd_doctor() {
     report FAIL isolation "npm cache '${cache}', userconfig '${userconfig}', HOME '${HOME}' are not isolated"
   fi
   report ok npm "npm $(npm --version) at $(command -v npm), node $(node --version)"
-  if [ "$(umask)" = "0022" ] || [ "$(umask)" = "022" ]; then
-    report ok umask "022 (npm and Materialization agree on modes)"
-  else
-    report warn umask "$(umask): npm applies it and Materialization does not, so tree modes will differ"
-  fi
+  report ok umask "$(umask) (npm and Materialization both apply it)"
 
   local probe="${VERIFY_RUN}/probe" backend="copy"
   mkdir -p "$probe"

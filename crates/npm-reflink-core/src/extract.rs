@@ -207,7 +207,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
             })?;
         #[cfg(unix)]
         if !mutable {
-            break_bin_hardlinks(&staging)?;
+            break_bin_hardlinks(&staging, self.materializer.umask())?;
         }
 
         match place_staged(&staging, dest)? {
@@ -440,10 +440,11 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Replaces every bin target in `package_dir` that shares an inode with the store by an
-/// owner-writable private copy, so `bin-links`' in-place `chmod` never changes a Store Entry.
+/// Replaces every bin target in `package_dir` that shares an inode with the store by a private
+/// copy with npm's mode under `umask`, so `bin-links`' in-place `chmod` never changes a Store
+/// Entry.
 #[cfg(unix)]
-fn break_bin_hardlinks(package_dir: &Path) -> Result<(), ExtractError> {
+fn break_bin_hardlinks(package_dir: &Path, umask: crate::umask::Umask) -> Result<(), ExtractError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     for rel in bin_targets(package_dir) {
@@ -463,7 +464,7 @@ fn break_bin_hardlinks(package_dir: &Path) -> Result<(), ExtractError> {
         tmp_name.push(path.file_name().unwrap_or_default());
         let tmp = path.with_file_name(tmp_name);
         fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
-        let mode = (meta.permissions().mode() | 0o200) & 0o777;
+        let mode = umask.file_mode(meta.permissions().mode() & 0o111 != 0);
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
             .map_err(|e| io_err("chmod", e))?;
         if let Err(err) = fs::rename(&tmp, &path) {
@@ -722,11 +723,11 @@ mod tests {
         fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
         write(&pkg.join("own.js"), "#!/usr/bin/env node\n");
 
-        break_bin_hardlinks(&pkg).unwrap();
+        break_bin_hardlinks(&pkg, crate::umask::Umask::new(0o002)).unwrap();
 
         let cli = fs::metadata(pkg.join("cli.js")).unwrap();
         assert_eq!(cli.nlink(), 1);
-        assert_eq!(cli.permissions().mode() & 0o777, 0o644);
+        assert_eq!(cli.permissions().mode() & 0o777, 0o664);
         assert_eq!(
             fs::read_to_string(pkg.join("cli.js")).unwrap(),
             "#!/usr/bin/env node\n"

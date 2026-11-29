@@ -9,6 +9,10 @@
 //!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`]
 //! - **Cross-device (`EXDEV`) or unsupported clone:** real recursive copy with cached fallback
 //!   diagnostics for `doctor` and `NPM_REFLINK_DEBUG=1`
+//!
+//! Every file and directory Materialization writes gets the mode npm would give it under the
+//! process umask (see [`npm_reflink_core::umask`]), except hardlinked files, which keep the Store
+//! Entry's read-only modes.
 
 #![deny(unsafe_code)]
 
@@ -22,12 +26,13 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use npm_reflink_core::{
     fast_path::{PackageMaterializer, SwapHandle},
     store::{Store, StoreError, TreeCopier},
+    umask::Umask,
 };
 use thiserror::Error;
 
@@ -39,6 +44,17 @@ use crate::validate::{
 /// Environment variable that enables fallback diagnostic logging to `stderr` when set to a
 /// non-empty value other than `"0"`.
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
+
+static PROCESS_UMASK: OnceLock<Umask> = OnceLock::new();
+
+/// Returns the process umask, read on the first call and cached for the life of the process.
+///
+/// On Linux it comes from `/proc/self/status`, which leaves it unchanged. Elsewhere `umask(2)`
+/// can only read the mask by briefly replacing it, so a binary calls this at startup, before it
+/// starts any threads. Later calls only read the cache.
+pub fn process_umask() -> Umask {
+    *PROCESS_UMASK.get_or_init(|| Umask::new(sys::read_umask()))
+}
 
 /// Materialization isolation mode for a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,15 +348,37 @@ struct MaterializerInner {
 /// Cloning a `Materializer` shares its underlying device capability cache, so a single instance
 /// can be shared between Package Store Ingestion (via [`TreeCopier`]) and `node_modules`
 /// Materialization.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Materializer {
     inner: Arc<MaterializerInner>,
+    umask: Umask,
+}
+
+impl Default for Materializer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Materializer {
-    /// Creates a new `Materializer` with an empty device-pair cache.
+    /// Creates a new `Materializer` with an empty device-pair cache that applies the process
+    /// umask ([`process_umask`]).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_umask(process_umask())
+    }
+
+    /// Creates a new `Materializer` with an empty device-pair cache that applies `umask` instead
+    /// of the process umask.
+    pub fn with_umask(umask: Umask) -> Self {
+        Self {
+            inner: Arc::default(),
+            umask,
+        }
+    }
+
+    /// Returns the umask this `Materializer` applies to the files and directories it writes.
+    pub fn umask(&self) -> Umask {
+        self.umask
     }
 
     /// Materializes the package directory `src` into the non-existent path `dst` using the best
@@ -413,7 +451,7 @@ impl Materializer {
             dst_dev: sys::device_id(&dst_parent_meta),
         };
 
-        self.materialize_for_pair(src, &src_meta, dst, mode, pair)
+        self.materialize_for_pair(src, dst, mode, pair)
     }
 
     /// Probes filesystem capabilities between existing directories `dir_a` and `dir_b` and caches
@@ -474,7 +512,6 @@ impl Materializer {
     fn materialize_for_pair(
         &self,
         src: &Path,
-        src_meta: &fs::Metadata,
         dst: &Path,
         mode: Mode,
         pair: DevicePair,
@@ -485,7 +522,7 @@ impl Materializer {
                 return Ok(backend);
             }
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy)
         }
 
         #[cfg(target_os = "linux")]
@@ -498,14 +535,14 @@ impl Materializer {
                     self.non_cow_strategy_from_entry(pair, mode, &cached)
                 }
             };
-            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy)
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             self.record_clone_unsupported(pair, FallbackReason::UnsupportedPlatform);
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, src_meta, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy)
         }
     }
 
@@ -524,7 +561,7 @@ impl Materializer {
         match sys::macos::clone_path(src, dst) {
             Ok(()) => {
                 let mut guard = CleanupGuard::new(dst.to_path_buf());
-                validate::finalize_cloned_tree(dst)?;
+                validate::finalize_cloned_tree(dst, self.umask)?;
                 guard.disarm();
                 self.record_clone_supported(pair, Backend::Clonefile);
                 Ok(Some(Backend::Clonefile))
@@ -573,7 +610,6 @@ impl Materializer {
     fn materialize_by_walk(
         &self,
         src: &Path,
-        src_meta: &fs::Metadata,
         dst: &Path,
         mode: Mode,
         pair: DevicePair,
@@ -596,10 +632,11 @@ impl Materializer {
         }
 
         let mut guard = CleanupGuard::new(dst.to_path_buf());
-        apply_dir_permissions(dst, src_meta)?;
+        apply_dir_permissions(dst, self.umask)?;
 
         let mut state = WalkState {
             mode,
+            umask: self.umask,
             pair,
             strategy: initial_strategy,
             used_reflink: false,
@@ -647,16 +684,12 @@ impl Materializer {
             })?;
 
             if file_type.is_dir() {
-                let meta = entry.metadata().map_err(|source| FsError::Metadata {
-                    path: src_path.clone(),
-                    source,
-                })?;
                 fs::create_dir(&dst_path).map_err(|source| FsError::Io {
                     operation: "create_dir",
                     path: dst_path.clone(),
                     source,
                 })?;
-                apply_dir_permissions(&dst_path, &meta)?;
+                apply_dir_permissions(&dst_path, state.umask)?;
                 let child_rel = rel_dir.join(&name);
                 self.walk_dir(&src_path, &dst_path, &child_rel, state)?;
             } else if file_type.is_file() {
@@ -717,7 +750,7 @@ impl Materializer {
 
                 match sys::linux::ficlone(&src_file, &dst_file) {
                     Ok(()) => {
-                        apply_file_permissions(&dst_file, dst_path, &src_meta)?;
+                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
                         state.used_reflink = true;
                         if state.strategy == WalkStrategy::TryReflink && src_meta.len() > 0 {
                             self.record_clone_supported(state.pair, Backend::Reflink);
@@ -736,7 +769,7 @@ impl Materializer {
                             dst: dst_path.to_path_buf(),
                             source,
                         })?;
-                        apply_file_permissions(&dst_file, dst_path, &src_meta)?;
+                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
                         state.used_copy = true;
                         Ok(())
                     }
@@ -765,7 +798,7 @@ impl Materializer {
                                     source,
                                 }
                             })?;
-                            apply_file_permissions(&dst_file, dst_path, &src_meta)?;
+                            apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
                             state.used_copy = true;
                             Ok(())
                         }
@@ -781,7 +814,7 @@ impl Materializer {
                 self.materialize_hardlink_or_copy(src_path, dst_path, state)
             }
             WalkStrategy::Copy => {
-                copy_regular_file(src_path, dst_path)?;
+                copy_regular_file(src_path, dst_path, state.umask)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -806,14 +839,14 @@ impl Materializer {
             Err(err) if sys::is_too_many_links_error(&err) => {
                 // Single inode hit LINK_MAX; copy just this file without disabling hardlinks
                 // for other files on the same device pair.
-                copy_regular_file(src_path, dst_path)?;
+                copy_regular_file(src_path, dst_path, state.umask)?;
                 state.used_copy = true;
                 Ok(())
             }
             Err(err) if sys::is_hardlink_unsupported_error(&err) => {
                 self.record_hardlink(state.pair, CachedHardlink::Unsupported);
                 state.strategy = WalkStrategy::Copy;
-                copy_regular_file(src_path, dst_path)?;
+                copy_regular_file(src_path, dst_path, state.umask)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -969,7 +1002,7 @@ impl PackageMaterializer for Materializer {
     }
 
     fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
-        swap::create_staging(target).map_err(FsError::into_io_error)
+        swap::create_staging(target, self.umask).map_err(FsError::into_io_error)
     }
 
     fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
@@ -994,7 +1027,7 @@ impl PackageMaterializer for Materializer {
         target: &Path,
         preserve_dot_entries: bool,
     ) -> io::Result<Option<SwapHandle>> {
-        swap::stage_remove(target, preserve_dot_entries)
+        swap::stage_remove(target, preserve_dot_entries, self.umask)
             .map(|opt| opt.map(swap::StagedSwap::into_handle))
             .map_err(FsError::into_io_error)
     }
@@ -1017,6 +1050,10 @@ impl PackageMaterializer for Materializer {
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
         swap::sweep_stale_siblings(target)
+    }
+
+    fn umask(&self) -> Umask {
+        self.umask
     }
 }
 
@@ -1156,6 +1193,7 @@ enum WalkStrategy {
 
 struct WalkState {
     mode: Mode,
+    umask: Umask,
     pair: DevicePair,
     strategy: WalkStrategy,
     used_reflink: bool,
@@ -1164,7 +1202,7 @@ struct WalkState {
     symlinks: Vec<(PathBuf, PathBuf)>,
 }
 
-fn copy_regular_file(src_path: &Path, dst_path: &Path) -> Result<(), FsError> {
+fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(), FsError> {
     let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),
         dst: dst_path.to_path_buf(),
@@ -1188,7 +1226,7 @@ fn copy_regular_file(src_path: &Path, dst_path: &Path) -> Result<(), FsError> {
         dst: dst_path.to_path_buf(),
         source,
     })?;
-    apply_file_permissions(&dst_file, dst_path, &src_meta)
+    apply_file_permissions(&dst_file, dst_path, &src_meta, umask)
 }
 
 fn existing_parent(dst: &Path) -> Result<&Path, FsError> {
@@ -1522,8 +1560,10 @@ mod tests {
 
         let (_store, entry) = ingest_sample_entry(&store_root, "matrix-pkg", 0x11);
 
-        // 1. Shared Materialization (cold cache on a fresh Materializer)
-        let fresh_mat = Materializer::new();
+        // 1. Shared Materialization (cold cache on a fresh Materializer). The umask is passed in
+        // rather than set on the process, so parallel tests never see it.
+        let umask = Umask::new(0o027);
+        let fresh_mat = Materializer::with_umask(umask);
         let shared_dst = work_dir.join("node_modules/matrix-pkg-shared");
         fs::create_dir_all(shared_dst.parent().unwrap()).unwrap();
         let shared_backend = fresh_mat
@@ -1587,15 +1627,20 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Directories are always owner-writable, and so is every file that is not a
+            // Directories get npm's mode under the umask, and so does every file that is not a
             // hardlink into the store, so `rm -rf node_modules` works like after `npm install`.
-            assert_ne!(mode_bits(&shared_dst) & 0o200, 0);
-            assert_ne!(mode_bits(&shared_dst.join("lib")) & 0o200, 0);
-            assert_ne!(mode_bits(&shared_dst.join("lib/nested")) & 0o200, 0);
-            if shared_backend != Backend::Hardlink {
-                assert_ne!(mode_bits(&shared_dst.join("package.json")) & 0o200, 0);
-                assert_ne!(mode_bits(&shared_dst.join("bin/cli.js")) & 0o200, 0);
+            // Hardlinks keep the Store Entry's read-only modes.
+            for dir in ["", "lib", "lib/nested", "bin"] {
+                assert_eq!(mode_bits(&shared_dst.join(dir)), 0o750, "dir `{dir}`");
             }
+            let (file_mode, exec_mode) = if shared_backend == Backend::Hardlink {
+                (0o444, 0o555)
+            } else {
+                (0o640, 0o750)
+            };
+            assert_eq!(mode_bits(&shared_dst.join("package.json")), file_mode);
+            assert_eq!(mode_bits(&shared_dst.join("lib/empty.txt")), file_mode);
+            assert_eq!(mode_bits(&shared_dst.join("bin/cli.js")), exec_mode);
         }
         fs::remove_dir_all(&shared_dst_2).expect("Shared materialization must be removable");
         assert!(entry.path().join("package.json").exists());
@@ -1625,14 +1670,13 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Owner-write restored on all dirs and files; executable bits preserved.
-            assert_ne!(mode_bits(&mutable_dst) & 0o200, 0);
-            assert_ne!(mode_bits(&mutable_dst.join("lib")) & 0o200, 0);
-            assert_ne!(mode_bits(&mutable_dst.join("lib/nested")) & 0o200, 0);
-            assert_ne!(mode_bits(&mutable_dst.join("package.json")) & 0o200, 0);
-            assert_eq!(mode_bits(&mutable_dst.join("package.json")) & 0o111, 0);
-            assert_ne!(mode_bits(&mutable_dst.join("bin/cli.js")) & 0o200, 0);
-            assert_ne!(mode_bits(&mutable_dst.join("bin/cli.js")) & 0o111, 0);
+            // npm's modes under the umask on every dir and file; executable bits preserved.
+            for dir in ["", "lib", "lib/nested", "bin"] {
+                assert_eq!(mode_bits(&mutable_dst.join(dir)), 0o750, "dir `{dir}`");
+            }
+            assert_eq!(mode_bits(&mutable_dst.join("package.json")), 0o640);
+            assert_eq!(mode_bits(&mutable_dst.join("lib/nested/data.bin")), 0o640);
+            assert_eq!(mode_bits(&mutable_dst.join("bin/cli.js")), 0o750);
 
             // Store Entry remains strictly read-only.
             assert_eq!(mode_bits(entry.path()) & 0o222, 0);
@@ -1708,6 +1752,59 @@ mod tests {
             assert_eq!(raw.parse::<Backend>().unwrap(), variant);
         }
         assert!("unknown".parse::<Backend>().is_err());
+    }
+
+    /// Set only in the child process `process_umask_reads_the_inherited_umask` starts.
+    const UMASK_CHILD_ENV: &str = "NPM_REFLINK_TEST_UMASK_CHILD";
+
+    /// Starts this test binary under each umask and checks `process_umask` in the child, so the
+    /// umask of this process (shared by every test thread) is never changed.
+    #[cfg(unix)]
+    #[test]
+    fn process_umask_reads_the_inherited_umask() {
+        if let Ok(expected) = env::var(UMASK_CHILD_ENV) {
+            let expected = u32::from_str_radix(&expected, 8).unwrap();
+            assert_eq!(process_umask(), Umask::new(expected));
+            // Reading the umask leaves it in place for files created afterwards.
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("probe");
+            fs::write(&file, "").unwrap();
+            assert_eq!(mode_bits(&file), 0o666 & !expected);
+            return;
+        }
+
+        let exe = env::current_exe().unwrap();
+        for umask in ["027", "002", "022"] {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "umask {umask} && exec \"$0\" --exact \
+                     tests::process_umask_reads_the_inherited_umask --test-threads=1"
+                ))
+                .arg(&exe)
+                .env(UMASK_CHILD_ENV, umask)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child under umask {umask} failed:\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_status_umask_reads_the_octal_field() {
+        let status = "Name:\tnpm-reflink\nUmask:\t0002\nState:\tR (running)\n";
+        assert_eq!(sys::linux::parse_status_umask(status), Some(0o002));
+        assert_eq!(
+            sys::linux::parse_status_umask("Umask:\t0027\n"),
+            Some(0o027)
+        );
+        assert_eq!(sys::linux::parse_status_umask("Name:\tx\n"), None);
+        assert_eq!(sys::linux::parse_status_umask("Umask:\tbogus\n"), None);
     }
 
     #[test]

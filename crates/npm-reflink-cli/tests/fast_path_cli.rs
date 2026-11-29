@@ -356,7 +356,11 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(ws_bin_mode, 0o755, "workspace bin must be chmod +x");
+        assert_eq!(
+            ws_bin_mode,
+            inherited_umask().file_mode(true),
+            "workspace bin must be chmod +x"
+        );
     }
 
     // Verify Store Entry LRU touch updates mtime on subsequent install.
@@ -935,6 +939,205 @@ fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
     assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
 }
 
+/// Vanilla `npm ci` and the Fast-Path both run under umask 027, which no developer machine or CI
+/// runner defaults to, and must produce identical modes: npm applies the umask to every file and
+/// directory it writes (`0o666`/`0o777 & !umask`), so Materialization must too. Covers package
+/// files and directories, an executable file, a bin whose tarball mode is not executable, scope
+/// and nested `node_modules` directories, `.bin`, and the Hidden Lockfile.
+#[cfg(unix)]
+#[test]
+fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(npm_ver) = npm_version() else {
+        assert!(
+            !require_npm_parity(),
+            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+        );
+        eprintln!("real_npm_ci_vs_fast_path_parity_under_umask_027: skipping (`npm` not found)");
+        return;
+    };
+    let npm_major = npm_major_version().unwrap_or(11);
+    const UMASK: &str = "027";
+
+    let (tool_tgz, tool_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"@scope/tool","version":"1.0.0","bin":{"tool":"cli.js"},"dependencies":{"dep":"2.0.0"}}"#,
+            0o644,
+        ),
+        // Not executable in the tarball: npm makes it executable because it is a bin.
+        ("cli.js", b"#!/usr/bin/env node\nconsole.log('tool');\n", 0o644),
+        ("lib/util.js", b"module.exports = 1;\n", 0o644),
+        ("scripts/run.sh", b"#!/bin/sh\necho run\n", 0o755),
+    ]);
+    let (dep1_tgz, dep1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'dep1';\n", 0o644),
+    ]);
+    let (dep2_tgz, dep2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'dep2';\n", 0o644),
+    ]);
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/scope-tool/-/tool-1.0.0.tgz".to_owned(), tool_tgz);
+    routes.insert("/dep/-/dep-1.0.0.tgz".to_owned(), dep1_tgz);
+    routes.insert("/dep/-/dep-2.0.0.tgz".to_owned(), dep2_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let write_project = |dir: &std::path::Path| {
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}\n", registry.url("")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+  "name": "umask-parity",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@scope/tool": "1.0.0",
+    "dep": "1.0.0"
+  }
+}
+"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "umask-parity",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "umask-parity",
+                    "version": "1.0.0",
+                    "dependencies": { "@scope/tool": "1.0.0", "dep": "1.0.0" }
+                },
+                "node_modules/@scope/tool": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/scope-tool/-/tool-1.0.0.tgz"),
+                    "integrity": tool_int.to_sri(),
+                    "dependencies": { "dep": "2.0.0" },
+                    "bin": { "tool": "cli.js" }
+                },
+                "node_modules/@scope/tool/node_modules/dep": {
+                    "version": "2.0.0",
+                    "resolved": registry.url("/dep/-/dep-2.0.0.tgz"),
+                    "integrity": dep2_int.to_sri()
+                },
+                "node_modules/dep": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/dep/-/dep-1.0.0.tgz"),
+                    "integrity": dep1_int.to_sri()
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    write_project(dir_a.path());
+    write_project(dir_b.path());
+
+    let npm_ci = under_umask(
+        &isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path()),
+        UMASK,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        npm_ci.status.success(),
+        "vanilla `npm ci` failed (npm {npm_ver}):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&npm_ci.stdout),
+        String::from_utf8_lossy(&npm_ci.stderr)
+    );
+
+    let active_rt = detect_active_npm_runtime();
+    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
+    let major_str = npm_major.to_string();
+    let fp_cmd = fast_path_cli_cmd(
+        dir_b.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        rt_refs,
+        &[
+            "--npm-major",
+            &major_str,
+            "--command",
+            "ci",
+            "--",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+        false,
+    );
+    let fp_out = under_umask(&fp_cmd, UMASK).output().unwrap();
+    assert!(
+        fp_out.status.success(),
+        "fast-path failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fp_out.stdout),
+        String::from_utf8_lossy(&fp_out.stderr)
+    );
+    let fp_json = parse_single_json_stdout(&fp_out);
+    assert_eq!(fp_json["status"], "done", "got: {fp_json}");
+
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (nm_a, nm_b) = (
+        dir_a.path().join("node_modules"),
+        dir_b.path().join("node_modules"),
+    );
+    // npm really applied the umask, so the comparison below is not trivially about 022.
+    assert_eq!(mode(nm_a.join("@scope")), 0o750, "npm {npm_ver} scope dir");
+    assert_eq!(
+        mode(nm_a.join("@scope/tool/cli.js")),
+        0o750,
+        "npm {npm_ver} bin"
+    );
+    assert_eq!(
+        mode(nm_a.join(".package-lock.json")),
+        0o640,
+        "npm {npm_ver} lockfile"
+    );
+    // Entries the tree snapshot leaves out: the root `node_modules` and the Hidden Lockfile mode.
+    assert_eq!(
+        mode(nm_b.clone()),
+        mode(nm_a.clone()),
+        "root node_modules mode"
+    );
+    assert_eq!(
+        mode(nm_b.join(".package-lock.json")),
+        mode(nm_a.join(".package-lock.json")),
+        "Hidden Lockfile mode"
+    );
+
+    let tree_a = snapshot_tree(&nm_a);
+    let tree_b = snapshot_tree(&nm_b);
+    assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
+}
+
 #[test]
 fn workspace_named_node_modules_prefix_stages_nested_dependency() {
     let project = TempDir::new().unwrap();
@@ -1187,6 +1390,10 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
 
         fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
             self.inner.sweep_stale_siblings(target)
+        }
+
+        fn umask(&self) -> npm_reflink_core::umask::Umask {
+            self.inner.umask()
         }
     }
 
@@ -1507,6 +1714,10 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
 
         fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
             self.inner.sweep_stale_siblings(target)
+        }
+
+        fn umask(&self) -> npm_reflink_core::umask::Umask {
+            self.inner.umask()
         }
     }
 
@@ -1961,6 +2172,10 @@ fn install_revalidates_tree_published_while_staging() {
         fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
             self.inner.sweep_stale_siblings(target)
         }
+
+        fn umask(&self) -> npm_reflink_core::umask::Umask {
+            self.inner.umask()
+        }
     }
 
     let project = TempDir::new().unwrap();
@@ -2164,6 +2379,10 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
 
         fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
             self.inner.sweep_stale_siblings(target)
+        }
+
+        fn umask(&self) -> npm_reflink_core::umask::Umask {
+            self.inner.umask()
         }
     }
 

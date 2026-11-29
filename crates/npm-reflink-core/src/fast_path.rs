@@ -33,6 +33,7 @@ use crate::{
     lockfile::Manifest,
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreError},
+    umask::Umask,
 };
 
 /// Environment variable that enables per-phase timing diagnostics on `stderr`.
@@ -161,6 +162,10 @@ pub trait PackageMaterializer: Send + Sync {
     /// Best-effort cleanup of leftover `.npm-reflink-tmp-*` / `.npm-reflink-old-*` siblings beside
     /// `target` whose owning PID is no longer alive.
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize>;
+
+    /// Umask that Materialization applies, so every file and directory the Fast-Path writes gets
+    /// the mode npm would give it.
+    fn umask(&self) -> Umask;
 }
 
 /// Errors returned for internal Fast-Path failures (which exit non-zero so `hook.cjs` degrades to
@@ -940,7 +945,7 @@ pub fn run_fast_path(
 
     // 7. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
     let t_bins = Instant::now();
-    materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots)?;
+    materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots, materializer.umask())?;
     timings.bin_links = t_bins.elapsed();
 
     // 8. Format and write Hidden Lockfile inside staged root `node_modules` BEFORE swapping any
@@ -949,7 +954,7 @@ pub fn run_fast_path(
     let hidden_json = format_hidden_lockfile(&lockfile_raw, &plan, &manifests)?;
     let staged_hidden_path = if let Some(staged_root_nm) = staged_nm_roots.get("node_modules") {
         let hidden_path = staged_root_nm.join(HIDDEN_LOCKFILE_NAME);
-        write_hidden_lockfile(&hidden_path, &hidden_json)?;
+        write_hidden_lockfile(&hidden_path, &hidden_json, materializer.umask())?;
         Some(hidden_path)
     } else {
         None
@@ -1899,7 +1904,7 @@ fn materialize_plan_nodes(
                 path: parent.clone(),
                 source,
             })?;
-            set_dir_mode_755(&parent)?;
+            set_dir_mode(&parent, materializer.umask())?;
         }
 
         // Partition packages vs links at this depth.
@@ -1953,16 +1958,19 @@ fn materialize_plan_nodes(
     Ok(())
 }
 
-fn write_hidden_lockfile(path: &Path, content: &str) -> Result<(), FastPathError> {
+fn write_hidden_lockfile(path: &Path, content: &str, umask: Umask) -> Result<(), FastPathError> {
     fs::write(path, content).map_err(|source| FastPathError::Io {
         operation: "write",
         path: path.to_path_buf(),
         source,
     })?;
+    #[cfg(not(unix))]
+    let _ = umask;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|source| {
+        let mode = umask.file_mode(false);
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
             FastPathError::Io {
                 operation: "set_permissions",
                 path: path.to_path_buf(),
@@ -1974,9 +1982,9 @@ fn write_hidden_lockfile(path: &Path, content: &str) -> Result<(), FastPathError
 }
 
 #[cfg(unix)]
-fn set_dir_mode_755(path: &Path) -> Result<(), FastPathError> {
+fn set_dir_mode(path: &Path, umask: Umask) -> Result<(), FastPathError> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+    fs::set_permissions(path, fs::Permissions::from_mode(umask.dir_mode())).map_err(|source| {
         FastPathError::Io {
             operation: "set_permissions",
             path: path.to_path_buf(),
@@ -1986,7 +1994,7 @@ fn set_dir_mode_755(path: &Path) -> Result<(), FastPathError> {
 }
 
 #[cfg(not(unix))]
-fn set_dir_mode_755(_path: &Path) -> Result<(), FastPathError> {
+fn set_dir_mode(_path: &Path, _umask: Umask) -> Result<(), FastPathError> {
     Ok(())
 }
 
