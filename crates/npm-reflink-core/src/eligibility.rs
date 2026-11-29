@@ -916,7 +916,20 @@ pub enum PlannedNodeKind {
 pub enum IneligibleReason {
     MissingCommand,
     UnknownNpmRuntime,
-    Overrides,
+    UnsupportedOverride {
+        detail: String,
+    },
+    OverrideConflict {
+        name: String,
+        spec: String,
+        override_spec: String,
+    },
+    OverrideNotSatisfied {
+        path: String,
+        version: String,
+        from: String,
+        spec: String,
+    },
     UnsupportedWorkspacePattern {
         pattern: String,
     },
@@ -1021,7 +1034,35 @@ impl fmt::Display for IneligibleReason {
             Self::UnknownNpmRuntime => {
                 f.write_str("node and npm locations are unknown, so npm's config files are unknown")
             }
-            Self::Overrides => f.write_str("root `package.json` declares `overrides`"),
+            Self::UnsupportedOverride { detail } => {
+                write!(f, "root `overrides` cannot be verified: {detail}")
+            }
+            Self::OverrideConflict {
+                name,
+                spec,
+                override_spec,
+            } => write!(
+                f,
+                "override `{override_spec}` for `{name}@{spec}` conflicts with a direct dependency \
+                 (npm `EOVERRIDE`)"
+            ),
+            Self::OverrideNotSatisfied {
+                path,
+                version,
+                from,
+                spec,
+            } => {
+                let from = if from.is_empty() {
+                    "the root project".to_owned()
+                } else {
+                    format!("`{from}`")
+                };
+                write!(
+                    f,
+                    "locked `{path}` (`{version}`) does not satisfy `{spec}` required by {from} \
+                     under root `overrides`"
+                )
+            }
             Self::UnsupportedWorkspacePattern { pattern } => {
                 write!(f, "unsupported workspace glob syntax in `{pattern}`")
             }
@@ -1393,6 +1434,10 @@ fn evaluate_inner(
     // (`workspaces/arborist/lib/arborist/load-virtual.js#L113-L171, L202-L231`,
     // `workspaces/arborist/lib/node.js#L884-L947`, `lib/utils/validate-lockfile.js#L7-L27`).
     let workspace_paths = check_manifests_in_sync(packages, root_lock, manifests)?;
+
+    // 6b. Root `overrides` must keep every locked edge valid: `npm ci` rebuilds the ideal tree
+    // with overrides applied and rejects a lockfile that changes (`lib/commands/ci.js#L67-L80`).
+    crate::overrides::verify_root_overrides(packages, &manifests.root, &workspace_paths)?;
 
     // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
     let graph = build_lockfile_graph(packages, &workspace_paths);
@@ -3107,19 +3152,7 @@ fn check_manifests_in_sync<'a>(
     root_lock: &LockfilePackage<'a>,
     manifests: &ProjectManifests<'_>,
 ) -> Result<BTreeSet<String>, IneligibleReason> {
-    // 0a. Root `overrides` can make npm reject a lockfile whose dependency maps still match
-    //     (`lib/commands/ci.js#L67-L80` rebuilds the ideal tree with overrides applied). Fall
-    //     back to npm until overrides are verified against the locked tree.
-    if manifests
-        .root
-        .overrides
-        .as_ref()
-        .is_some_and(|o| o.as_object().is_none_or(|m| !m.is_empty()))
-    {
-        return Err(IneligibleReason::Overrides);
-    }
-
-    // 0b. Both workspace views below rely on our glob matcher, which does not implement every
+    // 0. Both workspace views below rely on our glob matcher, which does not implement every
     //     minimatch feature. Fall back when a pattern uses syntax outside the supported subset.
     let manifest_patterns = manifests.root.workspaces.iter().flat_map(|w| w.patterns());
     let lock_patterns = root_lock.workspaces.iter().flat_map(|w| w.patterns());
@@ -3475,28 +3508,7 @@ fn build_lockfile_graph<'a>(
         let loc_str = loc.as_ref();
         let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
 
-        // Compute effective edge specs for this node (`node.js#L894-L947`).
-        let mut dep_specs: BTreeMap<&'a str, (&'a str, bool)> = BTreeMap::new();
-        for (name, spec) in &entry.peer_dependencies {
-            let is_opt = entry
-                .peer_dependencies_meta
-                .get(name.as_ref())
-                .is_some_and(|m| m.optional);
-            dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
-        }
-        for (name, spec) in &entry.dependencies {
-            dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
-        }
-        for (name, spec) in &entry.optional_dependencies {
-            dep_specs.insert(name.as_ref(), (spec.as_ref(), true));
-        }
-        if is_top {
-            for (name, spec) in &entry.dev_dependencies {
-                dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
-            }
-        }
-
-        for (dep_name, (spec, is_optional)) in dep_specs {
+        for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top) {
             if let Some(target_loc) = resolve_dep_location(packages, loc_str, dep_name) {
                 edges_out
                     .entry(loc_str)
@@ -3518,9 +3530,38 @@ fn build_lockfile_graph<'a>(
     }
 }
 
+/// Computes a node's edges out as `name -> (spec, optional)` (`node.js#L894-L947`): later
+/// dependency types replace earlier ones, and only top nodes (the root and workspaces) load
+/// `devDependencies`.
+pub(crate) fn edge_specs<'a>(
+    entry: &'a LockfilePackage<'a>,
+    is_top: bool,
+) -> BTreeMap<&'a str, (&'a str, bool)> {
+    let mut dep_specs: BTreeMap<&'a str, (&'a str, bool)> = BTreeMap::new();
+    for (name, spec) in &entry.peer_dependencies {
+        let is_opt = entry
+            .peer_dependencies_meta
+            .get(name.as_ref())
+            .is_some_and(|m| m.optional);
+        dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
+    }
+    for (name, spec) in &entry.dependencies {
+        dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+    }
+    for (name, spec) in &entry.optional_dependencies {
+        dep_specs.insert(name.as_ref(), (spec.as_ref(), true));
+    }
+    if is_top {
+        for (name, spec) in &entry.dev_dependencies {
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+        }
+    }
+    dep_specs
+}
+
 /// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry, following
 /// workspace symlinks (`workspaces/arborist/lib/node.js#L1571-L1588`).
-fn resolve_dep_location<'a>(
+pub(crate) fn resolve_dep_location<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     from_loc: &str,
     dep_name: &str,
