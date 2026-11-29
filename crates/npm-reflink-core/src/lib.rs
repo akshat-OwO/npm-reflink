@@ -9,6 +9,8 @@ pub mod fast_path;
 pub mod hidden_lockfile;
 pub mod lockfile;
 pub mod maintenance;
+mod npm_semver;
+mod overrides;
 pub mod policy;
 pub mod store;
 pub mod store_lock;

@@ -177,18 +177,11 @@ mod helpers {
         fs::write(pkg_json_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
     }
 
-    /// Copies the TypeScript fixture without its root `overrides` (which send it to npm) and
-    /// without toolchain pins. npm accepts this lockfile with or without the override and plans
-    /// the same 337 packages.
-    pub(super) fn typescript_copy_without_overrides() -> TempDir {
+    /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins.
+    pub(super) fn typescript_copy() -> TempDir {
         let tmp = TempDir::new().unwrap();
         copy_dir_recursive(&fixtures_dir().join("typescript"), tmp.path());
-        let pkg = tmp.path().join("package.json");
-        strip_package_manager_pins(&pkg);
-        let raw = fs::read_to_string(&pkg).unwrap();
-        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        val.as_object_mut().unwrap().remove("overrides");
-        fs::write(&pkg, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+        strip_package_manager_pins(&tmp.path().join("package.json"));
         tmp
     }
 }
@@ -212,9 +205,7 @@ fn golden_typescript_is_eligible_and_filters_platforms_deterministically() {
     let dir = fixtures_dir().join("typescript");
     let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let lock = Lockfile::parse(&raw).unwrap();
-    let mut manifests = ProjectManifests::load_from_dir(&dir).unwrap();
-    // Root overrides send the project to npm; see `root_overrides_fall_back_to_npm`.
-    manifests.root.overrides = None;
+    let manifests = ProjectManifests::load_from_dir(&dir).unwrap();
 
     // Verify zero-copy borrowing on the real TypeScript lockfile.
     let packages = lock.packages.as_ref().unwrap();
@@ -1264,7 +1255,7 @@ fn real_npm_parity_typescript_matches_exact_package_paths() {
         return;
     }
 
-    let tmp = typescript_copy_without_overrides();
+    let tmp = typescript_copy();
     let host = Platform::detect_best_effort();
 
     // 1. Default `npm ci --dry-run --json` vs our Plan (exact path -> (name, version) equality).
@@ -1452,7 +1443,7 @@ fn real_npm_parity_rejects_out_of_sync_and_workspace_drift_and_bad_platform() {
     ));
 
     // 4. `package-lock=false` in `.npmrc`: real `npm ci` ignores it (`ci.js#L54`) and succeeds.
-    let tmp_pl = typescript_copy_without_overrides();
+    let tmp_pl = typescript_copy();
     fs::write(tmp_pl.path().join(".npmrc"), "package-lock = false\n").unwrap();
     let npm_pl = run_real_npm_ci_dry_run(tmp_pl.path(), &[]);
     assert!(
@@ -1485,9 +1476,7 @@ fn real_npm_parity_rejects_out_of_sync_and_workspace_drift_and_bad_platform() {
 fn bench_typescript_parse_and_evaluate() {
     let dir = fixtures_dir().join("typescript");
     let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
-    let mut manifests = ProjectManifests::load_from_dir(&dir).unwrap();
-    // Root overrides send the project to npm; measure the full evaluation without them.
-    manifests.root.overrides = None;
+    let manifests = ProjectManifests::load_from_dir(&dir).unwrap();
     let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
 
     // Warmup
@@ -1556,72 +1545,154 @@ fn unknown_npm_runtime_is_ineligible() {
 }
 
 #[test]
-fn root_overrides_fall_back_to_npm() {
-    // The pristine TypeScript fixture declares `"typescript@*": "$typescript"`.
-    let decision = evaluate_dir(
-        &fixtures_dir().join("typescript"),
-        &["ci".to_owned()],
-        Platform::new("darwin", "arm64", None::<String>),
-        &empty_env(),
-        None,
-        Some(&no_npm_runtime()),
-    );
-    assert_eq!(
-        decision,
-        Eligibility::Ineligible(IneligibleReason::Overrides)
-    );
-
-    // An empty `overrides` object changes nothing in npm and stays eligible.
-    let tmp = typescript_copy_without_overrides();
-    set_manifest_field(
-        &tmp.path().join("package.json"),
-        "overrides",
-        serde_json::json!({}),
-    );
-    assert!(
+fn typescript_root_overrides_are_verified_against_the_locked_tree() {
+    let evaluate = |dir: &std::path::Path| {
         evaluate_dir(
-            tmp.path(),
+            dir,
             &["ci".to_owned()],
             Platform::new("darwin", "arm64", None::<String>),
             &empty_env(),
             None,
             Some(&no_npm_runtime()),
         )
-        .is_eligible()
-    );
+    };
+    // The pristine fixture declares `"typescript@*": "$typescript"`, which resolves to the root
+    // `devDependencies` spec `^5.9.3` that the locked `typescript@5.9.3` satisfies.
+    assert!(evaluate(&fixtures_dir().join("typescript")).is_eligible());
 
-    // An override added after the lockfile was generated: the dependency maps still match, but
-    // real npm rejects the lockfile, and so must we.
+    // An empty `overrides` object changes nothing in npm.
+    let tmp = typescript_copy();
     set_manifest_field(
         &tmp.path().join("package.json"),
         "overrides",
-        serde_json::json!({ "has-flag": "3.0.0" }),
+        serde_json::json!({}),
     );
-    assert_eq!(
-        evaluate_dir(
+    assert!(evaluate(tmp.path()).is_eligible());
+
+    // Syntax outside the verified subset falls back with the offending override named.
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "overrides",
+        serde_json::json!({ "has-flag": "latest" }),
+    );
+    let Eligibility::Ineligible(reason @ IneligibleReason::UnsupportedOverride { .. }) =
+        evaluate(tmp.path())
+    else {
+        panic!("expected a dist-tag override to be unsupported");
+    };
+    assert!(
+        reason.to_string().contains("`has-flag` value `latest`"),
+        "{reason}"
+    );
+}
+
+/// Sets root `overrides` on the TypeScript fixture after its lockfile was generated and checks
+/// that the gate and real `npm ci --dry-run` agree on each case.
+#[test]
+fn real_npm_parity_root_overrides() {
+    enum Expect {
+        Eligible,
+        NotSatisfied(&'static str),
+        Conflict,
+    }
+    let cases = [
+        // Root-level override the locked `has-flag@4.0.0` satisfies.
+        (
+            serde_json::json!({ "has-flag": "^4.0.0" }),
+            Expect::Eligible,
+        ),
+        // Nested override that holds across `mocha`'s subtree, including the hoisted
+        // `supports-color@7.2.0` it reaches through `log-symbols` and `chalk`.
+        (
+            serde_json::json!({ "mocha": { "supports-color": "^8.1.1 || ^7.1.0" } }),
+            Expect::Eligible,
+        ),
+        // Transitive-only override added after lockfile generation: the root dependency maps
+        // still match, but no locked `has-flag` satisfies it.
+        (
+            serde_json::json!({ "has-flag": "3.0.0" }),
+            Expect::NotSatisfied("node_modules/has-flag"),
+        ),
+        // Nested override: only `chalk`'s edge changes, and the hoisted `supports-color@7.2.0`
+        // does not satisfy it.
+        (
+            serde_json::json!({ "chalk": { "supports-color": "8.1.1" } }),
+            Expect::NotSatisfied("node_modules/supports-color"),
+        ),
+        // Override that changes a root `devDependencies` spec (npm `EOVERRIDE`).
+        (
+            serde_json::json!({ "typescript": "5.0.0" }),
+            Expect::Conflict,
+        ),
+    ];
+    let npm = npm_available();
+    let host = Platform::detect_best_effort();
+    for (overrides, expect) in cases {
+        let tmp = typescript_copy();
+        set_manifest_field(
+            &tmp.path().join("package.json"),
+            "overrides",
+            overrides.clone(),
+        );
+        let decision = evaluate_dir(
             tmp.path(),
             &["ci".to_owned()],
-            Platform::new("darwin", "arm64", None::<String>),
+            host.clone(),
             &empty_env(),
             None,
             Some(&no_npm_runtime()),
-        ),
-        Eligibility::Ineligible(IneligibleReason::Overrides)
-    );
-    if npm_available() {
-        // `has-flag` is only a transitive dependency, so this is lockfile drift rather than an
-        // override/direct-dependency conflict. Online npm reports the lockfile out of sync;
-        // offline it fails trying to re-resolve `has-flag` instead of using the locked tree.
-        let out = run_real_npm_ci_dry_run(tmp.path(), &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success()
-                && (stderr.contains("in sync")
-                    || (stderr.contains("ENOTCACHED") && stderr.contains("has-flag"))),
-            "expected real npm ci to reject a lockfile that predates an override: {stderr}"
         );
-    } else {
-        eprintln!("skipping real npm override check: `npm` not found");
+        match (&expect, &decision) {
+            (Expect::Eligible, Eligibility::Eligible(_)) => {}
+            (
+                Expect::NotSatisfied(path),
+                Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { path: p, .. }),
+            ) if p == path => {}
+            (
+                Expect::Conflict,
+                Eligibility::Ineligible(IneligibleReason::OverrideConflict { name, .. }),
+            ) if name == "typescript" => {}
+            _ => panic!("unexpected decision for {overrides}: {decision:?}"),
+        }
+        if !npm {
+            eprintln!("skipping real npm check for {overrides}: `npm` not found");
+            continue;
+        }
+
+        let out = run_real_npm_ci_dry_run(tmp.path(), &["--json", "--loglevel=verbose"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match (expect, decision) {
+            (Expect::Eligible, Eligibility::Eligible(plan)) => {
+                assert!(
+                    out.status.success(),
+                    "expected real npm ci to accept {overrides}: {stderr}"
+                );
+                let Some(npm_pkgs) =
+                    parse_npm_dry_run_json_paths(&String::from_utf8_lossy(&out.stdout), tmp.path())
+                else {
+                    skip_path_parity("real_npm_parity_root_overrides");
+                    continue;
+                };
+                let our_pkgs: BTreeMap<String, (String, String)> = plan
+                    .nodes
+                    .into_iter()
+                    .map(|n| (n.path, (n.name, n.version.unwrap_or_default())))
+                    .collect();
+                assert_eq!(our_pkgs, npm_pkgs, "plan differs from npm for {overrides}");
+            }
+            // Online npm reports the lockfile out of sync; offline it fails fetching the
+            // packument it needs to re-resolve the stale edge.
+            (Expect::NotSatisfied(_), _) => assert!(
+                !out.status.success()
+                    && (stderr.contains("in sync") || stderr.contains("ENOTCACHED")),
+                "expected real npm ci to reject {overrides}: {stderr}"
+            ),
+            (Expect::Conflict, _) => assert!(
+                !out.status.success() && stderr.contains("conflicts with direct dependency"),
+                "expected real npm ci to raise EOVERRIDE for {overrides}: {stderr}"
+            ),
+            (Expect::Eligible, _) => unreachable!(),
+        }
     }
 }
 

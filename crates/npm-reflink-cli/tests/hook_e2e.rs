@@ -3490,7 +3490,7 @@ fn hook_typescript_fast_path_esbuild_and_dprint_work() {
     let hook_path = write_isolated_hook(scratch.path());
 
     // 1. Warm isolated `_cacache` once with vanilla `npm ci --ignore-scripts`.
-    let warmup_dir = typescript_copy_without_overrides();
+    let warmup_dir = typescript_copy();
     let warm_out = isolated_npm_cmd(warmup_dir.path(), scratch.path(), cache.path())
         .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
         .output()
@@ -3518,7 +3518,7 @@ fn hook_typescript_fast_path_esbuild_and_dprint_work() {
 
     // 2. Install TypeScript via hooked `npm ci` WITHOUT `--ignore-scripts` (completely offline
     //    using the warmed `_cacache`).
-    let ts_dir = typescript_copy_without_overrides();
+    let ts_dir = typescript_copy();
     let hook_out = hooked_npm_cmd(
         ts_dir.path(),
         scratch.path(),

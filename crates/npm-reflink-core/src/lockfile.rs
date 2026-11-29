@@ -645,8 +645,8 @@ pub struct Manifest<'a> {
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
-    /// Root `overrides`, kept only so eligibility can detect them (npm reads them from the root
-    /// manifest alone).
+    /// Root `overrides`, which eligibility verifies against the locked tree (npm reads them from
+    /// the root manifest alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<serde_json::Value>,
 
