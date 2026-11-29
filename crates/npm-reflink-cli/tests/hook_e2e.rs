@@ -168,7 +168,10 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
     let hook_path = write_isolated_hook(home.path());
 
     let content = fs::read_to_string(&hook_path).unwrap();
-    assert!(content.contains(env!("CARGO_PKG_VERSION")));
+    assert!(content.starts_with(&format!(
+        "// npm-reflink-hook-version: {}\n",
+        env!("CARGO_PKG_VERSION")
+    )));
     assert!(!content.contains("__NPM_REFLINK_VERSION"));
     assert!(!content.contains("__NPM_REFLINK_BIN"));
 
@@ -187,8 +190,9 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
     let mtime_after = fs::metadata(&hook_path).unwrap().modified().unwrap();
     assert_eq!(mtime_before, mtime_after);
 
-    // Older version header triggers atomic rewrite with no temp files left behind.
-    fs::write(&hook_path, "// npm-reflink-hook-version: 0.0.0\n").unwrap();
+    // Another version's header triggers atomic rewrite with no temp files left behind. The
+    // header names a version no build carries, since `main` itself builds as `0.0.0`.
+    fs::write(&hook_path, "// npm-reflink-hook-version: 0.0.0-stale\n").unwrap();
     let hook_path3 = write_isolated_hook(home.path());
     assert_eq!(hook_path3, hook_path);
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), content);
