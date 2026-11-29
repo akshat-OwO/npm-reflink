@@ -1,12 +1,12 @@
-# Sandboxes and Benchmarks
+# Sandboxes and benchmarks
 
-This document describes the Lima Linux testing sandbox (`sandbox/lima/npm-reflink.yaml`, `scripts/sandbox.sh`), the `hyperfine` benchmark harness (`scripts/bench.sh`), and the latest results across macOS APFS and Linux Btrfs, XFS (`reflink=1`), and ext4.
+This document describes the Lima Linux testing sandbox (`sandbox/lima/npm-reflink.yaml`, `scripts/sandbox.sh`), the `hyperfine` benchmark harness (`scripts/bench.sh`), and where the results go.
 
-## Lima Linux Sandbox
+## Lima Linux sandbox
 
 `sandbox/lima/npm-reflink.yaml` defines an Ubuntu 24.04 (`aarch64`, `vmType: vz`) Lima VM for testing `npm-reflink` on Linux filesystems from an Apple Silicon Mac.
 
-### Layout and Disk Lifecycle
+### Layout and disk lifecycle
 
 - **Repository mount:** The host repository is mounted read-only at `/workspace` over `virtiofs`. Cargo compiles into a VM-local `CARGO_TARGET_DIR` (`$HOME/.cache/npm-reflink-target`) so Linux build artifacts never touch the macOS worktree. The instance keeps the mount of the checkout that created it, so `sandbox.sh` refuses to reuse it from another clone or git worktree; run `scripts/sandbox.sh down` first.
 - **Extra filesystem disks:** `scripts/sandbox.sh up` creates three 8 GiB sparse raw Lima disks (`limactl disk create --size 8GiB --format raw`) named `npm-reflink-dev-btrfs`, `npm-reflink-dev-xfs`, and `npm-reflink-dev-ext4`. On first boot the guest formats them as `btrfs`, `xfs` (`-m reflink=1`), and `ext4`, mounts them at `/mnt/btrfs`, `/mnt/xfs`, and `/mnt/ext4`, and records them in `/etc/fstab` by filesystem label (`reflink-btr`, `reflink-xfs`, `reflink-ext`).
@@ -36,7 +36,7 @@ scripts/sandbox.sh shell -- rustc --version
 scripts/sandbox.sh down
 ```
 
-## Benchmark Harness (`scripts/bench.sh`)
+## Benchmark harness (`scripts/bench.sh`)
 
 `scripts/bench.sh` runs `hyperfine` benchmarks on real repositories. `typescript` and `gutenberg` are pinned to the same commits as the vendored lockfile fixtures in `crates/npm-reflink-core/tests/fixtures/README.md`:
 
@@ -89,84 +89,18 @@ scripts/bench.sh --clean
 scripts/bench.sh --lima --clean
 ```
 
-## Results
+## Recording a run
 
-Measured on **2026-11-29** with `scripts/bench.sh --quick` (cold: 1 run, warm-worktree: 2 runs, repeat: 2 runs, warmup: 0), `--ignore-scripts`. `npm-reflink` is a release build of this repository at `issue-14-release` (`887f58e` plus the harness changes), reporting version `0.0.0`.
+Results live in [`benchmarks/`](../benchmarks/), one set of files per run, named after the date and local time the run finished:
 
-- **macOS host (`APFS`):** Apple M5 (10 cores, 24 GiB RAM), macOS 27.0.1, `node` v26.13.1, `npm` 11.20.0, `pnpm` 12.23.0, `bun` 1.4.5, `hyperfine` 2.0.0. Runtime: 4m 58s for `typescript`, 10m 14s for `vscode`.
-- **Lima VM (`btrfs`, `xfs`, `ext4`):** Ubuntu 24.04.5 LTS (`aarch64`, Linux 6.8.0-147-generic), 4 vCPU, 6 GiB RAM, `vz`, 3 × 8 GiB sparse raw disks, `node` v24.22.3, `npm` 11.19.1, `pnpm` 12.23.0, `bun` 1.4.5, `hyperfine` 1.18.0. Runtime: 5m 26s for `typescript` across all three mounts. `vscode` was not run in the VM: the host scratch directory reached 9.6 GiB with both repos, most of it `vscode`, which does not fit one 8 GiB sandbox disk.
+- `benchmark_<YYYY-MM-DD>_<HHMM>.md`: machines, versions, notes, and the full tables.
+- `benchmark_<YYYY-MM-DD>_<HHMM>.json`: the `warm-worktree` means and `df` deltas for `npm ci`, npm-reflink, `pnpm`, and `bun` on each filesystem.
+- `benchmark_<YYYY-MM-DD>_<HHMM>.svg`: the chart, generated from the JSON.
 
-> **Notes:**
-> - `npm-reflink` took the Fast-Path Install for `typescript` on every filesystem. For `vscode` it fell back to npm (`legacy-peer-deps=true`), and the Extract Hook served all 1,372 extracted packages from the Package Store (`hits=1372 misses=0`).
-> - `cold` is one run that includes network fetches, so treat differences there as noise. In `cold`, `npm-reflink` also ingests every package into the store.
-> - In `repeat`, `npm ci` deletes and rebuilds `node_modules`, and so does the Fast-Path Install, which is why `npm-reflink` sits between `npm ci` and `npm install` there.
-> - With `FICLONE` per file, a worktree allocated 19.1 MiB on Btrfs and 4.0 MiB on XFS.
-> - On ext4, the warm-worktree install finished in 31 ms: the hook completes the install before npm loads Arborist. A manual check in the VM installed 8,763 files, the `.bin` links and the Hidden Lockfile in 60 ms wall time; `node -e 0` took 10 ms there.
-> - `WordPress/gutenberg` was not included in this pass; run `scripts/bench.sh --repo gutenberg --quick` to measure it.
-> - `bun` repeat installs on Linux finished in `< 5 ms`, where `hyperfine` warns that shell startup overhead limits sub-5ms precision.
+To add a run:
 
-### Wall-Clock Install Time (`microsoft/TypeScript` @ `050880ce59e3`)
+1. Copy the latest `.md` and `.json`, rename them for the new run, and fill in the new numbers.
+2. Run `node scripts/bench-chart.mjs benchmarks/benchmark_<YYYY-MM-DD>_<HHMM>.json` to write the `.svg`.
+3. Point the image and the link in the README's Benchmarks section at the new files.
 
-All values are `hyperfine` means in seconds (`± σ` shown for multi-run scenarios; cold is 1 run).
-
-| Filesystem | Scenario | `npm ci` | `npm install` | `pnpm --frozen-lockfile` | `bun install` | `npm-reflink` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| macOS APFS | `cold` | 2.998 s | 2.702 s | 3.790 s | 5.932 s | **3.177 s** |
-| macOS APFS | `warm-worktree` | 0.901 ± 0.069 s | 0.819 ± 0.008 s | 0.331 ± 0.019 s | 0.236 ± 0.014 s | **0.306 ± 0.003 s** |
-| macOS APFS | `repeat` | 1.195 ± 0.038 s | 0.209 ± 0.024 s | 0.137 ± 0.004 s | 0.121 ± 0.028 s | **0.733 ± 0.035 s** |
-| Linux Btrfs (Lima) | `cold` | 4.167 s | 3.897 s | 5.710 s | 3.637 s | **3.890 s** |
-| Linux Btrfs (Lima) | `warm-worktree` | 0.988 ± 0.012 s | 0.961 ± 0.018 s | 0.204 ± 0.006 s | 0.073 ± 0.012 s | **0.131 ± 0.002 s** |
-| Linux Btrfs (Lima) | `repeat` | 1.184 ± 0.121 s | 0.164 ± 0.000 s | 0.012 ± 0.000 s | 0.003 ± 0.000 s | **0.186 ± 0.001 s** |
-| Linux XFS `reflink=1` (Lima) | `cold` | 4.206 s | 3.763 s | 3.290 s | 3.945 s | **3.927 s** |
-| Linux XFS `reflink=1` (Lima) | `warm-worktree` | 1.079 ± 0.023 s | 1.049 ± 0.010 s | 0.079 ± 0.008 s | 0.032 ± 0.023 s | **0.101 ± 0.021 s** |
-| Linux XFS `reflink=1` (Lima) | `repeat` | 1.156 ± 0.014 s | 0.167 ± 0.010 s | 0.018 ± 0.003 s | 0.004 ± 0.001 s | **0.155 ± 0.008 s** |
-| Linux ext4 (Lima) | `cold` | 5.046 s | 5.290 s | 8.891 s | 14.709 s | **12.138 s** |
-| Linux ext4 (Lima) | `warm-worktree` | 1.062 ± 0.008 s | 1.048 ± 0.003 s | 0.080 ± 0.001 s | 0.018 ± 0.001 s | **0.031 ± 0.000 s** |
-| Linux ext4 (Lima) | `repeat` | 1.117 ± 0.019 s | 0.162 ± 0.000 s | 0.012 ± 0.000 s | 0.004 ± 0.001 s | **0.065 ± 0.001 s** |
-
-### Wall-Clock Install Time (`microsoft/vscode` @ `661626d0e72f`, macOS APFS)
-
-| Filesystem | Scenario | `npm ci` | `npm install` | `pnpm --frozen-lockfile` | `bun install` | `npm-reflink` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| macOS APFS | `cold` | 53.543 s | 46.455 s | 51.455 s | 45.297 s | **55.811 s** |
-| macOS APFS | `warm-worktree` | 5.208 ± 0.026 s | 5.068 ± 0.135 s | 0.882 ± 0.109 s | 0.523 ± 0.001 s | **1.894 ± 0.043 s** |
-| macOS APFS | `repeat` | 6.717 ± 0.060 s | 0.416 ± 0.004 s | 0.086 ± 0.001 s | 0.143 ± 0.080 s | **3.150 ± 0.017 s** |
-
-### Disk Usage per Worktree
-
-Measured on a fresh worktree install with a pre-warmed cache or store on the same filesystem.
-
-`microsoft/TypeScript` @ `050880ce59e3`:
-
-| Filesystem | Tool | `node_modules` `du` (MiB) | Actual `df` delta (MiB) |
-| --- | --- | ---: | ---: |
-| macOS APFS | `npm ci` | 152.7 | 157.8 |
-| macOS APFS | `npm install` | 152.7 | 157.8 |
-| macOS APFS | `pnpm` | 152.6 | 5.1 |
-| macOS APFS | `bun` | 152.0 | 3.3 |
-| macOS APFS | **`npm-reflink`** | 152.7 | **3.5** |
-| Linux Btrfs (Lima) | `npm ci` | 179.7 | 179.2 |
-| Linux Btrfs (Lima) | `npm install` | 179.7 | 178.8 |
-| Linux Btrfs (Lima) | `pnpm` | 153.8 | 6.3 |
-| Linux Btrfs (Lima) | `bun` | 178.6 | 3.8 |
-| Linux Btrfs (Lima) | **`npm-reflink`** | 179.7 | **19.1** |
-| Linux XFS `reflink=1` (Lima) | `npm ci` | 180.1 | 183.7 |
-| Linux XFS `reflink=1` (Lima) | `npm install` | 180.1 | 183.7 |
-| Linux XFS `reflink=1` (Lima) | `pnpm` | 151.4 | 2.4 |
-| Linux XFS `reflink=1` (Lima) | `bun` | 179.0 | 1.0 |
-| Linux XFS `reflink=1` (Lima) | **`npm-reflink`** | 180.1 | **4.0** |
-| Linux ext4 (Lima) | `npm ci` | 184.6 | 184.6 |
-| Linux ext4 (Lima) | `npm install` | 184.6 | 184.6 |
-| Linux ext4 (Lima) | `pnpm` | 159.6 | 9.7 |
-| Linux ext4 (Lima) | `bun` | 183.4 | 5.0 |
-| Linux ext4 (Lima) | **`npm-reflink`** | 183.6 | **5.3** |
-
-`microsoft/vscode` @ `661626d0e72f`:
-
-| Filesystem | Tool | `node_modules` `du` (MiB) | Actual `df` delta (MiB) |
-| --- | --- | ---: | ---: |
-| macOS APFS | `npm ci` | 1627.0 | 1646.9 |
-| macOS APFS | `npm install` | 1627.3 | 1648.0 |
-| macOS APFS | `pnpm` | 1679.7 | 19.8 |
-| macOS APFS | `bun` | 1652.8 | 13.3 |
-| macOS APFS | **`npm-reflink`** | 1610.0 | **14.3** |
+Keep old runs. They show how the numbers moved between releases.

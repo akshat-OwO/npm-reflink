@@ -1,0 +1,19 @@
+{
+  "title": "Installing into a fresh git worktree of microsoft/TypeScript",
+  "subtitle": "395 packages, warm cache or store, scripts/bench.sh --quick on 2026-11-29. Lower is better.",
+  "footnote": "hyperfine means of 2 runs. Disk is the df block delta for one new worktree. Linux runs are in a Lima VM on an Apple M5.",
+  "filesystems": [
+    { "name": "macOS APFS",
+      "time": { "npm-reflink": 0.306, "npm": 0.901, "pnpm": 0.331, "bun": 0.236 },
+      "disk": { "npm-reflink": 3.5, "npm": 157.8, "pnpm": 5.1, "bun": 3.3 } },
+    { "name": "Linux Btrfs",
+      "time": { "npm-reflink": 0.131, "npm": 0.988, "pnpm": 0.204, "bun": 0.073 },
+      "disk": { "npm-reflink": 19.1, "npm": 179.2, "pnpm": 6.3, "bun": 3.8 } },
+    { "name": "Linux XFS (reflink=1)",
+      "time": { "npm-reflink": 0.101, "npm": 1.079, "pnpm": 0.079, "bun": 0.032 },
+      "disk": { "npm-reflink": 4.0, "npm": 183.7, "pnpm": 2.4, "bun": 1.0 } },
+    { "name": "Linux ext4",
+      "time": { "npm-reflink": 0.031, "npm": 1.062, "pnpm": 0.080, "bun": 0.018 },
+      "disk": { "npm-reflink": 5.3, "npm": 184.6, "pnpm": 9.7, "bun": 5.0 } }
+  ]
+}
