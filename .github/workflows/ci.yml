@@ -246,10 +246,12 @@ jobs:
           scripts/release/stamp-version.sh "$version"
           cargo build --release --locked -p npm-reflink-cli
           scripts/release/archive.sh "$target" target/release/npm-reflink "$RUNNER_TEMP/archives"
-          tarball="$(scripts/release/assemble-npm.sh --version "$version" \
-            --archives "$RUNNER_TEMP/archives" --out "$RUNNER_TEMP/npm-dist" --targets "$target" | tail -n 1)"
-          scripts/release/verify-package.sh --tarball "$tarball" --version "$version" \
-            --archives "$RUNNER_TEMP/archives"
+          scripts/release/assemble-npm.sh --version "$version" \
+            --archives "$RUNNER_TEMP/archives" --out "$RUNNER_TEMP/npm-dist" --targets "$target"
+          # Relative paths, as release.yml passes them.
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/scripts/release/verify-package.sh" \
+            --tarball "npm-dist/npm-reflink-${version}.tgz" --version "$version" --archives archives
 
   ci-ok:
     name: ci-ok

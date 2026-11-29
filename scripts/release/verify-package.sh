@@ -37,7 +37,12 @@ while [ "$#" -gt 0 ]; do
 done
 [ -f "$tarball" ] || die "missing --tarball"
 [ -n "$version" ] || die "missing --version"
+# Resolve caller-relative paths before changing into the work directory.
 tarball="$(cd "$(dirname "$tarball")" && pwd)/$(basename "$tarball")"
+if [ -n "$archives" ]; then
+  [ -d "$archives" ] || die "--archives is not a directory: $archives"
+  archives="$(cd "$archives" && pwd)"
+fi
 
 if [ -z "$work" ]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/npm-reflink-verify-package.XXXXXX")"
@@ -97,7 +102,6 @@ grep -Fq "npm-reflink ${version} (" <<<"$doctor" || die "doctor does not report 
 grep -Fq ", hook ${version}" <<<"$doctor" || die "doctor does not report hook ${version}"
 
 if [ -n "$archives" ]; then
-  archives="$(cd "$archives" && pwd)"
   step "install.sh from file://${archives}"
   install_dir="${work}/install-sh-bin"
   NPM_REFLINK_DOWNLOAD_URL="file://${archives}" NPM_REFLINK_INSTALL_DIR="$install_dir" \
