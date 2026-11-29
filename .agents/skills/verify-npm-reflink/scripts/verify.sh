@@ -458,9 +458,10 @@ cmd_lima_up() {
   local up_log up_status=0 created=0
   up_log="$(mktemp "${TMPDIR:-/tmp}/npm-reflink-verify-lima-up.XXXXXX")"
   "${REPO_ROOT}/scripts/sandbox.sh" up 2>&1 | tee "$up_log" || up_status=$?
-  # sandbox.sh prints this line only on its create branch, so it proves this run created the VM,
-  # even when a later step (such as the guest readiness check) fails. A reused VM never gets it.
-  if grep -Fq "Creating and starting Lima instance '${LIMA_INSTANCE}'" "$up_log"; then
+  # sandbox.sh prints this line only after its own `limactl create` succeeds, so it proves this run
+  # created the VM, even when startup or the guest readiness check fails afterwards. A reused VM, or
+  # a create rejected because another process took the name first, never gets it.
+  if grep -Fq "Created Lima instance '${LIMA_INSTANCE}'." "$up_log"; then
     created=1
   fi
   rm -f "$up_log"

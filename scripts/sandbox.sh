@@ -122,11 +122,14 @@ cmd_up() {
       limactl start --yes "$INSTANCE_NAME"
     fi
   else
-    echo "Creating and starting Lima instance '${INSTANCE_NAME}'..."
-    limactl start --yes \
+    echo "Creating Lima instance '${INSTANCE_NAME}'..."
+    limactl create --yes \
       --name="$INSTANCE_NAME" \
       --param "repoDir=${REPO_ROOT}" \
       "$TEMPLATE_PATH"
+    # verify.sh claims the VM on this line; print it only once create succeeded.
+    echo "Created Lima instance '${INSTANCE_NAME}'."
+    limactl start --yes "$INSTANCE_NAME"
   fi
 
   echo ""
