@@ -417,8 +417,8 @@ marker_get() {
   sed -n "s/^$1=//p" "$LIMA_MARKER"
 }
 
-# Stops a failed lima-up. The instance is recorded only after `sandbox.sh up` succeeds: after a
-# failure this run cannot prove the VM under that name is its own, so lima-down leaves it.
+# Stops a failed lima-up. The marker keeps whatever this run proved it created (disks, and the VM
+# once `limactl create` reported it), so lima-down removes exactly those and leaves anything else.
 lima_up_failed() {
   die "$1; run 'lima-down' to remove what this lima-up created"
 }
@@ -473,6 +473,8 @@ cmd_lima_up() {
   [ "$up_status" = 0 ] || lima_up_failed "sandbox.sh up failed"
   grep -q '^instance=' "$LIMA_MARKER" \
     || lima_up_failed "sandbox.sh up did not create ${LIMA_INSTANCE} (it reused one or could not identify it)"
+  [ "$(lima_identity)" = "$(marker_get instance)" ] \
+    || lima_up_failed "${LIMA_INSTANCE} was replaced by another process during startup; lima-down keeps the replacement"
   sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
