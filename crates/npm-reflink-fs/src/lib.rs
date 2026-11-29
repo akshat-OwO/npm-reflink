@@ -616,10 +616,46 @@ impl Materializer {
             return Ok(None);
         }
 
-        match sys::macos::clone_path(src, dst) {
+        // Under a mask that withholds group or other access, the clone must never be reachable
+        // with the Store Entry's world-readable modes. Clone it inside an owner-only (`0o700`)
+        // directory next to `dst`, finalize it there, then move it into place.
+        let private = if masks.contents.hides_from_group_or_other() {
+            let parent = existing_parent(dst)?;
+            let dir = tempfile::Builder::new()
+                .prefix(".npm-reflink-clone-")
+                .tempdir_in(parent)
+                .map_err(|source| FsError::Io {
+                    operation: "create_dir",
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            Some(dir)
+        } else {
+            None
+        };
+        let clone_dst = private
+            .as_ref()
+            .map_or_else(|| dst.to_path_buf(), |dir| dir.path().join("package"));
+
+        match sys::macos::clone_path(src, &clone_dst) {
             Ok(()) => {
-                let mut guard = CleanupGuard::new(dst.to_path_buf());
-                validate::finalize_cloned_tree(dst, masks.root, masks.contents)?;
+                let mut guard = CleanupGuard::new(clone_dst.clone());
+                validate::finalize_cloned_tree(&clone_dst, masks.root, masks.contents)?;
+                if private.is_some() {
+                    sys::macos::rename_noreplace(&clone_dst, dst).map_err(|source| {
+                        if source.kind() == io::ErrorKind::AlreadyExists {
+                            FsError::DestinationExists {
+                                path: dst.to_path_buf(),
+                            }
+                        } else {
+                            FsError::Io {
+                                operation: "rename",
+                                path: dst.to_path_buf(),
+                                source,
+                            }
+                        }
+                    })?;
+                }
                 guard.disarm();
                 self.record_clone_supported(pair, Backend::Clonefile);
                 Ok(Some(Backend::Clonefile))
@@ -2191,6 +2227,50 @@ mod tests {
             mat.materialize(&clean, &clean_dst, Mode::Mutable).unwrap(),
             Backend::Reflink
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn hiding_mask_clones_privately_then_moves_into_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = ForceCleanDir::new();
+        let store_root = sandbox.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let (_store, entry) = ingest_sample_entry(&store_root, "private-pkg", 0x33);
+        let parent = sandbox.path().join("node_modules");
+        fs::create_dir_all(&parent).unwrap();
+        let dst = parent.join("private-pkg");
+
+        let mat = Materializer::with_umask(Umask::new(0o002));
+        let backend = mat
+            .materialize_with_npm_umask(entry.path(), &dst, Mode::Shared, Umask::new(0o044))
+            .unwrap();
+        assert_eq!(backend, Backend::Clonefile);
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&dst),
+            0o775,
+            "package root gets only the process umask"
+        );
+        assert_eq!(mode(&dst.join("package.json")), 0o620);
+        assert_eq!(mode(&dst.join("lib")), 0o731);
+        let names: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            ["private-pkg"],
+            "the private clone directory is gone"
+        );
+
+        // An existing destination still fails without touching it.
+        let err = mat
+            .materialize_with_npm_umask(entry.path(), &dst, Mode::Shared, Umask::new(0o044))
+            .unwrap_err();
+        assert!(matches!(err, FsError::DestinationExists { .. }), "{err:?}");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     }
 
     #[test]
