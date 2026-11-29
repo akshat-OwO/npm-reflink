@@ -4012,15 +4012,18 @@ fn is_non_registry_spec(spec: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedHttpUrl<'a> {
-    scheme: &'a str,
+struct ParsedHttpUrl {
+    scheme: String,
     host: String,
     port: u16,
-    path: &'a str,
+    path: String,
 }
 
-impl<'a> ParsedHttpUrl<'a> {
-    fn parse(input: &'a str) -> Option<Self> {
+impl ParsedHttpUrl {
+    fn parse(input: &str) -> Option<Self> {
+        if input.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
         let (scheme, default_port, rest) = if let Some(r) = input.strip_prefix("https://") {
             ("https", 443, r)
         } else {
@@ -4032,7 +4035,8 @@ impl<'a> ParsedHttpUrl<'a> {
         let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
         let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
 
-        let (authority, path) = match before_query.find('/') {
+        // In WHATWG special-scheme URLs (`http:` / `https:`), both `/` and `\` start the path.
+        let (authority, raw_path) = match before_query.find(['/', '\\']) {
             Some(idx) => (&before_query[..idx], &before_query[idx..]),
             None => (before_query, "/"),
         };
@@ -4067,14 +4071,24 @@ impl<'a> ParsedHttpUrl<'a> {
             (hostport.to_ascii_lowercase(), default_port)
         };
 
+        // Defer to npm on non-ASCII or percent-encoded hosts rather than diverging from WHATWG
+        // IDNA / punycode host normalization.
+        if !host.is_ascii() || host.contains('%') {
+            return None;
+        }
+
         Some(Self {
-            scheme,
+            scheme: scheme.to_owned(),
             host,
             port,
-            path,
+            path: normalize_url_path(raw_path),
         })
     }
 
+    /// Checks whether this normalized URL falls under `registry`'s origin and slash-terminated
+    /// base path, mirroring `workspaces/arborist/lib/arborist/reify.js#L981-L983`:
+    /// `const registryPath = registry.pathname.replace(/\/?$/, '/')`
+    /// `resolvedURL.origin === registry.origin && (registryPath === '/' || resolvedURL.pathname.startsWith(registryPath))`.
     fn matches_registry(&self, registry: &Self) -> bool {
         if self.scheme != registry.scheme
             || self.host != registry.host
@@ -4082,40 +4096,56 @@ impl<'a> ParsedHttpUrl<'a> {
         {
             return false;
         }
-        let reg_path = registry.path.trim_end_matches('/');
-        if reg_path.is_empty() {
+        if registry.path == "/" {
             return self.path.starts_with('/');
         }
-        has_path_prefix(self.path, reg_path)
-    }
-
-    fn to_owned_url(&self) -> OwnedHttpUrl {
-        OwnedHttpUrl {
-            scheme: self.scheme.to_owned(),
-            host: self.host.clone(),
-            port: self.port,
-            path: self.path.to_owned(),
+        if registry.path.ends_with('/') {
+            self.path.starts_with(registry.path.as_str())
+        } else {
+            self.path
+                .strip_prefix(registry.path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OwnedHttpUrl {
-    scheme: String,
-    host: String,
-    port: u16,
-    path: String,
+fn is_single_dot_segment(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
 }
 
-impl OwnedHttpUrl {
-    fn matches_registry(&self, registry: &ParsedHttpUrl<'_>) -> bool {
-        ParsedHttpUrl {
-            scheme: &self.scheme,
-            host: self.host.clone(),
-            port: self.port,
-            path: &self.path,
+fn is_double_dot_segment(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+/// Normalizes an HTTP(S) URL pathname according to WHATWG special-scheme URL rules:
+/// treats `\` as `/`, resolves `.` / `..` (including `%2e` encodings), preserves repeated slashes,
+/// and keeps a trailing `/` when the final segment is a dot segment.
+fn normalize_url_path(raw: &str) -> String {
+    let trimmed = raw.strip_prefix(['/', '\\']).unwrap_or(raw);
+    let mut segments: Vec<&str> = Vec::new();
+    let mut iter = trimmed.split(['/', '\\']).peekable();
+    while let Some(seg) = iter.next() {
+        let is_last = iter.peek().is_none();
+        if is_double_dot_segment(seg) {
+            segments.pop();
+            if is_last {
+                segments.push("");
+            }
+        } else if is_single_dot_segment(seg) {
+            if is_last {
+                segments.push("");
+            }
+        } else {
+            segments.push(seg);
         }
-        .matches_registry(registry)
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
     }
 }
 
@@ -4126,57 +4156,54 @@ fn has_path_prefix(pathname: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Applies npm's `replace-registry-host` rewrite to `resolved_url`, mirroring
-/// `workspaces/arborist/lib/arborist/index.js#L128-L130` and
-/// `workspaces/arborist/lib/arborist/reify.js#L996-L1034` (`#registryResolved`).
+/// Applies npm's `replace-registry-host` rewrite to `resolved_url` and normalizes the resulting
+/// pathname, mirroring `workspaces/arborist/lib/arborist/index.js#L128-L130` and
+/// `workspaces/arborist/lib/arborist/reify.js#L978, L996-L1034` (`#registryResolved`).
 fn apply_replace_registry_host(
-    resolved_url: &ParsedHttpUrl<'_>,
+    resolved_url: &ParsedHttpUrl,
     registry: &str,
     replace_registry_host: &str,
-) -> OwnedHttpUrl {
+) -> ParsedHttpUrl {
     let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
         "registry.npmjs.org"
     } else {
         replace_registry_host
     };
     if rrh == "never" {
-        return resolved_url.to_owned_url();
+        return resolved_url.clone();
     }
 
     let Some(reg) = ParsedHttpUrl::parse(registry) else {
-        return resolved_url.to_owned_url();
+        return resolved_url.clone();
     };
 
     let match_url = ParsedHttpUrl::parse(rrh);
     let match_host = match_url.as_ref().map_or(rrh, |u| u.host.as_str());
     let match_path = match_url
         .as_ref()
-        .map(|u| u.path.trim_end_matches('/'))
+        .map(|u| u.path.strip_suffix('/').unwrap_or(u.path.as_str()))
         .filter(|p| !p.is_empty());
 
     let host_matches = rrh == "always" || resolved_url.host.eq_ignore_ascii_case(match_host);
-    let path_matches = match_path.is_none_or(|mp| has_path_prefix(resolved_url.path, mp));
+    let path_matches = match_path.is_none_or(|mp| has_path_prefix(&resolved_url.path, mp));
     if !host_matches || !path_matches {
-        return resolved_url.to_owned_url();
+        return resolved_url.clone();
     }
 
-    let reg_path = reg.path.trim_end_matches('/');
-    let mut new_path = if let Some(mp) = match_path {
+    let reg_path = reg.path.strip_suffix('/').unwrap_or(reg.path.as_str());
+    let raw_new_path = if let Some(mp) = match_path {
         format!("{reg_path}{}", &resolved_url.path[mp.len()..])
-    } else if !reg_path.is_empty() && !has_path_prefix(resolved_url.path, reg_path) {
+    } else if !reg_path.is_empty() && !has_path_prefix(&resolved_url.path, reg_path) {
         format!("{reg_path}{}", resolved_url.path)
     } else {
-        resolved_url.path.to_owned()
+        resolved_url.path.clone()
     };
-    if new_path.is_empty() {
-        new_path.push('/');
-    }
 
-    OwnedHttpUrl {
-        scheme: reg.scheme.to_owned(),
+    ParsedHttpUrl {
+        scheme: reg.scheme,
         host: reg.host,
         port: reg.port,
-        path: new_path,
+        path: normalize_url_path(&raw_new_path),
     }
 }
 
@@ -4368,5 +4395,45 @@ mod tests {
             ..LockfilePackage::default()
         };
         assert!(check_platform_entry(&any_pkg, "win32", "ia32", None));
+    }
+
+    #[test]
+    fn parsed_http_url_normalizes_paths_and_requires_slash_terminated_registry_prefix() {
+        let reg_sub = ParsedHttpUrl::parse("https://registry.npmjs.org/npm/").unwrap();
+        let escaped =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/../semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!escaped.matches_registry(&reg_sub));
+
+        let pct_escaped =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/%2e%2e/semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(pct_escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!pct_escaped.matches_registry(&reg_sub));
+
+        let backslash_escaped =
+            ParsedHttpUrl::parse(r"https://registry.npmjs.org/npm\..\semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert_eq!(backslash_escaped.path, "/semver/-/semver-7.6.3.tgz");
+        assert!(!backslash_escaped.matches_registry(&reg_sub));
+
+        // Registry path equal to the tarball path (with or without trailing slash) must not match
+        // a pin without the trailing slash, matching `reify.js#L981-L983`.
+        let reg_exact =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz/").unwrap();
+        let pin =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz").unwrap();
+        assert!(!pin.matches_registry(&reg_exact));
+
+        let reg_no_slash =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/semver/-/semver-7.6.3.tgz").unwrap();
+        assert!(!pin.matches_registry(&reg_no_slash));
+
+        // Valid subpath under the registry base still matches.
+        let valid_sub =
+            ParsedHttpUrl::parse("https://registry.npmjs.org/npm/semver/-/semver-7.6.3.tgz")
+                .unwrap();
+        assert!(valid_sub.matches_registry(&reg_sub));
     }
 }

@@ -2844,91 +2844,117 @@ fn real_npm_parity_manifest_extensions() {
 
 #[test]
 fn real_npm_parity_allow_remote_with_replace_registry_host_never() {
-    let tmp = TempDir::new().unwrap();
-    fs::write(
-        tmp.path().join("package.json"),
-        r#"{ "name": "allow-remote-parity", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } }"#,
-    )
-    .unwrap();
-    fs::write(
-        tmp.path().join("package-lock.json"),
-        r#"{
-            "name": "allow-remote-parity",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": { "name": "allow-remote-parity", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
-                "node_modules/foo": {
-                    "version": "1.0.0",
-                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
-                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-                }
-            }
-        }"#,
-    )
-    .unwrap();
-    fs::write(
-        tmp.path().join(".npmrc"),
-        "registry = https://mirror.example.com/\nreplace-registry-host = never\nallow-remote = none\n",
-    )
-    .unwrap();
-
     let host = Platform::detect_best_effort();
-    let decision = evaluate_dir(
-        tmp.path(),
-        &["ci".to_owned()],
-        host,
-        &empty_env(),
-        None,
-        Some(&no_npm_runtime()),
-    );
-    assert!(
-        matches!(
-            decision,
-            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
-                ref key,
-                ref value,
-                ..
-            }) if key == "allow-remote" && value == "none"
-        ),
-        "expected Fast-Path to defer to npm when replace-registry-host=never breaks allow-remote exemption, got: {decision:?}"
-    );
-
-    if !npm_available() {
-        return;
-    }
-    let Some(version) = npm_version_on_path() else {
-        return;
+    let enforces_allow_remote = if npm_available() {
+        npm_version_on_path().is_some_and(|version| {
+            let mut parts = version.split('.');
+            let major = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let minor = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let ok = major > 11 || (major == 11 && minor >= 19);
+            if !ok {
+                eprintln!(
+                    "npm {version} predates allow-remote enforcement; skipping real npm check"
+                );
+            }
+            ok
+        })
+    } else {
+        false
     };
-    let mut parts = version.split('.');
-    let major = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let minor = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let enforces_allow_remote = major > 11 || (major == 11 && minor >= 19);
-    if !enforces_allow_remote {
-        eprintln!("npm {version} predates allow-remote enforcement; skipping real npm check");
-        return;
-    }
 
-    let out = run_real_npm(
-        tmp.path(),
-        &[
-            "ci",
-            "--offline",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && stderr.contains("EALLOWREMOTE"),
-        "npm {version}: expected EALLOWREMOTE for canonical public pin with custom registry and replace-registry-host=never, got: {stderr}"
-    );
+    let cases = [
+        (
+            "custom registry with canonical public pin",
+            "https://mirror.example.com/",
+            "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+        ),
+        (
+            "registry equal to tarball URL with trailing slash",
+            "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz/",
+            "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+        ),
+        (
+            "dot-segment traversal escaping non-root registry path",
+            "https://registry.npmjs.org/npm/",
+            "https://registry.npmjs.org/npm/../foo/-/foo-1.0.0.tgz",
+        ),
+    ];
+
+    for (label, registry, resolved) in cases {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{ "name": "allow-remote-parity", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } }"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("package-lock.json"),
+            format!(
+                r#"{{
+                    "name": "allow-remote-parity",
+                    "version": "1.0.0",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": {{
+                        "": {{ "name": "allow-remote-parity", "version": "1.0.0", "dependencies": {{ "foo": "1.0.0" }} }},
+                        "node_modules/foo": {{
+                            "version": "1.0.0",
+                            "resolved": "{resolved}",
+                            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        }}
+                    }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".npmrc"),
+            format!("registry = {registry}\nreplace-registry-host = never\nallow-remote = none\n"),
+        )
+        .unwrap();
+
+        let decision = evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            host.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        );
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                    ref key,
+                    ref value,
+                    ..
+                }) if key == "allow-remote" && value == "none"
+            ),
+            "{label}: expected Fast-Path to defer to npm under allow-remote=none, got: {decision:?}"
+        );
+
+        if enforces_allow_remote {
+            let out = run_real_npm(
+                tmp.path(),
+                &[
+                    "ci",
+                    "--offline",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains("EALLOWREMOTE"),
+                "{label}: expected real npm ci to fail with EALLOWREMOTE, got: {stderr}"
+            );
+        }
+    }
 }
