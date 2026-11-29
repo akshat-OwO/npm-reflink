@@ -2086,12 +2086,6 @@ fn manifest_extension_state_falls_back_by_npm_version() {
             "`extension-file` is set to `tools/ext.cjs` in project config",
         ),
         (
-            "null extension-file in project config",
-            |dir| fs::write(dir.join(".npmrc"), "extension-file=null\n").unwrap(),
-            false,
-            "`extension-file` is set to `null` in project config",
-        ),
-        (
             "lockfile root packageExtensionsHash",
             |dir| {
                 set_lock_entry_field(
@@ -2226,6 +2220,20 @@ fn manifest_extension_state_falls_back_by_npm_version() {
             "{runtime_name}, user extension-file: {decision:?}"
         );
 
+        // `extension-file=null` unsets it (npm only acts on a non-null value), and a project-level
+        // `null` masks a user-level path.
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+        fs::write(tmp.path().join(".npmrc"), "extension-file=null\n").unwrap();
+        assert!(
+            evaluate(tmp.path(), runtime, &empty_env()).is_eligible(),
+            "{runtime_name}, null project extension-file"
+        );
+        assert!(
+            evaluate(tmp.path(), runtime, &user_env).is_eligible(),
+            "{runtime_name}, null project extension-file over a user path"
+        );
+
         // `--extension-file` and `--ignore-extension` are unsupported flags on every version.
         for flag in ["--extension-file=ext.mjs", "--ignore-extension"] {
             let decision = evaluate_dir(
@@ -2288,6 +2296,56 @@ fn dangling_npm_extension_symlink_falls_back_on_npm_12() {
     );
     let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
     assert!(detail.contains("`.npm-extension.mjs` is present at the project root"));
+}
+
+/// npm 10 and 11 read a root `npm-shrinkwrap.json` before `package-lock.json`; npm 12 ignores it
+/// and reads `package-lock.json`. With npm's version unknown, a shrinkwrap falls back.
+#[test]
+fn root_shrinkwrap_is_read_only_before_npm_12() {
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
+    let lock_path = tmp.path().join("package-lock.json");
+    fs::copy(&lock_path, tmp.path().join("npm-shrinkwrap.json")).unwrap();
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock["lockfileVersion"] = serde_json::json!(4);
+    fs::write(&lock_path, lock.to_string()).unwrap();
+
+    let evaluate = |runtime: &NpmRuntime| {
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(runtime),
+        )
+    };
+    for version in ["10.9.11", "11.21.3"] {
+        let (_install, runtime) = npm_runtime_with_version(version);
+        let decision = evaluate(&runtime);
+        assert!(decision.is_eligible(), "npm {version}: {decision:?}");
+    }
+    for version in ["12.2.3", "13.0.0-pre.0"] {
+        let (_install, runtime) = npm_runtime_with_version(version);
+        let decision = evaluate(&runtime);
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedLockfileVersion { .. })
+            ),
+            "npm {version}: {decision:?}"
+        );
+    }
+    let decision = evaluate(&no_npm_runtime());
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::InvalidLockfile { detail })
+                if detail.contains("`npm-shrinkwrap.json` is present")
+        ),
+        "unknown npm: {decision:?}"
+    );
 }
 
 /// Adds manifest extension state after the lockfile was generated and checks that the gate and

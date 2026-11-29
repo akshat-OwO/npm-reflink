@@ -330,8 +330,8 @@ struct ConfigLayer {
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
-    /// Raw `extension-file` value (npm 12+), recorded whatever its value, even `null`.
-    extension_file: Option<String>,
+    /// Raw `extension-file` value (npm 12+); `Some(None)` when the layer sets it to `null`.
+    extension_file: Option<Option<String>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     cache: Option<String>,
@@ -572,6 +572,7 @@ impl NpmConfig {
     }
 
     /// Returns the highest-precedence config source that sets `extension-file`, with its raw value.
+    /// `None` when no layer sets it or the winning layer sets it to `null`.
     /// The CLI flag is not covered here: `--extension-file` is an unsupported flag.
     pub(crate) fn extension_file_setting(&self) -> Option<(&'static str, &str)> {
         [
@@ -582,12 +583,8 @@ impl NpmConfig {
             (ConfigSource::Builtin, &self.builtin),
         ]
         .into_iter()
-        .find_map(|(source, layer)| {
-            layer
-                .extension_file
-                .as_deref()
-                .map(|value| (source.as_str(), value))
-        })
+        .find_map(|(source, layer)| layer.extension_file.as_ref().map(|value| (source, value)))
+        .and_then(|(source, value)| value.as_deref().map(|value| (source.as_str(), value)))
     }
 
     /// Resolves script-policy settings across all config layers (`builtin < global < user <
@@ -1251,8 +1248,8 @@ pub struct EvaluatedDir {
 
 /// Evaluates Fast-Path Install eligibility for a project directory on disk.
 ///
-/// Loads `npm-shrinkwrap.json` (preferred over `package-lock.json`, mirroring
-/// `workspaces/arborist/lib/shrinkwrap.js#L469-L473`), `package.json` and workspace manifests,
+/// Loads the lockfile npm would read (`npm-shrinkwrap.json` before `package-lock.json` on npm 10
+/// and 11, only `package-lock.json` on npm 12+), `package.json` and workspace manifests,
 /// and npm config files, then splits `raw_npm_argv` into `(command, argv)` and calls
 /// [`Eligibility::evaluate`].
 pub fn evaluate_dir(
@@ -1303,13 +1300,26 @@ pub fn evaluate_dir_with_context(
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
 
-    // Mirrors `workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`:
-    // `npm-shrinkwrap.json` takes priority over `package-lock.json` if present.
+    // npm 10 and 11 prefer `npm-shrinkwrap.json` over `package-lock.json`
+    // (`workspaces/arborist/lib/shrinkwrap.js#L407-L411, L469-L473`). npm 12 no longer loads a
+    // project-root `npm-shrinkwrap.json` at all (npm `v12.0.0` release notes). With npm's
+    // version unknown, a present shrinkwrap leaves the active lockfile unknown.
     let shrinkwrap_path = cwd.join("npm-shrinkwrap.json");
-    let lock_path = if shrinkwrap_path.is_file() {
-        shrinkwrap_path
-    } else {
+    let lock_path = if !shrinkwrap_path.is_file() {
         cwd.join("package-lock.json")
+    } else {
+        match runtime.npm_major() {
+            Some(major) if major >= 12 => cwd.join("package-lock.json"),
+            Some(_) => shrinkwrap_path,
+            None => {
+                return ineligible(IneligibleReason::InvalidLockfile {
+                    detail:
+                        "`npm-shrinkwrap.json` is present but npm's version is unknown: npm 12 \
+                             ignores it, earlier versions prefer it over `package-lock.json`"
+                            .to_owned(),
+                });
+            }
+        }
     };
 
     let lock_raw = match fs::read_to_string(&lock_path) {
@@ -2967,7 +2977,13 @@ fn apply_config_entry(
             layer.script_shell = Some(parse_nullable_string_value(&value, env));
         }
         "extension-file" => {
-            layer.extension_file = Some(ini_value_display(&value));
+            // Its type is `[null, path]` with a `null` default, and npm acts only on a non-null
+            // value (`lib/npm.js#L121-L132`), so `null` unsets it and masks lower layers.
+            layer.extension_file = Some(match &value {
+                IniValue::Null => None,
+                IniValue::String(raw) if raw.trim() == "null" => None,
+                other => Some(ini_value_display(other)),
+            });
         }
         "umask" => {
             layer.umask = Some(parse_enum_value(
