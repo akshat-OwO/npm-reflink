@@ -2978,10 +2978,11 @@ fn apply_config_entry(
         }
         "extension-file" => {
             // Its type is `[null, path]` with a `null` default, and npm acts only on a non-null
-            // value (`lib/npm.js#L121-L132`), so `null` unsets it and masks lower layers.
+            // value (`lib/npm.js#L121-L132`), so a `.npmrc` `null` unsets it and masks lower
+            // layers. An env string `null` stays a path: `parse-field.js` turns `'null'` into
+            // `null` only for non-path types.
             layer.extension_file = Some(match &value {
                 IniValue::Null => None,
-                IniValue::String(raw) if raw.trim() == "null" => None,
                 other => Some(ini_value_display(other)),
             });
         }

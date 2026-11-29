@@ -2191,19 +2191,20 @@ fn manifest_extension_state_falls_back_by_npm_version() {
         }
 
         // `extension-file` from env, user, global or builtin config makes npm 12 throw
-        // `ENPMEXTENSIONCONFIG`; npm 10 and 11 do not know the key.
-        let mut env = empty_env();
-        env.insert(
-            "npm_config_extension_file".to_owned(),
-            ".npm-extension.mjs".to_owned(),
-        );
-        let decision = evaluate(pristine.path(), runtime, &env);
-        if *reads_extensions {
-            let detail = manifest_extension_detail(&decision)
-                .unwrap_or_else(|| panic!("{runtime_name}, env extension-file: {decision:?}"));
-            assert!(detail.contains("in env config"), "{detail}");
-        } else {
-            assert!(decision.is_eligible(), "{runtime_name}: {decision:?}");
+        // `ENPMEXTENSIONCONFIG`; npm 10 and 11 do not know the key. An env `null` is the path
+        // `<cwd>/null`, since npm parses only non-path `'null'` strings to `null`.
+        for value in [".npm-extension.mjs", "null"] {
+            let mut env = empty_env();
+            env.insert("npm_config_extension_file".to_owned(), value.to_owned());
+            let decision = evaluate(pristine.path(), runtime, &env);
+            if *reads_extensions {
+                let detail = manifest_extension_detail(&decision).unwrap_or_else(|| {
+                    panic!("{runtime_name}, env extension-file={value}: {decision:?}")
+                });
+                assert!(detail.contains("in env config"), "{detail}");
+            } else {
+                assert!(decision.is_eligible(), "{runtime_name}: {decision:?}");
+            }
         }
 
         let mut user_env = empty_env();
