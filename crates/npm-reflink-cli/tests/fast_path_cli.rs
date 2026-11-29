@@ -358,7 +358,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
             & 0o777;
         assert_eq!(
             ws_bin_mode,
-            inherited_umask().file_mode(true),
+            inherited_umask().exec_mode(),
             "workspace bin must be chmod +x"
         );
     }
@@ -939,14 +939,21 @@ fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
     assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
 }
 
-/// Vanilla `npm ci` and the Fast-Path both run under umask 027, which no developer machine or CI
-/// runner defaults to, and must produce identical modes: npm applies the umask to every file and
-/// directory it writes (`0o666`/`0o777 & !umask`), so Materialization must too. Covers package
-/// files and directories, an executable file, a bin whose tarball mode is not executable, scope
-/// and nested `node_modules` directories, `.bin`, and the Hidden Lockfile.
+/// Runs vanilla `npm ci` and the Fast-Path under the process umask `process_umask`, with
+/// `npmrc_extra` appended to both projects' `.npmrc`, and asserts identical trees, including the
+/// root `node_modules` and the Hidden Lockfile modes. `check_npm` sees the vanilla
+/// `node_modules` first, so a caller can prove npm really applied the masks.
+///
+/// The fixture covers package files and directories, an executable file, a file only its owner
+/// may execute (`0o744`, not a bin), a bin whose tarball mode is not executable, scope and nested
+/// `node_modules` directories, `.bin`, and the Hidden Lockfile.
 #[cfg(unix)]
-#[test]
-fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
+#[cfg(test)]
+fn assert_fast_path_matches_npm_ci_under_umask(
+    process_umask: &str,
+    npmrc_extra: &str,
+    check_npm: impl Fn(&std::path::Path, &str),
+) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let Some(npm_ver) = npm_version() else {
@@ -954,11 +961,10 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
             !require_npm_parity(),
             "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
         );
-        eprintln!("real_npm_ci_vs_fast_path_parity_under_umask_027: skipping (`npm` not found)");
+        eprintln!("umask {process_umask} parity: skipping (`npm` not found)");
         return;
     };
     let npm_major = npm_major_version().unwrap_or(11);
-    const UMASK: &str = "027";
 
     let (tool_tgz, tool_int) = build_tgz(&[
         (
@@ -970,6 +976,8 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
         ("cli.js", b"#!/usr/bin/env node\nconsole.log('tool');\n", 0o644),
         ("lib/util.js", b"module.exports = 1;\n", 0o644),
         ("scripts/run.sh", b"#!/bin/sh\necho run\n", 0o755),
+        // Not a bin, executable only by its owner: npm keeps each class's execute bit.
+        ("scripts/owner.sh", b"#!/bin/sh\necho owner\n", 0o744),
     ]);
     let (dep1_tgz, dep1_int) = build_tgz(&[
         (
@@ -997,7 +1005,7 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
     let write_project = |dir: &std::path::Path| {
         fs::write(
             dir.join(".npmrc"),
-            format!("registry={}\n", registry.url("")),
+            format!("registry={}\n{npmrc_extra}", registry.url("")),
         )
         .unwrap();
         fs::write(
@@ -1061,7 +1069,7 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
 
     let npm_ci = under_umask(
         &isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path()),
-        UMASK,
+        process_umask,
     )
     .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
     .output()
@@ -1094,7 +1102,7 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
         ],
         false,
     );
-    let fp_out = under_umask(&fp_cmd, UMASK).output().unwrap();
+    let fp_out = under_umask(&fp_cmd, process_umask).output().unwrap();
     assert!(
         fp_out.status.success(),
         "fast-path failed:\nstdout: {}\nstderr: {}",
@@ -1109,18 +1117,7 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
         dir_a.path().join("node_modules"),
         dir_b.path().join("node_modules"),
     );
-    // npm really applied the umask, so the comparison below is not trivially about 022.
-    assert_eq!(mode(nm_a.join("@scope")), 0o750, "npm {npm_ver} scope dir");
-    assert_eq!(
-        mode(nm_a.join("@scope/tool/cli.js")),
-        0o750,
-        "npm {npm_ver} bin"
-    );
-    assert_eq!(
-        mode(nm_a.join(".package-lock.json")),
-        0o640,
-        "npm {npm_ver} lockfile"
-    );
+    check_npm(&nm_a, &npm_ver);
     // Entries the tree snapshot leaves out: the root `node_modules` and the Hidden Lockfile mode.
     assert_eq!(
         mode(nm_b.clone()),
@@ -1136,6 +1133,99 @@ fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
     let tree_a = snapshot_tree(&nm_a);
     let tree_b = snapshot_tree(&nm_b);
     assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Vanilla `npm ci` and the Fast-Path both run under umask 027, which no developer machine or CI
+/// runner defaults to, and must produce identical modes: npm applies the umask to every file and
+/// directory it writes (`0o666`/`0o777 & !umask`), so Materialization must too.
+#[cfg(unix)]
+#[test]
+fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
+    assert_fast_path_matches_npm_ci_under_umask("027", "", |nm, npm_ver| {
+        // npm really applied the umask, so the comparison is not trivially about 022.
+        assert_eq!(
+            mode_of(&nm.join("@scope")),
+            0o750,
+            "npm {npm_ver} scope dir"
+        );
+        assert_eq!(
+            mode_of(&nm.join("@scope/tool/cli.js")),
+            0o750,
+            "npm {npm_ver} bin"
+        );
+        assert_eq!(
+            mode_of(&nm.join(".package-lock.json")),
+            0o640,
+            "npm {npm_ver} lockfile"
+        );
+    });
+}
+
+/// Ubuntu's default umask 0002 keeps group write bits, and a `0o744` tarball entry that is not a
+/// bin keeps only its owner's execute bit (`0o764`), not every class's.
+#[cfg(unix)]
+#[test]
+fn real_npm_ci_vs_fast_path_parity_under_umask_0002_keeps_per_class_execute_bits() {
+    assert_fast_path_matches_npm_ci_under_umask("0002", "", |nm, npm_ver| {
+        let tool = nm.join("@scope/tool");
+        assert_eq!(
+            mode_of(&tool.join("scripts/owner.sh")),
+            0o764,
+            "npm {npm_ver}"
+        );
+        assert_eq!(
+            mode_of(&tool.join("scripts/run.sh")),
+            0o775,
+            "npm {npm_ver}"
+        );
+        assert_eq!(mode_of(&tool.join("lib/util.js")), 0o664, "npm {npm_ver}");
+        assert_eq!(mode_of(&tool.join("lib")), 0o775, "npm {npm_ver}");
+    });
+}
+
+/// npm's `umask` config (`umask=0022` in the project `.npmrc`) masks what pacote extracts on top
+/// of the process umask 0002: package files lose group write, while the package root, scope,
+/// `.bin`, nested `node_modules`, bin targets, and the Hidden Lockfile keep the process umask.
+#[cfg(unix)]
+#[test]
+fn real_npm_ci_vs_fast_path_parity_under_umask_0002_with_npmrc_umask_0022() {
+    assert_fast_path_matches_npm_ci_under_umask("0002", "umask=0022\n", |nm, npm_ver| {
+        let tool = nm.join("@scope/tool");
+        assert_eq!(
+            mode_of(&tool.join("lib/util.js")),
+            0o644,
+            "npm {npm_ver} file"
+        );
+        assert_eq!(
+            mode_of(&tool.join("lib")),
+            0o755,
+            "npm {npm_ver} package dir"
+        );
+        assert_eq!(
+            mode_of(&tool.join("scripts/owner.sh")),
+            0o744,
+            "npm {npm_ver}"
+        );
+        assert_eq!(mode_of(&tool), 0o775, "npm {npm_ver} package root");
+        assert_eq!(
+            mode_of(&nm.join("@scope")),
+            0o775,
+            "npm {npm_ver} scope dir"
+        );
+        assert_eq!(mode_of(&tool.join("cli.js")), 0o775, "npm {npm_ver} bin");
+        assert_eq!(
+            mode_of(&nm.join(".package-lock.json")),
+            0o664,
+            "npm {npm_ver} lockfile"
+        );
+    });
 }
 
 #[test]
@@ -1332,8 +1422,18 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
     }
 
     impl PackageMaterializer for FailOnRootSwap {
-        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable)
+        fn materialize_package(
+            &self,
+            src: &Path,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: npm_reflink_core::umask::Umask,
+        ) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable, npm_umask)
+        }
+
+        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -1650,8 +1750,18 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
     }
 
     impl PackageMaterializer for SynchronizedMaterializer {
-        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable)
+        fn materialize_package(
+            &self,
+            src: &Path,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: npm_reflink_core::umask::Umask,
+        ) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable, npm_umask)
+        }
+
+        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -2122,8 +2232,18 @@ fn install_revalidates_tree_published_while_staging() {
     }
 
     impl PackageMaterializer for BeforeLockMaterializer {
-        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable)
+        fn materialize_package(
+            &self,
+            src: &Path,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: npm_reflink_core::umask::Umask,
+        ) -> io::Result<()> {
+            self.inner.materialize_package(src, dst, mutable, npm_umask)
+        }
+
+        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -2330,12 +2450,22 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     }
 
     impl PackageMaterializer for GcDuringMaterialize {
-        fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+        fn materialize_package(
+            &self,
+            src: &Path,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: npm_reflink_core::umask::Umask,
+        ) -> io::Result<()> {
             let err = self.gc().unwrap_err();
             assert!(matches!(err, MaintenanceError::Busy { .. }), "{err}");
             self.gc_attempts.fetch_add(1, Ordering::SeqCst);
             assert!(src.join("index.js").is_file(), "gc evicted the source");
-            self.inner.materialize_package(src, dst, mutable)
+            self.inner.materialize_package(src, dst, mutable, npm_umask)
+        }
+
+        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -2476,7 +2606,9 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         },
     );
     let dest = scratch.path().join("extract/node_modules/left-pad");
-    let outcome = extract.extract(&integrity, &dest, false, "t1").unwrap();
+    let outcome = extract
+        .extract(&integrity, &dest, false, "t1", Default::default())
+        .unwrap();
     assert!(
         matches!(
             outcome,

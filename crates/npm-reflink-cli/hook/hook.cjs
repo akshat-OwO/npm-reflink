@@ -627,8 +627,11 @@ function installExtractHook(fs, path, npmDir, bin) {
 
     const self = this;
     const args = arguments;
+    // npm's `umask` config, which pacote applies to every extracted entry on top of the process
+    // umask (`fetcher.js` `#entryMode`). JSON drops it when unset, and the worker then uses 0.
+    const umask = opts.umask;
     return (async () => {
-      const res = await client.request({ op: 'extract', integrity, dest, mutable: false });
+      const res = await client.request({ op: 'extract', integrity, dest, mutable: false, umask });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
         debugLog(`extract hit (${res.source}${res.mutable ? ', mutable' : ''}) ${dest}`);
@@ -646,7 +649,7 @@ function installExtractHook(fs, path, npmDir, bin) {
       // pacote verified (or, without `opts.integrity`, computed) this digest while extracting, so
       // a linked-index digest that does not match the downloaded tarball is never ingested.
       if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
-        const ingested = await client.request({ op: 'ingest', integrity, src: dest });
+        const ingested = await client.request({ op: 'ingest', integrity, src: dest, umask });
         debugLog(
           `ingest ${ingested ? ingested.ingested || `failed: ${ingested.error}` : 'skipped (worker unavailable)'} ${dest}`,
         );

@@ -114,7 +114,22 @@ pub enum SwapHandleKind {
 pub trait PackageMaterializer: Send + Sync {
     /// Materializes an immutable Store Entry directory `src` into the non-existent path `dst`.
     /// When `mutable` is `true` (`hasInstallScript`), never hardlinks.
-    fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()>;
+    ///
+    /// `dst` gets npm's directory mode under [`Self::umask`]. The files and directories inside it
+    /// get npm's modes under `npm_umask` (npm's `umask` config) combined with [`Self::umask`], as
+    /// pacote extracts them.
+    fn materialize_package(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mutable: bool,
+        npm_umask: Umask,
+    ) -> io::Result<()>;
+
+    /// Copies an extracted package `src` into the non-existent Ingestion staging path `dst`,
+    /// never hardlinking, keeping every file's execute bits exactly so the Store Entry records
+    /// them.
+    fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()>;
 
     /// Creates a unique sibling staging directory beside `target` (e.g.
     /// `node_modules.npm-reflink-tmp-<pid>`).
@@ -163,8 +178,8 @@ pub trait PackageMaterializer: Send + Sync {
     /// `target` whose owning PID is no longer alive.
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize>;
 
-    /// Umask that Materialization applies, so every file and directory the Fast-Path writes gets
-    /// the mode npm would give it.
+    /// Process umask that Materialization applies, so every file and directory the Fast-Path
+    /// writes gets the mode npm would give it.
     fn umask(&self) -> Umask;
 }
 
@@ -1940,7 +1955,7 @@ fn materialize_plan_nodes(
             .try_for_each(|(node, src, dst)| -> Result<(), FastPathError> {
                 let mutable = node.mutable || extra_mutable_paths.contains(&node.path);
                 materializer
-                    .materialize_package(src, dst, mutable)
+                    .materialize_package(src, dst, mutable, Umask::new(plan.npm_umask))
                     .map_err(|source| FastPathError::Materialize {
                         package: node.path.clone(),
                         src: src.clone(),
@@ -1969,7 +1984,7 @@ fn write_hidden_lockfile(path: &Path, content: &str, umask: Umask) -> Result<(),
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = umask.file_mode(false);
+        let mode = umask.file_mode(0);
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
             FastPathError::Io {
                 operation: "set_permissions",
@@ -2139,6 +2154,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             loglevel: "notice".to_owned(),
             script_shell: None,
+            npm_umask: 0,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes: vec![

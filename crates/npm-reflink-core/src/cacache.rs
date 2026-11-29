@@ -1177,7 +1177,8 @@ fn set_dir_mode(_path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn set_file_mode(file: &fs::File, raw_mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = if raw_mode & 0o111 != 0 { 0o755 } else { 0o644 };
+    // Keeps each class's execute bit from the tarball entry; the Store records them as-is.
+    let mode = 0o644 | (raw_mode & 0o111);
     file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
@@ -1406,7 +1407,7 @@ mod tests {
             None,
             b"#!/usr/bin/env node\nconsole.log('ok');\n",
         );
-        // Regular executable with setuid bit -> setuid stripped, executable kept.
+        // Owner-only executable with setuid bit -> setuid stripped, owner execute bit kept.
         append_raw_tar_entry(
             &mut tar_buf,
             "custom-root-v2/scripts/run.sh",
@@ -1451,7 +1452,7 @@ mod tests {
             assert_eq!(mode(entry.path().join(".npmignore")), 0o444);
             assert_eq!(mode(entry.path().join("bin")), 0o555);
             assert_eq!(mode(entry.path().join("bin/cli.js")), 0o555);
-            assert_eq!(mode(entry.path().join("scripts/run.sh")), 0o555);
+            assert_eq!(mode(entry.path().join("scripts/run.sh")), 0o544);
         }
 
         // Second ensure is a Store hit even if `_cacache` blob is removed.

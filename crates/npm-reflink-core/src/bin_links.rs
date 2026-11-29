@@ -430,9 +430,9 @@ fn ensure_executable_without_mutating_store(
     let mode = meta.permissions().mode() & 0o777;
     if meta.nlink() > 1 {
         // Hardlinked to the read-only Package Store: never chmod the shared inode.
-        // If already executable (`0o555`), keep the hardlink intact; otherwise break it with a
-        // private executable copy.
-        if mode & 0o111 != 0 {
+        // If already executable for everyone (`0o555`), keep the hardlink intact; otherwise break
+        // it with a private executable copy.
+        if mode & 0o111 == 0o111 {
             return Ok(());
         }
         let bytes = fs::read(path).map_err(|source| BinLinksError::Io {
@@ -443,7 +443,7 @@ fn ensure_executable_without_mutating_store(
         return atomic_replace_executable_file(path, &bytes, umask);
     }
 
-    let exec_mode = umask.file_mode(true);
+    let exec_mode = umask.exec_mode();
     if mode != exec_mode {
         fs::set_permissions(path, fs::Permissions::from_mode(exec_mode)).map_err(|source| {
             BinLinksError::Io {
@@ -483,7 +483,7 @@ fn atomic_replace_executable_file(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(umask.file_mode(true)))?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(umask.exec_mode()))?;
         }
         fs::rename(&tmp, path)?;
         Ok(())
@@ -556,6 +556,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             loglevel: "notice".to_owned(),
             script_shell: None,
+            npm_umask: 0,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,

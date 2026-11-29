@@ -26,7 +26,11 @@ pub const DEFAULT_STORE_DIR_NAME: &str = ".npm-reflink";
 pub const STAGING_PREFIX: &str = ".tmp-";
 
 /// On-disk schema version directory inside the Package Store root.
-pub const STORE_VERSION_DIR: &str = "v1";
+///
+/// `v2` Store Entries keep each file's execute bits from the tarball (`0o444 | (mode & 0o111)`).
+/// `v1` entries collapsed them to `0o555` or `0o444`, so they are never read: a `v1` directory
+/// left by an older build is ignored, and every package is ingested again under `v2`.
+pub const STORE_VERSION_DIR: &str = "v2";
 
 const SHA512_DIGEST_LEN: usize = 64;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -541,13 +545,13 @@ impl Store {
         &self.root
     }
 
-    /// Returns the Store Entries base directory (`<root>/v1/entries`).
+    /// Returns the Store Entries base directory (`<root>/v2/entries`).
     pub fn entries_dir(&self) -> PathBuf {
         self.root.join(STORE_VERSION_DIR).join("entries")
     }
 
     /// Computes the content-addressed path for a Store Entry:
-    /// `<root>/v1/entries/<hex[0..2]>/<hex[2..]>`.
+    /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`.
     pub fn entry_path(&self, integrity: &Integrity) -> PathBuf {
         let hex = integrity.hex();
         self.entries_dir().join(&hex[..2]).join(&hex[2..])
@@ -568,10 +572,10 @@ impl Store {
 
     /// Atomically ingests an unpacked package directory `src` into the Package Store.
     ///
-    /// Copies or clones `src` into `v1/entries/<hex[0..2]>/.tmp-<hex16>-<pid>-<rand>`, rejects
-    /// symlinks that are dangling or escape the package, marks the whole tree read-only (`0o444`
-    /// files, `0o555` executables and directories, including the root), and renames it into
-    /// `v1/entries/<hex[0..2]>/<hex[2..]>`. Concurrent Ingestion races for the same integrity
+    /// Copies or clones `src` into `v2/entries/<hex[0..2]>/.tmp-<hex16>-<pid>-<rand>`, rejects
+    /// symlinks that are dangling or escape the package, marks the whole tree read-only (files
+    /// `0o444` plus their own execute bits, directories `0o555`, including the root), and renames
+    /// it into `v2/entries/<hex[0..2]>/<hex[2..]>`. Concurrent Ingestion races for the same integrity
     /// clean up their staging directory and return the winning [`StoreEntry`].
     pub fn ingest_dir(&self, integrity: &Integrity, src: &Path) -> Result<StoreEntry, StoreError> {
         let is_src_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
@@ -591,8 +595,8 @@ impl Store {
     /// The `dst` path passed to `fill` does not yet exist, while its parent shard directory is
     /// guaranteed to exist; `fill` must create `dst` as a directory and populate its contents.
     /// After `fill` succeeds, the staged tree is validated against dangling or escaping symlinks,
-    /// marked read-only (`0o444` files, `0o555` executables and directories, including the root),
-    /// and atomically renamed into its content-addressed Store Entry path.
+    /// marked read-only (files `0o444` plus their own execute bits, directories `0o555`, including
+    /// the root), and atomically renamed into its content-addressed Store Entry path.
     ///
     /// If the Store Entry already exists before staging, `fill` is not called. Concurrent
     /// Ingestion races for the same integrity clean up the losing staging directory and return the
@@ -840,8 +844,9 @@ fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreErro
         path: path.to_path_buf(),
         source,
     })?;
-    let is_executable = meta.permissions().mode() & 0o111 != 0;
-    let mode = if is_executable { 0o555 } else { 0o444 };
+    // Each class keeps its own execute bit, so Materialization can give a `0o744` tarball entry
+    // npm's mode (`0o764` under umask `0o002`) rather than marking it executable for everyone.
+    let mode = 0o444 | (meta.permissions().mode() & 0o111);
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
         StoreError::SetPermissions {
             integrity,
@@ -1176,11 +1181,11 @@ mod tests {
         let hex = integrity.hex();
         assert_eq!(
             store.entries_dir(),
-            PathBuf::from("/tmp/pkg-store/v1/entries")
+            PathBuf::from("/tmp/pkg-store/v2/entries")
         );
         assert_eq!(
             store.entry_path(&integrity),
-            PathBuf::from("/tmp/pkg-store/v1/entries")
+            PathBuf::from("/tmp/pkg-store/v2/entries")
                 .join(&hex[..2])
                 .join(&hex[2..])
         );
@@ -1546,6 +1551,12 @@ mod tests {
                 {
                     use std::os::unix::fs::PermissionsExt as _;
                     fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755))?;
+                    let owner_exec = dst.join("owner-exec.sh");
+                    fs::write(&owner_exec, "#!/bin/sh\n")?;
+                    fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o744))?;
+                    let group_exec = dst.join("group-exec.sh");
+                    fs::write(&group_exec, "#!/bin/sh\n")?;
+                    fs::set_permissions(&group_exec, fs::Permissions::from_mode(0o650))?;
                 }
                 Ok(())
             })
@@ -1564,6 +1575,9 @@ mod tests {
             assert_eq!(mode(entry.path().to_path_buf()), 0o555);
             assert_eq!(mode(entry.path().join("package.json")), 0o444);
             assert_eq!(mode(entry.path().join("bin/run.sh")), 0o555);
+            // Each class keeps its own execute bit.
+            assert_eq!(mode(entry.path().join("owner-exec.sh")), 0o544);
+            assert_eq!(mode(entry.path().join("group-exec.sh")), 0o454);
         }
 
         // Existing entry must short-circuit without invoking `fill`.

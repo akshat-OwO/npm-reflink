@@ -96,6 +96,18 @@ fn fixture_packages() -> Vec<FixturePkg> {
             )],
         },
         FixturePkg {
+            name: "fresh-modes",
+            version: "1.0.0",
+            manifest: json!({}),
+            registry_overrides: json!({}),
+            files: vec![
+                ("lib/index.js", b"module.exports = 'modes';\n", 0o644),
+                ("scripts/run.sh", b"#!/bin/sh\necho run\n", 0o755),
+                // Not a bin, executable only by its owner: npm keeps each class's execute bit.
+                ("scripts/owner.sh", b"#!/bin/sh\necho owner\n", 0o744),
+            ],
+        },
+        FixturePkg {
             name: "fresh-bundled",
             version: "1.0.0",
             // Arborist rebuilds the bundled package too, `chmod`ing its bin in place.
@@ -248,8 +260,34 @@ impl Harness {
         out
     }
 
+    /// Like [`Self::hooked`] and [`Self::vanilla`], but npm runs under the process umask
+    /// `umask`, set only in the child.
+    #[cfg(unix)]
+    fn under_umask(&self, project: &Path, args: &[&str], umask: &str, hooked: bool) -> Output {
+        let cache = project.with_extension("cache");
+        let cmd = if hooked {
+            hooked_npm_cmd(
+                project,
+                self.tmp.path(),
+                &cache,
+                &self.store,
+                &self.hook,
+                true,
+            )
+        } else {
+            isolated_npm_cmd(project, self.tmp.path(), &cache)
+        };
+        let out = under_umask(&cmd, umask).args(args).output().unwrap();
+        assert_success(
+            if hooked { "hooked npm" } else { "vanilla npm" },
+            args,
+            &out,
+        );
+        out
+    }
+
     fn store_entry_count(&self) -> usize {
-        let entries = self.store.join("v1/entries");
+        let entries = self.store.join("v2/entries");
         let Ok(shards) = fs::read_dir(entries) else {
             return 0;
         };
@@ -338,7 +376,7 @@ fn assert_store_pristine(store: &Path) {
             }
         }
     }
-    for shard in fs::read_dir(store.join("v1/entries")).unwrap() {
+    for shard in fs::read_dir(store.join("v2/entries")).unwrap() {
         for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
             walk(&entry.unwrap().path());
         }
@@ -458,6 +496,78 @@ fn extract_hook_serves_linked_install_strategy_and_matches_vanilla() {
     assert_project_matches(&ci_vanilla, &ci_hooked);
 
     assert_store_pristine(&h.store);
+}
+
+/// Under the process umask 0002, with and without npm's `umask` config in the project `.npmrc`,
+/// the Extract Hook's misses (ingested from `_cacache`) and hits (served from the Package Store)
+/// both match vanilla npm, including a non-bin `0o744` file. An npm `umask` that clears execute
+/// bits leaves extraction to npm and still ingests from `_cacache`.
+#[cfg(unix)]
+#[test]
+fn extract_hook_matches_vanilla_under_umask_0002_and_npmrc_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !assert_npm_available() {
+        return;
+    }
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let args = &["install", "fresh-modes", "fresh-pkg@1.0.0", "@fresh/scoped"];
+    // (`.npmrc` line, npm's mode for lib/, lib/index.js, scripts/owner.sh, whether the worker
+    // serves the packages)
+    let cases = [
+        ("", 0o775, 0o664, 0o764, true),
+        ("umask=0022\n", 0o755, 0o644, 0o744, true),
+        ("umask=0027\n", 0o750, 0o640, 0o740, false),
+    ];
+    for (npmrc, dir_mode, file_mode, owner_exec_mode, served) in cases {
+        let h = Harness::new();
+        let first = h.project("first", npmrc);
+        let second = h.project("second", npmrc);
+        let vanilla = h.project("vanilla", npmrc);
+
+        let log = stderr(&h.under_umask(&first, args, "0002", true));
+        let first_miss = if served {
+            "hook extract miss (not-cached)"
+        } else {
+            "hook extract miss (umask-clears-execute)"
+        };
+        assert_eq!(count(&log, first_miss), 4, "{npmrc:?}: {log}");
+        assert_eq!(count(&log, "hook ingest cacache"), 4, "{npmrc:?}: {log}");
+        assert_eq!(h.store_entry_count(), 4, "{npmrc:?}");
+
+        let log = stderr(&h.under_umask(&second, args, "0002", true));
+        if served {
+            assert!(
+                log.contains("hook extract hook: hits=4 misses=0 bypassed=0"),
+                "{npmrc:?}: {log}"
+            );
+        } else {
+            assert_eq!(
+                count(&log, "hook extract miss (umask-clears-execute)"),
+                4,
+                "{npmrc:?}: {log}"
+            );
+        }
+
+        h.under_umask(&vanilla, args, "0002", false);
+        // npm really applied both masks, so the comparison is not trivially about 022.
+        let pkg = vanilla.join("node_modules/fresh-modes");
+        assert_eq!(mode(pkg.clone()), 0o775, "{npmrc:?} package root");
+        assert_eq!(mode(pkg.join("lib")), dir_mode, "{npmrc:?} package dir");
+        assert_eq!(mode(pkg.join("lib/index.js")), file_mode, "{npmrc:?} file");
+        assert_eq!(
+            mode(pkg.join("scripts/owner.sh")),
+            owner_exec_mode,
+            "{npmrc:?} owner-only executable"
+        );
+        assert_project_matches(&vanilla, &first);
+        assert_project_matches(&vanilla, &second);
+        for project in [&first, &second] {
+            let pkg = project.join("node_modules/fresh-modes");
+            assert_eq!(mode(pkg), 0o775, "{npmrc:?} package root");
+        }
+        assert_store_pristine(&h.store);
+    }
 }
 
 /// The worker either crashes (SIGKILL after answering its first request) or hangs (stages a

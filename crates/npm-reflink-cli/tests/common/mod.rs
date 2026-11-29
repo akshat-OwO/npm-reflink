@@ -677,10 +677,11 @@ pub fn assert_trees_match_npm(
                             "hardlinked file mode changed at `{rel}`: before={nm:#o}, after={fm:#o}"
                         );
                     } else {
-                        // A hardlink keeps the Store Entry's read-only mode, whatever the umask.
-                        let store_mode = if nm & 0o111 != 0 { 0o555 } else { 0o444 };
-                        assert_eq!(
-                            *fm, store_mode,
+                        // A hardlink keeps the Store Entry's read-only mode, whatever the umask:
+                        // `0o444` plus the tarball's execute bits, which include every execute
+                        // bit npm's umask left.
+                        assert!(
+                            fm & !0o111 == 0o444 && fm & nm & 0o111 == nm & 0o111,
                             "hardlinked file mode mismatch at `{rel}`: npm={nm:#o}, fast-path={fm:#o}"
                         );
                     }

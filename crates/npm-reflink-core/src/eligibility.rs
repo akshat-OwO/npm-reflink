@@ -27,6 +27,7 @@ use crate::{
         workspace_pattern_supported,
     },
     store::Integrity,
+    umask::{Umask, parse_npm_umask},
 };
 
 const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
@@ -328,6 +329,7 @@ struct ConfigLayer {
     json: Option<ConfigValue<bool>>,
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
+    umask: Option<ConfigValue<Umask>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     cache: Option<String>,
@@ -844,6 +846,11 @@ pub struct Plan {
     /// Effective npm `script-shell` override, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
+    /// Permission bits of npm's effective `umask` config (`0` when unset), which pacote applies
+    /// to every file and directory it extracts, on top of the process umask. Never clears an
+    /// execute bit: such a value makes the install ineligible.
+    #[serde(default)]
+    pub npm_umask: u32,
     /// Effective omitted dependency classes after merging `omit`, `include`, `production`, etc.
     pub omit: BTreeSet<OmitType>,
     /// Target runtime platform used for evaluation.
@@ -1677,6 +1684,7 @@ fn evaluate_inner(
         dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
         loglevel: effective.loglevel,
         script_shell: effective.script_shell,
+        npm_umask: effective.npm_umask.bits(),
         omit: effective.omit,
         platform: platform.clone(),
         nodes,
@@ -1955,6 +1963,7 @@ struct EffectiveConfig {
     dangerously_allow_all_scripts: bool,
     loglevel: String,
     script_shell: Option<String>,
+    npm_umask: Umask,
     registry: String,
     scoped_registries: BTreeMap<String, String>,
 }
@@ -2260,6 +2269,20 @@ fn flatten_config(
     )?;
     let script_shell = resolve_value(&layers, "script-shell", |l| l.script_shell.as_ref(), None)?;
 
+    // npm's `umask` config (`definitions.js` `umask`, default `0`) masks every mode pacote
+    // extracts (`pacote/lib/fetcher.js` `#entryMode`). Materialization applies it with the process
+    // umask, which matches pacote as long as it leaves execute bits alone: pacote adds a package
+    // bin's `0o111` after masking, while a Store Entry cannot tell those bits from the tarball's.
+    let npm_umask = resolve_value(&layers, "umask", |l| l.umask.as_ref(), Umask::default())?;
+    if npm_umask.clears_execute() {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "umask".to_owned(),
+            value: format!("{:#05o}", npm_umask.bits()),
+            detail: "an npm `umask` that clears execute bits requires npm's own extraction"
+                .to_owned(),
+        });
+    }
+
     // 3. Omit / include / production / only / also / dev / optional
     // (`definitions.js#L23-L56`, `buildOmitList`).
     let default_omit = if config.node_env_production {
@@ -2326,6 +2349,7 @@ fn flatten_config(
         dangerously_allow_all_scripts,
         loglevel,
         script_shell,
+        npm_umask,
         registry,
         scoped_registries,
     })
@@ -2872,6 +2896,14 @@ fn apply_config_entry(
         }
         "script-shell" => {
             layer.script_shell = Some(parse_nullable_string_value(&value, env));
+        }
+        "umask" => {
+            layer.umask = Some(parse_enum_value(
+                &value,
+                env,
+                parse_npm_umask,
+                "expected an octal umask with a leading `0` (such as `022`) or a decimal number",
+            ));
         }
         "registry" => {
             if let Some(url) = parse_non_empty_string(&value, env) {

@@ -19,6 +19,7 @@ use crate::{
     cacache::{BridgeOutcome, CacacheBridge},
     fast_path::PackageMaterializer,
     store::{Integrity, StoreEntry, StoreError},
+    umask::Umask,
 };
 
 /// Prefix of the sibling staging directory an extract request materializes into before moving it
@@ -74,6 +75,9 @@ pub enum MissReason {
     BridgeFailed(String),
     /// `dest` already holds files other than a nested `node_modules`.
     DestOccupied,
+    /// npm's `umask` config clears execute bits, which pacote applies before it marks package
+    /// bins executable, so only npm's own extraction gives the right modes.
+    UmaskClearsExecute,
 }
 
 impl MissReason {
@@ -83,6 +87,7 @@ impl MissReason {
             Self::NotCached => "not-cached",
             Self::BridgeFailed(_) => "bridge-failed",
             Self::DestOccupied => "dest-occupied",
+            Self::UmaskClearsExecute => "umask-clears-execute",
         }
     }
 }
@@ -113,6 +118,9 @@ pub enum IngestOutcome {
     /// Nothing was stored, because `src` holds a nested `node_modules` that may contain packages
     /// npm is extracting at the same time.
     SkippedNestedNodeModules,
+    /// Nothing was stored, because npm extracted `src` under a mask that clears execute bits, so
+    /// `src` no longer shows which files the tarball marks executable.
+    SkippedMaskedModes,
 }
 
 impl IngestOutcome {
@@ -123,6 +131,7 @@ impl IngestOutcome {
             Self::Bridged => "cacache",
             Self::Copied => "copied",
             Self::SkippedNestedNodeModules => "skipped-nested-node-modules",
+            Self::SkippedMaskedModes => "skipped-masked-modes",
         }
     }
 }
@@ -160,16 +169,24 @@ impl<M: PackageMaterializer> ExtractService<M> {
     /// has an install script or `binding.gyp` (and, off Unix, when it declares bins). Otherwise,
     /// any bin target that ends up hardlinked into the store is replaced by a private copy,
     /// because npm's `bin-links` `chmod`s bin targets in place.
+    ///
+    /// `npm_umask` is npm's `umask` config (pacote's `opts.umask`). It applies to the package's
+    /// files and directories together with the process umask. One that clears execute bits
+    /// returns [`MissReason::UmaskClearsExecute`] without touching `dest`.
     pub fn extract(
         &self,
         integrity: &Integrity,
         dest: &Path,
         mutable: bool,
         staging_tag: &str,
+        npm_umask: Umask,
     ) -> Result<ExtractOutcome, ExtractError> {
         let staging = staging_path(dest, staging_tag).ok_or_else(|| ExtractError::InvalidPath {
             path: dest.to_path_buf(),
         })?;
+        if npm_umask.clears_execute() {
+            return Ok(ExtractOutcome::Miss(MissReason::UmaskClearsExecute));
+        }
 
         // Held until the Store Entry has been materialized, so `gc` cannot evict it meanwhile.
         let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
@@ -199,7 +216,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
 
         let mut guard = StagingCleanup::new(staging.clone());
         self.materializer
-            .materialize_package(entry.path(), &staging, mutable)
+            .materialize_package(entry.path(), &staging, mutable, npm_umask)
             .map_err(|source| ExtractError::Io {
                 action: "materialize",
                 path: staging.clone(),
@@ -207,7 +224,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
             })?;
         #[cfg(unix)]
         if !mutable {
-            break_bin_hardlinks(&staging, self.materializer.umask())?;
+            break_bin_hardlinks(&staging, self.materializer.umask().union(npm_umask))?;
         }
 
         match place_staged(&staging, dest)? {
@@ -225,8 +242,15 @@ impl<M: PackageMaterializer> ExtractService<M> {
     /// Prefers unpacking the verified tarball npm just wrote to `_cacache`, which yields the same
     /// Store Entry a Fast-Path Install would. Only when `_cacache` has no usable blob does it clone
     /// `src`, and then only if `src` has no nested `node_modules` (npm may be extracting
-    /// dependencies into it concurrently).
-    pub fn ingest(&self, integrity: &Integrity, src: &Path) -> Result<IngestOutcome, ExtractError> {
+    /// dependencies into it concurrently) and npm extracted it under a mask that keeps every
+    /// execute bit. `npm_umask` is npm's `umask` config; together with the process umask it is
+    /// the mask npm extracted `src` under.
+    pub fn ingest(
+        &self,
+        integrity: &Integrity,
+        src: &Path,
+        npm_umask: Umask,
+    ) -> Result<IngestOutcome, ExtractError> {
         if !src.is_absolute() {
             return Err(ExtractError::InvalidPath {
                 path: src.to_path_buf(),
@@ -247,10 +271,16 @@ impl<M: PackageMaterializer> ExtractService<M> {
         if fs::symlink_metadata(&nested).is_ok() {
             return Ok(IngestOutcome::SkippedNestedNodeModules);
         }
+        // pacote gives an extracted file `(mode & 0o111 & !umask) | exe`, then the kernel clears
+        // the process umask, so `src` keeps the tarball's execute bits only when neither mask
+        // clears one.
+        if self.materializer.umask().union(npm_umask).clears_execute() {
+            return Ok(IngestOutcome::SkippedMaskedModes);
+        }
 
         let mut saw_nested = false;
         let result = self.bridge.store().ingest_with(integrity, |dst| {
-            self.materializer.materialize_package(src, dst, true)?;
+            self.materializer.copy_for_ingestion(src, dst)?;
             // A dependency extraction may have created `node_modules` while we copied.
             if fs::symlink_metadata(dst.join("node_modules")).is_ok() {
                 saw_nested = true;
@@ -464,7 +494,7 @@ fn break_bin_hardlinks(package_dir: &Path, umask: crate::umask::Umask) -> Result
         tmp_name.push(path.file_name().unwrap_or_default());
         let tmp = path.with_file_name(tmp_name);
         fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
-        let mode = umask.file_mode(meta.permissions().mode() & 0o111 != 0);
+        let mode = umask.file_mode(meta.permissions().mode());
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
             .map_err(|e| io_err("chmod", e))?;
         if let Err(err) = fs::rename(&tmp, &path) {

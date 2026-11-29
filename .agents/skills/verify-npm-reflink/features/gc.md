@@ -21,7 +21,7 @@ Preconditions:
 - `$V drive "$RUN" gc-help --vanilla -- npm-reflink gc --help` exits `0`. If it does not, the binary predates the management commands (PR #26): report the journey as unreachable.
 - A filled store: a vanilla and a hooked `npm ci` of the `hoisted` fixture (for example from [Fast-Path `npm ci`](./fast-path-ci.md)).
 
-- **Count entries.** Run `$V drive "$RUN" gc-count-before --vanilla -- sh -c 'find "$NPM_REFLINK_DIR/v1/entries" -mindepth 2 -maxdepth 2 -type d | wc -l'`. stdout is the entry count, `7` after one hoisted install.
+- **Count entries.** Run `$V drive "$RUN" gc-count-before --vanilla -- sh -c 'find "$NPM_REFLINK_DIR/v2/entries" -mindepth 2 -maxdepth 2 -type d | wc -l'`. stdout is the entry count, `7` after one hoisted install.
 - **Recent entries survive.** Run `$V drive "$RUN" gc-keep --vanilla -- npm-reflink gc --older-than 30d`. stdout reads `Removed 0 entries unused for 30d … kept 7.`
 - **Dry run.** Run `$V drive "$RUN" gc-dry --vanilla -- npm-reflink gc --dry-run --older-than 0s`. stdout lists each package (`<name>@<version> (last used …)`) and `Would remove 7 entries`; a repeated count drive returns the same number.
 - **Delete.** Run `$V drive "$RUN" gc-delete --vanilla -- npm-reflink gc --older-than 0s`. stdout reads `Removed 7 entries … kept 0.`; `$V drive "$RUN" gc-count-after --vanilla -- sh -c '…same find…'` prints `0`.

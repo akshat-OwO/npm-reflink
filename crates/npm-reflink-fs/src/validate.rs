@@ -62,13 +62,17 @@ pub(crate) fn validate_symlink_list(
 }
 
 /// Validates all symlinks and file types inside a tree produced by macOS `clonefile`, and gives
-/// every file and directory npm's mode under `umask`. `clonefile` copies the Store Entry's
-/// read-only modes, but a CoW clone is independent of the store, so it gets npm's normal
-/// writable modes in both [`Mode`]s (read-only directories would make `rm -rf node_modules`
-/// fail).
+/// the root directory npm's mode under `root_umask` and every file and directory inside it npm's
+/// mode under `umask`. `clonefile` copies the Store Entry's read-only modes, but a CoW clone is
+/// independent of the store, so it gets npm's normal writable modes in both [`Mode`]s (read-only
+/// directories would make `rm -rf node_modules` fail).
 #[cfg(target_os = "macos")]
-pub(crate) fn finalize_cloned_tree(root: &Path, umask: Umask) -> Result<(), FsError> {
-    set_npm_mode(root, true, umask)?;
+pub(crate) fn finalize_cloned_tree(
+    root: &Path,
+    root_umask: Umask,
+    umask: Umask,
+) -> Result<(), FsError> {
+    set_npm_mode(root, true, root_umask)?;
     let mut canonical_root: Option<PathBuf> = None;
     finalize_cloned_dir(root, Path::new(""), &mut canonical_root, umask)
 }
@@ -174,8 +178,8 @@ fn validate_resolved_symlink(
     Ok(())
 }
 
-/// Gives an existing non-symlink directory, or file, npm's mode under `umask`. A file counts as
-/// executable when its clone has any execute bit, as the Store Entry records it.
+/// Gives an existing non-symlink directory, or file, npm's mode under `umask`. A file keeps the
+/// execute bits its clone has, as the Store Entry records them.
 #[cfg(target_os = "macos")]
 fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -188,7 +192,7 @@ fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> 
     let desired = if is_dir {
         umask.dir_mode()
     } else {
-        umask.file_mode(current & 0o111 != 0)
+        umask.file_mode(current)
     };
     if current != desired {
         fs::set_permissions(path, fs::Permissions::from_mode(desired)).map_err(|source| {
@@ -203,9 +207,9 @@ fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> 
 }
 
 /// Gives an independent (copied or reflinked) destination file npm's mode under `umask`:
-/// `0o777 & !umask` when `src_meta` has any execute bit, else `0o666 & !umask`. The file shares
-/// no inode with the Store Entry, so it is writable like an npm install. Only hardlinks keep the
-/// store's read-only modes.
+/// `((0o666 | execute bits of src_meta) & !umask) | 0o600`. The file shares no inode with the
+/// Store Entry, so it is writable like an npm install. Only hardlinks keep the store's read-only
+/// modes.
 #[cfg(unix)]
 pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
@@ -215,7 +219,7 @@ pub(crate) fn apply_file_permissions(
 ) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let target_bits = umask.file_mode(src_meta.permissions().mode() & 0o111 != 0);
+    let target_bits = umask.file_mode(src_meta.permissions().mode());
     dst_file
         .set_permissions(fs::Permissions::from_mode(target_bits))
         .map_err(|source| FsError::Io {

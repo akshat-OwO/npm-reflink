@@ -7,11 +7,14 @@
 //!
 //! Requests and responses:
 //!
-//! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false}` →
+//! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` →
 //!   `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or
 //!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`
-//! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs"}` →
+//! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
+//!
+//! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
+//! to `0` when absent.
 //! - `{"id":3,"op":"ping"}` → `{"id":3,"ok":true}`
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
@@ -30,6 +33,7 @@ use npm_reflink_core::{
     cacache::CacacheBridge,
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
     store::Integrity,
+    umask::Umask,
 };
 use npm_reflink_fs::{Materializer, open_default_store, open_store};
 use serde_json::{Value, json};
@@ -163,17 +167,22 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
     match op {
         "ping" => json!({ "id": id, "ok": true }),
         "extract" => {
-            let (integrity, dest) = match (parse_integrity(request), absolute_path(request, "dest"))
-            {
-                (Ok(integrity), Ok(dest)) => (integrity, dest),
-                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            let (integrity, dest, npm_umask) = match (
+                parse_integrity(request),
+                absolute_path(request, "dest"),
+                parse_npm_umask(request),
+            ) {
+                (Ok(integrity), Ok(dest), Ok(npm_umask)) => (integrity, dest, npm_umask),
+                (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+                    return error_response(id.clone(), &msg);
+                }
             };
             let mutable = request
                 .get("mutable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let tag = format!("{}-{}", std::process::id(), id_tag(id));
-            match service.extract(&integrity, &dest, mutable, &tag) {
+            match service.extract(&integrity, &dest, mutable, &tag, npm_umask) {
                 Ok(ExtractOutcome::Hit { source, mutable }) => json!({
                     "id": id,
                     "ok": true,
@@ -197,11 +206,17 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
             }
         }
         "ingest" => {
-            let (integrity, src) = match (parse_integrity(request), absolute_path(request, "src")) {
-                (Ok(integrity), Ok(src)) => (integrity, src),
-                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            let (integrity, src, npm_umask) = match (
+                parse_integrity(request),
+                absolute_path(request, "src"),
+                parse_npm_umask(request),
+            ) {
+                (Ok(integrity), Ok(src), Ok(npm_umask)) => (integrity, src, npm_umask),
+                (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+                    return error_response(id.clone(), &msg);
+                }
             };
-            match service.ingest(&integrity, &src) {
+            match service.ingest(&integrity, &src, npm_umask) {
                 Ok(outcome) => ingest_response(id, &outcome),
                 Err(err) => error_response(id.clone(), &err.to_string()),
             }
@@ -236,6 +251,18 @@ fn parse_integrity(request: &Value) -> Result<Integrity, String> {
         .and_then(Value::as_str)
         .ok_or("missing `integrity`")?;
     Integrity::parse(raw).map_err(|e| e.to_string())
+}
+
+/// Reads the optional `umask` field: npm's `umask` config, which pacote applies as
+/// `mode & ~umask`, so only its permission bits matter.
+fn parse_npm_umask(request: &Value) -> Result<Umask, String> {
+    match request.get("umask") {
+        None | Some(Value::Null) => Ok(Umask::default()),
+        Some(value) => value
+            .as_u64()
+            .map(|bits| Umask::new(u32::try_from(bits & 0o777).unwrap_or_default()))
+            .ok_or_else(|| format!("`umask` must be a non-negative integer, got {value}")),
+    }
 }
 
 fn absolute_path(request: &Value, key: &str) -> Result<PathBuf, String> {
@@ -304,5 +331,40 @@ mod tests {
 
         let resp = handle_line(&service, r#"{"id":4,"op":"ping"}"#, false);
         assert_eq!(resp, json!({"id":4,"ok":true}));
+
+        for bad in [json!(-1), json!(1.5), json!("022")] {
+            let resp = handle_line(
+                &service,
+                &json!({"id":5,"op":"extract","integrity":integrity,"dest":"/x","umask":bad})
+                    .to_string(),
+                false,
+            );
+            assert_eq!(resp["ok"], false, "umask {bad}: {resp}");
+            assert!(resp["error"].as_str().unwrap().contains("umask"), "{resp}");
+        }
+    }
+
+    #[test]
+    fn umask_that_clears_execute_bits_leaves_extraction_to_npm() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(dir.path().join("store")),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+        let integrity = format!("sha512-{}", "A".repeat(86) + "==");
+        let dest = dir.path().join("node_modules/pkg");
+        let resp = handle_line(
+            &service,
+            &json!({"id":1,"op":"extract","integrity":integrity,"dest":dest,"umask":0o027})
+                .to_string(),
+            false,
+        );
+        assert_eq!(
+            resp,
+            json!({"id":1,"ok":true,"hit":false,"reason":"umask-clears-execute"})
+        );
+        assert!(!dest.exists());
     }
 }

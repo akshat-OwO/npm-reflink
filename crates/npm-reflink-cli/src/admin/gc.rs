@@ -195,7 +195,7 @@ mod tests {
         assert!(lines[0].starts_with("  p1@1.0.0 (last used "), "{out}");
         assert!(lines[1].starts_with("  p2@1.0.0 (last used "), "{out}");
         assert!(
-            lines[2].starts_with("  staging ~/store/v1/entries/"),
+            lines[2].starts_with("  staging ~/store/v2/entries/"),
             "{out}"
         );
         assert!(

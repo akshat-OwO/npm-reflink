@@ -10,9 +10,10 @@
 //! - **Cross-device (`EXDEV`) or unsupported clone:** real recursive copy with cached fallback
 //!   diagnostics for `doctor` and `NPM_REFLINK_DEBUG=1`
 //!
-//! Every file and directory Materialization writes gets the mode npm would give it under the
-//! process umask (see [`npm_reflink_core::umask`]), except hardlinked files, which keep the Store
-//! Entry's read-only modes.
+//! Every file and directory Materialization writes gets the mode npm would give it (see
+//! [`npm_reflink_core::umask`]): the package root directory under the process umask, and the
+//! package's files and directories under npm's `umask` config combined with the process umask.
+//! Hardlinked files keep the Store Entry's read-only modes.
 
 #![deny(unsafe_code)]
 
@@ -54,6 +55,22 @@ static PROCESS_UMASK: OnceLock<Umask> = OnceLock::new();
 /// starts any threads. Later calls only read the cache.
 pub fn process_umask() -> Umask {
     *PROCESS_UMASK.get_or_init(|| Umask::new(sys::read_umask()))
+}
+
+/// Mask an Ingestion copy applies before the Store marks the tree read-only: owner-only write
+/// access, and every execute bit kept exactly (files `0o600 | (mode & 0o111)`, directories
+/// `0o711`), so the Store Entry records the extracted package's execute bits whatever the process
+/// umask is.
+const INGESTION_UMASK: Umask = Umask::new(0o066);
+
+/// Masks one package Materialization applies.
+#[derive(Debug, Clone, Copy)]
+struct Masks {
+    /// The package root directory, which pacote creates with `mkdir`: the process umask.
+    root: Umask,
+    /// Everything inside the package, which tar extracts: npm's `umask` config combined with the
+    /// process umask.
+    contents: Umask,
 }
 
 /// Materialization isolation mode for a package.
@@ -382,10 +399,49 @@ impl Materializer {
     }
 
     /// Materializes the package directory `src` into the non-existent path `dst` using the best
-    /// backend supported for `(src_dev, dst_dev)` and `mode`.
+    /// backend supported for `(src_dev, dst_dev)` and `mode`, with npm's modes under the process
+    /// umask and no npm `umask` config.
     ///
     /// Returns the [`Backend`] that was actually used.
     pub fn materialize(&self, src: &Path, dst: &Path, mode: Mode) -> Result<Backend, FsError> {
+        self.materialize_with_npm_umask(src, dst, mode, Umask::default())
+    }
+
+    /// Like [`Self::materialize`], but npm's `umask` config `npm_umask` also applies to the
+    /// package's files and directories, as pacote applies it. The package root directory gets
+    /// only the process umask, because pacote creates it with `mkdir` rather than through tar.
+    pub fn materialize_with_npm_umask(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mode: Mode,
+        npm_umask: Umask,
+    ) -> Result<Backend, FsError> {
+        let masks = Masks {
+            root: self.umask,
+            contents: self.umask.union(npm_umask),
+        };
+        self.materialize_masked(src, dst, mode, masks)
+    }
+
+    /// Copies (or clones) the extracted package `src` into the Ingestion staging path `dst`,
+    /// never hardlinking, and keeps each file's execute bits exactly as `src` has them. Write
+    /// access stays owner-only until the Store marks the tree read-only.
+    pub fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> Result<Backend, FsError> {
+        let masks = Masks {
+            root: INGESTION_UMASK,
+            contents: INGESTION_UMASK,
+        };
+        self.materialize_masked(src, dst, Mode::Mutable, masks)
+    }
+
+    fn materialize_masked(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mode: Mode,
+        masks: Masks,
+    ) -> Result<Backend, FsError> {
         let src_meta = fs::metadata(src).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 FsError::SourceNotDirectory {
@@ -451,7 +507,7 @@ impl Materializer {
             dst_dev: sys::device_id(&dst_parent_meta),
         };
 
-        self.materialize_for_pair(src, dst, mode, pair)
+        self.materialize_for_pair(src, dst, mode, pair, masks)
     }
 
     /// Probes filesystem capabilities between existing directories `dir_a` and `dir_b` and caches
@@ -515,14 +571,15 @@ impl Materializer {
         dst: &Path,
         mode: Mode,
         pair: DevicePair,
+        masks: Masks,
     ) -> Result<Backend, FsError> {
         #[cfg(target_os = "macos")]
         {
-            if let Some(backend) = self.try_macos_clonefile(src, dst, pair)? {
+            if let Some(backend) = self.try_macos_clonefile(src, dst, pair, masks)? {
                 return Ok(backend);
             }
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
         }
 
         #[cfg(target_os = "linux")]
@@ -535,14 +592,14 @@ impl Materializer {
                     self.non_cow_strategy_from_entry(pair, mode, &cached)
                 }
             };
-            self.materialize_by_walk(src, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             self.record_clone_unsupported(pair, FallbackReason::UnsupportedPlatform);
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, dst, mode, pair, strategy)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
         }
     }
 
@@ -552,6 +609,7 @@ impl Materializer {
         src: &Path,
         dst: &Path,
         pair: DevicePair,
+        masks: Masks,
     ) -> Result<Option<Backend>, FsError> {
         let cached = self.get_cached(pair);
         if matches!(cached.clone, Some(CachedClone::Unsupported(_))) {
@@ -561,7 +619,7 @@ impl Materializer {
         match sys::macos::clone_path(src, dst) {
             Ok(()) => {
                 let mut guard = CleanupGuard::new(dst.to_path_buf());
-                validate::finalize_cloned_tree(dst, self.umask)?;
+                validate::finalize_cloned_tree(dst, masks.root, masks.contents)?;
                 guard.disarm();
                 self.record_clone_supported(pair, Backend::Clonefile);
                 Ok(Some(Backend::Clonefile))
@@ -614,6 +672,7 @@ impl Materializer {
         mode: Mode,
         pair: DevicePair,
         initial_strategy: WalkStrategy,
+        masks: Masks,
     ) -> Result<Backend, FsError> {
         match fs::create_dir(dst) {
             Ok(()) => {}
@@ -632,11 +691,11 @@ impl Materializer {
         }
 
         let mut guard = CleanupGuard::new(dst.to_path_buf());
-        apply_dir_permissions(dst, self.umask)?;
+        apply_dir_permissions(dst, masks.root)?;
 
         let mut state = WalkState {
             mode,
-            umask: self.umask,
+            umask: masks.contents,
             pair,
             strategy: initial_strategy,
             used_reflink: false,
@@ -987,16 +1046,28 @@ impl TreeCopier for Materializer {
         // Ingestion must always create an independent tree (CoW clone or real copy, never
         // hardlinks to `src`), because `Store::ingest_dir` marks the staged tree read-only and
         // the caller may independently modify or delete `src`.
-        self.materialize(src, dst, Mode::Mutable)
+        self.copy_for_ingestion(src, dst)
             .map(|_| ())
             .map_err(FsError::into_io_error)
     }
 }
 
 impl PackageMaterializer for Materializer {
-    fn materialize_package(&self, src: &Path, dst: &Path, mutable: bool) -> io::Result<()> {
+    fn materialize_package(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mutable: bool,
+        npm_umask: Umask,
+    ) -> io::Result<()> {
         let mode = if mutable { Mode::Mutable } else { Mode::Shared };
-        self.materialize(src, dst, mode)
+        self.materialize_with_npm_umask(src, dst, mode, npm_umask)
+            .map(|_| ())
+            .map_err(FsError::into_io_error)
+    }
+
+    fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        Materializer::copy_for_ingestion(self, src, dst)
             .map(|_| ())
             .map_err(FsError::into_io_error)
     }
@@ -1193,6 +1264,7 @@ enum WalkStrategy {
 
 struct WalkState {
     mode: Mode,
+    /// Mask for the package's files and directories (see [`Masks::contents`]).
     umask: Umask,
     pair: DevicePair,
     strategy: WalkStrategy,
@@ -1454,11 +1526,15 @@ mod tests {
 
         let bin_path = root.join("bin/cli.js");
         fs::write(&bin_path, "#!/usr/bin/env node\nconsole.log('hi');\n").unwrap();
+        // Executable only by its owner, as some tarballs ship scripts.
+        let owner_exec = root.join("bin/owner.sh");
+        fs::write(&owner_exec, "#!/bin/sh\n").unwrap();
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o744)).unwrap();
             std::os::unix::fs::symlink("../lib/index.js", root.join("bin/link-index.js")).unwrap();
         }
     }
@@ -1633,14 +1709,15 @@ mod tests {
             for dir in ["", "lib", "lib/nested", "bin"] {
                 assert_eq!(mode_bits(&shared_dst.join(dir)), 0o750, "dir `{dir}`");
             }
-            let (file_mode, exec_mode) = if shared_backend == Backend::Hardlink {
-                (0o444, 0o555)
+            let (file_mode, exec_mode, owner_exec_mode) = if shared_backend == Backend::Hardlink {
+                (0o444, 0o555, 0o544)
             } else {
-                (0o640, 0o750)
+                (0o640, 0o750, 0o740)
             };
             assert_eq!(mode_bits(&shared_dst.join("package.json")), file_mode);
             assert_eq!(mode_bits(&shared_dst.join("lib/empty.txt")), file_mode);
             assert_eq!(mode_bits(&shared_dst.join("bin/cli.js")), exec_mode);
+            assert_eq!(mode_bits(&shared_dst.join("bin/owner.sh")), owner_exec_mode);
         }
         fs::remove_dir_all(&shared_dst_2).expect("Shared materialization must be removable");
         assert!(entry.path().join("package.json").exists());
@@ -1677,6 +1754,12 @@ mod tests {
             assert_eq!(mode_bits(&mutable_dst.join("package.json")), 0o640);
             assert_eq!(mode_bits(&mutable_dst.join("lib/nested/data.bin")), 0o640);
             assert_eq!(mode_bits(&mutable_dst.join("bin/cli.js")), 0o750);
+            // Only the owner's execute bit survives from the `0o744` source file.
+            assert_eq!(mode_bits(&mutable_dst.join("bin/owner.sh")), 0o740);
+
+            // The Store Entry keeps each class's execute bit.
+            assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), 0o555);
+            assert_eq!(mode_bits(&entry.path().join("bin/owner.sh")), 0o544);
 
             // Store Entry remains strictly read-only.
             assert_eq!(mode_bits(entry.path()) & 0o222, 0);
@@ -1951,6 +2034,76 @@ mod tests {
             assert!(matches!(err, FsError::InvalidDestination { .. }), "{err}");
             assert!(!src.join("copy").exists());
         }
+    }
+
+    /// pacote masks the package's files and directories with npm's `umask` config, but creates
+    /// the package root with `mkdir`, so only the process umask applies to the root.
+    #[cfg(unix)]
+    #[test]
+    fn npm_umask_config_masks_package_contents_but_not_the_package_root() {
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let (_store, entry) = ingest_sample_entry(&store_root, "umask-pkg", 0x51);
+        let nm = temp.path().join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        let mat = Materializer::with_umask(Umask::new(0o002));
+
+        for mode in [Mode::Shared, Mode::Mutable] {
+            let plain = nm.join(format!("plain-{mode:?}"));
+            let backend = mat.materialize(entry.path(), &plain, mode).unwrap();
+            let masked = nm.join(format!("masked-{mode:?}"));
+            mat.materialize_with_npm_umask(entry.path(), &masked, mode, Umask::new(0o022))
+                .unwrap();
+
+            for dir in ["", "lib", "lib/nested", "bin"] {
+                assert_eq!(mode_bits(&plain.join(dir)), 0o775, "{mode:?} dir `{dir}`");
+            }
+            assert_eq!(mode_bits(&masked), 0o775, "{mode:?} package root");
+            for dir in ["lib", "lib/nested", "bin"] {
+                assert_eq!(mode_bits(&masked.join(dir)), 0o755, "{mode:?} dir `{dir}`");
+            }
+            if backend == Backend::Hardlink {
+                continue;
+            }
+            // (file, process umask 0o002, plus npm `umask=0022`)
+            for (file, plain_mode, masked_mode) in [
+                ("package.json", 0o664, 0o644),
+                ("bin/cli.js", 0o775, 0o755),
+                ("bin/owner.sh", 0o764, 0o744),
+            ] {
+                assert_eq!(
+                    mode_bits(&plain.join(file)),
+                    plain_mode,
+                    "{mode:?} `{file}`"
+                );
+                assert_eq!(
+                    mode_bits(&masked.join(file)),
+                    masked_mode,
+                    "{mode:?} `{file}`"
+                );
+            }
+        }
+    }
+
+    /// The Ingestion copy ignores the Materializer's umask, so a Store Entry records each file's
+    /// execute bits even when the process umask would clear some of them.
+    #[cfg(unix)]
+    #[test]
+    fn ingestion_copy_keeps_execute_bits_under_a_restrictive_umask() {
+        let temp = ForceCleanDir::new();
+        let src = temp.path().join("src");
+        create_sample_package(&src, "ingest-umask");
+        let store = Store::with_copier(
+            temp.path().join("store"),
+            Materializer::with_umask(Umask::new(0o077)),
+        );
+        let entry = store.ingest_dir(&sample_integrity(0x52), &src).unwrap();
+        assert_eq!(mode_bits(entry.path()), 0o555);
+        assert_eq!(mode_bits(&entry.path().join("lib")), 0o555);
+        assert_eq!(mode_bits(&entry.path().join("package.json")), 0o444);
+        assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), 0o555);
+        assert_eq!(mode_bits(&entry.path().join("bin/owner.sh")), 0o544);
     }
 
     #[test]
