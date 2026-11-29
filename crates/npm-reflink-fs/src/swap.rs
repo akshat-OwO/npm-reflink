@@ -1051,6 +1051,11 @@ mod tests {
 
         let root = Arc::new(TempDir::new().unwrap());
         let target = root.path().join("node_modules");
+        // Seed `target` so the reader counts every failed lookup from the start. Publishing to an
+        // absent target is covered by `swap_into_fresh_and_existing_target_preserves_or_wipes_dot_entries`.
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("id.txt"), "seed").unwrap();
+        fs::write(target.join("check.txt"), "seed").unwrap();
         // Workers plus the reader.
         let barrier = Arc::new(Barrier::new(WORKERS + 1));
         let swaps_done = Arc::new(AtomicUsize::new(0));
@@ -1060,7 +1065,6 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             let swaps_done = Arc::clone(&swaps_done);
             thread::spawn(move || {
-                let mut seen = false;
                 let mut missing = 0usize;
                 let mut first_missing = None;
                 for iter in 0..ITERS {
@@ -1069,13 +1073,11 @@ mod tests {
                     loop {
                         let all_swapped = swaps_done.load(Ordering::SeqCst) >= WORKERS * (iter + 1);
                         match fs::metadata(&target) {
-                            Ok(meta) if meta.is_dir() => seen = true,
-                            // `target` does not exist until the first swap creates it.
-                            other if seen => {
+                            Ok(meta) if meta.is_dir() => {}
+                            other => {
                                 missing += 1;
                                 first_missing.get_or_insert(format!("iter {iter}: {other:?}"));
                             }
-                            _ => {}
                         }
                         if all_swapped {
                             break;
