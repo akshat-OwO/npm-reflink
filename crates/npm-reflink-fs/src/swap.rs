@@ -1033,25 +1033,92 @@ mod tests {
         assert!(target.exists(), "must never delete real node_modules");
     }
 
+    /// Workers swap concurrently while a reader keeps checking that `target` is present. Barriers
+    /// keep the deletes of displaced trees apart from those checks: on APFS, `stat(target)` can
+    /// fail with `ENOENT` when another thread swaps out and deletes the directory the lookup had
+    /// already resolved, although the name `target` was never unbound. In production the project
+    /// lock serializes swaps of one target. Each phase catches its panic so a failing worker still
+    /// reaches the barriers instead of hanging the others.
     #[test]
     fn concurrent_swaps_all_succeed_and_leave_intact_tree() {
+        use std::{
+            panic::{self, AssertUnwindSafe},
+            sync::{Barrier, atomic::AtomicUsize},
+        };
+
+        const WORKERS: usize = 8;
+        const ITERS: usize = 4;
+
         let root = Arc::new(TempDir::new().unwrap());
         let target = root.path().join("node_modules");
+        // Workers plus the reader.
+        let barrier = Arc::new(Barrier::new(WORKERS + 1));
+        let swaps_done = Arc::new(AtomicUsize::new(0));
+
+        let reader = {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            let swaps_done = Arc::clone(&swaps_done);
+            thread::spawn(move || {
+                let mut seen = false;
+                let mut missing = 0usize;
+                let mut first_missing = None;
+                for iter in 0..ITERS {
+                    // Stat until every worker has swapped in this iteration; the final stat
+                    // still runs before any delete.
+                    loop {
+                        let all_swapped = swaps_done.load(Ordering::SeqCst) >= WORKERS * (iter + 1);
+                        match fs::metadata(&target) {
+                            Ok(meta) if meta.is_dir() => seen = true,
+                            // `target` does not exist until the first swap creates it.
+                            other if seen => {
+                                missing += 1;
+                                first_missing.get_or_insert(format!("iter {iter}: {other:?}"));
+                            }
+                            _ => {}
+                        }
+                        if all_swapped {
+                            break;
+                        }
+                    }
+                    barrier.wait();
+                    barrier.wait();
+                }
+                (missing, first_missing)
+            })
+        };
 
         let mut handles = Vec::new();
-        for worker in 0..8usize {
+        for worker in 0..WORKERS {
             let root = Arc::clone(&root);
+            let barrier = Arc::clone(&barrier);
+            let swaps_done = Arc::clone(&swaps_done);
             handles.push(thread::spawn(move || {
                 let target = root.path().join("node_modules");
-                for iter in 0..4usize {
-                    let staged = create_staging(&target, TEST_UMASK).unwrap();
-                    let payload = format!("worker-{worker}-iter-{iter}");
-                    fs::write(staged.join("id.txt"), &payload).unwrap();
-                    fs::write(staged.join("check.txt"), &payload).unwrap();
-                    commit_staging(&staged, &target, false, None).unwrap();
+                let mut first_panic = None;
+                for iter in 0..ITERS {
+                    let swapped = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let staged = create_staging(&target, TEST_UMASK).unwrap();
+                        let payload = format!("worker-{worker}-iter-{iter}");
+                        fs::write(staged.join("id.txt"), &payload).unwrap();
+                        fs::write(staged.join("check.txt"), &payload).unwrap();
+                        let swap = stage_swap(&staged, &target, false, None).unwrap();
+                        assert!(target.is_dir(), "worker {worker} iter {iter}");
+                        swap
+                    }));
+                    swaps_done.fetch_add(1, Ordering::SeqCst);
 
-                    // Immediately after commit, `target` must exist and hold a consistent pair.
-                    assert!(target.is_dir());
+                    barrier.wait();
+                    let committed = swapped.and_then(|swap| {
+                        panic::catch_unwind(AssertUnwindSafe(|| swap.commit().unwrap()))
+                    });
+                    if let Err(payload) = committed {
+                        first_panic.get_or_insert(payload);
+                    }
+                    barrier.wait();
+                }
+                if let Some(payload) = first_panic {
+                    panic::resume_unwind(payload);
                 }
             }));
         }
@@ -1059,6 +1126,11 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        let (missing, first_missing) = reader.join().unwrap();
+        assert_eq!(
+            missing, 0,
+            "target was missing during concurrent swaps, first: {first_missing:?}"
+        );
 
         let id = fs::read_to_string(target.join("id.txt")).unwrap();
         let check = fs::read_to_string(target.join("check.txt")).unwrap();
