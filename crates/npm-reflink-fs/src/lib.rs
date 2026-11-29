@@ -621,14 +621,13 @@ impl Materializer {
         // directory next to `dst`, finalize it there, then move it into place.
         let private = if masks.contents.hides_from_group_or_other() {
             let parent = existing_parent(dst)?;
-            let dir = tempfile::Builder::new()
-                .prefix(".npm-reflink-clone-")
-                .tempdir_in(parent)
-                .map_err(|source| FsError::Io {
+            let dir = owner_only_tempdir_in(parent, ".npm-reflink-clone-").map_err(|source| {
+                FsError::Io {
                     operation: "create_dir",
                     path: parent.to_path_buf(),
                     source,
-                })?;
+                }
+            })?;
             Some(dir)
         } else {
             None
@@ -1384,8 +1383,14 @@ fn is_debug_enabled() -> bool {
 /// `0o700` (not `0o777` minus umask), so other users cannot tamper with the probe. Dropping the
 /// returned [`tempfile::TempDir`] removes it and only what the probe put inside.
 fn probe_scratch_dir(dir: &Path) -> io::Result<tempfile::TempDir> {
+    owner_only_tempdir_in(dir, ".npm-reflink-probe-")
+}
+
+/// Creates a temporary directory in `dir` that only its owner can traverse (`0o700`), whatever
+/// the process umask. `tempfile`'s default mode is `0o777` minus the umask.
+fn owner_only_tempdir_in(dir: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".npm-reflink-probe-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2059,6 +2064,9 @@ mod tests {
             0,
             "group/other bits must be clear"
         );
+        // The private clone directory comes from the same helper.
+        let clone_dir = owner_only_tempdir_in(temp.path(), ".npm-reflink-clone-").unwrap();
+        assert_eq!(mode_bits(clone_dir.path()) & 0o777, 0o700);
     }
 
     #[test]
