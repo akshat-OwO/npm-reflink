@@ -400,14 +400,18 @@ dir_identity() {
 
 # Whether the VM under the name is the one this lima-up created: lima-up passes a random owner
 # token to `sandbox.sh up` before the VM exists, and Lima stores it in the instance's lima.yaml. A
-# VM that held the name before, took it during startup, or replaced this one later lacks it.
+# VM that held the name before, or took it during startup, lacks it. `limactl clone` copies
+# lima.yaml, so once startup succeeds lima-up also records the directory identity, which a clone
+# put back under the name does not share. After a failed startup only the token is on record.
 lima_owned() {
-  local token dir
+  local token dir recorded
   token="$(marker_get owner)"
   [ -n "$token" ] || return 1
   dir="$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)" || return 1
   [ -n "$dir" ] && [ -f "${dir}/lima.yaml" ] || return 1
-  grep -Fxq "  ownerToken: \"${token}\"" "${dir}/lima.yaml"
+  grep -Fxq "  ownerToken: \"${token}\"" "${dir}/lima.yaml" || return 1
+  recorded="$(marker_get instance)"
+  [ -z "$recorded" ] || [ "$(dir_identity "$dir")" = "$recorded" ]
 }
 
 # disk_identity <inventory> <name>: identity of disk <name> in a `limactl disk list --json`
@@ -419,9 +423,9 @@ disk_identity() {
 }
 
 # The marker records exactly what this lima-up created, as it creates it: one `disk=<name>
-# <identity>` line per disk, then `owner=<token>` before the VM is created, and `state=ready` once
-# the VM is up. lima-down deletes only the disks whose identity still matches and the VM that
-# carries the token.
+# <identity>` line per disk, then `owner=<token>` before the VM is created, `instance=<identity>`
+# once it is up, and `state=ready`. lima-down deletes only the disks whose identity still matches
+# and the VM that carries the token (and, when recorded, the identity).
 marker_get() {
   sed -n "s/^$1=//p" "$LIMA_MARKER"
 }
@@ -471,6 +475,10 @@ cmd_lima_up() {
   NPM_REFLINK_SANDBOX_OWNER="$token" "${REPO_ROOT}/scripts/sandbox.sh" up || lima_up_failed "sandbox.sh up failed"
   lima_owned \
     || lima_up_failed "${LIMA_INSTANCE} does not carry this run's owner token (sandbox.sh reused it, or another process replaced it); lima-down will leave it"
+  identity="$(dir_identity "$(limactl list --format '{{.Dir}}' "$LIMA_INSTANCE" 2>/dev/null)")" \
+    || lima_up_failed "cannot read the identity of ${LIMA_INSTANCE}"
+  printf 'instance=%s\n' "$identity" >> "$LIMA_MARKER"
+  lima_owned || lima_up_failed "${LIMA_INSTANCE} changed while lima-up recorded it; lima-down will leave it"
   sed -i.bak 's/^state=starting$/state=ready/' "$LIMA_MARKER" && rm -f "${LIMA_MARKER}.bak"
   log "Started ${LIMA_INSTANCE} and its disks; lima-down will delete them"
 }
@@ -496,7 +504,7 @@ cmd_lima_down() {
       limactl delete --force "$LIMA_INSTANCE" || die "cannot delete ${LIMA_INSTANCE}; keeping the marker so lima-down can retry"
       log "Deleted ${LIMA_INSTANCE}"
     else
-      log "${LIMA_INSTANCE} does not carry this lima-up's owner token; leaving it alone"
+      log "${LIMA_INSTANCE} is not the VM this lima-up created (no owner token, or a clone or replacement); leaving it alone"
       kept=1
     fi
   fi
