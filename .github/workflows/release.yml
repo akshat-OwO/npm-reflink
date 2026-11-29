@@ -321,11 +321,26 @@ jobs:
       # leak or rotate. Trusted publishing attests provenance on its own, so there is no
       # --provenance flag. `--ignore-scripts` keeps lifecycle scripts from changing what the
       # verify job installed.
+      #
+      # When an earlier attempt of this run already published this exact tarball and then failed
+      # at the tag or the GitHub Release, "Re-run failed jobs" skips the publish instead of
+      # failing on an immutable version. Any other tarball under this version is an error.
       - name: Publish to npm
         if: ${{ !inputs.dry_run }}
         env:
           TARBALL: ${{ steps.artifact.outputs.tarball }}
-        run: npm publish "$TARBALL" --access public --ignore-scripts --tag "$DIST_TAG"
+        run: |
+          local_integrity="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | base64 -w0)"
+          published="$(npm view "npm-reflink@${VERSION}" dist.integrity 2>/dev/null || true)"
+          if [ "$published" = "$local_integrity" ]; then
+            echo "npm-reflink@${VERSION} is already published from this tarball; skipping."
+            exit 0
+          fi
+          if [ -n "$published" ]; then
+            echo "::error::npm-reflink@${VERSION} is on npm with integrity ${published}, not ${local_integrity}"
+            exit 1
+          fi
+          npm publish "$TARBALL" --access public --ignore-scripts --tag "$DIST_TAG"
 
       # The dispatch released a commit with no tag behind it. Creating one keeps every
       # published version reachable from git. Preflight refused a tag at another commit, so an
