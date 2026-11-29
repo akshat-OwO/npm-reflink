@@ -134,24 +134,36 @@ npm 10, 11, and 12 are tested in CI. The npm package needs Node.js 18 or later.
 
 ## Benchmarks
 
-[`docs/benchmarks.md`](docs/benchmarks.md) describes the harness (`scripts/bench.sh`) and the
-baseline. The baseline was measured on 2026-11-28 before the hook existed, so it has no
-npm-reflink numbers yet. It compares npm, pnpm, and bun on `microsoft/TypeScript` @
-`050880ce59e3` with `--ignore-scripts`. Values are `hyperfine` means in seconds.
-`warm-worktree` is a fresh `git worktree` with a warm cache or store.
+[`docs/benchmarks.md`](docs/benchmarks.md) has the harness (`scripts/bench.sh`), the method,
+and every scenario. These numbers come from its quick pass on 2026-11-29. Times are `hyperfine`
+means. "Fresh worktree" is a new `git worktree` with a warm cache or store, which is the case
+npm-reflink is built for. "New disk" is the `df` block delta for that worktree.
 
-| Filesystem | Scenario | `npm ci` | `npm install` | `pnpm --frozen-lockfile` | `bun install` |
-| --- | --- | ---: | ---: | ---: | ---: |
-| macOS APFS | `cold` | 3.132 s | 2.678 s | 4.854 s | 2.751 s |
-| macOS APFS | `warm-worktree` | 0.840 ± 0.015 s | 0.833 ± 0.004 s | 0.298 ± 0.019 s | 0.170 ± 0.001 s |
-| macOS APFS | `repeat` | 1.092 ± 0.019 s | 0.195 ± 0.011 s | 0.093 ± 0.013 s | 0.081 ± 0.023 s |
-| Linux Btrfs (Lima) | `warm-worktree` | 1.011 ± 0.062 s | 0.976 ± 0.005 s | 0.238 ± 0.070 s | 0.065 ± 0.001 s |
-| Linux XFS `reflink=1` (Lima) | `warm-worktree` | 1.170 ± 0.100 s | 1.075 ± 0.034 s | 0.054 ± 0.001 s | 0.013 ± 0.001 s |
-| Linux ext4 (Lima) | `warm-worktree` | 1.133 ± 0.079 s | 1.084 ± 0.015 s | 0.082 ± 0.002 s | 0.019 ± 0.002 s |
+`microsoft/TypeScript` (395 packages, about 153 to 185 MiB of `node_modules`). npm-reflink takes
+the Fast-Path Install on every filesystem:
 
-On the same run, a warm-cache `npm ci` worktree on APFS allocated 157.9 MiB of new blocks for a
-152.7 MiB `node_modules`, and `pnpm` allocated 5.1 MiB. `docs/benchmarks.md` has every
-scenario and filesystem, and the disk usage table.
+| Filesystem | `npm ci` | `pnpm` | `bun` | npm-reflink | New disk: `npm ci` | New disk: npm-reflink |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS APFS | 0.901 s | 0.331 s | 0.236 s | **0.306 s** | 157.8 MiB | **3.5 MiB** |
+| Linux Btrfs (Lima) | 0.988 s | 0.204 s | 0.073 s | **0.131 s** | 179.2 MiB | **19.1 MiB** |
+| Linux XFS `reflink=1` (Lima) | 1.079 s | 0.079 s | 0.032 s | **0.101 s** | 183.7 MiB | **4.0 MiB** |
+| Linux ext4 (Lima) | 1.062 s | 0.080 s | 0.018 s | **0.031 s** | 184.6 MiB | **5.3 MiB** |
+
+`microsoft/vscode` 1.148.0 on macOS APFS (root `package.json`, 1,471 packages, 1.6 GiB of
+`node_modules`). VS Code now uses pnpm, so the harness generates a `package-lock.json` for it,
+and npm needs `legacy-peer-deps=true` for that tree. The Fast-Path Install does not support
+that setting, so npm installs and the Extract Hook serves every package from the Package Store:
+
+| | `npm ci` | `pnpm` | `bun` | npm-reflink |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh worktree | 5.208 s | 0.882 s | 0.523 s | **1.894 s** |
+| New disk | 1,646.9 MiB | 19.8 MiB | 13.3 MiB | **14.3 MiB** |
+
+npm-reflink keeps `npm ci` and its lockfile, and its disk use per worktree is close to pnpm's and
+bun's. It does not beat them on time. A cold install, with empty caches, is not faster than
+`npm ci`: npm still fetches every tarball, and npm-reflink also adds each package to the store. In
+this pass a cold install took 0.93 to 1.06 times as long as `npm ci`, except on ext4, where it took
+2.4 times as long (one run each).
 
 ## Limitations
 
