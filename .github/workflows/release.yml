@@ -250,13 +250,61 @@ jobs:
             --version "$VERSION" \
             --archives archives
 
+  # Dry runs end here, in a job with read-only repository access and no OIDC token, so a dry run
+  # from any branch never enters the `release` environment that npm trusts.
+  publish-dry-run:
+    name: Publish (dry run)
+    if: ${{ inputs.dry_run }}
+    needs: [preflight, quality, build, package, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      DIST_TAG: ${{ needs.preflight.outputs.dist_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install release npm
+        run: |
+          npm install --global npm@12.2.3
+          npm --version
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-dist
+
+      - name: Download binary archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+
+      - name: Check the release artifacts
+        run: scripts/release/check-artifacts.sh --version "$VERSION" --archives archives --npm-dist npm-dist
+
+      # Packs and validates the publish without uploading, with the real job's command and flags.
+      - name: Publish to npm (dry run)
+        run: npm publish "npm-dist/npm-reflink-${VERSION}.tgz" --dry-run --access public --ignore-scripts --tag "$DIST_TAG"
+
   publish:
     name: Publish
+    if: ${{ !inputs.dry_run }}
     needs: [preflight, quality, build, package, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # npm's trusted publisher for this package is bound to this workflow file and this
-    # environment; the OIDC exchange fails from any other job or environment.
+    # environment; the OIDC exchange fails from any other job or environment. The environment
+    # allows deployments only from `main`. That rule, not the preflight ref check, is what stops
+    # a branch that edits this file from publishing: a dispatch runs the branch's own copy.
     environment: release
     permissions:
       # Push the release tag and create the GitHub Release.
@@ -271,6 +319,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      # "Re-run failed jobs" reuses preflight's outputs from the original attempt. If a newer
+      # stable version was released in between, publishing this one with `--tag latest` or
+      # `--latest` would move both latest pointers backwards, so check ordering again against the
+      # current tags. `--allow-published` accepts a version an earlier attempt already uploaded;
+      # the publish step below checks that it is this exact tarball.
+      - name: Recheck release ordering
+        run: scripts/release/resolve.sh --allow-published --sha "$GITHUB_SHA" "$VERSION"
 
       - name: Install Node
         uses: actions/setup-node@v7
@@ -296,26 +352,8 @@ jobs:
           path: archives
           merge-multiple: true
 
-      - name: Resolve the verified release artifacts
-        id: artifact
-        run: |
-          tarball="npm-dist/npm-reflink-${VERSION}.tgz"
-          test -f "$tarball"
-          count="$(find archives -name 'npm-reflink-*.tar.gz' | wc -l)"
-          if [ "$count" -ne 6 ]; then
-            echo "::error::expected 6 binary archives, found ${count}"
-            exit 1
-          fi
-          (cd archives && sha256sum -c ./*.sha256)
-          echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
-
-      # Packs and validates the publish without uploading, so a dry run exercises the same
-      # command and flags.
-      - name: Publish to npm (dry run)
-        if: ${{ inputs.dry_run }}
-        env:
-          TARBALL: ${{ steps.artifact.outputs.tarball }}
-        run: npm publish "$TARBALL" --dry-run --access public --ignore-scripts --tag "$DIST_TAG"
+      - name: Check the release artifacts
+        run: scripts/release/check-artifacts.sh --version "$VERSION" --archives archives --npm-dist npm-dist
 
       # Authentication is the OIDC exchange with npm's trusted publisher: no NPM_TOKEN exists to
       # leak or rotate. Trusted publishing attests provenance on its own, so there is no
@@ -326,11 +364,9 @@ jobs:
       # at the tag or the GitHub Release, "Re-run failed jobs" skips the publish instead of
       # failing on an immutable version. Any other tarball under this version is an error.
       - name: Publish to npm
-        if: ${{ !inputs.dry_run }}
-        env:
-          TARBALL: ${{ steps.artifact.outputs.tarball }}
         run: |
-          local_integrity="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | base64 -w0)"
+          tarball="npm-dist/npm-reflink-${VERSION}.tgz"
+          local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
           published="$(npm view "npm-reflink@${VERSION}" dist.integrity 2>/dev/null || true)"
           if [ "$published" = "$local_integrity" ]; then
             echo "npm-reflink@${VERSION} is already published from this tarball; skipping."
@@ -340,13 +376,12 @@ jobs:
             echo "::error::npm-reflink@${VERSION} is on npm with integrity ${published}, not ${local_integrity}"
             exit 1
           fi
-          npm publish "$TARBALL" --access public --ignore-scripts --tag "$DIST_TAG"
+          npm publish "$tarball" --access public --ignore-scripts --tag "$DIST_TAG"
 
       # The dispatch released a commit with no tag behind it. Creating one keeps every
       # published version reachable from git. Preflight refused a tag at another commit, so an
       # existing tag here is a rerun after a failure further down.
       - name: Create the release tag
-        if: ${{ !inputs.dry_run }}
         run: |
           existing="$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | cut -f 1)"
           if [ -n "$existing" ]; then
@@ -363,14 +398,12 @@ jobs:
       # Notes start at the previous stable release for stable versions, so a release lists
       # everything since the last one users could install by default, prereleases included.
       - name: Publish the GitHub Release
-        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ needs.preflight.outputs.name }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           MAKE_LATEST: ${{ needs.preflight.outputs.make_latest }}
           NOTES_START_TAG: ${{ needs.preflight.outputs.notes_start_tag }}
-          TARBALL: ${{ steps.artifact.outputs.tarball }}
         run: |
           notes_args=()
           if [ -n "$NOTES_START_TAG" ]; then
@@ -388,4 +421,4 @@ jobs:
             --latest="$MAKE_LATEST" \
             archives/npm-reflink-*.tar.gz \
             archives/npm-reflink-*.tar.gz.sha256 \
-            "$TARBALL"
+            "npm-dist/npm-reflink-${VERSION}.tgz"

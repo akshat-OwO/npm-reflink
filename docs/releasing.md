@@ -27,15 +27,26 @@ The maintainer does these steps once:
 
 1. Publish a placeholder version of `npm-reflink` by hand, so the package name exists.
 2. On npmjs.com, add a trusted publisher for the package. Use repository
-   `akshat-OwO/npm-reflink`, workflow `release.yml`, and environment `release`.
-3. In the repository settings, create the `release` environment.
+   `akshat-OwO/npm-reflink`, workflow `release.yml`, and environment `release`. Select
+   **Allow npm publish**: the workflow runs `npm publish` directly, and a new trusted publisher
+   allows only staged publishing by default.
+3. In the repository settings, create the `release` environment. Under **Deployment branches
+   and tags**, select **Selected branches and tags** and add the branch rule `main`. Optionally,
+   add required reviewers so that each real release waits for approval.
 
 The publish job authenticates through OIDC. There is no `NPM_TOKEN` secret.
 
+The `main` branch rule is the boundary that keeps branches from publishing. A dispatch runs the
+workflow file from the ref it targets, so a branch could remove the workflow's own `main`
+check. It cannot change the environment rule, and npm accepts OIDC tokens only from the
+`release` environment.
+
 ## Do a dry run
 
-A dry run builds, packs, and verifies everything, and runs `npm publish --dry-run`. It does not
-publish to npm, push a tag, or create a GitHub Release. Do a dry run before every real release.
+A dry run builds, packs, and verifies everything, and runs `npm publish --dry-run` in the
+`publish-dry-run` job. That job has read-only repository access, no OIDC token, and does not
+use the `release` environment. A dry run does not publish to npm, push a tag, or create a GitHub
+Release. Do a dry run before every real release.
 
 1. Start the run:
 
@@ -91,7 +102,8 @@ Users install it with `npm i -g npm-reflink@alpha`.
 | `build` | Builds and smoke-tests the six binaries, then archives them with checksums. |
 | `package` | Vendors every binary into the npm package and runs `npm pack`. |
 | `verify` | Installs the tarball with `npm i -g` on macOS and Linux (x64 and arm64), then runs `--version`, `doctor`, `enable`, and `install.sh`. It also checks that the hook records the native binary. |
-| `publish` | Publishes to npm, pushes the tag, and creates the GitHub Release. |
+| `publish-dry-run` | Dry runs only. Checks the artifacts and runs `npm publish --dry-run`. |
+| `publish` | Real releases only. Rechecks release ordering, publishes to npm, pushes the tag, and creates the GitHub Release. |
 
 `preflight` stops the run if one of these conditions is true:
 
@@ -132,7 +144,9 @@ scripts/release/verify-package.sh --tarball /tmp/rel/npm/npm-reflink-0.1.0.tgz -
 - **Before `publish`:** nothing was published. Fix the cause, and dispatch the release again.
 - **In `publish`, after `npm publish`:** select **Re-run failed jobs**. The publish step detects
   that npm already has this exact tarball and skips it. The tag and GitHub Release steps then
-  run again. The tag step accepts a tag that already exists at the dispatched commit.
+  run again. The tag step accepts a tag that already exists at the dispatched commit. The
+  rerun first runs `resolve.sh --allow-published` again, so it stops if a newer stable version
+  was released in the meantime.
 - **If the GitHub Release exists but is incomplete:** delete it with `gh release delete v<version>`
   (keep the tag), then re-run the failed jobs.
 
