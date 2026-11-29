@@ -1,0 +1,40 @@
+{
+  "name": "npm-reflink",
+  "version": "0.0.0",
+  "description": "Machine-wide package store for npm: materializes node_modules with copy-on-write clones or hardlinks.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akshat-OwO/npm-reflink.git"
+  },
+  "homepage": "https://github.com/akshat-OwO/npm-reflink#readme",
+  "bugs": {
+    "url": "https://github.com/akshat-OwO/npm-reflink/issues"
+  },
+  "keywords": [
+    "npm",
+    "node_modules",
+    "reflink",
+    "copy-on-write",
+    "clonefile",
+    "package-store"
+  ],
+  "bin": {
+    "npm-reflink": "bin/npm-reflink.js"
+  },
+  "files": [
+    "bin/",
+    "vendor/"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

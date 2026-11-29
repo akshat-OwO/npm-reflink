@@ -128,7 +128,7 @@ mod tests {
         let path = ensure_hook_file(home.path(), Some(bin)).unwrap();
         assert_eq!(path, home.path().join(".npm-reflink/hook.cjs"));
         let content1 = fs::read_to_string(&path).unwrap();
-        assert!(content1.contains(HOOK_VERSION));
+        assert!(content1.starts_with(&format!("// npm-reflink-hook-version: {HOOK_VERSION}\n")));
         assert!(content1.contains("/tmp/bin/npm-reflink"));
 
         // Set a distinct mtime to verify a second identical call does not rewrite the file.
@@ -149,8 +149,9 @@ mod tests {
             "unchanged hook should not be rewritten"
         );
 
-        // Corrupt / older version triggers atomic rewrite.
-        fs::write(&path, "// npm-reflink-hook-version: 0.0.0\n").unwrap();
+        // Corrupt / other version triggers atomic rewrite. The header names a version no build
+        // carries, since `main` itself builds as `0.0.0`.
+        fs::write(&path, "// npm-reflink-hook-version: 0.0.0-stale\n").unwrap();
         let path3 = ensure_hook_file(home.path(), Some(bin)).unwrap();
         assert_eq!(path3, path);
         assert_eq!(fs::read_to_string(&path).unwrap(), content1);

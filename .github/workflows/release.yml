@@ -1,0 +1,427 @@
+# Publishes npm-reflink: the `npm-reflink` npm package, six prebuilt binaries, and a GitHub
+# Release.
+#
+# The version is the only real input. `0.1.0` goes to npm's `latest` dist-tag; a prerelease
+# goes to a dist-tag named after its identifier, so `0.2.0-alpha.1` publishes to `alpha` and a
+# new channel needs no configuration. There is no tag trigger: a release happens because someone
+# dispatched one, and the workflow pushes the tag itself after npm accepts the package.
+#
+# Versions are never committed. `main` carries the placeholder `0.0.0` in Cargo.toml and
+# npm/npm-reflink/package.json, and scripts/release/stamp-version.sh writes the input version
+# over it in every job that builds or packs, so no pull request is ever rebased over a version
+# bump.
+#
+# docs/releasing.md describes how to run a dry run and a real release.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 0.1.0 or 0.2.0-alpha.1"
+        required: true
+        type: string
+      dry_run:
+        description: "Build, pack, and verify, but publish nothing"
+        required: false
+        default: true
+        type: boolean
+
+# Releases are never cancelled mid-publish: a run killed between `npm publish` and the GitHub
+# Release leaves a version on the registry with no tag behind it. Queued runs wait instead.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Resolve release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      dist_tag: ${{ steps.release.outputs.dist_tag }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
+      make_latest: ${{ steps.release.outputs.make_latest }}
+      name: ${{ steps.release.outputs.name }}
+      notes_start_tag: ${{ steps.release.outputs.notes_start_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Dry runs may build any branch. A real release publishes only what `main` holds, so the
+      # registry never carries code that skipped review.
+      - name: Refuse to publish from a branch other than main
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Real releases run from main; this dispatch targets ${GITHUB_REF}. Dry runs may target any branch."
+            exit 1
+          fi
+
+      # Rejects anything that is not a semantic version, a version already on npm, a stable
+      # version below the newest stable tag, and an existing tag at another commit, before a
+      # build runs, so a typo fails in seconds rather than after the matrix. The logic and its
+      # tests live in scripts/release/ (resolve.sh, resolve.test.sh).
+      - id: release
+        name: Resolve version, dist-tag, and release flags
+        env:
+          VERSION: ${{ inputs.version }}
+        run: scripts/release/resolve.sh --sha "$GITHUB_SHA" "$VERSION"
+
+  # The same gate CI runs on pull requests, against the exact commit being released. A dispatch
+  # can target a commit that never passed a pull request, so this is not redundant with CI.
+  quality:
+    name: CI gate
+    needs: [preflight]
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # Every target reports, so one broken target still shows whether the others build.
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on Apple silicon; the smoke test runs it only under Rosetta.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          # Linux targets link with cargo-zigbuild: glibc builds against glibc 2.17 so the
+          # binary runs on older distributions than the runner's, and musl builds are static.
+          # Each runs on a runner of its own architecture so the smoke test executes it.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            zig_target: x86_64-unknown-linux-gnu.2.17
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            zig_target: aarch64-unknown-linux-gnu.2.17
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            zig_target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            zig_target: aarch64-unknown-linux-musl
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Stamp version
+        run: scripts/release/stamp-version.sh "$VERSION"
+
+      # Installs the toolchain pinned in rust-toolchain.toml, plus the release target.
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add "$TARGET"
+
+      - name: Install zig
+        if: ${{ matrix.zig_target }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Install cargo-zigbuild
+        if: ${{ matrix.zig_target }}
+        run: cargo install --locked cargo-zigbuild@0.24.1
+
+      # `--locked` fails the build if stamping left Cargo.lock out of step with Cargo.toml.
+      - name: Build release binary
+        env:
+          ZIG_TARGET: ${{ matrix.zig_target }}
+        run: |
+          if [ -n "$ZIG_TARGET" ]; then
+            cargo zigbuild --release --locked -p npm-reflink-cli --target "$ZIG_TARGET"
+          else
+            cargo build --release --locked -p npm-reflink-cli --target "$TARGET"
+          fi
+
+      - name: Smoke-test the binary
+        run: |
+          bin="target/${TARGET}/release/npm-reflink"
+          file "$bin"
+          if [ "$TARGET" = x86_64-apple-darwin ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta is not available on this runner; skipping the x86_64 run."
+            exit 0
+          fi
+          got="$("$bin" --version)"
+          echo "$got"
+          if [ "$got" != "npm-reflink ${VERSION}" ]; then
+            echo "::error::${TARGET} reports '${got}', expected 'npm-reflink ${VERSION}'"
+            exit 1
+          fi
+
+      - name: Archive
+        run: scripts/release/archive.sh "$TARGET" "target/${TARGET}/release/npm-reflink" dist
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  package:
+    name: Pack npm package
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download binary archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+
+      # Verifies every archive's checksum, vendors all six binaries under vendor/<target>/,
+      # stamps the version into the staged package.json, and runs `npm pack`.
+      - name: Assemble and pack
+        run: |
+          scripts/release/assemble-npm.sh --version "$VERSION" --archives archives --out npm-dist
+          tar -tzf "npm-dist/npm-reflink-${VERSION}.tgz"
+
+      - name: Upload npm tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: npm-dist/npm-reflink-${{ needs.preflight.outputs.version }}.tgz
+          if-no-files-found: error
+
+  # Installs the packed tarball the way users will, on each OS family and architecture the
+  # runners cover, and proves the hook records the native binary rather than the Node launcher.
+  verify:
+    name: Verify install (${{ matrix.os }})
+    needs: [preflight, build, package]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-dist
+
+      - name: Download binary archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+
+      - name: npm i -g, --version, doctor, enable, and install.sh
+        run: |
+          scripts/release/verify-package.sh \
+            --tarball "npm-dist/npm-reflink-${VERSION}.tgz" \
+            --version "$VERSION" \
+            --archives archives
+
+  # Dry runs end here, in a job with read-only repository access and no OIDC token, so a dry run
+  # from any branch never enters the `release` environment that npm trusts.
+  publish-dry-run:
+    name: Publish (dry run)
+    if: ${{ inputs.dry_run }}
+    needs: [preflight, quality, build, package, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      DIST_TAG: ${{ needs.preflight.outputs.dist_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install release npm
+        run: |
+          npm install --global npm@12.2.3
+          npm --version
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-dist
+
+      - name: Download binary archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+
+      - name: Check the release artifacts
+        run: scripts/release/check-artifacts.sh --version "$VERSION" --archives archives --npm-dist npm-dist
+
+      # Packs and validates the publish without uploading, with the real job's command and flags.
+      - name: Publish to npm (dry run)
+        run: npm publish "npm-dist/npm-reflink-${VERSION}.tgz" --dry-run --access public --ignore-scripts --tag "$DIST_TAG"
+
+  publish:
+    name: Publish
+    if: ${{ !inputs.dry_run }}
+    needs: [preflight, quality, build, package, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # npm's trusted publisher for this package is bound to this workflow file and this
+    # environment; the OIDC exchange fails from any other job or environment. The environment
+    # allows deployments only from `main`. That rule, not the preflight ref check, is what stops
+    # a branch that edits this file from publishing: a dispatch runs the branch's own copy.
+    environment: release
+    permissions:
+      # Push the release tag and create the GitHub Release.
+      contents: write
+      # The OIDC token npm exchanges for short-lived publish credentials. There is no
+      # long-lived NPM_TOKEN to fall back on.
+      id-token: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      DIST_TAG: ${{ needs.preflight.outputs.dist_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # "Re-run failed jobs" reuses preflight's outputs from the original attempt. If a newer
+      # stable version was released in between, publishing this one with `--tag latest` or
+      # `--latest` would move both latest pointers backwards, so check ordering again against the
+      # current tags and npm's `latest`. `--allow-published` accepts a version an earlier attempt
+      # already uploaded (the publish step below checks that it is this exact tarball); if it is
+      # no longer the newest, its release finishes with make_latest=false.
+      - id: recheck
+        name: Recheck release ordering
+        run: scripts/release/resolve.sh --allow-published --sha "$GITHUB_SHA" "$VERSION"
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Trusted publishing needs npm 11.5 or later; pin the npm that publishes.
+      - name: Install release npm
+        run: |
+          npm install --global npm@12.2.3
+          npm --version
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-dist
+
+      - name: Download binary archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+
+      - name: Check the release artifacts
+        run: scripts/release/check-artifacts.sh --version "$VERSION" --archives archives --npm-dist npm-dist
+
+      # Authentication is the OIDC exchange with npm's trusted publisher: no NPM_TOKEN exists to
+      # leak or rotate. Trusted publishing attests provenance on its own, so there is no
+      # --provenance flag. `--ignore-scripts` keeps lifecycle scripts from changing what the
+      # verify job installed.
+      #
+      # When an earlier attempt of this run already published this exact tarball and then failed
+      # at the tag or the GitHub Release, "Re-run failed jobs" skips the publish instead of
+      # failing on an immutable version. Any other tarball under this version is an error.
+      - name: Publish to npm
+        run: |
+          tarball="npm-dist/npm-reflink-${VERSION}.tgz"
+          local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
+          published="$(npm view "npm-reflink@${VERSION}" dist.integrity 2>/dev/null || true)"
+          if [ "$published" = "$local_integrity" ]; then
+            echo "npm-reflink@${VERSION} is already published from this tarball; skipping."
+            exit 0
+          fi
+          if [ -n "$published" ]; then
+            echo "::error::npm-reflink@${VERSION} is on npm with integrity ${published}, not ${local_integrity}"
+            exit 1
+          fi
+          npm publish "$tarball" --access public --ignore-scripts --tag "$DIST_TAG"
+
+      # The dispatch released a commit with no tag behind it. Creating one keeps every
+      # published version reachable from git. Preflight refused a tag at another commit, so an
+      # existing tag here is a rerun after a failure further down.
+      - name: Create the release tag
+        run: |
+          existing="$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | cut -f 1)"
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::${TAG} exists at ${existing}, not at ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists at ${GITHUB_SHA}."
+            exit 0
+          fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/${TAG}"
+
+      # Notes start at the previous stable release for stable versions, so a release lists
+      # everything since the last one users could install by default, prereleases included.
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.preflight.outputs.name }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          # From the recheck, not preflight, so a rerun never takes "latest" from a newer release.
+          MAKE_LATEST: ${{ steps.recheck.outputs.make_latest }}
+          NOTES_START_TAG: ${{ needs.preflight.outputs.notes_start_tag }}
+        run: |
+          notes_args=()
+          if [ -n "$NOTES_START_TAG" ]; then
+            notes_args=(--notes-start-tag "$NOTES_START_TAG")
+            echo "Generating notes from ${NOTES_START_TAG}."
+          else
+            echo "No previous stable release; using GitHub's default baseline."
+          fi
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$NAME" \
+            --generate-notes \
+            "${notes_args[@]}" \
+            --prerelease="$IS_PRERELEASE" \
+            --latest="$MAKE_LATEST" \
+            archives/npm-reflink-*.tar.gz \
+            archives/npm-reflink-*.tar.gz.sha256 \
+            "npm-dist/npm-reflink-${VERSION}.tgz"
