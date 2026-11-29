@@ -1,0 +1,17 @@
+{
+  "name": "e2e-scripts",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "preinstall": "node log-event.js",
+    "install": "node log-event.js",
+    "postinstall": "node log-event.js",
+    "prepare": "node log-event.js"
+  },
+  "dependencies": {
+    "esbuild": "0.24.2"
+  },
+  "allowScripts": {
+    "esbuild": true
+  }
+}

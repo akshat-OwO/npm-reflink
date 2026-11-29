@@ -126,6 +126,7 @@ cmd_up() {
     limactl start --yes \
       --name="$INSTANCE_NAME" \
       --param "repoDir=${REPO_ROOT}" \
+      --param "ownerToken=${NPM_REFLINK_SANDBOX_OWNER:-}" \
       "$TEMPLATE_PATH"
   fi
 

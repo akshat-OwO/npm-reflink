@@ -28,6 +28,9 @@ containerd:
 
 param:
   repoDir: "."
+  # Set by the verify-npm-reflink skill so its lima-down deletes only the VM its lima-up created:
+  # Lima keeps params in the instance's lima.yaml. Empty for a plain `scripts/sandbox.sh up`.
+  ownerToken: ""
 
 mountType: "virtiofs"
 mounts:
@@ -47,6 +50,11 @@ additionalDisks:
     mount: false
 
 provision:
+  # Lima rejects a param no provision step uses; this also lets the guest report its owner.
+  - mode: system
+    script: |
+      #!/bin/sh
+      printf '%s\n' "{{.Param.ownerToken}}" > /etc/npm-reflink-sandbox-owner
   - mode: system
     script: |
       #!/usr/bin/env bash

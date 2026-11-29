@@ -1,0 +1,10 @@
+{
+  "name": "e2e-linked",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "debug": "4.3.7",
+    "ms": "2.0.0",
+    "semver": "7.6.3"
+  }
+}

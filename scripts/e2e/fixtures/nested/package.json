@@ -1,0 +1,11 @@
+{
+  "name": "e2e-nested",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "postinstall": "cd sub && npm i --no-audit --no-fund"
+  },
+  "dependencies": {
+    "is-number": "7.0.0"
+  }
+}
