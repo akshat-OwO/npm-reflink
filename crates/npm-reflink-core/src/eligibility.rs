@@ -330,6 +330,8 @@ struct ConfigLayer {
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
+    /// Raw `extension-file` value (npm 12+), recorded whatever its value, even `null`.
+    extension_file: Option<String>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     cache: Option<String>,
@@ -350,6 +352,35 @@ pub struct NpmRuntime {
 }
 
 impl NpmRuntime {
+    /// Major version from npm's own `package.json`, or `None` when it cannot be read.
+    pub fn npm_major(&self) -> Option<u32> {
+        let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
+            return None;
+        }
+        val.get("version")
+            .and_then(serde_json::Value::as_str)?
+            .split('.')
+            .next()?
+            .parse::<u32>()
+            .ok()
+            .filter(|&m| m > 0)
+    }
+
+    /// Whether this npm may read manifest extensions (root `packageExtensions` and
+    /// `.npm-extension` files), which npm 12.0.0 introduced. An unknown version counts as yes, as
+    /// does an older npm that ships Arborist's extension modules.
+    pub(crate) fn reads_manifest_extensions(&self) -> bool {
+        if self.npm_major().is_none_or(|major| major >= 12) {
+            return true;
+        }
+        let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        ["package-extensions.js", "npm-extension.js"]
+            .iter()
+            .any(|file| fs::symlink_metadata(arborist_lib.join(file)).is_ok())
+    }
+
     /// Mirrors `workspaces/config/lib/index.js#L322-L344` (`loadGlobalPrefix`).
     fn default_global_prefix(
         &self,
@@ -538,6 +569,25 @@ impl NpmConfig {
             .iter()
             .find_map(|layer| layer.cache.as_ref())
             .map(|raw| expand_config_path(raw, cwd, home))
+    }
+
+    /// Returns the highest-precedence config source that sets `extension-file`, with its raw value.
+    /// The CLI flag is not covered here: `--extension-file` is an unsupported flag.
+    pub(crate) fn extension_file_setting(&self) -> Option<(&'static str, &str)> {
+        [
+            (ConfigSource::Env, &self.env),
+            (ConfigSource::Project, &self.project),
+            (ConfigSource::User, &self.user),
+            (ConfigSource::Global, &self.global),
+            (ConfigSource::Builtin, &self.builtin),
+        ]
+        .into_iter()
+        .find_map(|(source, layer)| {
+            layer
+                .extension_file
+                .as_deref()
+                .map(|value| (source.as_str(), value))
+        })
     }
 
     /// Resolves script-policy settings across all config layers (`builtin < global < user <
@@ -926,6 +976,11 @@ pub enum IneligibleReason {
     UnsupportedOverride {
         detail: String,
     },
+    /// npm manifest extension state (root `packageExtensions`, a `.npm-extension` file, the
+    /// `extension-file` config, or the lockfile state they record) is present.
+    ManifestExtension {
+        detail: String,
+    },
     OverrideConflict {
         name: String,
         spec: String,
@@ -1043,6 +1098,12 @@ impl fmt::Display for IneligibleReason {
             }
             Self::UnsupportedOverride { detail } => {
                 write!(f, "root `overrides` cannot be verified: {detail}")
+            }
+            Self::ManifestExtension { detail } => {
+                write!(
+                    f,
+                    "npm manifest extensions are not eligible in v1: {detail}"
+                )
             }
             Self::OverrideConflict {
                 name,
@@ -1282,6 +1343,14 @@ pub fn evaluate_dir_with_context(
             });
         }
     };
+
+    // npm 12 validates manifest extension state against the lockfile in `npm ci`
+    // (`lib/commands/ci.js#L95-L107`, npm `v12.2.3`), and `npm install` re-resolves under it.
+    if let Err(reason) = crate::manifest_extensions::check_manifest_extensions(
+        cwd, runtime, &config, &lockfile, &manifests,
+    ) {
+        return ineligible(reason);
+    }
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let decision = Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests);
@@ -2896,6 +2965,9 @@ fn apply_config_entry(
         }
         "script-shell" => {
             layer.script_shell = Some(parse_nullable_string_value(&value, env));
+        }
+        "extension-file" => {
+            layer.extension_file = Some(ini_value_display(&value));
         }
         "umask" => {
             layer.umask = Some(parse_enum_value(

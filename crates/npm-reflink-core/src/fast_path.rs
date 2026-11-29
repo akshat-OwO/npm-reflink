@@ -709,11 +709,7 @@ pub fn run_fast_path(
 
     let npm_major = opts
         .npm_major
-        .or_else(|| {
-            opts.runtime
-                .as_ref()
-                .and_then(detect_npm_major_from_runtime)
-        })
+        .or_else(|| opts.runtime.as_ref().and_then(NpmRuntime::npm_major))
         .unwrap_or(11);
     let policy = ScriptPolicy::resolve(npm_major, &manifests.root, &config, &argv_refs);
 
@@ -1136,21 +1132,6 @@ pub fn run_fast_path(
     );
     result.published_trees = published_trees;
     Ok(result)
-}
-
-fn detect_npm_major_from_runtime(runtime: &NpmRuntime) -> Option<u32> {
-    let raw = fs::read_to_string(runtime.npm_dir.join("package.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
-        return None;
-    }
-    val.get("version")
-        .and_then(serde_json::Value::as_str)?
-        .split('.')
-        .next()?
-        .parse::<u32>()
-        .ok()
-        .filter(|&m| m > 0)
 }
 
 fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> ScriptPackage<'_> {

@@ -218,6 +218,46 @@ pub struct LockfilePackage<'a> {
     /// Bundled dependencies declaration.
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,
+
+    /// npm 12 root-entry hash of the root `packageExtensions` rule set. `Some` whenever the key
+    /// is present, even with a `null` value.
+    #[serde(
+        default,
+        rename = "packageExtensionsHash",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions_hash: Option<serde_json::Value>,
+
+    /// npm 12 root-entry hash of the root `.npm-extension` file. `Some` whenever the key is
+    /// present, even with a `null` value.
+    #[serde(
+        default,
+        rename = "npmExtensionHash",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub npm_extension_hash: Option<serde_json::Value>,
+
+    /// npm 12 provenance of a root `packageExtensions` rule applied to this package's manifest.
+    /// `Some` whenever the key is present, even with a `null` value.
+    #[serde(
+        default,
+        rename = "packageExtensionsApplied",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions_applied: Option<serde_json::Value>,
+
+    /// npm 12 provenance of the root `.npm-extension` transform applied to this package's
+    /// manifest. `Some` whenever the key is present, even with a `null` value.
+    #[serde(
+        default,
+        rename = "npmExtensionApplied",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub npm_extension_applied: Option<serde_json::Value>,
 }
 
 impl<'a> LockfilePackage<'a> {
@@ -650,6 +690,16 @@ pub struct Manifest<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<serde_json::Value>,
 
+    /// Root `packageExtensions` (npm 12+). `Some` whenever the key is present, even with a `null`
+    /// value: npm 12 treats any value other than `undefined` as extension state.
+    #[serde(
+        default,
+        rename = "packageExtensions",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions: Option<serde_json::Value>,
+
     /// Lifecycle and package scripts (`scripts` object in `package.json`). Non-string entries are
     /// ignored.
     #[serde(default, deserialize_with = "borrowed::tolerant_cow_map")]
@@ -735,6 +785,7 @@ impl<'a> Manifest<'a> {
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
             overrides: self.overrides,
+            package_extensions: self.package_extensions,
             scripts: own_cow_map(self.scripts),
             gypfile: self.gypfile,
             allow_scripts: self.allow_scripts,
@@ -1351,6 +1402,17 @@ mod borrowed {
 
             deserializer.deserialize_str(CowVisitor(std::marker::PhantomData))
         }
+    }
+
+    /// Deserializes a present field as `Some`, including an explicit `null`, so callers can tell
+    /// a key set to `null` from a missing key (serde only calls this for present keys).
+    pub(super) fn present_value<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Some)
     }
 
     pub(super) fn opt_cow<'de: 'a, 'a, D>(deserializer: D) -> Result<Option<Cow<'a, str>>, D::Error>
