@@ -25,7 +25,7 @@ It runs on macOS and Linux (arm64 and x86_64) with npm 10 to 12. For the install
 
 ![Install time and new disk per worktree for npm ci, npm with npm-reflink, pnpm, and bun on macOS APFS, Linux Btrfs, XFS, and ext4](benchmarks/benchmark_2026-11-29_1554.svg)
 
-The chart is a fresh worktree of `microsoft/TypeScript` with a warm cache or store and `--ignore-scripts`. There, npm-reflink is 3 to 34 times faster than `npm ci`, and its disk use per worktree is within a few MiB of pnpm and bun everywhere except Btrfs. bun is still faster. On `microsoft/vscode`, where npm-reflink falls back to npm's install with the Extract Hook, it's 2.75 times faster. A cold install with empty caches is no faster than `npm ci`, and was slower on ext4. The full tables, including `microsoft/vscode`, are in [benchmarks/benchmark_2026-11-29_1554.md](benchmarks/benchmark_2026-11-29_1554.md). Older runs live in [benchmarks/](benchmarks/).
+The chart is a fresh worktree of `microsoft/TypeScript` with a warm cache or store and `--ignore-scripts`. There, npm-reflink is 3 to 34 times faster than `npm ci`, and its disk use per worktree is within a few MiB of pnpm and bun everywhere except Btrfs. bun is still faster. On `microsoft/vscode`, where npm-reflink falls back to npm's install with the Extract Hook, it's 2.75 times faster. Cold installs, with empty caches, showed no consistent speedup in this run, which timed each cold case once. npm-reflink was slightly faster than `npm ci` on Btrfs and XFS, slightly slower on APFS, and 2.4 times slower on ext4. The full tables, including `microsoft/vscode`, are in [benchmarks/benchmark_2026-11-29_1554.md](benchmarks/benchmark_2026-11-29_1554.md). Older runs live in [benchmarks/](benchmarks/).
 
 ## Documentation
 
