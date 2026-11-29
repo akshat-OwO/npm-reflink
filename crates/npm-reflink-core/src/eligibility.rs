@@ -247,6 +247,14 @@ impl AllowSourceMode {
             _ => None,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::None => "none",
+            Self::Root => "root",
+        }
+    }
 }
 
 /// Precedence layer from which a config key originated.
@@ -326,6 +334,7 @@ struct ConfigLayer {
     extension_file: Option<Option<String>>,
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
+    replace_registry_host: Option<ConfigValue<String>>,
     cache: Option<String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
@@ -2035,8 +2044,10 @@ struct EffectiveConfig {
     loglevel: String,
     script_shell: Option<String>,
     npm_umask: Umask,
+    allow_remote: Option<AllowSourceMode>,
     registry: String,
     scoped_registries: BTreeMap<String, String>,
+    replace_registry_host: String,
 }
 
 /// Flattens npm configuration layers in precedence order (`default < builtin < global < user <
@@ -2303,20 +2314,19 @@ fn flatten_config(
         });
     }
 
-    // `allow-git`, `allow-remote`, `allow-directory`, and `allow-file` only govern non-registry
-    // dependencies (`git`, remote tarball URLs, local directories, and local tarballs — see
-    // `workspaces/arborist/lib/arborist/build-ideal-tree.js` `#checkAllow` and
-    // `workspaces/arborist/lib/arborist/reify.js` `#isRegistryResolvedTarball`). Fast-Path
-    // already rejects non-registry dependencies and only symlinks in-sync workspace links (which
-    // bypass `#checkAllow` and `pacote.extract`), so any valid setting cannot alter an eligible
-    // registry-only install. Still resolve every layer so invalid values fall back to npm.
+    // `allow-git`, `allow-directory`, and `allow-file` only govern non-registry dependencies
+    // (`git`, local directories, and local tarballs — see `build-ideal-tree.js` `#checkAllow`).
+    // Fast-Path rejects non-registry dependencies and only symlinks in-sync workspace links (which
+    // bypass `#checkAllow` and `pacote.extract`), so any valid value cannot alter an eligible
+    // install. `allow-remote` also exempts registry tarballs only when `#isRegistryResolvedTarball`
+    // holds (`reify.js#L971-L987`), so retain its resolved value for per-package validation below.
+    // Resolve every key across all layers so invalid values still fall back to npm.
     for (key, getter) in [
         (
             "allow-git",
             (|l: &ConfigLayer| l.allow_git.as_ref())
                 as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
         ),
-        ("allow-remote", |l: &ConfigLayer| l.allow_remote.as_ref()),
         ("allow-directory", |l: &ConfigLayer| {
             l.allow_directory.as_ref()
         }),
@@ -2324,6 +2334,8 @@ fn flatten_config(
     ] {
         let _ = resolve_optional_value(&layers, key, getter)?;
     }
+    let allow_remote =
+        resolve_optional_value(&layers, "allow-remote", |l| l.allow_remote.as_ref())?;
 
     if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
         return Err(IneligibleReason::UnsupportedConfigOption {
@@ -2398,7 +2410,7 @@ fn flatten_config(
     let cpu = resolve_value(&layers, "cpu", |l| l.cpu.as_ref(), None)?;
     let libc = resolve_value(&layers, "libc", |l| l.libc.as_ref(), None)?;
 
-    // 5. Registry URLs for validating lockfile `resolved` tarballs.
+    // 5. Registry URLs and `replace-registry-host` for validating lockfile `resolved` tarballs.
     let mut registry = DEFAULT_REGISTRY.to_owned();
     let mut scoped_registries = BTreeMap::new();
     for (_, layer) in &layers {
@@ -2409,6 +2421,12 @@ fn flatten_config(
             scoped_registries.insert(scope.clone(), reg.clone());
         }
     }
+    let replace_registry_host = resolve_value(
+        &layers,
+        "replace-registry-host",
+        |l| l.replace_registry_host.as_ref(),
+        "npmjs".to_owned(),
+    )?;
 
     Ok(EffectiveConfig {
         omit,
@@ -2422,8 +2440,10 @@ fn flatten_config(
         loglevel,
         script_shell,
         npm_umask,
+        allow_remote,
         registry,
         scoped_registries,
+        replace_registry_host,
     })
 }
 
@@ -2992,6 +3012,9 @@ fn apply_config_entry(
                 layer.registry = Some(url);
             }
         }
+        "replace-registry-host" => {
+            layer.replace_registry_host = Some(parse_replace_registry_host_value(&value, env));
+        }
         "cache" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
                 layer.cache = Some(p);
@@ -3032,6 +3055,19 @@ fn ini_value_display(val: &IniValue) -> String {
                 .collect();
             format!("[{}]", items.join(", "))
         }
+    }
+}
+
+fn parse_replace_registry_host_value(
+    val: &IniValue,
+    env: &BTreeMap<String, String>,
+) -> ConfigValue<String> {
+    match val {
+        IniValue::String(s) => ConfigValue::Valid(env_replace(s.trim(), env).trim().to_owned()),
+        other => ConfigValue::Invalid {
+            raw: ini_value_display(other),
+            reason: "expected `npmjs`, `never`, `always`, a hostname, or a URL".to_owned(),
+        },
     }
 }
 
@@ -3894,17 +3930,45 @@ fn validate_registry_resolved(
         })
         .unwrap_or(effective.registry.as_str());
 
-    let matches_configured = ParsedHttpUrl::parse(configured_registry)
-        .is_some_and(|reg| resolved_url.matches_registry(&reg));
+    // Mirror `workspaces/arborist/lib/arborist/reify.js#L971-L1039` (`#isRegistryResolvedTarball`
+    // and `#registryResolved`): apply `replace-registry-host` against the unscoped `registry`
+    // before comparing the effective fetch URL to `pickRegistry(pkg_name)`.
+    let effective_url = apply_replace_registry_host(
+        &resolved_url,
+        &effective.registry,
+        &effective.replace_registry_host,
+    );
+    let matches_effective_configured = ParsedHttpUrl::parse(configured_registry)
+        .is_some_and(|reg| effective_url.matches_registry(&reg));
+    let has_incoming_edges = incoming_specs.is_some_and(|specs| !specs.is_empty());
 
-    // Also allow the default public npm registry URL (`https://registry.npmjs.org/<pkg>/-/<file>.tgz`)
-    // since npm treats `registry.npmjs.org` as a magic default registry host that is rewritten via
-    // `replace-registry-host` (`reify.js#L989-L1039`).
-    let matches_default_npm = ParsedHttpUrl::parse(DEFAULT_REGISTRY)
-        .is_some_and(|reg| resolved_url.matches_registry(&reg))
+    // Under a restrictive `allow-remote` (`none` or `root`), npm only exempts a tarball from
+    // `EALLOWREMOTE` when `#isRegistryResolvedTarball(node)` holds: `node.isRegistryDependency`
+    // (at least one incoming registry edge) AND the effective post-rewrite URL matches
+    // `pickRegistry(node.name)`. Defer to npm whenever that exemption cannot be established.
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_remote
+        && !(has_incoming_edges && matches_effective_configured)
+    {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-remote".to_owned(),
+            value: mode.as_str().to_owned(),
+            detail: format!(
+                "cannot establish npm's registry exemption for `{loc}` (`{resolved}`) against \
+                 configured registry `{configured_registry}` with `replace-registry-host={}`",
+                effective.replace_registry_host
+            ),
+        });
+    }
+
+    // Even when `allow-remote` is unset, npm 12 defaults it to `none`. Only accept an unrewritten
+    // canonical `registry.npmjs.org` pin against a different configured registry when
+    // `allow-remote=all` explicitly disables npm's remote-tarball gate.
+    let matches_default_npm = effective.allow_remote == Some(AllowSourceMode::All)
+        && ParsedHttpUrl::parse(DEFAULT_REGISTRY)
+            .is_some_and(|reg| resolved_url.matches_registry(&reg))
         && resolved_url.path.contains("/-/");
 
-    if !matches_configured && !matches_default_npm {
+    if !matches_effective_configured && !matches_default_npm {
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -4022,7 +4086,97 @@ impl<'a> ParsedHttpUrl<'a> {
         if reg_path.is_empty() {
             return self.path.starts_with('/');
         }
-        self.path == reg_path || self.path.starts_with(&format!("{reg_path}/"))
+        has_path_prefix(self.path, reg_path)
+    }
+
+    fn to_owned_url(&self) -> OwnedHttpUrl {
+        OwnedHttpUrl {
+            scheme: self.scheme.to_owned(),
+            host: self.host.clone(),
+            port: self.port,
+            path: self.path.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedHttpUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl OwnedHttpUrl {
+    fn matches_registry(&self, registry: &ParsedHttpUrl<'_>) -> bool {
+        ParsedHttpUrl {
+            scheme: &self.scheme,
+            host: self.host.clone(),
+            port: self.port,
+            path: &self.path,
+        }
+        .matches_registry(registry)
+    }
+}
+
+fn has_path_prefix(pathname: &str, prefix: &str) -> bool {
+    pathname == prefix
+        || pathname
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Applies npm's `replace-registry-host` rewrite to `resolved_url`, mirroring
+/// `workspaces/arborist/lib/arborist/index.js#L128-L130` and
+/// `workspaces/arborist/lib/arborist/reify.js#L996-L1034` (`#registryResolved`).
+fn apply_replace_registry_host(
+    resolved_url: &ParsedHttpUrl<'_>,
+    registry: &str,
+    replace_registry_host: &str,
+) -> OwnedHttpUrl {
+    let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
+        "registry.npmjs.org"
+    } else {
+        replace_registry_host
+    };
+    if rrh == "never" {
+        return resolved_url.to_owned_url();
+    }
+
+    let Some(reg) = ParsedHttpUrl::parse(registry) else {
+        return resolved_url.to_owned_url();
+    };
+
+    let match_url = ParsedHttpUrl::parse(rrh);
+    let match_host = match_url.as_ref().map_or(rrh, |u| u.host.as_str());
+    let match_path = match_url
+        .as_ref()
+        .map(|u| u.path.trim_end_matches('/'))
+        .filter(|p| !p.is_empty());
+
+    let host_matches = rrh == "always" || resolved_url.host.eq_ignore_ascii_case(match_host);
+    let path_matches = match_path.is_none_or(|mp| has_path_prefix(resolved_url.path, mp));
+    if !host_matches || !path_matches {
+        return resolved_url.to_owned_url();
+    }
+
+    let reg_path = reg.path.trim_end_matches('/');
+    let mut new_path = if let Some(mp) = match_path {
+        format!("{reg_path}{}", &resolved_url.path[mp.len()..])
+    } else if !reg_path.is_empty() && !has_path_prefix(resolved_url.path, reg_path) {
+        format!("{reg_path}{}", resolved_url.path)
+    } else {
+        resolved_url.path.to_owned()
+    };
+    if new_path.is_empty() {
+        new_path.push('/');
+    }
+
+    OwnedHttpUrl {
+        scheme: reg.scheme.to_owned(),
+        host: reg.host,
+        port: reg.port,
+        path: new_path,
     }
 }
 

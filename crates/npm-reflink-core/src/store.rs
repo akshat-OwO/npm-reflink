@@ -558,16 +558,24 @@ impl Store {
     }
 
     /// Looks up an existing Store Entry by its [`Integrity`].
+    ///
+    /// Returns `Some` only when the entry root is sealed read-only (`0o555` on Unix). If a prior
+    /// publication or GC retirement was interrupted while the root was temporarily owner-writable,
+    /// this attempts to re-seal the root before returning it; if sealing fails, returns `None` so
+    /// readers never consume an unsealed Store Entry.
     pub fn lookup(&self, integrity: &Integrity) -> Option<StoreEntry> {
         let path = self.entry_path(integrity);
-        if is_real_dir(&path) {
-            Some(StoreEntry {
-                integrity: *integrity,
-                path,
-            })
-        } else {
-            None
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_dir() {
+            return None;
         }
+        if !is_dir_read_only(&meta) && seal_dir_read_only(&path).is_err() {
+            return None;
+        }
+        Some(StoreEntry {
+            integrity: *integrity,
+            path,
+        })
     }
 
     /// Atomically ingests an unpacked package directory `src` into the Package Store.
@@ -890,11 +898,23 @@ fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreEr
 }
 
 #[cfg(unix)]
+fn is_dir_read_only(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    meta.permissions().mode() & 0o777 == 0o555
+}
+
+#[cfg(not(unix))]
+fn is_dir_read_only(meta: &fs::Metadata) -> bool {
+    meta.permissions().readonly()
+}
+
+#[cfg(unix)]
 pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let meta = fs::symlink_metadata(path)?;
-    if meta.permissions().mode() & 0o777 == 0o555 {
+    if is_dir_read_only(&meta) {
         return Ok(());
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o555))
@@ -903,10 +923,10 @@ pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    let mut perms = meta.permissions();
-    if perms.readonly() {
+    if is_dir_read_only(&meta) {
         return Ok(());
     }
+    let mut perms = meta.permissions();
     perms.set_readonly(true);
     fs::set_permissions(path, perms)
 }
@@ -1503,6 +1523,39 @@ mod tests {
         ensure_dir_read_only(&final_path, integrity).unwrap();
         assert_eq!(mode(&final_path), 0o555);
         assert!(test_store.store.lookup(&integrity).is_some());
+    }
+
+    #[test]
+    fn lookup_reseals_interrupted_writable_entry_root() {
+        let test_store = TestStore::new();
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "interrupted-publish");
+        let integrity = sample_integrity(0xb3);
+        let entry = test_store
+            .store
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+
+        // Simulate a process crash right after `rename_managed` (or mid-GC retirement) leaving
+        // the published entry root owner-writable while its contents are already read-only.
+        ensure_dir_owner_writable(entry.path()).unwrap();
+        let before = fs::symlink_metadata(entry.path()).unwrap();
+        assert!(
+            !is_dir_read_only(&before),
+            "entry root should start unsealed for the recovery test"
+        );
+
+        let recovered = test_store
+            .store
+            .lookup(&integrity)
+            .expect("lookup should recover and seal an interrupted writable entry root");
+        assert_eq!(recovered, entry);
+
+        let after = fs::symlink_metadata(recovered.path()).unwrap();
+        assert!(
+            is_dir_read_only(&after),
+            "lookup must seal the entry root before returning a cache hit"
+        );
     }
 
     #[cfg(unix)]

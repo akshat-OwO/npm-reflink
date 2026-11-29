@@ -959,6 +959,147 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
     ));
 
+    // Under a restrictive `allow-remote` (`none` or `root`), npm only exempts a tarball when the
+    // effective fetch URL after `replace-registry-host` matches `pickRegistry(pkg)`.
+    // 1. Custom `registry` + `replace-registry-host=never` keeps public `registry.npmjs.org` pins
+    //    on a different origin, so restrictive `allow-remote` (and unset `allow-remote`, which
+    //    defaults to `none` in npm 12) must fall back to npm.
+    for mode in ["none", "root"] {
+        let rc = format!(
+            "registry = https://mirror.example.com/\nreplace-registry-host = never\nallow-remote = {mode}\n"
+        );
+        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+        let res = Eligibility::evaluate("ci", &[], &cfg, &ts_lock, &ts_manifests);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                    ref key,
+                    ref value,
+                    ..
+                }) if key == "allow-remote" && value == mode
+            ),
+            "expected custom registry + replace-registry-host=never + allow-remote={mode} to fall back, got: {res:?}"
+        );
+    }
+    let cfg_never_unset = NpmConfig::from_sources(
+        None,
+        None,
+        Some("registry = https://mirror.example.com/\nreplace-registry-host = never\n"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_never_unset, &ts_lock, &ts_manifests),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+    // Explicit `allow-remote=all` disables npm's remote-tarball gate, so public pins remain eligible.
+    let cfg_never_all = NpmConfig::from_sources(
+        None,
+        None,
+        Some(
+            "registry = https://mirror.example.com/\nreplace-registry-host = never\nallow-remote = all\n",
+        ),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(
+        Eligibility::evaluate("ci", &[], &cfg_never_all, &ts_lock, &ts_manifests).is_eligible()
+    );
+
+    // 2. Default `replace-registry-host=npmjs` (and `always`) rewrites `registry.npmjs.org` pins
+    //    to the custom mirror, so npm's registry exemption holds even under `allow-remote=none`.
+    for rrh in ["npmjs", "always"] {
+        let rc = format!(
+            "registry = https://mirror.example.com/npm/\nreplace-registry-host = {rrh}\nallow-remote = none\n"
+        );
+        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+        assert!(
+            Eligibility::evaluate("ci", &[], &cfg, &ts_lock, &ts_manifests).is_eligible(),
+            "expected custom mirror + replace-registry-host={rrh} + allow-remote=none to stay eligible"
+        );
+    }
+
+    // 3. A scoped registry mismatch (`@corp:registry` pointing elsewhere while the lockfile pins
+    //    `registry.npmjs.org`) fails npm's `#isRegistryResolvedTarball` check and must fall back.
+    let scoped_pub_manifest =
+        serde_json::json!({ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } })
+            .to_string();
+    let scoped_pub_manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(&scoped_pub_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let scoped_pub_lock = Lockfile::parse(
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } },
+                "node_modules/@corp/foo": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/@corp/foo/-/foo-1.0.0.tgz",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let cfg_scoped_mismatch = NpmConfig::from_sources(
+        None,
+        None,
+        Some("@corp:registry = https://npm.corp.example/registry/\nallow-remote = none\n"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &[],
+            &cfg_scoped_mismatch,
+            &scoped_pub_lock,
+            &scoped_pub_manifests
+        ),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "allow-remote"
+    ));
+
+    // 4. A lockfile entry with no incoming dependency edges fails `node.isRegistryDependency` in
+    //    npm (`edgesIn.size === 0`), so restrictive `allow-remote` must fall back.
+    let orphan_manifest = serde_json::json!({ "name": "app", "version": "1.0.0" }).to_string();
+    let orphan_manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(&orphan_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let orphan_lock = Lockfile::parse(
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0" },
+                "node_modules/orphan": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/orphan/-/orphan-1.0.0.tgz",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let cfg_allow_remote_none = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-remote = none\n"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_allow_remote_none, &orphan_lock, &orphan_manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "allow-remote"
+    ));
+
     // `allow-scripts` via CLI or env throws `EALLOWSCRIPTS` on project installs and must fall back,
     // while `.npmrc` `allow-scripts` is parsed for `ScriptPolicy::resolve`.
     for cmd in ["ci", "install"] {
@@ -2699,4 +2840,95 @@ fn real_npm_parity_manifest_extensions() {
     );
     let detail = manifest_extension_detail(&decision).unwrap_or_else(|| panic!("{decision:?}"));
     assert!(detail.contains("`packageExtensionsHash`"), "{detail}");
+}
+
+#[test]
+fn real_npm_parity_allow_remote_with_replace_registry_host_never() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("package.json"),
+        r#"{ "name": "allow-remote-parity", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        r#"{
+            "name": "allow-remote-parity",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "allow-remote-parity", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
+                "node_modules/foo": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join(".npmrc"),
+        "registry = https://mirror.example.com/\nreplace-registry-host = never\nallow-remote = none\n",
+    )
+    .unwrap();
+
+    let host = Platform::detect_best_effort();
+    let decision = evaluate_dir(
+        tmp.path(),
+        &["ci".to_owned()],
+        host,
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                ref key,
+                ref value,
+                ..
+            }) if key == "allow-remote" && value == "none"
+        ),
+        "expected Fast-Path to defer to npm when replace-registry-host=never breaks allow-remote exemption, got: {decision:?}"
+    );
+
+    if !npm_available() {
+        return;
+    }
+    let Some(version) = npm_version_on_path() else {
+        return;
+    };
+    let mut parts = version.split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let enforces_allow_remote = major > 11 || (major == 11 && minor >= 19);
+    if !enforces_allow_remote {
+        eprintln!("npm {version} predates allow-remote enforcement; skipping real npm check");
+        return;
+    }
+
+    let out = run_real_npm(
+        tmp.path(),
+        &[
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("EALLOWREMOTE"),
+        "npm {version}: expected EALLOWREMOTE for canonical public pin with custom registry and replace-registry-host=never, got: {stderr}"
+    );
 }
