@@ -122,18 +122,12 @@ cmd_up() {
       limactl start --yes "$INSTANCE_NAME"
     fi
   else
-    echo "Creating Lima instance '${INSTANCE_NAME}'..."
-    limactl create --yes \
+    echo "Creating and starting Lima instance '${INSTANCE_NAME}'..."
+    limactl start --yes \
       --name="$INSTANCE_NAME" \
       --param "repoDir=${REPO_ROOT}" \
+      --param "ownerToken=${NPM_REFLINK_SANDBOX_OWNER:-}" \
       "$TEMPLATE_PATH"
-    # verify.sh claims the VM on this line, by the inode of the directory create just made, so a
-    # replacement created under the same name before startup is never mistaken for it.
-    local dir inode
-    dir="$(limactl list --format '{{.Dir}}' "$INSTANCE_NAME")"
-    inode="$(stat -c %i "$dir" 2>/dev/null || stat -f %i "$dir")"
-    echo "Created Lima instance '${INSTANCE_NAME}' (inode ${inode} at ${dir})."
-    limactl start --yes "$INSTANCE_NAME"
   fi
 
   echo ""
