@@ -790,9 +790,6 @@ run_benchmark_suite() {
               prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
             fi
             run_tool_install "$tool" "$wt_dir" "$cache_dir"
-            if [ -n "$(hooked_npm_command "$tool")" ]; then
-              report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
-            fi
             ;;
         esac
 
@@ -818,6 +815,11 @@ run_benchmark_suite() {
         local stats
         stats="$(parse_hyperfine_json "$json_out")"
         printf '%s\t%s\t%s\n' "$scenario" "$tool" "$stats" >> "$timing_tsv"
+
+        # Probe repeat after the timed runs, so hooked tools get no extra untimed pass.
+        if [ "$scenario" = "repeat" ] && [ -n "$(hooked_npm_command "$tool")" ]; then
+          report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
+        fi
 
         remove_worktree "$repo" "$work_dir" "$wt_dir"
       done
