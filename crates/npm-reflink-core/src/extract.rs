@@ -194,7 +194,8 @@ impl<M: PackageMaterializer> ExtractService<M> {
             Ok(found) => found,
             Err(reason) => return Ok(ExtractOutcome::Miss(reason)),
         };
-        // LRU bookkeeping only; a failed touch must not fail the install.
+        // LRU bookkeeping only; a failed touch must not fail the install. `touch` reuses the
+        // mtime `resolve_entry` read and skips the write when it is under `LRU_TOUCH_INTERVAL` old.
         let _ = self.bridge.store().touch(&entry);
 
         if !dest_accepts_package(dest)? {
