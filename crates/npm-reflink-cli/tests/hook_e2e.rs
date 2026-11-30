@@ -2534,11 +2534,11 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
         "strict mode exit code must match vanilla npm {npm_major}"
     );
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-    assert!(
-        h_stderr.contains("[npm-reflink] fast-path status=fallback"),
-        "expected Fast-Path fallback under --strict-allow-scripts, got: {h_stderr}"
-    );
     if npm_major >= 11 {
+        assert!(
+            h_stderr.contains("[npm-reflink] fast-path status=fallback"),
+            "expected Fast-Path fallback under --strict-allow-scripts, got: {h_stderr}"
+        );
         assert!(!h_out.status.success());
         assert!(
             h_stderr.contains("reason=\"strict-allow-scripts\""),
@@ -2552,6 +2552,25 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
             !h_strict.path().join("node_modules/strict-dep").exists(),
             "fallback must not materialize node_modules before strict preflight fails"
         );
+    } else {
+        // npm 10 doesn't define `strict-allow-scripts`, so it installs and runs the script like any
+        // other install, and so does the Fast-Path.
+        assert!(
+            v_out.status.success(),
+            "vanilla npm {npm_major} must succeed"
+        );
+        assert!(
+            h_stderr.contains("[npm-reflink] fast-path status=done"),
+            "expected the Fast-Path on npm {npm_major}, got: {h_stderr}"
+        );
+        for dir in [v_strict.path(), h_strict.path()] {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/strict-dep/built.txt")).unwrap(),
+                "strict-ok",
+                "the postinstall must run under npm {npm_major} in {}",
+                dir.display()
+            );
+        }
     }
 
     // 2. Covered dep under `--strict-allow-scripts` runs on the Fast-Path on npm 11/12.
