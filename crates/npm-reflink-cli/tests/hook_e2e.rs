@@ -3781,3 +3781,129 @@ fn hook_failed_build_rollback_spares_overlapping_install() {
         "the second install's Hidden Lockfile must survive the first install's rollback"
     );
 }
+
+/// Quotes `arg` for a POSIX shell the way `hook.cjs` `shellQuote` does.
+#[cfg(unix)]
+fn sh_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if plain {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+// The printed command is replayed through `/bin/sh`.
+#[cfg(unix)]
+#[test]
+fn hook_debug_fallback_lists_every_reason() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let proj = TempDir::new().unwrap();
+    copy_dir_recursive(&fixtures_dir().join("multi-blocker"), proj.path());
+
+    // npm itself fails on this project (`EOVERRIDE`, a Git dependency offline); only the hook's
+    // lines matter. `git=false` keeps npm from reaching the network if it gets that far.
+    let out = hooked_npm_cmd(
+        proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .env("npm_config_git", "false")
+    .args(["ci", "--offline", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "[npm-reflink] hook fallback: status=fallback reason=unsupported config \
+             `engine-strict=true`"
+        ),
+        "{stderr}"
+    );
+    // The hint names this npm and Node, so it works without npm on `PATH`.
+    let (node_exec, npm_dir) = detect_active_npm_runtime().unwrap();
+    let hint_start = "[npm-reflink] hook fallback: 18 reasons in all (`";
+    let hint = stderr
+        .split_once(hint_start)
+        .and_then(|(_, rest)| rest.split_once("` lists every lockfile path):"))
+        .map(|(hint, _)| hint.to_owned())
+        .unwrap_or_else(|| panic!("no plan hint in {stderr}"));
+    let expected = [
+        "npm-reflink",
+        "plan",
+        "--all-reasons",
+        "--json",
+        "--node",
+        node_exec.to_str().unwrap(),
+        "--npm-dir",
+        npm_dir.to_str().unwrap(),
+        "--",
+        "ci",
+        "--offline",
+        "--no-audit",
+        "--no-fund",
+    ]
+    .map(sh_quote)
+    .join(" ");
+    assert_eq!(hint, expected, "{stderr}");
+    assert!(
+        stderr.contains(
+            "[npm-reflink] hook fallback:   - missing integrity: 8 lockfile entries: \
+             node_modules/my-git-pkg, node_modules/no-meta-a, node_modules/no-meta-b, \
+             node_modules/no-meta-c, node_modules/no-meta-d, and 3 more\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("[npm-reflink] hook fallback:   - ").count(),
+        5,
+        "{stderr}"
+    );
+
+    // The printed command works as given, through a shell and without npm on `PATH`: it lists the
+    // same 18 reasons. Quoted runtime paths with spaces stay one argument each.
+    let args = hint.strip_prefix("npm-reflink ").unwrap();
+    let plan = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "exec {} {args}",
+            sh_quote(bin_path().to_str().unwrap())
+        ))
+        .current_dir(proj.path())
+        .env("PATH", "/nonexistent")
+        .env("HOME", scratch.path())
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env(
+            "npm_config_globalconfig",
+            scratch.path().join("empty-global.npmrc"),
+        )
+        .env("npm_config_cache", cache.path())
+        .env("npm_config_git", "false")
+        .env_remove("NODE_ENV")
+        .env_remove("npm_config_omit")
+        .env_remove("npm_config_include")
+        .env_remove("npm_config_install_strategy")
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(json["status"], "ineligible", "{json}");
+    assert_eq!(json["reasons"].as_array().map(Vec::len), Some(18), "{json}");
+}

@@ -26,6 +26,7 @@ use crate::{
         matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
         workspace_pattern_supported,
     },
+    nopt,
     store::Integrity,
     umask::{Umask, parse_npm_umask},
 };
@@ -862,7 +863,15 @@ impl Eligibility {
         lockfile: &Lockfile<'_>,
         manifests: &ProjectManifests<'_>,
     ) -> Self {
-        match evaluate_inner(command, argv, config, platform, lockfile, manifests) {
+        match evaluate_inner(
+            command,
+            argv,
+            config,
+            platform,
+            lockfile,
+            manifests,
+            &mut FirstReason,
+        ) {
             Ok(plan) => Self::Eligible(plan),
             Err(reason) => Self::Ineligible(reason),
         }
@@ -1024,6 +1033,9 @@ pub enum IneligibleReason {
         key: String,
         value: String,
         detail: String,
+        /// The lockfile entry the setting blocks, for settings checked per entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     MissingLockfile {
         path: String,
@@ -1084,6 +1096,15 @@ pub enum IneligibleReason {
         path: String,
         integrity: String,
         detail: String,
+    },
+    /// A Script Policy check the Fast-Path Install runs before touching `node_modules` requires
+    /// vanilla npm. `code` is the fallback reason the hook reports; `path` names the lockfile entry
+    /// for per-package checks such as `strict-allow-scripts`. Only reported when collecting every
+    /// reason (`npm-reflink plan --all-reasons`).
+    ScriptPolicy {
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
 }
 
@@ -1162,7 +1183,9 @@ impl fmt::Display for IneligibleReason {
                     "unsupported install-strategy `{strategy}` (only `hoisted` is eligible)"
                 )
             }
-            Self::UnsupportedConfigOption { key, value, detail } => {
+            Self::UnsupportedConfigOption {
+                key, value, detail, ..
+            } => {
                 write!(f, "unsupported config `{key}={value}`: {detail}")
             }
             Self::MissingLockfile { path } => write!(f, "missing lockfile at `{path}`"),
@@ -1231,7 +1254,220 @@ impl fmt::Display for IneligibleReason {
                 f,
                 "unsupported integrity `{integrity}` for `{path}`: {detail}"
             ),
+            Self::ScriptPolicy { code, path: None } => {
+                write!(f, "Script Policy requires vanilla npm (`{code}`)")
+            }
+            Self::ScriptPolicy {
+                code,
+                path: Some(path),
+            } => write!(
+                f,
+                "Script Policy requires vanilla npm (`{code}`) for `{path}`"
+            ),
         }
+    }
+}
+
+impl IneligibleReason {
+    /// Lockfile entry this reason is about, when it is a per-entry lockfile-shape reason.
+    pub fn lockfile_path(&self) -> Option<&str> {
+        match self {
+            Self::InvalidLocation { path, .. }
+            | Self::BundledDependency { path }
+            | Self::NestedShrinkwrap { path }
+            | Self::ExtraneousPackage { path }
+            | Self::NonWorkspaceLink { path, .. }
+            | Self::MissingLinkTarget { path, .. }
+            | Self::IncompatiblePlatform { path, .. }
+            | Self::NonRegistryResolved { path, .. }
+            | Self::MissingIntegrity { path }
+            | Self::UnsupportedIntegrity { path, .. }
+            | Self::ScriptPolicy {
+                path: Some(path), ..
+            }
+            | Self::UnsupportedConfigOption {
+                path: Some(path), ..
+            } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The reason without its lockfile path, shared by every entry with the same blocker. `None`
+    /// for reasons that are not about one lockfile entry.
+    fn path_free_summary(&self) -> Option<String> {
+        Some(match self {
+            Self::InvalidLocation { detail, .. } => format!("invalid lockfile path: {detail}"),
+            Self::BundledDependency { .. } => "bundled dependency (not eligible in v1)".to_owned(),
+            Self::NestedShrinkwrap { .. } => "nested shrinkwrap (not eligible in v1)".to_owned(),
+            Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
+            Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
+            Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
+            Self::IncompatiblePlatform { .. } => {
+                "required package is incompatible with the platform".to_owned()
+            }
+            Self::NonRegistryResolved { detail, .. } => format!("non-registry resolved: {detail}"),
+            Self::MissingIntegrity { .. } => "missing integrity".to_owned(),
+            // The parse error quotes the value, which differs per entry.
+            Self::UnsupportedIntegrity {
+                integrity, detail, ..
+            } => format!(
+                "unsupported integrity: {}",
+                detail.replace(integrity.as_str(), "...")
+            ),
+            Self::ScriptPolicy {
+                code,
+                path: Some(_),
+            } => format!("Script Policy requires vanilla npm (`{code}`)"),
+            Self::UnsupportedConfigOption {
+                key,
+                value,
+                path: Some(_),
+                ..
+            } => format!("unsupported config `{key}={value}` for these packages"),
+            _ => return None,
+        })
+    }
+
+    /// Label for one entry inside a [`ReasonGroup`]: the lockfile path, plus the target for links.
+    fn group_item(&self) -> Option<String> {
+        match self {
+            Self::NonWorkspaceLink { path, target } | Self::MissingLinkTarget { path, target } => {
+                Some(format!("{path} -> {target}"))
+            }
+            other => other.lockfile_path().map(str::to_owned),
+        }
+    }
+}
+
+/// Lockfile paths a [`ReasonGroup`] prints before summarizing the rest as a count.
+pub const GROUP_PATHS_SHOWN: usize = 5;
+
+/// Reasons grouped for human output: one line per non-lockfile reason, and one line per
+/// lockfile-shape blocker listing the first [`GROUP_PATHS_SHOWN`] affected entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasonGroup {
+    /// The reason, without a lockfile path for grouped lockfile-shape reasons.
+    pub summary: String,
+    /// Every affected lockfile entry, in report order. Empty for non-lockfile reasons.
+    pub items: Vec<String>,
+}
+
+impl fmt::Display for ReasonGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.items.is_empty() {
+            return f.write_str(&self.summary);
+        }
+        let count = self.items.len();
+        let noun = if count == 1 { "entry" } else { "entries" };
+        write!(f, "{}: {count} lockfile {noun}: ", self.summary)?;
+        let shown = &self.items[..count.min(GROUP_PATHS_SHOWN)];
+        f.write_str(&shown.join(", "))?;
+        if count > shown.len() {
+            write!(f, ", and {} more", count - shown.len())?;
+        }
+        Ok(())
+    }
+}
+
+/// Groups `reasons` for human output, keeping report order: each group sits where its first
+/// reason was reported.
+pub fn group_reasons(reasons: &[IneligibleReason]) -> Vec<ReasonGroup> {
+    let mut groups: Vec<ReasonGroup> = Vec::new();
+    let mut by_summary: BTreeMap<String, usize> = BTreeMap::new();
+    for reason in reasons {
+        match (reason.path_free_summary(), reason.group_item()) {
+            (Some(summary), Some(item)) => match by_summary.get(&summary) {
+                Some(&idx) => groups[idx].items.push(item),
+                None => {
+                    by_summary.insert(summary.clone(), groups.len());
+                    groups.push(ReasonGroup {
+                        summary,
+                        items: vec![item],
+                    });
+                }
+            },
+            _ => groups.push(ReasonGroup {
+                summary: reason.to_string(),
+                items: Vec::new(),
+            }),
+        }
+    }
+    groups
+}
+
+/// Receives each [`IneligibleReason`] an evaluation finds.
+///
+/// Evaluation code reports a reason it can continue past through [`ReasonSink::report`] and
+/// returns a reason it cannot continue past directly. [`FirstReason`] turns every report into an
+/// early return, so the hook's eligibility decision does exactly the work it did before reasons
+/// could be collected; [`AllReasons`] records the reason and lets evaluation go on.
+pub(crate) trait ReasonSink {
+    /// Records `reason`. `Err` stops the evaluation and returns that reason.
+    fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason>;
+
+    /// Unwraps `result`, or reports its reason and continues with `fallback()`.
+    #[inline]
+    fn check<T>(
+        &mut self,
+        result: Result<T, IneligibleReason>,
+        fallback: impl FnOnce() -> T,
+    ) -> Result<T, IneligibleReason> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(reason) => {
+                self.report(reason)?;
+                Ok(fallback())
+            }
+        }
+    }
+
+    /// Records a lockfile entry with an install script that a reported reason kept out of the
+    /// plan, so the Script Policy can still check it. Only reached after a report that did not
+    /// stop evaluation, so [`FirstReason`] never gets here.
+    #[inline(always)]
+    fn unplanned_script_entry(&mut self, _entry: impl FnOnce() -> UnplannedScriptEntry) {}
+}
+
+/// A lockfile entry with an install script that an eligibility reason kept out of the plan, with
+/// the lockfile fields the Script Policy reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnplannedScriptEntry {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) version: Option<String>,
+    pub(crate) resolved: Option<String>,
+    pub(crate) in_bundle: bool,
+}
+
+/// Stops at the first reason. Used for every real install.
+pub(crate) struct FirstReason;
+
+impl ReasonSink for FirstReason {
+    #[inline(always)]
+    fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
+        Err(reason)
+    }
+}
+
+/// Collects every reason it can, in report order, without duplicates (a link without a target is
+/// found by both the path and the entry checks).
+#[derive(Debug, Default)]
+pub(crate) struct AllReasons {
+    pub(crate) reasons: Vec<IneligibleReason>,
+    /// Entries with an install script left out of the plan, in lockfile path order.
+    pub(crate) unplanned_scripts: Vec<UnplannedScriptEntry>,
+}
+
+impl ReasonSink for AllReasons {
+    fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+        }
+        Ok(())
+    }
+
+    fn unplanned_script_entry(&mut self, entry: impl FnOnce() -> UnplannedScriptEntry) {
+        self.unplanned_scripts.push(entry());
     }
 }
 
@@ -1278,6 +1514,94 @@ pub fn evaluate_dir_with_context(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
 ) -> EvaluatedDir {
+    evaluate_dir_in(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        &mut FirstReason,
+    )
+}
+
+/// Every reason [`evaluate_dir_with_context`] could report, in a stable order: the order the
+/// checks run in, then lockfile path order within a check. The first entry is the reason
+/// [`evaluate_dir_with_context`] returns. Empty when the install is eligible.
+///
+/// Evaluation stops early only where later checks would have nothing to read: no npm runtime,
+/// an unreadable or unparsable lockfile or manifest, or a lockfile without a `packages` map or
+/// root entry. Within the manifest sync, root `overrides`, and manifest extension checks, only
+/// the first mismatch of each check is reported.
+///
+/// The returned [`EvaluatedDir`] holds the loaded inputs whenever loading succeeded. Its
+/// decision is `Eligible` with a partial plan (without the entries that have reasons) unless a
+/// check stopped evaluation.
+pub fn evaluate_dir_all_reasons(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> (Vec<IneligibleReason>, EvaluatedDir) {
+    let (all, evaluated) = evaluate_dir_collect(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+    );
+    (all.reasons, evaluated)
+}
+
+/// [`evaluate_dir_all_reasons`], also returning the entries with install scripts that a reason
+/// kept out of the plan.
+pub(crate) fn evaluate_dir_collect(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> (AllReasons, EvaluatedDir) {
+    let mut all = AllReasons::default();
+    let evaluated = evaluate_dir_in(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        &mut all,
+    );
+    if let Eligibility::Ineligible(stop) = &evaluated.decision {
+        // `AllReasons::report` never stops; it skips a stop reason that was already reported.
+        let _ = all.report(stop.clone());
+    }
+    (all, evaluated)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrappers' arguments plus the reason sink"
+)]
+fn evaluate_dir_in<S: ReasonSink>(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    sink: &mut S,
+) -> EvaluatedDir {
     let ineligible = |reason: IneligibleReason| EvaluatedDir {
         decision: Eligibility::Ineligible(reason),
         config: None,
@@ -1288,7 +1612,9 @@ pub fn evaluate_dir_with_context(
 
     let (command, argv) = match explicit_command {
         Some(cmd) => (cmd.to_owned(), raw_npm_argv.to_vec()),
-        None => match split_npm_argv(raw_npm_argv) {
+        None => match split_npm_argv_in(sink, raw_npm_argv, || {
+            runtime.and_then(NpmRuntime::npm_major)
+        }) {
             Ok(parts) => parts,
             Err(reason) => return ineligible(reason),
         },
@@ -1359,12 +1685,24 @@ pub fn evaluate_dir_with_context(
     // (`lib/commands/ci.js#L95-L107`, npm `v12.2.3`), and `npm install` re-resolves under it.
     if let Err(reason) = crate::manifest_extensions::check_manifest_extensions(
         cwd, runtime, &config, &lockfile, &manifests,
-    ) {
-        return ineligible(reason);
+    ) && let Err(stop) = sink.report(reason)
+    {
+        return ineligible(stop);
     }
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let decision = Eligibility::evaluate(&command, &argv_refs, &config, &lockfile, &manifests);
+    let decision = match evaluate_inner(
+        &command,
+        &argv_refs,
+        &config,
+        &config.platform,
+        &lockfile,
+        &manifests,
+        sink,
+    ) {
+        Ok(plan) => Eligibility::Eligible(plan),
+        Err(reason) => Eligibility::Ineligible(reason),
+    };
     EvaluatedDir {
         decision,
         config: Some(config),
@@ -1381,6 +1719,26 @@ pub fn evaluate_dir_with_context(
 /// flag encountered before the command is rejected immediately so it cannot be mistaken for a
 /// subcommand.
 pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), IneligibleReason> {
+    split_npm_argv_in(&mut FirstReason, raw_argv, || None)
+}
+
+/// [`split_npm_argv`] with a reason sink. When the sink keeps going past an unsupported
+/// pre-command flag, the rest of the arguments are read the way npm's `nopt` reads them (see
+/// [`crate::nopt`]), with the config keys and shorthands of npm `npm_major()`, so the project
+/// checks run against the command npm would run:
+///
+/// - Every other unsupported option before the command is reported, with the value `nopt` gives
+///   it. An allowlisted one goes on to [`parse_cli_flags_in`], joined to its value with `=`.
+/// - The first positional argument is the command. When it comes after `--`, the arguments after
+///   it are passed on after a `--`, so they stay positional.
+///
+/// Without a command, the first unsupported flag stops evaluation, as it does in
+/// [`split_npm_argv`].
+fn split_npm_argv_in<S: ReasonSink>(
+    sink: &mut S,
+    raw_argv: &[String],
+    npm_major: impl FnOnce() -> Option<u32>,
+) -> Result<(String, Vec<String>), IneligibleReason> {
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::with_capacity(raw_argv.len());
     let mut idx = 0usize;
@@ -1412,7 +1770,10 @@ pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), Inel
                 // checks it against the allowlist (and rejects unsupported flags with the right
                 // reason instead of swallowing the command).
                 if !is_known_pre_command_bool_or_eq_flag(arg) {
-                    return Err(IneligibleReason::UnsupportedFlag { flag: arg.clone() });
+                    sink.report(IneligibleReason::UnsupportedFlag { flag: arg.clone() })?;
+                    let first = IneligibleReason::UnsupportedFlag { flag: arg.clone() };
+                    let raw_rest = raw_argv.get(idx..).unwrap_or_default();
+                    return recover_npm_command(sink, raw_rest, rest, first, npm_major());
                 }
                 rest.push(arg.clone());
                 idx += 1;
@@ -1428,6 +1789,85 @@ pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), Inel
     };
 
     Ok((cmd, rest))
+}
+
+/// Reads `raw_rest`, which starts with the unsupported flag `first` that a collecting sink kept
+/// going past, the way npm's `nopt` does, and returns the command npm would run with the arguments
+/// for [`parse_cli_flags_in`] (`rest` so far, then the ones after the command).
+fn recover_npm_command<S: ReasonSink>(
+    sink: &mut S,
+    raw_rest: &[String],
+    mut rest: Vec<String>,
+    first: IneligibleReason,
+    npm_major: Option<u32>,
+) -> Result<(String, Vec<String>), IneligibleReason> {
+    let mut scanner = nopt::Scanner::new(nopt::NoptTables::for_npm_major(npm_major), raw_rest);
+    // Argument 0 is `first`, already reported.
+    let mut last_origin = 0usize;
+    loop {
+        match scanner.next_item() {
+            None => return Err(first),
+            Some(nopt::Item::EndOfOptions) => {
+                let mut positionals = scanner.into_rest().into_iter();
+                let Some(cmd) = positionals.next() else {
+                    return Err(first);
+                };
+                rest.push("--".to_owned());
+                rest.extend(positionals);
+                return Ok((cmd, rest));
+            }
+            Some(nopt::Item::Positional(token)) => {
+                rest.extend(scanner.into_rest());
+                return Ok((token.text, rest));
+            }
+            Some(nopt::Item::Option { origin, value }) => {
+                // A glommed shorthand such as `-gC` yields an option per letter.
+                if origin == last_origin {
+                    continue;
+                }
+                last_origin = origin;
+                let Some(raw) = raw_rest.get(origin) else {
+                    continue;
+                };
+                if is_known_pre_command_bool_or_eq_flag(raw) {
+                    match value.filter(|v| v.origin != origin) {
+                        Some(value) => rest.push(
+                            effective_bool_flag(raw, &value.text)
+                                .unwrap_or_else(|| format!("{raw}={}", value.text)),
+                        ),
+                        None => rest.push(raw.clone()),
+                    }
+                } else {
+                    sink.report(IneligibleReason::UnsupportedFlag { flag: raw.clone() })?;
+                }
+            }
+        }
+    }
+}
+
+/// The flag npm's `nopt` ends up with for a Boolean flag followed by a separate `true` or `false`:
+/// `--no-audit true` is `--no-audit` and `--no-ignore-scripts false` is `--ignore-scripts`.
+/// `None` when `value` isn't `true`/`false` or that form isn't on the allowlist.
+fn effective_bool_flag(raw: &str, value: &str) -> Option<String> {
+    let on = match value {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    let key = raw.strip_prefix("--")?;
+    let (base, negated) = key
+        .strip_prefix("no-")
+        .map_or((key, false), |base| (base, true));
+    // These take a value: `--loglevel true` sets the level to `true`.
+    if matches!(base, "loglevel" | "omit" | "include") {
+        return None;
+    }
+    let flag = if on != negated {
+        format!("--{base}")
+    } else {
+        format!("--no-{base}")
+    };
+    is_known_pre_command_bool_or_eq_flag(&flag).then_some(flag)
 }
 
 fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
@@ -1466,30 +1906,45 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
     )
 }
 
-fn evaluate_inner(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the evaluation inputs plus the reason sink"
+)]
+fn evaluate_inner<S: ReasonSink>(
     command: &str,
     argv: &[&str],
     config: &NpmConfig,
     platform: &Platform,
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
+    sink: &mut S,
 ) -> Result<Plan, IneligibleReason> {
-    // 1. Eligible command check (`lib/utils/cmd-list.js#L81-L146`).
-    let cmd =
-        InstallCommand::parse(command).ok_or_else(|| IneligibleReason::UnsupportedCommand {
-            command: command.to_owned(),
-        })?;
+    // 1. Eligible command check (`lib/utils/cmd-list.js#L81-L146`). When collecting every reason,
+    //    keep checking the project as if the command were `ci`.
+    let cmd = match InstallCommand::parse(command) {
+        Some(cmd) => cmd,
+        None => {
+            sink.report(IneligibleReason::UnsupportedCommand {
+                command: command.to_owned(),
+            })?;
+            InstallCommand::Ci
+        }
+    };
 
     // 2. CLI flag allowlist and positional argument check.
-    let cli_layer = parse_cli_flags(argv)?;
+    let cli_layer = parse_cli_flags_in(sink, argv)?;
 
     // 3. Flatten and validate effective npm config across all precedence layers.
-    let effective = flatten_config(config, &cli_layer, cmd)?;
+    let effective = flatten_config_in(sink, config, &cli_layer, cmd)?;
 
     // 4. Lockfile version and basic structure (`workspaces/arborist/lib/shrinkwrap.js#L510-L550`).
+    //    Without a `packages` map or its root entry there is nothing left to check.
     let lockfile_version = match lockfile.lockfile_version {
         Some(v @ (2 | 3)) => v,
-        other => return Err(IneligibleReason::UnsupportedLockfileVersion { version: other }),
+        other => {
+            sink.report(IneligibleReason::UnsupportedLockfileVersion { version: other })?;
+            other.unwrap_or_default()
+        }
     };
 
     let packages = lockfile
@@ -1501,30 +1956,42 @@ fn evaluate_inner(
     // 5. Path containment check for all lockfile keys and link targets
     // (`workspaces/arborist/lib/arborist/load-virtual.js#L174-L197`).
     for (loc, entry) in packages {
-        if !loc.is_empty() {
-            validate_contained_relpath(loc.as_ref(), loc.as_ref())?;
+        if !loc.is_empty()
+            && let Err(reason) = validate_contained_relpath(loc.as_ref(), loc.as_ref())
+        {
+            sink.report(reason)?;
         }
         if entry.link {
-            let target =
-                entry
-                    .resolved
-                    .as_deref()
-                    .ok_or_else(|| IneligibleReason::MissingLinkTarget {
-                        path: loc.to_string(),
-                        target: String::new(),
-                    })?;
-            validate_contained_relpath(target, loc.as_ref())?;
+            match entry.resolved.as_deref() {
+                Some(target) => {
+                    if let Err(reason) = validate_contained_relpath(target, loc.as_ref()) {
+                        sink.report(reason)?;
+                    }
+                }
+                None => sink.report(IneligibleReason::MissingLinkTarget {
+                    path: loc.to_string(),
+                    target: String::new(),
+                })?,
+            }
         }
     }
 
     // 6. Manifest and workspace sync check
     // (`workspaces/arborist/lib/arborist/load-virtual.js#L113-L171, L202-L231`,
     // `workspaces/arborist/lib/node.js#L884-L947`, `lib/utils/validate-lockfile.js#L7-L27`).
-    let workspace_paths = check_manifests_in_sync(packages, root_lock, manifests)?;
+    // When collecting every reason past a mismatch, treat the workspaces found on disk as the
+    // workspace set.
+    let workspace_paths = sink.check(
+        check_manifests_in_sync(packages, root_lock, manifests),
+        || fallback_workspace_paths(packages, root_lock, manifests),
+    )?;
 
     // 6b. Root `overrides` must keep every locked edge valid: `npm ci` rebuilds the ideal tree
     // with overrides applied and rejects a lockfile that changes (`lib/commands/ci.js#L67-L80`).
-    crate::overrides::verify_root_overrides(packages, &manifests.root, &workspace_paths)?;
+    sink.check(
+        crate::overrides::verify_root_overrides(packages, &manifests.root, &workspace_paths),
+        || (),
+    )?;
 
     // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
     let graph = build_lockfile_graph(packages, &workspace_paths);
@@ -1570,9 +2037,10 @@ fn evaluate_inner(
         }
 
         if entry.extraneous {
-            return Err(IneligibleReason::ExtraneousPackage {
+            sink.report(IneligibleReason::ExtraneousPackage {
                 path: loc_str.to_owned(),
-            });
+            })?;
+            continue;
         }
 
         if inert.contains(loc_str) {
@@ -1585,28 +2053,30 @@ fn evaluate_inner(
         }
 
         if entry.link {
-            let target_raw =
-                entry
-                    .resolved
-                    .as_deref()
-                    .ok_or_else(|| IneligibleReason::MissingLinkTarget {
-                        path: loc_str.to_owned(),
-                        target: String::new(),
-                    })?;
+            // Step 5 already reported a link without a target.
+            let Some(target_raw) = entry.resolved.as_deref() else {
+                sink.report(IneligibleReason::MissingLinkTarget {
+                    path: loc_str.to_owned(),
+                    target: String::new(),
+                })?;
+                continue;
+            };
             let target = normalize_relpath(target_raw);
 
             let Some(target_entry) = packages.get(target.as_str()) else {
-                return Err(IneligibleReason::MissingLinkTarget {
+                sink.report(IneligibleReason::MissingLinkTarget {
                     path: loc_str.to_owned(),
                     target,
-                });
+                })?;
+                continue;
             };
 
             if !workspace_paths.contains(target.as_str()) {
-                return Err(IneligibleReason::NonWorkspaceLink {
+                sink.report(IneligibleReason::NonWorkspaceLink {
                     path: loc_str.to_owned(),
                     target,
-                });
+                })?;
+                continue;
             }
 
             let derived_name = name_from_folder(loc_str).unwrap_or_default();
@@ -1647,73 +2117,108 @@ fn evaluate_inner(
 
         // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory.
         if !is_inside_node_modules(loc_str) {
-            return Err(IneligibleReason::InvalidLocation {
+            sink.report(IneligibleReason::InvalidLocation {
                 path: loc_str.to_owned(),
                 detail: "non-workspace package entry is outside `node_modules`".to_owned(),
-            });
+            })?;
+            continue;
         }
 
         // Bundled deps and nested shrinkwraps require tarball inspection during reify
         // (`workspaces/arborist/lib/arborist/reify.js#L657-L685, L1046-L1142`).
+        // When collecting every reason, the checks below keep going so one entry reports each
+        // of its blockers; `blocked` keeps such an entry out of the plan.
+        let mut blocked = false;
         if entry.in_bundle || entry.has_bundle_dependencies() {
-            return Err(IneligibleReason::BundledDependency {
+            sink.report(IneligibleReason::BundledDependency {
                 path: loc_str.to_owned(),
-            });
+            })?;
+            blocked = true;
         }
         if entry.has_shrinkwrap {
-            return Err(IneligibleReason::NestedShrinkwrap {
+            sink.report(IneligibleReason::NestedShrinkwrap {
                 path: loc_str.to_owned(),
-            });
+            })?;
+            blocked = true;
         }
 
         // Required (non-optional) platform check against host platform
         // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L197, L213`).
         if !entry.optional && !check_platform_entry(entry, &platform.os, &platform.cpu, host_libc) {
-            return Err(IneligibleReason::IncompatiblePlatform {
+            sink.report(IneligibleReason::IncompatiblePlatform {
                 path: loc_str.to_owned(),
                 detail: format!(
                     "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
                     platform.os, platform.cpu, host_libc, entry.os, entry.cpu, entry.libc
                 ),
-            });
+            })?;
+            blocked = true;
         }
 
         let folder_name = name_from_folder(loc_str).unwrap_or_default();
         let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
 
         // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
-        let resolved =
-            entry
-                .resolved
-                .as_deref()
-                .ok_or_else(|| IneligibleReason::NonRegistryResolved {
+        let resolved = match entry.resolved.as_deref() {
+            Some(resolved) => {
+                match validate_registry_resolved(
+                    loc_str,
+                    pkg_name,
+                    resolved,
+                    &effective,
+                    graph.incoming_specs.get(loc_str),
+                ) {
+                    Ok(()) => Some(resolved),
+                    Err(reason) => {
+                        sink.report(reason)?;
+                        None
+                    }
+                }
+            }
+            None => {
+                sink.report(IneligibleReason::NonRegistryResolved {
                     path: loc_str.to_owned(),
                     resolved: None,
                     detail: "missing `resolved` URL".to_owned(),
                 })?;
-        validate_registry_resolved(
-            loc_str,
-            pkg_name,
-            resolved,
-            &effective,
-            graph.incoming_specs.get(loc_str),
-        )?;
+                None
+            }
+        };
 
         // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`).
-        let raw_integrity = entry
-            .integrity
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| IneligibleReason::MissingIntegrity {
-                path: loc_str.to_owned(),
-            })?;
-        let parsed_integrity = Integrity::parse(raw_integrity).map_err(|err| {
-            IneligibleReason::UnsupportedIntegrity {
-                path: loc_str.to_owned(),
-                integrity: raw_integrity.to_owned(),
-                detail: err.to_string(),
+        let parsed_integrity = match entry.integrity.as_deref().filter(|s| !s.is_empty()) {
+            Some(raw_integrity) => match Integrity::parse(raw_integrity) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    sink.report(IneligibleReason::UnsupportedIntegrity {
+                        path: loc_str.to_owned(),
+                        integrity: raw_integrity.to_owned(),
+                        detail: err.to_string(),
+                    })?;
+                    None
+                }
+            },
+            None => {
+                sink.report(IneligibleReason::MissingIntegrity {
+                    path: loc_str.to_owned(),
+                })?;
+                None
             }
-        })?;
+        };
+        let (false, Some(resolved), Some(parsed_integrity)) = (blocked, resolved, parsed_integrity)
+        else {
+            // Only a collecting sink gets here: let the Script Policy still check the entry.
+            if entry.has_install_script {
+                sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                    path: loc_str.to_owned(),
+                    name: folder_name,
+                    version: entry.version.as_deref().map(str::to_owned),
+                    resolved: entry.resolved.as_deref().map(str::to_owned),
+                    in_bundle: entry.in_bundle,
+                });
+            }
+            continue;
+        };
 
         let bins = entry.normalized_bins(Some(&folder_name));
         let optional_set = if entry.optional {
@@ -1779,12 +2284,25 @@ const VALID_LOGLEVELS: &[&str] = &[
     "silent", "error", "warn", "notice", "http", "info", "verbose", "silly",
 ];
 
+#[cfg(test)]
 fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
-    let mut layer = ConfigLayer::default();
-    let mut omit_vals: Vec<OmitType> = Vec::new();
-    let mut include_vals: Vec<IncludeType> = Vec::new();
-    let mut saw_omit = false;
-    let mut saw_include = false;
+    parse_cli_flags_in(&mut FirstReason, argv)
+}
+
+#[derive(Default)]
+struct CliFlagState {
+    layer: ConfigLayer,
+    omit_vals: Vec<OmitType>,
+    include_vals: Vec<IncludeType>,
+    saw_omit: bool,
+    saw_include: bool,
+}
+
+fn parse_cli_flags_in<S: ReasonSink>(
+    sink: &mut S,
+    argv: &[&str],
+) -> Result<ConfigLayer, IneligibleReason> {
+    let mut state = CliFlagState::default();
     let mut positionals: Vec<String> = Vec::new();
     let mut end_of_opts = false;
 
@@ -1808,160 +2326,22 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
             continue;
         }
 
-        // Exact short flags allowed by the safe allowlist (`definitions/index.js#L44-L47`).
-        match arg {
-            "-s" | "--silent" => {
-                layer.loglevel = Some(ConfigValue::Valid("silent".to_owned()));
-                continue;
-            }
-            "-q" | "--quiet" => {
-                layer.loglevel = Some(ConfigValue::Valid("warn".to_owned()));
-                continue;
-            }
-            _ => {}
-        }
-
-        let (flag, eq_val) = match arg.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (arg, None),
-        };
-
-        match flag {
-            "--ignore-scripts" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                layer.ignore_scripts = Some(ConfigValue::Valid(val));
-            }
-            "--no-ignore-scripts" => {
-                reject_eq_val(flag, eq_val)?;
-                layer.ignore_scripts = Some(ConfigValue::Valid(false));
-            }
-            "--no-audit" => {
-                reject_eq_val(flag, eq_val)?;
-            }
-            "--audit" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                if val {
-                    return Err(IneligibleReason::UnsupportedFlag {
-                        flag: arg.to_owned(),
-                    });
-                }
-            }
-            "--no-fund" => {
-                reject_eq_val(flag, eq_val)?;
-            }
-            "--fund" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                if val {
-                    return Err(IneligibleReason::UnsupportedFlag {
-                        flag: arg.to_owned(),
-                    });
-                }
-            }
-            "--no-save" => {
-                reject_eq_val(flag, eq_val)?;
-            }
-            "--save" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                if val {
-                    return Err(IneligibleReason::UnsupportedFlag {
-                        flag: arg.to_owned(),
-                    });
-                }
-            }
-            "--no-progress" => {
-                reject_eq_val(flag, eq_val)?;
-            }
-            "--progress" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                if val {
-                    return Err(IneligibleReason::UnsupportedFlag {
-                        flag: arg.to_owned(),
-                    });
-                }
-            }
-            "--prefer-offline" | "--offline" => {
-                let _ = parse_cli_bool(flag, eq_val, true)?;
-            }
-            "--no-prefer-offline" | "--no-offline" => {
-                reject_eq_val(flag, eq_val)?;
-            }
-            "--foreground-scripts" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                layer.foreground_scripts = Some(ConfigValue::Valid(val));
-            }
-            "--no-foreground-scripts" => {
-                reject_eq_val(flag, eq_val)?;
-                layer.foreground_scripts = Some(ConfigValue::Valid(false));
-            }
-            "--strict-allow-scripts" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                layer.strict_allow_scripts = Some(ConfigValue::Valid(val));
-            }
-            "--no-strict-allow-scripts" => {
-                reject_eq_val(flag, eq_val)?;
-                layer.strict_allow_scripts = Some(ConfigValue::Valid(false));
-            }
-            "--dangerously-allow-all-scripts" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(val));
-            }
-            "--no-dangerously-allow-all-scripts" => {
-                reject_eq_val(flag, eq_val)?;
-                layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(false));
-            }
-            "--production" => {
-                let val = parse_cli_bool(flag, eq_val, true)?;
-                layer.production = Some(ConfigValue::Valid(Some(val)));
-            }
-            "--no-production" => {
-                reject_eq_val(flag, eq_val)?;
-                layer.production = Some(ConfigValue::Valid(Some(false)));
-            }
-            "--loglevel" => {
-                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
-                if !VALID_LOGLEVELS.contains(&val) {
-                    return Err(IneligibleReason::InvalidFlagValue {
-                        flag: flag.to_owned(),
-                        value: val.to_owned(),
-                        detail: format!("expected one of: {}", VALID_LOGLEVELS.join(", ")),
-                    });
-                }
-                layer.loglevel = Some(ConfigValue::Valid(val.to_owned()));
-            }
-            "--omit" => {
-                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
-                let parsed =
-                    OmitType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
-                        flag: flag.to_owned(),
-                        value: val.to_owned(),
-                        detail: "expected one of: dev, optional, peer".to_owned(),
-                    })?;
-                saw_omit = true;
-                omit_vals.push(parsed);
-            }
-            "--include" => {
-                let val = take_cli_value(flag, eq_val, argv, &mut idx)?;
-                let parsed =
-                    IncludeType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
-                        flag: flag.to_owned(),
-                        value: val.to_owned(),
-                        detail: "expected one of: prod, dev, optional, peer".to_owned(),
-                    })?;
-                saw_include = true;
-                include_vals.push(parsed);
-            }
-            _ => {
-                return Err(IneligibleReason::UnsupportedFlag {
-                    flag: arg.to_owned(),
-                });
-            }
+        if let Err(reason) = apply_cli_flag(&mut state, arg, argv, &mut idx) {
+            sink.report(reason)?;
         }
     }
 
     if !positionals.is_empty() {
-        return Err(IneligibleReason::PositionalArguments { args: positionals });
+        sink.report(IneligibleReason::PositionalArguments { args: positionals })?;
     }
 
+    let CliFlagState {
+        mut layer,
+        omit_vals,
+        include_vals,
+        saw_omit,
+        saw_include,
+    } = state;
     if saw_omit {
         layer.omit = Some(ConfigValue::Valid(omit_vals));
     }
@@ -1970,6 +2350,164 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
     }
 
     Ok(layer)
+}
+
+/// Applies one allowlisted CLI flag (and the value it takes, advancing `idx`) to `state`.
+fn apply_cli_flag<'a>(
+    state: &mut CliFlagState,
+    arg: &'a str,
+    argv: &[&'a str],
+    idx: &mut usize,
+) -> Result<(), IneligibleReason> {
+    // Exact short flags allowed by the safe allowlist (`definitions/index.js#L44-L47`).
+    match arg {
+        "-s" | "--silent" => {
+            state.layer.loglevel = Some(ConfigValue::Valid("silent".to_owned()));
+            return Ok(());
+        }
+        "-q" | "--quiet" => {
+            state.layer.loglevel = Some(ConfigValue::Valid("warn".to_owned()));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let (flag, eq_val) = match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    };
+
+    match flag {
+        "--ignore-scripts" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.ignore_scripts = Some(ConfigValue::Valid(val));
+        }
+        "--no-ignore-scripts" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.ignore_scripts = Some(ConfigValue::Valid(false));
+        }
+        "--no-audit" => {
+            reject_eq_val(flag, eq_val)?;
+        }
+        "--audit" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            if val {
+                return Err(IneligibleReason::UnsupportedFlag {
+                    flag: arg.to_owned(),
+                });
+            }
+        }
+        "--no-fund" => {
+            reject_eq_val(flag, eq_val)?;
+        }
+        "--fund" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            if val {
+                return Err(IneligibleReason::UnsupportedFlag {
+                    flag: arg.to_owned(),
+                });
+            }
+        }
+        "--no-save" => {
+            reject_eq_val(flag, eq_val)?;
+        }
+        "--save" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            if val {
+                return Err(IneligibleReason::UnsupportedFlag {
+                    flag: arg.to_owned(),
+                });
+            }
+        }
+        "--no-progress" => {
+            reject_eq_val(flag, eq_val)?;
+        }
+        "--progress" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            if val {
+                return Err(IneligibleReason::UnsupportedFlag {
+                    flag: arg.to_owned(),
+                });
+            }
+        }
+        "--prefer-offline" | "--offline" => {
+            let _ = parse_cli_bool(flag, eq_val, true)?;
+        }
+        "--no-prefer-offline" | "--no-offline" => {
+            reject_eq_val(flag, eq_val)?;
+        }
+        "--foreground-scripts" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.foreground_scripts = Some(ConfigValue::Valid(val));
+        }
+        "--no-foreground-scripts" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.foreground_scripts = Some(ConfigValue::Valid(false));
+        }
+        "--strict-allow-scripts" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.strict_allow_scripts = Some(ConfigValue::Valid(val));
+        }
+        "--no-strict-allow-scripts" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.strict_allow_scripts = Some(ConfigValue::Valid(false));
+        }
+        "--dangerously-allow-all-scripts" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(val));
+        }
+        "--no-dangerously-allow-all-scripts" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.dangerously_allow_all_scripts = Some(ConfigValue::Valid(false));
+        }
+        "--production" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.production = Some(ConfigValue::Valid(Some(val)));
+        }
+        "--no-production" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.production = Some(ConfigValue::Valid(Some(false)));
+        }
+        "--loglevel" => {
+            let val = take_cli_value(flag, eq_val, argv, idx)?;
+            if !VALID_LOGLEVELS.contains(&val) {
+                return Err(IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: val.to_owned(),
+                    detail: format!("expected one of: {}", VALID_LOGLEVELS.join(", ")),
+                });
+            }
+            state.layer.loglevel = Some(ConfigValue::Valid(val.to_owned()));
+        }
+        "--omit" => {
+            let val = take_cli_value(flag, eq_val, argv, idx)?;
+            let parsed =
+                OmitType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: val.to_owned(),
+                    detail: "expected one of: dev, optional, peer".to_owned(),
+                })?;
+            state.saw_omit = true;
+            state.omit_vals.push(parsed);
+        }
+        "--include" => {
+            let val = take_cli_value(flag, eq_val, argv, idx)?;
+            let parsed =
+                IncludeType::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: val.to_owned(),
+                    detail: "expected one of: prod, dev, optional, peer".to_owned(),
+                })?;
+            state.saw_include = true;
+            state.include_vals.push(parsed);
+        }
+        _ => {
+            return Err(IneligibleReason::UnsupportedFlag {
+                flag: arg.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn parse_cli_bool(
@@ -2050,12 +2588,22 @@ struct EffectiveConfig {
     replace_registry_host: String,
 }
 
+#[cfg(test)]
+fn flatten_config(
+    config: &NpmConfig,
+    cli: &ConfigLayer,
+    cmd: InstallCommand,
+) -> Result<EffectiveConfig, IneligibleReason> {
+    flatten_config_in(&mut FirstReason, config, cli, cmd)
+}
+
 /// Flattens npm configuration layers in precedence order (`default < builtin < global < user <
 /// project < env < cli`) and rejects any unsupported or invalid tree-affecting settings.
 ///
 /// Mirrors `workspaces/config/lib/index.js#L216-L219` and
 /// `workspaces/config/lib/definitions/definitions.js`.
-fn flatten_config(
+fn flatten_config_in<S: ReasonSink>(
+    sink: &mut S,
     config: &NpmConfig,
     cli: &ConfigLayer,
     cmd: InstallCommand,
@@ -2071,10 +2619,10 @@ fn flatten_config(
 
     for (_, layer) in &layers {
         if let Some((path, detail)) = &layer.read_error {
-            return Err(IneligibleReason::ConfigReadError {
+            sink.report(IneligibleReason::ConfigReadError {
                 path: path.clone(),
                 detail: detail.clone(),
-            });
+            })?;
         }
     }
 
@@ -2084,137 +2632,163 @@ fn flatten_config(
     let mut install_strategy = InstallStrategy::Hoisted;
     for (source, layer) in &layers {
         if let Some(val) = &layer.install_strategy {
-            install_strategy = unwrap_config_value("install-strategy", *source, val)?;
+            install_strategy = sink.check(
+                unwrap_config_value("install-strategy", *source, val),
+                || install_strategy,
+            )?;
         }
         if let Some(val) = &layer.legacy_bundling
-            && unwrap_config_value("legacy-bundling", *source, val)?
+            && sink.check(unwrap_config_value("legacy-bundling", *source, val), || {
+                false
+            })?
         {
             install_strategy = InstallStrategy::Nested;
         }
         if let Some(val) = &layer.global_style
-            && unwrap_config_value("global-style", *source, val)?
+            && sink.check(unwrap_config_value("global-style", *source, val), || false)?
         {
             install_strategy = InstallStrategy::Shallow;
         }
     }
     if install_strategy != InstallStrategy::Hoisted {
-        return Err(IneligibleReason::UnsupportedInstallStrategy {
+        sink.report(IneligibleReason::UnsupportedInstallStrategy {
             strategy: install_strategy.as_str().to_owned(),
-        });
+        })?;
     }
 
     // 2. Global / dry-run / package-lock-only / force / install-links / legacy-peer-deps /
     //    workspace filters / bin-links / engine-strict.
-    let global = resolve_bool(&layers, "global", |l| l.global.as_ref(), false)?;
-    let location = resolve_value(
+    let global = resolve_bool_in(sink, &layers, "global", |l| l.global.as_ref(), false)?;
+    let location = resolve_value_in(
+        sink,
         &layers,
         "location",
         |l| l.location.as_ref(),
         LocationMode::User,
     )?;
     if global || location == LocationMode::Global {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: if global { "global" } else { "location" }.to_owned(),
             value: if global { "true" } else { "global" }.to_owned(),
             detail: "global installs are not eligible for Fast-Path".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(&layers, "dry-run", |l| l.dry_run.as_ref(), false)? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+    if resolve_bool_in(sink, &layers, "dry-run", |l| l.dry_run.as_ref(), false)? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "dry-run".to_owned(),
             value: "true".to_owned(),
             detail: "dry-run installs are not eligible for Fast-Path".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(
+    if resolve_bool_in(
+        sink,
         &layers,
         "package-lock-only",
         |l| l.package_lock_only.as_ref(),
         false,
     )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "package-lock-only".to_owned(),
             value: "true".to_owned(),
             detail: "package-lock-only installs are not eligible for Fast-Path".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(&layers, "force", |l| l.force.as_ref(), false)? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+    if resolve_bool_in(sink, &layers, "force", |l| l.force.as_ref(), false)? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "force".to_owned(),
             value: "true".to_owned(),
             detail: "`force` alters engine/platform and conflict checks".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(
+    if resolve_bool_in(
+        sink,
         &layers,
         "install-links",
         |l| l.install_links.as_ref(),
         false,
     )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "install-links".to_owned(),
             value: "true".to_owned(),
             detail: "`install-links` packs local directory dependencies instead of linking"
                 .to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(
+    if resolve_bool_in(
+        sink,
         &layers,
         "legacy-peer-deps",
         |l| l.legacy_peer_deps.as_ref(),
         false,
     )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "legacy-peer-deps".to_owned(),
             value: "true".to_owned(),
             detail: "`legacy-peer-deps` alters peer dependency resolution".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    let workspace_filter =
-        resolve_value(&layers, "workspace", |l| l.workspace.as_ref(), Vec::new())?;
+    let workspace_filter = resolve_value_in(
+        sink,
+        &layers,
+        "workspace",
+        |l| l.workspace.as_ref(),
+        Vec::new(),
+    )?;
     if !workspace_filter.is_empty() {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "workspace".to_owned(),
             value: workspace_filter.join(","),
             detail: "workspace-filtered installs are not eligible for Fast-Path".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    let workspaces_opt = resolve_value(&layers, "workspaces", |l| l.workspaces.as_ref(), None)?;
+    let workspaces_opt =
+        resolve_value_in(sink, &layers, "workspaces", |l| l.workspaces.as_ref(), None)?;
     if workspaces_opt == Some(false) {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "workspaces".to_owned(),
             value: "false".to_owned(),
             detail: "`workspaces=false` alters workspace tree filtering".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if !resolve_bool(&layers, "bin-links", |l| l.bin_links.as_ref(), true)? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+    if !resolve_bool_in(sink, &layers, "bin-links", |l| l.bin_links.as_ref(), true)? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "bin-links".to_owned(),
             value: "false".to_owned(),
             detail: "`bin-links=false` disables executable linking".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if resolve_bool(
+    if resolve_bool_in(
+        sink,
         &layers,
         "engine-strict",
         |l| l.engine_strict.as_ref(),
         false,
     )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "engine-strict".to_owned(),
             value: "true".to_owned(),
             detail: "`engine-strict` requires semver engine enforcement against active Node/npm"
                 .to_owned(),
-        });
+            path: None,
+        })?;
     }
 
     // `package-lock` / deprecated `shrinkwrap` (`definitions.js#L1715-L1729, L2327-L2340`).
@@ -2223,43 +2797,52 @@ fn flatten_config(
     let mut package_lock = true;
     for (source, layer) in &layers {
         if let Some(val) = &layer.package_lock {
-            package_lock = unwrap_config_value("package-lock", *source, val)?;
+            package_lock = sink.check(unwrap_config_value("package-lock", *source, val), || {
+                package_lock
+            })?;
         }
         if let Some(val) = &layer.shrinkwrap {
-            package_lock = unwrap_config_value("shrinkwrap", *source, val)?;
+            package_lock = sink.check(unwrap_config_value("shrinkwrap", *source, val), || {
+                package_lock
+            })?;
         }
     }
     if !package_lock && cmd == InstallCommand::Install {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "package-lock".to_owned(),
             value: "false".to_owned(),
             detail: "`npm install` ignores `package-lock.json` when `package-lock=false`"
                 .to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    let ignore_scripts = resolve_bool(
+    let ignore_scripts = resolve_bool_in(
+        sink,
         &layers,
         "ignore-scripts",
         |l| l.ignore_scripts.as_ref(),
         false,
     )?;
 
-    let foreground_scripts = resolve_bool(
+    let foreground_scripts = resolve_bool_in(
+        sink,
         &layers,
         "foreground-scripts",
         |l| l.foreground_scripts.as_ref(),
         false,
     )?;
 
-    let strict_allow_scripts = resolve_bool(
+    let strict_allow_scripts = resolve_bool_in(
+        sink,
         &layers,
         "strict-allow-scripts",
         |l| l.strict_allow_scripts.as_ref(),
         false,
     )?;
 
-    let dangerously_allow_all_scripts = resolve_bool(
+    let dangerously_allow_all_scripts = resolve_bool_in(
+        sink,
         &layers,
         "dangerously-allow-all-scripts",
         |l| l.dangerously_allow_all_scripts.as_ref(),
@@ -2269,49 +2852,57 @@ fn flatten_config(
     // Validate `allow-scripts` across all layers. Passing `allow-scripts` via CLI or env throws
     // `EALLOWSCRIPTS` in project-scoped npm installs (`lib/utils/resolve-allow-scripts.js#L116`),
     // so reject env/cli here; `.npmrc` layers are handled by `policy::ScriptPolicy::resolve`.
-    let _allow_scripts = resolve_value(
+    let _allow_scripts = resolve_value_in(
+        sink,
         &layers,
         "allow-scripts",
         |l| l.allow_scripts.as_ref(),
         Vec::new(),
     )?;
     if let Some(env_allow) = &config.env.allow_scripts {
-        let items = unwrap_config_value("allow-scripts", ConfigSource::Env, env_allow)?;
+        let items = sink.check(
+            unwrap_config_value("allow-scripts", ConfigSource::Env, env_allow),
+            Vec::new,
+        )?;
         if items
             .iter()
             .flat_map(|s| s.split(','))
             .any(|p| !p.trim().is_empty())
         {
-            return Err(IneligibleReason::UnsupportedConfigOption {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
                 key: "allow-scripts".to_owned(),
                 value: items.join(","),
                 detail: "`allow-scripts` via env is rejected by npm in project-scoped installs"
                     .to_owned(),
-            });
+                path: None,
+            })?;
         }
     }
 
-    if resolve_bool(
+    if resolve_bool_in(
+        sink,
         &layers,
         "allow-scripts-pending",
         |l| l.allow_scripts_pending.as_ref(),
         false,
     )? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "allow-scripts-pending".to_owned(),
             value: "true".to_owned(),
             detail: "`allow-scripts-pending` requires npm script policy handling".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    if let Some(pin) = resolve_optional_value(&layers, "allow-scripts-pin", |l| {
+    if let Some(pin) = resolve_optional_value_in(sink, &layers, "allow-scripts-pin", |l| {
         l.allow_scripts_pin.as_ref()
     })? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "allow-scripts-pin".to_owned(),
             value: pin.to_string(),
             detail: "`allow-scripts-pin` requires npm script policy handling".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
     // `allow-git`, `allow-directory`, and `allow-file` only govern non-registry dependencies
@@ -2332,39 +2923,54 @@ fn flatten_config(
         }),
         ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
     ] {
-        let _ = resolve_optional_value(&layers, key, getter)?;
+        let _ = resolve_optional_value_in(sink, &layers, key, getter)?;
     }
     let allow_remote =
-        resolve_optional_value(&layers, "allow-remote", |l| l.allow_remote.as_ref())?;
+        resolve_optional_value_in(sink, &layers, "allow-remote", |l| l.allow_remote.as_ref())?;
 
-    if resolve_bool(&layers, "json", |l| l.json.as_ref(), false)? {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+    if resolve_bool_in(sink, &layers, "json", |l| l.json.as_ref(), false)? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "json".to_owned(),
             value: "true".to_owned(),
             detail: "`json=true` requires npm's JSON reporter".to_owned(),
-        });
+            path: None,
+        })?;
     }
 
-    let loglevel = resolve_value(
+    let loglevel = resolve_value_in(
+        sink,
         &layers,
         "loglevel",
         |l| l.loglevel.as_ref(),
         default_loglevel(),
     )?;
-    let script_shell = resolve_value(&layers, "script-shell", |l| l.script_shell.as_ref(), None)?;
+    let script_shell = resolve_value_in(
+        sink,
+        &layers,
+        "script-shell",
+        |l| l.script_shell.as_ref(),
+        None,
+    )?;
 
     // npm's `umask` config (`definitions.js` `umask`, default `0`) masks every mode pacote
     // extracts (`pacote/lib/fetcher.js` `#entryMode`). Materialization applies it with the process
     // umask, which matches pacote as long as it leaves execute bits alone: pacote adds a package
     // bin's `0o111` after masking, while a Store Entry cannot tell those bits from the tarball's.
-    let npm_umask = resolve_value(&layers, "umask", |l| l.umask.as_ref(), Umask::default())?;
+    let npm_umask = resolve_value_in(
+        sink,
+        &layers,
+        "umask",
+        |l| l.umask.as_ref(),
+        Umask::default(),
+    )?;
     if npm_umask.clears_execute() {
-        return Err(IneligibleReason::UnsupportedConfigOption {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "umask".to_owned(),
             value: format!("{:#05o}", npm_umask.bits()),
             detail: "an npm `umask` that clears execute bits requires npm's own extraction"
                 .to_owned(),
-        });
+            path: None,
+        })?;
     }
 
     // 3. Omit / include / production / only / also / dev / optional
@@ -2374,13 +2980,15 @@ fn flatten_config(
     } else {
         Vec::new()
     };
-    let mut omit_list = resolve_value(&layers, "omit", |l| l.omit.as_ref(), default_omit)?;
-    let mut include_list = resolve_value(&layers, "include", |l| l.include.as_ref(), Vec::new())?;
-    let production = resolve_value(&layers, "production", |l| l.production.as_ref(), None)?;
-    let only = resolve_value(&layers, "only", |l| l.only.as_ref(), None)?;
-    let also = resolve_value(&layers, "also", |l| l.also.as_ref(), None)?;
-    let dev = resolve_bool(&layers, "dev", |l| l.dev.as_ref(), false)?;
-    let optional = resolve_value(&layers, "optional", |l| l.optional.as_ref(), None)?;
+    let mut omit_list = resolve_value_in(sink, &layers, "omit", |l| l.omit.as_ref(), default_omit)?;
+    let mut include_list =
+        resolve_value_in(sink, &layers, "include", |l| l.include.as_ref(), Vec::new())?;
+    let production =
+        resolve_value_in(sink, &layers, "production", |l| l.production.as_ref(), None)?;
+    let only = resolve_value_in(sink, &layers, "only", |l| l.only.as_ref(), None)?;
+    let also = resolve_value_in(sink, &layers, "also", |l| l.also.as_ref(), None)?;
+    let dev = resolve_bool_in(sink, &layers, "dev", |l| l.dev.as_ref(), false)?;
+    let optional = resolve_value_in(sink, &layers, "optional", |l| l.optional.as_ref(), None)?;
 
     if only == Some(OnlyMode::Prod) || production == Some(true) {
         omit_list.push(OmitType::Dev);
@@ -2406,9 +3014,9 @@ fn flatten_config(
         .collect();
 
     // 4. Platform overrides (`os`, `cpu`, `libc`).
-    let os = resolve_value(&layers, "os", |l| l.os.as_ref(), None)?;
-    let cpu = resolve_value(&layers, "cpu", |l| l.cpu.as_ref(), None)?;
-    let libc = resolve_value(&layers, "libc", |l| l.libc.as_ref(), None)?;
+    let os = resolve_value_in(sink, &layers, "os", |l| l.os.as_ref(), None)?;
+    let cpu = resolve_value_in(sink, &layers, "cpu", |l| l.cpu.as_ref(), None)?;
+    let libc = resolve_value_in(sink, &layers, "libc", |l| l.libc.as_ref(), None)?;
 
     // 5. Registry URLs and `replace-registry-host` for validating lockfile `resolved` tarballs.
     let mut registry = DEFAULT_REGISTRY.to_owned();
@@ -2421,7 +3029,8 @@ fn flatten_config(
             scoped_registries.insert(scope.clone(), reg.clone());
         }
     }
-    let replace_registry_host = resolve_value(
+    let replace_registry_host = resolve_value_in(
+        sink,
         &layers,
         "replace-registry-host",
         |l| l.replace_registry_host.as_ref(),
@@ -2469,10 +3078,23 @@ fn resolve_bool(
     get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<bool>>,
     default: bool,
 ) -> Result<bool, IneligibleReason> {
-    resolve_value(layers, key, get, default)
+    resolve_value_in(&mut FirstReason, layers, key, get, default)
 }
 
-fn resolve_value<T: Clone>(
+fn resolve_bool_in<S: ReasonSink>(
+    sink: &mut S,
+    layers: &[(ConfigSource, &ConfigLayer)],
+    key: &str,
+    get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<bool>>,
+    default: bool,
+) -> Result<bool, IneligibleReason> {
+    resolve_value_in(sink, layers, key, get, default)
+}
+
+/// Resolves `key` across `layers` in precedence order. An invalid value in a layer is reported
+/// to `sink`; when the sink continues, that layer is skipped.
+fn resolve_value_in<S: ReasonSink, T: Clone>(
+    sink: &mut S,
     layers: &[(ConfigSource, &ConfigLayer)],
     key: &str,
     get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<T>>,
@@ -2481,13 +3103,17 @@ fn resolve_value<T: Clone>(
     let mut current = default;
     for (source, layer) in layers {
         if let Some(val) = get(layer) {
-            current = unwrap_config_value(key, *source, val)?;
+            match unwrap_config_value(key, *source, val) {
+                Ok(v) => current = v,
+                Err(reason) => sink.report(reason)?,
+            }
         }
     }
     Ok(current)
 }
 
-fn resolve_optional_value<T: Clone>(
+fn resolve_optional_value_in<S: ReasonSink, T: Clone>(
+    sink: &mut S,
     layers: &[(ConfigSource, &ConfigLayer)],
     key: &str,
     get: impl Fn(&ConfigLayer) -> Option<&ConfigValue<T>>,
@@ -2495,7 +3121,10 @@ fn resolve_optional_value<T: Clone>(
     let mut current = None;
     for (source, layer) in layers {
         if let Some(val) = get(layer) {
-            current = Some(unwrap_config_value(key, *source, val)?);
+            match unwrap_config_value(key, *source, val) {
+                Ok(v) => current = Some(v),
+                Err(reason) => sink.report(reason)?,
+            }
         }
     }
     Ok(current)
@@ -3420,6 +4049,25 @@ fn check_manifests_in_sync<'a>(
     Ok(workspace_paths)
 }
 
+/// Workspace set to keep checking with after [`check_manifests_in_sync`] reported a mismatch:
+/// every workspace either the lockfile or the disk declares, so one workspace mismatch does not
+/// also report each workspace link and package as a separate reason.
+fn fallback_workspace_paths<'a>(
+    packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    root_lock: &LockfilePackage<'a>,
+    manifests: &ProjectManifests<'_>,
+) -> BTreeSet<String> {
+    let mut paths: BTreeSet<String> = manifests
+        .workspaces
+        .keys()
+        .map(|p| normalize_relpath(p))
+        .collect();
+    if let Ok(lock_ws) = workspace_map_from_lockfile(packages, root_lock) {
+        paths.extend(lock_ws.into_values());
+    }
+    paths
+}
+
 fn check_name_and_version(
     path: &str,
     manifest_name: Option<&str>,
@@ -3962,6 +4610,7 @@ fn validate_registry_resolved(
                  configured registry `{configured_registry}` with `replace-registry-host={}`",
                 effective.replace_registry_host
             ),
+            path: Some(loc.to_owned()),
         });
     }
 
@@ -4465,5 +5114,206 @@ mod tests {
             ParsedHttpUrl::parse("https://registry.npmjs.org/npm/semver/-/semver-7.6.3.tgz")
                 .unwrap();
         assert!(valid_sub.matches_registry(&reg_sub));
+    }
+
+    type Split = Result<(String, Vec<String>), IneligibleReason>;
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn split_ok(cmd: &str, rest: &[&str]) -> Split {
+        Ok((cmd.to_owned(), owned(rest)))
+    }
+
+    fn unsupported(flag: &str) -> IneligibleReason {
+        IneligibleReason::UnsupportedFlag {
+            flag: flag.to_owned(),
+        }
+    }
+
+    /// Splits `args` with npm 11's tables in both modes.
+    fn split_both(args: &[&str]) -> (Split, Split, Vec<IneligibleReason>) {
+        let argv = owned(args);
+        let first = split_npm_argv(&argv);
+        let mut all = AllReasons::default();
+        let collected = split_npm_argv_in(&mut all, &argv, || Some(11));
+        (first, collected, all.reasons)
+    }
+
+    /// The command and arguments npm 10.9.11, 11.20.0 and 12.2.0 select for each argv here were
+    /// checked by running it through `@npmcli/config` `loadCLI` from each npm.
+    #[test]
+    fn split_npm_argv_recovers_the_command_npm_runs_after_an_unsupported_flag() {
+        let cases: &[(&[&str], Split, &[&str])] = &[
+            // A shorthand for a value key: npm sets `registry` and runs `ci`.
+            (
+                &["--reg", "https://registry.npmjs.org", "ci"],
+                split_ok("ci", &[]),
+                &["--reg"],
+            ),
+            (&["-g", "ci"], split_ok("ci", &[]), &["-g"]),
+            // Glommed single-character shorthands: `--global --prefix /x`.
+            (&["-gC", "/x", "ci"], split_ok("ci", &[]), &["-gC"]),
+            // An abbreviation of a value key.
+            (
+                &["--regis", "https://r.example", "ci"],
+                split_ok("ci", &[]),
+                &["--regis"],
+            ),
+            // `cach` is not an abbreviation (`cache`, `cache-max` and `cache-min` share it), and
+            // its letters are the shorthands `-c -a -c -h`, so npm runs `/x`.
+            (
+                &["--cach", "/x", "ci"],
+                split_ok("/x", &["ci"]),
+                &["--cach"],
+            ),
+            // `--no-` makes a value key boolean, so npm runs `/x`.
+            (
+                &["--no-cache", "/x", "ci"],
+                split_ok("/x", &["ci"]),
+                &["--no-cache"],
+            ),
+            (
+                &["--no-cache", "false", "ci"],
+                split_ok("ci", &[]),
+                &["--no-cache"],
+            ),
+            (
+                &["--no-registry", "ci"],
+                split_ok("ci", &[]),
+                &["--no-registry"],
+            ),
+            // A String type does not take a flag-like value; other value types do.
+            (&["-m", "install", "ci"], split_ok("ci", &[]), &["-m"]),
+            (&["--cache", "-g", "ci"], split_ok("ci", &[]), &["--cache"]),
+            (
+                &["--cache", "install", "ci"],
+                split_ok("ci", &[]),
+                &["--cache"],
+            ),
+            (
+                &["--color", "always", "ci"],
+                split_ok("ci", &[]),
+                &["--color"],
+            ),
+            (&["--json", "ls"], split_ok("ls", &[]), &["--json"]),
+            (&["--global=ci"], split_ok("ci", &[]), &["--global=ci"]),
+            // After `--`, the arguments after the command stay positional.
+            (
+                &["--json", "--", "ci", "--global"],
+                split_ok("ci", &["--", "--global"]),
+                &["--json"],
+            ),
+            // Later options: unsupported ones are reported, allowlisted ones passed on.
+            (
+                &[
+                    "--cache",
+                    "/x",
+                    "--loglevel",
+                    "warn",
+                    "-g",
+                    "ci",
+                    "--offline",
+                ],
+                split_ok("ci", &["--loglevel=warn", "--offline"]),
+                &["--cache", "-g"],
+            ),
+            (
+                &["--cache", "/x", "--offline", "true", "ci"],
+                split_ok("ci", &["--offline"]),
+                &["--cache"],
+            ),
+            (
+                &["--cache", "/x", "-s", "ci"],
+                split_ok("ci", &["-s"]),
+                &["--cache"],
+            ),
+            // Without a command, the flag ends the list.
+            (&["--json"], Err(unsupported("--json")), &["--json"]),
+            (&["--json", "--"], Err(unsupported("--json")), &["--json"]),
+            (
+                &["--cache", "ci"],
+                Err(unsupported("--cache")),
+                &["--cache"],
+            ),
+        ];
+        for (args, collected_want, reported) in cases {
+            let (first, collected, reasons) = split_both(args);
+            // First-reason mode stops at the first unsupported flag, as before.
+            assert_eq!(first, Err(unsupported(reported[0])), "{args:?}");
+            assert_eq!(&collected, collected_want, "{args:?}");
+            let reported: Vec<_> = reported.iter().map(|f| unsupported(f)).collect();
+            assert_eq!(reasons, reported, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn split_npm_argv_without_an_unsupported_flag_is_the_same_in_both_modes() {
+        let cases: &[(&[&str], Split)] = &[
+            (&["ci"], split_ok("ci", &[])),
+            (
+                &["--offline", "ci", "--no-audit"],
+                split_ok("ci", &["--offline", "--no-audit"]),
+            ),
+            (
+                &["--loglevel", "warn", "ci"],
+                split_ok("ci", &["--loglevel", "warn"]),
+            ),
+            (&["-s", "ci"], split_ok("ci", &["-s"])),
+            // The marker after the command stays for `parse_cli_flags_in`.
+            (
+                &["ci", "--", "--global"],
+                split_ok("ci", &["--", "--global"]),
+            ),
+            (&["ci", "--global"], split_ok("ci", &["--global"])),
+            (&["--", "ci"], Err(IneligibleReason::MissingCommand)),
+            (&[], Err(IneligibleReason::MissingCommand)),
+        ];
+        for (args, want) in cases {
+            let (first, collected, reasons) = split_both(args);
+            assert_eq!(&first, want, "{args:?}");
+            assert_eq!(&collected, want, "{args:?}");
+            assert!(reasons.is_empty(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn split_npm_argv_reads_flags_with_the_runtime_npm_major() {
+        // `node-gyp` (a path) arrived in npm 11, so npm 10 reads `--node-g` as an unknown boolean.
+        let argv = owned(&["--node-g", "/x", "ci"]);
+        let mut all = AllReasons::default();
+        assert_eq!(
+            split_npm_argv_in(&mut all, &argv, || Some(10)),
+            split_ok("/x", &["ci"])
+        );
+        assert_eq!(
+            split_npm_argv_in(&mut all, &argv, || Some(11)),
+            split_ok("ci", &[])
+        );
+    }
+
+    #[test]
+    fn positionals_after_the_marker_are_positional_arguments() {
+        // `--json -- ci --global` and `ci -- --global` both run a project-scoped `ci` with the
+        // positional `--global`.
+        for args in [
+            &["--json", "--", "ci", "--global"][..],
+            &["ci", "--", "--global"],
+        ] {
+            let mut all = AllReasons::default();
+            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
+            assert_eq!(cmd, "ci");
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            parse_cli_flags_in(&mut all, &rest).unwrap();
+            assert_eq!(
+                all.reasons.last(),
+                Some(&IneligibleReason::PositionalArguments {
+                    args: vec!["--global".to_owned()]
+                }),
+                "{args:?}"
+            );
+            assert!(!all.reasons.contains(&unsupported("--global")), "{args:?}");
+        }
     }
 }

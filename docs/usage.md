@@ -32,10 +32,37 @@ To make up for that, `gc --older-than D` adds 10 minutes to `D`. It deletes an e
 - An unused entry can stay up to 10 minutes past `D`. With the default `30d`, the difference doesn't matter.
 - `--older-than 0s` skips the 10-minute grace period. It deletes every entry whose recorded last use is in the past, which is every entry unless its mtime was set in the future.
 
+## Find out why an install falls back
+
+When the Fast-Path Install can't handle a project, the hook falls back to npm's normal install. A real install stops checking at the first reason, so fixing that reason can reveal the next one. To list every reason at once, run `plan --all-reasons` in the project directory, with the npm command you use after `--`:
+
+```sh
+npm-reflink plan --all-reasons -- ci
+```
+
+```text
+Not eligible for the Fast-Path Install (18 reasons):
+  - unsupported config `engine-strict=true`: `engine-strict` requires semver engine enforcement against active Node/npm
+  - override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm `EOVERRIDE`)
+  - missing integrity: 8 lockfile entries: node_modules/my-git-pkg, node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, node_modules/no-meta-d, and 3 more
+  ...
+```
+
+- Reasons come in the order the checks run: command and flags, npm config, the lockfile and `package.json`, root `overrides`, each lockfile entry in path order, and then the Script Policy.
+- An unsupported flag before the npm command, such as `--cache=/tmp/x ci`, is reported, and the project checks still run against the command npm would run. `plan` reads the arguments the way npm's own parser does, with the config keys and shorthands of the npm that runs the install: `--reg <url> ci` and `--cache install ci` give the flag its value and run `ci`, `-gC /x ci` is `--global --prefix /x`, a boolean flag takes only `true` or `false`, and after `--` the first argument is the command and the rest stay positional. Without a command, the flag ends the list. npm 12 refuses abbreviated, unknown, and multi-letter single-dash flags before it runs anything; `plan` still reads on past them.
+- `--strict-allow-scripts` is also checked for lockfile entries that another reason, such as a missing `integrity`, keeps out of the install.
+- When several lockfile entries share a reason, such as a missing `integrity` or a Git `resolved` URL, the output prints one line with the number of entries and the first five paths.
+- Add `--json` to get every reason with every lockfile path, as `{"status": ..., "reasons": [...]}`. The output is the same on every run.
+- Without `--all-reasons`, `plan` prints only the first eligibility reason, as JSON. It doesn't run the Script Policy checks.
+
+`plan` doesn't check the Package Store, npm's cache, or an existing `node_modules`. An install can still fall back for those reasons, for example `cache-miss` or `existing-tree`. A few checks also stop the list early, because the checks after them would have nothing to read: an unknown npm, or a missing or unreadable `package-lock.json` or `package.json`. The `package.json` sync, root `overrides`, and npm 12 manifest extension checks each report only their first mismatch.
+
+`plan` is hidden from `npm-reflink --help`.
+
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
 | `NPM_REFLINK=0` | Turns the hook off for that process. npm runs unchanged. |
 | `NPM_REFLINK_DIR` | Package Store location. The default is `~/.npm-reflink`. |
-| `NPM_REFLINK_DEBUG=1` | Prints the hook's decisions and timings to stderr, for example `fast-path status=fallback reason="cache-miss"`. |
+| `NPM_REFLINK_DEBUG=1` | Prints the hook's decisions and timings to stderr, for example `fast-path status=fallback reason="cache-miss"`. When the project itself is the reason for a fallback and it has more than one reason, it also lists every reason, grouped like `plan --all-reasons`, and prints the `plan` command for that install, with the Node and npm it ran under, for example `npm-reflink plan --all-reasons --json --node /usr/local/bin/node --npm-dir /usr/local/lib/node_modules/npm -- ci --no-audit`. Naming them lets the command work even when `npm` on `PATH` is a version-manager shim. Collecting them repeats the eligibility check without stopping early, which adds about 25 ms on a lockfile the size of `WordPress/gutenberg`'s. Only debug mode pays that cost. |

@@ -74,6 +74,17 @@ function debugLog(msg) {
   }
 }
 
+// Quotes `arg` for pasting into a shell: POSIX single quotes, or double quotes on Windows.
+function shellQuote(arg) {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg)) {
+    return arg;
+  }
+  if (process.platform === 'win32') {
+    return `"${arg.replace(/"/g, '""')}"`;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function parseNpmCommand(rawArgv) {
   let command = null;
   const rest = [];
@@ -837,6 +848,32 @@ function installExtractHook(fs, path, npmDir, bin) {
     }
     if (result.status !== 'done' && result.status !== 'noop') {
       fallBackToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
+      // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
+      // reason is already on the line above.
+      const count = typeof result.reasonCount === 'number' ? result.reasonCount : 0;
+      if (count > 1 && Array.isArray(result.reasons)) {
+        // Name this npm and Node explicitly: behind a version-manager shim, `plan` can't find
+        // npm's package directory from `PATH` on its own.
+        const planCmd = [
+          'npm-reflink',
+          'plan',
+          '--all-reasons',
+          '--json',
+          '--node',
+          process.execPath,
+          '--npm-dir',
+          npmDir,
+          '--',
+          parsed.command,
+        ]
+          .concat(parsed.rest)
+          .map(shellQuote)
+          .join(' ');
+        debugLog(`fallback: ${count} reasons in all (\`${planCmd}\` lists every lockfile path):`);
+        for (const line of result.reasons) {
+          debugLog(`fallback:   - ${line}`);
+        }
+      }
       return;
     }
 

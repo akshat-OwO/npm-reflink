@@ -12,9 +12,10 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
-    eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir},
+    eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
-        FastPathOptions, PublishedTree, is_debug_enabled_in, rollback_publication, run_fast_path,
+        FastPathOptions, PublishedTree, all_reasons, is_debug_enabled_in, rollback_publication,
+        run_fast_path,
     },
 };
 use npm_reflink_fs::Materializer;
@@ -136,6 +137,15 @@ struct RuntimeArgs {
 struct PlanArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
+
+    /// Keep checking after the first reason and list every reason the install falls back to
+    /// vanilla npm, grouped for reading. Add `--json` for the full list as JSON.
+    #[arg(long)]
+    all_reasons: bool,
+
+    /// Print JSON. This is already the default without `--all-reasons`.
+    #[arg(long)]
+    json: bool,
 
     /// Raw npm arguments passed after `--` (for example `-- ci --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -293,6 +303,9 @@ fn resolve_runtime_env(args: RuntimeArgs) -> (PathBuf, ResolvedEnv) {
 
 fn run_plan(args: PlanArgs) -> ExitCode {
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
+    if args.all_reasons {
+        return run_plan_all_reasons(cwd, resolved, args.npm_argv, args.json);
+    }
     let decision = evaluate_dir(
         &cwd,
         &args.npm_argv,
@@ -312,6 +325,63 @@ fn run_plan(args: PlanArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_plan_all_reasons(
+    cwd: PathBuf,
+    resolved: ResolvedEnv,
+    npm_argv: Vec<String>,
+    json: bool,
+) -> ExitCode {
+    let opts = FastPathOptions {
+        cwd,
+        npm_major: None,
+        command: None,
+        npm_argv,
+        platform: resolved.platform,
+        env: resolved.env,
+        home: resolved.home,
+        runtime: resolved.runtime,
+        store_dir: None,
+        cacache_dir: None,
+        fallback_on_root_scripts: false,
+        debug: false,
+    };
+    let reasons = all_reasons(&opts);
+    let status = if reasons.is_empty() {
+        "eligible"
+    } else {
+        "ineligible"
+    };
+
+    if json {
+        let out = serde_json::json!({ "status": status, "reasons": reasons });
+        return match serde_json::to_string_pretty(&out) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("failed to serialize plan reasons: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if reasons.is_empty() {
+        println!(
+            "Eligible for the Fast-Path Install. The Package Store and the existing \
+             `node_modules` are not checked."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let count = reasons.len();
+    let noun = if count == 1 { "reason" } else { "reasons" };
+    println!("Not eligible for the Fast-Path Install ({count} {noun}):");
+    for group in group_reasons(&reasons) {
+        println!("  - {group}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {

@@ -23,14 +23,15 @@ use crate::{
     },
     cacache::{CacacheBridge, CacacheError},
     eligibility::{
-        Eligibility, InstallCommand, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform,
-        evaluate_dir_with_context, node_modules_depth,
+        AllReasons, Eligibility, FirstReason, IneligibleReason, InstallCommand, NpmRuntime, Plan,
+        PlannedNode, PlannedNodeKind, Platform, ReasonSink, UnplannedScriptEntry,
+        evaluate_dir_collect, evaluate_dir_with_context, group_reasons, node_modules_depth,
     },
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HiddenLockfileError, en_locale_cmp, format_hidden_lockfile,
         is_tree_up_to_date,
     },
-    lockfile::Manifest,
+    lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreError},
     umask::Umask,
@@ -509,6 +510,17 @@ pub struct FastPathResult {
     pub quiet: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
+    /// Under `NPM_REFLINK_DEBUG=1`, every reason an eligibility or Script Policy fallback found,
+    /// grouped for display (see [`group_reasons`]). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// Number of reasons behind [`FastPathResult::reasons`] before grouping.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reason_count: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl FastPathResult {
@@ -534,6 +546,8 @@ impl FastPathResult {
             silent: plan.loglevel == "silent",
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
+            reasons: Vec::new(),
+            reason_count: 0,
         }
     }
 
@@ -558,6 +572,8 @@ impl FastPathResult {
             silent: plan.loglevel == "silent",
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
+            reasons: Vec::new(),
+            reason_count: 0,
         }
     }
 
@@ -576,8 +592,170 @@ impl FastPathResult {
             silent: false,
             quiet: false,
             script_shell: None,
+            reasons: Vec::new(),
+            reason_count: 0,
         }
     }
+
+    /// Attaches every reason [`all_reasons`] finds, under `NPM_REFLINK_DEBUG=1` only.
+    fn with_all_reasons(mut self, opts: &FastPathOptions) -> Self {
+        if opts.debug {
+            let reasons = all_reasons(opts);
+            self.reason_count = reasons.len();
+            self.reasons = group_reasons(&reasons)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
+        self
+    }
+}
+
+/// Every reason the Fast-Path Install would fall back for before it reads the Package Store or
+/// the existing `node_modules`: each eligibility reason (see
+/// [`evaluate_dir_all_reasons`](crate::eligibility::evaluate_dir_all_reasons)), then
+/// each Script Policy check that runs before `node_modules` is touched. Empty when neither finds
+/// a reason. Fallbacks that depend on the Package Store, `_cacache`, or the current tree
+/// (`cache-miss`, `existing-tree`, `unsafe-commit`, and dependency script checks that read
+/// Store Entries) are not included.
+pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
+    let (mut sink, evaluated) = evaluate_dir_collect(
+        &opts.cwd,
+        opts.command.as_deref(),
+        &opts.npm_argv,
+        opts.platform.clone(),
+        &opts.env,
+        opts.home.as_deref(),
+        opts.runtime.as_ref(),
+    );
+    if let (Some(config), Some(manifests)) = (&evaluated.config, &evaluated.manifests) {
+        let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
+        let npm_major = effective_npm_major(opts);
+        let policy = ScriptPolicy::resolve(npm_major, &manifests.root, config, &argv_refs);
+        // `AllReasons` never stops a check, so these always return `Ok`. Passing no plan skips
+        // the `--strict-allow-scripts` check, the last one, which runs below over the planned
+        // entries and the entries other reasons kept out of the plan.
+        let _ = check_script_policy_preflight(&mut sink, opts, &policy, manifests, None, npm_major);
+        if let Eligibility::Eligible(plan) = &evaluated.decision {
+            let unplanned = std::mem::take(&mut sink.unplanned_scripts);
+            check_strict_allow_scripts_all(&mut sink, &policy, plan, &unplanned);
+        }
+    }
+    sink.reasons
+}
+
+/// The `--strict-allow-scripts` preflight of [`check_script_policy_preflight`] over the planned
+/// entries plus `unplanned`, the entries with install scripts that other reasons kept out of the
+/// plan, in plan order (depth first, then path).
+fn check_strict_allow_scripts_all(
+    sink: &mut AllReasons,
+    policy: &Policy,
+    plan: &Plan,
+    unplanned: &[UnplannedScriptEntry],
+) {
+    if !policy.strict_allow_scripts() {
+        return;
+    }
+    let mut packages: Vec<ScriptPackage<'_>> = plan
+        .nodes
+        .iter()
+        .filter(|node| node.mutable)
+        .map(|node| script_package_for_node(node, true))
+        .chain(unplanned.iter().map(|entry| ScriptPackage {
+            path: &entry.path,
+            name: &entry.name,
+            version: entry.version.as_deref(),
+            resolved: entry.resolved.as_deref(),
+            is_workspace: false,
+            in_bundle: entry.in_bundle,
+            has_install_script: true,
+        }))
+        .collect();
+    packages.sort_by(|a, b| {
+        node_modules_depth(a.path)
+            .cmp(&node_modules_depth(b.path))
+            .then_with(|| a.path.cmp(b.path))
+    });
+    for pkg in &packages {
+        if let Decision::Fallback(reason) = policy.decide(pkg) {
+            // `AllReasons::report` never stops.
+            let _ = sink.report(script_policy_reason(&reason, Some(pkg.path)));
+        }
+    }
+}
+
+fn effective_npm_major(opts: &FastPathOptions) -> u32 {
+    opts.npm_major
+        .or_else(|| opts.runtime.as_ref().and_then(NpmRuntime::npm_major))
+        .unwrap_or(11)
+}
+
+fn script_policy_reason(code: &str, path: Option<&str>) -> IneligibleReason {
+    IneligibleReason::ScriptPolicy {
+        code: code.to_owned(),
+        path: path.map(str::to_owned),
+    }
+}
+
+/// Script Policy checks that run before the Fast-Path Install touches `node_modules`, the Package
+/// Store, or `_cacache`, each reported as [`IneligibleReason::ScriptPolicy`].
+fn check_script_policy_preflight<S: ReasonSink>(
+    sink: &mut S,
+    opts: &FastPathOptions,
+    policy: &Policy,
+    manifests: &ProjectManifests<'_>,
+    plan: Option<&Plan>,
+    npm_major: u32,
+) -> Result<(), IneligibleReason> {
+    // 1a. Policy-level fallback (e.g. CLI/env `--allow-scripts`, unsupported/invalid allowScripts
+    //     spec, or `.npmrc` shadowed by `package.json#allowScripts`).
+    if let Some(reason) = policy.fallback_reason() {
+        sink.report(script_policy_reason(reason, None))?;
+    }
+
+    // npm 11.20+ and 12+ emit `warnWorkspaceAllowScripts` when any non-root workspace declares
+    // `allowScripts`; hand off to vanilla npm so the warning is preserved.
+    if npm_major >= 11
+        && manifests
+            .workspaces
+            .values()
+            .any(|ws| ws.allow_scripts.is_some())
+    {
+        sink.report(script_policy_reason(WORKSPACE_ALLOW_SCRIPTS_REASON, None))?;
+    }
+
+    // 1b. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
+    //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
+    //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
+    //     twice on fallback.
+    if npm_major >= 12 && !policy.ignore_scripts() && manifests.root.has_preinstall_script() {
+        sink.report(script_policy_reason(ROOT_PREINSTALL_REASON, None))?;
+    }
+
+    // 1c. The caller lacks npm's private lifecycle API: fall back while root scripts are enabled.
+    if opts.fallback_on_root_scripts
+        && !policy.ignore_scripts()
+        && manifests.root.has_install_lifecycle_script(&opts.cwd)
+    {
+        sink.report(script_policy_reason(ROOT_LIFECYCLE_SCRIPT_REASON, None))?;
+    }
+
+    // 1d. Pre-flight `--strict-allow-scripts` against lockfile `hasInstallScript` entries BEFORE
+    //     no-op check or cache/filesystem touches (matches `strictAllowScriptsPreflight` running
+    //     before `arb.reify()` in `lib/commands/install.js#L175` and `lib/commands/ci.js#L92`).
+    if let Some(plan) = plan
+        && policy.strict_allow_scripts()
+    {
+        for node in &plan.nodes {
+            if node.mutable
+                && let Decision::Fallback(reason) =
+                    policy.decide(&script_package_for_node(node, true))
+            {
+                sink.report(script_policy_reason(&reason, Some(&node.path)))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Input options for [`run_fast_path`].
@@ -686,7 +864,7 @@ pub fn run_fast_path(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
             }
-            return Ok(FastPathResult::fallback(reason_str, elapsed));
+            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts));
         }
     };
 
@@ -707,10 +885,7 @@ pub fn run_fast_path(
     })?;
     let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
 
-    let npm_major = opts
-        .npm_major
-        .or_else(|| opts.runtime.as_ref().and_then(NpmRuntime::npm_major))
-        .unwrap_or(11);
+    let npm_major = effective_npm_major(opts);
     let policy = ScriptPolicy::resolve(npm_major, &manifests.root, &config, &argv_refs);
 
     let emit_fallback = |reason: &str, timings: &PhaseTimings| {
@@ -721,51 +896,20 @@ pub fn run_fast_path(
         FastPathResult::fallback(reason, elapsed)
     };
 
-    // 1a. Policy-level fallback (e.g. CLI/env `--allow-scripts`, unsupported/invalid allowScripts
-    //     spec, or `.npmrc` shadowed by `package.json#allowScripts`).
-    if let Some(reason) = policy.fallback_reason() {
-        return Ok(emit_fallback(reason, &timings));
-    }
-
-    // npm 11.20+ and 12+ emit `warnWorkspaceAllowScripts` when any non-root workspace declares
-    // `allowScripts`; hand off to vanilla npm so the warning is preserved.
-    if npm_major >= 11
-        && manifests
-            .workspaces
-            .values()
-            .any(|ws| ws.allow_scripts.is_some())
-    {
-        return Ok(emit_fallback(WORKSPACE_ALLOW_SCRIPTS_REASON, &timings));
-    }
-
-    // 1b. On npm 12+, root `preinstall` runs BEFORE reify for both `ci` and bare `install`
-    //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
-    //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
-    //     twice on fallback.
-    if npm_major >= 12 && !policy.ignore_scripts() && manifests.root.has_preinstall_script() {
-        return Ok(emit_fallback(ROOT_PREINSTALL_REASON, &timings));
-    }
-
-    // 1c. The caller lacks npm's private lifecycle API: fall back while root scripts are enabled.
-    if opts.fallback_on_root_scripts
-        && !policy.ignore_scripts()
-        && manifests.root.has_install_lifecycle_script(&opts.cwd)
-    {
-        return Ok(emit_fallback(ROOT_LIFECYCLE_SCRIPT_REASON, &timings));
-    }
-
-    // 1d. Pre-flight `--strict-allow-scripts` against lockfile `hasInstallScript` entries BEFORE
-    //     no-op check or cache/filesystem touches (matches `strictAllowScriptsPreflight` running
-    //     before `arb.reify()` in `lib/commands/install.js#L175` and `lib/commands/ci.js#L92`).
-    if policy.strict_allow_scripts() {
-        for node in &plan.nodes {
-            if node.mutable
-                && let Decision::Fallback(reason) =
-                    policy.decide(&script_package_for_node(node, true))
-            {
-                return Ok(emit_fallback(&reason, &timings));
-            }
-        }
+    // 1a-1d. Script Policy checks that need vanilla npm, before anything is touched.
+    if let Err(reason) = check_script_policy_preflight(
+        &mut FirstReason,
+        opts,
+        &policy,
+        &manifests,
+        Some(&plan),
+        npm_major,
+    ) {
+        let code = match reason {
+            IneligibleReason::ScriptPolicy { code, .. } => code,
+            other => other.to_string(),
+        };
+        return Ok(emit_fallback(&code, &timings).with_all_reasons(opts));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
