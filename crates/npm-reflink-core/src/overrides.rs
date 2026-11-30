@@ -12,17 +12,20 @@
 //! holds for npm 10, which assigns contexts differently (last incoming edge wins, no forwarding
 //! through workspace links, and `name@range` rules that stop matching once applied). Whatever
 //! falls outside the verified subset is ineligible.
+//!
+//! `override-set.js` is the same in npm 10.9.9, 11.20.0, and 12.2.3, except that npm 10's
+//! `getEdgeRule` matches `edge.spec` (already overridden) where later versions match
+//! `edge.rawSpec`. All three try same-name rules in `package.json` key order and treat a `*` key
+//! as a rule for a package named `*`.
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
-use serde_json::Value;
-
 use crate::{
     eligibility::{IneligibleReason, edge_specs, resolve_dep_location},
-    lockfile::{LockfilePackage, Manifest, name_from_folder},
+    lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{Range, Version},
 };
 
@@ -53,6 +56,10 @@ struct OverrideSet {
     parent: Option<SetId>,
     /// Package name from `npa(key).name`. Empty for the root.
     name: String,
+    /// Whether the set can never apply: its name, or an ancestor's, is `*`. `npa('*')` names a
+    /// package `*` (`validForOldPackages`), so npm 10, 11, and 12 build a rule that matches only
+    /// edges named `*` and never read its value.
+    inert: bool,
     /// The raw key (`"foo"`, `"foo@^1"`). Empty for the root.
     key: String,
     /// `keySpec` as a range. `None` when `keySpec` is `*`, which matches every edge.
@@ -61,12 +68,21 @@ struct OverrideSet {
     /// leaves the edge spec unchanged (`Edge#spec`).
     spec: Option<(String, DepSpec)>,
     children: Vec<SetId>,
+    /// `children` by package name, each list in key order, so a lookup for one name never walks
+    /// the rules for other names.
+    children_by_name: BTreeMap<String, Vec<SetId>>,
 }
 
 struct OverrideTree {
     sets: Vec<OverrideSet>,
-    /// `OverrideSet#ruleset` for every set, in lookup order.
-    rulesets: Vec<Vec<SetId>>,
+    /// Same-name sibling groups (`"glob@10"` and `"glob@11"` under one parent): the contexts a
+    /// package one of them reaches can end up in, which are the whole group and its parent.
+    /// npm 11 settles a package reached through two siblings on their common ancestor
+    /// (`findSpecificOverrideSet`), and npm 10 keeps the last incoming edge's set or picks one by
+    /// version (`getNodeRule`). Each list is stored once; [`Self::group_of`] points into it.
+    groups: Vec<Vec<SetId>>,
+    /// Index into `groups` for each set with same-name siblings, `None` otherwise.
+    group_of: Vec<Option<usize>>,
 }
 
 /// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
@@ -90,8 +106,9 @@ pub(crate) fn verify_root_overrides<'a>(
             .get(path.as_str())
             .and_then(|e| e.name.as_deref().map(str::to_owned))
             .or_else(|| name_from_folder(path));
-        if let Some(id) =
-            (1..tree.sets.len()).find(|&id| Some(&tree.sets[id].name) == name.as_ref())
+        // An inert rule (under a `*` key) never applies, so naming a workspace there is harmless.
+        if let Some(id) = (1..tree.sets.len())
+            .find(|&id| !tree.sets[id].inert && Some(&tree.sets[id].name) == name.as_ref())
         {
             return Err(unsupported(format!(
                 "override `{}` names workspace `{}`",
@@ -147,6 +164,7 @@ fn propagate_contexts<'a>(
     let mut contexts: BTreeMap<&'a str, BTreeSet<Context>> = BTreeMap::new();
     let mut edges: EdgeContexts<'a> = BTreeMap::new();
     let mut queue: VecDeque<(&'a str, Context)> = VecDeque::new();
+    let mut expanded: BTreeSet<(&'a str, usize)> = BTreeSet::new();
 
     let mut seed = |loc: &'a str, ctx: Context, queue: &mut VecDeque<(&'a str, Context)>| {
         if contexts.entry(loc).or_default().insert(ctx) {
@@ -171,15 +189,26 @@ fn propagate_contexts<'a>(
         let is_top = loc.is_empty() || workspace_paths.contains(loc);
         for (name, (raw_spec, _)) in edge_specs(entry, is_top) {
             let edge_ctx = tree.edge_rule(ctx, name, raw_spec)?;
+            tree.check_rematch(ctx, name, raw_spec, edge_ctx)?;
             edges
                 .entry((loc, name))
                 .or_insert_with(|| (raw_spec, BTreeSet::new()))
                 .1
                 .insert(edge_ctx);
-            if let Some(target) = resolve_dep_location(packages, loc, name)
-                && contexts.entry(target).or_default().insert(edge_ctx)
-            {
-                queue.push_back((target, edge_ctx));
+            let Some(target) = resolve_dep_location(packages, loc, name) else {
+                continue;
+            };
+            // A group always enters a package whole, so each of its members reaching the same
+            // target would add the same contexts again: expand it once per target.
+            let target_contexts: Vec<Context> = match edge_ctx.and_then(|id| tree.group_of[id]) {
+                Some(group) if !expanded.insert((target, group)) => continue,
+                Some(group) => tree.groups[group].iter().copied().map(Some).collect(),
+                None => vec![edge_ctx],
+            };
+            for target_ctx in target_contexts {
+                if contexts.entry(target).or_default().insert(target_ctx) {
+                    queue.push_back((target, target_ctx));
+                }
             }
         }
     }
@@ -204,10 +233,21 @@ fn check_context_chains(
         if !has_deps {
             continue;
         }
-        let sets: Vec<SetId> = candidates.iter().flatten().copied().collect();
+        // Members of one same-name group have no nested overrides and share a parent, so they
+        // relate to every set outside the group the same way: keep one per group.
+        let mut seen_groups = BTreeSet::new();
+        let sets: Vec<SetId> = candidates
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| tree.group_of[id].is_none_or(|g| seen_groups.insert(g)))
+            .collect();
         for (i, &a) in sets.iter().enumerate() {
             for &b in &sets[i + 1..] {
-                if !tree.is_ancestor(a, b) && !tree.is_ancestor(b, a) {
+                if !tree.is_ancestor(a, b)
+                    && !tree.is_ancestor(b, a)
+                    && !tree.are_interchangeable(a, b)
+                {
                     return Err(unsupported(format!(
                         "`{loc}` is reached through unrelated nested overrides `{}` and `{}`",
                         tree.describe(a),
@@ -317,8 +357,8 @@ fn dep_valid(
 impl OverrideTree {
     /// Mirrors the `OverrideSet` constructor (`override-set.js#L5-L45`). Returns `None` when
     /// `overrides` is an empty object, which npm ignores (`node.js#L216-L223`).
-    fn build(raw: &Value, root: &Manifest<'_>) -> Result<Option<Self>, IneligibleReason> {
-        let Value::Object(map) = raw else {
+    fn build(raw: &OrderedJson, root: &Manifest<'_>) -> Result<Option<Self>, IneligibleReason> {
+        let OrderedJson::Object(map) = raw else {
             return Err(unsupported("root `overrides` is not an object".to_owned()));
         };
         if map.is_empty() {
@@ -328,12 +368,15 @@ impl OverrideTree {
             sets: vec![OverrideSet {
                 parent: None,
                 name: String::new(),
+                inert: false,
                 key: String::new(),
                 key_range: None,
                 spec: None,
                 children: Vec::new(),
+                children_by_name: BTreeMap::new(),
             }],
-            rulesets: Vec::new(),
+            groups: Vec::new(),
+            group_of: Vec::new(),
         };
         // The root's own `.` value is ignored: only child sets have names.
         for (key, value) in map {
@@ -341,15 +384,63 @@ impl OverrideTree {
                 tree.add(ROOT, key, value, root)?;
             }
         }
-        tree.rulesets = (0..tree.sets.len()).map(|id| tree.ruleset(id)).collect();
+        tree.same_name_groups()?;
         Ok(Some(tree))
+    }
+
+    /// Groups same-name siblings, which `getEdgeRule` tries in key order. Only rules without
+    /// nested overrides are verified: their sets differ from each other and from their parent
+    /// only in the order of rules for their own name, which [`propagate_contexts`] covers by
+    /// trying every one.
+    fn same_name_groups(&mut self) -> Result<(), IneligibleReason> {
+        let mut groups = Vec::new();
+        let mut group_of = vec![None; self.sets.len()];
+        for (parent, set) in self.sets.iter().enumerate() {
+            for siblings in set.children_by_name.values() {
+                // An inert rule never applies ([`OverrideTree::edge_rule`] falls back if an edge
+                // could reach one), so it takes no part in a group.
+                let group: Vec<SetId> = siblings
+                    .iter()
+                    .copied()
+                    .filter(|&kid| !self.sets[kid].inert)
+                    .collect();
+                if group.len() < 2 {
+                    continue;
+                }
+                if let Some(&nested) = group.iter().find(|&&id| !self.sets[id].children.is_empty())
+                {
+                    return Err(unsupported(format!(
+                        "override `{}` has nested overrides and shares its package name with \
+                         another override at its level",
+                        self.describe(nested)
+                    )));
+                }
+                for &id in &group {
+                    group_of[id] = Some(groups.len());
+                }
+                groups.push(group.into_iter().chain(std::iter::once(parent)).collect());
+            }
+        }
+        self.groups = groups;
+        self.group_of = group_of;
+        Ok(())
+    }
+
+    /// Whether `a` and `b` belong to one same-name group (counting the group's parent).
+    fn are_interchangeable(&self, a: SetId, b: SetId) -> bool {
+        match (self.group_of[a], self.group_of[b]) {
+            (Some(ga), Some(gb)) => ga == gb,
+            (Some(g), None) => self.sets[a].parent == Some(b) && self.groups[g].contains(&b),
+            (None, Some(g)) => self.sets[b].parent == Some(a) && self.groups[g].contains(&a),
+            (None, None) => false,
+        }
     }
 
     fn add(
         &mut self,
         parent: SetId,
         key: &str,
-        value: &Value,
+        value: &OrderedJson,
         root: &Manifest<'_>,
     ) -> Result<(), IneligibleReason> {
         let (name, key_spec) = parse_key(key).ok_or_else(|| {
@@ -358,10 +449,10 @@ impl OverrideTree {
             ))
         })?;
         let (dot, children) = match value {
-            Value::String(s) => (Some(s.as_str()), None),
-            Value::Object(map) => match map.get(".") {
+            OrderedJson::String(s) => (Some(s.as_str()), None),
+            OrderedJson::Object(map) => match value.get(".") {
                 None => (None, Some(map)),
-                Some(Value::String(s)) => (Some(s.as_str()), Some(map)),
+                Some(OrderedJson::String(s)) => (Some(s.as_str()), Some(map)),
                 Some(_) => {
                     return Err(unsupported(format!(
                         "override `{key}` has a non-string `.` value"
@@ -380,7 +471,9 @@ impl OverrideTree {
             Some(v) => v,
             None => key_spec,
         };
-        let spec = if value == "*" {
+        let inert = name == "*" || self.sets[parent].inert;
+        // An inert rule never applies, so npm never resolves or parses its value.
+        let spec = if inert || value == "*" {
             None
         } else {
             let resolved = resolve_reference(value, root).ok_or_else(|| {
@@ -403,29 +496,25 @@ impl OverrideTree {
                 unsupported(format!("override key `{key}` is outside the semver subset"))
             })?)
         };
-        // `getEdgeRule` returns the first matching rule in `Map` insertion order, which follows
-        // the JSON key order that `serde_json` does not keep. Same-name siblings would depend on it.
-        if let Some(&sibling) = self.sets[parent]
-            .children
-            .iter()
-            .find(|&&c| self.sets[c].name == name)
-        {
-            return Err(unsupported(format!(
-                "overrides `{}` and `{key}` name the same package at one level",
-                self.sets[sibling].key
-            )));
-        }
-
+        // `children` keeps the JSON key order, which is the `Map` insertion order `getEdgeRule`
+        // walks, so the first matching same-name sibling wins.
         let id = self.sets.len();
         self.sets.push(OverrideSet {
             parent: Some(parent),
             name: name.to_owned(),
+            inert,
             key: key.to_owned(),
             key_range,
             spec,
             children: Vec::new(),
+            children_by_name: BTreeMap::new(),
         });
         self.sets[parent].children.push(id);
+        self.sets[parent]
+            .children_by_name
+            .entry(name.to_owned())
+            .or_default()
+            .push(id);
         if let Some(children) = children {
             for (child_key, child_value) in children {
                 if child_key != "." {
@@ -436,24 +525,34 @@ impl OverrideTree {
         Ok(())
     }
 
-    /// Mirrors `OverrideSet#ruleset` (`override-set.js#L171-L184`): the children of each
-    /// ancestor (nearest first) and the ancestors themselves, the first rule per key winning.
-    fn ruleset(&self, id: SetId) -> Vec<SetId> {
-        let mut keys = BTreeSet::new();
-        let mut rules = Vec::new();
+    /// The rules of `OverrideSet#ruleset` (`override-set.js#L171-L184`) for set `id` that name
+    /// `name`, in lookup order: the children of each ancestor (nearest first), then the ancestor
+    /// itself, the first rule per key winning. A key names one package, so keys of other names
+    /// never shadow these and are skipped without being walked.
+    fn rules_named<'s>(&'s self, id: SetId, name: &'s str) -> impl Iterator<Item = SetId> + 's {
+        let mut keys: BTreeSet<&str> = BTreeSet::new();
         let mut cur = Some(id);
-        while let Some(set) = cur {
-            for &kid in &self.sets[set].children {
-                if keys.insert(self.sets[kid].key.as_str()) {
-                    rules.push(kid);
+        let mut pending: Vec<SetId> = Vec::new();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(rule) = pending.pop() {
+                    return Some(rule);
                 }
+                let set = cur?;
+                cur = self.sets[set].parent;
+                let mut level: Vec<SetId> = self.sets[set]
+                    .children_by_name
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .chain((set != ROOT && self.sets[set].name == name).then_some(set))
+                    .filter(|&rule| keys.insert(self.sets[rule].key.as_str()))
+                    .collect();
+                level.reverse();
+                pending = level;
             }
-            if set != ROOT && keys.insert(self.sets[set].key.as_str()) {
-                rules.push(set);
-            }
-            cur = self.sets[set].parent;
-        }
-        rules
+        })
     }
 
     /// Mirrors `OverrideSet#getEdgeRule` (`override-set.js#L86-L131`): the context an edge named
@@ -467,10 +566,13 @@ impl OverrideTree {
         let Some(id) = ctx else {
             return Ok(None);
         };
-        for &rule in &self.rulesets[id] {
+        for rule in self.rules_named(id, name) {
             let set = &self.sets[rule];
-            if set.name != name {
-                continue;
+            if set.inert {
+                return Err(unsupported(format!(
+                    "override `{}` would apply to a dependency named `{name}`",
+                    self.describe(rule)
+                )));
             }
             let Some(key_range) = &set.key_range else {
                 return Ok(Some(rule));
@@ -502,6 +604,36 @@ impl OverrideTree {
             }
         }
         Ok(ctx)
+    }
+
+    /// npm 10 matches rules against `edge.spec`, which already carries the applied override
+    /// (`override-set.js#L96` in npm 10.9; npm 11 uses `edge.rawSpec`), so an edge reloaded after
+    /// its rule `rule` applied is matched again with the rule's value. When that picks another rule
+    /// for the same package, such as a same-name sibling earlier in key order, npm 10's result
+    /// depends on how often the edge reloads.
+    fn check_rematch(
+        &self,
+        ctx: Context,
+        name: &str,
+        raw_spec: &str,
+        edge_ctx: Context,
+    ) -> Result<(), IneligibleReason> {
+        let (Some(rule), Some((spec, _))) = (edge_ctx, self.applied_spec(edge_ctx, name)) else {
+            return Ok(());
+        };
+        if self.sets[rule].key_range.is_none() || spec == raw_spec {
+            return Ok(());
+        }
+        match self.edge_rule(ctx, name, spec)? {
+            Some(other) if other != rule && self.sets[other].name == name => {
+                Err(unsupported(format!(
+                    "npm 10 matches `{name}@{spec}`, the value of override `{}`, to override `{}`",
+                    self.describe(rule),
+                    self.describe(other)
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Mirrors `Edge#spec` (`edge.js#L205-L229`): the overriding spec when the context's rule
@@ -562,9 +694,17 @@ fn resolve_reference<'v>(value: &'v str, root: &'v Manifest<'_>) -> Option<&'v s
 }
 
 /// Splits an override key like `npa(key)`: `name` (spec `*`) or `name@spec`. Returns the name and
-/// the trimmed spec (`keySpec`). Only registry names and semver specs are accepted.
+/// the trimmed spec (`keySpec`). Only registry names, the name `*` (an inert rule), and semver
+/// specs are accepted.
 fn parse_key(key: &str) -> Option<(&str, &str)> {
-    let (name, spec) = split_name_spec(key)?;
+    let (name, spec) = match key.strip_prefix('*') {
+        Some("") => ("*", "*"),
+        Some(rest) => match rest.strip_prefix('@')? {
+            "" => ("*", "*"),
+            spec => ("*", spec),
+        },
+        None => split_name_spec(key)?,
+    };
     if spec != spec.trim() || (spec != "*" && Range::parse(spec).is_none()) {
         return None;
     }
@@ -657,7 +797,7 @@ fn not_satisfied(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::lockfile::Lockfile;
@@ -678,15 +818,27 @@ mod tests {
         overrides: Value,
         workspaces: &[&str],
     ) -> Result<(), IneligibleReason> {
+        verify_raw(packages, &overrides.to_string(), workspaces)
+    }
+
+    /// Like [`verify_with`], with `overrides` as JSON text so its key order is kept.
+    fn verify_raw(
+        packages: &Value,
+        overrides: &str,
+        workspaces: &[&str],
+    ) -> Result<(), IneligibleReason> {
         let lock = json!({ "lockfileVersion": 3, "packages": packages }).to_string();
         let lock = Lockfile::parse(&lock).unwrap();
         let packages = lock.packages.as_ref().unwrap();
-        let manifest_json = json!({
+        let deps = json!({
             "dependencies": packages[""].dependencies,
             "devDependencies": packages[""].dev_dependencies,
-            "overrides": overrides,
         })
         .to_string();
+        let manifest_json = format!(
+            "{}, \"overrides\": {overrides} }}",
+            deps.strip_suffix('}').unwrap()
+        );
         let manifest: Manifest<'_> = serde_json::from_str(&manifest_json).unwrap();
         let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
         verify_root_overrides(packages, &manifest, &workspace_paths)
@@ -838,6 +990,11 @@ mod tests {
             verify_with(&workspace("1.5.0"), json!({ "w": "1.0.0" }), &ws),
             "names workspace `w`",
         );
+        // Under a `*` key the rule is inert, so npm installs and so does the Fast-Path.
+        assert_eq!(
+            verify_with(&workspace("1.5.0"), json!({ "*": { "w": "9.9.9" } }), &ws),
+            Ok(())
+        );
     }
 
     #[test]
@@ -868,9 +1025,13 @@ mod tests {
                 "value `npm:c-fork@latest`",
             ),
             (
-                json!({ "c@^1": "1.5.0", "c@^2": "2.0.0" }),
-                "name the same package at one level",
+                json!({ "c@^1": { "d": "1.0.0" }, "c@^2": "2.0.0" }),
+                "override `c@^1` has nested overrides and shares its package name",
             ),
+            (json!({ "*foo": "1.0.0" }), "override key `*foo`"),
+            (json!({ "*@latest": "1.0.0" }), "override key `*@latest`"),
+            (json!({ "*": { "C": "1.0.0" } }), "override key `C`"),
+            (json!({ "*": 1 }), "neither a string nor an object"),
         ];
         for (overrides, needle) in cases {
             assert_unsupported(verify(overrides), needle);
@@ -898,6 +1059,131 @@ mod tests {
         assert_unsupported(
             verify_with(&tree, json!({ "fsevents": "2.3.3" }), &[]),
             "dependency `fsevents`, which the lockfile does not lock",
+        );
+    }
+
+    /// `root -> a, b`; `a -> glob@^10.3.0` (hoisted 10.4.5); `b -> glob@^11.0.0` (nested 11.0.3);
+    /// both globs share the hoisted `minipass`, which has a dependency of its own.
+    fn two_glob_majors() -> Value {
+        json!({
+            "": { "name": "root", "dependencies": { "a": "^1", "b": "^1" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "glob": "^10.3.0" } },
+            "node_modules/b": { "version": "1.0.0", "dependencies": { "glob": "^11.0.0" } },
+            "node_modules/glob": { "version": "10.4.5", "dependencies": { "minipass": "^7" } },
+            "node_modules/b/node_modules/glob": {
+                "version": "11.0.3",
+                "dependencies": { "minipass": "^7" }
+            },
+            "node_modules/minipass": { "version": "7.1.2", "dependencies": { "safe": "^1" } },
+            "node_modules/safe": { "version": "1.0.0" },
+        })
+    }
+
+    #[test]
+    fn same_name_selectors_apply_the_first_match_in_key_order() {
+        let tree = two_glob_majors();
+        for overrides in [
+            r#"{ "glob@10": "10.4.5", "glob@11": "11.0.3" }"#,
+            r#"{ "glob@11": "11.0.3", "glob@10": "10.4.5" }"#,
+            r#"{ "glob@10": "^10.4.0", "glob@11": "11.0.3", "safe": "1.0.0" }"#,
+        ] {
+            assert_eq!(verify_raw(&tree, overrides, &[]), Ok(()), "{overrides}");
+        }
+        assert_eq!(
+            not_satisfied_at(verify_raw(
+                &tree,
+                r#"{ "glob@10": "10.4.5", "glob@11": "11.0.4" }"#,
+                &[]
+            )),
+            ("node_modules/b".to_owned(), "glob@11.0.4".to_owned())
+        );
+
+        // Both rules intersect the `^1` edges to `c`, so the first in key order applies.
+        assert_eq!(
+            verify_raw(
+                &hoisted_tree(),
+                r#"{ "c@^1": "1.5.0", "c@1.x": "1.6.0" }"#,
+                &[]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            not_satisfied_at(verify_raw(
+                &hoisted_tree(),
+                r#"{ "c@1.x": "1.6.0", "c@^1": "1.5.0" }"#,
+                &[]
+            )),
+            ("node_modules/a".to_owned(), "c@1.6.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn same_name_selectors_that_npm_10_rematches_are_unsupported() {
+        // `c@^1` applies `2.0.0`; npm 10 then matches `c@2.0.0`, which `c@^2` takes first.
+        let mut tree = hoisted_tree();
+        tree["node_modules/c"]["version"] = json!("2.0.0");
+        assert_unsupported(
+            verify_raw(&tree, r#"{ "c@^2": "2.1.0", "c@^1": "2.0.0" }"#, &[]),
+            "npm 10 matches `c@2.0.0`, the value of override `c@^1`, to override `c@^2`",
+        );
+    }
+
+    #[test]
+    fn thousands_of_same_name_rules_stay_cheap() {
+        let many = |name: &str, n: usize, value: &dyn Fn(usize) -> String| {
+            let map: serde_json::Map<String, Value> = (0..n)
+                .map(|i| (format!("{name}@{i}"), json!(value(i))))
+                .collect();
+            Value::Object(map)
+        };
+        let started = std::time::Instant::now();
+        // Rules no edge reaches.
+        assert_eq!(
+            verify(many("unused", 5000, &|i| format!("{i}.0.0"))),
+            Ok(())
+        );
+        // Rules an edge reaches: `c@^1` matches `c@1`, the first key that intersects, and every
+        // sibling becomes a context for `c` and for its dependency `d`.
+        assert_eq!(verify(many("c", 5000, &|_| "^1".to_owned())), Ok(()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn star_keys_are_inert_rules() {
+        // npm 10, 11, and 12 name the rule `*`, which no edge has, and never read its value.
+        for overrides in [
+            json!({ "*": "1.0.0" }),
+            json!({ "*": "latest" }),
+            json!({ "*@^1": "github:user/x" }),
+            json!({ "*": { ".": "1.0.0", "c": "9.9.9", "a": { "d": "0.0.1" } } }),
+            json!({ "*": "", "c": "^1.5.0" }),
+            // Nested under a rule: `c > *` never matches either.
+            json!({ "c": { "*": "9.9.9" } }),
+            json!({ "a": { "*": { "c": "0.0.1" } } }),
+        ] {
+            assert_eq!(verify(overrides.clone()), Ok(()), "{overrides}");
+        }
+        // Inert same-name rules don't form a group, even with nested overrides.
+        assert_eq!(
+            verify(json!({ "*": { "other": "9.9.9" }, "*@1": "1.0.0" })),
+            Ok(())
+        );
+        // The other rules still apply.
+        assert!(matches!(
+            verify(json!({ "*": "1.0.0", "c": "2.0.0" })),
+            Err(IneligibleReason::OverrideNotSatisfied { .. })
+        ));
+
+        let mut tree = hoisted_tree();
+        tree["node_modules/a"]["dependencies"] = json!({ "*": "^1" });
+        tree["node_modules/*"] = json!({ "version": "1.0.0" });
+        assert_unsupported(
+            verify_with(&tree, json!({ "*": "1.0.0" }), &[]),
+            "override `*` would apply to a dependency named `*`",
         );
     }
 }

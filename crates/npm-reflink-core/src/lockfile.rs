@@ -638,6 +638,139 @@ impl<'de: 'a, 'a> Deserialize<'de> for BundleDependencies<'a> {
     }
 }
 
+/// A JSON value whose objects keep the key order JavaScript gives them, for fields whose meaning
+/// depends on it (root `overrides`, where `OverrideSet#getEdgeRule` returns the first match).
+///
+/// Objects list keys like `Object.entries` on the result of `JSON.parse`: array-index keys
+/// (`"0"`..`"4294967294"`) first in ascending order, then the other keys in source order. A repeated
+/// key keeps its first position and takes its last value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderedJson {
+    String(String),
+    Object(Vec<(String, OrderedJson)>),
+    /// `null`, a boolean, a number, or an array.
+    Other(serde_json::Value),
+}
+
+impl OrderedJson {
+    /// Looks up `key` in an object. Returns `None` for other values.
+    pub fn get(&self, key: &str) -> Option<&OrderedJson> {
+        match self {
+            Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `key` is an ECMAScript array index, which `Object.entries` lists before other keys.
+fn is_array_index(key: &str) -> bool {
+    (key == "0" || (!key.starts_with('0') && !key.is_empty() && key.len() <= 10))
+        && key.bytes().all(|b| b.is_ascii_digit())
+        && key.parse::<u64>().is_ok_and(|n| n < u64::from(u32::MAX))
+}
+
+impl Serialize for OrderedJson {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+            Self::Other(v) => v.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OrderedVisitor;
+
+        impl<'de> Visitor<'de> for OrderedVisitor {
+            type Value = OrderedJson;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v))
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(v.into()))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(v.into()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(serde_json::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let val =
+                    serde_json::Value::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(OrderedJson::Other(val))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries: Vec<(String, OrderedJson)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
+                    match entries.iter_mut().find(|(k, _)| *k == key) {
+                        Some(slot) => slot.1 = value,
+                        None => entries.push((key, value)),
+                    }
+                }
+                // Stable, so the non-index keys keep their source order.
+                entries.sort_by_key(|(k, _)| {
+                    if is_array_index(k) {
+                        (0, k.parse::<u64>().unwrap_or_default())
+                    } else {
+                        (1, 0)
+                    }
+                });
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedVisitor)
+    }
+}
+
 /// Parsed `package.json` manifest for a root project or workspace package.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(bound(deserialize = "'de: 'a"))]
@@ -686,9 +819,9 @@ pub struct Manifest<'a> {
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
     /// Root `overrides`, which eligibility verifies against the locked tree (npm reads them from
-    /// the root manifest alone).
+    /// the root manifest alone). Key order decides which of several matching rules applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overrides: Option<serde_json::Value>,
+    pub overrides: Option<OrderedJson>,
 
     /// Root `packageExtensions` (npm 12+). `Some` whenever the key is present, even with a `null`
     /// value: npm 12 treats any value other than `undefined` as extension state.
@@ -1666,6 +1799,42 @@ mod borrowed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overrides_keep_javascript_property_order() {
+        let raw = r#"{ "overrides": {
+            "glob@11": "11.0.3", "10": "a", "glob@10": "10.4.5", "2": "b",
+            "01": "c", "4294967295": "d", "glob@11": { ".": "11.0.4" }, "x": [1, null]
+        } }"#;
+        let manifest = Manifest::parse(raw).unwrap();
+        let Some(OrderedJson::Object(entries)) = &manifest.overrides else {
+            panic!("expected an object, got {:?}", manifest.overrides);
+        };
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        // Array indexes first in numeric order, then source order; a repeated key keeps its first
+        // position and its last value, like `Object.entries(JSON.parse(raw))`.
+        assert_eq!(
+            keys,
+            ["2", "10", "glob@11", "glob@10", "01", "4294967295", "x"]
+        );
+        assert_eq!(
+            entries[2].1,
+            OrderedJson::Object(vec![(
+                ".".to_owned(),
+                OrderedJson::String("11.0.4".to_owned())
+            )])
+        );
+        assert_eq!(
+            serde_json::to_string(&manifest.overrides).unwrap(),
+            r#"{"2":"b","10":"a","glob@11":{".":"11.0.4"},"glob@10":"10.4.5","01":"c","4294967295":"d","x":[1,null]}"#
+        );
+        assert_eq!(
+            Manifest::parse(r#"{ "overrides": null }"#)
+                .unwrap()
+                .overrides,
+            None
+        );
+    }
 
     #[test]
     fn parse_borrows_unescaped_strings_in_packages_map() {
