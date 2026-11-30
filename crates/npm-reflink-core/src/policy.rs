@@ -91,14 +91,17 @@ impl ScriptPolicy {
         config: &NpmConfig,
         argv: &[&str],
     ) -> Policy {
-        let layered = config.resolve_script_policy_config(argv);
+        // npm 10 does not define the Script Policy keys. `config` records the npm it was loaded
+        // for, which can only be unknown where `npm_major` is known, so require both.
+        let policy_keys = npm_major >= 11 && config.defines_script_policy_keys();
+        let layered = config.resolve_script_policy_config(argv, policy_keys);
 
         if let Some(reason) = layered.fallback_reason {
             return Policy::with_fallback(npm_major, layered.ignore_scripts, reason);
         }
 
         // In project-scoped installs, passing `--allow-scripts` via CLI or `npm_config_allow_scripts`
-        // throws `EALLOWSCRIPTS` in npm 11.20+ and 12+ (`resolve-allow-scripts.js#L116-L125`), even
+        // throws `EALLOWSCRIPTS` in npm 11.20+ and 12+ (npm 10 ignores both) (`resolve-allow-scripts.js#L116-L125`), even
         // alongside `--ignore-scripts`. Fall back so npm emits its exact error.
         if layered.cli_or_env_allow_scripts {
             return Policy::with_fallback(
@@ -109,18 +112,9 @@ impl ScriptPolicy {
         }
 
         // npm < 11 has no allowScripts feature at all: `package.json#allowScripts` is ignored, and
-        // any npm 11+/12+ script-policy config options are handed off to npm.
+        // the npm 11+ Script Policy config keys are unknown keys it ignores from every source
+        // (`resolve_script_policy_config` leaves them unset), so only `ignore-scripts` applies.
         if npm_major < 11 {
-            if layered.strict_allow_scripts
-                || layered.dangerously_allow_all_scripts
-                || layered.rc_allow_scripts.is_some()
-            {
-                return Policy::with_fallback(
-                    npm_major,
-                    layered.ignore_scripts,
-                    "unsupported-npm10-script-policy-option".to_owned(),
-                );
-            }
             return Policy {
                 npm_major,
                 ignore_scripts: layered.ignore_scripts,
@@ -789,6 +783,59 @@ mod tests {
         let p12 = ScriptPolicy::resolve(12, &root, &cfg, &[]);
         assert_eq!(p12.decide(&pkg), Decision::Skip(SkipReason::Unreviewed));
         assert!(p12.is_unreviewed(&pkg));
+    }
+
+    #[test]
+    fn npm10_ignores_script_policy_keys_and_runs_scripts_unless_ignore_scripts() {
+        let root = manifest_with_allow_scripts(r#"{"esbuild": false}"#);
+        let pkg = dep_pkg(
+            "esbuild",
+            "0.27.3",
+            "https://registry.npmjs.org/esbuild/-/esbuild-0.27.3.tgz",
+        );
+        let rc = "strict-allow-scripts=true\ndangerously-allow-all-scripts=true\n\
+                  allow-scripts=other\nallow-scripts-pending=true\nallow-scripts-pin=true\n";
+        let mut env = BTreeMap::new();
+        env.insert(
+            "npm_config_strict_allow_scripts".to_owned(),
+            "true".to_owned(),
+        );
+        env.insert("npm_config_allow_scripts".to_owned(), "other".to_owned());
+        let argv = [
+            "--strict-allow-scripts",
+            "--dangerously-allow-all-scripts",
+            "--allow-scripts",
+        ];
+        let platform = Platform::new("darwin", "arm64", None::<String>);
+        let configs = [
+            NpmConfig::from_sources(Some(rc), None, None, &BTreeMap::new(), platform.clone()),
+            NpmConfig::from_sources(None, Some(rc), None, &BTreeMap::new(), platform.clone()),
+            NpmConfig::from_sources(None, None, Some(rc), &BTreeMap::new(), platform.clone()),
+            NpmConfig::from_sources(None, None, None, &env, platform.clone()),
+        ];
+        for cfg in configs {
+            for cfg in [cfg.clone(), cfg.with_npm_major(Some(10))] {
+                let policy = ScriptPolicy::resolve(10, &root, &cfg, &argv);
+                assert_eq!(policy.fallback_reason(), None);
+                assert!(!policy.strict_allow_scripts());
+                assert!(!policy.dangerously_allow_all_scripts());
+                assert_eq!(policy.decide(&pkg), Decision::Run);
+                assert!(!policy.is_unreviewed(&pkg));
+
+                let policy = ScriptPolicy::resolve(10, &root, &cfg, &["--ignore-scripts"]);
+                assert_eq!(
+                    policy.decide(&pkg),
+                    Decision::Skip(SkipReason::IgnoreScripts)
+                );
+            }
+        }
+
+        // A config loaded for npm 10 leaves the keys unset even where the caller's major says 11.
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &BTreeMap::new(), platform)
+            .with_npm_major(Some(10));
+        let policy = ScriptPolicy::resolve(11, &Manifest::default(), &cfg, &[]);
+        assert!(!policy.strict_allow_scripts());
+        assert_eq!(policy.decide(&pkg), Decision::Run);
     }
 
     #[test]

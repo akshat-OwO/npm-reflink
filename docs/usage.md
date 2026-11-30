@@ -50,7 +50,7 @@ Not eligible for the Fast-Path Install (18 reasons):
 
 - Reasons come in the order the checks run: command and flags, npm config, the lockfile and `package.json`, root `overrides`, each lockfile entry in path order, and then the Script Policy.
 - An unsupported flag before the npm command, such as `--cache=/tmp/x ci`, is reported, and the project checks still run against the command npm would run. `plan` reads the arguments the way npm's own parser does, with the config keys and shorthands of the npm that runs the install: `--reg <url> ci` and `--cache install ci` give the flag its value and run `ci`, `-gC /x ci` is `--global --prefix /x`, a boolean flag takes only `true` or `false`, and after `--` the first argument is the command and the rest stay positional. Without a command, the flag ends the list. npm 12 refuses abbreviated, unknown, and multi-letter single-dash flags before it runs anything; `plan` still reads on past them.
-- `--strict-allow-scripts` is also checked for lockfile entries that another reason, such as a missing `integrity`, keeps out of the install.
+- On npm 11 and later, `--strict-allow-scripts` is also checked for lockfile entries that another reason, such as a missing `integrity`, keeps out of the install.
 - When several lockfile entries share a reason, such as a missing `integrity` or a Git `resolved` URL, the output prints one line with the number of entries and the first five paths.
 - Add `--json` to get every reason with every lockfile path, as `{"status": ..., "reasons": [...]}`. The output is the same on every run.
 - Without `--all-reasons`, `plan` prints only the first eligibility reason, as JSON. It doesn't run the Script Policy checks.

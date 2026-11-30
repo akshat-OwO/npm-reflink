@@ -420,6 +420,18 @@ pub struct NpmConfig {
     user: ConfigLayer,
     project: ConfigLayer,
     env: ConfigLayer,
+    /// Major version of the npm whose config definitions apply, when known.
+    npm_major: Option<u32>,
+}
+
+/// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
+/// `dangerously-allow-all-scripts`, `allow-scripts`, `allow-scripts-pending`,
+/// `allow-scripts-pin`). They arrived in npm 11. npm 10 (`@npmcli/config` 9.0.0 in npm 10.9) has
+/// no definitions for them: it keeps them as unknown keys from `.npmrc`, `npm_config_*` and the
+/// command line without a warning, and its only use of them is to export them to lifecycle
+/// scripts as `npm_config_*` (`lib/set-envs.js`). An unknown major counts as defining them.
+pub(crate) fn defines_script_policy_keys(npm_major: Option<u32>) -> bool {
+    npm_major.is_none_or(|major| major >= 11)
 }
 
 impl NpmConfig {
@@ -433,6 +445,7 @@ impl NpmConfig {
             user: ConfigLayer::default(),
             project: ConfigLayer::default(),
             env: ConfigLayer::default(),
+            npm_major: None,
         }
     }
 
@@ -440,6 +453,19 @@ impl NpmConfig {
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
         self
+    }
+
+    /// Returns a copy of this configuration read with the config definitions of npm `npm_major`
+    /// (`None` when unknown). [`NpmConfig::load`] sets it from the npm runtime.
+    pub fn with_npm_major(mut self, npm_major: Option<u32>) -> Self {
+        self.npm_major = npm_major;
+        self
+    }
+
+    /// Whether the npm this configuration was read for defines the Script Policy config keys
+    /// (see [`defines_script_policy_keys`]).
+    pub(crate) fn defines_script_policy_keys(&self) -> bool {
+        defines_script_policy_keys(self.npm_major)
     }
 
     /// Constructs an [`NpmConfig`] directly from optional in-memory `.npmrc` contents and
@@ -471,6 +497,7 @@ impl NpmConfig {
             user,
             project,
             env: env_layer,
+            npm_major: None,
         }
     }
 
@@ -551,6 +578,7 @@ impl NpmConfig {
             user,
             project,
             env: env_layer,
+            npm_major: runtime.npm_major(),
         }
     }
 
@@ -591,7 +619,14 @@ impl NpmConfig {
 
     /// Resolves script-policy settings across all config layers (`builtin < global < user <
     /// project < env < cli`) for [`crate::policy::ScriptPolicy::resolve`].
-    pub(crate) fn resolve_script_policy_config(&self, argv: &[&str]) -> LayeredScriptConfig {
+    ///
+    /// With `policy_keys` false (npm 10, see [`defines_script_policy_keys`]), only
+    /// `ignore-scripts` is read: npm 10 ignores the Script Policy keys from every source.
+    pub(crate) fn resolve_script_policy_config(
+        &self,
+        argv: &[&str],
+        policy_keys: bool,
+    ) -> LayeredScriptConfig {
         let mut cli = ConfigLayer::default();
         let mut cli_allow_scripts = false;
         let mut idx = 0usize;
@@ -627,6 +662,14 @@ impl NpmConfig {
                     }
                     cli.ignore_scripts = Some(ConfigValue::Valid(false));
                 }
+                // npm 10 reads these as unknown keys: booleans unless given `=`, never taking the
+                // next argument other than `true` or `false` (`nopt-lib.js` `parse`).
+                "--strict-allow-scripts"
+                | "--no-strict-allow-scripts"
+                | "--dangerously-allow-all-scripts"
+                | "--no-dangerously-allow-all-scripts"
+                | "--allow-scripts"
+                    if !policy_keys => {}
                 "--strict-allow-scripts" => match parse_cli_bool(flag, eq_val, true) {
                     Ok(v) => cli.strict_allow_scripts = Some(ConfigValue::Valid(v)),
                     Err(_) => {
@@ -701,6 +744,16 @@ impl NpmConfig {
         ) else {
             return LayeredScriptConfig::fallback("invalid-ignore-scripts-config");
         };
+        if !policy_keys {
+            return LayeredScriptConfig {
+                ignore_scripts,
+                strict_allow_scripts: false,
+                dangerously_allow_all_scripts: false,
+                cli_or_env_allow_scripts: false,
+                rc_allow_scripts: None,
+                fallback_reason: None,
+            };
+        }
         let Ok(strict_allow_scripts) = resolve_bool(
             &layers,
             "strict-allow-scripts",
@@ -1932,7 +1985,7 @@ fn evaluate_inner<S: ReasonSink>(
     };
 
     // 2. CLI flag allowlist and positional argument check.
-    let cli_layer = parse_cli_flags_in(sink, argv)?;
+    let cli_layer = parse_cli_flags_in(sink, argv, config.defines_script_policy_keys())?;
 
     // 3. Flatten and validate effective npm config across all precedence layers.
     let effective = flatten_config_in(sink, config, &cli_layer, cmd)?;
@@ -2286,7 +2339,7 @@ const VALID_LOGLEVELS: &[&str] = &[
 
 #[cfg(test)]
 fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
-    parse_cli_flags_in(&mut FirstReason, argv)
+    parse_cli_flags_in(&mut FirstReason, argv, true)
 }
 
 #[derive(Default)]
@@ -2298,9 +2351,13 @@ struct CliFlagState {
     saw_include: bool,
 }
 
+/// Reads the allowlisted CLI flags in `argv` into a [`ConfigLayer`]. With `policy_keys` false
+/// (npm 10, see [`defines_script_policy_keys`]), the Script Policy flags are accepted and ignored
+/// the way npm 10 reads them.
 fn parse_cli_flags_in<S: ReasonSink>(
     sink: &mut S,
     argv: &[&str],
+    policy_keys: bool,
 ) -> Result<ConfigLayer, IneligibleReason> {
     let mut state = CliFlagState::default();
     let mut positionals: Vec<String> = Vec::new();
@@ -2326,7 +2383,7 @@ fn parse_cli_flags_in<S: ReasonSink>(
             continue;
         }
 
-        if let Err(reason) = apply_cli_flag(&mut state, arg, argv, &mut idx) {
+        if let Err(reason) = apply_cli_flag(&mut state, arg, argv, &mut idx, policy_keys) {
             sink.report(reason)?;
         }
     }
@@ -2358,6 +2415,7 @@ fn apply_cli_flag<'a>(
     arg: &'a str,
     argv: &[&'a str],
     idx: &mut usize,
+    policy_keys: bool,
 ) -> Result<(), IneligibleReason> {
     // Exact short flags allowed by the safe allowlist (`definitions/index.js#L44-L47`).
     match arg {
@@ -2376,6 +2434,45 @@ fn apply_cli_flag<'a>(
         Some((k, v)) => (k, Some(v)),
         None => (arg, None),
     };
+
+    if !policy_keys {
+        // npm 10's `nopt` reads an unknown key as a boolean without `=` (taking a following
+        // `true` or `false`, which is a positional argument here) and as a string with `=`
+        // (`nopt-lib.js` `parse`). A negated key is always a boolean, so `=true` and `=false`
+        // are its value and anything else becomes a positional argument.
+        match flag {
+            "--strict-allow-scripts"
+            | "--dangerously-allow-all-scripts"
+            | "--allow-scripts"
+            | "--allow-scripts-pending"
+            | "--allow-scripts-pin" => {
+                // `--allow-scripts=--`: `nopt` splits off the value, and a value of two or more
+                // dashes then ends option parsing, so every later flag is a positional argument.
+                // Fall back rather than apply flags npm 10 ignores.
+                return match eq_val {
+                    Some(v) if v.len() >= 2 && v.bytes().all(|b| b == b'-') => {
+                        Err(IneligibleReason::InvalidFlagValue {
+                            flag: flag.to_owned(),
+                            value: v.to_owned(),
+                            detail: "npm 10 reads this value as the end of its options".to_owned(),
+                        })
+                    }
+                    _ => Ok(()),
+                };
+            }
+            "--no-strict-allow-scripts"
+            | "--no-dangerously-allow-all-scripts"
+            | "--no-allow-scripts"
+            | "--no-allow-scripts-pending"
+            | "--no-allow-scripts-pin" => {
+                return match eq_val {
+                    None | Some("true" | "false") => Ok(()),
+                    Some(_) => reject_eq_val(flag, eq_val),
+                };
+            }
+            _ => {}
+        }
+    }
 
     match flag {
         "--ignore-scripts" => {
@@ -2833,77 +2930,14 @@ fn flatten_config_in<S: ReasonSink>(
         false,
     )?;
 
-    let strict_allow_scripts = resolve_bool_in(
-        sink,
-        &layers,
-        "strict-allow-scripts",
-        |l| l.strict_allow_scripts.as_ref(),
-        false,
-    )?;
-
-    let dangerously_allow_all_scripts = resolve_bool_in(
-        sink,
-        &layers,
-        "dangerously-allow-all-scripts",
-        |l| l.dangerously_allow_all_scripts.as_ref(),
-        false,
-    )?;
-
-    // Validate `allow-scripts` across all layers. Passing `allow-scripts` via CLI or env throws
-    // `EALLOWSCRIPTS` in project-scoped npm installs (`lib/utils/resolve-allow-scripts.js#L116`),
-    // so reject env/cli here; `.npmrc` layers are handled by `policy::ScriptPolicy::resolve`.
-    let _allow_scripts = resolve_value_in(
-        sink,
-        &layers,
-        "allow-scripts",
-        |l| l.allow_scripts.as_ref(),
-        Vec::new(),
-    )?;
-    if let Some(env_allow) = &config.env.allow_scripts {
-        let items = sink.check(
-            unwrap_config_value("allow-scripts", ConfigSource::Env, env_allow),
-            Vec::new,
-        )?;
-        if items
-            .iter()
-            .flat_map(|s| s.split(','))
-            .any(|p| !p.trim().is_empty())
-        {
-            sink.report(IneligibleReason::UnsupportedConfigOption {
-                key: "allow-scripts".to_owned(),
-                value: items.join(","),
-                detail: "`allow-scripts` via env is rejected by npm in project-scoped installs"
-                    .to_owned(),
-                path: None,
-            })?;
-        }
-    }
-
-    if resolve_bool_in(
-        sink,
-        &layers,
-        "allow-scripts-pending",
-        |l| l.allow_scripts_pending.as_ref(),
-        false,
-    )? {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "allow-scripts-pending".to_owned(),
-            value: "true".to_owned(),
-            detail: "`allow-scripts-pending` requires npm script policy handling".to_owned(),
-            path: None,
-        })?;
-    }
-
-    if let Some(pin) = resolve_optional_value_in(sink, &layers, "allow-scripts-pin", |l| {
-        l.allow_scripts_pin.as_ref()
-    })? {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "allow-scripts-pin".to_owned(),
-            value: pin.to_string(),
-            detail: "`allow-scripts-pin` requires npm script policy handling".to_owned(),
-            path: None,
-        })?;
-    }
+    // npm 10 does not define the Script Policy keys and ignores them from every source (see
+    // `defines_script_policy_keys`), so neither their values nor their validity matter there.
+    let (strict_allow_scripts, dangerously_allow_all_scripts) =
+        if config.defines_script_policy_keys() {
+            check_script_policy_keys_in(sink, config, &layers)?
+        } else {
+            (false, false)
+        };
 
     // `allow-git`, `allow-directory`, and `allow-file` only govern non-registry dependencies
     // (`git`, local directories, and local tarballs — see `build-ideal-tree.js` `#checkAllow`).
@@ -3054,6 +3088,88 @@ fn flatten_config_in<S: ReasonSink>(
         scoped_registries,
         replace_registry_host,
     })
+}
+
+/// Resolves `strict-allow-scripts` and `dangerously-allow-all-scripts`, and validates the other
+/// Script Policy keys, for npm releases that define them (npm 11+).
+fn check_script_policy_keys_in<S: ReasonSink>(
+    sink: &mut S,
+    config: &NpmConfig,
+    layers: &[(ConfigSource, &ConfigLayer)],
+) -> Result<(bool, bool), IneligibleReason> {
+    let strict_allow_scripts = resolve_bool_in(
+        sink,
+        layers,
+        "strict-allow-scripts",
+        |l| l.strict_allow_scripts.as_ref(),
+        false,
+    )?;
+
+    let dangerously_allow_all_scripts = resolve_bool_in(
+        sink,
+        layers,
+        "dangerously-allow-all-scripts",
+        |l| l.dangerously_allow_all_scripts.as_ref(),
+        false,
+    )?;
+
+    // Validate `allow-scripts` across all layers. Passing `allow-scripts` via CLI or env throws
+    // `EALLOWSCRIPTS` in project-scoped npm installs (`lib/utils/resolve-allow-scripts.js#L116`),
+    // so reject env/cli here; `.npmrc` layers are handled by `policy::ScriptPolicy::resolve`.
+    let _allow_scripts = resolve_value_in(
+        sink,
+        layers,
+        "allow-scripts",
+        |l| l.allow_scripts.as_ref(),
+        Vec::new(),
+    )?;
+    if let Some(env_allow) = &config.env.allow_scripts {
+        let items = sink.check(
+            unwrap_config_value("allow-scripts", ConfigSource::Env, env_allow),
+            Vec::new,
+        )?;
+        if items
+            .iter()
+            .flat_map(|s| s.split(','))
+            .any(|p| !p.trim().is_empty())
+        {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-scripts".to_owned(),
+                value: items.join(","),
+                detail: "`allow-scripts` via env is rejected by npm in project-scoped installs"
+                    .to_owned(),
+                path: None,
+            })?;
+        }
+    }
+
+    if resolve_bool_in(
+        sink,
+        layers,
+        "allow-scripts-pending",
+        |l| l.allow_scripts_pending.as_ref(),
+        false,
+    )? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-scripts-pending".to_owned(),
+            value: "true".to_owned(),
+            detail: "`allow-scripts-pending` requires npm script policy handling".to_owned(),
+            path: None,
+        })?;
+    }
+
+    if let Some(pin) = resolve_optional_value_in(sink, layers, "allow-scripts-pin", |l| {
+        l.allow_scripts_pin.as_ref()
+    })? {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: "allow-scripts-pin".to_owned(),
+            value: pin.to_string(),
+            detail: "`allow-scripts-pin` requires npm script policy handling".to_owned(),
+            path: None,
+        })?;
+    }
+
+    Ok((strict_allow_scripts, dangerously_allow_all_scripts))
 }
 
 fn unwrap_config_value<T: Clone>(
@@ -5305,7 +5421,7 @@ mod tests {
             let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
             assert_eq!(cmd, "ci");
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            parse_cli_flags_in(&mut all, &rest).unwrap();
+            parse_cli_flags_in(&mut all, &rest, true).unwrap();
             assert_eq!(
                 all.reasons.last(),
                 Some(&IneligibleReason::PositionalArguments {
