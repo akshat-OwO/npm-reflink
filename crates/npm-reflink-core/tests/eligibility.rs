@@ -195,6 +195,22 @@ mod helpers {
         fs::write(pkg_json_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
     }
 
+    /// Like [`set_manifest_field`], with the value as JSON text written verbatim, so its key
+    /// order reaches npm and the gate unchanged.
+    pub(super) fn set_manifest_field_raw(pkg_json_path: &Path, key: &str, raw_value: &str) {
+        let raw = fs::read_to_string(pkg_json_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val.as_object_mut().unwrap().remove(key);
+        let pretty = serde_json::to_string_pretty(&val).unwrap();
+        let body = pretty.trim_end().strip_suffix('}').unwrap().trim_end();
+        let key = serde_json::to_string(key).unwrap();
+        fs::write(
+            pkg_json_path,
+            format!("{body},\n  {key}: {raw_value}\n}}\n"),
+        )
+        .unwrap();
+    }
+
     /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins.
     pub(super) fn typescript_copy() -> TempDir {
         let tmp = TempDir::new().unwrap();
@@ -2158,47 +2174,61 @@ fn real_npm_parity_root_overrides() {
     enum Expect {
         Eligible,
         NotSatisfied(&'static str),
-        Conflict,
+        Conflict(&'static str),
     }
+    // Raw JSON, because key order decides which same-name rule applies.
     let cases = [
         // Root-level override the locked `has-flag@4.0.0` satisfies.
-        (
-            serde_json::json!({ "has-flag": "^4.0.0" }),
-            Expect::Eligible,
-        ),
+        (r#"{ "has-flag": "^4.0.0" }"#, Expect::Eligible),
         // Nested override that holds across `mocha`'s subtree, including the hoisted
         // `supports-color@7.2.0` it reaches through `log-symbols` and `chalk`.
         (
-            serde_json::json!({ "mocha": { "supports-color": "^8.1.1 || ^7.1.0" } }),
+            r#"{ "mocha": { "supports-color": "^8.1.1 || ^7.1.0" } }"#,
+            Expect::Eligible,
+        ),
+        // Same-name selectors for the hoisted `glob@10.5.0` and `mocha`'s nested `glob@8.1.0`.
+        (
+            r#"{ "glob@10": "$glob", "glob@8": "8.1.0" }"#,
+            Expect::Eligible,
+        ),
+        // Both rules match `glob@^8.1.0`, but `glob@10` comes first and keeps `^10.5.0`...
+        (
+            r#"{ "glob@10": "$glob", "glob@>=8": "8.1.0" }"#,
+            Expect::Eligible,
+        ),
+        // ...while `glob@>=8` first also takes the root `glob@^10.5.0` edge (npm `EOVERRIDE`).
+        (
+            r#"{ "glob@>=8": "8.1.0", "glob@10": "$glob" }"#,
+            Expect::Conflict("glob"),
+        ),
+        // A `*` key names a package `*`, so the rule and its nested rules never apply.
+        (
+            r#"{ "*": { "glob": "1.0.0" }, "mocha": { "*": "9.9.9" } }"#,
             Expect::Eligible,
         ),
         // Transitive-only override added after lockfile generation: the root dependency maps
         // still match, but no locked `has-flag` satisfies it.
         (
-            serde_json::json!({ "has-flag": "3.0.0" }),
+            r#"{ "has-flag": "3.0.0" }"#,
             Expect::NotSatisfied("node_modules/has-flag"),
         ),
         // Nested override: only `chalk`'s edge changes, and the hoisted `supports-color@7.2.0`
         // does not satisfy it.
         (
-            serde_json::json!({ "chalk": { "supports-color": "8.1.1" } }),
+            r#"{ "chalk": { "supports-color": "8.1.1" } }"#,
             Expect::NotSatisfied("node_modules/supports-color"),
         ),
         // Override that changes a root `devDependencies` spec (npm `EOVERRIDE`).
         (
-            serde_json::json!({ "typescript": "5.0.0" }),
-            Expect::Conflict,
+            r#"{ "typescript": "5.0.0" }"#,
+            Expect::Conflict("typescript"),
         ),
     ];
     let npm = npm_available();
     let host = Platform::detect_best_effort();
     for (overrides, expect) in cases {
         let tmp = typescript_copy();
-        set_manifest_field(
-            &tmp.path().join("package.json"),
-            "overrides",
-            overrides.clone(),
-        );
+        set_manifest_field_raw(&tmp.path().join("package.json"), "overrides", overrides);
         let decision = evaluate_dir(
             tmp.path(),
             &["ci".to_owned()],
@@ -2214,9 +2244,9 @@ fn real_npm_parity_root_overrides() {
                 Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { path: p, .. }),
             ) if p == path => {}
             (
-                Expect::Conflict,
+                Expect::Conflict(expected),
                 Eligibility::Ineligible(IneligibleReason::OverrideConflict { name, .. }),
-            ) if name == "typescript" => {}
+            ) if name == expected => {}
             _ => panic!("unexpected decision for {overrides}: {decision:?}"),
         }
         if !npm {
@@ -2252,7 +2282,7 @@ fn real_npm_parity_root_overrides() {
                     && (stderr.contains("in sync") || stderr.contains("ENOTCACHED")),
                 "expected real npm ci to reject {overrides}: {stderr}"
             ),
-            (Expect::Conflict, _) => assert!(
+            (Expect::Conflict(_), _) => assert!(
                 !out.status.success() && stderr.contains("conflicts with direct dependency"),
                 "expected real npm ci to raise EOVERRIDE for {overrides}: {stderr}"
             ),

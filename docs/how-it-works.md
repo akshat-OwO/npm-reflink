@@ -16,12 +16,15 @@ If both answers are yes and every package is already in the Package Store, the b
 
 Which dependency scripts run follows the Script Policy of the npm version in use. npm 10 runs every install script unless `ignore-scripts` is set. It doesn't know the npm 11 keys `allow-scripts`, `strict-allow-scripts`, `dangerously-allow-all-scripts`, `allow-scripts-pending`, and `allow-scripts-pin`, so on npm 10 the Fast-Path Install ignores them in `.npmrc`, `npm_config_*` variables, and flags after the npm command, as npm 10 does. Given before the command, as in `npm --allow-scripts=esbuild ci`, such a flag still sends the install to npm's normal path. npm 11 and 12 apply `allowScripts` and these keys.
 
+Root `overrides` in `package.json` are checked against the locked tree, because `npm ci` rejects a lockfile that the overrides would change. The check reads keys of the form `name` or `name@<semver range>`, nested objects with an optional `.` value, and values that are a semver range, `*`, a `$name` reference to a root dependency, or an `npm:` alias. When several keys at one level name the same package, as in `"glob@10"` and `"glob@11"`, the first key in `package.json` order that matches a dependency wins, as in npm, unless one of them has nested overrides. A key of `*` names a package called `*`, so npm 10, 11, and 12 never apply it or its nested overrides, and the check ignores their values. Any other override syntax, such as a dist-tag or `git` value, sends the install to npm's normal path.
+
 Anything the check doesn't cover sends the install to npm's normal path, with the Extract Hook, before `node_modules` changes. Some examples:
 
 - unsupported flags or config
 - package names on the command line, as in `npm install lodash`
 - `install-strategy=linked`
 - bundled dependencies
+- root `overrides` the check can't verify
 - npm 12 manifest extensions
 
 Run with `NPM_REFLINK_DEBUG=1` to see the reason. A real install stops at the first reason it finds. To list every reason, run `npm-reflink plan --all-reasons` (see [Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
