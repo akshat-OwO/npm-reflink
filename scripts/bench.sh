@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Benchmark harness for npm-reflink comparing npm ci, npm install, pnpm, bun,
-# and npm-reflink (`npm ci` with the hook loaded) across pinned commits of
-# microsoft/TypeScript, WordPress/gutenberg, and microsoft/vscode.
+# and npm-reflink (`npm ci` and `npm install` with the hook loaded) across
+# pinned commits of microsoft/TypeScript, WordPress/gutenberg, and
+# microsoft/vscode.
 #
 # Runs natively on macOS or Linux, or inside the npm-reflink-dev Lima VM across
 # /mnt/btrfs, /mnt/xfs, and /mnt/ext4 via --lima.
@@ -51,8 +52,9 @@ Options:
                           or all (default: all; typescript when --quick is set).
   --scenario <name>       Scenario: cold, warm-worktree, repeat, or all
                           (default: all).
-  --tool <name>           Tool: npm-ci, npm-install, pnpm, bun, npm-reflink,
-                          or all (default: all).
+  --tool <name>           Tool: npm-ci, npm-install, pnpm, bun, npm-reflink
+                          (npm ci with the hook), npm-reflink-install
+                          (npm install with the hook), or all (default: all).
   --work-dir <dir>        Scratch directory outside the repo for clones,
                           worktrees, and isolated caches
                           (default: ${DEFAULT_WORK_DIR}).
@@ -284,7 +286,7 @@ assert_same_npm() {
   local tool="$1"
   local wt_dir="$2"
   case "$tool" in
-    npm-ci | npm-install | npm-reflink) ;;
+    npm-ci | npm-install | npm-reflink | npm-reflink-install) ;;
     *) return 0 ;;
   esac
   local outside inside
@@ -368,6 +370,15 @@ ensure_pnpm_lockfile() {
   remove_worktree "$repo" "$work_dir" "$import_wt"
 }
 
+# The npm subcommand a hooked tool runs: `ci` for npm-reflink and `install` for
+# npm-reflink-install. Prints nothing for unhooked tools.
+hooked_npm_command() {
+  case "$1" in
+    npm-reflink) echo "ci" ;;
+    npm-reflink-install) echo "install" ;;
+  esac
+}
+
 tool_install_cmd() {
   local tool="$1"
   local wt_dir="$2"
@@ -390,9 +401,9 @@ tool_install_cmd() {
       printf 'cd %q && BUN_INSTALL_CACHE_DIR=%q bun install --ignore-scripts' \
         "$wt_dir" "$cache_dir"
       ;;
-    npm-reflink)
-      printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "${cache_dir}/npm"
+    npm-reflink | npm-reflink-install)
+      printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm %s --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "${cache_dir}/npm" "$(hooked_npm_command "$tool")"
       ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
@@ -422,9 +433,10 @@ run_tool_install() {
     bun)
       (cd "$wt_dir" && BUN_INSTALL_CACHE_DIR="$cache_dir" bun install --ignore-scripts >/dev/null)
       ;;
-    npm-reflink)
+    npm-reflink | npm-reflink-install)
       (cd "$wt_dir" && NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
-        npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+        npm_config_cache="${cache_dir}/npm" npm "$(hooked_npm_command "$tool")" \
+        --ignore-scripts --no-audit --no-fund >/dev/null)
       ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
@@ -510,23 +522,34 @@ ensure_npm_reflink_hook() {
   fi
 }
 
-# With a warm store, installs one more worktree with NPM_REFLINK_DEBUG=1 and
-# prints the hook's decision, so the log shows whether the timed runs take the
-# Fast-Path Install or fall back to npm with the Extract Hook, and why.
+# Runs a hooked tool once more with NPM_REFLINK_DEBUG=1 and prints the hook's
+# decision, so the log shows whether the timed runs take the Fast-Path Install
+# (or its no-op for `npm install`) or fall back to npm with the Extract Hook,
+# and why. For warm-worktree the run installs a fresh probe worktree. For repeat
+# it runs in the seeded worktree, the same state the timed runs start from.
 report_npm_reflink_path() {
   local repo="$1"
-  local work_dir="$2"
-  local cache_dir="${work_dir}/caches/${repo}/npm-reflink"
-  local probe_wt="${work_dir}/worktrees/${repo}/probe-npm-reflink"
-  local log="${work_dir}/results/${repo}-npm-reflink-path.log"
+  local scenario="$2"
+  local tool="$3"
+  local work_dir="$4"
+  local cache_dir="${work_dir}/caches/${repo}/${tool}"
+  local log="${work_dir}/results/${repo}-${scenario}-${tool}-path.log"
+  local run_wt
+  if [ "$scenario" = "repeat" ]; then
+    run_wt="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
+  else
+    run_wt="${work_dir}/worktrees/${repo}/probe-${tool}"
+    reset_worktree "$repo" "$work_dir" "$run_wt"
+  fi
   mkdir -p "$(dirname "$log")"
-  reset_worktree "$repo" "$work_dir" "$probe_wt"
-  (cd "$probe_wt" && NPM_REFLINK_DEBUG=1 \
+  (cd "$run_wt" && NPM_REFLINK_DEBUG=1 \
     NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
-    npm_config_cache="${cache_dir}/npm" npm ci --ignore-scripts --no-audit --no-fund \
-    >/dev/null 2>"$log")
-  remove_worktree "$repo" "$work_dir" "$probe_wt"
-  echo "  -> npm-reflink path with a warm store (${log}):"
+    npm_config_cache="${cache_dir}/npm" npm "$(hooked_npm_command "$tool")" \
+    --ignore-scripts --no-audit --no-fund >/dev/null 2>"$log")
+  if [ "$scenario" != "repeat" ]; then
+    remove_worktree "$repo" "$work_dir" "$run_wt"
+  fi
+  echo "  -> ${tool} path (${scenario}, ${log}):"
   grep -E 'fast-path status=|extract hook: hits=' "$log" | sed 's/^/       /' || \
     echo "       (no hook output: the hook did not load)"
 }
@@ -657,13 +680,13 @@ run_benchmark_suite() {
   local tools=()
   case "$tool_filter" in
     all)
-      tools=("npm-ci" "npm-install" "pnpm" "bun" "npm-reflink")
+      tools=("npm-ci" "npm-install" "pnpm" "bun" "npm-reflink" "npm-reflink-install")
       ;;
-    npm-ci|npm-install|pnpm|bun|npm-reflink)
+    npm-ci|npm-install|pnpm|bun|npm-reflink|npm-reflink-install)
       tools=("$tool_filter")
       ;;
     *)
-      echo "ERROR: invalid --tool '${tool_filter}' (expected npm-ci, npm-install, pnpm, bun, npm-reflink, or all)" >&2
+      echo "ERROR: invalid --tool '${tool_filter}' (expected npm-ci, npm-install, pnpm, bun, npm-reflink, npm-reflink-install, or all)" >&2
       exit 1
       ;;
   esac
@@ -675,7 +698,7 @@ run_benchmark_suite() {
         npm-ci|npm-install) require_cmd npm ;;
         pnpm) require_cmd pnpm ;;
         bun)  require_cmd bun ;;
-        npm-reflink)
+        npm-reflink|npm-reflink-install)
           require_cmd npm
           if [ ! -x "$NPM_REFLINK_BENCH_BIN" ]; then
             echo "ERROR: npm-reflink binary '${NPM_REFLINK_BENCH_BIN}' not found." >&2
@@ -753,8 +776,8 @@ run_benchmark_suite() {
             if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
               warm_cache_for_tool "$repo" "$tool" "$work_dir"
             fi
-            if [ "$tool" = "npm-reflink" ]; then
-              report_npm_reflink_path "$repo" "$work_dir"
+            if [ -n "$(hooked_npm_command "$tool")" ]; then
+              report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
             fi
             ;;
           repeat)
@@ -767,6 +790,9 @@ run_benchmark_suite() {
               prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
             fi
             run_tool_install "$tool" "$wt_dir" "$cache_dir"
+            if [ -n "$(hooked_npm_command "$tool")" ]; then
+              report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
+            fi
             ;;
         esac
 

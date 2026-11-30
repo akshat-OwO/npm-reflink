@@ -14,18 +14,31 @@ if (!input || !input.endsWith(".json")) {
 const data = JSON.parse(readFileSync(input, "utf8"));
 const output = input.replace(/\.json$/, ".svg");
 
-// Fixed series order. Colors follow the tool, never its rank.
-const SERIES = [
+// Fixed series order. Colors follow the tool, never its rank. A series is drawn
+// only when every filesystem has a value for it in both panels, so older JSON
+// files without "npm-reflink-install" still render. Each series keeps its slot
+// color either way. "npm-reflink" is labelled as `npm ci` only when the
+// `npm install` series is drawn next to it.
+const ALL_SERIES = [
   { key: "npm-reflink", label: "npm + npm-reflink", light: "#257de0", dark: "#338ced" },
   { key: "npm", label: "npm ci", light: "#f47230", dark: "#e76624" },
   { key: "pnpm", label: "pnpm", light: "#00b894", dark: "#00a888" },
   { key: "bun", label: "bun", light: "#f2a600", dark: "#d28e05" },
+  { key: "npm-reflink-install", label: "npm install + npm-reflink", light: "#ee7fac", dark: "#e24d8b" },
 ];
 
 const PANELS = [
   { key: "time", title: "Install time (seconds)", format: (v) => (v < 0.1 ? v.toFixed(3) : v.toFixed(2)) },
   { key: "disk", title: "New disk per worktree (MiB)", format: (v) => (v < 10 ? v.toFixed(1) : v.toFixed(0)) },
 ];
+
+const SERIES = ALL_SERIES.map((s, slot) => ({ ...s, slot })).filter((s) =>
+  data.filesystems.every((fs) => PANELS.every((p) => typeof fs[p.key][s.key] === "number")),
+);
+if (SERIES.some((s) => s.key === "npm-reflink-install")) {
+  for (const s of SERIES) if (s.key === "npm-reflink") s.label = "npm ci + npm-reflink";
+}
+const isHooked = (s) => s.key.startsWith("npm-reflink");
 
 const W = 880;
 const PAD = 24;
@@ -69,10 +82,10 @@ out.push(
   `<desc id="d">${esc(describe())}</desc>`,
   "<style>",
   "svg{--surface:#ffffff;--ink:#1f2328;--ink-2:#59636e;--grid:#e7e7e7;--axis:#c2c2c2;" +
-    SERIES.map((s, i) => `--s${i}:${s.light}`).join(";") +
+    SERIES.map((s) => `--s${s.slot}:${s.light}`).join(";") +
     "}",
   "@media (prefers-color-scheme: dark){svg{--surface:#0d1117;--ink:#e6edf3;--ink-2:#9198a1;--grid:#262c36;--axis:#3d444d;" +
-    SERIES.map((s, i) => `--s${i}:${s.dark}`).join(";") +
+    SERIES.map((s) => `--s${s.slot}:${s.dark}`).join(";") +
     "}}",
   "text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;fill:var(--ink)}",
   ".t2{fill:var(--ink-2)}.num{font-variant-numeric:tabular-nums}",
@@ -84,9 +97,9 @@ out.push(
 
 // Legend, in series order.
 let lx = PAD;
-for (const [i, s] of SERIES.entries()) {
+for (const s of SERIES) {
   out.push(
-    `<rect x="${lx}" y="${PAD + 48}" width="10" height="10" rx="2" fill="var(--s${i})"/>`,
+    `<rect x="${lx}" y="${PAD + 48}" width="10" height="10" rx="2" fill="var(--s${s.slot})"/>`,
     `<text x="${lx + 16}" y="${PAD + 57}" font-size="12">${esc(s.label)}</text>`,
   );
   lx += 16 + s.label.length * 7 + 22;
@@ -122,8 +135,8 @@ for (const [p, panel] of PANELS.entries()) {
       const y = gy + i * (BAR + BAR_GAP);
       const w = Math.max(scale(v), 1.5);
       out.push(
-        `<path d="${barPath(px, y, w, BAR)}" fill="var(--s${i})"><title>${esc(`${fs.name}, ${s.label}: ${panel.format(v)}`)}</title></path>`,
-        `<text x="${px + w + 5}" y="${y + BAR - 2}" font-size="10.5" class="num${s.key === "npm-reflink" ? "" : " t2"}"${s.key === "npm-reflink" ? ' font-weight="600"' : ""}>${panel.format(v)}</text>`,
+        `<path d="${barPath(px, y, w, BAR)}" fill="var(--s${s.slot})"><title>${esc(`${fs.name}, ${s.label}: ${panel.format(v)}`)}</title></path>`,
+        `<text x="${px + w + 5}" y="${y + BAR - 2}" font-size="10.5" class="num${isHooked(s) ? "" : " t2"}"${isHooked(s) ? ' font-weight="600"' : ""}>${panel.format(v)}</text>`,
       );
     }
   }
