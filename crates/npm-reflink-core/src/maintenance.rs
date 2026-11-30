@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::{
     fs_ops::rename_managed,
     store::{
-        Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError, ensure_dir_owner_writable,
-        remove_tree_force, seal_dir_read_only,
+        Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError,
+        ensure_dir_owner_writable, remove_tree_force, seal_dir_read_only,
     },
     store_lock::EvictLock,
 };
@@ -95,7 +95,9 @@ pub struct EntryInfo {
     pub integrity: Integrity,
     /// Store Entry root directory.
     pub path: PathBuf,
-    /// Entry directory mtime, which Materialization bumps on every use (LRU).
+    /// Entry directory mtime, which installs bump on use (LRU). It can lag the real last use by
+    /// up to [`crate::store::LRU_TOUCH_INTERVAL`], because a use inside that window skips the
+    /// write.
     pub last_used: SystemTime,
 }
 
@@ -133,7 +135,11 @@ pub struct StoreUsage {
 /// Options for [`collect_garbage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcOptions {
-    /// Store Entries whose last use is strictly older than `now - older_than` are deleted.
+    /// Store Entries not used within `older_than` are deleted. The recorded last use lags the
+    /// real one by up to [`crate::store::LRU_TOUCH_INTERVAL`], so a positive age adds that window
+    /// to the cutoff: every entry used within `older_than` is kept, and an entry can survive up to
+    /// `older_than + LRU_TOUCH_INTERVAL` after its last use. `0s` disables that grace period:
+    /// every entry whose recorded last use is before `now` is deleted.
     pub older_than: Duration,
     /// Reference time for both cutoffs.
     pub now: SystemTime,
@@ -219,7 +225,14 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
         }
     };
     let layout = scan(store)?;
-    let entry_cutoff = opts.now.checked_sub(opts.older_than).unwrap_or(UNIX_EPOCH);
+    // A use inside the touch window may have left the mtime alone, so a positive age also covers
+    // that window. `0s` disables it, so every entry recorded before `now` goes.
+    let retention = if opts.older_than.is_zero() {
+        Duration::ZERO
+    } else {
+        opts.older_than.saturating_add(LRU_TOUCH_INTERVAL)
+    };
+    let entry_cutoff = opts.now.checked_sub(retention).unwrap_or(UNIX_EPOCH);
     let staging_cutoff = opts
         .now
         .checked_sub(STALE_STAGING_AGE)
@@ -553,7 +566,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::store::StoreEntry;
+    use crate::store::{LRU_TOUCH_INTERVAL, StoreEntry};
 
     fn integrity(seed: u8) -> Integrity {
         let mut digest = [0u8; 64];
@@ -666,6 +679,104 @@ mod tests {
         let fresh_shard = fresh.path().parent().unwrap();
         let expected = if fresh_shard == shard { 1 } else { 0 };
         assert_eq!(leftovers.len(), expected);
+    }
+
+    #[test]
+    fn gc_older_than_reads_the_throttled_last_use() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = UNIX_EPOCH + Duration::from_secs(secs);
+        let mins = |n: u64| Duration::from_secs(n * 60);
+        let throttled = ingest(&store, 1, "throttled");
+        let rewritten = ingest(&store, 2, "rewritten");
+        set_mtime(throttled.path(), now - mins(30));
+        set_mtime(rewritten.path(), now - mins(40));
+
+        // An install 21 minutes ago uses both. `throttled` was recorded 9 minutes earlier, inside
+        // the window, so its mtime stays at 30 minutes ago.
+        let install_at = now - mins(21);
+        assert!(mins(9) < LRU_TOUCH_INTERVAL);
+        let dry_run = |older_than| {
+            let opts = GcOptions {
+                older_than,
+                now,
+                dry_run: true,
+            };
+            let report = collect_garbage(&store, &opts).unwrap();
+            report
+                .removed
+                .iter()
+                .map(|e| e.integrity)
+                .collect::<Vec<_>>()
+        };
+        for (seed, written) in [(1, false), (2, true)] {
+            let entry = store.lookup(&integrity(seed)).unwrap();
+            assert_eq!(store.touch_at(&entry, install_at).unwrap(), written);
+        }
+
+        // Both were used 21 minutes ago, so any age of at least 21 minutes keeps both, even
+        // though `throttled` records its use 9 minutes early.
+        assert_eq!(dry_run(mins(21)), Vec::<Integrity>::new());
+        // The cutoff is `older_than + LRU_TOUCH_INTERVAL`, and strict: an mtime exactly that old
+        // is kept.
+        assert_eq!(dry_run(mins(20)), Vec::<Integrity>::new());
+        assert_eq!(
+            dry_run(mins(20) - Duration::from_secs(1)),
+            vec![integrity(1)]
+        );
+        assert_eq!(
+            dry_run(mins(11) - Duration::from_secs(1)),
+            vec![integrity(1), integrity(2)]
+        );
+        // `0s` disables the grace period and removes every entry recorded before `now`.
+        assert_eq!(dry_run(Duration::ZERO), vec![integrity(1), integrity(2)]);
+
+        let report = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: mins(20) - Duration::from_secs(1),
+                now,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.removed.len(), 1);
+        assert!(!throttled.path().exists());
+        assert!(rewritten.path().is_dir());
+    }
+
+    #[test]
+    fn gc_keeps_an_entry_used_moments_ago_when_the_touch_was_skipped() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = UNIX_EPOCH + Duration::from_secs(secs);
+        let mins = |n: u64| Duration::from_secs(n * 60);
+        let used = ingest(&store, 1, "used");
+        set_mtime(used.path(), now - mins(9));
+
+        // An install uses the entry now; its mtime is inside the window, so the write is skipped.
+        let entry = store.lookup(&integrity(1)).unwrap();
+        assert!(!store.touch_at(&entry, now).unwrap());
+
+        for dry_run in [true, false] {
+            let opts = GcOptions {
+                older_than: mins(5),
+                now,
+                dry_run,
+            };
+            let report = collect_garbage(&store, &opts).unwrap();
+            assert!(report.removed.is_empty(), "dry_run={dry_run}");
+            assert!(used.path().is_dir());
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -283,12 +283,31 @@ pub enum StoreError {
     },
 }
 
+/// How old a Store Entry's mtime must be before [`Store::touch`] rewrites it.
+///
+/// `npm-reflink gc --older-than` reads the mtime as the entry's last use, so the recorded last
+/// use can lag the real one by up to this window. `gc --older-than D` therefore deletes only
+/// entries whose mtime is older than `D + LRU_TOUCH_INTERVAL` (any positive `D`), which keeps
+/// every entry used within `D`. An unused entry can outlive `D` by up to this window.
+pub const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 /// An immutable, content-addressed unpacked package directory in the Package Store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct StoreEntry {
     integrity: Integrity,
     path: PathBuf,
+    /// Root directory mtime read by [`Store::lookup`], or `None` for a freshly published entry
+    /// (its mtime may have been cloned from the source tree, so it is not a reliable "last used").
+    last_used: Option<SystemTime>,
 }
+
+impl PartialEq for StoreEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.integrity == other.integrity && self.path == other.path
+    }
+}
+
+impl Eq for StoreEntry {}
 
 impl StoreEntry {
     /// Returns the SRI SHA-512 [`Integrity`] identifying this Store Entry.
@@ -575,6 +594,7 @@ impl Store {
         Some(StoreEntry {
             integrity: *integrity,
             path,
+            last_used: meta.modified().ok(),
         })
     }
 
@@ -685,6 +705,7 @@ impl Store {
                 Ok(StoreEntry {
                     integrity: *integrity,
                     path: final_path,
+                    last_used: None,
                 })
             }
             Err(err) if is_rename_race_error(&err) => {
@@ -714,20 +735,33 @@ impl Store {
         }
     }
 
-    /// Updates the modification time (mtime) of a Store Entry directory for LRU garbage collection.
-    pub fn touch(&self, entry: &StoreEntry) -> Result<(), StoreError> {
+    /// Marks a Store Entry as used for LRU garbage collection by setting its directory mtime to
+    /// now.
+    ///
+    /// This is the only place that records a use; Fast-Path Install and Extract Hook Ingestion
+    /// both call it. It skips the write when the mtime that [`Store::lookup`] already read is
+    /// less than [`LRU_TOUCH_INTERVAL`] old, so a recently used entry costs no syscall here. An
+    /// mtime in the future, or a freshly published entry (no recorded mtime), is always rewritten.
+    /// Returns whether the mtime was written.
+    pub fn touch(&self, entry: &StoreEntry) -> Result<bool, StoreError> {
+        self.touch_at(entry, SystemTime::now())
+    }
+
+    /// [`Store::touch`] with an explicit current time.
+    pub(crate) fn touch_at(&self, entry: &StoreEntry, now: SystemTime) -> Result<bool, StoreError> {
+        if !lru_touch_due(entry.last_used, now) {
+            return Ok(false);
+        }
         let path = entry.path();
-        let file = open_for_set_times(path).map_err(|source| StoreError::Touch {
+        let touch_err = |source| StoreError::Touch {
             integrity: *entry.integrity(),
             path: path.to_path_buf(),
             source,
-        })?;
-        file.set_modified(SystemTime::now())
-            .map_err(|source| StoreError::Touch {
-                integrity: *entry.integrity(),
-                path: path.to_path_buf(),
-                source,
-            })
+        };
+        open_for_set_times(path)
+            .and_then(|file| file.set_modified(now))
+            .map_err(touch_err)?;
+        Ok(true)
     }
 
     fn shard_dir(&self, integrity: &Integrity) -> PathBuf {
@@ -745,6 +779,14 @@ impl Store {
         let name = format!("{STAGING_PREFIX}{hex16}-{pid}-{nanos:08x}{seq:08x}");
         self.shard_dir(integrity).join(name)
     }
+}
+
+/// Returns whether a Store Entry last used at `last_used` needs its mtime rewritten at `now`:
+/// when the time is unknown, in the future, or at least [`LRU_TOUCH_INTERVAL`] old.
+fn lru_touch_due(last_used: Option<SystemTime>, now: SystemTime) -> bool {
+    last_used
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_none_or(|age| age >= LRU_TOUCH_INTERVAL)
 }
 
 /// Opens a file or directory with enough access to update its timestamps.
@@ -1406,11 +1448,99 @@ mod tests {
         let missing = StoreEntry {
             integrity: sample_integrity(0x92),
             path: test_store.store.entry_path(&sample_integrity(0x92)),
+            last_used: None,
         };
         assert!(matches!(
             test_store.store.touch(&missing).unwrap_err(),
             StoreError::Touch { .. }
         ));
+    }
+
+    fn set_entry_mtime(path: &Path, mtime: SystemTime) {
+        open_for_set_times(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    fn entry_mtime(path: &Path) -> SystemTime {
+        fs::symlink_metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// The current time truncated to whole seconds, which every filesystem stores exactly.
+    fn now_whole_secs() -> SystemTime {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn lru_touch_due_at_the_interval_boundary() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let nanos = Duration::from_nanos(1);
+        assert!(!lru_touch_due(Some(now), now));
+        assert!(!lru_touch_due(Some(now - LRU_TOUCH_INTERVAL + nanos), now));
+        assert!(lru_touch_due(Some(now - LRU_TOUCH_INTERVAL), now));
+        assert!(lru_touch_due(Some(now - LRU_TOUCH_INTERVAL - nanos), now));
+        // A future mtime (clock skew, cloned timestamps) would never age out, so it is reset.
+        assert!(lru_touch_due(Some(now + nanos), now));
+        assert!(lru_touch_due(None, now));
+    }
+
+    /// Ingests a sample entry, sets its mtime to `mtime`, and returns it as `lookup` sees it.
+    fn entry_last_used_at(test_store: &TestStore, seed: u8, mtime: SystemTime) -> StoreEntry {
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "lru-pkg");
+        let integrity = sample_integrity(seed);
+        let ingested = test_store
+            .store
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+        set_entry_mtime(ingested.path(), mtime);
+        test_store.store.lookup(&integrity).unwrap()
+    }
+
+    #[test]
+    fn touch_leaves_a_fresh_mtime_alone() {
+        let test_store = TestStore::new();
+        let now = now_whole_secs();
+        let recent = now - (LRU_TOUCH_INTERVAL - Duration::from_secs(1));
+        let entry = entry_last_used_at(&test_store, 0x93, recent);
+        let on_disk = entry_mtime(entry.path());
+
+        assert!(!test_store.store.touch_at(&entry, now).unwrap());
+        assert_eq!(entry_mtime(entry.path()), on_disk);
+    }
+
+    #[test]
+    fn touch_rewrites_a_stale_mtime() {
+        let test_store = TestStore::new();
+        let now = now_whole_secs();
+        let entry = entry_last_used_at(&test_store, 0x94, now - LRU_TOUCH_INTERVAL);
+
+        assert!(test_store.store.touch_at(&entry, now).unwrap());
+        assert_eq!(entry_mtime(entry.path()), now);
+    }
+
+    #[test]
+    fn touch_rewrites_a_future_mtime_and_a_freshly_published_entry() {
+        let test_store = TestStore::new();
+        let now = now_whole_secs();
+        let entry = entry_last_used_at(&test_store, 0x95, now + Duration::from_secs(86_400));
+        assert!(test_store.store.touch_at(&entry, now).unwrap());
+        assert_eq!(entry_mtime(entry.path()), now);
+
+        // A just-published entry carries no trusted mtime, even when the one on disk is recent.
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "fresh-pkg");
+        let fresh = test_store
+            .store
+            .ingest_dir(&sample_integrity(0x96), src_dir.path())
+            .unwrap();
+        assert!(test_store.store.touch_at(&fresh, now).unwrap());
+        assert_eq!(entry_mtime(fresh.path()), now);
     }
 
     #[test]

@@ -1105,7 +1105,8 @@ pub fn run_fast_path(
     }
     timings.swap = t_swap.elapsed();
 
-    // 10. Touch Store Entries for LRU garbage collection.
+    // 10. Touch Store Entries for LRU garbage collection. `Store::touch` reuses the mtime this
+    //     `lookup` already read and skips entries whose mtime is under `LRU_TOUCH_INTERVAL` old.
     let t_touch = Instant::now();
     integrities
         .par_iter()
