@@ -11,6 +11,7 @@ pub mod hidden_lockfile;
 pub mod lockfile;
 pub mod maintenance;
 mod manifest_extensions;
+mod nopt;
 mod npm_semver;
 mod overrides;
 pub mod policy;

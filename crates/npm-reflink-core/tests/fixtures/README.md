@@ -15,4 +15,5 @@
 - `workspace-monorepo/`: Hand-written `lockfileVersion: 3` workspace monorepo (`packages/pkg-a`, `packages/pkg-b`) with hoisted and nested packages, workspace symlinks, `bin` entries, `hasInstallScript: true`, and optional platform-specific packages. Expected: **Eligible**.
 - `out-of-sync/`: Hand-written `lockfileVersion: 3` project whose `package.json` adds/changes a dependency without updating `package-lock.json`. Expected: **Ineligible** (`manifest_out_of_sync`).
 - `git-dep/`: Hand-written `lockfileVersion: 3` project containing a `git+ssh://` dependency. Expected: **Ineligible** (`non_registry_resolved`).
+- `multi-blocker/`: Hand-written `lockfileVersion: 3` project with several independent blockers: `engine-strict = true` in `.npmrc`, a root `overrides` entry that conflicts with a direct dependency, a Git dependency, and seven entries without `resolved` or `integrity`. Expected: **Ineligible** (`unsupported_config_option` first; `plan --all-reasons` reports 18 reasons).
 - `v1-lockfile/`: Hand-written `lockfileVersion: 1` project with legacy `dependencies` tree and no `packages` map. Expected: **Ineligible** (`unsupported_lockfile_version`).

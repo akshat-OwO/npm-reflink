@@ -22,7 +22,7 @@ Anything the check doesn't cover sends the install to npm's normal path, with th
 - bundled dependencies
 - npm 12 manifest extensions
 
-Run with `NPM_REFLINK_DEBUG=1` to see the reason.
+Run with `NPM_REFLINK_DEBUG=1` to see the reason. A real install stops at the first reason it finds. To list every reason, run `npm-reflink plan --all-reasons` (see [Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
 
 ## Extract Hook
 

@@ -8,7 +8,7 @@ use std::{
 use npm_reflink_core::{
     eligibility::{
         Eligibility, IneligibleReason, InstallCommand, NpmConfig, NpmRuntime, OmitType,
-        PlannedNodeKind, Platform, evaluate_dir,
+        PlannedNodeKind, Platform, evaluate_dir, evaluate_dir_all_reasons, group_reasons,
     },
     lockfile::{Lockfile, ProjectManifests},
 };
@@ -470,6 +470,168 @@ fn golden_out_of_sync_git_dep_and_v1_lockfile_are_ineligible() {
     assert_eq!(
         v1,
         Eligibility::Ineligible(IneligibleReason::UnsupportedLockfileVersion { version: Some(1) })
+    );
+}
+
+/// Every reason the `multi-blocker` fixture has, in the order `--all-reasons` reports them: config
+/// first, then root `overrides`, then lockfile entries in path order.
+fn multi_blocker_reasons() -> Vec<IneligibleReason> {
+    let git =
+        "git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567";
+    let mut expected = vec![
+        IneligibleReason::UnsupportedConfigOption {
+            key: "engine-strict".to_owned(),
+            value: "true".to_owned(),
+            detail: "`engine-strict` requires semver engine enforcement against active Node/npm"
+                .to_owned(),
+            path: None,
+        },
+        IneligibleReason::OverrideConflict {
+            name: "left-pad".to_owned(),
+            spec: "^1.3.0".to_owned(),
+            override_spec: "1.1.0".to_owned(),
+        },
+        IneligibleReason::NonRegistryResolved {
+            path: "node_modules/my-git-pkg".to_owned(),
+            resolved: Some(
+                "git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567"
+                    .to_owned(),
+            ),
+            detail: format!("incoming dependency spec `{git}` is not a registry spec"),
+        },
+        IneligibleReason::MissingIntegrity {
+            path: "node_modules/my-git-pkg".to_owned(),
+        },
+    ];
+    for c in 'a'..='g' {
+        let path = format!("node_modules/no-meta-{c}");
+        expected.push(IneligibleReason::NonRegistryResolved {
+            path: path.clone(),
+            resolved: None,
+            detail: "missing `resolved` URL".to_owned(),
+        });
+        expected.push(IneligibleReason::MissingIntegrity { path });
+    }
+    expected
+}
+
+#[test]
+fn all_reasons_reports_every_independent_blocker_in_order() {
+    let dir = fixtures_dir().join("multi-blocker");
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let ci = ["ci".to_owned()];
+    let expected = multi_blocker_reasons();
+
+    // The default mode stops at the first reason.
+    let first = evaluate_dir(
+        &dir,
+        &ci,
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(first, Eligibility::Ineligible(expected[0].clone()));
+
+    let collect = || {
+        evaluate_dir_all_reasons(
+            &dir,
+            None,
+            &ci,
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        )
+        .0
+    };
+    let all = collect();
+    assert_eq!(all, expected);
+    assert_eq!(all, collect(), "the order must not change between runs");
+
+    // An eligible project has no reasons, and its default decision is unchanged.
+    let typescript = fixtures_dir().join("typescript");
+    let (reasons, evaluated) = evaluate_dir_all_reasons(
+        &typescript,
+        None,
+        &ci,
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(reasons, Vec::new());
+    assert_eq!(
+        evaluated.decision,
+        evaluate_dir(
+            &typescript,
+            &ci,
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+        )
+    );
+
+    // Command, flag, and positional reasons do not stop the collection either.
+    let (reasons, _) = evaluate_dir_all_reasons(
+        &typescript,
+        None,
+        &["run".to_owned(), "--audit".to_owned(), "extra".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert_eq!(
+        reasons,
+        vec![
+            IneligibleReason::UnsupportedCommand {
+                command: "run".to_owned(),
+            },
+            IneligibleReason::UnsupportedFlag {
+                flag: "--audit".to_owned(),
+            },
+            IneligibleReason::PositionalArguments {
+                args: vec!["extra".to_owned()],
+            },
+        ]
+    );
+
+    // Reasons that leave nothing to check still stop the collection.
+    let (reasons, _) =
+        evaluate_dir_all_reasons(&dir, None, &ci, platform, &empty_env(), None, None);
+    assert_eq!(reasons, vec![IneligibleReason::UnknownNpmRuntime]);
+}
+
+#[test]
+fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
+    let groups: Vec<String> = group_reasons(&multi_blocker_reasons())
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            "unsupported config `engine-strict=true`: `engine-strict` requires semver engine \
+             enforcement against active Node/npm"
+                .to_owned(),
+            "override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm \
+             `EOVERRIDE`)"
+                .to_owned(),
+            "non-registry resolved: incoming dependency spec \
+             `git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567` \
+             is not a registry spec: 1 lockfile entry: node_modules/my-git-pkg"
+                .to_owned(),
+            "missing integrity: 8 lockfile entries: node_modules/my-git-pkg, \
+             node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
+             node_modules/no-meta-d, and 3 more"
+                .to_owned(),
+            "non-registry resolved: missing `resolved` URL: 7 lockfile entries: \
+             node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
+             node_modules/no-meta-d, node_modules/no-meta-e, and 2 more"
+                .to_owned(),
+        ]
     );
 }
 
