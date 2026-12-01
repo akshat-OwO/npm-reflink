@@ -229,8 +229,7 @@ repo_generates_npm_lockfile() {
 # npm-reflink directly, pnpm via `pnpm import`, and bun by migrating it.
 # The tree has peer conflicts that the repo's pnpm settings ignore, so npm
 # needs `legacy-peer-deps=true`, the setting VS Code's own `.npmrc` carried
-# until it moved to pnpm. npm-reflink's Fast-Path does not support it, so
-# npm-reflink installs through npm with the Extract Hook here.
+# until it moved to pnpm.
 apply_generated_npm_lockfile() {
   local repo="$1"
   local work_dir="$2"

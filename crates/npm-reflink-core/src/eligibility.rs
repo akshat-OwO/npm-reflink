@@ -2066,6 +2066,8 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
         name,
         "--ignore-scripts"
             | "--no-ignore-scripts"
+            | "--legacy-peer-deps"
+            | "--no-legacy-peer-deps"
             | "--no-audit"
             | "--audit"
             | "--no-fund"
@@ -2180,12 +2182,27 @@ fn evaluate_inner<S: ReasonSink>(
     // 6b. Root `overrides` must keep every locked edge valid: `npm ci` rebuilds the ideal tree
     // with overrides applied and rejects a lockfile that changes (`lib/commands/ci.js#L67-L80`).
     sink.check(
-        crate::overrides::verify_root_overrides(packages, &manifests.root, &workspace_paths),
+        crate::overrides::verify_root_overrides(
+            packages,
+            &manifests.root,
+            &workspace_paths,
+            effective.legacy_peer_deps,
+        ),
         || (),
     )?;
 
+    // 6c. Under `legacy-peer-deps=true`, Arborist omits all `peer` / `peerOptional` edges
+    // (`node.js#L911`) and `buildIdealTree` runs `calcDepFlags` + `#idealTreePrune()` against the
+    // loaded lockfile (`load-virtual.js#L69-L105`, `build-ideal-tree.js#L1678`). Verify that
+    // omitting peer edges neither prunes any locked package nor changes any `dev` / `optional` /
+    // `devOptional` / `peer` flag recorded in `package-lock.json`; otherwise fall back to npm so
+    // `node_modules`, the Hidden Lockfile, and `npm install`'s lockfile save stay identical.
+    if effective.legacy_peer_deps {
+        verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
+    }
+
     // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
-    let graph = build_lockfile_graph(packages, &workspace_paths);
+    let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
     // 8. Platform filtering for optional packages and optionalSet propagation
     // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L192-L229`,
@@ -2743,6 +2760,21 @@ fn apply_cli_flag<'a>(
             reject_eq_val(flag, eq_val)?;
             state.layer.ignore_scripts = Some(ConfigValue::Valid(false));
         }
+        "--legacy-peer-deps" => {
+            if matches!(eq_val, Some("")) {
+                return Err(IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: String::new(),
+                    detail: "expected `true` or `false`".to_owned(),
+                });
+            }
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.legacy_peer_deps = Some(ConfigValue::Valid(val));
+        }
+        "--no-legacy-peer-deps" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.legacy_peer_deps = Some(ConfigValue::Valid(false));
+        }
         "--no-audit" => {
             reject_eq_val(flag, eq_val)?;
         }
@@ -2933,6 +2965,7 @@ struct EffectiveConfig {
     cpu: Option<String>,
     libc: Option<String>,
     ignore_scripts: bool,
+    legacy_peer_deps: bool,
     foreground_scripts: bool,
     strict_allow_scripts: bool,
     dangerously_allow_all_scripts: bool,
@@ -3084,20 +3117,13 @@ fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
-    if resolve_bool_in(
+    let legacy_peer_deps = resolve_bool_in(
         sink,
         &layers,
         "legacy-peer-deps",
         |l| l.legacy_peer_deps.as_ref(),
         false,
-    )? {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "legacy-peer-deps".to_owned(),
-            value: "true".to_owned(),
-            detail: "`legacy-peer-deps` alters peer dependency resolution".to_owned(),
-            path: None,
-        })?;
-    }
+    )?;
 
     let workspace_filter = resolve_value_in(
         sink,
@@ -3342,6 +3368,7 @@ fn flatten_config_in<S: ReasonSink>(
         cpu,
         libc,
         ignore_scripts,
+        legacy_peer_deps,
         foreground_scripts,
         strict_allow_scripts,
         dangerously_allow_all_scripts,
@@ -3629,6 +3656,7 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
 /// `workspaces/config/lib/index.js#L343-L357` and `workspaces/config/lib/parse-field.js#L35-L37`.
 fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    let mut legacy_peer_deps_values: Vec<String> = Vec::new();
     for (env_key, env_val) in env {
         if env_val.is_empty() {
             continue;
@@ -3652,6 +3680,10 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
             }
             out
         };
+        if env_replace(&key, env) == "legacy-peer-deps" {
+            legacy_peer_deps_values.push(env_val.clone());
+            continue;
+        }
         normalized.insert(key, env_val.clone());
     }
 
@@ -3659,6 +3691,20 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
     for (key, raw_val) in normalized {
         let key_expanded = env_replace(&key, env);
         apply_config_entry(&mut layer, &key_expanded, IniValue::String(raw_val), env);
+    }
+    // `env` is a sorted `BTreeMap` rather than process environment order, so if distinct
+    // `npm_config_*` aliases for `legacy-peer-deps` (for example `npm_config_legacy_peer_deps`
+    // and `NPM_CONFIG_LEGACY_PEER_DEPS`) have different raw values, fall back to npm instead of
+    // guessing which alias appeared last in `process.env`.
+    if let Some((first, rest)) = legacy_peer_deps_values.split_first() {
+        if rest.iter().any(|v| v.trim() != first.trim()) {
+            layer.legacy_peer_deps = Some(ConfigValue::Invalid {
+                raw: first.clone(),
+                reason: "conflicting `legacy-peer-deps` environment variable aliases".to_owned(),
+            });
+        } else {
+            layer.legacy_peer_deps = Some(parse_bool_value(&IniValue::String(first.clone()), env));
+        }
     }
     layer
 }
@@ -4099,20 +4145,20 @@ fn parse_replace_registry_host_value(
     }
 }
 
-fn parse_bool_value(val: &IniValue, env: &BTreeMap<String, String>) -> ConfigValue<bool> {
+fn parse_bool_value(val: &IniValue, _env: &BTreeMap<String, String>) -> ConfigValue<bool> {
+    // Mirrors `@npmcli/config/lib/parse-field.js#L30-L55`: boolean literals (`""`, `"true"`,
+    // `"false"`) are coerced before `envReplace`; interpolated values like `${VAR}` remain
+    // strings in npm (where `""` is falsy and `"false"` is truthy), so treat them as invalid.
     match val {
         IniValue::Bool(b) => ConfigValue::Valid(*b),
-        IniValue::String(s) => {
-            let expanded = env_replace(s.trim(), env);
-            match expanded.trim() {
-                "" | "true" => ConfigValue::Valid(true),
-                "false" => ConfigValue::Valid(false),
-                other => ConfigValue::Invalid {
-                    raw: other.to_owned(),
-                    reason: "expected boolean `true` or `false`".to_owned(),
-                },
-            }
-        }
+        IniValue::String(s) => match s.trim() {
+            "" | "true" => ConfigValue::Valid(true),
+            "false" => ConfigValue::Valid(false),
+            other => ConfigValue::Invalid {
+                raw: other.to_owned(),
+                reason: "expected boolean `true` or `false`".to_owned(),
+            },
+        },
         other => ConfigValue::Invalid {
             raw: ini_value_display(other),
             reason: "expected boolean `true` or `false`".to_owned(),
@@ -4722,6 +4768,7 @@ struct LockfileGraph<'a> {
 fn build_lockfile_graph<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
 ) -> LockfileGraph<'a> {
     let mut edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
     let mut edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
@@ -4734,7 +4781,7 @@ fn build_lockfile_graph<'a>(
         let loc_str = loc.as_ref();
         let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
 
-        for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top) {
+        for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
             if let Some(target_loc) = resolve_dep_location(packages, loc_str, dep_name) {
                 edges_out
                     .entry(loc_str)
@@ -4757,19 +4804,22 @@ fn build_lockfile_graph<'a>(
 }
 
 /// Computes a node's edges out as `name -> (spec, optional)` (`node.js#L894-L947`): later
-/// dependency types replace earlier ones, and only top nodes (the root and workspaces) load
-/// `devDependencies`.
+/// dependency types replace earlier ones, only top nodes (the root and workspaces) load
+/// `devDependencies`, and `legacy_peer_deps` omits `peerDependencies` (`node.js#L911`).
 pub(crate) fn edge_specs<'a>(
     entry: &'a LockfilePackage<'a>,
     is_top: bool,
+    legacy_peer_deps: bool,
 ) -> BTreeMap<&'a str, (&'a str, bool)> {
     let mut dep_specs: BTreeMap<&'a str, (&'a str, bool)> = BTreeMap::new();
-    for (name, spec) in &entry.peer_dependencies {
-        let is_opt = entry
-            .peer_dependencies_meta
-            .get(name.as_ref())
-            .is_some_and(|m| m.optional);
-        dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
+    if !legacy_peer_deps {
+        for (name, spec) in &entry.peer_dependencies {
+            let is_opt = entry
+                .peer_dependencies_meta
+                .get(name.as_ref())
+                .is_some_and(|m| m.optional);
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
+        }
     }
     for (name, spec) in &entry.dependencies {
         dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
@@ -4783,6 +4833,281 @@ pub(crate) fn edge_specs<'a>(
         }
     }
     dep_specs
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LegacyDepFlags {
+    dev: bool,
+    optional: bool,
+    dev_optional: bool,
+    peer: bool,
+    extraneous: bool,
+}
+
+impl LegacyDepFlags {
+    fn all_true() -> Self {
+        Self {
+            dev: true,
+            optional: true,
+            dev_optional: true,
+            peer: true,
+            extraneous: true,
+        }
+    }
+
+    fn all_false() -> Self {
+        Self {
+            dev: false,
+            optional: false,
+            dev_optional: false,
+            peer: false,
+            extraneous: false,
+        }
+    }
+}
+
+/// Verifies that running Arborist's `calcDepFlags` + `#idealTreePrune` without `peer` /
+/// `peerOptional` edges leaves every non-root lockfile entry's reachability and dependency flags
+/// (`dev`, `optional`, `devOptional`, `peer`) unchanged (`calc-dep-flags.js`, `node.js#L911`,
+/// `load-virtual.js#L69-L105`, `build-ideal-tree.js#L1678`).
+fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
+    sink: &mut S,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+) -> Result<(), IneligibleReason> {
+    let mut flags: BTreeMap<&'a str, LegacyDepFlags> = BTreeMap::new();
+    for loc in packages.keys() {
+        let loc_str = loc.as_ref();
+        flags.insert(
+            loc_str,
+            if loc_str.is_empty() {
+                LegacyDepFlags::all_false()
+            } else {
+                LegacyDepFlags::all_true()
+            },
+        );
+    }
+
+    // Root `workspace` edges point to top-level `node_modules/<ws-name>` links whose resolved
+    // target is a workspace (`node.js#L895`). They are never overwritten by other dep sections
+    // (`node.js#L948`).
+    let mut workspace_links: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if !entry.link {
+            continue;
+        }
+        let Some(ws_name) = loc_str.strip_prefix("node_modules/") else {
+            continue;
+        };
+        if ws_name.contains("/node_modules/") {
+            continue;
+        }
+        if entry
+            .resolved
+            .as_deref()
+            .is_some_and(|target| workspace_paths.contains(&normalize_relpath(target)))
+        {
+            workspace_links.insert(ws_name, loc_str);
+        }
+    }
+
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: Vec<&'a str> = vec![""];
+    while let Some(loc) = queue.pop() {
+        seen.insert(loc);
+        let Some(&node_flags) = flags.get(loc) else {
+            continue;
+        };
+
+        // Unset `extraneous` on ancestor resolve parents (`calc-dep-flags.js#L26-L30`).
+        if !node_flags.extraneous && !loc.is_empty() {
+            let mut cur = parent_resolve_dir(loc);
+            while !cur.is_empty() {
+                let Some(pf) = flags.get_mut(cur) else {
+                    break;
+                };
+                if !pf.extraneous {
+                    break;
+                }
+                pf.extraneous = false;
+                cur = parent_resolve_dir(cur);
+            }
+        }
+
+        let Some(entry) = packages.get(loc) else {
+            continue;
+        };
+
+        // Links propagate their flags to their target (`calc-dep-flags.js#L33-L65`).
+        if entry.link {
+            let Some(target_raw) = entry.resolved.as_deref() else {
+                continue;
+            };
+            let target_norm = normalize_relpath(target_raw);
+            let Some((target_key, _)) = packages.get_key_value(target_norm.as_str()) else {
+                continue;
+            };
+            let target_loc = target_key.as_ref();
+            let mut changed = false;
+            if let Some(tf) = flags.get_mut(target_loc) {
+                if tf.dev && !node_flags.dev {
+                    tf.dev = false;
+                    changed = true;
+                }
+                if tf.optional && !node_flags.optional {
+                    tf.optional = false;
+                    changed = true;
+                }
+                if tf.dev_optional && !node_flags.dev_optional {
+                    tf.dev_optional = false;
+                    changed = true;
+                }
+                if tf.peer && !node_flags.peer {
+                    tf.peer = false;
+                    changed = true;
+                }
+                if tf.extraneous && !node_flags.extraneous {
+                    tf.extraneous = false;
+                    changed = true;
+                }
+            }
+            if changed || !seen.contains(target_loc) {
+                queue.push(target_loc);
+            }
+            continue;
+        }
+
+        // Collect outgoing non-peer edges in Arborist's priority order (`node.js#L926-L951`):
+        // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (root & workspaces).
+        let is_top = loc.is_empty() || workspace_paths.contains(loc);
+        let mut edges_out: BTreeMap<&'a str, (bool, bool, &'a str)> = BTreeMap::new();
+        if loc.is_empty() {
+            for (&ws_name, &link_loc) in &workspace_links {
+                edges_out.insert(ws_name, (false, false, link_loc));
+            }
+        }
+        let mut insert_section =
+            |section: &'a BTreeMap<Cow<'a, str>, Cow<'a, str>>, edge_dev: bool, edge_opt: bool| {
+                for name in section.keys() {
+                    let dep_name = name.as_ref();
+                    if loc.is_empty() && workspace_links.contains_key(dep_name) {
+                        continue;
+                    }
+                    if let Some(target_loc) = resolve_raw_dep_location(packages, loc, dep_name) {
+                        edges_out.insert(dep_name, (edge_dev, edge_opt, target_loc));
+                    }
+                }
+            };
+        insert_section(&entry.dependencies, false, false);
+        insert_section(&entry.optional_dependencies, false, true);
+        if is_top {
+            insert_section(&entry.dev_dependencies, true, false);
+        }
+
+        for &(edge_dev, edge_opt, target_loc) in edges_out.values() {
+            let mut changed = false;
+            if let Some(tf) = flags.get_mut(target_loc) {
+                if tf.extraneous && !node_flags.extraneous {
+                    tf.extraneous = false;
+                    changed = true;
+                }
+                if tf.dev && !node_flags.dev && !edge_dev {
+                    tf.dev = false;
+                    changed = true;
+                }
+                if tf.optional && !node_flags.optional && !edge_opt {
+                    tf.optional = false;
+                    changed = true;
+                }
+                if tf.dev_optional
+                    && !node_flags.dev_optional
+                    && !node_flags.dev
+                    && !node_flags.optional
+                    && !edge_dev
+                    && !edge_opt
+                {
+                    tf.dev_optional = false;
+                    changed = true;
+                }
+                if tf.peer && !node_flags.peer {
+                    tf.peer = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                queue.push(target_loc);
+            }
+        }
+    }
+
+    // Clear `devOptional` when `dev` or `optional` also remained set (`calc-dep-flags.js#L115-L120`).
+    for &loc in &seen {
+        if loc.is_empty() {
+            continue;
+        }
+        if let Some(f) = flags.get_mut(loc)
+            && f.dev_optional
+            && (f.dev || f.optional)
+        {
+            f.dev_optional = false;
+        }
+    }
+
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if loc_str.is_empty() || entry.extraneous || entry.in_bundle {
+            continue;
+        }
+        let Some(&computed) = flags.get(loc_str) else {
+            continue;
+        };
+        if computed.extraneous {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
+                key: "legacy-peer-deps".to_owned(),
+                value: "true".to_owned(),
+                detail: format!("`legacy-peer-deps` prunes `{loc_str}` from this lockfile"),
+                path: Some(loc_str.to_owned()),
+            })?;
+        } else if computed.dev != entry.dev
+            || computed.optional != entry.optional
+            || computed.dev_optional != entry.dev_optional
+            || computed.peer != entry.peer
+        {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
+                key: "legacy-peer-deps".to_owned(),
+                value: "true".to_owned(),
+                detail: format!("`legacy-peer-deps` changes dependency flags on `{loc_str}`"),
+                path: Some(loc_str.to_owned()),
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry without
+/// dereferencing link entries, matching `calc-dep-flags.js` (`edge.to` points at the `Link`).
+fn resolve_raw_dep_location<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+) -> Option<&'a str> {
+    let mut cur = from_loc;
+    loop {
+        let candidate = if cur.is_empty() {
+            format!("node_modules/{dep_name}")
+        } else {
+            format!("{cur}/node_modules/{dep_name}")
+        };
+        if let Some((key, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
 }
 
 /// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry, following
