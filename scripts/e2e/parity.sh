@@ -17,7 +17,7 @@ readonly SCRIPT_DIR REPO_ROOT
 readonly FIXTURES_DIR="${SCRIPT_DIR}/fixtures"
 readonly MANIFEST="${SCRIPT_DIR}/tree-manifest.cjs"
 readonly COMPARE="${SCRIPT_DIR}/compare-trees.cjs"
-readonly ALL_FIXTURES="hoisted workspaces scripts nested linked"
+readonly ALL_FIXTURES="hoisted workspaces scripts nested linked missing-integrity"
 # Package added by the `add` steps to exercise the Extract Hook (`npm install <pkg>`).
 readonly ADD_SPEC="is-odd@3.0.1"
 

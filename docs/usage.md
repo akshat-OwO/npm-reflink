@@ -44,7 +44,7 @@ npm-reflink plan --all-reasons -- ci
 Not eligible for the Fast-Path Install (18 reasons):
   - unsupported config `engine-strict=true`: `engine-strict` requires semver engine enforcement against active Node/npm
   - override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm `EOVERRIDE`)
-  - missing integrity: 8 lockfile entries: node_modules/my-git-pkg, node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, node_modules/no-meta-d, and 3 more
+  - missing integrity: no integrity memo, and no cached packument: 7 lockfile entries: node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, node_modules/no-meta-d, node_modules/no-meta-e, and 2 more
   ...
 ```
 
@@ -55,7 +55,7 @@ Not eligible for the Fast-Path Install (18 reasons):
 - Add `--json` to get every reason with every lockfile path, as `{"status": ..., "reasons": [...]}`. The output is the same on every run.
 - Without `--all-reasons`, `plan` prints only the first eligibility reason, as JSON. It doesn't run the Script Policy checks.
 
-`plan` doesn't check the Package Store, npm's cache, or an existing `node_modules`. An install can still fall back for those reasons, for example `cache-miss` or `existing-tree`. A few checks also stop the list early, because the checks after them would have nothing to read: an unknown npm, or a missing or unreadable `package-lock.json` or `package.json`. The `package.json` sync, root `overrides`, and npm 12 manifest extension checks each report only their first mismatch.
+`plan` doesn't check whether packages are in the Package Store or npm's cache, or look at an existing `node_modules`. It does read the integrity memo and npm's cached packuments to find a SHA-512 for lockfile entries that lack one (see [Lockfile entries without a SHA-512](how-it-works.md#lockfile-entries-without-a-sha-512)). An install can still fall back for those reasons, for example `cache-miss` or `existing-tree`. A few checks also stop the list early, because the checks after them would have nothing to read: an unknown npm, or a missing or unreadable `package-lock.json` or `package.json`. The `package.json` sync, root `overrides`, and npm 12 manifest extension checks each report only their first mismatch.
 
 `plan` is hidden from `npm-reflink --help`.
 

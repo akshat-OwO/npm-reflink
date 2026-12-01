@@ -21,6 +21,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    integrity_lookup::{
+        FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
+        Sha1Digest, TarballRewrite,
+    },
     lockfile::{
         Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
         matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
@@ -336,6 +340,11 @@ struct ConfigLayer {
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     replace_registry_host: Option<ConfigValue<String>>,
+    /// This layer's own `before`: `Some(true)` for a cutoff, `Some(false)` for `null`.
+    before: Option<bool>,
+    /// This layer's own `min-release-age` (npm 11+): `Some(true)` for a non-zero window,
+    /// `Some(false)` for `0`. `null` sets nothing, as in npm.
+    min_release_age: Option<bool>,
     cache: Option<String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
@@ -924,6 +933,7 @@ impl Eligibility {
             lockfile,
             manifests,
             &mut FirstReason,
+            &mut NoLookup,
         ) {
             Ok(plan) => Self::Eligible(plan),
             Err(reason) => Self::Ineligible(reason),
@@ -1016,15 +1026,34 @@ pub struct PlannedNode {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlannedNodeKind {
     Package {
-        /// Canonical SHA-512 SRI digest validated via [`Integrity::parse`].
+        /// Canonical SHA-512 SRI digest of the Store Entry: the lockfile's, or one found locally
+        /// (see `derived`).
         integrity: String,
-        /// Registry tarball URL from `package-lock.json`.
-        resolved: String,
+        /// Registry tarball URL from `package-lock.json`, or `None` when the entry has none and
+        /// npm fetches `<name>@<version>` from the registry.
+        resolved: Option<String>,
+        /// Set when the lockfile has no SHA-512 and `integrity` came from the integrity memo or
+        /// npm's cache. npm keeps the lockfile's own value in the Hidden Lockfile and in
+        /// `npm_package_integrity`, so this records it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derived: Option<DerivedIntegrity>,
     },
     Link {
         /// Workspace directory path relative to the project root (POSIX path).
         link_target: String,
     },
+}
+
+/// A Store Entry integrity found locally for a lockfile entry without a SHA-512.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedIntegrity {
+    /// The lockfile's own `integrity`: `None` when it has none, otherwise its `sha1-` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    /// The tarball's `sha1-` digest when known. npm stores a tarball it verified by SHA-1 only
+    /// under that digest in `_cacache`, where the Cacache Bridge then looks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
 }
 
 /// Structured reason why an install is ineligible for Fast-Path materialization.
@@ -1142,8 +1171,10 @@ pub enum IneligibleReason {
         resolved: Option<String>,
         detail: String,
     },
+    /// No SHA-512 for an entry without `integrity`: `detail` says why no local source had one.
     MissingIntegrity {
         path: String,
+        detail: String,
     },
     UnsupportedIntegrity {
         path: String,
@@ -1296,8 +1327,8 @@ impl fmt::Display for IneligibleReason {
                 f,
                 "non-registry resolved `{resolved:?}` for `{path}`: {detail}"
             ),
-            Self::MissingIntegrity { path } => {
-                write!(f, "missing integrity for `{path}`")
+            Self::MissingIntegrity { path, detail } => {
+                write!(f, "missing integrity for `{path}`: {detail}")
             }
             Self::UnsupportedIntegrity {
                 path,
@@ -1333,7 +1364,7 @@ impl IneligibleReason {
             | Self::MissingLinkTarget { path, .. }
             | Self::IncompatiblePlatform { path, .. }
             | Self::NonRegistryResolved { path, .. }
-            | Self::MissingIntegrity { path }
+            | Self::MissingIntegrity { path, .. }
             | Self::UnsupportedIntegrity { path, .. }
             | Self::ScriptPolicy {
                 path: Some(path), ..
@@ -1359,7 +1390,7 @@ impl IneligibleReason {
                 "required package is incompatible with the platform".to_owned()
             }
             Self::NonRegistryResolved { detail, .. } => format!("non-registry resolved: {detail}"),
-            Self::MissingIntegrity { .. } => "missing integrity".to_owned(),
+            Self::MissingIntegrity { detail, .. } => format!("missing integrity: {detail}"),
             // The parse error quotes the value, which differs per entry.
             Self::UnsupportedIntegrity {
                 integrity, detail, ..
@@ -1534,6 +1565,54 @@ pub struct EvaluatedDir {
     pub lockfile_raw: Option<String>,
     pub manifests: Option<ProjectManifests<'static>>,
     pub argv: Vec<String>,
+    /// What the local integrity lookup did for entries without a SHA-512.
+    pub integrity_lookup: LookupStats,
+}
+
+/// Where an evaluation looks up SHA-512 digests for lockfile entries without one: the Package
+/// Store holding the integrity memo, and npm's `_cacache`. `None` picks the directory the
+/// Fast-Path Install uses by default (`$NPM_REFLINK_DIR` or `<home>/.npm-reflink`, and npm's
+/// `cache` config or `<home>/.npm`, plus `_cacache`) from the evaluation's own `env` and `home`,
+/// never the process environment. Without either, that source is skipped.
+#[derive(Debug, Clone, Default)]
+pub struct IntegrityDirs {
+    pub store_dir: Option<PathBuf>,
+    pub cacache_dir: Option<PathBuf>,
+}
+
+impl IntegrityDirs {
+    fn lookup(
+        &self,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        config: &NpmConfig,
+    ) -> LocalLookup {
+        let store_root = self
+            .store_dir
+            .clone()
+            .or_else(|| {
+                env.get(crate::store::STORE_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)));
+        let cacache_dir = self
+            .cacache_dir
+            .clone()
+            .or_else(|| {
+                config
+                    .cache_dir(cwd, home)
+                    .map(|root| root.join(crate::cacache::CACACHE_DIR_NAME))
+            })
+            .or_else(|| {
+                home.map(|h| {
+                    h.join(crate::cacache::DEFAULT_NPM_CACHE_DIR_NAME)
+                        .join(crate::cacache::CACACHE_DIR_NAME)
+                })
+            });
+        LocalLookup::new(store_root.as_deref(), cacache_dir)
+    }
 }
 
 /// Evaluates Fast-Path Install eligibility for a project directory on disk.
@@ -1567,6 +1646,33 @@ pub fn evaluate_dir_with_context(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
 ) -> EvaluatedDir {
+    evaluate_dir_with_integrity_dirs(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        &IntegrityDirs::default(),
+    )
+}
+
+/// [`evaluate_dir_with_context`], looking up SHA-512 digests for entries without one in `dirs`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the integrity lookup directories"
+)]
+pub fn evaluate_dir_with_integrity_dirs(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
+) -> EvaluatedDir {
     evaluate_dir_in(
         cwd,
         explicit_command,
@@ -1575,6 +1681,7 @@ pub fn evaluate_dir_with_context(
         env,
         home,
         runtime,
+        dirs,
         &mut FirstReason,
     )
 }
@@ -1608,12 +1715,17 @@ pub fn evaluate_dir_all_reasons(
         env,
         home,
         runtime,
+        &IntegrityDirs::default(),
     );
     (all.reasons, evaluated)
 }
 
 /// [`evaluate_dir_all_reasons`], also returning the entries with install scripts that a reason
 /// kept out of the plan.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the integrity lookup directories"
+)]
 pub(crate) fn evaluate_dir_collect(
     cwd: &Path,
     explicit_command: Option<&str>,
@@ -1622,6 +1734,7 @@ pub(crate) fn evaluate_dir_collect(
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
 ) -> (AllReasons, EvaluatedDir) {
     let mut all = AllReasons::default();
     let evaluated = evaluate_dir_in(
@@ -1632,6 +1745,7 @@ pub(crate) fn evaluate_dir_collect(
         env,
         home,
         runtime,
+        dirs,
         &mut all,
     );
     if let Eligibility::Ineligible(stop) = &evaluated.decision {
@@ -1653,6 +1767,7 @@ fn evaluate_dir_in<S: ReasonSink>(
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
     sink: &mut S,
 ) -> EvaluatedDir {
     let ineligible = |reason: IneligibleReason| EvaluatedDir {
@@ -1661,6 +1776,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         lockfile_raw: None,
         manifests: None,
         argv: Vec::new(),
+        integrity_lookup: LookupStats::default(),
     };
 
     let (command, argv) = match explicit_command {
@@ -1744,6 +1860,7 @@ fn evaluate_dir_in<S: ReasonSink>(
     }
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut lookup = dirs.lookup(cwd, env, home, &config);
     let decision = match evaluate_inner(
         &command,
         &argv_refs,
@@ -1752,6 +1869,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         &lockfile,
         &manifests,
         sink,
+        &mut lookup,
     ) {
         Ok(plan) => Eligibility::Eligible(plan),
         Err(reason) => Eligibility::Ineligible(reason),
@@ -1762,6 +1880,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         lockfile_raw: Some(lock_raw),
         manifests: Some(manifests),
         argv,
+        integrity_lookup: lookup.stats,
     }
 }
 
@@ -1961,7 +2080,7 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the evaluation inputs plus the reason sink"
+    reason = "the parsed project inputs plus the reason sink and the integrity lookup"
 )]
 fn evaluate_inner<S: ReasonSink>(
     command: &str,
@@ -1971,6 +2090,7 @@ fn evaluate_inner<S: ReasonSink>(
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
     sink: &mut S,
+    lookup: &mut dyn IntegrityLookup,
 ) -> Result<Plan, IneligibleReason> {
     // 1. Eligible command check (`lib/utils/cmd-list.js#L81-L146`). When collecting every reason,
     //    keep checking the project as if the command were `ci`.
@@ -2212,7 +2332,10 @@ fn evaluate_inner<S: ReasonSink>(
         let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
 
         // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
-        let resolved = match entry.resolved.as_deref() {
+        // Without `resolved`, npm extracts `<name>@<version>` from the registry for the package's
+        // scope (`workspaces/arborist/lib/arborist/reify.js` `#extractOrLink`) and leaves the
+        // lockfile and the Hidden Lockfile without it.
+        let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
             Some(resolved) => {
                 match validate_registry_resolved(
                     loc_str,
@@ -2221,44 +2344,100 @@ fn evaluate_inner<S: ReasonSink>(
                     &effective,
                     graph.incoming_specs.get(loc_str),
                 ) {
-                    Ok(()) => Some(resolved),
+                    Ok(()) => Ok(Some(resolved)),
                     Err(reason) => {
                         sink.report(reason)?;
+                        Err(())
+                    }
+                }
+            }
+            None => match validate_registry_fetch_without_resolved(
+                loc_str,
+                entry.version.as_deref(),
+                &effective,
+                graph.incoming_specs.get(loc_str),
+            ) {
+                Ok(()) => Ok(None),
+                Err(reason) => {
+                    sink.report(reason)?;
+                    Err(())
+                }
+            },
+        };
+
+        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`). An
+        // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
+        // entry is otherwise a registry package (`crate::integrity_lookup`).
+        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
+        let derived = |lockfile: Option<&str>, found: FoundIntegrity| {
+            (
+                found.sha512,
+                Some(DerivedIntegrity {
+                    lockfile: lockfile.map(str::to_owned),
+                    sha1: found.sha1.map(Sha1Digest::to_sri),
+                }),
+            )
+        };
+        let parsed_integrity = match lock_integrity {
+            Some(raw_integrity) => match Integrity::parse(raw_integrity) {
+                Ok(parsed) => Some((parsed, None)),
+                Err(err) => match (Sha1Digest::parse_sri_only(raw_integrity), resolved) {
+                    (Some(sha1), Ok(resolved)) => {
+                        match lookup.lookup(&IntegrityRequest {
+                            path: loc_str,
+                            version: entry.version.as_deref(),
+                            tarball_url: resolved.map(|url| tarball_fetch_url(url, &effective)),
+                            sha1: Some(sha1),
+                            packument_url: packument_url(pkg_name, &effective),
+                            rewrite: tarball_rewrite(&effective),
+                        }) {
+                            Ok(found) => Some(derived(Some(raw_integrity), found)),
+                            Err(detail) => {
+                                sink.report(IneligibleReason::UnsupportedIntegrity {
+                                    path: loc_str.to_owned(),
+                                    integrity: raw_integrity.to_owned(),
+                                    detail: format!("only `sha1`: {detail}"),
+                                })?;
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        sink.report(IneligibleReason::UnsupportedIntegrity {
+                            path: loc_str.to_owned(),
+                            integrity: raw_integrity.to_owned(),
+                            detail: err.to_string(),
+                        })?;
+                        None
+                    }
+                },
+            },
+            None => {
+                let found = match resolved {
+                    Ok(resolved) => lookup.lookup(&IntegrityRequest {
+                        path: loc_str,
+                        version: entry.version.as_deref(),
+                        tarball_url: resolved.map(|url| tarball_fetch_url(url, &effective)),
+                        sha1: None,
+                        packument_url: packument_url(pkg_name, &effective),
+                        rewrite: tarball_rewrite(&effective),
+                    }),
+                    Err(()) => Err("not looked up for a non-registry entry".to_owned()),
+                };
+                match found {
+                    Ok(found) => Some(derived(None, found)),
+                    Err(detail) => {
+                        sink.report(IneligibleReason::MissingIntegrity {
+                            path: loc_str.to_owned(),
+                            detail,
+                        })?;
                         None
                     }
                 }
             }
-            None => {
-                sink.report(IneligibleReason::NonRegistryResolved {
-                    path: loc_str.to_owned(),
-                    resolved: None,
-                    detail: "missing `resolved` URL".to_owned(),
-                })?;
-                None
-            }
         };
-
-        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`).
-        let parsed_integrity = match entry.integrity.as_deref().filter(|s| !s.is_empty()) {
-            Some(raw_integrity) => match Integrity::parse(raw_integrity) {
-                Ok(parsed) => Some(parsed),
-                Err(err) => {
-                    sink.report(IneligibleReason::UnsupportedIntegrity {
-                        path: loc_str.to_owned(),
-                        integrity: raw_integrity.to_owned(),
-                        detail: err.to_string(),
-                    })?;
-                    None
-                }
-            },
-            None => {
-                sink.report(IneligibleReason::MissingIntegrity {
-                    path: loc_str.to_owned(),
-                })?;
-                None
-            }
-        };
-        let (false, Some(resolved), Some(parsed_integrity)) = (blocked, resolved, parsed_integrity)
+        let (false, Ok(resolved), Some((parsed_integrity, derived))) =
+            (blocked, resolved, parsed_integrity)
         else {
             // Only a collecting sink gets here: let the Script Policy still check the entry.
             if entry.has_install_script {
@@ -2294,7 +2473,8 @@ fn evaluate_inner<S: ReasonSink>(
             version: entry.version.as_deref().map(str::to_owned),
             kind: PlannedNodeKind::Package {
                 integrity: parsed_integrity.to_sri(),
-                resolved: resolved.to_owned(),
+                resolved: resolved.map(str::to_owned),
+                derived,
             },
             mutable: entry.has_install_script,
             optional: entry.optional,
@@ -2683,6 +2863,8 @@ struct EffectiveConfig {
     registry: String,
     scoped_registries: BTreeMap<String, String>,
     replace_registry_host: String,
+    release_age_filter: bool,
+    npm_major: Option<u32>,
 }
 
 #[cfg(test)]
@@ -3070,6 +3252,8 @@ fn flatten_config_in<S: ReasonSink>(
         |l| l.replace_registry_host.as_ref(),
         "npmjs".to_owned(),
     )?;
+    let release_age_filter =
+        resolve_release_age_filter(layers.iter().map(|(_, layer)| *layer), config.npm_major);
 
     Ok(EffectiveConfig {
         omit,
@@ -3087,6 +3271,8 @@ fn flatten_config_in<S: ReasonSink>(
         registry,
         scoped_registries,
         replace_registry_host,
+        release_age_filter,
+        npm_major: config.npm_major,
     })
 }
 
@@ -3760,6 +3946,21 @@ fn apply_config_entry(
         "replace-registry-host" => {
             layer.replace_registry_host = Some(parse_replace_registry_host_value(&value, env));
         }
+        // Both make pacote pick versions from the full packument by publish date, which decides
+        // whether npm accepts `<name>@<version>` for an entry without `resolved`. A value npm
+        // might reject counts as a cutoff, which only sends the install to npm.
+        "before" => layer.before = Some(!is_null_value(&value, env)),
+        "min-release-age" => {
+            layer.min_release_age = if is_null_value(&value, env) {
+                None
+            } else {
+                Some(
+                    parse_non_empty_string(&value, env)
+                        .and_then(|age| age.parse::<f64>().ok())
+                        .is_none_or(|age| age != 0.0),
+                )
+            };
+        }
         "cache" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
                 layer.cache = Some(p);
@@ -3883,6 +4084,35 @@ fn parse_nullable_string_value(
             reason: "expected a string or `null`".to_owned(),
         },
     }
+}
+
+/// Whether npm reads `val` as `null` for a key whose types include `null` (`nopt` maps the string
+/// `null` to `null`).
+fn is_null_value(val: &IniValue, env: &BTreeMap<String, String>) -> bool {
+    match val {
+        IniValue::Null => true,
+        _ => parse_non_empty_string(val, env).as_deref() == Some("null"),
+    }
+}
+
+/// Whether npm ends up with a `before` cutoff, mirroring `Config#flat` (`@npmcli/config`
+/// `lib/index.js`), which flattens each source from the lowest priority to the highest, and the
+/// `before` and `min-release-age` flatteners (`lib/definitions/definitions.js`, identical in npm
+/// 11 and 12). Within a source an own `before` decides, whatever the key order, and
+/// `min-release-age` is skipped; otherwise a non-null `min-release-age` sets a cutoff, or clears
+/// it when `0`. npm 10 has no `min-release-age`, so only `before` counts there.
+fn resolve_release_age_filter<'l>(
+    layers: impl IntoIterator<Item = &'l ConfigLayer>,
+    npm_major: Option<u32>,
+) -> bool {
+    let defines_min_release_age = npm_major.is_none_or(|major| major >= 11);
+    layers.into_iter().fold(false, |cutoff, layer| {
+        match (layer.before, layer.min_release_age) {
+            (Some(before), _) => before,
+            (None, Some(age)) if defines_min_release_age => age,
+            _ => cutoff,
+        }
+    })
 }
 
 fn parse_non_empty_string(val: &IniValue, env: &BTreeMap<String, String>) -> Option<String> {
@@ -4651,18 +4881,7 @@ fn validate_registry_resolved(
     effective: &EffectiveConfig,
     incoming_specs: Option<&Vec<&str>>,
 ) -> Result<(), IneligibleReason> {
-    // Reject non-registry dependency specifiers (git, file, remote URL) on incoming edges.
-    if let Some(specs) = incoming_specs {
-        for &spec in specs {
-            if is_non_registry_spec(spec) {
-                return Err(IneligibleReason::NonRegistryResolved {
-                    path: loc.to_owned(),
-                    resolved: Some(resolved.to_owned()),
-                    detail: format!("incoming dependency spec `{spec}` is not a registry spec"),
-                });
-            }
-        }
-    }
+    check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
 
     // Must be an `http://` or `https://` URL (rejects `git+...`, `git://`, `file:...`, etc.).
     let Some(resolved_url) = ParsedHttpUrl::parse(resolved) else {
@@ -4683,16 +4902,7 @@ fn validate_registry_resolved(
     }
 
     // Determine configured registry for this package's scope (mirroring `pickRegistry`).
-    let configured_registry = pkg_name
-        .split_once('/')
-        .filter(|(scope, _)| scope.starts_with('@'))
-        .and_then(|(scope, _)| {
-            effective
-                .scoped_registries
-                .get(&scope.to_ascii_lowercase())
-                .map(String::as_str)
-        })
-        .unwrap_or(effective.registry.as_str());
+    let configured_registry = configured_registry(pkg_name, effective);
 
     // Mirror `workspaces/arborist/lib/arborist/reify.js#L971-L1039` (`#isRegistryResolvedTarball`
     // and `#registryResolved`): apply `replace-registry-host` against the unscoped `registry`
@@ -4749,6 +4959,269 @@ fn validate_registry_resolved(
     }
 
     Ok(())
+}
+
+/// Rejects non-registry dependency specifiers (git, file, remote URL) on incoming edges.
+fn check_incoming_registry_specs(
+    loc: &str,
+    resolved: Option<&str>,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    for &spec in incoming_specs.into_iter().flatten() {
+        if is_non_registry_spec(spec) {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: resolved.map(str::to_owned),
+                detail: format!("incoming dependency spec `{spec}` is not a registry spec"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates an entry without `resolved`, which npm extracts as `<name>@<version>` from the
+/// registry for the package's scope (`workspaces/arborist/lib/arborist/reify.js`
+/// `#extractOrLink`). That needs a version and registry specs on every incoming edge. With
+/// `before` or `min-release-age` set, pacote picks the version from the full packument by publish
+/// date and can reject it, which only npm can decide.
+fn validate_registry_fetch_without_resolved(
+    loc: &str,
+    version: Option<&str>,
+    effective: &EffectiveConfig,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    let missing = |detail: &str| IneligibleReason::NonRegistryResolved {
+        path: loc.to_owned(),
+        resolved: None,
+        detail: format!("missing `resolved` URL {detail}"),
+    };
+    if version.is_none_or(str::is_empty) {
+        return Err(missing("and `version`"));
+    }
+    if effective.release_age_filter {
+        return Err(missing("with `before` or `min-release-age` set"));
+    }
+    check_incoming_registry_specs(loc, None, incoming_specs)
+}
+
+/// Registry for `pkg_name`'s scope, mirroring `npm-registry-fetch` `pickRegistry`.
+fn configured_registry<'e>(pkg_name: &str, effective: &'e EffectiveConfig) -> &'e str {
+    pkg_name
+        .split_once('/')
+        .filter(|(scope, _)| scope.starts_with('@'))
+        .and_then(|(scope, _)| {
+            effective
+                .scoped_registries
+                .get(&scope.to_ascii_lowercase())
+                .map(String::as_str)
+        })
+        .unwrap_or(effective.registry.as_str())
+}
+
+/// The packument URL npm requests for `pkg_name`, as `make-fetch-happen` keys it in `_cacache`.
+///
+/// pacote requests `${removeTrailingSlashes(registry)}/${spec.escapedName}` (`lib/registry.js`),
+/// where a scoped name's `/` becomes `%2f` (`npm-package-arg`), and `make-fetch-happen` keys it by
+/// the WHATWG-normalized URL without credentials or fragment (`lib/cache/key.js`). Registries this
+/// cannot normalize the same way get `Err`, so their entries fall back.
+fn packument_url(pkg_name: &str, effective: &EffectiveConfig) -> Result<String, &'static str> {
+    const UNSUPPORTED: &str = "the registry URL is not a plain HTTP(S) URL";
+    let registry = configured_registry(pkg_name, effective);
+    if registry.contains(['?', '#', '\\']) {
+        return Err(UNSUPPORTED);
+    }
+    let mut parsed = ParsedHttpUrl::parse(registry).ok_or(UNSUPPORTED)?;
+    let escaped = pkg_name.replacen('/', "%2f", 1);
+    if escaped.contains('/') {
+        return Err(UNSUPPORTED);
+    }
+    parsed.path = format!("{}/{escaped}", parsed.path.trim_end_matches('/'));
+    request_cache_url(&parsed).ok_or(UNSUPPORTED)
+}
+
+/// The registry settings pacote applies to a packument's `dist.tarball`.
+fn tarball_rewrite(effective: &EffectiveConfig) -> TarballRewrite<'_> {
+    TarballRewrite {
+        registry: &effective.registry,
+        replace_registry_host: &effective.replace_registry_host,
+    }
+}
+
+/// Explains why npm's fetch URL for a lockfile `resolved` URL cannot be determined here.
+const FETCH_URL_UNKNOWN: &str = "npm's fetch URL for its `resolved` URL cannot be determined";
+
+/// The URL npm fetches for a lockfile entry's `resolved` tarball, as `make-fetch-happen` keys it in
+/// `_cacache`, or why it cannot be determined.
+///
+/// `replace-registry-host` rewrites `resolved` twice. Arborist's `#registryResolved` builds the
+/// extract spec (`reify.js`; npm 11 and 12 share one version, npm 10 has a simpler one), and
+/// pacote's `RemoteFetcher` constructor rewrites that URL again (`lib/remote.js`, the same in npm
+/// 10, 11, and 12). The lockfile keeps the original URL; only the fetch uses the rewritten one.
+fn tarball_fetch_url(resolved: &str, effective: &EffectiveConfig) -> Result<String, &'static str> {
+    npm_tarball_fetch_url(
+        resolved,
+        &effective.registry,
+        &effective.replace_registry_host,
+        effective.npm_major,
+    )
+    .ok_or(FETCH_URL_UNKNOWN)
+}
+
+fn npm_tarball_fetch_url(
+    resolved: &str,
+    registry: &str,
+    replace_registry_host: &str,
+    npm_major: Option<u32>,
+) -> Option<String> {
+    if resolved.contains(['?', '#']) || registry.contains(['?', '#']) {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(resolved)?;
+    let rewritten = if npm_major == Some(10) {
+        arborist_registry_resolved_npm10(&parsed, registry, replace_registry_host)
+    } else {
+        apply_replace_registry_host(&parsed, registry, replace_registry_host)
+    }?;
+    request_cache_url(&pacote_remote_fetch_url(
+        &rewritten,
+        registry,
+        replace_registry_host,
+    )?)
+}
+
+/// The URL npm fetches for a packument's `dist.tarball`, as `make-fetch-happen` keys it.
+///
+/// For an entry without `resolved`, pacote's `RegistryFetcher` hands `dist.tarball` to a
+/// `RemoteFetcher` (`lib/registry.js`), which applies its `replace-registry-host` rewrite.
+pub(crate) fn dist_tarball_fetch_url(
+    dist_tarball: &str,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<String> {
+    if dist_tarball.contains(['?', '#']) || registry.contains(['?', '#']) {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(dist_tarball)?;
+    request_cache_url(&pacote_remote_fetch_url(
+        &parsed,
+        registry,
+        replace_registry_host,
+    )?)
+}
+
+/// npm 10's `#registryResolved` (`@npmcli/arborist` 8 `lib/arborist/reify.js`): when
+/// `replace-registry-host` is `always` or equals the URL's hostname, the URL becomes the
+/// configured registry without trailing slashes followed by the original pathname.
+fn arborist_registry_resolved_npm10(
+    resolved_url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    let rrh = normalized_replace_registry_host(replace_registry_host);
+    if rrh != "always" && rrh != resolved_url.host {
+        return Some(resolved_url.clone());
+    }
+    let reg = ParsedHttpUrl::parse(registry)?;
+    Some(ParsedHttpUrl {
+        path: normalize_url_path(&format!(
+            "{}{}",
+            reg.path.trim_end_matches('/'),
+            resolved_url.path
+        )),
+        ..reg
+    })
+}
+
+/// pacote's `RemoteFetcher` rewrite (`lib/remote.js`, the same in npm 10, 11, and 12): when
+/// `replace-registry-host` is `always` or equals the URL's host (with a non-default port), the
+/// fetch goes to `new URL(pathname, registry)`, the registry's origin with the original pathname.
+fn pacote_remote_fetch_url(
+    url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    let rrh = normalized_replace_registry_host(replace_registry_host);
+    let default_port = if url.scheme == "https" { 443 } else { 80 };
+    let host = if url.port == default_port {
+        url.host.clone()
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    if rrh == "never" || (rrh != "always" && rrh != host) {
+        return Some(url.clone());
+    }
+    // `new URL('//host/x', registry)` is scheme-relative: the pathname would supply the host.
+    if url.path.starts_with("//") || url.path.starts_with("/\\") {
+        return None;
+    }
+    let reg = ParsedHttpUrl::parse(registry)?;
+    Some(ParsedHttpUrl {
+        path: url.path.clone(),
+        ..reg
+    })
+}
+
+/// `replace-registry-host` as arborist and pacote read it: unset or `npmjs` means
+/// `registry.npmjs.org`.
+fn normalized_replace_registry_host(value: &str) -> &str {
+    if value.is_empty() || value == "npmjs" {
+        "registry.npmjs.org"
+    } else {
+        value
+    }
+}
+
+/// Renders `url` the way `make-fetch-happen` keys a request: the WHATWG `href` without
+/// credentials or fragment (`lib/cache/key.js`). `None` when Node could render it differently
+/// from this simple form (an IPv6 or non-canonical IPv4 host, or a path character WHATWG
+/// percent-encodes), so a lookup misses instead of reading another URL's entry.
+fn request_cache_url(url: &ParsedHttpUrl) -> Option<String> {
+    let host_ok = !url.host.is_empty()
+        && url
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    let path_ok = url.path.starts_with('/')
+        && url
+            .path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b));
+    if !host_ok || !path_ok || !is_canonical_or_named_host(&url.host) {
+        return None;
+    }
+    let default_port = if url.scheme == "https" { 443 } else { 80 };
+    let port = if url.port == default_port {
+        String::new()
+    } else {
+        format!(":{}", url.port)
+    };
+    Some(format!("{}://{}{port}{}", url.scheme, url.host, url.path))
+}
+
+/// WHATWG parses a host whose last label is numeric as IPv4 and re-serializes it (`127.1` becomes
+/// `127.0.0.1`). Such a host is accepted only when it is already a canonical dotted quad.
+fn is_canonical_or_named_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels
+        .iter()
+        .rev()
+        .find(|l| !l.is_empty())
+        .copied()
+        .unwrap_or_default();
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last.starts_with("0x")
+            || last.starts_with("0X"));
+    if !numeric {
+        return true;
+    }
+    labels.len() == 4
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.bytes().all(|b| b.is_ascii_digit())
+                && (l.len() == 1 || !l.starts_with('0'))
+                && l.parse::<u8>().is_ok()
+        })
 }
 
 /// Returns `true` if a `package.json` dependency specifier is clearly non-registry (`git`,
@@ -4944,11 +5417,7 @@ fn apply_replace_registry_host(
     // cleanly here (e.g. an IDNA host or invalid URL), treat the rewrite as indeterminate.
     let reg = ParsedHttpUrl::parse(registry)?;
 
-    let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
-        "registry.npmjs.org"
-    } else {
-        replace_registry_host
-    };
+    let rrh = normalized_replace_registry_host(replace_registry_host);
     if rrh == "never" {
         return Some(resolved_url.clone());
     }
@@ -5081,6 +5550,181 @@ mod tests {
 
     fn test_platform() -> Platform {
         Platform::new("darwin", "arm64", None::<String>)
+    }
+
+    /// Expected keys come from npm 10.9.9, 11.21.3, and 12.2.3's own `#registryResolved`, pacote
+    /// `RemoteFetcher`, and `make-fetch-happen` cache key code run on the same inputs.
+    #[test]
+    fn tarball_fetch_urls_follow_replace_registry_host_like_npm() {
+        const NPMJS: &str = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz";
+        let fetch = |resolved: &str, registry: &str, rrh: &str, major: u32| {
+            npm_tarball_fetch_url(resolved, registry, rrh, Some(major))
+        };
+        for major in [10, 11, 12] {
+            // The default `npmjs` sends a public pin to the configured registry.
+            assert_eq!(
+                fetch(NPMJS, "https://registry.npmjs.org/", "npmjs", major).as_deref(),
+                Some(NPMJS)
+            );
+            assert_eq!(
+                fetch(NPMJS, "https://mirror.example.com/", "npmjs", major).as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(NPMJS, "https://mirror.example.com/", "never", major).as_deref(),
+                Some(NPMJS)
+            );
+            // Another host's pin is rewritten only by `always` or a selector naming its host.
+            let other = "http://old.example.com:8080/pkg/-/pkg-1.0.0.tgz";
+            assert_eq!(
+                fetch(other, "https://mirror.example.com/", "npmjs", major).as_deref(),
+                Some(other)
+            );
+            assert_eq!(
+                fetch(other, "https://mirror.example.com/", "always", major).as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    other,
+                    "https://mirror.example.com/",
+                    "old.example.com",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            // A registry path is prepended; credentials never reach the cache key.
+            assert_eq!(
+                fetch(
+                    "https://user:pw@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/npm/",
+                    "npmjs",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com/npm/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    "http://127.0.0.1:5000/swap-pkg/-/swap-pkg-1.0.0.tgz",
+                    "http://127.0.0.1:6000/",
+                    "127.0.0.1",
+                    major
+                )
+                .as_deref(),
+                Some("http://127.0.0.1:6000/swap-pkg/-/swap-pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    NPMJS,
+                    "https://mirror.example.com:8443/npm",
+                    "always",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com:8443/npm/pkg/-/pkg-1.0.0.tgz")
+            );
+            // Anything this parser cannot render exactly as Node does is unknown.
+            assert_eq!(
+                fetch(
+                    &format!("{NPMJS}?x=1"),
+                    "https://registry.npmjs.org/",
+                    "npmjs",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://127.1/pkg/-/pkg-1.0.0.tgz",
+                    "https://127.1/",
+                    "never",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org/pkg/-/pkg 1.tgz",
+                    "https://registry.npmjs.org/",
+                    "npmjs",
+                    major
+                ),
+                None
+            );
+            // pacote's `new URL(pathname, registry)` reads a pathname starting with `//` as
+            // scheme-relative, so npm fetches `https://evil.example:8443/...`: unknown here.
+            assert_eq!(
+                fetch(
+                    "https://old.example.com/a/../..//evil.example:8443/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/",
+                    "always",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org/a/..//evil.example/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.npmjs.org/",
+                    "always",
+                    major
+                ),
+                None
+            );
+            // Only Arborist rewrites this one (pacote's selector no longer matches the host), and
+            // Arborist keeps the registry's authority.
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org//evil.example/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/",
+                    "npmjs",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com//evil.example/pkg/-/pkg-1.0.0.tgz")
+            );
+        }
+        // npm 10 always prepends the registry path; npm 11 and 12 skip it when the path already
+        // starts with it.
+        let prefixed = "https://registry.npmjs.org/npm/-/npm-1.0.0.tgz";
+        assert_eq!(
+            fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 10).as_deref(),
+            Some("https://mirror.example.com/npm/npm/-/npm-1.0.0.tgz")
+        );
+        assert_eq!(
+            fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 11).as_deref(),
+            Some("https://mirror.example.com/npm/-/npm-1.0.0.tgz")
+        );
+        // npm 11 and 12 accept a URL selector; npm 10 compares it to the hostname and never matches.
+        let selector = "https://registry.npmjs.org/";
+        assert_eq!(
+            fetch(NPMJS, "https://mirror.example.com/", selector, 10).as_deref(),
+            Some(NPMJS)
+        );
+        assert_eq!(
+            fetch(NPMJS, "https://mirror.example.com/", selector, 12).as_deref(),
+            Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+        );
+    }
+
+    #[test]
+    fn release_age_cutoff_ignores_min_release_age_on_npm_10() {
+        let layer = |before, min_release_age| ConfigLayer {
+            before,
+            min_release_age,
+            ..ConfigLayer::default()
+        };
+        let window = [layer(None, Some(true))];
+        assert!(!resolve_release_age_filter(&window, Some(10)));
+        assert!(resolve_release_age_filter(&window, Some(11)));
+        assert!(resolve_release_age_filter(&window, Some(12)));
+        assert!(resolve_release_age_filter(&window, None));
+        // npm 10 still reads `before`, and `min-release-age=0` cannot clear it there.
+        let layers = [layer(Some(true), None), layer(None, Some(false))];
+        assert!(resolve_release_age_filter(&layers, Some(10)));
+        assert!(!resolve_release_age_filter(&layers, Some(11)));
     }
 
     #[test]

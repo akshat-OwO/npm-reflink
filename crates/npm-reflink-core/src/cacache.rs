@@ -8,7 +8,8 @@
 //! publishing through [`Store::ingest_with`].
 
 use std::{
-    collections::BTreeSet,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -17,7 +18,8 @@ use std::{
 
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
-use sha2::{Digest as _, Sha512};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256, Sha512};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 
@@ -241,6 +243,170 @@ pub fn content_path(cacache_dir: &Path, integrity: &Integrity) -> PathBuf {
         .join(&hex[4..])
 }
 
+/// Computes the `_cacache` content blob path for a SHA-1 digest, where npm stores a tarball it
+/// fetched for a lockfile entry whose only integrity is `sha1-`:
+/// `<cacache_dir>/content-v2/sha1/<hex[0..2]>/<hex[2..4]>/<hex[4..]>`.
+pub fn sha1_content_path(cacache_dir: &Path, sha1: &[u8; 20]) -> PathBuf {
+    let hex = hex_lower(sha1);
+    cacache_dir
+        .join(CONTENT_VERSION_DIR)
+        .join("sha1")
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(&hex[4..])
+}
+
+/// Index directory version inside `_cacache` (`cacache/lib/entry-index.js` `indexV`).
+pub const INDEX_VERSION_DIR: &str = "index-v5";
+
+/// Prefix `make-fetch-happen` puts before a request URL to form its `_cacache` key
+/// (`make-fetch-happen/lib/cache/key.js`).
+pub const REQUEST_CACHE_KEY_PREFIX: &str = "make-fetch-happen:request-cache:";
+
+/// Computes the index bucket path holding the entries for `key`:
+/// `<cacache_dir>/index-v5/<sha256(key)[0..2]>/<[2..4]>/<[4..]>`, mirroring
+/// `cacache/lib/entry-index.js` (`bucketPath`, `hashKey`, `hashToSegments`). The path follows
+/// from the key alone, so a lookup opens one file and never lists the index.
+pub fn index_bucket_path(cacache_dir: &Path, key: &str) -> PathBuf {
+    let hex = hex_lower(&Sha256::digest(key.as_bytes()));
+    cacache_dir
+        .join(INDEX_VERSION_DIR)
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(&hex[4..])
+}
+
+/// One `_cacache` index entry: the content integrity stored under a key, or `None` for the
+/// deletion marker `cacache.index.insert(..., null)` writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub integrity: Option<String>,
+    pub time: u64,
+}
+
+/// Reads the newest index entry for `key`, as `cacache.index.find` does: the bucket's last valid
+/// line whose key matches wins. Lines whose SHA-1 prefix does not match their JSON are skipped,
+/// as cacache skips them. Returns `Ok(None)` when the bucket or a matching entry is missing.
+pub fn read_index_entry(cacache_dir: &Path, key: &str) -> io::Result<Option<IndexEntry>> {
+    #[derive(serde::Deserialize)]
+    struct RawEntry<'a> {
+        #[serde(borrow)]
+        key: Cow<'a, str>,
+        integrity: Option<String>,
+        #[serde(default)]
+        time: u64,
+    }
+
+    let mut newest = None;
+    for_each_index_line(cacache_dir, key, |json| {
+        if let Ok(raw) = serde_json::from_str::<RawEntry<'_>>(json)
+            && raw.key == key
+        {
+            newest = Some(IndexEntry {
+                integrity: raw.integrity,
+                time: raw.time,
+            });
+        }
+    })?;
+    Ok(newest)
+}
+
+/// One `make-fetch-happen` request-cache record: the content integrity and the HTTP metadata
+/// (`metadata.reqHeaders`, `metadata.resHeaders`, `metadata.options`, `metadata.status`) npm
+/// matches a new request against (`make-fetch-happen/lib/cache/entry.js`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestCacheEntry {
+    pub integrity: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
+/// Reads every valid index record for `make-fetch-happen:request-cache:<url>`, oldest first, the
+/// order cacache appends them in. Lines whose SHA-1 prefix does not match their JSON are skipped,
+/// as cacache skips them. Returns an empty list when the bucket is missing.
+pub fn read_request_cache_entries(
+    cacache_dir: &Path,
+    url: &str,
+) -> io::Result<Vec<RequestCacheEntry>> {
+    #[derive(serde::Deserialize)]
+    struct RawEntry<'a> {
+        #[serde(borrow)]
+        key: Cow<'a, str>,
+        integrity: Option<String>,
+        #[serde(default)]
+        metadata: serde_json::Value,
+    }
+
+    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{url}");
+    let mut entries = Vec::new();
+    for_each_index_line(cacache_dir, &key, |json| {
+        if let Ok(raw) = serde_json::from_str::<RawEntry<'_>>(json)
+            && raw.key == key
+        {
+            entries.push(RequestCacheEntry {
+                integrity: raw.integrity,
+                metadata: raw.metadata,
+            });
+        }
+    })?;
+    Ok(entries)
+}
+
+/// Calls `found` with the JSON of each line of `key`'s index bucket, in file order, whose SHA-1
+/// prefix matches it.
+fn for_each_index_line(
+    cacache_dir: &Path,
+    key: &str,
+    mut found: impl FnMut(&str),
+) -> io::Result<()> {
+    let bucket = match fs::read_to_string(index_bucket_path(cacache_dir, key)) {
+        Ok(bucket) => bucket,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for line in bucket.split('\n') {
+        let Some((hash, json)) = line.split_once('\t') else {
+            continue;
+        };
+        if hex_lower(&Sha1::digest(json.as_bytes())) == hash {
+            found(json);
+        }
+    }
+    Ok(())
+}
+
+/// Reads a `_cacache` blob addressed by a SHA-512 [`Integrity`] and verifies its digest, as
+/// `cacache.get` does. Returns `Ok(None)` when the blob is missing or does not match.
+pub fn read_verified_content(
+    cacache_dir: &Path,
+    integrity: &Integrity,
+) -> io::Result<Option<Vec<u8>>> {
+    let path = content_path(cacache_dir, integrity);
+    let mut file = match open_content_blob(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if verify_digest_bytes(&bytes, *integrity, &path).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
 /// Bridges offline tarballs from npm's `_cacache` directly into a [`Store`].
 #[derive(Debug, Clone)]
 pub struct CacacheBridge {
@@ -289,15 +455,49 @@ impl CacacheBridge {
     /// Verifies the full SHA-512 digest of the compressed blob before extracting. If the blob is
     /// missing from `_cacache`, returns `Ok(BridgeOutcome::Missing)`.
     pub fn ensure(&self, integrity: &Integrity) -> Result<BridgeOutcome, CacacheError> {
+        self.ensure_with_alias(integrity, None)
+    }
+
+    /// [`Self::ensure`], also trying `alias` when the SHA-512 blob is missing. npm stores the
+    /// tarball of a lockfile entry whose only integrity is `sha1-` under its SHA-1 digest
+    /// ([`sha1_content_path`]). The alias blob is verified against `integrity` like any other, and
+    /// one that is missing or holds other content counts as [`BridgeOutcome::Missing`].
+    pub fn ensure_with_alias(
+        &self,
+        integrity: &Integrity,
+        alias: Option<&Path>,
+    ) -> Result<BridgeOutcome, CacacheError> {
         if let Some(entry) = self.store.lookup(integrity) {
             return Ok(BridgeOutcome::Hit(entry));
         }
 
-        let blob_path = self.content_path(integrity);
+        match self.bridge_blob(integrity, &self.content_path(integrity))? {
+            Some(entry) => Ok(BridgeOutcome::Bridged(entry)),
+            None => match alias {
+                Some(alias) => match self.bridge_blob(integrity, alias) {
+                    Ok(Some(entry)) => Ok(BridgeOutcome::Bridged(entry)),
+                    Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => {
+                        Ok(BridgeOutcome::Missing)
+                    }
+                    Err(err) => Err(err),
+                },
+                None => Ok(BridgeOutcome::Missing),
+            },
+        }
+    }
+
+    /// Verifies the blob at `blob_path` against `integrity` and unpacks it into the Package Store.
+    /// Returns `Ok(None)` when the blob does not exist.
+    fn bridge_blob(
+        &self,
+        integrity: &Integrity,
+        blob_path: &Path,
+    ) -> Result<Option<StoreEntry>, CacacheError> {
+        let blob_path = blob_path.to_path_buf();
         let mut file = match open_content_blob(&blob_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(BridgeOutcome::Missing);
+                return Ok(None);
             }
             Err(source) => {
                 return Err(CacacheError::ReadContent {
@@ -339,8 +539,7 @@ impl CacacheBridge {
 
             verify_digest_bytes(&bytes, *integrity, &blob_path)?;
 
-            let entry = self.ingest_verified_bytes(*integrity, &bytes)?;
-            Ok(BridgeOutcome::Bridged(entry))
+            self.ingest_verified_bytes(*integrity, &bytes).map(Some)
         } else {
             let compressed_len = verify_digest_stream(&mut file, *integrity, &blob_path)?;
             file.seek(SeekFrom::Start(0))
@@ -350,9 +549,8 @@ impl CacacheBridge {
                     source,
                 })?;
 
-            let entry =
-                self.ingest_verified_stream(*integrity, file, compressed_len, &blob_path)?;
-            Ok(BridgeOutcome::Bridged(entry))
+            self.ingest_verified_stream(*integrity, file, compressed_len, &blob_path)
+                .map(Some)
         }
     }
 
@@ -362,6 +560,16 @@ impl CacacheBridge {
     /// Duplicate integrities in the input slice are deduplicated before parallel execution, and
     /// the returned [`Report`] is deterministically ordered.
     pub fn ensure_all(&self, integrities: &[Integrity]) -> Result<Report, CacacheError> {
+        self.ensure_all_with_aliases(integrities, &BTreeMap::new())
+    }
+
+    /// [`Self::ensure_all`], passing each integrity's entry in `aliases` (if any) to
+    /// [`Self::ensure_with_alias`].
+    pub fn ensure_all_with_aliases(
+        &self,
+        integrities: &[Integrity],
+        aliases: &BTreeMap<Integrity, PathBuf>,
+    ) -> Result<Report, CacacheError> {
         let unique: Vec<Integrity> = integrities
             .iter()
             .copied()
@@ -371,7 +579,10 @@ impl CacacheBridge {
 
         let outcomes: Vec<(Integrity, BridgeOutcome)> = unique
             .into_par_iter()
-            .map(|integrity| self.ensure(&integrity).map(|outcome| (integrity, outcome)))
+            .map(|integrity| {
+                self.ensure_with_alias(&integrity, aliases.get(&integrity).map(PathBuf::as_path))
+                    .map(|outcome| (integrity, outcome))
+            })
             .collect::<Result<Vec<_>, CacacheError>>()?;
 
         let mut report = Report::default();
@@ -1325,6 +1536,71 @@ mod tests {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&tar_buf).unwrap();
         enc.finish().unwrap()
+    }
+
+    #[test]
+    fn index_bucket_paths_match_npm_and_sha1_blobs_bridge_by_sha512() {
+        // Bucket paths npm 10, 11, and 12 wrote for these packument keys.
+        let cacache = Path::new("/c");
+        assert_eq!(
+            index_bucket_path(
+                cacache,
+                "make-fetch-happen:request-cache:https://registry.npmjs.org/@sindresorhus%2fis"
+            ),
+            Path::new(
+                "/c/index-v5/87/ed/a91c43e963e0893ad89ae3e9c18381a1b3fa8a8e9b4d796d92b63596e01e"
+            )
+        );
+        assert_eq!(
+            index_bucket_path(
+                cacache,
+                "make-fetch-happen:request-cache:https://registry.npmjs.org/wrappy"
+            ),
+            Path::new(
+                "/c/index-v5/b0/05/26e07e6d729fc135bf35f3205b1119ba1cec7b23ab0618776b036f464683"
+            )
+        );
+        assert_eq!(
+            sha1_content_path(cacache, &[0xb5; 20]),
+            Path::new("/c/content-v2/sha1/b5/b5/b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5")
+        );
+
+        // A tarball npm kept only under its SHA-1 bridges through the alias, verified by SHA-512.
+        let fx = TestEnv::new();
+        let mut tar = Vec::new();
+        append_raw_tar_entry(
+            &mut tar,
+            "package/package.json",
+            EntryType::Regular,
+            0o644,
+            None,
+            br#"{"name":"a"}"#,
+        );
+        let bytes = finish_tar_gz(tar);
+        let integrity = Integrity::from_sha512_bytes(Sha512::digest(&bytes).into());
+        let sha1: [u8; 20] = Sha1::digest(&bytes).into();
+        let alias = sha1_content_path(fx.bridge.cacache_dir(), &sha1);
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&alias, &bytes).unwrap();
+        assert_eq!(
+            fx.bridge.ensure(&integrity).unwrap(),
+            BridgeOutcome::Missing
+        );
+        let aliases = BTreeMap::from([(integrity, alias.clone())]);
+        let report = fx
+            .bridge
+            .ensure_all_with_aliases(&[integrity], &aliases)
+            .unwrap();
+        assert_eq!(report.bridged, vec![integrity]);
+        assert!(fx.store.lookup(&integrity).is_some());
+
+        // An alias blob with other content is a miss, never an error or a Store Entry.
+        let other = Integrity::from_sha512_bytes([3; 64]);
+        assert_eq!(
+            fx.bridge.ensure_with_alias(&other, Some(&alias)).unwrap(),
+            BridgeOutcome::Missing
+        );
+        assert!(fx.store.lookup(&other).is_none());
     }
 
     #[test]

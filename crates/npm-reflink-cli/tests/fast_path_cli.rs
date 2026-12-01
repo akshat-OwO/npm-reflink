@@ -524,6 +524,164 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     }
 }
 
+/// Real npm `ci` vs `npm-reflink fast-path` parity on the `missing-integrity` fixture, with
+/// `which` also stripped of its `integrity`: entries without `resolved` or `integrity` (one
+/// scoped), `sha1-`-only entries with and without `resolved`, an entry without `resolved`, and one
+/// with `resolved` only. npm leaves `package-lock.json` and the Hidden Lockfile without the
+/// missing fields; the Fast-Path Install finds each SHA-512 in npm's cache (packument, the tarball
+/// cached for `resolved`, or the tarball hashed by SHA-1), writes the same tree, and records the
+/// digests in the integrity memo.
+#[test]
+fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
+    let Some(npm_ver) = npm_version() else {
+        assert!(
+            !require_npm_parity(),
+            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
+        );
+        eprintln!("real_npm_ci_vs_fast_path_missing_integrity_parity: skipping (`npm` not found)");
+        return;
+    };
+    let npm_major = npm_major_version().unwrap_or(11);
+    let copy = || {
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&fixtures_dir().join("missing-integrity"), tmp.path());
+        let lock_path = tmp.path().join("package-lock.json");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let which = lock.find("\"node_modules/which\": {").unwrap();
+        let line = lock[which..].find("      \"integrity\": ").unwrap() + which;
+        let end = lock[line..].find('\n').unwrap() + line + 1;
+        fs::write(&lock_path, format!("{}{}", &lock[..line], &lock[end..])).unwrap();
+        tmp
+    };
+    let dir_a = copy();
+    let dir_b = copy();
+    let scratch = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let lockfile = fs::read(dir_a.path().join("package-lock.json")).unwrap();
+
+    // 1. Vanilla `npm ci` fills the isolated cache and leaves the lockfile as it was.
+    let npm_ci = isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    if !npm_ci.status.success() {
+        let stderr = String::from_utf8_lossy(&npm_ci.stderr);
+        if !require_npm_parity()
+            && [
+                "ENOTFOUND",
+                "EAI_AGAIN",
+                "ETIMEDOUT",
+                "ECONNREFUSED",
+                "network",
+            ]
+            .iter()
+            .any(|needle| stderr.contains(needle))
+        {
+            eprintln!(
+                "real_npm_ci_vs_fast_path_missing_integrity_parity: skipping (offline on npm {npm_ver}): {stderr}"
+            );
+            return;
+        }
+        panic!("vanilla `npm ci` failed (npm {npm_ver}):\n{stderr}");
+    }
+    assert_eq!(
+        fs::read(dir_a.path().join("package-lock.json")).unwrap(),
+        lockfile,
+        "npm {npm_ver} rewrote package-lock.json"
+    );
+
+    let active_rt = detect_active_npm_runtime();
+    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
+    let major_str = npm_major.to_string();
+    let fast_path = |command: &str| {
+        let out = run_fast_path_cli(
+            dir_b.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            scratch.path(),
+            rt_refs,
+            &[
+                "--npm-major",
+                &major_str,
+                "--command",
+                command,
+                "--",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ],
+            true,
+        );
+        assert!(
+            out.status.success(),
+            "fast-path {command} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            parse_single_json_stdout(&out),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 2. An empty Package Store and memo: the packuments, the tarball cached for `resolved`, and
+    //    the SHA-1 tarballs supply every digest.
+    let (json, stderr) = fast_path("ci");
+    assert_eq!(json["status"], "done", "{json}\n{stderr}");
+    assert!(
+        stderr
+            .contains("[npm-reflink] integrity lookup: memo=0 packument=2 tarball=1 sha1=2 miss=0"),
+        "{stderr}"
+    );
+    let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
+    let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
+    assert_trees_match_npm(&tree_a, &tree_b, false);
+    assert_eq!(
+        fs::read(dir_b.path().join("package-lock.json")).unwrap(),
+        lockfile
+    );
+
+    // 3. `install` on that tree is a no-op, answered from the memo.
+    let (json, stderr) = fast_path("install");
+    assert_eq!(json["status"], "noop", "{json}\n{stderr}");
+    assert!(
+        stderr
+            .contains("[npm-reflink] integrity lookup: memo=5 packument=0 tarball=0 sha1=0 miss=0"),
+        "{stderr}"
+    );
+
+    // 4. Vanilla npm agrees the tree is current and changes nothing.
+    let npm_inst = isolated_npm_cmd(dir_b.path(), scratch.path(), cache_dir.path())
+        .args([
+            "install",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        npm_inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&npm_inst.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&npm_inst.stdout).contains("up to date"),
+        "{}",
+        String::from_utf8_lossy(&npm_inst.stdout)
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&dir_b.path().join("node_modules")),
+        &tree_b,
+        false,
+    );
+    assert_eq!(
+        fs::read(dir_b.path().join("package-lock.json")).unwrap(),
+        lockfile
+    );
+}
+
 /// Real npm `ci` vs `npm-reflink fast-path` parity test on the pristine TypeScript fixture, root
 /// `overrides` included.
 ///

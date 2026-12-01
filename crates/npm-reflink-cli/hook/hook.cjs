@@ -365,7 +365,7 @@ function pickSha512(integrity) {
 // Talks to one lazily spawned `npm-reflink worker` over NDJSON. Every failure (spawn error, crash,
 // timeout, closed pipe) marks the client dead and resolves pending and future requests with
 // `null`, so callers fall back to npm's own `pacote.extract`. The child is unref'd while idle so
-// it never keeps npm alive, and is killed when npm exits.
+// it never keeps npm alive, and is killed when npm exits unless only memo writes are pending.
 function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_WORKER_TIMEOUT_MS || '', 10);
   const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 60_000;
@@ -476,7 +476,12 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     child.stdout.on('data', onData);
     process.once('exit', () => {
       try {
-        if (!exited) {
+        // Integrity memo writes are fire-and-forget, so npm may exit with some still queued. The
+        // worker answers every request it has read and exits once its stdin closes, which the OS
+        // does as npm exits, so leave it running to record them. Anything else is killed.
+        const memosOnly =
+          pending.size > 0 && [...pending.values()].every((entry) => entry.msg.op === 'memo');
+        if (!exited && !memosOnly) {
           child.kill();
         }
       } catch {
@@ -601,10 +606,97 @@ function installExtractHook(fs, path, npmDir, bin) {
 
   const { spawn } = require('node:child_process');
   const originalExtract = pacote.extract;
-  const stats = { hit: 0, miss: 0, bypass: 0 };
+  const stats = { hit: 0, miss: 0, bypass: 0, memo: 0 };
   const linkedIntegrity = new Map();
   let client = null;
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
+
+  // A registry tarball whose lockfile entry has no integrity gets a memo key: the URL npm fetches
+  // it from, or, without `resolved`, the packument URL and version npm asks the registry for.
+  // After npm extracts it, the SHA-512 pacote verified (or computed) goes into the Package
+  // Store's integrity memo, so the next Fast-Path Install finds it with one keyed lookup. The
+  // worker writes a tarball record only when npm's cache holds a response npm would reuse for any
+  // request for that URL (no `Vary` on a header npm sends). Entries with only a `sha1-` integrity
+  // are left to the Fast-Path, which hashes the cached tarball.
+  function integrityMemoKey(spec, dest, opts) {
+    if (typeof dest !== 'string' || !path.isAbsolute(dest) || !opts || typeof opts !== 'object') {
+      return null;
+    }
+    if (opts.integrity) {
+      return null;
+    }
+    let fetcher;
+    try {
+      fetcher = getFetcher(spec, opts);
+    } catch {
+      return null;
+    }
+    if (typeof opts.resolved === 'string') {
+      // `replace-registry-host` can send the fetch elsewhere than the lockfile's `resolved`:
+      // Arborist rewrites the extract spec, and pacote's `RemoteFetcher` rewrites it again into
+      // `fetcher.resolved`, the URL `make-fetch-happen` fetches and caches. Key by that URL.
+      if (!(fetcher instanceof pacote.RemoteFetcher) || typeof fetcher.resolved !== 'string') {
+        return null;
+      }
+      const url = requestCacheUrl(fetcher.resolved);
+      return url ? { tarball: url } : null;
+    }
+    if (
+      !(fetcher instanceof pacote.RegistryFetcher) ||
+      typeof fetcher.packumentUrl !== 'string' ||
+      !fetcher.spec ||
+      fetcher.spec.type !== 'version' ||
+      typeof fetcher.spec.fetchSpec !== 'string'
+    ) {
+      return null;
+    }
+    const url = requestCacheUrl(fetcher.packumentUrl);
+    return url ? { packument: url, version: fetcher.spec.fetchSpec } : null;
+  }
+
+  // The URL as `make-fetch-happen` keys a request: the WHATWG href without credentials or
+  // fragment (`lib/cache/key.js`).
+  function requestCacheUrl(raw) {
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return null;
+      }
+      url.username = '';
+      url.password = '';
+      url.hash = '';
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  // Fire and forget: npm never waits on the memo write, and a lost write only costs the next
+  // install a packument lookup.
+  function rememberIntegrity(key, result, opts) {
+    const integrity = result && result.integrity ? String(result.integrity) : '';
+    if (!pickSha512(integrity)) {
+      return;
+    }
+    if (!client) {
+      client = createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+      });
+    }
+    if (client.dead) {
+      return;
+    }
+    stats.memo += 1;
+    client.request({ op: 'memo', key, integrity }).then((res) => {
+      if (!res || !res.ok) {
+        debugLog(`integrity memo not written: ${res ? res.error : 'worker unavailable'}`);
+      }
+    });
+  }
 
   const extract = function npmReflinkExtract(spec, dest, opts) {
     const integrity =
@@ -615,7 +707,14 @@ function installExtractHook(fs, path, npmDir, bin) {
         : null;
     if (!integrity || (client && client.dead)) {
       stats.bypass += 1;
-      return originalExtract.apply(this, arguments);
+      const memoKey = !integrity ? integrityMemoKey(spec, dest, opts) : null;
+      if (!memoKey) {
+        return originalExtract.apply(this, arguments);
+      }
+      return originalExtract.apply(this, arguments).then((result) => {
+        rememberIntegrity(memoKey, result, opts);
+        return result;
+      });
     }
 
     // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
@@ -671,7 +770,9 @@ function installExtractHook(fs, path, npmDir, bin) {
   extract.npmReflinkExtractHook = true;
   pacote.extract = extract;
   process.once('exit', () => {
-    debugLog(`extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}`);
+    debugLog(
+      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}`,
+    );
   });
   debugLog('extract hook installed');
 }

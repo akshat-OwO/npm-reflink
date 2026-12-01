@@ -807,3 +807,344 @@ if (mode === 'hang') {
   }));
 }
 "#;
+
+/// `replace-registry-host` sends npm to another URL than the lockfile's `resolved`. The integrity
+/// memo and npm's cache are keyed by the URL npm fetches, so switching registries never installs
+/// the other registry's bytes for an entry without `integrity`.
+#[test]
+fn integrity_memo_follows_replace_registry_host_across_a_registry_switch() {
+    if !assert_npm_available() {
+        return;
+    }
+    const TARBALL: &str = "/swap-pkg/-/swap-pkg-1.0.0.tgz";
+    let serve = |body: &'static [u8]| {
+        LocalTarballRegistry::start_with(move |_| {
+            let package_json: &[u8] = br#"{"name":"swap-pkg","version":"1.0.0","license":"MIT"}"#;
+            let (tgz, _) = build_tgz(&[
+                ("package.json", package_json, 0o644),
+                ("index.js", body, 0o644),
+            ]);
+            BTreeMap::from([(TARBALL.to_owned(), tgz)])
+        })
+    };
+    let a = serve(b"module.exports = 'a';\n");
+    let b = serve(b"module.exports = 'b';\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+    let store = tmp.path().join("store");
+    // Every project's lockfile names registry A, without `integrity`.
+    let project = |name: &str, registry: &LocalTarballRegistry| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!(
+                "registry={}/\nreplace-registry-host=127.0.0.1\n",
+                registry.url("")
+            ),
+        )
+        .unwrap();
+        let deps = json!({"swap-pkg": "1.0.0"});
+        fs::write(
+            dir.join("package.json"),
+            json!({"name": "swap", "version": "1.0.0", "dependencies": deps}).to_string(),
+        )
+        .unwrap();
+        let lock = json!({
+            "name": "swap",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {"name": "swap", "version": "1.0.0", "dependencies": deps},
+                "node_modules/swap-pkg": {
+                    "version": "1.0.0",
+                    "resolved": a.url(TARBALL),
+                    "license": "MIT"
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap() + "\n",
+        )
+        .unwrap();
+        dir
+    };
+    let installed =
+        |dir: &Path| fs::read_to_string(dir.join("node_modules/swap-pkg/index.js")).unwrap();
+    let hooked = |dir: &Path, cache: &Path| {
+        let out = hooked_npm_cmd(dir, tmp.path(), cache, &store, &hook, true)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_success("hooked npm", &["ci"], &out);
+        stderr(&out)
+    };
+
+    // One npm cache for every hooked install, as on a developer's machine.
+    let cache = tmp.path().join("npm-cache");
+
+    // 1. With registry B, npm rewrites A's URL and fetches B's tarball; the Extract Hook records
+    //    its SHA-512 under B's URL, and npm caches the tarball under B's URL.
+    let one = project("one", &b);
+    let log = hooked(&one, &cache);
+    assert!(log.contains("fast-path status=fallback"), "{log}");
+    assert!(log.contains("memos=1"), "{log}");
+    assert_eq!(installed(&one), "module.exports = 'b';\n");
+    // The worker finishes the queued write after npm exits; the record names B's URL.
+    let want = format!("tarball:{}", b.url(TARBALL));
+    let memo_keys = || -> Vec<String> {
+        let mut keys = Vec::new();
+        let Ok(shards) = fs::read_dir(store.join("v2/integrity")) else {
+            return keys;
+        };
+        for shard in shards {
+            for record in fs::read_dir(shard.unwrap().path()).unwrap() {
+                let text = fs::read_to_string(record.unwrap().path()).unwrap_or_default();
+                keys.extend(text.lines().next().map(str::to_owned));
+            }
+        }
+        keys
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !memo_keys().contains(&want) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(memo_keys(), vec![want]);
+
+    // 2. Back on registry A, vanilla npm installs A's tarball.
+    let vanilla = project("vanilla", &a);
+    let out = isolated_npm_cmd(&vanilla, tmp.path(), &tmp.path().join("vanilla.cache"))
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_success("vanilla npm", &["ci"], &out);
+    assert_eq!(installed(&vanilla), "module.exports = 'a';\n");
+
+    // 3. Neither the memo nor npm's cache has anything for A's URL, so npm installs A's tarball,
+    //    though B's SHA-512 and blob are on hand.
+    let switched = project("switched", &a);
+    let log = hooked(&switched, &cache);
+    assert!(
+        log.contains(
+            "fast-path status=fallback reason=\"missing integrity for `node_modules/swap-pkg`: \
+             no integrity memo, and no cached tarball for its `resolved` URL\""
+        ),
+        "{log}"
+    );
+    assert_project_matches(&vanilla, &switched);
+
+    // 4. Now npm has cached A's tarball under A's URL: the Fast-Path Install takes its SHA-512
+    //    and writes the same tree as vanilla npm.
+    let again = project("again", &a);
+    let log = hooked(&again, &cache);
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_project_matches(&vanilla, &again);
+}
+
+/// npm's cached tarball response is reused only when its `Vary` headers match the new request.
+/// A registry that varies tarballs by `User-Agent` makes npm revalidate when the user agent
+/// changes, so the Fast-Path Install and the integrity memo leave that response to npm. A `Vary`
+/// on a header npm never sends at that layer (`Accept-Encoding`, as older Verdaccio releases send)
+/// still takes the Fast-Path.
+#[test]
+fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    const UA_TARBALL: &str = "/ua-pkg/-/ua-pkg-1.0.0.tgz";
+    const AE_TARBALL: &str = "/ae-pkg/-/ae-pkg-1.0.0.tgz";
+    let tgz = |name: &str, body: &[u8]| {
+        let package_json = json!({"name": name, "version": "1.0.0", "license": "MIT"}).to_string();
+        build_tgz(&[
+            ("package.json", package_json.as_bytes(), 0o644),
+            ("index.js", body, 0o644),
+        ])
+        .0
+    };
+    let ua_a = tgz("ua-pkg", b"module.exports = 'a';\n");
+    let ua_b = tgz("ua-pkg", b"module.exports = 'b';\n");
+    let ae = tgz("ae-pkg", b"module.exports = 'ae';\n");
+    let sha512_a = {
+        use sha2::{Digest as _, Sha512};
+        npm_reflink_core::store::Integrity::from_sha512_bytes(Sha512::digest(&ua_a).into())
+    };
+    let registry = LocalTarballRegistry::serve(move |base_url| {
+        // The packument names variant A's digest for the tarball URL.
+        let packument = json!({
+            "name": "ua-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {
+                "name": "ua-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{base_url}{UA_TARBALL}"),
+                    "integrity": sha512_a.to_sri()
+                }
+            }}
+        })
+        .to_string()
+        .into_bytes();
+        move |path: &str, head: &str| {
+            let fresh = ("Cache-Control", "public, max-age=31557600".to_owned());
+            match path {
+                "/ua-pkg" => Some(RegistryReply {
+                    headers: vec![("Cache-Control", "public, max-age=300".to_owned())],
+                    body: packument.clone(),
+                }),
+                UA_TARBALL => {
+                    let b = head
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case("user-agent: variant-b"));
+                    Some(RegistryReply {
+                        headers: vec![
+                            fresh,
+                            ("Vary", "User-Agent".to_owned()),
+                            ("ETag", if b { "\"b\"" } else { "\"a\"" }.to_owned()),
+                        ],
+                        body: if b { ua_b.clone() } else { ua_a.clone() },
+                    })
+                }
+                AE_TARBALL => Some(RegistryReply {
+                    headers: vec![fresh, ("Vary", "Accept-Encoding".to_owned())],
+                    body: ae.clone(),
+                }),
+                _ => None,
+            }
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+    let store = tmp.path().join("store");
+    let project = |name: &str, pkg: &str, tarball: &str, user_agent: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\nuser-agent={user_agent}\n", registry.url("")),
+        )
+        .unwrap();
+        let deps = json!({ pkg: "1.0.0" });
+        fs::write(
+            dir.join("package.json"),
+            json!({"name": "vary", "version": "1.0.0", "dependencies": deps}).to_string(),
+        )
+        .unwrap();
+        let lock = json!({
+            "name": "vary",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {"name": "vary", "version": "1.0.0", "dependencies": deps},
+                format!("node_modules/{pkg}"): {
+                    "version": "1.0.0",
+                    "resolved": registry.url(tarball),
+                    "license": "MIT"
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap() + "\n",
+        )
+        .unwrap();
+        dir
+    };
+    let vanilla = |dir: &Path, cache: &Path| {
+        let out = isolated_npm_cmd(dir, tmp.path(), cache)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_success("vanilla npm", &["ci"], &out);
+    };
+    let hooked = |dir: &Path, cache: &Path| {
+        let out = hooked_npm_cmd(dir, tmp.path(), cache, &store, &hook, true)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_success("hooked npm", &["ci"], &out);
+        stderr(&out)
+    };
+    let installed = |dir: &Path, pkg: &str| {
+        fs::read_to_string(dir.join(format!("node_modules/{pkg}/index.js"))).unwrap()
+    };
+    let wait_for_worker = || std::thread::sleep(std::time::Duration::from_millis(500));
+    let deferred = "fast-path status=fallback reason=\"missing integrity for \
+                    `node_modules/ua-pkg`: npm might not reuse its cached tarball: the response \
+                    depends on request headers\"";
+
+    // References: what vanilla npm installs under each user agent, each with its own cache.
+    let want_a = project("want-a", "ua-pkg", UA_TARBALL, "variant-a");
+    vanilla(&want_a, &tmp.path().join("want-a.cache"));
+    assert_eq!(installed(&want_a, "ua-pkg"), "module.exports = 'a';\n");
+    let want_b = project("want-b", "ua-pkg", UA_TARBALL, "variant-b");
+    vanilla(&want_b, &tmp.path().join("want-b.cache"));
+    assert_eq!(installed(&want_b, "ua-pkg"), "module.exports = 'b';\n");
+
+    // 1. Vanilla npm caches variant A, fresh for a year, under user agent A, and `npm view`
+    //    caches the packument, which names that URL with variant A's digest.
+    let cache = tmp.path().join("npm-cache");
+    let warm = project("warm", "ua-pkg", UA_TARBALL, "variant-a");
+    vanilla(&warm, &cache);
+    let out = isolated_npm_cmd(&warm, tmp.path(), &cache)
+        .args(["view", "ua-pkg@1.0.0", "dist.integrity"])
+        .output()
+        .unwrap();
+    assert_success("npm view", &["view"], &out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        sha512_a.to_sri()
+    );
+    // A memo record for the URL from before the response varied (an older build, or before the
+    // registry added `Vary`) names variant A too.
+    let memo = npm_reflink_core::integrity_lookup::IntegrityMemo::new(&store);
+    let memo_url = registry.url(UA_TARBALL);
+    let memo_key = npm_reflink_core::integrity_lookup::MemoKey::Tarball(&memo_url);
+    memo.put(
+        &memo_key,
+        npm_reflink_core::integrity_lookup::FoundIntegrity {
+            sha512: sha512_a,
+            sha1: None,
+        },
+    )
+    .unwrap();
+
+    // 2. Under user agent B, from the same starting cache, vanilla npm revalidates and gets
+    //    variant B. The hooked install defers before the memo or the packument can decide.
+    let same_start = tmp.path().join("npm-cache-copy");
+    copy_dir_recursive(&cache, &same_start);
+    let vanilla_b = project("vanilla-b", "ua-pkg", UA_TARBALL, "variant-b");
+    vanilla(&vanilla_b, &same_start);
+    assert_eq!(installed(&vanilla_b, "ua-pkg"), "module.exports = 'b';\n");
+    let switched = project("switched", "ua-pkg", UA_TARBALL, "variant-b");
+    let log = hooked(&switched, &cache);
+    assert!(log.contains(deferred), "{log}");
+    assert!(log.contains("memo=0 packument=0 tarball=0"), "{log}");
+    assert_project_matches(&want_b, &switched);
+    wait_for_worker();
+
+    // 3. npm's cache now holds variant B. The Extract Hook did not memoize it under the URL
+    //    alone, so user agent A is not given B either.
+    let back = project("back", "ua-pkg", UA_TARBALL, "variant-a");
+    let log = hooked(&back, &cache);
+    assert!(log.contains(deferred), "{log}");
+    assert_project_matches(&want_a, &back);
+    wait_for_worker();
+    assert_eq!(
+        memo.get(&memo_key).map(|f| f.sha512),
+        Some(sha512_a),
+        "a response that varies by user agent was memoized"
+    );
+
+    // 4. `Vary: Accept-Encoding`: npm's request never carries the header, so the cached record
+    //    applies to every install and the Fast-Path takes it.
+    let ae_want = project("ae-want", "ae-pkg", AE_TARBALL, "variant-a");
+    vanilla(&ae_want, &cache);
+    let ae_fast = project("ae-fast", "ae-pkg", AE_TARBALL, "variant-b");
+    let log = hooked(&ae_fast, &cache);
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(log.contains("tarball=1"), "{log}");
+    assert_project_matches(&ae_want, &ae_fast);
+}

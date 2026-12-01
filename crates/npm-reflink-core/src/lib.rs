@@ -8,6 +8,7 @@ pub mod extract;
 pub mod fast_path;
 pub mod fs_ops;
 pub mod hidden_lockfile;
+pub mod integrity_lookup;
 pub mod lockfile;
 pub mod maintenance;
 mod manifest_extensions;

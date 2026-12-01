@@ -13,9 +13,14 @@
 //! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
 //!
+//! - `{"id":3,"op":"memo","key":{"tarball":"https://…"},"integrity":"sha512-…"}` or
+//!   `{"id":3,"op":"memo","key":{"packument":"https://…/name","version":"1.0.0"},"integrity":"…"}`
+//!   → `{"id":3,"ok":true}`: records the SHA-512 npm verified for a registry tarball whose
+//!   lockfile entry has no integrity, in the Package Store's integrity memo.
+//!
 //! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
 //! to `0` when absent.
-//! - `{"id":3,"op":"ping"}` → `{"id":3,"ok":true}`
+//! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
 use std::{
@@ -32,6 +37,9 @@ use std::{
 use npm_reflink_core::{
     cacache::CacacheBridge,
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    integrity_lookup::{
+        FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
+    },
     store::Integrity,
     umask::Umask,
 };
@@ -221,8 +229,84 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
                 Err(err) => error_response(id.clone(), &err.to_string()),
             }
         }
+        "memo" => match memo_request(request) {
+            Ok((key, found)) => {
+                let memo = IntegrityMemo::new(service.bridge().store().root());
+                let key = match &key {
+                    MemoRequestKey::Tarball(url) => {
+                        if let Err(why) =
+                            tarball_memo_allowed(service.bridge().cacache_dir(), url, &found)
+                        {
+                            return error_response(id.clone(), &why);
+                        }
+                        MemoKey::Tarball(url)
+                    }
+                    MemoRequestKey::Packument { url, version } => {
+                        MemoKey::Packument { url, version }
+                    }
+                };
+                match memo.put(&key, found) {
+                    Ok(()) => json!({ "id": id, "ok": true }),
+                    Err(err) => error_response(id.clone(), &err.to_string()),
+                }
+            }
+            Err(msg) => error_response(id.clone(), &msg),
+        },
         other => error_response(id.clone(), &format!("unknown op `{other}`")),
     }
+}
+
+/// A tarball memo is keyed by URL alone, so it may only mirror a `_cacache` record npm would
+/// reuse for every request for that URL. A response that varies by request headers (say
+/// `Vary: User-Agent`), or that npm did not cache, stays npm's to fetch next time.
+fn tarball_memo_allowed(
+    cacache_dir: &Path,
+    url: &str,
+    found: &FoundIntegrity,
+) -> Result<(), String> {
+    let raw = reusable_tarball_integrity(cacache_dir, url).map_err(|miss| miss.to_string())?;
+    if Integrity::parse(&raw).ok().as_ref() == Some(&found.sha512) {
+        Ok(())
+    } else {
+        Err("npm's cached tarball for this URL has another integrity".to_owned())
+    }
+}
+
+enum MemoRequestKey<'a> {
+    Tarball(&'a str),
+    Packument { url: &'a str, version: &'a str },
+}
+
+/// Parses a `memo` request: an HTTP(S) key URL and an integrity with a SHA-512 (and optionally
+/// the `sha1-` npm also computed).
+fn memo_request(request: &Value) -> Result<(MemoRequestKey<'_>, FoundIntegrity), String> {
+    let key = request.get("key").ok_or("missing `key`")?;
+    let http = |raw: &str| raw.starts_with("https://") || raw.starts_with("http://");
+    let key = match (
+        key.get("tarball").and_then(Value::as_str),
+        key.get("packument").and_then(Value::as_str),
+        key.get("version").and_then(Value::as_str),
+    ) {
+        (Some(url), None, None) if http(url) => MemoRequestKey::Tarball(url),
+        (None, Some(url), Some(version)) if http(url) && !version.is_empty() => {
+            MemoRequestKey::Packument { url, version }
+        }
+        _ => {
+            return Err(
+                "`key` must be {tarball} or {packument, version} with an HTTP(S) URL".into(),
+            );
+        }
+    };
+    let raw = request
+        .get("integrity")
+        .and_then(Value::as_str)
+        .ok_or("missing `integrity`")?;
+    let sha512 = Integrity::parse(raw).map_err(|e| e.to_string())?;
+    let sha1 = raw
+        .split_whitespace()
+        .filter(|t| t.starts_with("sha1-"))
+        .find_map(Sha1Digest::parse_sri_only);
+    Ok((key, FoundIntegrity { sha512, sha1 }))
 }
 
 fn ingest_response(id: &Value, outcome: &IngestOutcome) -> Value {
@@ -341,6 +425,121 @@ mod tests {
             );
             assert_eq!(resp["ok"], false, "umask {bad}: {resp}");
             assert!(resp["error"].as_str().unwrap().contains("umask"), "{resp}");
+        }
+    }
+
+    /// Appends a `make-fetch-happen` request-cache record for `url`, as npm writes one for a
+    /// tarball fetched without an integrity, with the response's `vary` header.
+    fn append_request_cache_record(cacache: &Path, url: &str, integrity: &str, vary: &str) {
+        use std::io::Write as _;
+
+        use sha1::{Digest as _, Sha1};
+
+        let key = format!(
+            "{}{url}",
+            npm_reflink_core::cacache::REQUEST_CACHE_KEY_PREFIX
+        );
+        let json = json!({
+            "key": key,
+            "integrity": integrity,
+            "time": 1,
+            "metadata": {
+                "url": url,
+                "reqHeaders": {},
+                "resHeaders": { "vary": vary },
+                "options": { "compress": true }
+            }
+        })
+        .to_string();
+        let hash: String = Sha1::digest(json.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket = npm_reflink_core::cacache::index_bucket_path(cacache, &key);
+        std::fs::create_dir_all(bucket.parent().unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(bucket)
+            .unwrap();
+        write!(file, "\n{hash}\t{json}").unwrap();
+    }
+
+    #[test]
+    fn memo_requests_write_the_integrity_memo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(store_dir.clone()),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+        let sha512 = format!("sha512-{}", "A".repeat(86) + "==");
+        let sha1 = "sha1-tSQ9jz7BqjXxNkYFvA0QNuMKtp8=".to_owned();
+        let tarball = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+        let packument = "https://registry.npmjs.org/@s%2fb";
+        let cacache = dir.path().join("_cacache");
+        let memo = IntegrityMemo::new(&store_dir);
+        let tarball_memo = json!({"id":1,"op":"memo","key":{"tarball":tarball},"integrity":sha512});
+
+        // A tarball memo needs npm's reusable cache record for the URL, with the same digest.
+        let resp = handle_line(&service, &tarball_memo.to_string(), false);
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("no cached tarball"),
+            "{resp}"
+        );
+        let other = format!("sha512-{}", "B".repeat(86) + "==");
+        for (integrity, vary, why) in [
+            (&sha512, "User-Agent", "request headers"),
+            (&other, "accept-encoding", "another integrity"),
+        ] {
+            append_request_cache_record(&cacache, tarball, integrity, vary);
+            let resp = handle_line(&service, &tarball_memo.to_string(), false);
+            assert_eq!(resp["ok"], false, "{resp}");
+            assert!(resp["error"].as_str().unwrap().contains(why), "{resp}");
+            assert!(memo.get(&MemoKey::Tarball(tarball)).is_none());
+        }
+        append_request_cache_record(&cacache, tarball, &sha512, "Accept-Encoding");
+
+        let resp = handle_line(
+            &service,
+            &json!({"id":1,"op":"memo","key":{"tarball":tarball},"integrity":sha512}).to_string(),
+            false,
+        );
+        assert_eq!(resp, json!({"id":1,"ok":true}));
+        let resp = handle_line(
+            &service,
+            &json!({"id":2,"op":"memo","key":{"packument":packument,"version":"2.0.0"},
+                    "integrity":format!("{sha512} {sha1}")})
+            .to_string(),
+            false,
+        );
+        assert_eq!(resp, json!({"id":2,"ok":true}));
+
+        let found = memo.get(&MemoKey::Tarball(tarball)).unwrap();
+        assert_eq!(found.sha512.to_sri(), sha512);
+        assert_eq!(found.sha1, None);
+        let found = memo
+            .get(&MemoKey::Packument {
+                url: packument,
+                version: "2.0.0",
+            })
+            .unwrap();
+        assert_eq!(found.sha1.map(Sha1Digest::to_sri), Some(sha1.clone()));
+
+        for bad in [
+            json!({"id":3,"op":"memo","key":{"tarball":"git+ssh://x"},"integrity":sha512}),
+            json!({"id":3,"op":"memo","key":{"packument":packument},"integrity":sha512}),
+            json!({"id":3,"op":"memo","key":{"tarball":tarball},"integrity":sha1}),
+            json!({"id":3,"op":"memo","integrity":sha512}),
+        ] {
+            let resp = handle_line(&service, &bad.to_string(), false);
+            assert_eq!(resp["ok"], false, "{bad}: {resp}");
         }
     }
 

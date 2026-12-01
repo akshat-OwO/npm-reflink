@@ -21,16 +21,17 @@ use crate::{
         BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links, relative_posix_path,
         resolve_in_staged,
     },
-    cacache::{CacacheBridge, CacacheError},
+    cacache::{CacacheBridge, CacacheError, sha1_content_path},
     eligibility::{
-        AllReasons, Eligibility, FirstReason, IneligibleReason, InstallCommand, NpmRuntime, Plan,
-        PlannedNode, PlannedNodeKind, Platform, ReasonSink, UnplannedScriptEntry,
-        evaluate_dir_collect, evaluate_dir_with_context, group_reasons, node_modules_depth,
+        AllReasons, Eligibility, FirstReason, IneligibleReason, InstallCommand, IntegrityDirs,
+        NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform, ReasonSink, UnplannedScriptEntry,
+        evaluate_dir_collect, evaluate_dir_with_integrity_dirs, group_reasons, node_modules_depth,
     },
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HiddenLockfileError, en_locale_cmp, format_hidden_lockfile,
         is_tree_up_to_date,
     },
+    integrity_lookup::Sha1Digest,
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreError},
@@ -627,6 +628,7 @@ pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
         &opts.env,
         opts.home.as_deref(),
         opts.runtime.as_ref(),
+        &opts.integrity_dirs(),
     );
     if let (Some(config), Some(manifests)) = (&evaluated.config, &evaluated.manifests) {
         let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
@@ -789,6 +791,15 @@ pub struct FastPathOptions {
     pub debug: bool,
 }
 
+impl FastPathOptions {
+    fn integrity_dirs(&self) -> IntegrityDirs {
+        IntegrityDirs {
+            store_dir: self.store_dir.clone(),
+            cacache_dir: self.cacache_dir.clone(),
+        }
+    }
+}
+
 /// Per-phase timings emitted under `NPM_REFLINK_DEBUG=1`.
 #[derive(Debug, Default, Clone, Copy)]
 struct PhaseTimings {
@@ -845,7 +856,7 @@ pub fn run_fast_path(
 
     // 1. Evaluate eligibility and load lockfile + manifests + npm config once.
     let t_plan = Instant::now();
-    let evaluated = evaluate_dir_with_context(
+    let evaluated = evaluate_dir_with_integrity_dirs(
         &opts.cwd,
         opts.command.as_deref(),
         &opts.npm_argv,
@@ -853,8 +864,22 @@ pub fn run_fast_path(
         &opts.env,
         opts.home.as_deref(),
         opts.runtime.as_ref(),
+        &opts.integrity_dirs(),
     );
     timings.plan = t_plan.elapsed();
+    let lookup = evaluated.integrity_lookup;
+    if opts.debug && lookup.total() > 0 {
+        eprintln!(
+            "[npm-reflink] integrity lookup: memo={} packument={} tarball={} sha1={} miss={} \
+             time={:.2}ms",
+            lookup.memo,
+            lookup.packument,
+            lookup.tarball,
+            lookup.sha1,
+            lookup.miss,
+            ms(lookup.elapsed),
+        );
+    }
 
     let plan = match evaluated.decision {
         Eligibility::Eligible(plan) => plan,
@@ -959,7 +984,8 @@ pub fn run_fast_path(
     };
     if !integrities.is_empty() {
         let bridge = open_cacache_bridge(store.clone(), opts, &config)?;
-        let report = bridge.ensure_all(&integrities)?;
+        let aliases = collect_sha1_aliases(&plan, bridge.cacache_dir());
+        let report = bridge.ensure_all_with_aliases(&integrities, &aliases)?;
         timings.cacache = t_cacache.elapsed();
         if !report.is_complete() {
             return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
@@ -1281,7 +1307,7 @@ pub fn run_fast_path(
 
 fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> ScriptPackage<'_> {
     let (resolved, is_workspace) = match &node.kind {
-        PlannedNodeKind::Package { resolved, .. } => (Some(resolved.as_str()), false),
+        PlannedNodeKind::Package { resolved, .. } => (resolved.as_deref(), false),
         PlannedNodeKind::Link { .. } => (None, true),
     };
     ScriptPackage {
@@ -1637,10 +1663,19 @@ fn assemble_rebuild_ordered_scripts(
 
     let make_planned = |info: &NodeScriptInfo<'_>, event: LifecycleEvent| -> PlannedScript {
         let (resolved, integrity) = match &info.node.kind {
+            // npm sets `npm_package_integrity` from the lockfile, so an entry whose SHA-512 was
+            // found locally keeps its own value (none, or `sha1-`).
             PlannedNodeKind::Package {
                 resolved,
                 integrity,
-            } => (Some(resolved.clone()), Some(integrity.clone())),
+                derived,
+            } => (
+                resolved.clone(),
+                match derived {
+                    Some(derived) => derived.lockfile.clone(),
+                    None => Some(integrity.clone()),
+                },
+            ),
             PlannedNodeKind::Link { .. } => (None, None),
         };
         let (optional_remove_paths, optional_remove_bins) = if info.node.optional {
@@ -1936,6 +1971,28 @@ fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, FastPathErr
         }
     }
     Ok(set.into_iter().collect())
+}
+
+/// For each Store Entry whose SHA-512 was found locally with the tarball's SHA-1, the `_cacache`
+/// blob npm keeps under that SHA-1, which the Cacache Bridge reads when the SHA-512 blob is missing.
+fn collect_sha1_aliases(
+    plan: &Plan,
+    cacache_dir: &std::path::Path,
+) -> BTreeMap<Integrity, PathBuf> {
+    let mut aliases = BTreeMap::new();
+    for node in &plan.nodes {
+        if let PlannedNodeKind::Package {
+            integrity,
+            derived: Some(derived),
+            ..
+        } = &node.kind
+            && let Some(sha1) = derived.sha1.as_deref().and_then(Sha1Digest::parse_sri_only)
+            && let Ok(integrity) = Integrity::parse(integrity)
+        {
+            aliases.insert(integrity, sha1_content_path(cacache_dir, &sha1.0));
+        }
+    }
+    aliases
 }
 
 fn open_store(opts: &FastPathOptions) -> Result<Store, FastPathError> {
@@ -2261,7 +2318,8 @@ mod tests {
             version: Some("1.0.0".to_owned()),
             kind: PlannedNodeKind::Package {
                 integrity: "sha512-x".to_owned(),
-                resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz".to_owned(),
+                resolved: Some("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz".to_owned()),
+                derived: None,
             },
             mutable: false,
             optional: false,
