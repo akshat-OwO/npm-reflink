@@ -161,6 +161,11 @@ impl<M: PackageMaterializer> ExtractService<M> {
         &self.bridge
     }
 
+    /// Returns the materializer this service uses.
+    pub fn materializer(&self) -> &M {
+        &self.materializer
+    }
+
     /// Materializes the package identified by `integrity` into `dest`.
     ///
     /// The package is materialized into the sibling [`staging_path`] for `staging_tag` and then

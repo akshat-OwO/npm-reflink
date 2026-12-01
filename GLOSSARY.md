@@ -40,6 +40,10 @@ _Avoid_: integrity cache, sha cache
 The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
 _Avoid_: git cache, prepared cache, git index
 
+**Built Store Entry**:
+A Store Entry holding a dependency's package folder after its install scripts ran, named by a key of the package's integrity, its resolved dependency graph, the npm, Node, and platform it was built with, and npm's resolved config, so a later Fast-Path Install can skip those scripts.
+_Avoid_: side-effects cache, build cache entry, prebuilt package
+
 **Store Lock**:
 The advisory lock on `<store>/store.lock` (and, on Unix, the Package Store root directory) that readers of Store Entries hold shared and `npm-reflink gc` takes exclusively without waiting, so garbage collection never deletes an entry an install is reading and reports the store as busy instead.
 _Avoid_: gc lock, store mutex

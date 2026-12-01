@@ -2,6 +2,7 @@
 //! service, and Script Policy primitives.
 
 pub mod bin_links;
+pub mod build_cache;
 pub mod cacache;
 pub mod eligibility;
 pub mod extract;

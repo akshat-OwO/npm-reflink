@@ -517,7 +517,11 @@ pub enum TreeEntry {
     File {
         contents: Vec<u8>,
         mode: u32,
-        nlink: u64,
+        /// The file shares its inode with a file outside the snapshot root: in these tests, a
+        /// Package Store file it is hardlinked to. A hardlink between two files inside the root,
+        /// such as the one node-gyp makes from `build/Release/obj.target/<addon>.node` to
+        /// `build/Release/<addon>.node` on Linux, doesn't count.
+        linked_outside: bool,
     },
     Symlink {
         target: String,
@@ -529,11 +533,28 @@ pub fn snapshot_tree(root: &Path) -> BTreeMap<String, TreeEntry> {
     if !root.exists() {
         return out;
     }
-    walk_snapshot(root, Path::new(""), &mut out);
+    let mut links = BTreeMap::new();
+    walk_snapshot(root, Path::new(""), &mut out, &mut links);
+    // A file is linked outside the root when it has more links than paths in the snapshot.
+    let mut seen: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    for (inode, _) in links.values() {
+        *seen.entry(*inode).or_default() += 1;
+    }
+    for (rel, (inode, nlink)) in links {
+        if let Some(TreeEntry::File { linked_outside, .. }) = out.get_mut(&rel) {
+            *linked_outside = nlink > seen[&inode];
+        }
+    }
     out
 }
 
-fn walk_snapshot(root: &Path, rel: &Path, out: &mut BTreeMap<String, TreeEntry>) {
+/// `links` maps each file's relative path to its `(device, inode)` and link count.
+fn walk_snapshot(
+    root: &Path,
+    rel: &Path,
+    out: &mut BTreeMap<String, TreeEntry>,
+    links: &mut BTreeMap<String, ((u64, u64), u64)>,
+) {
     let cur = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -550,12 +571,16 @@ fn walk_snapshot(root: &Path, rel: &Path, out: &mut BTreeMap<String, TreeEntry>)
         let ft = meta.file_type();
 
         #[cfg(unix)]
-        let (mode, nlink) = {
+        let (mode, inode, nlink) = {
             use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-            (meta.permissions().mode() & 0o777, meta.nlink())
+            (
+                meta.permissions().mode() & 0o777,
+                (meta.dev(), meta.ino()),
+                meta.nlink(),
+            )
         };
         #[cfg(not(unix))]
-        let (mode, nlink) = (0u32, 1u64);
+        let (mode, inode, nlink) = (0u32, (0u64, 0u64), 1u64);
 
         if ft.is_symlink() {
             let target = fs::read_link(&path)
@@ -565,15 +590,16 @@ fn walk_snapshot(root: &Path, rel: &Path, out: &mut BTreeMap<String, TreeEntry>)
             out.insert(rel_str, TreeEntry::Symlink { target });
         } else if ft.is_dir() {
             out.insert(rel_str, TreeEntry::Dir { mode });
-            walk_snapshot(root, &child_rel, out);
+            walk_snapshot(root, &child_rel, out, links);
         } else if ft.is_file() {
             let contents = fs::read(&path).unwrap();
+            links.insert(rel_str.clone(), (inode, nlink));
             out.insert(
                 rel_str,
                 TreeEntry::File {
                     contents,
                     mode,
-                    nlink,
+                    linked_outside: false,
                 },
             );
         }
@@ -682,24 +708,25 @@ pub fn assert_trees_match_npm(
                 TreeEntry::File {
                     contents: nc,
                     mode: nm,
-                    nlink: npm_nlink,
+                    linked_outside: npm_linked,
                 },
                 TreeEntry::File {
                     contents: fc,
                     mode: fm,
-                    nlink,
+                    linked_outside: fp_linked,
                 },
             ) => {
                 assert_eq!(fc, nc, "file content mismatch at `{rel}`");
-                if *nlink > 1 || *npm_nlink > 1 {
-                    if *nlink > 1 {
+                if *fp_linked || *npm_linked {
+                    if *fp_linked {
                         assert_eq!(
                             fm & 0o222,
                             0,
-                            "hardlinked file `{rel}` should stay read-only, got {fm:#o}"
+                            "file `{rel}` hardlinked to the Package Store should stay read-only, \
+                             got {fm:#o}"
                         );
                     }
-                    if *nlink > 1 && *npm_nlink > 1 {
+                    if *fp_linked && *npm_linked {
                         assert_eq!(
                             fm, nm,
                             "hardlinked file mode changed at `{rel}`: before={nm:#o}, after={fm:#o}"
