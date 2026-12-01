@@ -36,6 +36,10 @@ _Avoid_: cached package, store folder, package blob
 The record in the Package Store (`<store>/v2/integrity`) of SHA-512 integrities that npm verified for lockfile entries that have no `integrity` or only a `sha1-` one, keyed by the tarball URL npm fetches, the packument URL and version, or the SHA-1.
 _Avoid_: integrity cache, sha cache
 
+**Git Memo**:
+The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
+_Avoid_: git cache, prepared cache, git index
+
 **Store Lock**:
 The advisory lock on `<store>/store.lock` (and, on Unix, the Package Store root directory) that readers of Store Entries hold shared and `npm-reflink gc` takes exclusively without waiting, so garbage collection never deletes an entry an install is reading and reports the store as busy instead.
 _Avoid_: gc lock, store mutex

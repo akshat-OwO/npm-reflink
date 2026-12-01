@@ -1,0 +1,938 @@
+//! Git dependency cache: reuse what npm prepared for a Git dependency.
+//!
+//! For a Git dependency npm clones the repository (or, for a hosted repository pinned to a full
+//! commit, downloads its tarball), runs `npm install` and `prepare` in it when the package has
+//! build scripts, packs the result with `npm-packlist`, and extracts that packed tarball into
+//! `node_modules`. It does all of that again on every install. pacote also writes the packed
+//! tarball to `_cacache` under its SHA-512, so the Extract Hook can turn it into an ordinary
+//! Store Entry and record which SHA-512 a Git dependency produced.
+//!
+//! The record is keyed by a [`GitKey`]: the pinned `resolved` URL, where npm got the files from
+//! ([`GitSource`]), and every input that can change what npm's preparation produces on this
+//! machine (npm and Node versions, platform, `NODE_ENV`, `ignore-scripts`, and the npm
+//! configuration the inner `npm install` resolves). A later install with the same key
+//! materializes the Store Entry instead of cloning and preparing again. The records live in the
+//! Git memo, `<store>/v2/git`, in the integrity memo's file format.
+//!
+//! The configuration enters the key only as an HMAC-SHA256 digest under a random per-store
+//! secret ([`KeySecret`]), so a stored key reveals nothing about a token that a guess could
+//! confirm.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+
+use crate::{
+    integrity_lookup::{read_record, write_record},
+    store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
+};
+
+/// Directory inside `<store>/v2` that holds the Git memo.
+pub const GIT_MEMO_DIR_NAME: &str = "git";
+
+/// File inside the Git memo directory that holds the [`KeySecret`].
+const SECRET_FILE_NAME: &str = "hmac-key";
+
+/// Length of the [`KeySecret`] in bytes.
+const SECRET_LEN: usize = 32;
+
+/// Version of the rendered key. Bump it when the key's fields or their meaning change, so old
+/// records are never read under the new meaning.
+const KEY_VERSION: u32 = 5;
+
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The config layers of [`GitKeyInputs::config`] that map config keys to encoded values, in
+/// npm's precedence order.
+const CONFIG_LAYERS: [&str; 5] = ["default", "builtin", "global", "user", "env"];
+
+/// The config keys (any case, `-` or `_`) left out of every layer of [`CONFIG_LAYERS`]. Every
+/// other key stays in, even a location or an output setting: npm exports a set value to the
+/// `prepare` script, which may read it, and an extra miss is cheaper than a wrong hit.
+///
+/// The one exception is a deliberate trade-off, not a proof that the key can't matter:
+/// `local-prefix` only says where the consuming project lives, so keying on it would make every
+/// new worktree miss and defeat sharing prepared builds across worktrees (pnpm doesn't key on the
+/// consumer's location either). The inner `npm install` takes its own local prefix from the clone
+/// and never reads this key, but pacote runs `prepare` a second time in npm's own process, whose
+/// `npm_config_local_prefix` (like `INIT_CWD` and `PWD`, which aren't config) holds the consuming
+/// project's path. A `prepare` whose output depends on that path keeps its first result, like
+/// one that depends on the time or the network.
+const EXCLUDED_CONFIG: &[&str] = &["local-prefix"];
+
+/// The variables left out of the `rawEnv` layer, for the reason given at [`EXCLUDED_CONFIG`]:
+/// only the exact lowercase name npm's `set-envs` writes with the consuming project's path.
+/// Variable names are case-sensitive, so another spelling, such as a user's own
+/// `NPM_CONFIG_LOCAL_PREFIX`, reaches the `prepare` script separately and stays in the key.
+const EXCLUDED_RAW_ENV: &[&str] = &["npm_config_local_prefix"];
+
+/// Errors from building a [`GitKey`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum GitKeyError {
+    /// `resolved` is not a `git+<protocol>://` or `git://` URL.
+    #[error("`resolved` is not a git URL")]
+    NotGitUrl,
+    /// `resolved` does not name a full commit SHA, or names a semver range or several commits.
+    #[error("`resolved` is not pinned to a full commit SHA")]
+    NotPinned,
+    /// A required input is empty or malformed.
+    #[error("missing key input `{0}`")]
+    MissingInput(&'static str),
+}
+
+/// Where npm got a Git dependency's files before preparing them.
+///
+/// For a hosted repository pinned to a full commit, pacote downloads the host's archive of that
+/// commit and clones only when the download fails. The archive leaves out `export-ignore` paths
+/// and submodules, so the two sources can prepare different packages from one `resolved` URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitSource {
+    /// The host's archive of the commit (`codeload.github.com/…/tar.gz/<sha>` and the like).
+    Tarball,
+    /// A `git clone` of the repository.
+    Clone,
+}
+
+impl GitSource {
+    /// Both sources, in key order.
+    pub const ALL: [Self; 2] = [Self::Tarball, Self::Clone];
+
+    /// The name used in the rendered key and the worker protocol.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tarball => "tarball",
+            Self::Clone => "clone",
+        }
+    }
+}
+
+/// A random per-store secret that keys every configuration digest in a [`GitKey`].
+///
+/// A plain digest of a config that holds an `_authToken` would let anyone who reads the Git memo
+/// test guesses of the token offline. Keyed by a secret only the store's owner can
+/// read, the digest confirms nothing without that secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeySecret([u8; SECRET_LEN]);
+
+impl KeySecret {
+    /// Wraps raw secret bytes; `None` unless there are exactly 32 of them.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+}
+
+impl std::fmt::Debug for KeySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeySecret(..)")
+    }
+}
+
+/// What the Extract Hook knows about a Git dependency and the npm process installing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitKeyInputs {
+    /// The lockfile `resolved` URL (`git+ssh://git@github.com/o/r.git#<sha>`).
+    pub resolved: String,
+    /// Where npm got the files. Required by [`Self::prepare`]; a lookup that has not settled it
+    /// yet leaves it out.
+    #[serde(default)]
+    pub source: Option<GitSource>,
+    /// The running npm's version.
+    pub npm_version: String,
+    /// `process.versions.node`.
+    pub node_version: String,
+    /// `process.versions.modules`, the native module ABI.
+    pub node_abi: String,
+    /// `process.platform`.
+    pub platform: String,
+    /// `process.arch`.
+    pub arch: String,
+    /// The C library on Linux (`glibc <version>` or `musl`); `None` elsewhere.
+    #[serde(default)]
+    pub libc: Option<String>,
+    /// `NODE_ENV` as npm's process sees it; `None` when unset.
+    #[serde(default)]
+    pub node_env: Option<String>,
+    /// npm's effective `ignore-scripts`.
+    #[serde(default)]
+    pub ignore_scripts: bool,
+    /// The configuration the inner `npm install` that prepares the dependency resolves, as the
+    /// hook reads it from npm's own `Config` with npm's own parser:
+    /// `{"default":{…},"builtin":{…},"global":{…},"user":{…},"env":{…},"rawEnv":{…},"cli":[…]}`.
+    /// Each of [`CONFIG_LAYERS`] maps every own config key to the value npm resolved after `ini`
+    /// decoding and `${VAR}` replacement, including keys that are not config definitions
+    /// (`@scope:registry`, `//host/:_authToken`), encoded as `[type, payload]` so `undefined`,
+    /// `null`, a missing key, and the strings `"undefined"` and `"null"` all differ. `rawEnv` maps
+    /// each `npm_config_*` variable to its exact string, as the dependency's scripts inherit it;
+    /// `cli` is pacote's argument list. The values are opaque here: the key digests them as
+    /// given. Required: without it the hook cannot know what the inner install reads, so nothing
+    /// is memoized.
+    #[serde(default)]
+    pub config: Option<Value>,
+}
+
+/// [`GitKeyInputs`] that passed validation, waiting only for the store's [`KeySecret`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedGitKey {
+    fields: BTreeMap<&'static str, Value>,
+    config: Value,
+}
+
+impl GitKeyInputs {
+    /// Validates the inputs and drops what cannot change the result: credentials in `resolved`,
+    /// the Node patch version as a field of its own, and [`EXCLUDED_CONFIG`]. Needs no secret, so callers can reject
+    /// bad inputs before they write anything.
+    pub fn prepare(&self) -> Result<PreparedGitKey, GitKeyError> {
+        let resolved = normalize_git_resolved(&self.resolved)?;
+        let source = self.source.ok_or(GitKeyError::MissingInput("source"))?;
+        let node_major = self
+            .node_version
+            .trim_start_matches('v')
+            .split('.')
+            .next()
+            .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or(GitKeyError::MissingInput("nodeVersion"))?;
+        for (name, value) in [
+            ("npmVersion", &self.npm_version),
+            ("nodeAbi", &self.node_abi),
+            ("platform", &self.platform),
+            ("arch", &self.arch),
+        ] {
+            if value.is_empty() {
+                return Err(GitKeyError::MissingInput(name));
+            }
+        }
+        let config = effective_config(self.config.as_ref())?;
+
+        let mut fields: BTreeMap<&'static str, Value> = BTreeMap::new();
+        fields.insert("v", KEY_VERSION.into());
+        fields.insert("resolved", resolved.into());
+        fields.insert("source", source.as_str().into());
+        fields.insert("npm", self.npm_version.clone().into());
+        fields.insert("node", node_major.into());
+        fields.insert("abi", self.node_abi.clone().into());
+        fields.insert("platform", self.platform.clone().into());
+        fields.insert("arch", self.arch.clone().into());
+        fields.insert("libc", self.libc.clone().into());
+        fields.insert("nodeEnv", self.node_env.clone().into());
+        fields.insert("ignoreScripts", self.ignore_scripts.into());
+        Ok(PreparedGitKey { fields, config })
+    }
+}
+
+impl PreparedGitKey {
+    /// The key under the store's `secret`. The configuration enters only as an HMAC-SHA256
+    /// digest of its canonical JSON (object keys sorted), so the rendered key never holds a
+    /// config value, an environment variable, or a token.
+    pub fn key(&self, secret: &KeySecret) -> GitKey {
+        let mut fields = self.fields.clone();
+        fields.insert(
+            "config",
+            json_digest(secret, b"config", &self.config).into(),
+        );
+        // A `BTreeMap` serializes in key order, and JSON escapes newlines, so the rendering is
+        // deterministic and fits on one line.
+        GitKey {
+            rendered: serde_json::to_string(&fields).unwrap_or_default(),
+        }
+    }
+}
+
+/// The parts of the hook's `config` the key holds: every layer without [`EXCLUDED_CONFIG`], the
+/// raw variables without [`EXCLUDED_RAW_ENV`], and pacote's arguments as given. `serde_json` maps
+/// are sorted, so the JSON is canonical.
+fn effective_config(config: Option<&Value>) -> Result<Value, GitKeyError> {
+    let malformed = GitKeyError::MissingInput("config");
+    let Some(Value::Object(layers)) = config else {
+        return Err(malformed);
+    };
+    let mut kept = serde_json::Map::new();
+    for name in CONFIG_LAYERS {
+        let Some(Value::Object(layer)) = layers.get(name) else {
+            return Err(malformed);
+        };
+        let layer = layer
+            .iter()
+            .filter(|(key, _)| {
+                let normalized = key.to_ascii_lowercase().replace('_', "-");
+                !EXCLUDED_CONFIG.contains(&normalized.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        kept.insert(name.to_owned(), Value::Object(layer));
+    }
+    let Some(Value::Object(raw_env)) = layers.get("rawEnv") else {
+        return Err(malformed);
+    };
+    if raw_env.values().any(|value| !value.is_string()) {
+        return Err(malformed);
+    }
+    let raw_env = raw_env
+        .iter()
+        .filter(|(name, _)| !EXCLUDED_RAW_ENV.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    kept.insert("rawEnv".to_owned(), Value::Object(raw_env));
+    let Some(cli @ Value::Array(_)) = layers.get("cli") else {
+        return Err(malformed);
+    };
+    kept.insert("cli".to_owned(), cli.clone());
+    Ok(Value::Object(kept))
+}
+
+/// The canonical identity of one Git dependency prepared by one toolchain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitKey {
+    rendered: String,
+}
+
+impl GitKey {
+    /// Builds the key from the hook's inputs under the store's `secret`; see
+    /// [`GitKeyInputs::prepare`] and [`PreparedGitKey::key`].
+    pub fn new(inputs: &GitKeyInputs, secret: &KeySecret) -> Result<Self, GitKeyError> {
+        Ok(inputs.prepare()?.key(secret))
+    }
+
+    /// The one-line canonical form the Git memo stores and compares.
+    pub fn render(&self) -> &str {
+        &self.rendered
+    }
+}
+
+/// Validates that `resolved` is a Git URL pinned to one full commit SHA and drops credentials.
+///
+/// npm writes Git `resolved` URLs as `git+<protocol>://…#<committish>` (hosted shortcuts such as
+/// `github:o/r` become `git+ssh://git@github.com/o/r.git#<sha>`). The fragment may also name a
+/// subdirectory (`#<sha>::path:packages/a`), which stays in the key. HTTP(S) URLs lose their whole
+/// user info, since tokens often sit in the user name; other protocols keep the user name (the
+/// `git` of `git@github.com`) and lose any password.
+pub fn normalize_git_resolved(resolved: &str) -> Result<String, GitKeyError> {
+    let (url, fragment) = resolved.split_once('#').ok_or(GitKeyError::NotPinned)?;
+    let (scheme, rest) = url.split_once("://").ok_or(GitKeyError::NotGitUrl)?;
+    let protocol = match scheme.strip_prefix("git+") {
+        Some(protocol) => protocol,
+        None if scheme == "git" => "git",
+        None => return Err(GitKeyError::NotGitUrl),
+    };
+    if protocol.is_empty() || rest.is_empty() {
+        return Err(GitKeyError::NotGitUrl);
+    }
+
+    let mut commits = 0;
+    for part in fragment.split("::") {
+        if part.starts_with("path:") {
+            continue;
+        }
+        let is_full_sha = matches!(part.len(), 40 | 64)
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !is_full_sha {
+            return Err(GitKeyError::NotPinned);
+        }
+        commits += 1;
+    }
+    if commits != 1 {
+        return Err(GitKeyError::NotPinned);
+    }
+
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..authority_end].rfind('@') {
+        Some(at) => {
+            let userinfo = &rest[..at];
+            let after = &rest[at + 1..];
+            if matches!(protocol, "http" | "https") {
+                after.to_owned()
+            } else {
+                let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+                format!("{user}@{after}")
+            }
+        }
+        None => rest.to_owned(),
+    };
+    Ok(format!("{scheme}://{rest}#{fragment}"))
+}
+
+/// Keyed digest of `value` as JSON, labeled so equal JSON in two fields digests differently.
+fn json_digest(secret: &KeySecret, label: &[u8], value: &impl serde::Serialize) -> String {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    let mut mac = HmacSha256::new(&secret.0);
+    mac.update(label);
+    mac.update(&[0]);
+    mac.update(&json);
+    hex_lower(&mac.finalize())
+}
+
+/// HMAC-SHA256 (RFC 2104) for keys of at most one block, which [`KeySecret`] always is.
+struct HmacSha256 {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl HmacSha256 {
+    const BLOCK: usize = 64;
+
+    fn new(key: &[u8]) -> Self {
+        let mut block = [0u8; Self::BLOCK];
+        if key.len() > Self::BLOCK {
+            let digest = Sha256::digest(key);
+            block[..digest.len()].copy_from_slice(&digest);
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Sha256::new();
+        inner.update(block.map(|b| b ^ 0x36));
+        let mut outer = Sha256::new();
+        outer.update(block.map(|b| b ^ 0x5c));
+        Self { inner, outer }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let mut outer = self.outer;
+        outer.update(self.inner.finalize());
+        outer.finalize().into()
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// The Git memo: `GitKey -> SHA-512` records in `<store>/v2/git/<hh>/<sha256(key)>`. The SHA-512
+/// names the Store Entry that holds what npm extracted for the Git dependency. The
+/// [`KeySecret`] its keys are built with lives beside the records, readable only by its owner.
+#[derive(Debug, Clone)]
+pub struct GitMemo {
+    dir: PathBuf,
+}
+
+impl GitMemo {
+    /// Opens the Git memo of the Package Store rooted at `store_root`. Nothing is created until
+    /// the first [`Self::secret_or_create`] or [`Self::put`].
+    pub fn new(store_root: &Path) -> Self {
+        Self {
+            dir: store_root.join(STORE_VERSION_DIR).join(GIT_MEMO_DIR_NAME),
+        }
+    }
+
+    /// Reads the store's [`KeySecret`], or `None` before the first Git Ingestion created it, in
+    /// which case no record can exist either.
+    pub fn secret(&self) -> io::Result<Option<KeySecret>> {
+        match fs::read(self.dir.join(SECRET_FILE_NAME)) {
+            Ok(bytes) => KeySecret::from_bytes(&bytes).map(Some).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Git memo secret is not 32 bytes",
+                )
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads the store's [`KeySecret`], creating it from the OS random source first if needed.
+    ///
+    /// The secret is written to a private temporary file and hard-linked into place, so a
+    /// concurrent reader sees the whole secret or none, and of two concurrent creators the first
+    /// link wins and both return its secret.
+    pub fn secret_or_create(&self) -> io::Result<KeySecret> {
+        if let Some(secret) = self.secret()? {
+            return Ok(secret);
+        }
+        fs::create_dir_all(&self.dir)?;
+        let mut bytes = [0u8; SECRET_LEN];
+        getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
+        let path = self.dir.join(SECRET_FILE_NAME);
+        let tmp = self.dir.join(format!(
+            "{STAGING_PREFIX}{}-{}-{SECRET_FILE_NAME}",
+            std::process::id(),
+            SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        let linked = write_private(&tmp, &bytes).and_then(|()| fs::hard_link(&tmp, &path));
+        let _ = fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            // No hard links here: create the file in place. A reader that catches it half written
+            // sees a short secret, which reads as an error and costs one miss.
+            Err(_) => match write_private(&path, &bytes) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            },
+        }
+        self.secret()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Git memo secret vanished"))
+    }
+
+    /// Reads the SHA-512 recorded for `key`.
+    pub fn get(&self, key: &GitKey) -> Option<Integrity> {
+        Integrity::parse(&read_record(&self.dir, key.render())?).ok()
+    }
+
+    /// Records `integrity` for `key` atomically.
+    pub fn put(&self, key: &GitKey, integrity: &Integrity) -> io::Result<()> {
+        write_record(&self.dir, key.render(), &integrity.to_sri())
+    }
+}
+
+/// Creates `path` (which must not exist) readable and writable by its owner only, and writes
+/// `bytes` to it.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn secret() -> KeySecret {
+        KeySecret([7; SECRET_LEN])
+    }
+
+    /// Config in the shape the hook sends: layer values encoded as `[type, payload]`.
+    fn config() -> Value {
+        json!({
+            "default": {
+                "registry": ["string", "https://registry.npmjs.org/"],
+                "cache": ["string", "/home/u/.npm"],
+                "progress": ["boolean", true],
+            },
+            "builtin": {},
+            "global": {"save-exact": ["boolean", true]},
+            "user": {
+                "@fixture:registry": ["string", "https://one.example/"],
+                "//one.example/:_authToken": ["string", "tok-secret-value"],
+            },
+            "env": {
+                "legacy-peer-deps": ["boolean", true],
+                "local-prefix": ["string", "/work/tree-a"],
+            },
+            "rawEnv": {
+                "npm_config_legacy_peer_deps": "true",
+                "npm_config_local_prefix": "/work/tree-a",
+            },
+            "cli": ["install", "--force", "--cache=/home/u/.npm", "--prefer-offline=false"],
+        })
+    }
+
+    fn inputs() -> GitKeyInputs {
+        GitKeyInputs {
+            resolved: format!("git+ssh://git@github.com/o/r.git#{SHA}"),
+            source: Some(GitSource::Clone),
+            npm_version: "11.6.2".to_owned(),
+            node_version: "v22.11.0".to_owned(),
+            node_abi: "127".to_owned(),
+            platform: "darwin".to_owned(),
+            arch: "arm64".to_owned(),
+            libc: None,
+            node_env: None,
+            ignore_scripts: false,
+            config: Some(config()),
+        }
+    }
+
+    fn key(inputs: &GitKeyInputs) -> String {
+        GitKey::new(inputs, &secret()).unwrap().render().to_owned()
+    }
+
+    fn with_config(edit: impl FnOnce(&mut Value)) -> String {
+        let mut changed = inputs();
+        edit(changed.config.as_mut().unwrap());
+        key(&changed)
+    }
+
+    #[test]
+    fn key_renders_canonically() {
+        let rendered = key(&inputs());
+        let config = json_digest(
+            &secret(),
+            b"config",
+            &effective_config(Some(&config())).unwrap(),
+        );
+        assert_eq!(
+            rendered,
+            format!(
+                r#"{{"abi":"127","arch":"arm64","config":"{config}","ignoreScripts":false,"libc":null,"node":"22","nodeEnv":null,"npm":"11.6.2","platform":"darwin","resolved":"git+ssh://git@github.com/o/r.git#{SHA}","source":"clone","v":5}}"#
+            )
+        );
+        assert_eq!(config.len(), 64);
+    }
+
+    #[test]
+    fn every_input_changes_the_key() {
+        let base = key(&inputs());
+        let mut variants: Vec<(&str, String)> = Vec::new();
+        let mut push = |name, edit: &dyn Fn(&mut GitKeyInputs)| {
+            let mut changed = inputs();
+            edit(&mut changed);
+            variants.push((name, key(&changed)));
+        };
+        push("resolved", &|i| {
+            i.resolved = format!("git+ssh://git@github.com/o/other.git#{SHA}")
+        });
+        push("subdir", &|i| i.resolved.push_str("::path:pkg"));
+        push("source", &|i| i.source = Some(GitSource::Tarball));
+        push("npm", &|i| i.npm_version = "11.6.3".to_owned());
+        push("node major", &|i| i.node_version = "v24.0.0".to_owned());
+        push("abi", &|i| i.node_abi = "131".to_owned());
+        push("platform", &|i| i.platform = "linux".to_owned());
+        push("arch", &|i| i.arch = "x64".to_owned());
+        push("libc", &|i| i.libc = Some("musl".to_owned()));
+        push("NODE_ENV", &|i| i.node_env = Some("production".to_owned()));
+        push("ignore-scripts", &|i| i.ignore_scripts = true);
+        for (name, edit) in [
+            (
+                "default",
+                (|c: &mut Value| c["default"]["registry"] = json!(["string", "https://r.example/"]))
+                    as fn(&mut Value),
+            ),
+            ("default cache", |c| {
+                c["default"]["cache"] = json!(["string", "/elsewhere"])
+            }),
+            ("default progress", |c| {
+                c["default"]["progress"] = json!(["boolean", false])
+            }),
+            ("builtin", |c| {
+                c["builtin"]["save-exact"] = json!(["boolean", true])
+            }),
+            ("global", |c| {
+                c["global"]["save-exact"] = json!(["boolean", false])
+            }),
+            ("user scope registry", |c| {
+                c["user"]["@fixture:registry"] = json!(["string", "https://two.example/"])
+            }),
+            ("user token", |c| {
+                c["user"]["//one.example/:_authToken"] = json!(["string", "tok-other-value"])
+            }),
+            ("user undefined", |c| {
+                c["user"]["@other:registry"] = json!(["undefined"])
+            }),
+            ("user null", |c| {
+                c["user"]["@other:registry"] = json!(["null"])
+            }),
+            ("user string undefined", |c| {
+                c["user"]["@other:registry"] = json!(["string", "undefined"])
+            }),
+            ("user string null", |c| {
+                c["user"]["@other:registry"] = json!(["string", "null"])
+            }),
+            ("user agent", |c| {
+                c["user"]["user-agent"] = json!(["string", "custom/1"])
+            }),
+            ("user nested undefined", |c| {
+                c["user"]["section"] = json!(["object", {"key": ["undefined"]}])
+            }),
+            ("user nested empty", |c| {
+                c["user"]["section"] = json!(["object", {}])
+            }),
+            ("env", |c| {
+                c["env"]["legacy-peer-deps"] = json!(["boolean", false])
+            }),
+            ("env loglevel", |c| {
+                c["env"]["loglevel"] = json!(["string", "silly"])
+            }),
+            ("raw env value", |c| {
+                c["rawEnv"]["npm_config_legacy_peer_deps"] = json!("1")
+            }),
+            ("raw env empty", |c| {
+                c["rawEnv"]["npm_config_progress"] = json!("")
+            }),
+            ("cli", |c| c["cli"][1] = json!("--no-force")),
+            ("cli cache", |c| c["cli"][2] = json!("--cache=/elsewhere")),
+            ("cli added", |c| {
+                c["cli"].as_array_mut().unwrap().push(json!("--omit=dev"))
+            }),
+            ("layer swap", |c| {
+                let user = c["user"].take();
+                c["user"] = c["global"].take();
+                c["global"] = user;
+            }),
+        ] {
+            let mut changed = inputs();
+            edit(changed.config.as_mut().unwrap());
+            variants.push((name, key(&changed)));
+        }
+        let mut seen = BTreeMap::new();
+        seen.insert(base, "base");
+        for (name, key) in variants {
+            if let Some(previous) = seen.insert(key, name) {
+                panic!("{name} keys like {previous}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_consumer_location_and_node_patch_share_a_key() {
+        let base = key(&inputs());
+        let mut patch = inputs();
+        patch.node_version = "22.12.1".to_owned();
+        assert_eq!(key(&patch), base);
+        for edit in [
+            (|c: &mut Value| c["env"]["local-prefix"] = json!(["string", "/work/tree-b"]))
+                as fn(&mut Value),
+            |c| c["rawEnv"]["npm_config_local_prefix"] = json!("/work/tree-b"),
+            |c| c["user"]["LOCAL_PREFIX"] = json!(["string", "/x"]),
+            |c| {
+                c["env"].as_object_mut().unwrap().remove("local-prefix");
+                c["rawEnv"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("npm_config_local_prefix");
+            },
+            |c| {
+                c["user"] = json!({
+                    "//one.example/:_authToken": ["string", "tok-secret-value"],
+                    "@fixture:registry": ["string", "https://one.example/"],
+                })
+            },
+        ] {
+            assert_eq!(with_config(edit), base);
+        }
+        // npm overwrites only the lowercase name; a user's own spelling reaches `prepare` as is.
+        for spelling in ["NPM_CONFIG_LOCAL_PREFIX", "Npm_Config_Local_Prefix"] {
+            let first = with_config(|c| c["rawEnv"][spelling] = json!("/work/tree-a"));
+            let second = with_config(|c| c["rawEnv"][spelling] = json!("/work/tree-b"));
+            assert_ne!(first, base, "{spelling}");
+            assert_ne!(first, second, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn config_reaches_the_key_only_as_a_keyed_digest() {
+        let rendered = key(&inputs());
+        for leak in [
+            "tok-secret-value",
+            "one.example",
+            "fixture",
+            "legacy",
+            "force",
+        ] {
+            assert!(!rendered.contains(leak), "{leak} in {rendered}");
+        }
+        let other = KeySecret([8; SECRET_LEN]);
+        assert_ne!(
+            GitKey::new(&inputs(), &other).unwrap().render(),
+            rendered.as_str()
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_config_is_rejected() {
+        let mut missing = inputs();
+        missing.config = None;
+        assert_eq!(missing.prepare(), Err(GitKeyError::MissingInput("config")));
+        for edit in [
+            (|c: &mut Value| *c = json!([])) as fn(&mut Value),
+            |c| c["user"] = json!(null),
+            |c| {
+                c.as_object_mut().unwrap().remove("env");
+            },
+            |c| c["cli"] = json!({}),
+            |c| {
+                c.as_object_mut().unwrap().remove("cli");
+            },
+            |c| {
+                c.as_object_mut().unwrap().remove("rawEnv");
+            },
+            |c| c["rawEnv"]["npm_config_x"] = json!(1),
+        ] {
+            let mut bad = inputs();
+            edit(bad.config.as_mut().unwrap());
+            assert_eq!(bad.prepare(), Err(GitKeyError::MissingInput("config")));
+        }
+        let mut no_source = inputs();
+        no_source.source = None;
+        assert_eq!(
+            no_source.prepare(),
+            Err(GitKeyError::MissingInput("source"))
+        );
+        let mut bad_node = inputs();
+        bad_node.node_version = "vx".to_owned();
+        assert_eq!(
+            bad_node.prepare(),
+            Err(GitKeyError::MissingInput("nodeVersion"))
+        );
+    }
+
+    #[test]
+    fn inputs_parse_from_the_hook_json() {
+        let parsed: GitKeyInputs = serde_json::from_value(json!({
+            "resolved": format!("git+ssh://git@github.com/o/r.git#{SHA}"),
+            "source": "clone",
+            "npmVersion": "11.6.2",
+            "nodeVersion": "v22.11.0",
+            "nodeAbi": "127",
+            "platform": "darwin",
+            "arch": "arm64",
+            "config": config(),
+        }))
+        .unwrap();
+        assert_eq!(parsed, inputs());
+    }
+
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        // Test cases 2 (short key) and 6 (key longer than one block).
+        let mut mac = HmacSha256::new(b"Jefe");
+        mac.update(b"what do ya want ");
+        mac.update(b"for nothing?");
+        assert_eq!(
+            hex_lower(&mac.finalize()),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let mut mac = HmacSha256::new(&[0xaa; 131]);
+        mac.update(b"Test Using Larger Than Block-Size Key - Hash Key First");
+        assert_eq!(
+            hex_lower(&mac.finalize()),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn resolved_must_be_a_git_url_pinned_to_one_full_sha() {
+        let sha256 = "c".repeat(64);
+        for ok in [
+            format!("git+ssh://git@github.com/o/r.git#{SHA}"),
+            format!("git+https://github.com/o/r.git#{SHA}"),
+            format!("git+file:///tmp/r.git#{SHA}"),
+            format!("git://example.com/r.git#{SHA}::path:pkg"),
+            format!("git+ssh://git@example.com:o/r.git#{sha256}"),
+        ] {
+            assert_eq!(normalize_git_resolved(&ok).as_deref(), Ok(ok.as_str()));
+        }
+        for (bad, why) in [
+            (
+                "git+ssh://git@github.com/o/r.git".to_owned(),
+                GitKeyError::NotPinned,
+            ),
+            (
+                "git+ssh://git@github.com/o/r.git#main".to_owned(),
+                GitKeyError::NotPinned,
+            ),
+            (
+                format!("git+ssh://h/r.git#{}", &SHA[..12]),
+                GitKeyError::NotPinned,
+            ),
+            (
+                format!("git+ssh://h/r.git#{}", SHA.to_uppercase()),
+                GitKeyError::NotPinned,
+            ),
+            (
+                "git+ssh://h/r.git#semver:^1.0.0".to_owned(),
+                GitKeyError::NotPinned,
+            ),
+            (
+                format!("git+ssh://h/r.git#{SHA}::{SHA}"),
+                GitKeyError::NotPinned,
+            ),
+            (
+                "git+ssh://h/r.git#path:pkg".to_owned(),
+                GitKeyError::NotPinned,
+            ),
+            (
+                format!("https://registry.npmjs.org/a/-/a-1.tgz#{SHA}"),
+                GitKeyError::NotGitUrl,
+            ),
+            (format!("github:o/r#{SHA}"), GitKeyError::NotGitUrl),
+            (format!("git+://h/r.git#{SHA}"), GitKeyError::NotGitUrl),
+        ] {
+            assert_eq!(normalize_git_resolved(&bad), Err(why), "{bad}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_dropped_from_resolved() {
+        for (raw, normalized) in [
+            (
+                format!("git+https://ghp_token@github.com/o/r.git#{SHA}"),
+                format!("git+https://github.com/o/r.git#{SHA}"),
+            ),
+            (
+                format!("git+https://user:pass@example.com/o/r.git#{SHA}"),
+                format!("git+https://example.com/o/r.git#{SHA}"),
+            ),
+            (
+                format!("git+ssh://git:pass@example.com/o/r.git#{SHA}"),
+                format!("git+ssh://git@example.com/o/r.git#{SHA}"),
+            ),
+            (
+                format!("git+ssh://git@example.com:o/r@x.git#{SHA}"),
+                format!("git+ssh://git@example.com:o/r@x.git#{SHA}"),
+            ),
+        ] {
+            assert_eq!(normalize_git_resolved(&raw).unwrap(), normalized);
+        }
+        let mut with_token = inputs();
+        with_token.resolved = format!("git+https://ghp_token@github.com/o/r.git#{SHA}");
+        let mut without = inputs();
+        without.resolved = format!("git+https://github.com/o/r.git#{SHA}");
+        assert_eq!(key(&with_token), key(&without));
+    }
+
+    #[test]
+    fn secret_is_created_once_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let memo = GitMemo::new(dir.path());
+        assert_eq!(memo.secret().unwrap(), None);
+        let created = memo.secret_or_create().unwrap();
+        assert_ne!(created, KeySecret([0; SECRET_LEN]));
+        assert_eq!(memo.secret_or_create().unwrap(), created);
+        assert_eq!(memo.secret().unwrap(), Some(created.clone()));
+        assert_eq!(format!("{created:?}"), "KeySecret(..)");
+        let path = dir.path().join("v2/git").join(SECRET_FILE_NAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join("v2/git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, [SECRET_FILE_NAME]);
+
+        let other = GitMemo::new(tempfile::tempdir().unwrap().path());
+        assert_ne!(other.secret_or_create().unwrap(), created);
+
+        fs::write(&path, b"short").unwrap();
+        assert_eq!(
+            memo.secret().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
