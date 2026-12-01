@@ -495,6 +495,38 @@ pub fn reusable_tarball_integrity(
     Ok(raw)
 }
 
+/// How a tarball memo record relates to npm's cached response for the same URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoCheck {
+    /// No reusable record contradicts the memo (or npm has no record, and would fetch).
+    Agrees,
+    /// npm's cached response varies by request headers: neither the memo nor the cache decides.
+    RequestDependent,
+    /// npm would reuse a cached record with another digest.
+    Superseded,
+}
+
+/// A memo keyed by URL alone stands in for npm's cached response. When npm's cache holds a
+/// record for that URL, the record decides what npm installs: a request-dependent one defers to
+/// npm, and a reusable one with another digest replaces the memo. One index bucket read.
+fn memo_against_cache(cacache_dir: &Path, url: &str, memo: FoundIntegrity) -> MemoCheck {
+    match reusable_tarball_integrity(cacache_dir, url) {
+        Err(TarballMiss::RequestDependent) => MemoCheck::RequestDependent,
+        Err(_) => MemoCheck::Agrees,
+        Ok(raw) => {
+            let same = match Integrity::parse(&raw) {
+                Ok(sha512) => sha512 == memo.sha512,
+                Err(_) => memo.sha1.is_some() && Sha1Digest::parse_sri_only(&raw) == memo.sha1,
+            };
+            if same {
+                MemoCheck::Agrees
+            } else {
+                MemoCheck::Superseded
+            }
+        }
+    }
+}
+
 /// `validateEntry` from `make-fetch-happen`'s `CacheEntry.find`.
 fn is_valid_request_cache_entry(entry: &RequestCacheEntry) -> bool {
     let res_headers = entry.metadata.get("resHeaders");
@@ -727,7 +759,17 @@ impl LocalLookup {
             (None, _) => None,
         };
         if let Some(found) = key.and_then(|k| self.memo.as_ref().and_then(|m| m.get(&k))) {
-            return Ok((found, IntegritySource::Memo));
+            match (tarball_url, self.cacache_dir.as_deref()) {
+                (Some(url), Some(dir)) => match memo_against_cache(dir, url, found) {
+                    MemoCheck::Agrees => return Ok((found, IntegritySource::Memo)),
+                    MemoCheck::RequestDependent => {
+                        return Err(TarballMiss::RequestDependent.to_string());
+                    }
+                    // npm would answer from its newer cached record: read that instead.
+                    MemoCheck::Superseded => {}
+                },
+                _ => return Ok((found, IntegritySource::Memo)),
+            }
         }
 
         let cacache_dir = self
@@ -738,6 +780,11 @@ impl LocalLookup {
             // npm fetches `resolved` directly and caches the response under that URL.
             Some(url) => match read_tarball_integrity(cacache_dir, url) {
                 Ok(found) => (found, IntegritySource::Tarball),
+                // npm's response depends on request headers, so a packument naming this URL
+                // does not tell which variant npm will get.
+                Err(TarballMiss::RequestDependent) => {
+                    return Err(TarballMiss::RequestDependent.to_string());
+                }
                 Err(why) => match self.packument_integrity(cacache_dir, req, version) {
                     // A packument naming the same tarball still vouches for it.
                     Ok(found) => (found, IntegritySource::Packument),
@@ -1421,6 +1468,89 @@ mod tests {
                 .map(|f| f.sha512),
             Some(sha512)
         );
+    }
+
+    #[test]
+    fn npm_cache_records_for_a_resolved_url_overrule_the_memo_and_the_packument() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cacache = dir.path().join("_cacache");
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}");
+        let variant_a = b"variant a";
+        let sha512_a = put_cacache(&cacache, &key, variant_a);
+        // A packument (say from `npm view`) names this URL with variant A's digest.
+        put_cacache(
+            &cacache,
+            &format!("{REQUEST_CACHE_KEY_PREFIX}{URL}"),
+            &packument(&[(
+                "1.0.0",
+                serde_json::json!({ "integrity": sha512_a.to_sri(), "tarball": TARBALL }),
+            )]),
+        );
+        let memo = IntegrityMemo::new(&store);
+        memo.put(
+            &MemoKey::Tarball(TARBALL),
+            FoundIntegrity {
+                sha512: sha512_a,
+                sha1: None,
+            },
+        )
+        .unwrap();
+        // npm cached the response with `Vary: User-Agent`: which variant npm gets depends on the
+        // user agent, so neither the memo nor the packument decides.
+        append_record(
+            &cacache,
+            &key,
+            Some(&sha512_a.to_sri()),
+            npm_record(Some("User-Agent"), serde_json::json!({ "user-agent": "a" })),
+        );
+        let mut lookup = LocalLookup::new(Some(&store), Some(cacache.clone()));
+        let request_dependent = TarballMiss::RequestDependent.to_string();
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap_err(),
+            request_dependent
+        );
+        // Without the memo, the packument naming this URL does not decide either.
+        fs::remove_dir_all(store.join(STORE_VERSION_DIR).join(MEMO_DIR_NAME)).unwrap();
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap_err(),
+            request_dependent
+        );
+        assert_eq!(memo.get(&MemoKey::Tarball(TARBALL)), None);
+        assert_eq!((lookup.stats.memo, lookup.stats.packument), (0, 0));
+
+        // npm refetched the URL and cached other bytes it would reuse: that record replaces a
+        // stale memo.
+        memo.put(
+            &MemoKey::Tarball(TARBALL),
+            FoundIntegrity {
+                sha512: sha512_a,
+                sha1: None,
+            },
+        )
+        .unwrap();
+        let sha512_b = put_cacache(&cacache, &key, b"variant b");
+        let found = lookup.lookup(&request(Some(TARBALL), None)).unwrap();
+        assert_eq!(found.sha512, sha512_b);
+        assert_eq!(lookup.stats.tarball, 1);
+        assert_eq!(
+            memo.get(&MemoKey::Tarball(TARBALL)).map(|f| f.sha512),
+            Some(sha512_b)
+        );
+        // The memo agrees with the record now, so it answers.
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
+            sha512_b
+        );
+        assert_eq!(lookup.stats.memo, 1);
+        // Without any record npm would fetch; the memo stands in for that response.
+        let bucket = crate::cacache::index_bucket_path(&cacache, &key);
+        fs::remove_file(bucket).unwrap();
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
+            sha512_b
+        );
+        assert_eq!(lookup.stats.memo, 2);
     }
 
     #[test]

@@ -966,10 +966,33 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     let ua_a = tgz("ua-pkg", b"module.exports = 'a';\n");
     let ua_b = tgz("ua-pkg", b"module.exports = 'b';\n");
     let ae = tgz("ae-pkg", b"module.exports = 'ae';\n");
-    let registry = LocalTarballRegistry::serve(move |_| {
+    let sha512_a = {
+        use sha2::{Digest as _, Sha512};
+        npm_reflink_core::store::Integrity::from_sha512_bytes(Sha512::digest(&ua_a).into())
+    };
+    let registry = LocalTarballRegistry::serve(move |base_url| {
+        // The packument names variant A's digest for the tarball URL.
+        let packument = json!({
+            "name": "ua-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {
+                "name": "ua-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{base_url}{UA_TARBALL}"),
+                    "integrity": sha512_a.to_sri()
+                }
+            }}
+        })
+        .to_string()
+        .into_bytes();
         move |path: &str, head: &str| {
             let fresh = ("Cache-Control", "public, max-age=31557600".to_owned());
             match path {
+                "/ua-pkg" => Some(RegistryReply {
+                    headers: vec![("Cache-Control", "public, max-age=300".to_owned())],
+                    body: packument.clone(),
+                }),
                 UA_TARBALL => {
                     let b = head
                         .lines()
@@ -1049,8 +1072,8 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     };
     let wait_for_worker = || std::thread::sleep(std::time::Duration::from_millis(500));
     let deferred = "fast-path status=fallback reason=\"missing integrity for \
-                    `node_modules/ua-pkg`: no integrity memo, and npm might not reuse its cached \
-                    tarball: the response depends on request headers\"";
+                    `node_modules/ua-pkg`: npm might not reuse its cached tarball: the response \
+                    depends on request headers\"";
 
     // References: what vanilla npm installs under each user agent, each with its own cache.
     let want_a = project("want-a", "ua-pkg", UA_TARBALL, "variant-a");
@@ -1060,14 +1083,45 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     vanilla(&want_b, &tmp.path().join("want-b.cache"));
     assert_eq!(installed(&want_b, "ua-pkg"), "module.exports = 'b';\n");
 
-    // 1. Vanilla npm caches variant A, fresh for a year, under user agent A.
+    // 1. Vanilla npm caches variant A, fresh for a year, under user agent A, and `npm view`
+    //    caches the packument, which names that URL with variant A's digest.
     let cache = tmp.path().join("npm-cache");
-    vanilla(&project("warm", "ua-pkg", UA_TARBALL, "variant-a"), &cache);
+    let warm = project("warm", "ua-pkg", UA_TARBALL, "variant-a");
+    vanilla(&warm, &cache);
+    let out = isolated_npm_cmd(&warm, tmp.path(), &cache)
+        .args(["view", "ua-pkg@1.0.0", "dist.integrity"])
+        .output()
+        .unwrap();
+    assert_success("npm view", &["view"], &out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        sha512_a.to_sri()
+    );
+    // A memo record for the URL from before the response varied (an older build, or before the
+    // registry added `Vary`) names variant A too.
+    let memo = npm_reflink_core::integrity_lookup::IntegrityMemo::new(&store);
+    let memo_url = registry.url(UA_TARBALL);
+    let memo_key = npm_reflink_core::integrity_lookup::MemoKey::Tarball(&memo_url);
+    memo.put(
+        &memo_key,
+        npm_reflink_core::integrity_lookup::FoundIntegrity {
+            sha512: sha512_a,
+            sha1: None,
+        },
+    )
+    .unwrap();
 
-    // 2. Under user agent B npm revalidates and gets variant B; the Fast-Path does not install A.
+    // 2. Under user agent B, from the same starting cache, vanilla npm revalidates and gets
+    //    variant B. The hooked install defers before the memo or the packument can decide.
+    let same_start = tmp.path().join("npm-cache-copy");
+    copy_dir_recursive(&cache, &same_start);
+    let vanilla_b = project("vanilla-b", "ua-pkg", UA_TARBALL, "variant-b");
+    vanilla(&vanilla_b, &same_start);
+    assert_eq!(installed(&vanilla_b, "ua-pkg"), "module.exports = 'b';\n");
     let switched = project("switched", "ua-pkg", UA_TARBALL, "variant-b");
     let log = hooked(&switched, &cache);
     assert!(log.contains(deferred), "{log}");
+    assert!(log.contains("memo=0 packument=0 tarball=0"), "{log}");
     assert_project_matches(&want_b, &switched);
     wait_for_worker();
 
@@ -1078,12 +1132,9 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     assert!(log.contains(deferred), "{log}");
     assert_project_matches(&want_a, &back);
     wait_for_worker();
-    assert!(
-        !store.join("v2/integrity").exists()
-            || fs::read_dir(store.join("v2/integrity"))
-                .unwrap()
-                .next()
-                .is_none(),
+    assert_eq!(
+        memo.get(&memo_key).map(|f| f.sha512),
+        Some(sha512_a),
         "a response that varies by user agent was memoized"
     );
 
