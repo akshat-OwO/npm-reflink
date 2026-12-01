@@ -13,7 +13,7 @@ use npm_reflink_core::{
     eligibility::{NpmConfig, NpmRuntime, Platform},
     store::STORE_DIR_ENV,
 };
-use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError};
+use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError, HARDLINKS_ENV};
 
 use super::{
     AdminEnv,
@@ -240,22 +240,38 @@ fn filesystem_check(env: &AdminEnv, probe: ProbeFn<'_>) -> Check {
             "skipped: the store has no existing parent directory".to_owned(),
         );
     };
+    let hardlinks_disabled = env.vars.get(HARDLINKS_ENV).is_some_and(|v| v == "0");
     match probe(&store_side, &env.cwd) {
         Err(err) => Check::new(
             Level::Warn,
             "filesystem",
             format!("could not probe store <-> {cwd}: {err}"),
         ),
-        Ok(caps) if caps.clone_supported => Check::new(
-            Level::Ok,
-            "filesystem",
-            format!(
-                "store <-> {cwd}: copy-on-write clones ({})",
-                caps.shared_backend
-            ),
-        ),
+        Ok(caps) if caps.clone_supported => {
+            let detail = if caps.shared_backend == Backend::Hardlink && !hardlinks_disabled {
+                format!(
+                    "store <-> {cwd}: hardlinks for regular packages, copy-on-write clones ({}) \
+                     for packages with install scripts",
+                    caps.mutable_backend
+                )
+            } else if caps.shared_backend == Backend::Hardlink && hardlinks_disabled {
+                format!(
+                    "store <-> {cwd}: copy-on-write clones ({}) (hardlinks disabled via {HARDLINKS_ENV}=0)",
+                    caps.mutable_backend
+                )
+            } else {
+                format!(
+                    "store <-> {cwd}: copy-on-write clones ({})",
+                    caps.mutable_backend
+                )
+            };
+            Check::new(Level::Ok, "filesystem", detail)
+        }
         Ok(caps) => {
             let how = match caps.shared_backend {
+                Backend::Hardlink if hardlinks_disabled => {
+                    "copies every package (hardlinks disabled via NPM_REFLINK_HARDLINKS=0)"
+                }
                 Backend::Hardlink => "hardlinks packages, copies those with install scripts",
                 _ => "copies every package",
             };
@@ -417,7 +433,7 @@ fn probe_writable(dir: &Path) -> io::Result<()> {
 mod tests {
     use std::{collections::BTreeMap, fs, path::Path};
 
-    use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError};
+    use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError, HARDLINKS_ENV};
     use tempfile::TempDir;
 
     use super::{DoctorInputs, Level, checks, render};
@@ -467,6 +483,19 @@ mod tests {
                 src_dev: 16_777_230,
                 dst_dev: 16_777_234,
             }),
+        })
+    }
+
+    fn linux_reflink_with_hardlinks(_a: &Path, _b: &Path) -> Result<Capabilities, FsError> {
+        Ok(Capabilities {
+            src_dev: 2,
+            dst_dev: 2,
+            same_device: true,
+            clone_supported: true,
+            hardlink_supported: true,
+            shared_backend: Backend::Hardlink,
+            mutable_backend: Backend::Reflink,
+            fallback_reason: None,
         })
     }
 
@@ -669,5 +698,36 @@ mod tests {
             assert_eq!(checks[2].level, Level::Fail, "{checks:?}");
             assert!(render(&checks).contains("1 problem"));
         }
+    }
+
+    #[test]
+    fn filesystem_check_describes_linux_hardlink_and_reflink_split() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let env = env_with(&home, &[]);
+        let default_checks = checks(&DoctorInputs {
+            env: &env,
+            bin_version: "1.0.0",
+            bin_path: None,
+            probe: &linux_reflink_with_hardlinks,
+        });
+        assert_eq!(default_checks[3].level, Level::Ok, "{default_checks:?}");
+        assert_eq!(
+            default_checks[3].detail,
+            "store <-> ~/project: hardlinks for regular packages, copy-on-write clones (reflink) for packages with install scripts"
+        );
+
+        let opt_out = env_with(&home, &[(HARDLINKS_ENV, "0".to_owned())]);
+        let opt_out_checks = checks(&DoctorInputs {
+            env: &opt_out,
+            bin_version: "1.0.0",
+            bin_path: None,
+            probe: &linux_reflink_with_hardlinks,
+        });
+        assert_eq!(opt_out_checks[3].level, Level::Ok, "{opt_out_checks:?}");
+        assert_eq!(
+            opt_out_checks[3].detail,
+            "store <-> ~/project: copy-on-write clones (reflink) (hardlinks disabled via NPM_REFLINK_HARDLINKS=0)"
+        );
     }
 }

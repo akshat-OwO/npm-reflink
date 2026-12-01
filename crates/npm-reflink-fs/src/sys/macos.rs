@@ -102,6 +102,64 @@ pub(crate) fn read_umask() -> u32 {
     u32::from(previous)
 }
 
+const HARDLINK_MARKER_XATTR: &std::ffi::CStr = c"user.npm_reflink.hardlinked";
+
+/// Marks `dir` (without following symlinks) as containing Store-backed hardlinked files.
+pub(crate) fn set_hardlink_marker(dir: &Path) {
+    let Ok(path_c) = path_to_cstring(dir) else {
+        return;
+    };
+    let val = b"1";
+    // SAFETY: `path_c` and `HARDLINK_MARKER_XATTR` are valid NUL-terminated C strings, `val`
+    // points to 1 valid byte, and `XATTR_NOFOLLOW` avoids dereferencing symlinks.
+    let _ = unsafe {
+        libc::setxattr(
+            path_c.as_ptr(),
+            HARDLINK_MARKER_XATTR.as_ptr(),
+            val.as_ptr().cast(),
+            val.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+}
+
+/// Returns `true` when `dir` (without following symlinks) carries [`HARDLINK_MARKER_XATTR`].
+pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
+    let Ok(path_c) = path_to_cstring(dir) else {
+        return false;
+    };
+    // SAFETY: `path_c` and `HARDLINK_MARKER_XATTR` are valid NUL-terminated C strings; passing a
+    // null buffer with size 0 queries attribute existence without writing memory.
+    let rc = unsafe {
+        libc::getxattr(
+            path_c.as_ptr(),
+            HARDLINK_MARKER_XATTR.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    rc >= 0
+}
+
+/// Removes [`HARDLINK_MARKER_XATTR`] from `dir` (without following symlinks).
+pub(crate) fn clear_hardlink_marker(dir: &Path) {
+    let Ok(path_c) = path_to_cstring(dir) else {
+        return;
+    };
+    // SAFETY: `path_c` and `HARDLINK_MARKER_XATTR` are valid NUL-terminated C strings and
+    // `XATTR_NOFOLLOW` avoids dereferencing symlinks.
+    let _ = unsafe {
+        libc::removexattr(
+            path_c.as_ptr(),
+            HARDLINK_MARKER_XATTR.as_ptr(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+}
+
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(

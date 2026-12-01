@@ -29,3 +29,11 @@ pub(crate) fn read_umask() -> u32 {
 pub(crate) fn is_pid_dead(_pid: u32) -> bool {
     false
 }
+
+pub(crate) fn set_hardlink_marker(_dir: &Path) {}
+
+pub(crate) fn has_hardlink_marker(_dir: &Path) -> bool {
+    false
+}
+
+pub(crate) fn clear_hardlink_marker(_dir: &Path) {}

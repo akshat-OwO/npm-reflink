@@ -999,3 +999,140 @@ fn fast_path_asks_the_hook_for_git_keys() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+/// A script-free Git dependency materialized by a warm `npm ci --ignore-scripts` (hardlinked on
+/// Linux) must be isolated into private writable files when a subsequent bare `npm install` hits
+/// `noop` and runs a root `postinstall` that patches it in place, leaving the Package Store
+/// entry untouched.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_dependency_retained_from_ignore_scripts_is_isolated_for_root_postinstall() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if skip() || !common::active_npm_has_lifecycle_api() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+
+    // Seed the Git Memo with `--ignore-scripts`.
+    let seed = f.project("seed-ign", true);
+    f.copy_lockfile(&vanilla, &seed);
+    let mut seed_cmd = hooked_npm_cmd(
+        &seed,
+        f.tmp.path(),
+        &f.hooked_cache,
+        &f.store,
+        &f.hook,
+        true,
+    );
+    f.env(&mut seed_cmd, PRIVATE);
+    seed_cmd
+        .env("NODE_OPTIONS", &f.hooked_options)
+        .args(["ci", "--ignore-scripts"]);
+    let seed_out = seed_cmd.output().unwrap();
+    assert_success("seed git ci --ignore-scripts", &seed_out);
+    wait_for_git_records(&f.store, 2);
+
+    // Warm project with a root `postinstall` that patches `node_modules/hosted/index.js` in place.
+    let patched_body = "module.exports = 'hosted-patched';\n";
+    let proj = f.project("git-patch", true);
+    f.copy_lockfile(&vanilla, &proj);
+    let mut pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(proj.join("package.json")).unwrap()).unwrap();
+    pkg["scripts"] = json!({ "postinstall": "node patch-hosted.js" });
+    fs::write(proj.join("package.json"), pkg.to_string()).unwrap();
+    fs::write(
+        proj.join("patch-hosted.js"),
+        format!(
+            "require('node:fs').writeFileSync('node_modules/hosted/index.js', {});\n",
+            serde_json::to_string(patched_body).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1. Warm Fast-Path `npm ci --ignore-scripts` (hardlinks `hosted` on Linux).
+    let mut ci_cmd = hooked_npm_cmd(
+        &proj,
+        f.tmp.path(),
+        &f.hooked_cache,
+        &f.store,
+        &f.hook,
+        true,
+    );
+    f.env(&mut ci_cmd, OFFLINE);
+    ci_cmd
+        .env("NODE_OPTIONS", &f.hooked_options)
+        .args(["ci", "--ignore-scripts"]);
+    let ci_out = ci_cmd.output().unwrap();
+    assert_success("warm git ci --ignore-scripts", &ci_out);
+    let ci_log = stderr(&ci_out);
+    assert!(ci_log.contains("fast-path status=done "), "{ci_log}");
+
+    // Locate the Store Entry holding `hosted/index.js` to verify it stays untouched.
+    let store_hosted_index = find_store_entry_file(&f.store, "hosted", "index.js")
+        .expect("hosted Store Entry must exist");
+    let orig_store_bytes = fs::read_to_string(&store_hosted_index).unwrap();
+    assert_eq!(orig_store_bytes, "module.exports = 'hosted';\n");
+
+    // 2. Bare `npm install` hits `noop` before Git resolution, isolates the retained Git
+    //    dependency, and runs root `postinstall` to patch `node_modules/hosted/index.js`.
+    let mut install_cmd = hooked_npm_cmd(
+        &proj,
+        f.tmp.path(),
+        &f.hooked_cache,
+        &f.store,
+        &f.hook,
+        true,
+    );
+    f.env(&mut install_cmd, OFFLINE);
+    install_cmd
+        .env("NODE_OPTIONS", &f.hooked_options)
+        .arg("install");
+    let install_out = install_cmd.output().unwrap();
+    assert_success("bare npm install patching retained git dep", &install_out);
+    let install_log = stderr(&install_out);
+    assert!(
+        install_log.contains("fast-path status=noop "),
+        "{install_log}"
+    );
+
+    let hosted_index = proj.join("node_modules/hosted/index.js");
+    assert_eq!(fs::read_to_string(&hosted_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&hosted_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(&store_hosted_index).unwrap(),
+        orig_store_bytes,
+        "root postinstall patching retained Git dependency must never modify the Package Store"
+    );
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn find_store_entry_file(store_root: &Path, pkg_name: &str, file: &str) -> Option<PathBuf> {
+    for subdir in ["v2/writable-entries", "v2/entries"] {
+        let base = store_root.join(subdir);
+        let Ok(shards) = fs::read_dir(&base) else {
+            continue;
+        };
+        for shard in shards.flatten() {
+            let Ok(entries) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let pkg_json = entry.path().join("package.json");
+                if let Ok(raw) = fs::read_to_string(&pkg_json)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && val.get("name").and_then(|v| v.as_str()) == Some(pkg_name)
+                {
+                    let target = entry.path().join(file);
+                    if target.is_file() {
+                        return Some(target);
+                    }
+                }
+            }
+        }
+    }
+    None
+}

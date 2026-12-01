@@ -224,7 +224,7 @@ npm-reflink uses the fastest method the filesystem supports.
 | Filesystem | Method |
 | --- | --- |
 | macOS APFS | `clonefile` of each package directory. Under a umask other than `022`, or with an npm `umask` config, npm-reflink then `chmod`s the clone to npm's modes. |
-| Linux Btrfs, XFS with `reflink=1` | `FICLONE` per file |
+| Linux Btrfs, XFS with `reflink=1` | Hardlinks to the read-only Store Entry for regular packages. Packages with install scripts, installs that run root or workspace lifecycle scripts (such as `patch-package`), restrictive umasks, `NPM_REFLINK_HARDLINKS=0`, and Ingestion use `FICLONE` per file. |
 | Other filesystems, such as ext4 and tmpfs | Hardlinks to the read-only Store Entry. Packages with install scripts get a real copy, so a script never writes into the store. |
 | Store and project on different devices | Real copy |
 

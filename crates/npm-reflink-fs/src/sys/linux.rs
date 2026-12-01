@@ -61,6 +61,33 @@ pub(crate) fn parse_status_umask(status: &str) -> Option<u32> {
         .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
 }
 
+/// Extended attribute placed on a package root directory when Materialization hardlinked files
+/// from a read-only Store Entry into it, so a later script-enabled `npm install` can still tell
+/// Store-backed read-only files apart from vanilla-installed files even after `gc` drops `nlink`
+/// to `1`.
+const HARDLINK_MARKER_XATTR: &str = "user.npm_reflink.hardlinked";
+
+/// Marks `dir` (without following symlinks) as containing Store-backed hardlinked files.
+/// Best-effort: filesystems without `user.*` extended attributes ignore this silently.
+pub(crate) fn set_hardlink_marker(dir: &Path) {
+    let _ = rustix::fs::lsetxattr(
+        dir,
+        HARDLINK_MARKER_XATTR,
+        b"1",
+        rustix::fs::XattrFlags::empty(),
+    );
+}
+
+/// Returns `true` when `dir` (without following symlinks) carries [`HARDLINK_MARKER_XATTR`].
+pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
+    rustix::fs::lgetxattr_query(dir, HARDLINK_MARKER_XATTR).is_ok()
+}
+
+/// Removes [`HARDLINK_MARKER_XATTR`] from `dir` (without following symlinks).
+pub(crate) fn clear_hardlink_marker(dir: &Path) {
+    let _ = rustix::fs::lremovexattr(dir, HARDLINK_MARKER_XATTR);
+}
+
 /// Returns `true` when `/proc` is mounted and no process directory exists for `pid`.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     if pid == 0 {

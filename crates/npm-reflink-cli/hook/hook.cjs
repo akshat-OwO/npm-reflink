@@ -1315,10 +1315,194 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
   const clonedSpecs = new WeakSet();
   const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
   const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
-  const npmConfig = gitCacheEnabled ? captureNpmConfig(path, npmDir) : null;
+  const npmConfig = captureNpmConfig(path, npmDir);
   const linkedIntegrity = new Map();
   let client = null;
+  let projectMutablePromise = null;
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
+
+  // Shared once-per-prefix retained-tree isolation helper used by both `Arborist#reify` and
+  // `@npmcli/run-script`. On npm 12, `npm install` runs root `preinstall` before calling
+  // `Arborist#reify`, so isolating before `@npmcli/run-script` ensures fallback installs
+  // (`--install-strategy=nested`, positional args, `npm update`, etc.) break retained Store
+  // hardlinks before root `preinstall` can write to dependencies.
+  const isolatedPrefixes = new Map();
+  function isolateTreeOnce(prefix, opts) {
+    const resolved = path.resolve(prefix);
+    if (isolatedPrefixes.has(resolved)) {
+      return isolatedPrefixes.get(resolved);
+    }
+    const promise = (async () => {
+      if (!fs.existsSync(path.join(resolved, 'node_modules'))) {
+        return;
+      }
+      const hardlinksDisabled = process.env.NPM_REFLINK_HARDLINKS === '0';
+      const needsPrivate = hardlinksDisabled || (await needsMutableForProjectScripts(opts));
+      if (!needsPrivate) {
+        return;
+      }
+      ensureClient(opts);
+      if (client && !client.dead) {
+        await client.request({
+          op: 'isolate-tree',
+          cwd: resolved,
+          umask: typeof opts.umask === 'number' ? opts.umask : undefined,
+        });
+      }
+    })();
+    isolatedPrefixes.set(resolved, promise);
+    return promise;
+  }
+
+  // Wrap `@npmcli/run-script` before npm loads its command modules so npm 12's pre-reify root
+  // `preinstall` sees private writable dependency files even when Fast-Path fell back early.
+  (function patchRunScript() {
+    let rsPath;
+    let originalRunScript;
+    try {
+      rsPath = require.resolve('@npmcli/run-script', { paths: [npmDir] });
+      originalRunScript = require(rsPath);
+    } catch {
+      return;
+    }
+    if (typeof originalRunScript !== 'function' || originalRunScript.npmReflinkRunScriptHook) {
+      return;
+    }
+    const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+      try {
+        const cfg = npmConfig && npmConfig.config;
+        const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
+        const isDry = Boolean(
+          getCfg('dry-run') || getCfg('package-lock-only') || getCfg('global'),
+        );
+        if (!isDry) {
+          const prefix = path.resolve(
+            (cfg && typeof cfg.localPrefix === 'string' && cfg.localPrefix) ||
+              (typeof options.path === 'string' && options.path) ||
+              process.cwd(),
+          );
+          await isolateTreeOnce(prefix, {
+            cache: getCfg('cache'),
+            umask: getCfg('umask'),
+            ignoreScripts: Boolean(getCfg('ignore-scripts')),
+          });
+        }
+      } catch (err) {
+        debugLog(`isolate-tree before run-script failed: ${err && err.message}`);
+      }
+      return originalRunScript.call(this, options);
+    };
+    Object.assign(wrappedRunScript, originalRunScript);
+    wrappedRunScript.npmReflinkRunScriptHook = true;
+    if (require.cache[rsPath]) {
+      require.cache[rsPath].exports = wrappedRunScript;
+    }
+  })();
+
+  // Wrap `Arborist.prototype.reify` so any fallback incremental install (`--install-strategy=nested`,
+  // positional args, `npm update`, etc.) that retains existing hardlinked packages isolates their
+  // Store-backed files before Arborist runs project lifecycle scripts or returns under
+  // `NPM_REFLINK_HARDLINKS=0`.
+  (function patchArboristReify() {
+    let Arborist;
+    try {
+      Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    } catch {
+      return;
+    }
+    const proto = Arborist && Arborist.prototype;
+    const originalReify = proto && proto.reify;
+    if (typeof originalReify !== 'function' || originalReify.npmReflinkReifyHook) {
+      return;
+    }
+    const wrappedReify = async function npmReflinkReify(options = {}) {
+      try {
+        const opts = { ...this.options, ...options };
+        const prefix = path.resolve((typeof this.path === 'string' && this.path) || process.cwd());
+        const isDry = Boolean(opts.dryRun || opts.packageLockOnly || opts.global);
+        if (!isDry) {
+          await isolateTreeOnce(prefix, opts);
+        }
+      } catch (err) {
+        debugLog(`isolate-tree before reify failed: ${err && err.message}`);
+      }
+      return originalReify.call(this, options);
+    };
+    wrappedReify.npmReflinkReifyHook = true;
+    proto.reify = wrappedReify;
+  })();
+
+  // Root and workspace lifecycle scripts (for example `postinstall: "patch-package"`) can edit
+  // any dependency in `node_modules` in place. When scripts are enabled and the project declares
+  // such a script, request private inodes (`mutable: true`: `FICLONE` on Linux Btrfs/XFS, copy on
+  // ext4) so in-place patches neither fail with `EACCES` nor modify a shared Store Entry during a
+  // privileged install.
+  function needsMutableForProjectScripts(opts) {
+    if (projectMutablePromise) {
+      return projectMutablePromise;
+    }
+    projectMutablePromise = (async () => {
+      if (opts && opts.ignoreScripts === true) {
+        return false;
+      }
+      const cfg = npmConfig && npmConfig.config;
+      if (cfg && typeof cfg.get === 'function' && cfg.get('ignore-scripts')) {
+        return false;
+      }
+      const prefix =
+        (cfg && typeof cfg.localPrefix === 'string' && cfg.localPrefix) || process.cwd();
+      const hasInstallScript = (dir, pkg, events) => {
+        const scripts = pkg && typeof pkg.scripts === 'object' && pkg.scripts ? pkg.scripts : null;
+        if (
+          scripts &&
+          events.some((ev) => typeof scripts[ev] === 'string' && scripts[ev].length > 0)
+        ) {
+          return true;
+        }
+        return Boolean(pkg && pkg.gypfile !== false && fs.existsSync(path.join(dir, 'binding.gyp')));
+      };
+      let rootPkg;
+      try {
+        rootPkg = JSON.parse(fs.readFileSync(path.join(prefix, 'package.json'), 'utf8'));
+      } catch {
+        return !cfg;
+      }
+      if (
+        hasInstallScript(prefix, rootPkg, [
+          ...ROOT_LIFECYCLE_EVENTS,
+          'predependencies',
+          'dependencies',
+          'postdependencies',
+        ])
+      ) {
+        return true;
+      }
+      if (rootPkg && rootPkg.workspaces) {
+        try {
+          const mapWorkspaces = require(
+            require.resolve('@npmcli/map-workspaces', { paths: [npmDir] }),
+          );
+          const workspaces = await mapWorkspaces({ cwd: prefix, pkg: rootPkg });
+          for (const wsDir of workspaces.values()) {
+            try {
+              const wsPkg = JSON.parse(fs.readFileSync(path.join(wsDir, 'package.json'), 'utf8'));
+              if (
+                hasInstallScript(wsDir, wsPkg, ['preinstall', 'install', 'postinstall', 'prepare'])
+              ) {
+                return true;
+              }
+            } catch {
+              return true;
+            }
+          }
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    })();
+    return projectMutablePromise;
+  }
 
   // A registry tarball whose lockfile entry has no integrity gets a memo key: the URL npm fetches
   // it from, or, without `resolved`, the packument URL and version npm asks the registry for.
@@ -1482,7 +1666,14 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         }
       }
       if (source) {
-        const res = await worker.request({ op: 'git-extract', key: { ...key, source }, dest, umask });
+        const mutable = await needsMutableForProjectScripts(opts);
+        const res = await worker.request({
+          op: 'git-extract',
+          key: { ...key, source },
+          dest,
+          mutable,
+          umask,
+        });
         answered = Boolean(res);
         if (res && res.ok && res.hit) {
           stats.gitHit += 1;
@@ -1564,7 +1755,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     // umask (`fetcher.js` `#entryMode`). JSON drops it when unset, and the worker then uses 0.
     const umask = opts.umask;
     return (async () => {
-      const res = await client.request({ op: 'extract', integrity, dest, mutable: false, umask });
+      const mutable = await needsMutableForProjectScripts(opts);
+      const res = await client.request({ op: 'extract', integrity, dest, mutable, umask });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
         debugLog(`extract hit (${res.source}${res.mutable ? ', mutable' : ''}) ${dest}`);

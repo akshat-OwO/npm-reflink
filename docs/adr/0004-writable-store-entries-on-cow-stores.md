@@ -4,7 +4,7 @@ On a Package Store where `clonefile` clones directory trees (macOS APFS), Ingest
 
 Every other store keeps read-only entries (`0555` directories, `0444` files plus execute bits) in `<store>/v2/entries/<hex[0..2]>/<hex[2..]>`. `v2/entries` stays read-only on every platform: this build never writes a writable entry there and never relaxes modes inside it.
 
-Read-only modes protected shared inodes. That only matters where Materialization hardlinks, and a store that clones whole directories never hands a Store Entry inode to `node_modules`. Linux `FICLONE` stores keep read-only entries in `v2/entries`, because Materialization there falls back to hardlinks file by file.
+Read-only modes protected shared inodes. That only matters where Materialization hardlinks, and a store that clones whole directories never hands a Store Entry inode to `node_modules`. Linux `FICLONE` stores keep read-only entries in `v2/entries`, because Materialization hardlinks regular packages there and uses `FICLONE` for mutable packages.
 
 ## Separate namespace and safe downgrade
 

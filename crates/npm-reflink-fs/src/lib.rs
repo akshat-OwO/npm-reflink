@@ -4,9 +4,12 @@
 //! fastest copy-on-write or linking backend supported by the underlying filesystem:
 //!
 //! - **macOS APFS:** whole-directory `clonefile(src, dst, 0)`
-//! - **Linux Btrfs / XFS (`reflink=1`):** per-file `FICLONE` ioctl
+//! - **Linux Btrfs / XFS (`reflink=1`):** per-file hardlinks to read-only Store Entries for
+//!   [`Mode::Shared`] (1 `link(2)` syscall per file); per-file `FICLONE` ioctl for
+//!   [`Mode::Mutable`], writable Store Entries, restrictive umasks, and cross-subvolume clones
 //! - **Non-CoW filesystems (ext4, tmpfs):** hardlinks to read-only Store Entries for
-//!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`] and for writable Store Entries
+//!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`], writable Store Entries, and
+//!   restrictive umasks
 //! - **Cross-device (`EXDEV`) or unsupported clone:** real recursive copy with cached fallback
 //!   diagnostics for `doctor` and `NPM_REFLINK_DEBUG=1`
 //!
@@ -49,6 +52,16 @@ use crate::validate::{
 /// non-empty value other than `"0"`.
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 
+/// Environment variable that disables hardlink Materialization when set to `"0"`, forcing
+/// private inodes (`FICLONE` on Linux Btrfs/XFS, copies on non-CoW filesystems) in both
+/// Fast-Path Install and Extract Hook.
+pub const HARDLINKS_ENV: &str = "NPM_REFLINK_HARDLINKS";
+
+/// Returns `true` when [`HARDLINKS_ENV`] is set to `"0"`.
+pub fn hardlinks_disabled_by_env() -> bool {
+    std::env::var_os(HARDLINKS_ENV).is_some_and(|v| v == "0")
+}
+
 static PROCESS_UMASK: OnceLock<Umask> = OnceLock::new();
 
 /// Returns the process umask, read on the first call and cached for the life of the process.
@@ -81,10 +94,11 @@ struct Masks {
 pub enum Mode {
     /// Package without lifecycle install scripts.
     ///
-    /// On non-CoW filesystems, files may be hardlinks to read-only Store Entry files, so they stay
-    /// read-only. A writable Store Entry is never hardlinked. Every other file, and every
-    /// directory, is owner-writable like an npm install, so `node_modules` can be removed or
-    /// patched normally.
+    /// On Linux (including Btrfs and XFS) and other non-`clonefile` filesystems, files may be
+    /// hardlinks to read-only Store Entry files, so they stay read-only. A writable Store Entry is
+    /// never hardlinked, and a umask that hides group or other access never hardlinks either. Every
+    /// other file, and every directory, is owner-writable like an npm install, so `node_modules`
+    /// can be removed or patched normally.
     Shared,
     /// Package whose build scripts may write into it (for example, `hasInstallScript: true`).
     ///
@@ -100,8 +114,8 @@ pub enum Backend {
     Clonefile,
     /// Linux per-file `FICLONE` copy-on-write ioctl (Btrfs, XFS with `reflink=1`).
     Reflink,
-    /// Per-file hardlinks to read-only Store Entry files (non-CoW filesystems, [`Mode::Shared`]).
-    /// Never used for a writable Store Entry.
+    /// Per-file hardlinks to read-only Store Entry files ([`Mode::Shared`] on Linux and non-CoW
+    /// filesystems). Never used for a writable Store Entry or under a hiding umask.
     Hardlink,
     /// Recursive byte-for-byte copy fallback.
     Copy,
@@ -374,6 +388,7 @@ struct MaterializerInner {
 pub struct Materializer {
     inner: Arc<MaterializerInner>,
     umask: Umask,
+    hardlinks_enabled: bool,
 }
 
 impl Default for Materializer {
@@ -384,18 +399,30 @@ impl Default for Materializer {
 
 impl Materializer {
     /// Creates a new `Materializer` with an empty device-pair cache that applies the process
-    /// umask ([`process_umask`]).
+    /// umask ([`process_umask`]) and honors [`HARDLINKS_ENV`].
     pub fn new() -> Self {
         Self::with_umask(process_umask())
     }
 
     /// Creates a new `Materializer` with an empty device-pair cache that applies `umask` instead
-    /// of the process umask.
+    /// of the process umask and honors [`HARDLINKS_ENV`].
     pub fn with_umask(umask: Umask) -> Self {
         Self {
             inner: Arc::default(),
             umask,
+            hardlinks_enabled: !hardlinks_disabled_by_env(),
         }
+    }
+
+    /// Overrides whether [`Mode::Shared`] may use hardlinks, regardless of [`HARDLINKS_ENV`].
+    pub fn with_hardlinks(mut self, enabled: bool) -> Self {
+        self.hardlinks_enabled = enabled;
+        self
+    }
+
+    /// Returns whether hardlink Materialization is enabled for [`Mode::Shared`].
+    pub fn hardlinks_enabled(&self) -> bool {
+        self.hardlinks_enabled
     }
 
     /// Returns the umask this `Materializer` applies to the files and directories it writes.
@@ -455,6 +482,78 @@ impl Materializer {
             EntryKind::Writable => Source::WritableEntry,
         };
         self.materialize_masked(entry.path(), dst, mode, masks, source)
+    }
+
+    /// Atomically replaces a hardlinked regular file `path` with a private writable file (via
+    /// `FICLONE` on Linux when supported, otherwise a byte copy) having npm's mode under
+    /// `contents_umask`, without modifying the shared Store Entry inode.
+    pub fn isolate_hardlinked_file(
+        &self,
+        path: &Path,
+        contents_umask: Umask,
+    ) -> Result<(), FsError> {
+        let parent = existing_parent(path)?;
+        let mut src_file = fs::File::open(path).map_err(|source| FsError::Io {
+            operation: "open",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let src_meta = src_file.metadata().map_err(|source| FsError::Metadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".npm-reflink-iso-")
+            .tempfile_in(parent)
+            .map_err(|source| FsError::Copy {
+                src: path.to_path_buf(),
+                dst: parent.to_path_buf(),
+                source,
+            })?;
+
+        #[cfg(target_os = "linux")]
+        let cloned = {
+            let dev = sys::device_id(&src_meta);
+            let pair = DevicePair {
+                src_dev: dev,
+                dst_dev: dev,
+            };
+            let cached = self.get_cached(pair);
+            if !matches!(cached.clone, Some(CachedClone::Unsupported(_))) {
+                match sys::linux::ficlone(&src_file, tmp.as_file()) {
+                    Ok(()) => {
+                        if cached.clone.is_none() && src_meta.len() > 0 {
+                            self.record_clone_supported(pair, Backend::Reflink);
+                        }
+                        true
+                    }
+                    Err(err) if is_definitive_clone_unsupported_error(&err) => {
+                        self.record_clone_unsupported(pair, classify_fallback(pair, &err));
+                        false
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cloned = false;
+        if !cloned {
+            io::copy(&mut src_file, tmp.as_file_mut()).map_err(|source| FsError::Copy {
+                src: path.to_path_buf(),
+                dst: tmp.path().to_path_buf(),
+                source,
+            })?;
+        }
+        apply_file_permissions(tmp.as_file(), tmp.path(), &src_meta, contents_umask)?;
+        drop(src_file);
+        tmp.persist(path).map_err(|err| FsError::Io {
+            operation: "rename",
+            path: path.to_path_buf(),
+            source: err.error,
+        })?;
+        Ok(())
     }
 
     /// Copies (or clones) the extracted package `src` into the Ingestion staging path `dst`,
@@ -544,6 +643,120 @@ impl Materializer {
         self.materialize_for_pair(src, dst, mode, pair, masks, source)
     }
 
+    /// Probes filesystem capabilities once upfront for a batch of Materializations from `src_dir`
+    /// into `dst_dir`, populating the `(src_dev, dst_dev)` cache before parallel workers start.
+    ///
+    /// Never writes into `src_dir` (even when running as `root` against a read-only Store Entry);
+    /// scratch files are created only inside `dst_dir`. On macOS APFS this is a no-op because
+    /// whole-directory `clonefile` needs no upfront scratch probe.
+    pub fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (src_dir, dst_dir, needs_clone);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write as _;
+
+            let Ok(src_meta) = fs::metadata(src_dir) else {
+                return;
+            };
+            let Ok(dst_meta) = fs::metadata(dst_dir) else {
+                return;
+            };
+            if !src_meta.is_dir() || !dst_meta.is_dir() {
+                return;
+            }
+            let pair = DevicePair {
+                src_dev: sys::device_id(&src_meta),
+                dst_dev: sys::device_id(&dst_meta),
+            };
+            let same_device = pair.src_dev == pair.dst_dev;
+            let cached = self.get_cached(pair);
+            let want_hardlink =
+                self.hardlinks_enabled && same_device && cached.hardlink == CachedHardlink::Unknown;
+            let mut want_clone =
+                (needs_clone || !self.hardlinks_enabled || !same_device) && cached.clone.is_none();
+            if !want_hardlink && !want_clone {
+                return;
+            }
+
+            let Ok(dst_scratch) = probe_scratch_dir(dst_dir) else {
+                return;
+            };
+
+            let mut existing_src_file: Option<Option<PathBuf>> = None;
+            let mut find_src_file = || {
+                existing_src_file
+                    .get_or_insert_with(|| find_probe_regular_file(src_dir))
+                    .clone()
+            };
+
+            if want_hardlink && let Some(src_file) = find_src_file() {
+                let link_path = dst_scratch.path().join("link");
+                match fs::hard_link(&src_file, &link_path) {
+                    Ok(()) => self.record_hardlink(pair, CachedHardlink::Supported),
+                    Err(err) if sys::is_too_many_links_error(&err) => {
+                        self.record_hardlink(pair, CachedHardlink::Supported);
+                    }
+                    Err(err) if sys::is_hardlink_unsupported_error(&err) => {
+                        self.record_hardlink(pair, CachedHardlink::Unsupported);
+                        if cached.clone.is_none() {
+                            want_clone = true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            if want_clone {
+                let dst_path = dst_scratch.path().join("dst");
+                if same_device {
+                    // On a same-device pair, create a fresh 4 KiB source file inside `dst_scratch`
+                    // so the probe never touches `src_dir` and cannot be fooled by a 0-byte or
+                    // Btrfs `nodatacow` file inside `src_dir`.
+                    let src_path = dst_scratch.path().join("src");
+                    let wrote = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&src_path)
+                        .and_then(|mut f| f.write_all(&[0x5a; 4096]));
+                    if wrote.is_ok()
+                        && let Ok(clone_res) = probe_clone(&src_path, &dst_path, pair)
+                    {
+                        match clone_res {
+                            Ok(backend) => self.record_clone_supported(pair, backend),
+                            Err(reason) => self.record_clone_unsupported(pair, reason),
+                        }
+                    }
+                } else {
+                    self.record_hardlink(pair, CachedHardlink::Unsupported);
+                    // Across different `st_dev` values (either distinct filesystems or two Btrfs
+                    // subvolumes on one filesystem), only cache definitive device-wide negatives
+                    // (`EXDEV`, `EOPNOTSUPP`, `ENOSYS`). An ambiguous `EINVAL` from a single file
+                    // (for example Btrfs `nodatacow`) leaves clone capability unknown so ordinary
+                    // files across those subvolumes still reflink.
+                    if let Some(src_file_path) = find_src_file()
+                        && let Ok(src_file) = fs::File::open(&src_file_path)
+                        && let Ok(dst_file) = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&dst_path)
+                    {
+                        match sys::linux::ficlone(&src_file, &dst_file) {
+                            Ok(()) => self.record_clone_supported(pair, Backend::Reflink),
+                            Err(err) if is_definitive_clone_unsupported_error(&err) => {
+                                self.record_clone_unsupported(pair, classify_fallback(pair, &err));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Probes filesystem capabilities between existing directories `dir_a` and `dir_b` and caches
     /// the discovered capability for their `(src_dev, dst_dev)` pair.
     pub fn probe(&self, dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
@@ -620,12 +833,19 @@ impl Materializer {
         #[cfg(target_os = "linux")]
         {
             let cached = self.get_cached(pair);
-            let strategy = match &cached.clone {
-                Some(CachedClone::Supported(Backend::Reflink)) => WalkStrategy::Reflink,
-                None => WalkStrategy::TryReflink,
-                Some(CachedClone::Unsupported(_)) | Some(CachedClone::Supported(_)) => {
-                    self.non_cow_strategy_from_entry(pair, mode, &cached)
+            let can_hardlink = self.hardlinks_enabled
+                && mode == Mode::Shared
+                && pair.src_dev == pair.dst_dev
+                && source != Source::WritableEntry
+                && !masks.contents.hides_from_group_or_other();
+            let strategy = if can_hardlink {
+                match cached.hardlink {
+                    CachedHardlink::Supported => WalkStrategy::Hardlink,
+                    CachedHardlink::Unknown => WalkStrategy::TryHardlink,
+                    CachedHardlink::Unsupported => Self::linux_clone_strategy(&cached),
                 }
+            } else {
+                Self::linux_clone_strategy(&cached)
             };
             self.materialize_by_walk(src, dst, mode, pair, strategy, masks, source)
         }
@@ -717,19 +937,31 @@ impl Materializer {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_clone_strategy(cached: &DeviceCacheEntry) -> WalkStrategy {
+        match &cached.clone {
+            Some(CachedClone::Supported(Backend::Reflink)) => WalkStrategy::Reflink,
+            None => WalkStrategy::TryReflink,
+            Some(CachedClone::Unsupported(_)) | Some(CachedClone::Supported(_)) => {
+                WalkStrategy::Copy
+            }
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn non_cow_strategy(&self, pair: DevicePair, mode: Mode) -> WalkStrategy {
         let cached = self.get_cached(pair);
         self.non_cow_strategy_from_entry(pair, mode, &cached)
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn non_cow_strategy_from_entry(
         &self,
         pair: DevicePair,
         mode: Mode,
         cached: &DeviceCacheEntry,
     ) -> WalkStrategy {
-        if mode == Mode::Shared && pair.src_dev == pair.dst_dev {
+        if self.hardlinks_enabled && mode == Mode::Shared && pair.src_dev == pair.dst_dev {
             match cached.hardlink {
                 CachedHardlink::Supported => WalkStrategy::Hardlink,
                 CachedHardlink::Unknown => WalkStrategy::TryHardlink,
@@ -774,7 +1006,7 @@ impl Materializer {
         apply_dir_permissions(dst, masks.root)?;
 
         let mut state = WalkState {
-            hardlink_allowed: source != Source::WritableEntry,
+            hardlink_allowed: self.hardlinks_enabled && source != Source::WritableEntry,
             mode,
             umask: masks.contents,
             pair,
@@ -789,6 +1021,9 @@ impl Materializer {
         validate_symlink_list(dst, &state.symlinks)?;
 
         let backend = self.resolve_walk_backend(dst, &state)?;
+        if state.used_hardlink {
+            sys::set_hardlink_marker(dst);
+        }
         guard.disarm();
         Ok(backend)
     }
@@ -916,7 +1151,10 @@ impl Materializer {
 
                         if state.mode == Mode::Shared
                             && state.pair.src_dev == state.pair.dst_dev
+                            && state.hardlink_allowed
+                            && !state.umask.hides_from_group_or_other()
                             && !state.used_reflink
+                            && self.get_cached(state.pair).hardlink != CachedHardlink::Unsupported
                         {
                             drop(dst_file);
                             fs::remove_file(dst_path).map_err(|source| FsError::Io {
@@ -991,6 +1229,21 @@ impl Materializer {
             }
             Err(err) if sys::is_hardlink_unsupported_error(&err) => {
                 self.record_hardlink(state.pair, CachedHardlink::Unsupported);
+                #[cfg(target_os = "linux")]
+                {
+                    let cached = self.get_cached(state.pair);
+                    let next = match cached.clone {
+                        Some(CachedClone::Supported(Backend::Reflink)) => {
+                            Some(WalkStrategy::Reflink)
+                        }
+                        None => Some(WalkStrategy::TryReflink),
+                        Some(CachedClone::Unsupported(_)) | Some(CachedClone::Supported(_)) => None,
+                    };
+                    if let Some(strategy) = next {
+                        state.strategy = strategy;
+                        return self.materialize_regular_file(src_path, dst_path, state);
+                    }
+                }
                 state.strategy = WalkStrategy::Copy;
                 copy_regular_file(src_path, dst_path, state.umask)?;
                 state.used_copy = true;
@@ -1019,26 +1272,27 @@ impl Materializer {
         dst_path: &Path,
         err: &io::Error,
     ) -> bool {
-        use rustix::io::Errno;
-
-        if matches!(Errno::from_io_error(err), Some(Errno::XDEV | Errno::NOSYS)) {
+        if is_definitive_clone_unsupported_error(err) {
             return true;
         }
-        let proven_supported = state.used_reflink
-            || matches!(
-                self.get_cached(state.pair).clone,
-                Some(CachedClone::Supported(Backend::Reflink))
-            );
-        if proven_supported {
+        if state.used_reflink {
             return false;
         }
-        if state.pair.src_dev != state.pair.dst_dev {
-            return true;
+        match self.get_cached(state.pair).clone {
+            Some(CachedClone::Supported(Backend::Reflink)) => return false,
+            Some(CachedClone::Unsupported(_)) => return true,
+            _ => {}
         }
-        // Only a same-device pair can reflink, so probing within the destination directory
-        // tests the same filesystem. A probe that cannot complete (for example, a umask that
-        // makes its scratch file unreadable) proves nothing: copy just this file and keep
-        // trying reflinks, so nothing is cached from an inconclusive result.
+        if state.pair.src_dev != state.pair.dst_dev {
+            // A cross-`st_dev` failure that was not EXDEV/EOPNOTSUPP/ENOSYS comes from two
+            // subvolumes on the same filesystem with a file-specific EINVAL (such as Btrfs
+            // `nodatacow`); copy only this file and keep trying reflinks for other files.
+            return false;
+        }
+        // Only a same-device pair can reflink via a fresh local scratch file, so probing within
+        // the destination directory tests the same filesystem. A probe that cannot complete (for
+        // example, a umask that makes its scratch file unreadable) proves nothing: copy just this
+        // file and keep trying reflinks, so nothing is cached from an inconclusive result.
         let Some(dst_dir) = dst_path.parent() else {
             return false;
         };
@@ -1060,9 +1314,20 @@ impl Materializer {
         }
 
         // Source tree contained zero regular files (empty directory or directories/symlinks only).
+        let can_hardlink = state.mode == Mode::Shared
+            && state.pair.src_dev == state.pair.dst_dev
+            && state.hardlink_allowed
+            && !state.umask.hides_from_group_or_other();
         let cached = self.get_cached(state.pair);
+        #[cfg(target_os = "linux")]
+        if can_hardlink && cached.hardlink == CachedHardlink::Supported {
+            return Ok(Backend::Hardlink);
+        }
         if let Some(CachedClone::Supported(backend)) = cached.clone {
             return Ok(backend);
+        }
+        if can_hardlink && cached.hardlink == CachedHardlink::Supported {
+            return Ok(Backend::Hardlink);
         }
         if state.pair.src_dev != state.pair.dst_dev {
             return Ok(Backend::Copy);
@@ -1071,9 +1336,10 @@ impl Materializer {
         // Same device with an empty directory and cold cache: probe `dst` locally so even an
         // empty package reports the filesystem's true backend.
         let caps = self.probe(dst, dst)?;
-        Ok(match state.mode {
-            Mode::Shared => caps.shared_backend,
-            Mode::Mutable => caps.mutable_backend,
+        Ok(if can_hardlink {
+            caps.shared_backend
+        } else {
+            caps.mutable_backend
         })
     }
 
@@ -1209,6 +1475,10 @@ fn probe_dir_clone(dir: &Path) -> io::Result<bool> {
 }
 
 impl PackageMaterializer for Materializer {
+    fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
+        Materializer::prepare_pair(self, src_dir, dst_dir, needs_clone);
+    }
+
     fn materialize_package(
         &self,
         entry: &StoreEntry,
@@ -1220,6 +1490,23 @@ impl PackageMaterializer for Materializer {
         self.materialize_entry(entry, dst, mode, npm_umask)
             .map(|_| ())
             .map_err(FsError::into_io_error)
+    }
+
+    fn isolate_hardlinked_file(&self, path: &Path, contents_umask: Umask) -> io::Result<()> {
+        Materializer::isolate_hardlinked_file(self, path, contents_umask)
+            .map_err(FsError::into_io_error)
+    }
+
+    fn has_hardlink_marker(&self, dir: &Path) -> bool {
+        sys::has_hardlink_marker(dir)
+    }
+
+    fn clear_hardlink_marker(&self, dir: &Path) {
+        sys::clear_hardlink_marker(dir);
+    }
+
+    fn hardlinks_enabled(&self) -> bool {
+        Materializer::hardlinks_enabled(self)
     }
 
     fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -1361,36 +1648,46 @@ pub fn probe(dir_a: &Path, dir_b: &Path) -> Result<Capabilities, FsError> {
             source,
         })?;
 
-    match clone_result {
-        Ok(clone_backend) => Ok(Capabilities {
-            src_dev,
-            dst_dev,
-            same_device,
-            clone_supported: true,
-            hardlink_supported: same_device,
-            shared_backend: clone_backend,
-            mutable_backend: clone_backend,
-            fallback_reason: None,
-        }),
-        Err(reason) => {
-            // A failed clone may have left a partial file; hardlink to a fresh name instead.
-            let link_path = dst_scratch.path().join("link");
-            let hardlink_supported = if same_device {
-                match fs::hard_link(&probe_src_path, &link_path) {
-                    Ok(()) => true,
-                    Err(err) if sys::is_hardlink_unsupported_error(&err) => false,
-                    Err(source) => {
-                        return Err(FsError::Probe {
-                            dir_a: dir_a.to_path_buf(),
-                            dir_b: dir_b.to_path_buf(),
-                            source,
-                        });
-                    }
-                }
-            } else {
-                false
-            };
+    let link_path = dst_scratch.path().join("link");
+    let hardlink_supported = if same_device {
+        match fs::hard_link(&probe_src_path, &link_path) {
+            Ok(()) => true,
+            Err(err) if sys::is_too_many_links_error(&err) => true,
+            Err(err) if sys::is_hardlink_unsupported_error(&err) => false,
+            Err(source) => {
+                return Err(FsError::Probe {
+                    dir_a: dir_a.to_path_buf(),
+                    dir_b: dir_b.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    } else {
+        false
+    };
 
+    match clone_result {
+        Ok(clone_backend) => {
+            // On Linux (`Backend::Reflink`), hardlinks to read-only Store Entries beat per-file
+            // `FICLONE` by avoiding open/create/ioctl/fchmod/close per file. macOS APFS keeps
+            // whole-directory `clonefile` for both modes.
+            let shared_backend = if clone_backend == Backend::Reflink && hardlink_supported {
+                Backend::Hardlink
+            } else {
+                clone_backend
+            };
+            Ok(Capabilities {
+                src_dev,
+                dst_dev,
+                same_device,
+                clone_supported: true,
+                hardlink_supported,
+                shared_backend,
+                mutable_backend: clone_backend,
+                fallback_reason: None,
+            })
+        }
+        Err(reason) => {
             let shared_backend = if hardlink_supported {
                 Backend::Hardlink
             } else {
@@ -1605,6 +1902,23 @@ fn prepare_probe_source(
             source,
         }),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_definitive_clone_unsupported_error(err: &io::Error) -> bool {
+    matches!(
+        rustix::io::Errno::from_io_error(err),
+        Some(rustix::io::Errno::XDEV | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn find_probe_regular_file(dir: &Path) -> Option<PathBuf> {
+    let pkg_json = dir.join("package.json");
+    if fs::symlink_metadata(&pkg_json).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Some(pkg_json);
+    }
+    find_existing_regular_file(dir, 4)
 }
 
 fn find_existing_regular_file(dir: &Path, max_depth: usize) -> Option<PathBuf> {
@@ -1854,7 +2168,7 @@ mod tests {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    fn verify_materialization_suite(work_root: &Path, expected_shared: Option<Backend>) {
+    fn verify_materialization_suite(work_root: &Path, expected_fs: Option<Backend>) {
         let sandbox = ForceCleanDir::new_in(work_root);
         let store_root = sandbox.path().join("store");
         let work_dir = sandbox.path().join("project");
@@ -1865,8 +2179,16 @@ mod tests {
         let caps = materializer.probe(&store_root, &work_dir).unwrap();
         assert!(caps.same_device);
 
-        if let Some(expect) = expected_shared {
-            assert_eq!(caps.shared_backend, expect, "probe shared_backend mismatch");
+        if let Some(expect) = expected_fs {
+            let expected_shared = match expect {
+                Backend::Clonefile => Backend::Clonefile,
+                Backend::Reflink | Backend::Hardlink => Backend::Hardlink,
+                Backend::Copy => Backend::Copy,
+            };
+            assert_eq!(
+                caps.shared_backend, expected_shared,
+                "probe shared_backend mismatch"
+            );
             let expected_mutable = match expect {
                 Backend::Clonefile => Backend::Clonefile,
                 Backend::Reflink => Backend::Reflink,
@@ -1879,6 +2201,13 @@ mod tests {
             assert_eq!(
                 caps.clone_supported,
                 matches!(expect, Backend::Clonefile | Backend::Reflink)
+            );
+            assert_eq!(
+                caps.hardlink_supported,
+                matches!(
+                    expect,
+                    Backend::Clonefile | Backend::Reflink | Backend::Hardlink
+                )
             );
             if !caps.clone_supported {
                 assert!(
@@ -1893,7 +2222,7 @@ mod tests {
 
         // 1. Shared Materialization (cold cache on a fresh Materializer). The umask is passed in
         // rather than set on the process, so parallel tests never see it. It withholds no group or
-        // other access, so non-CoW filesystems still hardlink (see the masked-access test).
+        // other access, so Linux and non-CoW filesystems hardlink (see the masked-access test).
         let umask = Umask::new(0o002);
         let fresh_mat = Materializer::with_umask(umask);
         let shared_dst = work_dir.join("node_modules/matrix-pkg-shared");
@@ -1901,8 +2230,13 @@ mod tests {
         let shared_backend = fresh_mat
             .materialize(entry.path(), &shared_dst, Mode::Shared)
             .unwrap();
-        if let Some(expect) = expected_shared {
-            assert_eq!(shared_backend, expect, "Shared backend mismatch");
+        if let Some(expect) = expected_fs {
+            let expected_shared = match expect {
+                Backend::Clonefile => Backend::Clonefile,
+                Backend::Reflink | Backend::Hardlink => Backend::Hardlink,
+                Backend::Copy => Backend::Copy,
+            };
+            assert_eq!(shared_backend, expected_shared, "Shared backend mismatch");
         }
         assert_trees_equal(entry.path(), &shared_dst);
 
@@ -1983,7 +2317,7 @@ mod tests {
         let mutable_backend = fresh_mat
             .materialize(entry.path(), &mutable_dst, Mode::Mutable)
             .unwrap();
-        if let Some(expect) = expected_shared {
+        if let Some(expect) = expected_fs {
             let expected_mutable = match expect {
                 Backend::Clonefile => Backend::Clonefile,
                 Backend::Reflink => Backend::Reflink,
@@ -2865,13 +3199,17 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn fs_matrix_masked_group_or_other_access_copies_instead_of_hardlinking() {
+    fn fs_matrix_masked_group_or_other_access_never_hardlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        if env::var(TEST_EXPECT_ENV).ok().as_deref() != Some("hardlink") {
-            eprintln!("skipping: needs {TEST_EXPECT_ENV}=hardlink");
-            return;
-        }
+        let expected_fallback = match env::var(TEST_EXPECT_ENV).ok().as_deref() {
+            Some("hardlink") => Backend::Copy,
+            Some("reflink") => Backend::Reflink,
+            _ => {
+                eprintln!("skipping: needs {TEST_EXPECT_ENV}=hardlink or reflink");
+                return;
+            }
+        };
         let Ok(root) = env::var(TEST_ROOT_ENV) else {
             eprintln!("skipping: {TEST_ROOT_ENV} is unset");
             return;
@@ -2890,21 +3228,264 @@ mod tests {
 
         let mat = Materializer::with_umask(Umask::new(0o002));
         // npm `umask=0044`: pacote writes `0o620` and `0o731`, so a `0o444` link would leak reads.
+        // On Btrfs/XFS (`reflink`) this uses `FICLONE` rather than a byte copy; on ext4 it copies.
         let dst = work.path().join("masked");
         let backend = mat
             .materialize_with_npm_umask(&src, &dst, Mode::Shared, Umask::new(0o044))
             .unwrap();
-        assert_eq!(backend, Backend::Copy);
+        assert_eq!(backend, expected_fallback);
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dst.join("index.js")), 0o620);
         assert_eq!(mode(&dst.join("run.sh")), 0o731);
         assert_eq!(fs::metadata(src.join("index.js")).unwrap().nlink(), 1);
 
-        // Without such a mask the same tree still hardlinks.
+        // A writable Store Entry in `Mode::Shared` must also never hardlink; on Btrfs/XFS it uses
+        // `FICLONE` and on ext4 it copies.
+        let store_root = work.path().join("writable-store");
+        fs::create_dir_all(&store_root).unwrap();
+        let writable = ingest_writable_sample_entry(&store_root, "writable-shared", 0x67);
+        let writable_dst = work.path().join("writable-out");
+        let writable_backend = mat
+            .materialize_entry(&writable, &writable_dst, Mode::Shared, Umask::new(0))
+            .unwrap();
+        assert_eq!(writable_backend, expected_fallback);
+        assert_eq!(
+            fs::metadata(writable.path().join("package.json"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+
+        // Without a hiding mask, a read-only tree hardlinks on both ext4 and Btrfs/XFS.
         let linked = work.path().join("linked");
         assert_eq!(
             mat.materialize(&src, &linked, Mode::Shared).unwrap(),
             Backend::Hardlink
+        );
+        assert_eq!(fs::metadata(src.join("index.js")).unwrap().nlink(), 2);
+    }
+
+    #[test]
+    fn prepare_pair_populates_cache_without_writing_into_source() {
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(&store_root).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        let entry = ingest_read_only_sample_entry(&store_root, "prep-pkg", 0x71);
+        let mat = Materializer::new();
+
+        // Shared-only preparation (`needs_clone = false`).
+        mat.prepare_pair(entry.path(), &staging, false);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let dev = sys::device_id(&fs::metadata(entry.path()).unwrap());
+            let cached = mat.get_cached(DevicePair {
+                src_dev: dev,
+                dst_dev: dev,
+            });
+            assert_eq!(cached.hardlink, CachedHardlink::Supported);
+            assert!(
+                cached.clone.is_none(),
+                "shared-only prepare_pair should skip the FICLONE scratch probe"
+            );
+        }
+
+        // Mutable/clone preparation (`needs_clone = true`) populates clone capability too.
+        mat.prepare_pair(entry.path(), &staging, true);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let dev = sys::device_id(&fs::metadata(entry.path()).unwrap());
+            let cached = mat.get_cached(DevicePair {
+                src_dev: dev,
+                dst_dev: dev,
+            });
+            assert_eq!(cached.hardlink, CachedHardlink::Supported);
+            assert!(
+                cached.clone.is_some(),
+                "clone-needed prepare_pair should populate clone capability"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_hardlinks_false_never_hardlinks_shared_packages() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        let work_dir = temp.path().join("project");
+        fs::create_dir_all(&store_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let entry = ingest_read_only_sample_entry(&store_root, "no-hardlink-pkg", 0x72);
+        let mat = Materializer::with_umask(Umask::new(0o022)).with_hardlinks(false);
+        let dst = work_dir.join("out");
+        let backend = mat
+            .materialize_entry(&entry, &dst, Mode::Shared, Umask::new(0))
+            .unwrap();
+        assert_ne!(backend, Backend::Hardlink);
+        assert_eq!(
+            fs::symlink_metadata(dst.join("package.json"))
+                .unwrap()
+                .nlink(),
+            1,
+            "with_hardlinks(false) must materialize private inodes"
+        );
+        assert_eq!(
+            mode_bits(&dst.join("package.json")),
+            0o644,
+            "with_hardlinks(false) must give npm's writable file mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolate_hardlinked_file_breaks_hardlink_with_npm_mode_without_mutating_store() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let temp = ForceCleanDir::new();
+        let store_file = temp.path().join("store-index.js");
+        let link_file = temp.path().join("nm-index.js");
+        fs::write(&store_file, "original\n").unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&store_file, &link_file).unwrap();
+        assert_eq!(fs::symlink_metadata(&link_file).unwrap().nlink(), 2);
+
+        let mat = Materializer::new();
+        mat.isolate_hardlinked_file(&link_file, Umask::new(0o022))
+            .unwrap();
+        assert_eq!(fs::symlink_metadata(&link_file).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&store_file).unwrap().nlink(), 1);
+        assert_eq!(mode_bits(&link_file), 0o644);
+        assert_eq!(mode_bits(&store_file), 0o444);
+
+        fs::write(&link_file, "patched\n").unwrap();
+        assert_eq!(fs::read_to_string(&store_file).unwrap(), "original\n");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hardlink_marker_roundtrip_on_directory_and_ignores_symlinks() {
+        let temp = ForceCleanDir::new();
+        let pkg_dir = temp.path().join("pkg");
+        let link_dir = temp.path().join("pkg-link");
+        fs::create_dir(&pkg_dir).unwrap();
+        std::os::unix::fs::symlink(&pkg_dir, &link_dir).unwrap();
+
+        assert!(!sys::has_hardlink_marker(&pkg_dir));
+        sys::set_hardlink_marker(&pkg_dir);
+        // Only assert presence when the backing test filesystem supports `user.*` xattrs.
+        if sys::has_hardlink_marker(&pkg_dir) {
+            assert!(
+                !sys::has_hardlink_marker(&link_dir),
+                "marker query must not follow symlinks"
+            );
+            sys::clear_hardlink_marker(&pkg_dir);
+            assert!(!sys::has_hardlink_marker(&pkg_dir));
+        }
+    }
+
+    /// Across two Btrfs subvolumes (`src_dev != dst_dev`), a `nodatacow` (`+C`) probe file fails
+    /// `FICLONE` with `EINVAL`, not `EXDEV`. Neither `prepare_pair` nor `materialize` may cache
+    /// that file-specific error as device-wide, so ordinary files across those subvolumes still
+    /// reflink.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fs_matrix_btrfs_cross_subvolume_nocow_probe_keeps_reflinks() {
+        if env::var(TEST_EXPECT_ENV).ok().as_deref() != Some("reflink") {
+            eprintln!("skipping: needs {TEST_EXPECT_ENV}=reflink");
+            return;
+        }
+        let Ok(root) = env::var(TEST_ROOT_ENV) else {
+            eprintln!("skipping: {TEST_ROOT_ENV} is unset");
+            return;
+        };
+        let work = tempfile::Builder::new()
+            .prefix("subvol-nocow-")
+            .tempdir_in(root.trim())
+            .unwrap();
+        let sub_a = work.path().join("sub-a");
+        let sub_b = work.path().join("sub-b");
+
+        let mk_subvol = |p: &Path| {
+            std::process::Command::new("btrfs")
+                .args(["subvolume", "create"])
+                .arg(p)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if !mk_subvol(&sub_a) || !mk_subvol(&sub_b) {
+            eprintln!("skipping: btrfs subvolume create unavailable (not Btrfs)");
+            return;
+        }
+        struct SubvolCleanup(PathBuf, PathBuf);
+        impl Drop for SubvolCleanup {
+            fn drop(&mut self) {
+                for p in [&self.0, &self.1] {
+                    let _ = remove_tree_force(p);
+                    let _ = std::process::Command::new("btrfs")
+                        .args(["subvolume", "delete"])
+                        .arg(p)
+                        .output();
+                }
+            }
+        }
+        let _cleanup = SubvolCleanup(sub_a.clone(), sub_b.clone());
+
+        let src_dev = sys::device_id(&fs::metadata(&sub_a).unwrap());
+        let dst_dev = sys::device_id(&fs::metadata(&sub_b).unwrap());
+        assert_ne!(
+            src_dev, dst_dev,
+            "distinct Btrfs subvolumes must have distinct st_dev values"
+        );
+
+        // `nocow_pkg/package.json` is created inside a `+C` directory so `FICLONE` to a CoW
+        // destination on `sub_b` returns `EINVAL`.
+        let nocow_pkg = sub_a.join("nocow-pkg");
+        fs::create_dir(&nocow_pkg).unwrap();
+        let chattr = std::process::Command::new("chattr")
+            .arg("+C")
+            .arg(&nocow_pkg)
+            .status();
+        if !chattr.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: chattr +C unavailable");
+            return;
+        }
+        fs::write(nocow_pkg.join("package.json"), vec![b'x'; 8192]).unwrap();
+
+        let mat = Materializer::new();
+        mat.prepare_pair(&nocow_pkg, &sub_b, false);
+        assert!(
+            mat.fallback_reason(src_dev, dst_dev).is_none(),
+            "cross-subvolume EINVAL from a NOCOW probe file must not disable reflinks for the pair"
+        );
+
+        // Materializing the NOCOW package itself copies its file without disabling reflinks.
+        let nocow_dst = sub_b.join("nocow-out");
+        assert_eq!(
+            mat.materialize(&nocow_pkg, &nocow_dst, Mode::Mutable)
+                .unwrap(),
+            Backend::Copy
+        );
+        assert!(
+            mat.fallback_reason(src_dev, dst_dev).is_none(),
+            "cross-subvolume EINVAL during materialize must not disable reflinks for the pair"
+        );
+
+        // A subsequent package with ordinary CoW files across the same subvolume pair reflinks.
+        let cow_pkg = sub_a.join("cow-pkg");
+        fs::create_dir(&cow_pkg).unwrap();
+        fs::write(cow_pkg.join("index.js"), vec![b'y'; 8192]).unwrap();
+        let cow_dst = sub_b.join("cow-out");
+        assert_eq!(
+            mat.materialize(&cow_pkg, &cow_dst, Mode::Mutable).unwrap(),
+            Backend::Reflink,
+            "ordinary file across Btrfs subvolumes must still reflink"
         );
     }
 
@@ -2979,6 +3560,22 @@ mod tests {
             caps.fallback_reason,
             Some(FallbackReason::CrossDevice { src_dev, dst_dev })
         );
+
+        let prep_mat = Materializer::new();
+        prep_mat.prepare_pair(entry.path(), dst_sandbox.path(), false);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                prep_mat.fallback_reason(src_dev, dst_dev),
+                Some(FallbackReason::CrossDevice { src_dev, dst_dev })
+            );
+            assert_eq!(
+                prep_mat
+                    .get_cached(DevicePair { src_dev, dst_dev })
+                    .hardlink,
+                CachedHardlink::Unsupported
+            );
+        }
 
         let mat = Materializer::new();
         let shared_dst = dst_sandbox.path().join("shared-pkg");

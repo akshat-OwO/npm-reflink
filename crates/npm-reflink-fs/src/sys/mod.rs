@@ -239,3 +239,39 @@ pub(crate) fn is_pid_dead(pid: u32) -> bool {
         fallback::is_pid_dead(pid)
     }
 }
+
+/// Marks `dir` (without following symlinks) as containing Store-backed hardlinked files.
+pub(crate) fn set_hardlink_marker(dir: &Path) {
+    #[cfg(target_os = "macos")]
+    macos::set_hardlink_marker(dir);
+    #[cfg(target_os = "linux")]
+    linux::set_hardlink_marker(dir);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fallback::set_hardlink_marker(dir);
+}
+
+/// Returns `true` when `dir` (without following symlinks) carries the Store-hardlink marker.
+pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::has_hardlink_marker(dir)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_hardlink_marker(dir)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        fallback::has_hardlink_marker(dir)
+    }
+}
+
+/// Removes the Store-hardlink marker from `dir` (without following symlinks).
+pub(crate) fn clear_hardlink_marker(dir: &Path) {
+    #[cfg(target_os = "macos")]
+    macos::clear_hardlink_marker(dir);
+    #[cfg(target_os = "linux")]
+    linux::clear_hardlink_marker(dir);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fallback::clear_hardlink_marker(dir);
+}

@@ -234,6 +234,21 @@ fn handle_request(
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
         "ping" => json!({ "id": id, "ok": true }),
+        "isolate-tree" => {
+            let (cwd, npm_umask) = match (absolute_path(request, "cwd"), parse_npm_umask(request)) {
+                (Ok(cwd), Ok(npm_umask)) => (cwd, npm_umask),
+                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            };
+            match npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd(
+                &cwd,
+                service.bridge().store(),
+                service.materializer(),
+                npm_umask,
+            ) {
+                Ok(()) => json!({ "id": id, "ok": true }),
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
         "extract" => {
             let (integrity, dest, npm_umask) = match (
                 parse_integrity(request),
@@ -300,7 +315,11 @@ fn handle_request(
             let Some(integrity) = memo.get(&prepared.key(&secret)) else {
                 return json!({ "id": id, "ok": true, "hit": false, "reason": "not-recorded" });
             };
-            let mut response = extract_response(service, id, &integrity, &dest, false, npm_umask);
+            let mutable = request
+                .get("mutable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut response = extract_response(service, id, &integrity, &dest, mutable, npm_umask);
             if response["hit"] == true {
                 response["integrity"] = Value::String(integrity.to_sri());
             }
