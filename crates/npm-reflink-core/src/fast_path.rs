@@ -104,12 +104,39 @@ fn script_plan_needs_rollback(script_plan: &[PlannedScript]) -> bool {
 /// (npm ignores it and emits `warnWorkspaceAllowScripts`).
 pub const WORKSPACE_ALLOW_SCRIPTS_REASON: &str = "workspace-allow-scripts";
 
+/// Environment variable disabling detached deletion of displaced `node_modules` trees (`1` or
+/// `true` forces synchronous removal inside `npm-reflink fast-path`).
+pub const SYNC_DELETE_ENV: &str = "NPM_REFLINK_SYNC_DELETE";
+
+/// Minimum number of packages in a displaced `node_modules` directory before parking it in
+/// `<store>/v2/trash/` for detached removal. Smaller trees delete faster synchronously (~0.2 ms)
+/// than spawning a child process (~1-2 ms).
+pub const DETACH_DELETE_MIN_ENTRIES: usize = 16;
+
 /// Record of a single staged swap or displacement whose displaced previous tree has not yet been
 /// deleted.
 #[derive(Debug)]
 pub struct SwapHandle {
     pub target: PathBuf,
     pub kind: SwapHandleKind,
+}
+
+impl SwapHandle {
+    fn displaced_path(&self) -> Option<&Path> {
+        match &self.kind {
+            SwapHandleKind::Created { .. } => None,
+            SwapHandleKind::Replaced { displaced, .. }
+            | SwapHandleKind::DisplacedForRemoval { displaced } => Some(displaced.as_path()),
+        }
+    }
+}
+
+/// Displaced `node_modules` directories parked in `<store>/v2/trash/` for detached removal after
+/// `run_fast_path` has released its project and store locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredTrash {
+    pub store_root: PathBuf,
+    pub entries: Vec<OsString>,
 }
 
 /// Strategy-specific rollback/commit metadata for a [`SwapHandle`].
@@ -565,6 +592,10 @@ pub struct FastPathResult {
     /// learn, each with the sources that have a record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_probe: Vec<GitProbeRequest>,
+    /// Displaced `node_modules` trees parked in `<store>/v2/trash/` for detached removal by the
+    /// CLI after locks drop. Not serialized to `hook.cjs`.
+    #[serde(skip)]
+    pub deferred_trash: Option<DeferredTrash>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -642,6 +673,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            deferred_trash: None,
         }
     }
 
@@ -671,6 +703,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            deferred_trash: None,
         }
     }
 
@@ -694,6 +727,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            deferred_trash: None,
         }
     }
 
@@ -891,6 +925,10 @@ pub struct FastPathOptions {
     /// The hook's Git Memo keys for the plan's Git dependencies. `None` on the first run: a plan
     /// with Git dependencies then ends in [`FastPathStatus::Git`].
     pub git: Option<GitKeys>,
+    /// Park large displaced `node_modules` trees under `<store>/v2/trash/` and return them in
+    /// [`FastPathResult::deferred_trash`] so the CLI can spawn a detached remover after locks
+    /// drop, instead of deleting them synchronously.
+    pub defer_delete: bool,
 }
 
 impl FastPathOptions {
@@ -1222,7 +1260,7 @@ pub fn run_fast_path(
         {
             publish_tx.push(handle);
         }
-        publish_tx.commit();
+        let parked = publish_tx.commit(Some(&store), opts.defer_delete);
         let _ = materializer.sweep_stale_siblings(&root_nm_abs);
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
@@ -1234,14 +1272,15 @@ pub fn run_fast_path(
         if opts.debug {
             timings.emit_debug(FastPathStatus::Done, None, elapsed);
         }
-        return Ok(FastPathResult::done(
-            &plan,
-            0,
-            elapsed,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ));
+        let mut result =
+            FastPathResult::done(&plan, 0, elapsed, Vec::new(), Vec::new(), Vec::new());
+        if !parked.is_empty() {
+            result.deferred_trash = Some(DeferredTrash {
+                store_root: store.root().to_path_buf(),
+                entries: parked,
+            });
+        }
+        return Ok(result);
     }
 
     let mut published_trees: Vec<PublishedTree>;
@@ -1297,10 +1336,12 @@ pub fn run_fast_path(
     timings.hidden_lockfile = t_hidden.elapsed();
 
     // 9. Serialize multi-tree publication with a project-level lock in `cwd`, swap every workspace
-    //    and the root tree WITHOUT deleting displaced trees yet, and delete displaced trees only
-    //    after the root commit and Hidden Lockfile succeed. On any error, `publish_tx` rolls back
-    //    every completed swap in reverse order while the lock is still held.
+    //    and the root tree WITHOUT deleting displaced trees yet, and delete (or park for detached
+    //    removal) displaced trees only after the root commit and Hidden Lockfile succeed. On any
+    //    error, `publish_tx` rolls back every completed swap in reverse order while the lock is
+    //    still held.
     let t_swap = Instant::now();
+    let deferred_trash;
     {
         let _project_lock = match acquire_project_lock_or_fallback(
             materializer,
@@ -1411,9 +1452,18 @@ pub fn run_fast_path(
             }
         }
 
-        // Phase 2: All swaps and Hidden Lockfile succeeded — now delete displaced previous trees
-        // and sweep any dead-PID leftovers while still holding the project lock.
-        publish_tx.commit();
+        // Phase 2: All swaps and Hidden Lockfile succeeded — now park large displaced trees in
+        // `<store>/v2/trash/` (when `defer_delete` is set) or delete them synchronously, and
+        // sweep any dead-PID leftovers while still holding the project lock.
+        let parked = publish_tx.commit(Some(&store), opts.defer_delete);
+        deferred_trash = if parked.is_empty() {
+            None
+        } else {
+            Some(DeferredTrash {
+                store_root: store.root().to_path_buf(),
+                entries: parked,
+            })
+        };
         // Record what this run published while still holding the lock (see `rollback_publication`).
         for tree in &mut published_trees {
             tree.identity = fs_identity(&opts.cwd.join(&tree.path));
@@ -1465,6 +1515,7 @@ pub fn run_fast_path(
     );
     result.published_trees = published_trees;
     result.build_candidates = build_candidates;
+    result.deferred_trash = deferred_trash;
     Ok(result)
 }
 
@@ -2705,11 +2756,54 @@ impl<'a> PublishTransaction<'a> {
         self.swaps.push(handle);
     }
 
-    fn commit(mut self) {
+    fn commit(mut self, store: Option<&Store>, defer_delete: bool) -> Vec<OsString> {
+        let mut parked = Vec::new();
         for handle in self.swaps.drain(..) {
+            if defer_delete
+                && let Some(store) = store
+                && let Some(displaced) = handle.displaced_path()
+                && should_detach_delete(displaced)
+                && let Ok(name) = store.park_for_deletion(displaced)
+            {
+                parked.push(name);
+                continue;
+            }
             let _ = self.materializer.commit_swap(handle);
         }
+        parked
     }
+}
+
+/// Returns `true` when `displaced` contains at least [`DETACH_DELETE_MIN_ENTRIES`] packages
+/// (counting scoped packages under `@*` directories), making it worth spawning a detached remover.
+fn should_detach_delete(displaced: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(displaced) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let is_scope = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with('@'));
+        if is_scope
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Ok(scoped) = fs::read_dir(entry.path())
+        {
+            for _ in scoped.flatten() {
+                count += 1;
+                if count >= DETACH_DELETE_MIN_ENTRIES {
+                    return true;
+                }
+            }
+        } else {
+            count += 1;
+            if count >= DETACH_DELETE_MIN_ENTRIES {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Drop for PublishTransaction<'_> {

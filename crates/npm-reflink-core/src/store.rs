@@ -47,6 +47,15 @@ pub const ENTRIES_DIR: &str = "entries";
 /// `docs/adr/0004-writable-store-entries-on-cow-stores.md`.
 pub const WRITABLE_ENTRIES_DIR: &str = "writable-entries";
 
+/// Directory under [`STORE_VERSION_DIR`] holding displaced `node_modules` trees parked for
+/// detached deletion (`<root>/v2/trash/.tmp-del-<pid>-<rand>`). Moving a displaced tree here
+/// clears the project directory immediately in one `rename(2)` while a detached child deletes it
+/// off the install's critical path; `npm-reflink gc` sweeps leftovers if that child dies.
+pub const TRASH_DIR: &str = "trash";
+
+/// Name prefix of displaced `node_modules` directories parked in [`TRASH_DIR`].
+pub const TRASH_ENTRY_PREFIX: &str = ".tmp-del-";
+
 /// The umask whose npm modes a writable Store Entry records: directories (the root included)
 /// `0o755`, files `0o644`, and files with execute bits `0o644` plus those bits (`0o755` for a
 /// `0o755` tarball entry, `0o744` for a `0o744` one).
@@ -697,6 +706,12 @@ impl Store {
         self.root.join(STORE_VERSION_DIR).join(kind.dir_name())
     }
 
+    /// Returns the trash directory holding displaced `node_modules` trees parked for detached
+    /// deletion (`<root>/v2/trash`).
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join(STORE_VERSION_DIR).join(TRASH_DIR)
+    }
+
     /// Computes the content-addressed path of the read-only Store Entry for `integrity`:
     /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`.
     pub fn entry_path(&self, integrity: &Integrity) -> PathBuf {
@@ -1024,6 +1039,117 @@ impl Store {
         Ok(true)
     }
 
+    /// Parks the displaced `node_modules` directory `displaced` inside `<root>/v2/trash/` under a
+    /// fresh [`TRASH_ENTRY_PREFIX`] name and returns that entry's basename.
+    ///
+    /// On Unix, creates `<root>/v2/trash/` with owner-only permissions (`0o700`) and verifies that
+    /// an existing trash directory is owned by the current effective UID with mode `0o700`, so
+    /// moving a tree out of a private project directory never broadens access. Fails cleanly on
+    /// cross-device moves (`EXDEV`), non-directory inputs, symlinked layout directories (`v2`,
+    /// `v2/trash`), or a non-private trash directory, so the caller can fall back to synchronous
+    /// removal.
+    pub fn park_for_deletion(&self, displaced: &Path) -> io::Result<OsString> {
+        let displaced_meta = fs::symlink_metadata(displaced)?;
+        if !displaced_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "displaced path is not a directory",
+            ));
+        }
+
+        let version_dir = self.root.join(STORE_VERSION_DIR);
+        let trash_dir = self.trash_dir();
+        let ensure_not_symlink = |dir: &Path| -> io::Result<()> {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "store layout directory is a symlink or not a directory",
+                )),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        ensure_not_symlink(&version_dir)?;
+        ensure_not_symlink(&trash_dir)?;
+        fs::create_dir_all(&version_dir)?;
+        if !is_real_dir(&version_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store layout directory is a symlink or not a directory",
+            ));
+        }
+        create_trash_dir(&trash_dir)?;
+        verify_private_trash_dir(&trash_dir)?;
+
+        // macOS <= 15 requires owner write permission on a moved directory (`VWRITE`).
+        let _ = ensure_dir_owner_writable(displaced);
+
+        let pid = std::process::id();
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let name = format!("{TRASH_ENTRY_PREFIX}{pid}-{nanos:08x}{seq:08x}");
+        let dst = trash_dir.join(&name);
+        fs::rename(displaced, &dst)?;
+        // On Unix `rename(2)` updates `ctime` to now, protecting the parked tree from `gc` for
+        // `STAGING_GRACE`. On platforms without `ctime`, refresh `mtime` directly.
+        #[cfg(not(unix))]
+        if let Ok(file) = open_for_set_times(&dst) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Ok(OsString::from(name))
+    }
+
+    /// Removes a single displaced tree parked under `<root>/v2/trash/<name>`.
+    ///
+    /// Rejects any name that is not a single [`TRASH_ENTRY_PREFIX`] component, any symlinked
+    /// layout directory (`v2` or `v2/trash`), and any non-directory target. Returns `Ok(())` if
+    /// the entry has already been removed.
+    pub fn remove_trash_entry(&self, name: &OsStr) -> io::Result<()> {
+        let Some(name_str) = name.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trash entry name is not valid UTF-8",
+            ));
+        };
+        if !name_str.starts_with(TRASH_ENTRY_PREFIX)
+            || name_str.contains(['/', '\\', '\0'])
+            || matches!(name_str, "." | "..")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid trash entry name `{name_str}`"),
+            ));
+        }
+        let version_dir = self.root.join(STORE_VERSION_DIR);
+        let trash_dir = self.trash_dir();
+        for dir in [&version_dir, &trash_dir] {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "store trash layout directory is a symlink or not a directory",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        let target = trash_dir.join(name_str);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => remove_tree_force(&target),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trash target is a symlink or not a directory",
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     fn shard_dir(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
         self.entries_dir_of(kind).join(&integrity.hex()[..2])
     }
@@ -1115,6 +1241,148 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match fs::DirBuilder::new().mode(0o700).create(trash_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    match fs::create_dir(trash_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn verify_private_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(trash_dir)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store trash directory is a symlink or not a directory",
+            ),
+            _ => err,
+        })?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store trash directory is a symlink or not a directory",
+        ));
+    }
+    // SAFETY: `geteuid(2)` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid || (meta.mode() & 0o777) != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "store trash directory is not owner-only (mode 0700)",
+        ));
+    }
+    verify_no_directory_acl(&dir)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_no_directory_acl(dir: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            entry_id: libc::c_int,
+            entry_p: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+    }
+
+    // SAFETY: `dir.as_raw_fd()` is an open directory descriptor; `ACL_TYPE_EXTENDED` queries the
+    // macOS extended ACL on that descriptor and returns either NULL or an owned handle to free.
+    let acl = unsafe { acl_get_fd_np(dir.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(()),
+            _ => Err(err),
+        };
+    }
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: `acl` is a valid non-null handle returned by `acl_get_fd_np`; `entry` is a valid
+    // out-pointer; `acl_free` releases `acl` exactly once before returning.
+    let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+    // SAFETY: `acl` was allocated by `acl_get_fd_np` and has not been freed yet.
+    unsafe {
+        acl_free(acl);
+    }
+    if has_entry {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "store trash directory has an ACL that may grant access to other users",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_no_directory_acl(dir: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    // SAFETY: `dir.as_raw_fd()` is a valid open descriptor, the xattr name is NUL-terminated, and
+    // passing a NULL buffer with size 0 queries only whether the attribute exists.
+    let rc = unsafe {
+        libc::fgetxattr(
+            dir.as_raw_fd(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc >= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "store trash directory has a POSIX ACL that may grant access to other users",
+        ));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error().is_some_and(|code| {
+        code == libc::ENODATA || code == libc::ENOTSUP || code == libc::EOPNOTSUPP
+    }) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+fn verify_no_directory_acl(_dir: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_private_trash_dir(trash_dir: &Path) -> io::Result<()> {
+    if !is_real_dir(trash_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store trash directory is a symlink or not a directory",
+        ));
+    }
+    Ok(())
 }
 
 fn is_rename_race_error(err: &io::Error) -> bool {
@@ -2616,5 +2884,195 @@ mod tests {
         let entry_b = t2.join().unwrap().unwrap();
         assert_eq!(entry_a, entry_b);
         assert!(staging_leftovers(&test_store.store).is_empty());
+    }
+
+    #[test]
+    fn park_for_deletion_and_remove_trash_entry_round_trip() {
+        let test_store = TestStore::new();
+        let parent = test_store._temp.path();
+        let displaced = parent.join("displaced-nm");
+        fs::create_dir_all(displaced.join("pkg")).unwrap();
+        fs::write(displaced.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(displaced.join("pkg"), fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&displaced, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let name = test_store.store.park_for_deletion(&displaced).unwrap();
+        let name_str = name.to_str().unwrap();
+        assert!(name_str.starts_with(TRASH_ENTRY_PREFIX), "{name_str}");
+        assert!(!displaced.exists());
+        let parked = test_store.store.trash_dir().join(&name);
+        assert!(parked.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let trash_mode = fs::symlink_metadata(test_store.store.trash_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(trash_mode, 0o700, "v2/trash must be owner-only (0700)");
+        }
+
+        test_store.store.remove_trash_entry(&name).unwrap();
+        assert!(!parked.exists());
+        // Already removed: idempotent `Ok(())`.
+        test_store.store.remove_trash_entry(&name).unwrap();
+        // Missing `v2/trash`: also idempotent `Ok(())`.
+        fs::remove_dir(test_store.store.trash_dir()).unwrap();
+        test_store.store.remove_trash_entry(&name).unwrap();
+    }
+
+    #[test]
+    fn park_for_deletion_and_remove_trash_entry_reject_unsafe_inputs() {
+        let test_store = TestStore::new();
+        let parent = test_store._temp.path();
+        let file = parent.join("not-a-dir");
+        fs::write(&file, "hello").unwrap();
+        assert_eq!(
+            test_store
+                .store
+                .park_for_deletion(&file)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let trash_dir = test_store.store.trash_dir();
+        fs::create_dir_all(&trash_dir).unwrap();
+        let outside = parent.join("keep-me");
+        fs::create_dir_all(&outside).unwrap();
+
+        for bad in [
+            "../keep-me",
+            ".tmp-del-ok/../keep-me",
+            ".tmp-del-ok/child",
+            ".tmp-del-ok\\child",
+            "not-prefixed",
+            ".",
+            "..",
+        ] {
+            let err = test_store
+                .store
+                .remove_trash_entry(OsStr::new(bad))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+        assert!(outside.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink target inside `v2/trash` must be rejected without touching its destination.
+            let link_entry = trash_dir.join(".tmp-del-symlink");
+            symlink(&outside, &link_entry).unwrap();
+            let err = test_store
+                .store
+                .remove_trash_entry(OsStr::new(".tmp-del-symlink"))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(outside.is_dir());
+            fs::remove_file(&link_entry).unwrap();
+
+            // Pre-existing world/group-accessible `v2/trash` must be rejected so parking never
+            // broadens access to a private project's displaced tree.
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&trash_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                let private_displaced = parent.join("private-displaced");
+                fs::create_dir_all(&private_displaced).unwrap();
+                assert_eq!(
+                    test_store
+                        .store
+                        .park_for_deletion(&private_displaced)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(private_displaced.is_dir());
+            }
+
+            // Symlinked `v2/trash` must be rejected by both park and remove.
+            fs::remove_dir(&trash_dir).unwrap();
+            symlink(&outside, &trash_dir).unwrap();
+            let displaced = parent.join("displaced-2");
+            fs::create_dir_all(&displaced).unwrap();
+            assert_eq!(
+                test_store
+                    .store
+                    .park_for_deletion(&displaced)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(displaced.is_dir());
+            assert_eq!(
+                test_store
+                    .store
+                    .remove_trash_entry(OsStr::new(".tmp-del-anything"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(outside.is_dir());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn park_for_deletion_rejects_macos_acl_on_new_and_existing_trash_dir() {
+        use std::process::Command;
+
+        // 1. Inherited ACL from `v2` onto a newly created `0700` `v2/trash`.
+        let inherited = TestStore::new();
+        let v2 = inherited.store.root().join(STORE_VERSION_DIR);
+        fs::create_dir_all(&v2).unwrap();
+        let status = Command::new("chmod")
+            .args(["+a", "everyone allow search,directory_inherit"])
+            .arg(&v2)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod +a failed on v2");
+        let displaced = inherited._temp.path().join("private-1");
+        fs::create_dir_all(&displaced).unwrap();
+        assert_eq!(
+            inherited
+                .store
+                .park_for_deletion(&displaced)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(displaced.is_dir());
+
+        // 2. Explicit ACL on an existing `0700` `v2/trash`.
+        let explicit = TestStore::new();
+        let displaced2 = explicit._temp.path().join("private-2");
+        fs::create_dir_all(&displaced2).unwrap();
+        let name = explicit.store.park_for_deletion(&displaced2).unwrap();
+        explicit.store.remove_trash_entry(&name).unwrap();
+
+        let status = Command::new("chmod")
+            .args(["+a", "everyone allow search"])
+            .arg(explicit.store.trash_dir())
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod +a failed on v2/trash");
+        let displaced3 = explicit._temp.path().join("private-3");
+        fs::create_dir_all(&displaced3).unwrap();
+        assert_eq!(
+            explicit
+                .store
+                .park_for_deletion(&displaced3)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(displaced3.is_dir());
     }
 }

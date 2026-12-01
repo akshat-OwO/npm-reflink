@@ -8,16 +8,17 @@ use std::{
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command as ProcessCommand, ExitCode, Stdio},
 };
 
 use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
-        FastPathOptions, GitKeys, PublishedTree, all_reasons, is_debug_enabled_in,
-        rollback_publication, run_fast_path,
+        DeferredTrash, FastPathOptions, GitKeys, PublishedTree, SYNC_DELETE_ENV, all_reasons,
+        is_debug_enabled_in, rollback_publication, run_fast_path,
     },
+    store::Store,
 };
 use npm_reflink_fs::Materializer;
 
@@ -65,6 +66,21 @@ enum Command {
     /// Serve `hook.cjs` Extract Hook requests as NDJSON over stdin/stdout until stdin closes.
     #[command(hide = true)]
     Worker(WorkerArgs),
+
+    /// Delete displaced `node_modules` directories previously parked under `<store>/v2/trash/`.
+    #[command(hide = true)]
+    ReapTrash(ReapTrashArgs),
+}
+
+#[derive(Debug, Args)]
+struct ReapTrashArgs {
+    /// Package Store root holding `v2/trash/`.
+    #[arg(long)]
+    store_dir: PathBuf,
+
+    /// Basenames (`.tmp-del-*`) directly under `<store>/v2/trash/` to delete.
+    #[arg(required = true)]
+    entries: Vec<OsString>,
 }
 
 #[derive(Debug, Args)]
@@ -202,6 +218,26 @@ fn main() -> ExitCode {
             cacache_dir: args.cacache_dir,
             threads: args.threads,
         }),
+        Some(Command::ReapTrash(args)) => run_reap_trash_cmd(args),
+    }
+}
+
+fn run_reap_trash_cmd(args: ReapTrashArgs) -> ExitCode {
+    let store = Store::new(&args.store_dir);
+    let mut failed = false;
+    for entry in &args.entries {
+        if let Err(err) = store.remove_trash_entry(entry) {
+            eprintln!(
+                "npm-reflink reap-trash: failed to remove `{}`: {err}",
+                entry.to_string_lossy()
+            );
+            failed = true;
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -353,6 +389,7 @@ fn run_plan_all_reasons(
         fallback_on_root_scripts: false,
         git: None,
         debug: false,
+        defer_delete: false,
     };
     let reasons = all_reasons(&opts);
     let status = if reasons.is_empty() {
@@ -410,6 +447,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
+    let defer_delete = !is_sync_delete_enabled_in(&resolved.env);
     let opts = FastPathOptions {
         cwd,
         npm_major: args.npm_major,
@@ -424,23 +462,74 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         fallback_on_root_scripts: args.fallback_on_root_scripts,
         debug,
         git,
+        defer_delete,
     };
 
     let materializer = Materializer::new();
     match run_fast_path(&opts, &materializer) {
-        Ok(result) => match serde_json::to_string(&result) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
+        Ok(result) => {
+            if let Some(trash) = &result.deferred_trash {
+                spawn_or_reap_trash(trash);
             }
-            Err(err) => {
-                eprintln!("failed to serialize fast-path result: {err}");
-                ExitCode::FAILURE
+            match serde_json::to_string(&result) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to serialize fast-path result: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(err) => {
             eprintln!("npm-reflink fast-path internal error: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn is_sync_delete_enabled_in(env: &BTreeMap<String, String>) -> bool {
+    env.get(SYNC_DELETE_ENV)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Spawns a detached `npm-reflink reap-trash` child to delete parked displaced trees after
+/// `run_fast_path` has released all locks. Falls back to synchronous removal if spawning fails.
+fn spawn_or_reap_trash(trash: &DeferredTrash) {
+    if trash.entries.is_empty() {
+        return;
+    }
+    let spawned = std::path::absolute(&trash.store_root).and_then(|store_root| {
+        let exe = std::env::current_exe()?;
+        let mut cmd = ProcessCommand::new(exe);
+        cmd.arg("reap-trash")
+            .arg("--store-dir")
+            .arg(&store_root)
+            .arg("--")
+            .args(&trash.entries)
+            .current_dir(&store_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        cmd.spawn()
+    });
+    if spawned.is_err() {
+        let store = Store::new(&trash.store_root);
+        for entry in &trash.entries {
+            let _ = store.remove_trash_entry(entry);
         }
     }
 }
@@ -530,6 +619,8 @@ mod tests {
         assert!(fast_path.is_hide_set());
         let worker = cmd.find_subcommand("worker").unwrap();
         assert!(worker.is_hide_set());
+        let reap_trash = cmd.find_subcommand("reap-trash").unwrap();
+        assert!(reap_trash.is_hide_set());
     }
 
     #[test]
