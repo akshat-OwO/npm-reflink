@@ -380,7 +380,7 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> io::Result<()> {
 /// Lexically checks that `target`, read from a symlink in `rel_dir` (relative to the package
 /// root), never climbs above the package root. This does not follow intermediate symlinks;
 /// [`validate_staged_symlinks`] additionally resolves the full chain.
-fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))

@@ -380,6 +380,23 @@ function linuxLibc() {
   }
 }
 
+// The parts of a Git memo or build cache key that come from this process rather than the package.
+let toolchainInputs = null;
+function keyToolchain(npmVersion) {
+  if (!toolchainInputs) {
+    toolchainInputs = {
+      npmVersion,
+      nodeVersion: process.versions.node,
+      nodeAbi: process.versions.modules,
+      platform: process.platform,
+      arch: process.arch,
+      libc: linuxLibc(),
+      nodeEnv: typeof process.env.NODE_ENV === 'string' ? process.env.NODE_ENV : null,
+    };
+  }
+  return toolchainInputs;
+}
+
 // Worker requests npm never waits for, which may finish after npm exits.
 const BACKGROUND_OPS = new Set(['memo', 'git-ingest']);
 
@@ -524,6 +541,117 @@ function gitTarballFallbackRule(fs, path, pacotePath) {
   return null;
 }
 
+// The identity (`<dev>:<ino>`) of the directory at `dir`, or `null` when it isn't one. The worker
+// reports identities in the same form (`staged_message` in `worker.rs`).
+function dirIdentity(fs, dir) {
+  try {
+    const st = fs.lstatSync(dir, { bigint: true });
+    return st.isDirectory() ? `${st.dev}:${st.ino}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function pathExists(fs, p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Puts the package folder `dest` of a `build-extract` the worker died during back into a state
+// npm can run scripts in, and says whether this request's restore took effect. The worker stages
+// in `<dest>.npm-reflink-tmp-<pid>-b<id>` (`build_cache::build_staging_path`). Before it renames
+// anything, it reports `claim`: the identities of `dest` and of that staging directory. Then it
+// moves `dest/node_modules` into staging and swaps staging into place; the swap is the commit
+// point. A rename keeps a directory's identity, so only a `dest` with the staging identity is
+// this request's built folder. The project lock is released before restores start, so another
+// install can publish its own tree at `dest` meanwhile; recovery never claims that tree, and
+// removes only paths whose name and identity prove they are this request's.
+// - No claim: the worker died before renaming anything. Delete staging and report a miss.
+// - `dest` has the claim's `dest` identity: no swap. Move the nested `node_modules` back from
+//   staging if it was moved, delete staging, and report a miss, so npm runs the scripts.
+// - `dest` has the claim's `staging` identity: the swap committed. Delete the folder it
+//   displaced and report a hit.
+// - `dest` is missing, staging still has its identity, and an `.npm-reflink-old-<pid>-` sibling
+//   has the claim's `dest` identity: the three-step swap fallback died between its two renames.
+//   Move staging into place and report a hit.
+// - Anything else: another install replaced `dest`. Leave `dest` alone, delete what this request
+//   left beside it, and report a miss. npm then runs the scripts on whatever is at `dest`, as it
+//   does whenever another install publishes while this one is running scripts.
+// Returns the response to resolve the request with: `{ ok, hit: true }` or `null`.
+function recoverBuildExtract(fs, path, dest, claim, pid, id) {
+  const base = path.basename(dest);
+  const parent = path.dirname(dest);
+  const staging = path.join(parent, `${base}.npm-reflink-tmp-${pid}-b${id}`);
+  const remove = (dir) => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
+  try {
+    if (!claim || typeof claim.dest !== 'string' || typeof claim.staging !== 'string') {
+      remove(staging);
+      debugLog(`build restore interrupted before it moved anything; ${dest} untouched`);
+      return null;
+    }
+    // The folders this request's swap displaced: its worker's asides of `dest` that are the
+    // folder the restore started from.
+    const displaced = [];
+    try {
+      const aside = `${base}.npm-reflink-old-${pid}-`;
+      for (const name of fs.readdirSync(parent)) {
+        const p = path.join(parent, name);
+        if (name.startsWith(aside) && dirIdentity(fs, p) === claim.dest) {
+          displaced.push(p);
+        }
+      }
+    } catch {
+      // No parent directory: nothing of this request is left beside `dest`.
+    }
+    const now = dirIdentity(fs, dest);
+    const stagingNow = dirIdentity(fs, staging);
+    if (now === claim.dest) {
+      if (stagingNow === claim.staging) {
+        const nested = path.join(dest, 'node_modules');
+        const stagedNested = path.join(staging, 'node_modules');
+        if (!pathExists(fs, nested) && dirIdentity(fs, stagedNested)) {
+          fs.renameSync(stagedNested, nested);
+        }
+        remove(staging);
+      }
+      debugLog(`build restore interrupted before the swap; recovered ${dest}`);
+      return null;
+    }
+    if (now === claim.staging) {
+      if (stagingNow === claim.dest) {
+        remove(staging);
+      }
+      displaced.forEach(remove);
+      debugLog(`build restore interrupted after the swap; kept ${dest}`);
+      return { ok: true, hit: true };
+    }
+    if (!pathExists(fs, dest) && stagingNow === claim.staging && displaced.length > 0) {
+      fs.renameSync(staging, dest);
+      displaced.forEach(remove);
+      debugLog(`build restore interrupted mid-swap; completed ${dest}`);
+      return { ok: true, hit: true };
+    }
+    if (stagingNow === claim.staging || stagingNow === claim.dest) {
+      remove(staging);
+    }
+    displaced.forEach(remove);
+    debugLog(`build restore interrupted; another install replaced ${dest}, so npm runs its scripts`);
+  } catch (err) {
+    debugLog(`build restore recovery failed for ${dest}: ${err && err.message}`);
+  }
+  return null;
+}
+
 // Talks to one lazily spawned `npm-reflink worker` over NDJSON. Every failure (spawn error, crash,
 // timeout, closed pipe) marks the client dead and resolves pending and future requests with
 // `null`, so callers fall back to npm's own `pacote.extract`. The child is unref'd while idle so
@@ -534,6 +662,8 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   const pending = new Map();
   let child = null;
   let exited = false;
+  // Set once the worker exited and its stdout closed, so no line it wrote is still unread.
+  let closed = false;
   let nextId = 1;
   let buffered = '';
 
@@ -555,11 +685,14 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     }
   }
 
-  // Resolves every pending request with `null` once the worker can no longer write, removing the
-  // staging directory an interrupted extract may have left beside its destination.
+  // Resolves every pending request with `null` once the worker can no longer write and every line
+  // it wrote has been read, removing the staging directory an interrupted extract may have left
+  // beside its destination. An interrupted `build-extract` is recovered instead (see
+  // `recoverBuildExtract`) and may resolve as a hit.
   function settlePending() {
     for (const [id, entry] of pending) {
       clearTimeout(entry.timer);
+      let res = null;
       if ((entry.msg.op === 'extract' || entry.msg.op === 'git-extract') && child && child.pid) {
         const staging = path.join(
           path.dirname(entry.msg.dest),
@@ -570,8 +703,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         } catch {
           // Best-effort cleanup.
         }
+      } else if (entry.msg.op === 'build-extract' && child && child.pid) {
+        res = recoverBuildExtract(fs, path, entry.msg.dest, entry.local.claim, child.pid, id);
       }
-      entry.resolve(null);
+      entry.resolve(res);
     }
     pending.clear();
   }
@@ -581,14 +716,17 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       client.dead = true;
       debugLog(`extract worker unavailable (${reason}); using npm's extract`);
     }
-    if (exited || !child || !child.pid) {
+    if (closed || !child || !child.pid) {
       settlePending();
+      return;
+    }
+    if (exited) {
       return;
     }
     try {
       child.kill('SIGKILL');
     } catch {
-      // The exit handler settles pending requests.
+      // The close handler settles pending requests.
     }
   }
 
@@ -607,6 +745,11 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         return;
       }
       const entry = res && pending.get(res.id);
+      if (entry && res.staged && res.ok === undefined) {
+        // What a `build-extract` may change, sent before it renames anything.
+        entry.local.claim = res.staged;
+        continue;
+      }
       if (entry) {
         pending.delete(res.id);
         clearTimeout(entry.timer);
@@ -631,6 +774,13 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     child.on('exit', (code, signal) => {
       exited = true;
       markDead(`worker exited with ${signal || code}`);
+    });
+    // `close` follows `exit` once stdout has closed too: a `staged` message or a response the
+    // worker wrote just before it died is read before pending requests are settled.
+    child.on('close', () => {
+      exited = true;
+      closed = true;
+      markDead('worker closed');
       settlePending();
     });
     child.stdin.on('error', (err) => markDead(`stdin ${err && (err.code || err.message)}`));
@@ -654,7 +804,9 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     });
   }
 
-  function request(msg) {
+  // `local` stays with the pending request and is never sent: what `settlePending` needs to
+  // recover the request if the worker dies, such as a `build-extract`'s `staged` claim.
+  function request(msg, local = {}) {
     if (client.dead) {
       return Promise.resolve(null);
     }
@@ -673,7 +825,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       if (typeof timer.unref === 'function') {
         timer.unref();
       }
-      pending.set(id, { resolve, timer, msg });
+      pending.set(id, { resolve, timer, msg, local });
       setRef(true);
       try {
         child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
@@ -684,6 +836,151 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   }
 
   return client;
+}
+
+// The config layers the build cache keys on, in npm's precedence order. Lifecycle scripts run in
+// this npm process, so every layer npm loaded counts, the project `.npmrc` and command line too.
+const BUILD_CONFIG_LAYERS = ['default', 'builtin', 'global', 'user', 'project', 'env', 'cli'];
+
+// npm's resolved configuration as a build cache key holds it: each layer npm loaded, encoded with
+// `encodeConfigLayer`, and `rawEnv`, every `npm_config_*` variable of this process after
+// `npm.load()` exported npm's config into it, which lifecycle scripts inherit as exact strings.
+// `null` when npm's config isn't loaded or a value can't be encoded: nothing is served or saved.
+function buildCacheConfig(config) {
+  if (!config || !config.loaded || !(config.data instanceof Map)) {
+    return null;
+  }
+  try {
+    const out = {};
+    for (const where of BUILD_CONFIG_LAYERS) {
+      const layer = config.data.get(where);
+      if (!layer || !layer.data) {
+        throw new Error(`no ${where} config layer`);
+      }
+      out[where] = encodeConfigLayer(layer.data);
+    }
+    const rawEnv = Object.create(null);
+    for (const [envKey, envVal] of Object.entries(process.env)) {
+      if (/^npm_config_/i.test(envKey)) {
+        rawEnv[envKey] = String(envVal);
+      }
+    }
+    out.rawEnv = rawEnv;
+    return out;
+  } catch (err) {
+    debugLog(`build cache off: npm config unreadable: ${err && err.message}`);
+    return null;
+  }
+}
+
+// Build cache for the Fast-Path's dependency install scripts. `candidates` are the dependencies
+// the Fast-Path planned scripts for, with what it knows of their key. `serve()` replaces each
+// candidate whose built folder the Package Store has, before any script runs; the caller skips
+// the scripts of every location in `hits`. `save(skip)` saves every other candidate's folder after
+// its scripts ran, except locations in `skip`; the caller runs it once, after every dependency
+// script succeeded and before any workspace or root script can change a dependency's folder.
+// `null` when `NPM_REFLINK_BUILD_CACHE=0`, there are no candidates, or npm's config can't be read.
+function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, where }) {
+  if (process.env.NPM_REFLINK_BUILD_CACHE === '0' || candidates.length === 0) {
+    return null;
+  }
+  const config = buildCacheConfig(npm.config);
+  if (!config) {
+    return null;
+  }
+  const flat = npm.flatOptions || {};
+  // npm's `umask` config, which pacote applies on top of the process umask.
+  const umask = typeof flat.umask === 'number' ? flat.umask : undefined;
+  const worker = createWorkerClient({
+    spawn,
+    fs,
+    path,
+    bin,
+    cacheDir: typeof flat.cache === 'string' ? flat.cache : null,
+  });
+  const toolchain = keyToolchain(npmVersion);
+  const entries = candidates
+    .filter((c) => c && typeof c.location === 'string' && c.key && typeof c.key === 'object')
+    .map((c) => ({
+      location: c.location,
+      dir: path.resolve(where, c.location),
+      key: { ...toolchain, ...c.key, config },
+      nodeModules: Array.isArray(c.nodeModules) ? c.nodeModules : [],
+    }));
+  const hits = new Set();
+  const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
+  const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
+  return {
+    hits,
+    // A restore moves its package's whole nested `node_modules`, which holds every candidate
+    // nested below it. Each restore therefore starts after its nearest ancestor candidate's has
+    // finished, and restores in disjoint trees run in parallel.
+    async serve() {
+      const done = new Map();
+      const restore = async (entry) => {
+        debugLog(`build restore start ${entry.location}`);
+        const res = await worker.request({
+          op: 'build-extract',
+          key: entry.key,
+          dest: entry.dir,
+          umask,
+        });
+        if (res && res.ok && res.hit) {
+          hits.add(entry.location);
+          stats.hit += 1;
+          debugLog(`build hit ${entry.location}`);
+        } else {
+          stats.miss += 1;
+          debugLog(`build miss (${reason(res)}) ${entry.location}`);
+        }
+      };
+      // Locations sort before their descendants, so an ancestor's promise is always set first.
+      const sorted = [...entries].sort((a, b) =>
+        a.location < b.location ? -1 : a.location > b.location ? 1 : 0,
+      );
+      for (const entry of sorted) {
+        let ancestor = null;
+        for (const [location, promise] of done) {
+          if (
+            entry.location.startsWith(`${location}/node_modules/`) &&
+            (!ancestor || location.length > ancestor.location.length)
+          ) {
+            ancestor = { location, promise };
+          }
+        }
+        const started = ancestor ? ancestor.promise.then(() => restore(entry)) : restore(entry);
+        done.set(entry.location, started);
+      }
+      await Promise.all(done.values());
+    },
+    async save(skip) {
+      await Promise.all(
+        entries
+          .filter((entry) => !hits.has(entry.location) && !skip.has(entry.location))
+          .map(async (entry) => {
+            const res = await worker.request({
+              op: 'build-ingest',
+              key: entry.key,
+              src: entry.dir,
+              nodeModules: entry.nodeModules,
+              umask,
+            });
+            if (res && res.ok && res.saved !== 'skipped') {
+              stats.saved += 1;
+              debugLog(`build save ${res.saved} ${entry.location}`);
+            } else {
+              stats.skipped += 1;
+              debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
+            }
+          }),
+      );
+    },
+    report() {
+      debugLog(
+        `build cache: hits=${stats.hit} misses=${stats.miss} saved=${stats.saved} skipped=${stats.skipped}`,
+      );
+    },
+  };
 }
 
 // `install-strategy=linked` reifies an isolated proxy tree whose `.store` nodes carry `resolved` but
@@ -875,23 +1172,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     return client;
   }
 
-  // The parts of a Git dependency's key that come from this process rather than the dependency.
-  let gitEnvironment = null;
-  function gitKeyEnvironment() {
-    if (!gitEnvironment) {
-      gitEnvironment = {
-        npmVersion,
-        nodeVersion: process.versions.node,
-        nodeAbi: process.versions.modules,
-        platform: process.platform,
-        arch: process.arch,
-        libc: linuxLibc(),
-        nodeEnv: typeof process.env.NODE_ENV === 'string' ? process.env.NODE_ENV : null,
-      };
-    }
-    return gitEnvironment;
-  }
-
   // The configuration of the `npm install` pacote runs in a Git dependency's clone to prepare it,
   // built from the `Config` this npm loaded and with npm's own parser. That child npm reads the
   // same npm (so the same defaults and builtin npmrc), the same global and user npmrc files, this
@@ -1051,7 +1331,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     }
 
     const key = {
-      ...gitKeyEnvironment(),
+      ...keyToolchain(npmVersion),
       resolved: opts.resolved,
       ignoreScripts: Boolean(opts.ignoreScripts),
       config,
@@ -1329,7 +1609,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_TIMEOUT_MS || '', 10);
     const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
 
-    const { spawnSync } = require('node:child_process');
+    const { spawn, spawnSync } = require('node:child_process');
     const spawnRes = spawnSync(bin, fpArgs, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', debug ? 'inherit' : 'pipe'],
@@ -1461,11 +1741,34 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
           const trashedLocations = new Set();
           const trashedBins = new Set();
 
-          // 8a. Run dependency and workspace lifecycle scripts in rebuild.js order.
+          // 8a. Serve dependencies whose built folder the Package Store has (see
+          //     `createBuildCache`), then run the remaining dependency and workspace lifecycle
+          //     scripts in rebuild.js order.
+          const buildCache = createBuildCache({
+            spawn,
+            fs,
+            path,
+            bin,
+            npm,
+            npmVersion,
+            candidates: Array.isArray(result.buildCandidates) ? result.buildCandidates : [],
+            where,
+          });
+          if (buildCache) {
+            await buildCache.serve();
+          }
+          let buildSaved = !buildCache;
           for (const item of scriptPlan) {
+            // Dependencies run first. Save what their scripts built before a workspace script,
+            // which may change a dependency's folder, runs.
+            if (!buildSaved && item.isWorkspace) {
+              buildSaved = true;
+              await buildCache.save(trashedLocations);
+            }
             if (trashedLocations.has(item.location)) {
               continue;
             }
+            const built = Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
 
             const pkgDir = path.resolve(where, item.cwdRel);
             let pkg;
@@ -1492,22 +1795,24 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
               env.npm_package_integrity = item.integrity;
             }
 
-            log.info(
-              'run',
-              pkg._id,
-              item.event,
-              item.location,
-              (pkg.scripts && pkg.scripts[item.event]) || '',
-            );
             try {
-              await runScript({
-                event: item.event,
-                path: pkgDir,
-                pkg,
-                stdio: depStdio,
-                env,
-                scriptShell: effectiveScriptShell,
-              });
+              if (!built) {
+                log.info(
+                  'run',
+                  pkg._id,
+                  item.event,
+                  item.location,
+                  (pkg.scripts && pkg.scripts[item.event]) || '',
+                );
+                await runScript({
+                  event: item.event,
+                  path: pkgDir,
+                  pkg,
+                  stdio: depStdio,
+                  env,
+                  scriptShell: effectiveScriptShell,
+                });
+              }
             } catch (scriptErr) {
               if (item.optional) {
                 debugLog(
@@ -1534,8 +1839,12 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
 
             // Re-run `bin-links` if `preinstall` or workspace `prepare` may have created a bin
             // target that did not exist during initial materialization.
+            // On a build hit no script ran, and the Fast-Path already linked every bin (a package
+            // with a bin target missing from its tarball is never served; see
+            // `plan_build_candidates`), so there is nothing to link and nothing to `chmod`.
             if (
               item.hasBins &&
+              !built &&
               (item.event === 'preinstall' || (item.isWorkspace && item.event === 'prepare'))
             ) {
               try {
@@ -1555,6 +1864,13 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
                 );
               }
             }
+          }
+
+          if (!buildSaved) {
+            await buildCache.save(trashedLocations);
+          }
+          if (buildCache) {
+            buildCache.report();
           }
 
           let effectiveAdded = added;

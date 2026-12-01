@@ -21,6 +21,7 @@ use crate::{
         BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links, relative_posix_path,
         resolve_in_staged,
     },
+    build_cache::{BuildCandidate, plan_build_candidates},
     cacache::{CacacheBridge, CacacheError, sha1_content_path},
     eligibility::{
         AllReasons, Eligibility, FirstReason, IneligibleReason, InstallCommand, IntegrityDirs,
@@ -32,7 +33,7 @@ use crate::{
         is_tree_up_to_date,
     },
     integrity_lookup::Sha1Digest,
-    lockfile::{Manifest, ProjectManifests},
+    lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreError},
     umask::Umask,
@@ -370,8 +371,9 @@ pub struct FsIdentity {
     pub ino: u64,
 }
 
-/// Returns the identity of `path` without following a final symlink.
-fn fs_identity(path: &Path) -> Option<FsIdentity> {
+/// Returns the identity of `path` without following a final symlink, or `None` when it doesn't
+/// exist or the platform has no stable file identities.
+pub(crate) fn fs_identity(path: &Path) -> Option<FsIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -504,6 +506,10 @@ pub struct FastPathResult {
     pub unreviewed_scripts: Vec<UnreviewedScript>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
+    /// Dependencies in [`FastPathResult::script_plan`] whose built folder the hook may serve from,
+    /// or save to, the build cache (see [`crate::build_cache`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_candidates: Vec<BuildCandidate>,
     pub ignore_scripts: bool,
     #[serde(default)]
     pub foreground_scripts: bool,
@@ -542,6 +548,7 @@ impl FastPathResult {
             script_plan,
             unreviewed_scripts,
             published_trees: Vec::new(),
+            build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -568,6 +575,7 @@ impl FastPathResult {
             script_plan,
             unreviewed_scripts,
             published_trees: Vec::new(),
+            build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -588,6 +596,7 @@ impl FastPathResult {
             script_plan: Vec::new(),
             unreviewed_scripts: Vec::new(),
             published_trees: Vec::new(),
+            build_candidates: Vec::new(),
             ignore_scripts: false,
             foreground_scripts: false,
             silent: false,
@@ -1029,7 +1038,7 @@ pub fn run_fast_path(
             total_start,
         )? {
             LockOutcome::Acquired(guard) => guard,
-            LockOutcome::Fallback(res) => return Ok(res),
+            LockOutcome::Fallback(res) => return Ok(*res),
         };
         if let Some(res) = revalidate_under_lock(
             opts,
@@ -1156,7 +1165,7 @@ pub fn run_fast_path(
             total_start,
         )? {
             LockOutcome::Acquired(guard) => guard,
-            LockOutcome::Fallback(res) => return Ok(res),
+            LockOutcome::Fallback(res) => return Ok(*res),
         };
         // `staging_guard` removes every staged tree if revalidation returns early.
         if let Some(res) = revalidate_under_lock(
@@ -1293,6 +1302,14 @@ pub fn run_fast_path(
         timings.emit_debug(FastPathStatus::Done, None, elapsed);
     }
 
+    let build_candidates = build_candidates(
+        &plan,
+        &lockfile_raw,
+        &resolved_scripts.script_plan,
+        &resolved_scripts.planned_bins,
+        materializer.umask(),
+        &opts.cwd,
+    );
     let mut result = FastPathResult::done(
         &plan,
         plan.nodes.len(),
@@ -1302,7 +1319,35 @@ pub fn run_fast_path(
         resolved_scripts.unreviewed_scripts,
     );
     result.published_trees = published_trees;
+    result.build_candidates = build_candidates;
     Ok(result)
+}
+
+/// The dependencies the build cache may serve or save (see [`plan_build_candidates`]). None when
+/// npm's `umask` config clears a bit the process umask keeps: npm extracts packages under both
+/// masks, but scripts create files under the process umask alone, so a built folder would not
+/// show which mask a file had.
+fn build_candidates(
+    plan: &Plan,
+    lockfile_raw: &str,
+    script_plan: &[PlannedScript],
+    planned_bins: &[PlannedBinLink],
+    process_umask: Umask,
+    cwd: &Path,
+) -> Vec<BuildCandidate> {
+    if plan.ignore_scripts
+        || plan.npm_umask & !process_umask.bits() != 0
+        || script_plan.iter().all(|script| script.is_workspace)
+    {
+        return Vec::new();
+    }
+    let Ok(lockfile) = Lockfile::parse(lockfile_raw) else {
+        return Vec::new();
+    };
+    let Some(packages) = lockfile.packages.as_ref() else {
+        return Vec::new();
+    };
+    plan_build_candidates(plan, packages, script_plan, planned_bins, cwd)
 }
 
 fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> ScriptPackage<'_> {
@@ -1326,6 +1371,7 @@ struct ResolvedPlanScripts {
     script_plan: Vec<PlannedScript>,
     unreviewed_scripts: Vec<UnreviewedScript>,
     extra_mutable_paths: BTreeSet<String>,
+    planned_bins: Vec<PlannedBinLink>,
 }
 
 enum ScriptPlanOutcome {
@@ -1482,6 +1528,7 @@ fn resolve_plan_scripts(
         script_plan,
         unreviewed_scripts,
         extra_mutable_paths,
+        planned_bins,
     }))
 }
 
@@ -1749,7 +1796,7 @@ fn assemble_rebuild_ordered_scripts(
 
 enum LockOutcome {
     Acquired(Box<dyn Send>),
-    Fallback(FastPathResult),
+    Fallback(Box<FastPathResult>),
 }
 
 fn acquire_project_lock_or_fallback(
@@ -1770,10 +1817,10 @@ fn acquire_project_lock_or_fallback(
                     elapsed,
                 );
             }
-            Ok(LockOutcome::Fallback(FastPathResult::fallback(
+            Ok(LockOutcome::Fallback(Box::new(FastPathResult::fallback(
                 UNSAFE_COMMIT_REASON,
                 elapsed,
-            )))
+            ))))
         }
         Err(source) => Err(FastPathError::Io {
             operation: "acquire_project_lock",

@@ -129,6 +129,11 @@ impl KeySecret {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         bytes.try_into().ok().map(Self)
     }
+
+    /// The secret bytes, for keyed digests inside this crate.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for KeySecret {
@@ -137,16 +142,11 @@ impl std::fmt::Debug for KeySecret {
     }
 }
 
-/// What the Extract Hook knows about a Git dependency and the npm process installing it.
+/// What a key knows about the npm process and the machine it runs on. Both the Git memo and the
+/// build cache ([`crate::build_cache`]) key on these, with the same meaning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitKeyInputs {
-    /// The lockfile `resolved` URL (`git+ssh://git@github.com/o/r.git#<sha>`).
-    pub resolved: String,
-    /// Where npm got the files. Required by [`Self::prepare`]; a lookup that has not settled it
-    /// yet leaves it out.
-    #[serde(default)]
-    pub source: Option<GitSource>,
+pub struct Toolchain {
     /// The running npm's version.
     pub npm_version: String,
     /// `process.versions.node`.
@@ -163,6 +163,56 @@ pub struct GitKeyInputs {
     /// `NODE_ENV` as npm's process sees it; `None` when unset.
     #[serde(default)]
     pub node_env: Option<String>,
+}
+
+impl Toolchain {
+    /// Validates the toolchain and inserts its key fields: `npm`, `node` (the major version),
+    /// `abi`, `platform`, `arch`, `libc`, and `nodeEnv`.
+    pub(crate) fn insert_key_fields(
+        &self,
+        fields: &mut BTreeMap<&'static str, Value>,
+    ) -> Result<(), GitKeyError> {
+        let node_major = self
+            .node_version
+            .trim_start_matches('v')
+            .split('.')
+            .next()
+            .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or(GitKeyError::MissingInput("nodeVersion"))?;
+        for (name, value) in [
+            ("npmVersion", &self.npm_version),
+            ("nodeAbi", &self.node_abi),
+            ("platform", &self.platform),
+            ("arch", &self.arch),
+        ] {
+            if value.is_empty() {
+                return Err(GitKeyError::MissingInput(name));
+            }
+        }
+        fields.insert("npm", self.npm_version.clone().into());
+        fields.insert("node", node_major.into());
+        fields.insert("abi", self.node_abi.clone().into());
+        fields.insert("platform", self.platform.clone().into());
+        fields.insert("arch", self.arch.clone().into());
+        fields.insert("libc", self.libc.clone().into());
+        fields.insert("nodeEnv", self.node_env.clone().into());
+        Ok(())
+    }
+}
+
+/// What the Extract Hook knows about a Git dependency and the npm process installing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitKeyInputs {
+    /// The lockfile `resolved` URL (`git+ssh://git@github.com/o/r.git#<sha>`).
+    pub resolved: String,
+    /// Where npm got the files. Required by [`Self::prepare`]; a lookup that has not settled it
+    /// yet leaves it out.
+    #[serde(default)]
+    pub source: Option<GitSource>,
+    /// The npm process and machine.
+    #[serde(flatten)]
+    pub toolchain: Toolchain,
     /// npm's effective `ignore-scripts`.
     #[serde(default)]
     pub ignore_scripts: bool,
@@ -195,36 +245,14 @@ impl GitKeyInputs {
     pub fn prepare(&self) -> Result<PreparedGitKey, GitKeyError> {
         let resolved = normalize_git_resolved(&self.resolved)?;
         let source = self.source.ok_or(GitKeyError::MissingInput("source"))?;
-        let node_major = self
-            .node_version
-            .trim_start_matches('v')
-            .split('.')
-            .next()
-            .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or(GitKeyError::MissingInput("nodeVersion"))?;
-        for (name, value) in [
-            ("npmVersion", &self.npm_version),
-            ("nodeAbi", &self.node_abi),
-            ("platform", &self.platform),
-            ("arch", &self.arch),
-        ] {
-            if value.is_empty() {
-                return Err(GitKeyError::MissingInput(name));
-            }
-        }
-        let config = effective_config(self.config.as_ref())?;
-
         let mut fields: BTreeMap<&'static str, Value> = BTreeMap::new();
+        self.toolchain.insert_key_fields(&mut fields)?;
+        let config = effective_config(self.config.as_ref(), &CONFIG_LAYERS, CliLayer::Arguments)
+            .ok_or(GitKeyError::MissingInput("config"))?;
+
         fields.insert("v", KEY_VERSION.into());
         fields.insert("resolved", resolved.into());
         fields.insert("source", source.as_str().into());
-        fields.insert("npm", self.npm_version.clone().into());
-        fields.insert("node", node_major.into());
-        fields.insert("abi", self.node_abi.clone().into());
-        fields.insert("platform", self.platform.clone().into());
-        fields.insert("arch", self.arch.clone().into());
-        fields.insert("libc", self.libc.clone().into());
-        fields.insert("nodeEnv", self.node_env.clone().into());
         fields.insert("ignoreScripts", self.ignore_scripts.into());
         Ok(PreparedGitKey { fields, config })
     }
@@ -248,18 +276,31 @@ impl PreparedGitKey {
     }
 }
 
-/// The parts of the hook's `config` the key holds: every layer without [`EXCLUDED_CONFIG`], the
-/// raw variables without [`EXCLUDED_RAW_ENV`], and pacote's arguments as given. `serde_json` maps
-/// are sorted, so the JSON is canonical.
-fn effective_config(config: Option<&Value>) -> Result<Value, GitKeyError> {
-    let malformed = GitKeyError::MissingInput("config");
-    let Some(Value::Object(layers)) = config else {
-        return Err(malformed);
+/// How [`effective_config`] reads the `cli` member of the hook's config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliLayer {
+    /// An argument list, such as the one pacote passes to the inner `npm install`.
+    Arguments,
+    /// A config layer like the others (npm's own parsed command line).
+    Layer,
+}
+
+/// The parts of the hook's `config` a key holds: every one of `layers` without
+/// [`EXCLUDED_CONFIG`], the raw variables without [`EXCLUDED_RAW_ENV`], and `cli` as `cli_layer`
+/// says. `None` when any of them is missing or malformed. `serde_json` maps are sorted, so the
+/// JSON is canonical.
+pub(crate) fn effective_config(
+    config: Option<&Value>,
+    layers: &[&str],
+    cli_layer: CliLayer,
+) -> Option<Value> {
+    let Some(Value::Object(given)) = config else {
+        return None;
     };
     let mut kept = serde_json::Map::new();
-    for name in CONFIG_LAYERS {
-        let Some(Value::Object(layer)) = layers.get(name) else {
-            return Err(malformed);
+    for &name in layers {
+        let Some(Value::Object(layer)) = given.get(name) else {
+            return None;
         };
         let layer = layer
             .iter()
@@ -271,11 +312,11 @@ fn effective_config(config: Option<&Value>) -> Result<Value, GitKeyError> {
             .collect();
         kept.insert(name.to_owned(), Value::Object(layer));
     }
-    let Some(Value::Object(raw_env)) = layers.get("rawEnv") else {
-        return Err(malformed);
+    let Some(Value::Object(raw_env)) = given.get("rawEnv") else {
+        return None;
     };
     if raw_env.values().any(|value| !value.is_string()) {
-        return Err(malformed);
+        return None;
     }
     let raw_env = raw_env
         .iter()
@@ -283,11 +324,13 @@ fn effective_config(config: Option<&Value>) -> Result<Value, GitKeyError> {
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     kept.insert("rawEnv".to_owned(), Value::Object(raw_env));
-    let Some(cli @ Value::Array(_)) = layers.get("cli") else {
-        return Err(malformed);
-    };
-    kept.insert("cli".to_owned(), cli.clone());
-    Ok(Value::Object(kept))
+    if cli_layer == CliLayer::Arguments {
+        let Some(cli @ Value::Array(_)) = given.get("cli") else {
+            return None;
+        };
+        kept.insert("cli".to_owned(), cli.clone());
+    }
+    Some(Value::Object(kept))
 }
 
 /// The canonical identity of one Git dependency prepared by one toolchain.
@@ -364,9 +407,13 @@ pub fn normalize_git_resolved(resolved: &str) -> Result<String, GitKeyError> {
 }
 
 /// Keyed digest of `value` as JSON, labeled so equal JSON in two fields digests differently.
-fn json_digest(secret: &KeySecret, label: &[u8], value: &impl serde::Serialize) -> String {
+pub(crate) fn json_digest(
+    secret: &KeySecret,
+    label: &[u8],
+    value: &impl serde::Serialize,
+) -> String {
     let json = serde_json::to_vec(value).unwrap_or_default();
-    let mut mac = HmacSha256::new(&secret.0);
+    let mut mac = HmacSha256::new(secret.as_bytes());
     mac.update(label);
     mac.update(&[0]);
     mac.update(&json);
@@ -374,7 +421,7 @@ fn json_digest(secret: &KeySecret, label: &[u8], value: &impl serde::Serialize) 
 }
 
 /// HMAC-SHA256 (RFC 2104) for keys of at most one block, which [`KeySecret`] always is.
-struct HmacSha256 {
+pub(crate) struct HmacSha256 {
     inner: Sha256,
     outer: Sha256,
 }
@@ -382,7 +429,7 @@ struct HmacSha256 {
 impl HmacSha256 {
     const BLOCK: usize = 64;
 
-    fn new(key: &[u8]) -> Self {
+    pub(crate) fn new(key: &[u8]) -> Self {
         let mut block = [0u8; Self::BLOCK];
         if key.len() > Self::BLOCK {
             let digest = Sha256::digest(key);
@@ -397,18 +444,18 @@ impl HmacSha256 {
         Self { inner, outer }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         self.inner.update(data);
     }
 
-    fn finalize(self) -> [u8; 32] {
+    pub(crate) fn finalize(self) -> [u8; 32] {
         let mut outer = self.outer;
         outer.update(self.inner.finalize());
         outer.finalize().into()
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -435,8 +482,9 @@ impl GitMemo {
         }
     }
 
-    /// Reads the store's [`KeySecret`], or `None` before the first Git Ingestion created it, in
-    /// which case no record can exist either.
+    /// Reads the store's [`KeySecret`], or `None` before the first Git Memo record or built Store
+    /// Entry created it, in which case neither can exist either. The build cache
+    /// ([`crate::build_cache`]) keys its entries with the same secret, kept in this file.
     pub fn secret(&self) -> io::Result<Option<KeySecret>> {
         match fs::read(self.dir.join(SECRET_FILE_NAME)) {
             Ok(bytes) => KeySecret::from_bytes(&bytes).map(Some).ok_or_else(|| {
@@ -553,13 +601,15 @@ mod tests {
         GitKeyInputs {
             resolved: format!("git+ssh://git@github.com/o/r.git#{SHA}"),
             source: Some(GitSource::Clone),
-            npm_version: "11.6.2".to_owned(),
-            node_version: "v22.11.0".to_owned(),
-            node_abi: "127".to_owned(),
-            platform: "darwin".to_owned(),
-            arch: "arm64".to_owned(),
-            libc: None,
-            node_env: None,
+            toolchain: Toolchain {
+                npm_version: "11.6.2".to_owned(),
+                node_version: "v22.11.0".to_owned(),
+                node_abi: "127".to_owned(),
+                platform: "darwin".to_owned(),
+                arch: "arm64".to_owned(),
+                libc: None,
+                node_env: None,
+            },
             ignore_scripts: false,
             config: Some(config()),
         }
@@ -581,7 +631,7 @@ mod tests {
         let config = json_digest(
             &secret(),
             b"config",
-            &effective_config(Some(&config())).unwrap(),
+            &effective_config(Some(&config()), &CONFIG_LAYERS, CliLayer::Arguments).unwrap(),
         );
         assert_eq!(
             rendered,
@@ -606,13 +656,17 @@ mod tests {
         });
         push("subdir", &|i| i.resolved.push_str("::path:pkg"));
         push("source", &|i| i.source = Some(GitSource::Tarball));
-        push("npm", &|i| i.npm_version = "11.6.3".to_owned());
-        push("node major", &|i| i.node_version = "v24.0.0".to_owned());
-        push("abi", &|i| i.node_abi = "131".to_owned());
-        push("platform", &|i| i.platform = "linux".to_owned());
-        push("arch", &|i| i.arch = "x64".to_owned());
-        push("libc", &|i| i.libc = Some("musl".to_owned()));
-        push("NODE_ENV", &|i| i.node_env = Some("production".to_owned()));
+        push("npm", &|i| i.toolchain.npm_version = "11.6.3".to_owned());
+        push("node major", &|i| {
+            i.toolchain.node_version = "v24.0.0".to_owned()
+        });
+        push("abi", &|i| i.toolchain.node_abi = "131".to_owned());
+        push("platform", &|i| i.toolchain.platform = "linux".to_owned());
+        push("arch", &|i| i.toolchain.arch = "x64".to_owned());
+        push("libc", &|i| i.toolchain.libc = Some("musl".to_owned()));
+        push("NODE_ENV", &|i| {
+            i.toolchain.node_env = Some("production".to_owned())
+        });
         push("ignore-scripts", &|i| i.ignore_scripts = true);
         for (name, edit) in [
             (
@@ -699,7 +753,7 @@ mod tests {
     fn only_the_consumer_location_and_node_patch_share_a_key() {
         let base = key(&inputs());
         let mut patch = inputs();
-        patch.node_version = "22.12.1".to_owned();
+        patch.toolchain.node_version = "22.12.1".to_owned();
         assert_eq!(key(&patch), base);
         for edit in [
             (|c: &mut Value| c["env"]["local-prefix"] = json!(["string", "/work/tree-b"]))
@@ -781,7 +835,7 @@ mod tests {
             Err(GitKeyError::MissingInput("source"))
         );
         let mut bad_node = inputs();
-        bad_node.node_version = "vx".to_owned();
+        bad_node.toolchain.node_version = "vx".to_owned();
         assert_eq!(
             bad_node.prepare(),
             Err(GitKeyError::MissingInput("nodeVersion"))

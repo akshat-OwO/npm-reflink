@@ -52,6 +52,71 @@ When no source has the SHA-512, the install falls back, and `plan --all-reasons`
 
 One difference from npm is accepted. npm checks whether its cached packument is still fresh and asks the registry again when it isn't. npm-reflink uses the cached packument and the memo at any age. A published version's tarball can't change on the public registry, so the result is the same. A private registry that lets you publish the same version again with new contents can make the two differ. To get npm's behavior for one install, run it with `NPM_REFLINK=0`. To stop it for good, give those lockfile entries a SHA-512 `integrity`. `npm install` doesn't add a missing one, so you need to regenerate the lockfile or edit it.
 
+### Built dependencies
+
+A dependency's `preinstall`, `install`, and `postinstall` scripts often do the same work on every install. node-gyp compiles the same C++ code again, and a `postinstall` downloads the same binary again. The Fast-Path Install keeps what those scripts produce, the way pnpm's side-effects cache does:
+
+1. On the first install, the scripts run as usual. After every dependency script has succeeded, and before any workspace or root script runs, the worker copies each built package folder into a built Store Entry. It writes the copy to a temporary sibling, renames it into place, and seals it read-only, like any other Store Entry.
+2. On a later install with the same key, the Fast-Path materializes the built Store Entry in place of the package folder before any script runs, and skips that package's scripts. The package keeps its own nested `node_modules`, which the built entry never holds. A package nested inside another one's `node_modules` is restored after the outer one. If the worker stops partway, for example on a timeout, the hook puts the folder and its nested `node_modules` back as they were and npm runs the scripts. Before the worker renames anything, it tells the hook the identities (device and inode) of the folder and of the staging directory it fills, so the hook keeps an interrupted restore as a hit only when the folder at that path is the one the restore swapped in. When another install has published its own tree at that path in the meantime, the hook leaves that tree alone and npm runs the scripts on it.
+
+`node_modules`, the `.bin` links, `package-lock.json`, and the Hidden Lockfile are the same as with plain npm.
+
+Some scripts always run:
+
+- the root project's scripts
+- workspace packages' scripts
+- a dependency whose scripts the Script Policy blocks. npm doesn't run those scripts, so there is nothing to keep. The dependency stays as it was extracted.
+
+Nothing is served or saved when:
+
+- `ignore-scripts` is set, or no dependency has a script to run
+- npm's `umask` config clears permission bits that the process umask doesn't
+- a dependency of the package resolves to a workspace, so its graph isn't fully known
+- the package declares a `bin` whose target isn't in its tarball. npm links bins after `preinstall` and before `install` and `postinstall`, so it links a target a script creates only if `preinstall` created it. A hit runs no script and can't tell which links npm would make.
+- the hook can't read npm's resolved config, or a value in it has a type the hook doesn't encode
+- `NPM_REFLINK_BUILD_CACHE=0`
+
+If any dependency script fails, the install fails as it does with npm and nothing is saved. When an optional dependency's script fails, npm removes that dependency, and it isn't saved either.
+
+The worker saves a folder only if a hit would recreate it exactly. A folder isn't saved when its scripts wrote into its nested `node_modules`, left a symlink that points outside the package or at nothing, or gave a file or directory a mode the Package Store wouldn't reproduce. In those cases npm runs the scripts again next time. For example, on macOS node-gyp writes `build/gyp-mac-tool` with mode `0755` whatever the umask, so with a umask other than `022` a native addon built on macOS isn't saved.
+
+The key holds everything this machine's npm passes to the scripts that can change their output:
+
+| Input | Why |
+| --- | --- |
+| The package's SHA-512 integrity | Names the files the scripts start from. |
+| The integrity and `resolved` the lockfile records, as a keyed digest | npm passes them to scripts as `npm_package_integrity` and `npm_package_resolved`. A `resolved` URL can hold credentials, so it is never in the key in clear. |
+| The `optional`, `dev`, `peer`, and `devOptional` flags | npm passes them to scripts as `npm_package_optional` and so on. |
+| A digest of the package's dependency graph | A build can read its dependencies: a header from another package, a code generator, a prebuilt binary. See below. |
+| The npm version | npm's lifecycle code and its bundled node-gyp differ between releases. |
+| The full Node version and `process.versions.modules` | A native build targets one Node ABI. A download can pick a binary for the exact Node version. |
+| `process.platform`, `process.arch`, and the C library on Linux (glibc version or musl) | Native builds and platform-specific downloads. |
+| `NODE_ENV` | Build tools read it. Unset and empty count as different. |
+| npm's resolved configuration, as a keyed digest | npm exports its config to every script as `npm_config_*`. Scripts and node-gyp read it: `nodedir`, `python`, `arch`, registries, proxies, and so on. |
+
+The dependency graph digest starts at the package and follows its `dependencies`, `optionalDependencies`, and `peerDependencies`, transitively. It resolves each name the way Node's `require` does from the package's folder. For every package it reaches, it records the integrity, whether that package's own scripts run, and which package each dependency name resolves to, or that none is installed. It doesn't depend on where the package sits in `node_modules`. The same package with the same resolved graph gets the same digest in any project, so other projects and worktrees share the build. A different version anywhere in the graph, a dependency whose scripts now run or don't, or an optional peer that is now installed gives a new key.
+
+The config digest uses the same machinery as [Git dependencies](#git-dependencies): the hook reads the `Config` npm loaded, encodes each layer's values as a type and a payload, and never parses an `npmrc` itself. Unlike a Git dependency's inner install, scripts here run in this npm process, so the key holds every layer npm loaded: `default`, `builtin`, `global`, `user`, `project`, `env`, and `cli`, plus `rawEnv`, every `npm_config_*` variable of npm's process after npm exported its config, as exact strings. The Script Policy keys (`allow-scripts` and the others) are in these layers, and its result for each package is in the graph digest. `undefined`, `null`, a missing key, and the strings `"undefined"` and `"null"` all differ, and a date is encoded as its time. Any value the hook doesn't encode means no key, so npm runs the scripts.
+
+| Left out | Why |
+| --- | --- |
+| `local-prefix` in every layer, and in `rawEnv` the exact lowercase `npm_config_local_prefix` that npm writes. Any other spelling you set yourself, such as `NPM_CONFIG_LOCAL_PREFIX`, stays in the key. | It only says where the consuming project lives, and it differs per worktree. Keying on it would make every new worktree miss, which defeats sharing builds across worktrees. pnpm doesn't key on the project's location either. A script can read it, so this is a trade-off, not a claim that it can't matter; see the differences below. `INIT_CWD`, `PWD`, `npm_command`, and `PATH` also differ per project or command, but they aren't config, so the key never held them. |
+
+The keyed digest is HMAC-SHA256 under the store's secret in `<store>/v2/git/hmac-key`, which Git dependencies use too. The worker creates the secret only when it saves a built entry. A miss, a rejected request, or a folder the check refuses writes nothing to the store. The name of a built Store Entry is a SHA-512 of the key, so it reveals no config value, token, or URL.
+
+Some differences from npm are accepted. A built Store Entry keeps the result of the run that saved it, until one of the key's inputs changes. It can differ from what npm would produce now when a script:
+
+- writes outside its own package folder, for example into another package, a global cache, or the home directory. A hit restores only the package folder, so those writes don't happen again. Cypress and Puppeteer are the common cases: their `postinstall` downloads a browser or the Cypress binary into a cache in your home directory (`~/.cache/Cypress`, `~/.cache/puppeteer`, or `~/Library/Caches/Cypress` on macOS). If you delete that cache, a later install that hits doesn't download it again. To get it back, run the package's own install command, such as `npx cypress install` or `npx puppeteer browsers install chrome`, or reinstall with `NPM_REFLINK_BUILD_CACHE=0`.
+- modifies another package's folder. A hit doesn't repeat that change. For example, when a project installs `node-gyp` as a dependency, building another package runs that copy's Python code, and Python writes `__pycache__` directories into `node_modules/node-gyp`. On a hit nothing runs, so those directories are missing. Python recreates them when it needs them.
+- produces output that depends on what the key doesn't cover: the time, the network (a download from a URL whose content changed), compilers and other tools on `PATH`, or environment variables other than `npm_config_*` and `NODE_ENV`.
+- records the project's path. node-gyp writes absolute paths into `build/config.gypi`, `build/Makefile`, and the other files it generates, so a hit in another worktree keeps the paths of the worktree that saved the build. The compiled addon doesn't depend on them.
+- requires a package that isn't one of its declared dependencies but happens to be hoisted next to it. Such a package isn't in the graph digest.
+- reads another dependency's build output, such as files a script in another package created. The graph digest records whether that package's scripts run, but not what they produce.
+
+Settings that differ do not share a key. That includes `progress`: on npm 11 and 12 its default depends on whether npm's output goes to a terminal, so an install in a terminal and one with piped output build and save separately.
+
+To get npm's behavior, set `NPM_REFLINK_BUILD_CACHE=0`. Only the Fast-Path Install uses the build cache. When an install goes through npm's normal path, npm runs every script.
+
 ## Extract Hook
 
 When npm runs its normal install, the hook replaces npm's `pacote.extract` for that process. If a package npm wants to unpack is in the Package Store, npm-reflink materializes it from there. If not, npm extracts it as usual and npm-reflink copies it into the store afterwards (Ingestion).
@@ -111,7 +176,7 @@ Everything else stays in, including `cache`, `userconfig`, `globalconfig`, `glob
 
 If the hook can't read npm's resolved config (npm didn't load it through `@npmcli/config`, or the module or its parser isn't where npm 10 to 12 keep them), no key is built. npm prepares the Git dependency itself and nothing is served or recorded.
 
-The digest is HMAC-SHA256 under a random 32-byte secret in `<store>/v2/git/hmac-key`, readable only by its owner. The worker creates the secret only when it is about to write the first Git Memo record, so a lookup, a miss, or a rejected request writes nothing to the store. A record holds digests, never config values or environment variables. A plain hash would let anyone who can read the Git Memo test guesses of a short token offline; without the secret, a digest confirms nothing. Deleting the secret only makes every record miss.
+The digest is HMAC-SHA256 under a random 32-byte secret in `<store>/v2/git/hmac-key`, readable only by its owner. [Built dependencies](#built-dependencies) share it. The worker creates the secret only when it is about to write the first Git Memo record or built Store Entry, so a lookup, a miss, or a rejected request writes nothing to the store. A record holds digests, never config values or environment variables. A plain hash would let anyone who can read the Git Memo test guesses of a short token offline; without the secret, a digest confirms nothing. Deleting the secret only makes every record miss.
 
 The Script Policy (`allowScripts`) doesn't decide whether npm 10, 11, or 12 runs a Git dependency's `prepare`. Only `ignore-scripts` does, so the Script Policy isn't part of the key.
 

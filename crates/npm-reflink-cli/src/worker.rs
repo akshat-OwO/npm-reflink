@@ -35,6 +35,25 @@
 //! records something creates the Git memo's secret, so a rejected or bypassed request writes
 //! nothing.
 //!
+//! - `{"id":8,"op":"build-extract","key":{…},"dest":"/abs","umask":0}` →
+//!   `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`:
+//!   replaces the package folder `dest` with the built Store Entry for `key`, a
+//!   [`BuildKeyInputs`](npm_reflink_core::build_cache::BuildKeyInputs) (camelCase fields), keeping
+//!   `dest/node_modules`. It stages in `<dest>.npm-reflink-tmp-<pid>-b<id>`, which `hook.cjs`
+//!   derives to recover `dest` if the worker dies mid-request. Before it renames anything, it
+//!   writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`, the identities of
+//!   `dest` and of the staging directory, and only then the final response. A rename keeps a
+//!   directory's identity, so after the swap `dest` has the staging identity: that is how the hook
+//!   tells this request's restore apart from another install's tree at `dest`. On a platform
+//!   without stable identities it touches nothing and answers `"reason":"no-identity"`.
+//! - `{"id":9,"op":"build-ingest","key":{…},"src":"/abs","nodeModules":["a"],"umask":0}` →
+//!   `{"id":9,"ok":true,"saved":"saved"}`, `"present"`, or `"skipped"` with a `"reason"`: saves
+//!   the package folder `src`, after its install scripts ran, as the built Store Entry for `key`.
+//!
+//! `build-*` requests validate `key` before they touch the store. `build-extract` writes nothing
+//! without a built entry, and `build-ingest` checks `src` before it creates the store's key
+//! secret, so a skipped request writes nothing either.
+//!
 //! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
 //! to `0` when absent.
 //! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
@@ -52,8 +71,13 @@ use std::{
 };
 
 use npm_reflink_core::{
+    build_cache::{
+        BuildExtractOutcome, BuildIngestOutcome, BuildKeyInputs, BuildRestoreClaim,
+        BuildRestoreStep, PreparedBuildKey, build_staging_path, extract_built, ingest_built,
+    },
     cacache::CacacheBridge,
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    fast_path::FsIdentity,
     git_cache::{GitKeyInputs, GitMemo, GitSource, PreparedGitKey},
     integrity_lookup::{
         FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
@@ -114,8 +138,11 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
                     let Ok(line) = next else {
                         break;
                     };
-                    let response = handle_line(&service, &line, debug);
-                    write_line(&stdout, &response);
+                    let notify = |message: &Value| write_line(&stdout, message);
+                    let response = handle_line(&service, &line, debug, &notify);
+                    // A closed stdout means the hook is gone; stdin closes next and ends the
+                    // worker.
+                    let _ = write_line(&stdout, &response);
                 }
             });
         }
@@ -152,25 +179,34 @@ fn open_service(opts: &WorkerOptions) -> Result<ExtractService<Materializer>, St
     Ok(ExtractService::new(bridge, Materializer::new()))
 }
 
-fn write_line(stdout: &Mutex<io::Stdout>, response: &Value) {
-    let mut line = response.to_string();
+/// Writes one NDJSON line and flushes it, so the hook has it even if the worker dies next.
+fn write_line(stdout: &Mutex<io::Stdout>, message: &Value) -> io::Result<()> {
+    let mut line = message.to_string();
     line.push('\n');
     let mut out = stdout
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A closed stdout means the hook is gone; stdin closes next and ends the worker.
-    let _ = out.write_all(line.as_bytes());
-    let _ = out.flush();
+    out.write_all(line.as_bytes())?;
+    out.flush()
 }
 
-fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
+/// Handles one request line and returns its response. `notify` sends a message the hook must
+/// have before the request goes on (see `build-extract`); an error from it aborts the request.
+fn handle_line(
+    service: &ExtractService<Materializer>,
+    line: &str,
+    debug: bool,
+    notify: &dyn Fn(&Value) -> io::Result<()>,
+) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(err) => return error_response(Value::Null, &format!("invalid JSON: {err}")),
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let started = Instant::now();
-    let outcome = catch_unwind(AssertUnwindSafe(|| handle_request(service, &request, &id)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        handle_request(service, &request, &id, notify)
+    }));
     let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
     if debug {
         eprintln!(
@@ -188,7 +224,12 @@ fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) 
     response
 }
 
-fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &Value) -> Value {
+fn handle_request(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+    notify: &dyn Fn(&Value) -> io::Result<()>,
+) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
         "ping" => json!({ "id": id, "ok": true }),
@@ -295,6 +336,79 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
                 Err(err) => error_response(id.clone(), &format!("Git memo write failed: {err}")),
             }
         }
+        "build-extract" => {
+            let (prepared, dest, npm_umask) = match (
+                parse_build_key(request),
+                absolute_path(request, "dest"),
+                parse_npm_umask(request),
+            ) {
+                (Ok(prepared), Ok(dest), Ok(npm_umask)) => (prepared, dest, npm_umask),
+                (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+                    return error_response(id.clone(), &msg);
+                }
+            };
+            let tag = format!("{}-b{}", std::process::id(), id_tag(id));
+            let Some(staging) = build_staging_path(&dest, &tag) else {
+                return error_response(id.clone(), "`dest` has no parent directory");
+            };
+            let store = service.bridge().store();
+            let checkpoint = |step: BuildRestoreStep| {
+                if let BuildRestoreStep::Staged(claim) = step {
+                    notify(&staged_message(id, &claim))?;
+                }
+                test_stall(step);
+                Ok(())
+            };
+            match extract_built(
+                store,
+                service.materializer(),
+                &prepared,
+                &dest,
+                &staging,
+                npm_umask,
+                &checkpoint,
+            ) {
+                Ok(BuildExtractOutcome::Hit) => json!({ "id": id, "ok": true, "hit": true }),
+                Ok(outcome) => {
+                    json!({ "id": id, "ok": true, "hit": false, "reason": outcome.as_str() })
+                }
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
+        "build-ingest" => {
+            let (prepared, src, npm_umask) = match (
+                parse_build_key(request),
+                absolute_path(request, "src"),
+                parse_npm_umask(request),
+            ) {
+                (Ok(prepared), Ok(src), Ok(npm_umask)) => (prepared, src, npm_umask),
+                (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+                    return error_response(id.clone(), &msg);
+                }
+            };
+            let node_modules = match parse_string_list(request, "nodeModules") {
+                Ok(list) => list,
+                Err(msg) => return error_response(id.clone(), &msg),
+            };
+            let store = service.bridge().store();
+            match ingest_built(
+                store,
+                service.materializer(),
+                &prepared,
+                &src,
+                &node_modules,
+                npm_umask,
+            ) {
+                Ok(BuildIngestOutcome::Saved) => json!({ "id": id, "ok": true, "saved": "saved" }),
+                Ok(BuildIngestOutcome::Present) => {
+                    json!({ "id": id, "ok": true, "saved": "present" })
+                }
+                Ok(BuildIngestOutcome::Skipped(reason)) => {
+                    json!({ "id": id, "ok": true, "saved": "skipped", "reason": reason })
+                }
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
         "ingest" => {
             let (integrity, src, npm_umask) = match (
                 parse_integrity(request),
@@ -378,6 +492,30 @@ fn parse_git_inputs(request: &Value) -> Result<GitKeyInputs, String> {
     serde_json::from_value::<GitKeyInputs>(raw.clone()).map_err(|e| format!("invalid `key`: {e}"))
 }
 
+/// Parses and validates the `key` object of a `build-*` request; see [`BuildKeyInputs::prepare`].
+fn parse_build_key(request: &Value) -> Result<PreparedBuildKey, String> {
+    let raw = request.get("key").ok_or("missing `key`")?;
+    let inputs = serde_json::from_value::<BuildKeyInputs>(raw.clone())
+        .map_err(|e| format!("invalid `key`: {e}"))?;
+    inputs.prepare().map_err(|e| e.to_string())
+}
+
+/// Reads an optional list of strings; absent means empty.
+fn parse_string_list(request: &Value, key: &str) -> Result<Vec<String>, String> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("`{key}` must be a list of strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("`{key}` must be a list of strings")),
+    }
+}
+
 /// Validates `inputs`; see [`GitKeyInputs::prepare`].
 fn prepare_git_key(inputs: &GitKeyInputs) -> Result<PreparedGitKey, String> {
     inputs.prepare().map_err(|e| e.to_string())
@@ -440,8 +578,36 @@ fn ingest_response(id: &Value, outcome: &IngestOutcome) -> Value {
     json!({ "id": id, "ok": true, "ingested": outcome.as_str() })
 }
 
+/// The `build-extract` message that reports the directories a restore may change, by identity.
+fn staged_message(id: &Value, claim: &BuildRestoreClaim) -> Value {
+    let identity = |id: FsIdentity| format!("{}:{}", id.dev, id.ino);
+    json!({
+        "id": id,
+        "staged": { "dest": identity(claim.dest), "staging": identity(claim.staging) },
+    })
+}
+
 fn error_response(id: Value, message: &str) -> Value {
     json!({ "id": id, "ok": false, "error": message })
+}
+
+/// Test-only fault injection for `build-extract`, in debug builds only: when
+/// `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` is `<step>[:<ms>]` and names `step`, sleeps for `ms`
+/// milliseconds, or until the hook's timeout kills the worker when `ms` is absent. Release builds
+/// ignore the variable.
+fn test_stall(step: BuildRestoreStep) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(raw) = std::env::var("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL") else {
+        return;
+    };
+    let (name, ms) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
+    if name != step.as_str() {
+        return;
+    }
+    let ms = ms.parse::<u64>().unwrap_or(600_000);
+    thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 /// Formats a request id for staging names, keeping only characters safe in a file name.
@@ -495,7 +661,14 @@ fn is_debug_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    /// [`super::handle_line`] for requests that send no message before their response.
+    fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
+        super::handle_line(service, line, debug, &|_| Ok(()))
+    }
 
     #[test]
     fn id_tag_keeps_file_name_safe_characters() {
@@ -755,6 +928,189 @@ mod tests {
         );
         assert_eq!(resp["recorded"], false, "{resp}");
         assert!(!store_dir.join("v2").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_requests_save_only_a_checked_folder_and_serve_it_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(store_dir.clone()),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+        let key = json!({
+            "integrity": format!("sha512-{}", "A".repeat(86) + "=="),
+            "lockfileIntegrity": null,
+            "resolved": null,
+            "optional": false,
+            "dev": false,
+            "peer": false,
+            "devOptional": false,
+            "subtree": "a".repeat(64),
+            "npmVersion": "11.6.2",
+            "nodeVersion": "22.11.0",
+            "nodeAbi": "127",
+            "platform": "darwin",
+            "arch": "arm64",
+            "config": {
+                "default":{},"builtin":{},"global":{},"user":{},"project":{},"env":{},"cli":{},
+                "rawEnv":{},
+            },
+        });
+        let mut bad_key = key.clone();
+        bad_key["subtree"] = json!("x");
+        let mut no_config = key.clone();
+        no_config.as_object_mut().unwrap().remove("config");
+
+        // A built package folder as npm leaves it, with one nested dependency.
+        let src = dir.path().join("a/node_modules/pkg");
+        std::fs::create_dir_all(src.join("node_modules/dep")).unwrap();
+        std::fs::create_dir_all(src.join("build")).unwrap();
+        std::fs::write(src.join("package.json"), "{}").unwrap();
+        std::fs::write(src.join("build/out.txt"), "built").unwrap();
+        std::fs::write(src.join("node_modules/dep/index.js"), "dep").unwrap();
+        for (path, mode) in [
+            ("", 0o755),
+            ("build", 0o755),
+            ("package.json", 0o644),
+            ("build/out.txt", 0o644),
+        ] {
+            std::fs::set_permissions(src.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let dest = dir.path().join("b/node_modules/pkg");
+        let request = |id: u32, op: &str, key: &Value, extra: Value| {
+            let mut req = json!({"id":id,"op":op,"key":key,"umask":0o022});
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            handle_line(&service, &req.to_string(), false)
+        };
+        let before = tree(dir.path());
+
+        let resp = request(1, "build-extract", &key, json!({"dest": dest}));
+        assert_eq!(
+            resp,
+            json!({"id":1,"ok":true,"hit":false,"reason":"not-recorded"})
+        );
+        for (op, bad) in [
+            ("build-extract", &bad_key),
+            ("build-extract", &no_config),
+            ("build-ingest", &bad_key),
+            ("build-ingest", &no_config),
+        ] {
+            let resp = request(
+                2,
+                op,
+                bad,
+                json!({"dest": dest, "src": src, "nodeModules": ["dep"]}),
+            );
+            assert_eq!(resp["ok"], false, "{op} {bad}: {resp}");
+        }
+        let resp = request(
+            3,
+            "build-ingest",
+            &key,
+            json!({"src": src, "nodeModules": "dep"}),
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
+        // A folder whose nested node_modules differ from the plan is not saved.
+        let resp = request(
+            4,
+            "build-ingest",
+            &key,
+            json!({"src": src, "nodeModules": []}),
+        );
+        assert_eq!(resp["saved"], "skipped", "{resp}");
+        assert_eq!(tree(dir.path()), before);
+        assert!(!store_dir.exists());
+
+        let resp = request(
+            5,
+            "build-ingest",
+            &key,
+            json!({"src": src, "nodeModules": ["dep"]}),
+        );
+        assert_eq!(resp, json!({"id":5,"ok":true,"saved":"saved"}));
+        assert!(store_dir.join("v2/git/hmac-key").is_file());
+        let resp = request(
+            6,
+            "build-ingest",
+            &key,
+            json!({"src": src, "nodeModules": ["dep"]}),
+        );
+        assert_eq!(resp["saved"], "present", "{resp}");
+
+        // The entry has no nested node_modules; a hit keeps the destination's own.
+        let resp = request(7, "build-extract", &key, json!({"dest": dest}));
+        assert_eq!(resp["reason"], "no-destination", "{resp}");
+        std::fs::create_dir_all(dest.join("node_modules/dep")).unwrap();
+        std::fs::write(dest.join("node_modules/dep/index.js"), "dest dep").unwrap();
+        std::fs::write(dest.join("package.json"), "{}").unwrap();
+        // Before it renames anything, a hit reports the identities of `dest` and of its staging
+        // directory, and after the swap `dest` has the staging identity.
+        let identity = |path: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
+        let dest_before = identity(&dest);
+        let sent = RefCell::new(Vec::new());
+        let req = json!({"id":8,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
+        let resp = super::handle_line(&service, &req.to_string(), false, &|message| {
+            sent.borrow_mut().push(message.clone());
+            Ok(())
+        });
+        assert_eq!(resp, json!({"id":8,"ok":true,"hit":true}));
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["id"], 8);
+        assert_eq!(sent[0]["staged"]["dest"], dest_before.as_str());
+        assert_eq!(sent[0]["staged"]["staging"], identity(&dest).as_str());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("build/out.txt")).unwrap(),
+            "built"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(),
+            "dest dep"
+        );
+        let names = |root: &Path| {
+            tree(root)
+                .into_iter()
+                .filter(|p| !p.starts_with("node_modules/dep"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&dest), names(&src));
+
+        // When the hook can't be told what the restore may change, the restore touches nothing.
+        let dest_before = identity(&dest);
+        let req = json!({"id":10,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
+        let resp = super::handle_line(&service, &req.to_string(), false, &|_| {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        });
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(identity(&dest), dest_before);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(),
+            "dest dep"
+        );
+        let siblings: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(siblings, ["pkg"], "no staging is left behind");
+
+        // Another key misses.
+        let mut other = key.clone();
+        other["nodeVersion"] = json!("22.11.1");
+        let resp = request(9, "build-extract", &other, json!({"dest": dest}));
+        assert_eq!(resp["reason"], "not-recorded", "{resp}");
     }
 
     #[test]
