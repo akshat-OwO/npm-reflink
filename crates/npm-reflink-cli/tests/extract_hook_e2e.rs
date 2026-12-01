@@ -681,10 +681,12 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
     let vanilla = h.project("vanilla", "");
     h.vanilla(&vanilla, INSTALL_ARGS);
 
+    const HANG_TIMEOUT_MS: &str = "3000";
+
     for mode in ["crash", "hang"] {
         let wrapper = h.path(&format!("npm-reflink-{mode}"));
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = worker ]; then exec node '{}' {mode} '{}' \"$@\"; fi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = worker ]; then unset NODE_OPTIONS; exec node '{}' {mode} '{}' \"$@\"; fi\nexec '{}' \"$@\"\n",
             fake.display(),
             bin_path().display(),
             bin_path().display()
@@ -701,28 +703,50 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
             let mut cmd = hooked_npm_cmd(&project, h.tmp.path(), &cache, &h.store, &h.hook, true);
             cmd.args(INSTALL_ARGS)
                 .env("NPM_REFLINK_BIN", &wrapper)
-                .env("FAKE_WORKER_LOG", &fake_log)
-                .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "300");
+                .env("FAKE_WORKER_LOG", &fake_log);
+            // Only `hang` tests the worker timeout; `crash` keeps the default timeout so CPU
+            // contention while spawning Node and the real worker cannot kill it before it crashes.
+            if mode == "hang" {
+                cmd.env("NPM_REFLINK_WORKER_TIMEOUT_MS", HANG_TIMEOUT_MS);
+            }
             cmd.output().unwrap()
         };
         assert_success(mode, INSTALL_ARGS, &out);
         let log = stderr(&out);
-        let fake_events = fs::read_to_string(&fake_log).unwrap();
+        let fake_events = fs::read_to_string(&fake_log).unwrap_or_else(|err| {
+            panic!(
+                "{mode}: failed to read fake worker log `{}`: {err}\nstdout:\n{}\nstderr:\n{log}",
+                fake_log.display(),
+                String::from_utf8_lossy(&out.stdout),
+            );
+        });
         assert!(log.contains("extract worker unavailable"), "{mode}: {log}");
         match mode {
             "crash" => {
-                assert!(fake_events.contains("served 1"), "{fake_events}");
-                assert!(fake_events.contains("crash"), "{fake_events}");
+                assert!(
+                    fake_events.contains("served 1"),
+                    "{mode}: missing `served 1` in fake log:\n{fake_events}\nstderr:\n{log}"
+                );
+                assert!(
+                    fake_events.contains("crash"),
+                    "{mode}: missing `crash` in fake log:\n{fake_events}\nstderr:\n{log}"
+                );
                 // The hook notices the crash through whichever comes first: the exit event, or
                 // EPIPE when writing the next request to the dead worker.
                 assert!(
                     log.contains("worker exited with SIGKILL") || log.contains("stdin EPIPE"),
-                    "{log}"
+                    "{mode}: {log}"
                 );
             }
             _ => {
-                assert!(fake_events.contains("staged"), "{fake_events}");
-                assert!(log.contains("timed out after 300ms"), "{log}");
+                assert!(
+                    fake_events.contains("staged"),
+                    "{mode}: missing `staged` in fake log:\n{fake_events}\nstderr:\n{log}"
+                );
+                assert!(
+                    log.contains(&format!("timed out after {HANG_TIMEOUT_MS}ms")),
+                    "{mode}: {log}"
+                );
             }
         }
         assert_project_matches(&vanilla, &project);
@@ -730,7 +754,9 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
         let pid: i32 = fake_events
             .lines()
             .find_map(|l| l.strip_prefix("start pid="))
-            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("{mode}: missing `start pid=` in fake log:\n{fake_events}\nstderr:\n{log}")
+            })
             .parse()
             .unwrap();
         let alive = std::process::Command::new("kill")
