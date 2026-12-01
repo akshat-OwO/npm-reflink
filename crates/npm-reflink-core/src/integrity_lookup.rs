@@ -8,7 +8,8 @@
 //! 1. The integrity memo inside the Package Store (`<store>/v2/integrity`), one small file per key,
 //!    written by the Extract Hook after npm verified a tarball and by earlier lookups.
 //! 2. For an entry without `resolved`: npm's cached packument in `_cacache`.
-//! 3. For an entry with `resolved`: npm's cached tarball for that URL in `_cacache`.
+//! 3. For an entry with `resolved`: npm's cached tarball for that URL in `_cacache`, when npm
+//!    would reuse that response for this request.
 //!
 //! Both `_cacache` sources are read by the key `make-fetch-happen` stores the response under, so
 //! a lookup opens one index bucket and never lists the index. A `sha1-` integrity maps to a
@@ -30,8 +31,8 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::{
     cacache::{
-        REQUEST_CACHE_KEY_PREFIX, content_path, read_index_entry, read_verified_content,
-        sha1_content_path,
+        REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, content_path, read_index_entry,
+        read_request_cache_entries, read_verified_content, sha1_content_path,
     },
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
 };
@@ -399,6 +400,9 @@ pub enum TarballMiss {
     NotCached,
     ContentMissing,
     UnsupportedIntegrity,
+    /// npm might not reuse the cached response for this request: it varies by a request header
+    /// npm-reflink cannot match exactly, or was stored for a request npm would not make now.
+    RequestDependent,
 }
 
 impl fmt::Display for TarballMiss {
@@ -407,8 +411,111 @@ impl fmt::Display for TarballMiss {
             Self::NotCached => "no cached tarball for its `resolved` URL",
             Self::ContentMissing => "the cached tarball's content is missing or corrupt",
             Self::UnsupportedIntegrity => "the cached tarball has no SHA-512 or SHA-1 integrity",
+            Self::RequestDependent => {
+                "npm might not reuse its cached tarball: the response depends on request headers"
+            }
         })
     }
+}
+
+/// Request headers npm never puts on a tarball request at the `make-fetch-happen` layer, in npm
+/// 10, 11, or 12. `make-fetch-happen` would store any of the first five in `reqHeaders`, and npm's
+/// tarball records hold none; `minipass-fetch` adds `accept` and `accept-encoding` only on the
+/// copy it sends. A `Vary` on one of these matches when the stored request lacked it too.
+const HEADERS_NPM_NEVER_SENDS: [&str; 7] = [
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "host",
+    "",
+];
+
+/// The integrity of the `_cacache` record `make-fetch-happen` would answer npm's request for
+/// `tarball_url` with, when npm would reuse it without asking the server.
+///
+/// `CacheEntry.find` (`make-fetch-happen/lib/cache/entry.js`, the same in npm 10, 11, and 12)
+/// compacts the bucket with a `validateEntry` that drops records whose `content-encoding` is
+/// `null` and integrity-less records without a status, then takes the newest record whose policy
+/// `satisfies` the request: the same `host` header, `compress` option, and `accept`,
+/// `accept-language`, and `accept-encoding` negotiation. npm sends none of those headers and
+/// always compresses; a record stored otherwise defers to npm. npm then revalidates over the
+/// network when the response's `Vary` headers do not match the new request
+/// (`http-cache-semantics` `_varyMatches`), so every `Vary` header must be one whose value npm's
+/// request is known to have: absent for [`HEADERS_NPM_NEVER_SENDS`], or `pacote-req-type:
+/// tarball`. Anything else (`user-agent`, `authorization`, `npm-*`, `*`) defers to npm.
+///
+/// A matched record holds for every tarball request npm makes for this URL, so its digest may be
+/// remembered under the URL alone.
+pub fn reusable_tarball_integrity(
+    cacache_dir: &Path,
+    tarball_url: &str,
+) -> Result<String, TarballMiss> {
+    let entries = read_request_cache_entries(cacache_dir, tarball_url).unwrap_or_default();
+    let entry = entries
+        .iter()
+        .rev()
+        .find(|e| is_valid_request_cache_entry(e))
+        .ok_or(TarballMiss::NotCached)?;
+    let raw = entry.integrity.clone().ok_or(TarballMiss::NotCached)?;
+    let empty = serde_json::Map::new();
+    let req_headers = match entry.metadata.get("reqHeaders") {
+        None => &empty,
+        Some(value) => value.as_object().ok_or(TarballMiss::RequestDependent)?,
+    };
+    let compress = entry
+        .metadata
+        .get("options")
+        .and_then(|o| o.get("compress"));
+    let satisfies = !["host", "accept", "accept-language", "accept-encoding"]
+        .iter()
+        .any(|name| req_headers.contains_key(*name))
+        && matches!(compress, None | Some(serde_json::Value::Bool(true)));
+    if !satisfies {
+        return Err(TarballMiss::RequestDependent);
+    }
+    let vary = match entry.metadata.get("resHeaders").and_then(|h| h.get("vary")) {
+        None | Some(serde_json::Value::Null) => return Ok(raw),
+        Some(value) => value.as_str().ok_or(TarballMiss::RequestDependent)?,
+    };
+    let vary = vary.trim().to_lowercase();
+    for name in vary.split(',').map(str::trim) {
+        let matches = if HEADERS_NPM_NEVER_SENDS.contains(&name) {
+            !req_headers.contains_key(name)
+        } else if name == "pacote-req-type" {
+            req_headers.get(name).and_then(serde_json::Value::as_str) == Some("tarball")
+        } else {
+            false
+        };
+        if !matches {
+            return Err(TarballMiss::RequestDependent);
+        }
+    }
+    Ok(raw)
+}
+
+/// `validateEntry` from `make-fetch-happen`'s `CacheEntry.find`.
+fn is_valid_request_cache_entry(entry: &RequestCacheEntry) -> bool {
+    let res_headers = entry.metadata.get("resHeaders");
+    if res_headers
+        .and_then(|h| h.get("content-encoding"))
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return false;
+    }
+    // `!!(entry.metadata && entry.metadata.status)`: JavaScript truthiness.
+    entry.integrity.is_some()
+        || entry
+            .metadata
+            .get("status")
+            .is_some_and(|status| match status {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+                serde_json::Value::String(s) => !s.is_empty(),
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+            })
 }
 
 /// Returns the SHA-512 of the tarball npm cached for `tarball_url`.
@@ -419,17 +526,14 @@ impl fmt::Display for TarballMiss {
 /// `sha1-` lockfile integrity makes npm index the same key with that SHA-1 instead and store the
 /// blob under it; such a blob is hashed in full, as for a `sha1-` lockfile entry. A SHA-512 index
 /// entry is trusted once its blob exists: cacache computed that digest from the bytes it stored,
-/// and the Cacache Bridge verifies the blob again before it unpacks it.
+/// and the Cacache Bridge verifies the blob again before it unpacks it. Only a record npm would
+/// reuse for this request counts ([`reusable_tarball_integrity`]).
 pub fn read_tarball_integrity(
     cacache_dir: &Path,
     tarball_url: &str,
 ) -> Result<FoundIntegrity, TarballMiss> {
-    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{tarball_url}");
-    let entry = read_index_entry(cacache_dir, &key)
-        .ok()
-        .flatten()
-        .ok_or(TarballMiss::NotCached)?;
-    let raw = entry.integrity.as_deref().ok_or(TarballMiss::NotCached)?;
+    let raw = reusable_tarball_integrity(cacache_dir, tarball_url)?;
+    let raw = raw.as_str();
     if let Ok(sha512) = Integrity::parse(raw) {
         let blob = content_path(cacache_dir, &sha512);
         return match fs::symlink_metadata(blob) {
@@ -613,7 +717,8 @@ impl LocalLookup {
         let version = req.version.unwrap_or_default();
         let tarball_url = match &req.tarball_url {
             Some(Ok(url)) => Some(url.as_str()),
-            Some(Err(why)) => return Err(miss(why)),
+            // The memo and npm's cache are keyed by the fetch URL, so neither is consulted.
+            Some(Err(why)) => return Err((*why).to_owned()),
             None => None,
         };
         let key = match (tarball_url, &req.packument_url) {
@@ -736,12 +841,21 @@ mod tests {
     }
 
     fn append_index(cacache: &Path, key: &str, integrity: Option<&str>) {
+        append_record(cacache, key, integrity, serde_json::json!({}));
+    }
+
+    fn append_record(
+        cacache: &Path,
+        key: &str,
+        integrity: Option<&str>,
+        metadata: serde_json::Value,
+    ) {
         let json = serde_json::json!({
             "key": key,
             "integrity": integrity,
             "time": 1,
             "size": 1,
-            "metadata": {}
+            "metadata": metadata
         })
         .to_string();
         let bucket = index_bucket_path(cacache, key);
@@ -1150,10 +1264,123 @@ mod tests {
             read_tarball_integrity(cacache, TARBALL),
             Err(TarballMiss::UnsupportedIntegrity)
         );
-        append_index(cacache, &key, None);
+        // A cached error response (no integrity, a status) is what npm would answer with.
+        append_record(cacache, &key, None, serde_json::json!({ "status": 404 }));
         assert_eq!(
             read_tarball_integrity(cacache, TARBALL),
             Err(TarballMiss::NotCached)
+        );
+    }
+
+    /// Records as npm 10, 11, and 12 write them for a tarball fetched without an integrity, with
+    /// `vary` and request headers changed per case.
+    fn npm_record(vary: Option<&str>, req_headers: serde_json::Value) -> serde_json::Value {
+        let mut res_headers = serde_json::json!({
+            "cache-control": "public, immutable, max-age=31557600",
+            "content-type": "application/octet-stream",
+            "etag": "\"62d3a1d72867f570104f470d31fc02d6\""
+        });
+        if let Some(vary) = vary {
+            res_headers["vary"] = vary.into();
+        }
+        serde_json::json!({
+            "time": 1,
+            "url": TARBALL,
+            "reqHeaders": req_headers,
+            "resHeaders": res_headers,
+            "options": { "compress": true }
+        })
+    }
+
+    #[test]
+    fn tarball_key_lookup_uses_only_records_npm_would_reuse() {
+        use serde_json::json;
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}");
+        let tarball = b"tarball bytes";
+        let sha512 = sha512_of(tarball);
+        let found = Ok(FoundIntegrity { sha512, sha1: None });
+        let reuse = |metadata: serde_json::Value| {
+            let dir = tempfile::tempdir().unwrap();
+            put_cacache(dir.path(), &key, tarball);
+            append_record(dir.path(), &key, Some(&sha512.to_sri()), metadata);
+            read_tarball_integrity(dir.path(), TARBALL)
+        };
+
+        // registry.npmjs.org sends no `Vary` on tarballs.
+        assert_eq!(reuse(npm_record(None, json!({}))), found);
+        // npm's request carries none of these headers, and neither did the stored one.
+        for vary in [
+            "Accept-Encoding",
+            "accept-encoding, Accept",
+            " Accept-Language ,cache-control",
+            "",
+        ] {
+            assert_eq!(reuse(npm_record(Some(vary), json!({}))), found, "{vary}");
+        }
+        assert_eq!(
+            reuse(npm_record(
+                Some("Pacote-Req-Type"),
+                json!({ "pacote-req-type": "tarball" })
+            )),
+            found
+        );
+
+        // npm would revalidate, or the value npm sends now is not known here: defer.
+        let request_dependent = Err(TarballMiss::RequestDependent);
+        for (vary, req_headers) in [
+            (
+                "User-Agent",
+                json!({ "user-agent": "npm/11.21.3 node/v26.14.0" }),
+            ),
+            ("user-agent", json!({})),
+            ("Authorization", json!({})),
+            ("npm-command", json!({ "npm-command": "ci" })),
+            ("*", json!({})),
+            ("accept-encoding, *", json!({})),
+            ("pacote-req-type", json!({ "pacote-req-type": "packument" })),
+            ("cache-control", json!({ "cache-control": "no-cache" })),
+        ] {
+            assert_eq!(
+                reuse(npm_record(Some(vary), req_headers.clone())),
+                request_dependent,
+                "{vary} {req_headers}"
+            );
+        }
+        // A record stored for a request npm would not make now (`satisfies` in `policy.js`).
+        for req_headers in [
+            json!({ "accept": "*/*" }),
+            json!({ "accept-encoding": "gzip" }),
+            json!({ "host": "mirror.example.com" }),
+        ] {
+            assert_eq!(
+                reuse(npm_record(None, req_headers.clone())),
+                request_dependent,
+                "{req_headers}"
+            );
+        }
+        let mut uncompressed = npm_record(None, json!({}));
+        uncompressed["options"]["compress"] = json!(false);
+        assert_eq!(reuse(uncompressed), request_dependent);
+
+        // `validateEntry` skips a newer record with a `null` content-encoding, and a deletion
+        // marker without a status, so the older record answers.
+        let dir = tempfile::tempdir().unwrap();
+        put_cacache(dir.path(), &key, tarball);
+        let mut broken = npm_record(None, json!({}));
+        broken["resHeaders"]["content-encoding"] = serde_json::Value::Null;
+        append_record(dir.path(), &key, Some("sha512-bm90IGl0"), broken);
+        append_index(dir.path(), &key, None);
+        assert_eq!(read_tarball_integrity(dir.path(), TARBALL), found);
+        // Only the newest valid record counts, as in `CacheEntry.find`.
+        append_record(
+            dir.path(),
+            &key,
+            Some(&sha512.to_sri()),
+            npm_record(Some("user-agent"), json!({ "user-agent": "npm/10" })),
+        );
+        assert_eq!(
+            read_tarball_integrity(dir.path(), TARBALL),
+            request_dependent
         );
     }
 

@@ -37,7 +37,9 @@ use std::{
 use npm_reflink_core::{
     cacache::CacacheBridge,
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
-    integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
+    integrity_lookup::{
+        FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
+    },
     store::Integrity,
     umask::Umask,
 };
@@ -231,7 +233,14 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
             Ok((key, found)) => {
                 let memo = IntegrityMemo::new(service.bridge().store().root());
                 let key = match &key {
-                    MemoRequestKey::Tarball(url) => MemoKey::Tarball(url),
+                    MemoRequestKey::Tarball(url) => {
+                        if let Err(why) =
+                            tarball_memo_allowed(service.bridge().cacache_dir(), url, &found)
+                        {
+                            return error_response(id.clone(), &why);
+                        }
+                        MemoKey::Tarball(url)
+                    }
                     MemoRequestKey::Packument { url, version } => {
                         MemoKey::Packument { url, version }
                     }
@@ -244,6 +253,22 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
             Err(msg) => error_response(id.clone(), &msg),
         },
         other => error_response(id.clone(), &format!("unknown op `{other}`")),
+    }
+}
+
+/// A tarball memo is keyed by URL alone, so it may only mirror a `_cacache` record npm would
+/// reuse for every request for that URL. A response that varies by request headers (say
+/// `Vary: User-Agent`), or that npm did not cache, stays npm's to fetch next time.
+fn tarball_memo_allowed(
+    cacache_dir: &Path,
+    url: &str,
+    found: &FoundIntegrity,
+) -> Result<(), String> {
+    let raw = reusable_tarball_integrity(cacache_dir, url).map_err(|miss| miss.to_string())?;
+    if Integrity::parse(&raw).ok().as_ref() == Some(&found.sha512) {
+        Ok(())
+    } else {
+        Err("npm's cached tarball for this URL has another integrity".to_owned())
     }
 }
 
@@ -403,6 +428,43 @@ mod tests {
         }
     }
 
+    /// Appends a `make-fetch-happen` request-cache record for `url`, as npm writes one for a
+    /// tarball fetched without an integrity, with the response's `vary` header.
+    fn append_request_cache_record(cacache: &Path, url: &str, integrity: &str, vary: &str) {
+        use std::io::Write as _;
+
+        use sha1::{Digest as _, Sha1};
+
+        let key = format!(
+            "{}{url}",
+            npm_reflink_core::cacache::REQUEST_CACHE_KEY_PREFIX
+        );
+        let json = json!({
+            "key": key,
+            "integrity": integrity,
+            "time": 1,
+            "metadata": {
+                "url": url,
+                "reqHeaders": {},
+                "resHeaders": { "vary": vary },
+                "options": { "compress": true }
+            }
+        })
+        .to_string();
+        let hash: String = Sha1::digest(json.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket = npm_reflink_core::cacache::index_bucket_path(cacache, &key);
+        std::fs::create_dir_all(bucket.parent().unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(bucket)
+            .unwrap();
+        write!(file, "\n{hash}\t{json}").unwrap();
+    }
+
     #[test]
     fn memo_requests_write_the_integrity_memo() {
         let dir = tempfile::tempdir().unwrap();
@@ -417,6 +479,32 @@ mod tests {
         let sha1 = "sha1-tSQ9jz7BqjXxNkYFvA0QNuMKtp8=".to_owned();
         let tarball = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let packument = "https://registry.npmjs.org/@s%2fb";
+        let cacache = dir.path().join("_cacache");
+        let memo = IntegrityMemo::new(&store_dir);
+        let tarball_memo = json!({"id":1,"op":"memo","key":{"tarball":tarball},"integrity":sha512});
+
+        // A tarball memo needs npm's reusable cache record for the URL, with the same digest.
+        let resp = handle_line(&service, &tarball_memo.to_string(), false);
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("no cached tarball"),
+            "{resp}"
+        );
+        let other = format!("sha512-{}", "B".repeat(86) + "==");
+        for (integrity, vary, why) in [
+            (&sha512, "User-Agent", "request headers"),
+            (&other, "accept-encoding", "another integrity"),
+        ] {
+            append_request_cache_record(&cacache, tarball, integrity, vary);
+            let resp = handle_line(&service, &tarball_memo.to_string(), false);
+            assert_eq!(resp["ok"], false, "{resp}");
+            assert!(resp["error"].as_str().unwrap().contains(why), "{resp}");
+            assert!(memo.get(&MemoKey::Tarball(tarball)).is_none());
+        }
+        append_request_cache_record(&cacache, tarball, &sha512, "Accept-Encoding");
 
         let resp = handle_line(
             &service,
@@ -433,7 +521,6 @@ mod tests {
         );
         assert_eq!(resp, json!({"id":2,"ok":true}));
 
-        let memo = IntegrityMemo::new(&store_dir);
         let found = memo.get(&MemoKey::Tarball(tarball)).unwrap();
         assert_eq!(found.sha512.to_sri(), sha512);
         assert_eq!(found.sha1, None);

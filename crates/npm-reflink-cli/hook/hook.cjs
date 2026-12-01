@@ -614,8 +614,10 @@ function installExtractHook(fs, path, npmDir, bin) {
   // A registry tarball whose lockfile entry has no integrity gets a memo key: the URL npm fetches
   // it from, or, without `resolved`, the packument URL and version npm asks the registry for.
   // After npm extracts it, the SHA-512 pacote verified (or computed) goes into the Package
-  // Store's integrity memo, so the next Fast-Path Install finds it with one keyed lookup. Entries
-  // with only a `sha1-` integrity are left to the Fast-Path, which hashes the cached tarball.
+  // Store's integrity memo, so the next Fast-Path Install finds it with one keyed lookup. The
+  // worker writes a tarball record only when npm's cache holds a response npm would reuse for any
+  // request for that URL (no `Vary` on a header npm sends). Entries with only a `sha1-` integrity
+  // are left to the Fast-Path, which hashes the cached tarball.
   function integrityMemoKey(spec, dest, opts) {
     if (typeof dest !== 'string' || !path.isAbsolute(dest) || !opts || typeof opts !== 'object') {
       return null;

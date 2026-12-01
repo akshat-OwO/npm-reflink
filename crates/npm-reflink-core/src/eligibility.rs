@@ -5158,6 +5158,10 @@ fn pacote_remote_fetch_url(
     if rrh == "never" || (rrh != "always" && rrh != host) {
         return Some(url.clone());
     }
+    // `new URL('//host/x', registry)` is scheme-relative: the pathname would supply the host.
+    if url.path.starts_with("//") || url.path.starts_with("/\\") {
+        return None;
+    }
     let reg = ParsedHttpUrl::parse(registry)?;
     Some(ParsedHttpUrl {
         path: url.path.clone(),
@@ -5656,6 +5660,38 @@ mod tests {
                     major
                 ),
                 None
+            );
+            // pacote's `new URL(pathname, registry)` reads a pathname starting with `//` as
+            // scheme-relative, so npm fetches `https://evil.example:8443/...`: unknown here.
+            assert_eq!(
+                fetch(
+                    "https://old.example.com/a/../..//evil.example:8443/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/",
+                    "always",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org/a/..//evil.example/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.npmjs.org/",
+                    "always",
+                    major
+                ),
+                None
+            );
+            // Only Arborist rewrites this one (pacote's selector no longer matches the host), and
+            // Arborist keeps the registry's authority.
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org//evil.example/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/",
+                    "npmjs",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com//evil.example/pkg/-/pkg-1.0.0.tgz")
             );
         }
         // npm 10 always prepends the registry path; npm 11 and 12 skip it when the path already

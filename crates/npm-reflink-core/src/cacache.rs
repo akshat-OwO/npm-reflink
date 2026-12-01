@@ -297,30 +297,81 @@ pub fn read_index_entry(cacache_dir: &Path, key: &str) -> io::Result<Option<Inde
         time: u64,
     }
 
-    let bucket = match fs::read_to_string(index_bucket_path(cacache_dir, key)) {
-        Ok(bucket) => bucket,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
     let mut newest = None;
-    for line in bucket.split('\n') {
-        let Some((hash, json)) = line.split_once('\t') else {
-            continue;
-        };
-        if hex_lower(&Sha1::digest(json.as_bytes())) != hash {
-            continue;
-        }
-        let Ok(raw) = serde_json::from_str::<RawEntry<'_>>(json) else {
-            continue;
-        };
-        if raw.key == key {
+    for_each_index_line(cacache_dir, key, |json| {
+        if let Ok(raw) = serde_json::from_str::<RawEntry<'_>>(json)
+            && raw.key == key
+        {
             newest = Some(IndexEntry {
                 integrity: raw.integrity,
                 time: raw.time,
             });
         }
-    }
+    })?;
     Ok(newest)
+}
+
+/// One `make-fetch-happen` request-cache record: the content integrity and the HTTP metadata
+/// (`metadata.reqHeaders`, `metadata.resHeaders`, `metadata.options`, `metadata.status`) npm
+/// matches a new request against (`make-fetch-happen/lib/cache/entry.js`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestCacheEntry {
+    pub integrity: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
+/// Reads every valid index record for `make-fetch-happen:request-cache:<url>`, oldest first, the
+/// order cacache appends them in. Lines whose SHA-1 prefix does not match their JSON are skipped,
+/// as cacache skips them. Returns an empty list when the bucket is missing.
+pub fn read_request_cache_entries(
+    cacache_dir: &Path,
+    url: &str,
+) -> io::Result<Vec<RequestCacheEntry>> {
+    #[derive(serde::Deserialize)]
+    struct RawEntry<'a> {
+        #[serde(borrow)]
+        key: Cow<'a, str>,
+        integrity: Option<String>,
+        #[serde(default)]
+        metadata: serde_json::Value,
+    }
+
+    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{url}");
+    let mut entries = Vec::new();
+    for_each_index_line(cacache_dir, &key, |json| {
+        if let Ok(raw) = serde_json::from_str::<RawEntry<'_>>(json)
+            && raw.key == key
+        {
+            entries.push(RequestCacheEntry {
+                integrity: raw.integrity,
+                metadata: raw.metadata,
+            });
+        }
+    })?;
+    Ok(entries)
+}
+
+/// Calls `found` with the JSON of each line of `key`'s index bucket, in file order, whose SHA-1
+/// prefix matches it.
+fn for_each_index_line(
+    cacache_dir: &Path,
+    key: &str,
+    mut found: impl FnMut(&str),
+) -> io::Result<()> {
+    let bucket = match fs::read_to_string(index_bucket_path(cacache_dir, key)) {
+        Ok(bucket) => bucket,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for line in bucket.split('\n') {
+        let Some((hash, json)) = line.split_once('\t') else {
+            continue;
+        };
+        if hex_lower(&Sha1::digest(json.as_bytes())) == hash {
+            found(json);
+        }
+    }
+    Ok(())
 }
 
 /// Reads a `_cacache` blob addressed by a SHA-512 [`Integrity`] and verifies its digest, as

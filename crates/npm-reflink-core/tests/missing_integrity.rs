@@ -541,3 +541,39 @@ fn a_registry_switch_reads_the_rewritten_tarball_url_only() {
         Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
     ));
 }
+
+#[test]
+fn a_scheme_relative_rewrite_is_left_to_npm() {
+    // pacote fetches `new URL('//evil.example/bare/-/bare-1.0.0.tgz', registry)`, which is
+    // `https://evil.example/...`: another host than either URL npm-reflink could key it by.
+    const RESOLVED: &str = "https://registry.npmjs.org/a/..//evil.example/bare/-/bare-1.0.0.tgz";
+    let p = project(&format!(
+        "@scope:registry={SCOPED_REGISTRY}\nreplace-registry-host=always\n"
+    ));
+    fill_sources(&p);
+    let lock_path = p.dir.join("package-lock.json");
+    let lock = fs::read_to_string(&lock_path)
+        .unwrap()
+        .replace("https://registry.npmjs.org/bare/-/bare-1.0.0.tgz", RESOLVED);
+    fs::write(&lock_path, lock).unwrap();
+    // Both the memo and npm's cache are warm for the URL the registry's authority would give.
+    let unrewritten = "https://registry.npmjs.org//evil.example/bare/-/bare-1.0.0.tgz";
+    IntegrityMemo::new(&p.store)
+        .put(
+            &MemoKey::Tarball(unrewritten),
+            FoundIntegrity {
+                sha512: sha512_of(b"bare"),
+                sha1: None,
+            },
+        )
+        .unwrap();
+    put_cacache(&p.cacache, unrewritten, b"bare");
+    put_cacache(&p.cacache, RESOLVED, b"bare");
+    assert_eq!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::MissingIntegrity {
+            path: "node_modules/bare".to_owned(),
+            detail: "npm's fetch URL for its `resolved` URL cannot be determined".to_owned(),
+        })
+    );
+}

@@ -37,7 +37,9 @@ Old lockfiles and some tools leave out `integrity` or `resolved` for some entrie
 2. For an entry without `resolved`: the package's packument in npm's cache, if npm fetched it before. npm-reflink reads the one cache index entry for the packument URL, as npm would build it from the scope's registry, and takes `dist.integrity` for the locked version.
 3. For an entry with `resolved`: the tarball in npm's cache. npm downloads `resolved` directly, and its cache records the SHA-512 of what it downloaded under that URL. npm-reflink reads that one index entry and checks that the tarball is still in the cache.
 
-None of these lookups scans the cache. If `replace-registry-host` sends npm to another URL than `resolved`, for example after you switch `registry` to a mirror, the memo and the cache are read under the URL npm fetches. The lockfile keeps its own URL.
+None of these lookups scans the cache. If `replace-registry-host` sends npm to another URL than `resolved`, for example after you switch `registry` to a mirror, the memo and the cache are read under the URL npm fetches. The lockfile keeps its own URL. If npm-reflink can't work out that URL exactly, for example a path that would make npm fetch from another host, the entry falls back.
+
+A cached tarball counts only if npm would reuse it for this install without asking the registry again. If the registry's response carries a `Vary` header naming a request header npm sends, such as `User-Agent`, npm reuses it only while that header is unchanged. npm-reflink can't predict that value, so the entry falls back, and the Extract Hook doesn't record such a tarball in the memo. A `Vary` on a header npm never sends with a tarball request, such as `Accept-Encoding`, doesn't stop the Fast-Path. registry.npmjs.org sends no `Vary` on tarballs.
 
 A `sha1-` entry gets a SHA-512 only after npm-reflink hashes a cached tarball and its SHA-1 matches the lockfile's. npm-reflink then records the pair in the memo.
 

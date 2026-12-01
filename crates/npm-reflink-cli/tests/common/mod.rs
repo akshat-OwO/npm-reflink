@@ -188,6 +188,12 @@ pub fn write_cacache_blob(npm_cache_root: &Path, integrity: &Integrity, bytes: &
     fs::write(blob, bytes).unwrap();
 }
 
+/// One response from a [`LocalTarballRegistry`] responder: extra headers and the body.
+pub struct RegistryReply {
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
 /// Minimal local HTTP registry serving static tarball paths for offline real-npm parity tests.
 pub struct LocalTarballRegistry {
     base_url: String,
@@ -204,6 +210,23 @@ impl LocalTarballRegistry {
     /// Starts the registry, building its routes from the base URL (for packuments whose
     /// `dist.tarball` must point back at this server).
     pub fn start_with(build_routes: impl FnOnce(&str) -> BTreeMap<String, Vec<u8>>) -> Self {
+        Self::serve(|base_url| {
+            let routes = build_routes(base_url);
+            move |path: &str, _head: &str| {
+                routes.get(path).map(|body| RegistryReply {
+                    headers: Vec::new(),
+                    body: body.clone(),
+                })
+            }
+        })
+    }
+
+    /// Starts the registry with a responder that sees the request path and the raw request head
+    /// (request line and headers), and returns the reply or `None` for a 404.
+    pub fn serve<F>(build: impl FnOnce(&str) -> F) -> Self
+    where
+        F: Fn(&str, &str) -> Option<RegistryReply> + Send + 'static,
+    {
         use std::{
             io::{Read as _, Write as _},
             net::TcpListener,
@@ -217,7 +240,7 @@ impl LocalTarballRegistry {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
-        let routes = build_routes(&base_url);
+        let respond = build(&base_url);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -229,7 +252,7 @@ impl LocalTarballRegistry {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 8192];
                 let Ok(n) = stream.read(&mut buf) else {
                     continue;
                 };
@@ -239,18 +262,23 @@ impl LocalTarballRegistry {
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("");
-                if let Some(body) = routes.get(path) {
+                if let Some(reply) = respond(path, &req) {
                     let content_type = if path.ends_with(".tgz") {
                         "application/octet-stream"
                     } else {
                         "application/json"
                     };
+                    let extra: String = reply
+                        .headers
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {value}\r\n"))
+                        .collect();
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                        reply.body.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(body);
+                    let _ = stream.write_all(&reply.body);
                 } else {
                     let _ = stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
