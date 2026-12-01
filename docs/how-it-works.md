@@ -18,6 +18,8 @@ Which dependency scripts run follows the Script Policy of the npm version in use
 
 Root `overrides` in `package.json` are checked against the locked tree, because `npm ci` rejects a lockfile that the overrides would change. The check reads keys of the form `name` or `name@<semver range>`, nested objects with an optional `.` value, and values that are a semver range, `*`, a `$name` reference to a root dependency, or an `npm:` alias. When several keys at one level name the same package, as in `"glob@10"` and `"glob@11"`, the first key in `package.json` order that matches a dependency wins, as in npm, unless one of them has nested overrides. A key of `*` names a package called `*`, so npm 10, 11, and 12 never apply it or its nested overrides, and the check ignores their values. Any other override syntax, such as a dist-tag or `git` value, sends the install to npm's normal path.
 
+`legacy-peer-deps=true` (via `.npmrc`, `npm_config_legacy_peer_deps`, or `--legacy-peer-deps`) is eligible when omitting `peerDependencies` edges neither prunes any locked package nor changes any `dev`, `optional`, `devOptional`, or `peer` flag recorded in `package-lock.json`. Lockfiles that were generated without `legacy-peer-deps` and carry peer-only entries or flags that depend on peer edges fall back to npm so `node_modules`, the Hidden Lockfile, and `package-lock.json` stay identical.
+
 Anything the check doesn't cover sends the install to npm's normal path, with the Extract Hook, before `node_modules` changes. Some examples:
 
 - unsupported flags or config

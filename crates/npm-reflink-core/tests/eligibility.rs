@@ -712,7 +712,6 @@ fn cli_commands_and_safe_flag_allowlist() {
         "--package-lock-only",
         "--force",
         "-f",
-        "--legacy-peer-deps",
         "--install-strategy=linked",
         "--unknown-flag",
         "--audit",
@@ -859,7 +858,6 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
     // Other tree-affecting config flags in `.npmrc` make both `ci` and `install` ineligible.
     for (rc, expected_key) in [
         ("install-links = true", "install-links"),
-        ("legacy-peer-deps = true", "legacy-peer-deps"),
         ("global = true", "global"),
         ("location = global", "location"),
         ("dry-run = true", "dry-run"),
@@ -3470,5 +3468,387 @@ fn git_entries_keep_the_lockfile_integrity() {
             integrity: Some(integrity),
             root_dependency: true,
         }]
+    );
+}
+
+#[test]
+fn legacy_peer_deps_accepted_from_cli_rc_env_and_pre_command_flags() {
+    let (raw_lock, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw_lock).unwrap();
+    let platform = Platform::new("darwin", "arm64", None::<&str>);
+
+    // 1. CLI flags (`--legacy-peer-deps`, `--legacy-peer-deps=true`, `--no-legacy-peer-deps`).
+    let cfg = NpmConfig::from_sources(None, None, None, &empty_env(), platform.clone());
+    for argv in [
+        &["--legacy-peer-deps"][..],
+        &["--legacy-peer-deps=true"][..],
+        &["--legacy-peer-deps=false"][..],
+        &["--no-legacy-peer-deps"][..],
+    ] {
+        let res = Eligibility::evaluate("ci", argv, &cfg, &lock, &manifests);
+        assert!(
+            res.is_eligible(),
+            "expected {argv:?} to be eligible on workspace-monorepo, got {res:?}"
+        );
+    }
+
+    // Invalid CLI flag values (including explicitly empty `--legacy-peer-deps=`) must be rejected.
+    for bad_flag in ["--legacy-peer-deps=maybe", "--legacy-peer-deps="] {
+        let bad = Eligibility::evaluate("ci", &[bad_flag], &cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                bad,
+                Eligibility::Ineligible(IneligibleReason::InvalidFlagValue { .. })
+            ),
+            "expected InvalidFlagValue for `{bad_flag}`, got {bad:?}"
+        );
+    }
+
+    // 2. `.npmrc`, `npm_config_legacy_peer_deps`, and conflicting env aliases.
+    let rc_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("legacy-peer-deps = true"),
+        &empty_env(),
+        platform.clone(),
+    );
+    assert!(Eligibility::evaluate("ci", &[], &rc_cfg, &lock, &manifests).is_eligible());
+    assert!(Eligibility::evaluate("install", &[], &rc_cfg, &lock, &manifests).is_eligible());
+
+    let mut env = empty_env();
+    env.insert("npm_config_legacy_peer_deps".to_owned(), "true".to_owned());
+    let env_cfg = NpmConfig::from_sources(None, None, None, &env, platform.clone());
+    assert!(Eligibility::evaluate("ci", &[], &env_cfg, &lock, &manifests).is_eligible());
+
+    // Agreeing uppercase + lowercase aliases stay eligible.
+    let mut agreeing_env = env.clone();
+    agreeing_env.insert("NPM_CONFIG_LEGACY_PEER_DEPS".to_owned(), "true".to_owned());
+    let agreeing_cfg = NpmConfig::from_sources(None, None, None, &agreeing_env, platform.clone());
+    assert!(Eligibility::evaluate("ci", &[], &agreeing_cfg, &lock, &manifests).is_eligible());
+
+    // Conflicting uppercase + lowercase aliases must fall back to npm, including when one alias
+    // interpolates to an empty string (`${PEER_MODE}` with `PEER_MODE=`).
+    for (upper_val, extra_var) in [("false", None), ("${PEER_MODE}", Some(("PEER_MODE", "")))] {
+        let mut conflicting_env = env.clone();
+        conflicting_env.insert(
+            "NPM_CONFIG_LEGACY_PEER_DEPS".to_owned(),
+            upper_val.to_owned(),
+        );
+        if let Some((k, v)) = extra_var {
+            conflicting_env.insert(k.to_owned(), v.to_owned());
+        }
+        let conflicting_cfg =
+            NpmConfig::from_sources(None, None, None, &conflicting_env, platform.clone());
+        let conflict = Eligibility::evaluate("ci", &[], &conflicting_cfg, &lock, &manifests);
+        assert!(
+            matches!(
+                conflict,
+                Eligibility::Ineligible(IneligibleReason::InvalidConfig { ref key, .. })
+                    if key == "legacy-peer-deps"
+            ),
+            "expected InvalidConfig on conflicting env aliases ({upper_val}), got {conflict:?}"
+        );
+    }
+
+    // 3. Pre-command flag (`npm --legacy-peer-deps ci`), while `--legacy-peer-deps= ci` falls back.
+    let fake_install = TempDir::new().unwrap();
+    let fake_rt = NpmRuntime {
+        node_exec_path: fake_install.path().join("bin/node"),
+        npm_dir: fake_install.path().join("lib/node_modules/npm"),
+    };
+    let pre_argv = [
+        "--legacy-peer-deps".to_owned(),
+        "ci".to_owned(),
+        "--no-audit".to_owned(),
+    ];
+    let pre = evaluate_dir(
+        &fixtures_dir().join("workspace-monorepo"),
+        &pre_argv,
+        platform.clone(),
+        &empty_env(),
+        Some(fake_install.path()),
+        Some(&fake_rt),
+    );
+    assert!(
+        pre.is_eligible(),
+        "expected pre-command `--legacy-peer-deps ci` to be eligible, got {pre:?}"
+    );
+    let empty_pre_argv = [
+        "--legacy-peer-deps=".to_owned(),
+        "ci".to_owned(),
+        "--no-audit".to_owned(),
+    ];
+    let empty_pre = evaluate_dir(
+        &fixtures_dir().join("workspace-monorepo"),
+        &empty_pre_argv,
+        platform,
+        &empty_env(),
+        Some(fake_install.path()),
+        Some(&fake_rt),
+    );
+    assert!(
+        matches!(
+            empty_pre,
+            Eligibility::Ineligible(IneligibleReason::InvalidFlagValue { .. })
+        ),
+        "expected pre-command `--legacy-peer-deps= ci` to be ineligible, got {empty_pre:?}"
+    );
+}
+
+#[test]
+fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
+    let platform = Platform::new("darwin", "arm64", None::<&str>);
+    let rc_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("legacy-peer-deps = true"),
+        &empty_env(),
+        platform.clone(),
+    );
+    let default_cfg = NpmConfig::from_sources(None, None, None, &empty_env(), platform);
+    let int_a = format!("sha512-{}A==", "A".repeat(85));
+    let int_b = format!("sha512-{}A==", "B".repeat(85));
+    let int_c = format!("sha512-{}A==", "C".repeat(85));
+
+    let eval_json = |cfg: &NpmConfig, pkg: serde_json::Value, lock: serde_json::Value| {
+        let pkg_s = pkg.to_string();
+        let lock_s = lock.to_string();
+        let root = npm_reflink_core::lockfile::Manifest::parse(&pkg_s).unwrap();
+        let parsed_lock = Lockfile::parse(&lock_s).unwrap();
+        let manifests = ProjectManifests {
+            root,
+            workspaces: BTreeMap::new(),
+        };
+        Eligibility::evaluate("ci", &[], cfg, &parsed_lock, &manifests)
+    };
+
+    // 1. Conflicting / missing transitive `peerDependencies` stays eligible when all locked
+    //    packages are reached via non-peer edges with matching flags.
+    let res = eval_json(
+        &rc_cfg,
+        serde_json::json!({
+            "name": "c1",
+            "version": "1.0.0",
+            "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "c1", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {
+                    "name": "c1", "version": "1.0.0",
+                    "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
+                },
+                "node_modules/peer-host": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/peer-host/-/peer-host-1.0.0.tgz",
+                    "integrity": int_a,
+                    "peerDependencies": { "peer-lib": "^2.0.0", "uninstalled-peer": "^1.0.0" }
+                },
+                "node_modules/peer-lib": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/peer-lib/-/peer-lib-1.0.0.tgz",
+                    "integrity": int_b
+                }
+            }
+        }),
+    );
+    assert!(res.is_eligible(), "expected eligible, got {res:?}");
+
+    // 2. Root `peerDependencies` matching lockfile with no peer-only package stays eligible.
+    let res = eval_json(
+        &rc_cfg,
+        serde_json::json!({
+            "name": "c2", "version": "1.0.0",
+            "dependencies": { "peer-host": "1.0.0" },
+            "peerDependencies": { "peer-lib": "^1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "c2", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {
+                    "name": "c2", "version": "1.0.0",
+                    "dependencies": { "peer-host": "1.0.0" },
+                    "peerDependencies": { "peer-lib": "^1.0.0" }
+                },
+                "node_modules/peer-host": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/peer-host/-/peer-host-1.0.0.tgz",
+                    "integrity": int_a
+                }
+            }
+        }),
+    );
+    assert!(res.is_eligible(), "expected eligible, got {res:?}");
+
+    // 3. Lockfile with a peer-only entry (`peer: true`) must fall back because Arborist prunes it.
+    let res = eval_json(
+        &rc_cfg,
+        serde_json::json!({
+            "name": "c3", "version": "1.0.0",
+            "dependencies": { "peer-host": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "c3", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {
+                    "name": "c3", "version": "1.0.0",
+                    "dependencies": { "peer-host": "1.0.0" }
+                },
+                "node_modules/peer-host": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/peer-host/-/peer-host-1.0.0.tgz",
+                    "integrity": int_a,
+                    "peerDependencies": { "peer-lib": "^1.0.0" }
+                },
+                "node_modules/peer-lib": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/peer-lib/-/peer-lib-1.0.0.tgz",
+                    "integrity": int_b,
+                    "peer": true
+                }
+            }
+        }),
+    );
+    assert!(
+        matches!(
+            res,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                ref key,
+                ref detail,
+                ..
+            }) if key == "legacy-peer-deps" && detail.contains("prunes")
+        ),
+        "expected prune fallback, got {res:?}"
+    );
+
+    // 4. Lockfile whose `dev` flag depended on a prod package's `peerDependencies` edge must fall
+    //    back because `calcDepFlags` without peer edges flips `shared` to `dev: true`.
+    let res = eval_json(
+        &rc_cfg,
+        serde_json::json!({
+            "name": "c4", "version": "1.0.0",
+            "dependencies": { "prod-a": "1.0.0" },
+            "devDependencies": { "dev-b": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "c4", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {
+                    "name": "c4", "version": "1.0.0",
+                    "dependencies": { "prod-a": "1.0.0" },
+                    "devDependencies": { "dev-b": "1.0.0" }
+                },
+                "node_modules/prod-a": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/prod-a/-/prod-a-1.0.0.tgz",
+                    "integrity": int_a,
+                    "peerDependencies": { "shared": "^1.0.0" }
+                },
+                "node_modules/dev-b": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/dev-b/-/dev-b-1.0.0.tgz",
+                    "integrity": int_b,
+                    "dev": true,
+                    "dependencies": { "shared": "^1.0.0" }
+                },
+                "node_modules/shared": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/shared/-/shared-1.0.0.tgz",
+                    "integrity": int_c
+                }
+            }
+        }),
+    );
+    assert!(
+        matches!(
+            res,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                ref key,
+                ref detail,
+                ..
+            }) if key == "legacy-peer-deps" && detail.contains("dependency flags")
+        ),
+        "expected dep-flag fallback, got {res:?}"
+    );
+
+    // 5. Overlap of `dev` and `optional` (`devOptional: true`) matches `calcDepFlags`.
+    let res = eval_json(
+        &rc_cfg,
+        serde_json::json!({
+            "name": "c5", "version": "1.0.0",
+            "devDependencies": { "dev-b": "1.0.0" },
+            "optionalDependencies": { "opt-c": "1.0.0" }
+        }),
+        serde_json::json!({
+            "name": "c5", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {
+                    "name": "c5", "version": "1.0.0",
+                    "devDependencies": { "dev-b": "1.0.0" },
+                    "optionalDependencies": { "opt-c": "1.0.0" }
+                },
+                "node_modules/dev-b": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/dev-b/-/dev-b-1.0.0.tgz",
+                    "integrity": int_a,
+                    "dev": true,
+                    "dependencies": { "shared": "^1.0.0" }
+                },
+                "node_modules/opt-c": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/opt-c/-/opt-c-1.0.0.tgz",
+                    "integrity": int_b,
+                    "optional": true,
+                    "dependencies": { "shared": "^1.0.0" }
+                },
+                "node_modules/shared": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/shared/-/shared-1.0.0.tgz",
+                    "integrity": int_c,
+                    "devOptional": true
+                }
+            }
+        }),
+    );
+    assert!(
+        res.is_eligible(),
+        "expected devOptional match to be eligible, got {res:?}"
+    );
+
+    // 6. Root `overrides` targeting a `peerDependencies` edge is ignored under
+    //    `legacy-peer-deps=true` (matching Arborist, which omits peer edges), while failing
+    //    without `legacy-peer-deps`.
+    let override_pkg = serde_json::json!({
+        "name": "c6", "version": "1.0.0",
+        "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" },
+        "overrides": { "peer-host": { "peer-lib": "2.0.0" } }
+    });
+    let override_lock = serde_json::json!({
+        "name": "c6", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "c6", "version": "1.0.0",
+                "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
+            },
+            "node_modules/peer-host": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/peer-host/-/peer-host-1.0.0.tgz",
+                "integrity": int_a,
+                "peerDependencies": { "peer-lib": "^1.0.0" }
+            },
+            "node_modules/peer-lib": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/peer-lib/-/peer-lib-1.0.0.tgz",
+                "integrity": int_b
+            }
+        }
+    });
+    assert!(
+        eval_json(&rc_cfg, override_pkg.clone(), override_lock.clone()).is_eligible(),
+        "override on ignored peer edge should stay eligible under legacy-peer-deps"
+    );
+    assert!(
+        !eval_json(&default_cfg, override_pkg, override_lock).is_eligible(),
+        "override on active peer edge should fail without legacy-peer-deps"
     );
 }

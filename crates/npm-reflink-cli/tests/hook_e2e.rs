@@ -4461,3 +4461,501 @@ fn fast_path_survives_kill_mid_migration() {
         fs::remove_dir_all(proj.join("node_modules")).unwrap();
     }
 }
+
+#[test]
+fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let (host_tgz, host_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"peer-host","version":"1.0.0","peerDependencies":{"peer-lib":"^2.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'peer-host@1.0.0';\n", 0o644),
+    ]);
+    let (host_ok_tgz, host_ok_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"peer-host-ok","version":"1.0.0","peerDependencies":{"peer-lib":"^1.0.0"}}"#,
+            0o644,
+        ),
+        (
+            "index.js",
+            b"module.exports = 'peer-host-ok@1.0.0';\n",
+            0o644,
+        ),
+    ]);
+    let (lib_tgz, lib_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"peer-lib","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'peer-lib@1.0.0';\n", 0o644),
+    ]);
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/peer-host/-/peer-host-1.0.0.tgz".to_owned(),
+            host_tgz.clone(),
+        );
+        routes.insert(
+            "/peer-host-ok/-/peer-host-ok-1.0.0.tgz".to_owned(),
+            host_ok_tgz.clone(),
+        );
+        routes.insert("/peer-lib/-/peer-lib-1.0.0.tgz".to_owned(), lib_tgz.clone());
+        for (name, ver, tgz_path, int, extra) in [
+            (
+                "peer-host",
+                "1.0.0",
+                "/peer-host/-/peer-host-1.0.0.tgz",
+                &host_int,
+                serde_json::json!({"peerDependencies": {"peer-lib": "^2.0.0"}}),
+            ),
+            (
+                "peer-host-ok",
+                "1.0.0",
+                "/peer-host-ok/-/peer-host-ok-1.0.0.tgz",
+                &host_ok_int,
+                serde_json::json!({"peerDependencies": {"peer-lib": "^1.0.0"}}),
+            ),
+            (
+                "peer-lib",
+                "1.0.0",
+                "/peer-lib/-/peer-lib-1.0.0.tgz",
+                &lib_int,
+                serde_json::json!({}),
+            ),
+        ] {
+            let mut v = serde_json::json!({
+                "name": name,
+                "version": ver,
+                "dist": {
+                    "tarball": format!("{base}{tgz_path}"),
+                    "integrity": int.to_sri(),
+                }
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, val) in obj {
+                    v[k] = val.clone();
+                }
+            }
+            let pack = serde_json::json!({
+                "name": name,
+                "versions": { ver: v },
+                "dist-tags": { "latest": ver },
+            });
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm_major = npm_major_version().unwrap_or(11);
+
+    // 1. Project with `.npmrc` `legacy-peer-deps=true` and a transitive peer conflict takes the
+    //    Fast-Path on `ci`, `install` (noop), and pre-command `--legacy-peer-deps ci`.
+    let conflict_pkg = serde_json::json!({
+        "name": "legacy-conflict",
+        "version": "1.0.0",
+        "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
+    })
+    .to_string();
+    let conflict_lock = serde_json::json!({
+        "name": "legacy-conflict",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "legacy-conflict",
+                "version": "1.0.0",
+                "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
+            },
+            "node_modules/peer-host": {
+                "version": "1.0.0",
+                "resolved": reg.url("/peer-host/-/peer-host-1.0.0.tgz"),
+                "integrity": host_int.to_sri(),
+                "peerDependencies": { "peer-lib": "^2.0.0" }
+            },
+            "node_modules/peer-lib": {
+                "version": "1.0.0",
+                "resolved": reg.url("/peer-lib/-/peer-lib-1.0.0.tgz"),
+                "integrity": lib_int.to_sri()
+            }
+        }
+    })
+    .to_string();
+
+    let vanilla_a = TempDir::new().unwrap();
+    let hooked_a = TempDir::new().unwrap();
+    for dir in [vanilla_a.path(), hooked_a.path()] {
+        fs::write(dir.join("package.json"), &conflict_pkg).unwrap();
+        fs::write(dir.join("package-lock.json"), &conflict_lock).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}\nlegacy-peer-deps=true\n", reg.url("")),
+        )
+        .unwrap();
+    }
+
+    let v_out = isolated_npm_cmd(vanilla_a.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla ci failed: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    let h_out = hooked_npm_cmd(
+        hooked_a.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    assert!(h_out.status.success(), "hooked ci failed: {h_stderr}");
+    assert!(
+        h_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done with legacy-peer-deps=true: {h_stderr}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla_a.path().join("node_modules")),
+        &snapshot_tree(&hooked_a.path().join("node_modules")),
+        npm_major < 11,
+    );
+
+    // Repeat `npm install` takes Fast-Path noop and leaves `package-lock.json` untouched.
+    let noop_out = hooked_npm_cmd(
+        hooked_a.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let noop_stderr = String::from_utf8_lossy(&noop_out.stderr);
+    assert!(
+        noop_out.status.success(),
+        "hooked install noop failed: {noop_stderr}"
+    );
+    assert!(
+        noop_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop with legacy-peer-deps=true: {noop_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(hooked_a.path().join("package-lock.json")).unwrap(),
+        conflict_lock
+    );
+
+    // Pre-command `--legacy-peer-deps ci` without `.npmrc` setting also takes Fast-Path.
+    fs::write(
+        hooked_a.path().join(".npmrc"),
+        format!("registry={}\n", reg.url("")),
+    )
+    .unwrap();
+    let pre_out = hooked_npm_cmd(
+        hooked_a.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "--legacy-peer-deps",
+        "ci",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let pre_stderr = String::from_utf8_lossy(&pre_out.stderr);
+    assert!(
+        pre_out.status.success(),
+        "pre-command ci failed: {pre_stderr}"
+    );
+    assert!(
+        pre_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done on pre-command --legacy-peer-deps ci: {pre_stderr}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla_a.path().join("node_modules")),
+        &snapshot_tree(&hooked_a.path().join("node_modules")),
+        npm_major < 11,
+    );
+
+    // 2. Non-legacy lockfile containing a peer-only entry (`peer: true`) falls back under
+    //    `--legacy-peer-deps` so npm's pruning/flag handling stays identical across npm 10/11/12.
+    let peer_only_pkg = serde_json::json!({
+        "name": "peer-only",
+        "version": "1.0.0",
+        "dependencies": { "peer-host-ok": "1.0.0" }
+    })
+    .to_string();
+    let peer_only_lock = serde_json::json!({
+        "name": "peer-only",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "peer-only",
+                "version": "1.0.0",
+                "dependencies": { "peer-host-ok": "1.0.0" }
+            },
+            "node_modules/peer-host-ok": {
+                "version": "1.0.0",
+                "resolved": reg.url("/peer-host-ok/-/peer-host-ok-1.0.0.tgz"),
+                "integrity": host_ok_int.to_sri(),
+                "peerDependencies": { "peer-lib": "^1.0.0" }
+            },
+            "node_modules/peer-lib": {
+                "version": "1.0.0",
+                "resolved": reg.url("/peer-lib/-/peer-lib-1.0.0.tgz"),
+                "integrity": lib_int.to_sri(),
+                "peer": true
+            }
+        }
+    })
+    .to_string();
+
+    let vanilla_b = TempDir::new().unwrap();
+    let hooked_b = TempDir::new().unwrap();
+    for dir in [vanilla_b.path(), hooked_b.path()] {
+        fs::write(dir.join("package.json"), &peer_only_pkg).unwrap();
+        fs::write(dir.join("package-lock.json"), &peer_only_lock).unwrap();
+        fs::write(dir.join(".npmrc"), format!("registry={}\n", reg.url(""))).unwrap();
+    }
+
+    let vb_out = isolated_npm_cmd(vanilla_b.path(), scratch.path(), cache.path())
+        .args([
+            "ci",
+            "--legacy-peer-deps",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vb_out.status.success(),
+        "vanilla peer-only ci failed: {}",
+        String::from_utf8_lossy(&vb_out.stderr)
+    );
+
+    let hb_out = hooked_npm_cmd(
+        hooked_b.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--legacy-peer-deps",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let hb_stderr = String::from_utf8_lossy(&hb_out.stderr);
+    assert!(
+        hb_out.status.success(),
+        "hooked peer-only ci failed: {hb_stderr}"
+    );
+    assert!(
+        hb_stderr.contains("fast-path status=fallback"),
+        "expected Fast-Path fallback when legacy-peer-deps prunes peer-only package: {hb_stderr}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla_b.path().join("node_modules")),
+        &snapshot_tree(&hooked_b.path().join("node_modules")),
+        npm_major < 11,
+    );
+
+    // 3. Explicitly empty `--legacy-peer-deps=` before the command must fall back and match
+    //    vanilla npm's exit status (non-zero usage error).
+    let v_empty = isolated_npm_cmd(hooked_a.path(), scratch.path(), cache.path())
+        .args([
+            "--legacy-peer-deps=",
+            "ci",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    let h_empty = hooked_npm_cmd(
+        hooked_a.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "--legacy-peer-deps=",
+        "ci",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(
+        h_empty.status.success(),
+        v_empty.status.success(),
+        "empty `--legacy-peer-deps=` must match vanilla exit status"
+    );
+    assert!(
+        !h_empty.status.success(),
+        "expected `--legacy-peer-deps= ci` to exit non-zero"
+    );
+    assert!(
+        String::from_utf8_lossy(&h_empty.stderr).contains("fast-path status=fallback"),
+        "expected Fast-Path fallback on `--legacy-peer-deps= ci`: {}",
+        String::from_utf8_lossy(&h_empty.stderr)
+    );
+
+    // 4. Conflicting env aliases (`npm_config_legacy_peer_deps` vs `NPM_CONFIG_LEGACY_PEER_DEPS`)
+    //    in both process-environment orderings must fall back and match vanilla npm's outcome.
+    #[cfg(unix)]
+    {
+        let root_peer_pkg = serde_json::json!({
+            "name": "root-peer-missing",
+            "version": "1.0.0",
+            "peerDependencies": { "peer-lib": "^1.0.0" }
+        })
+        .to_string();
+        let root_peer_lock = serde_json::json!({
+            "name": "root-peer-missing",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "root-peer-missing",
+                    "version": "1.0.0",
+                    "peerDependencies": { "peer-lib": "^1.0.0" }
+                }
+            }
+        })
+        .to_string();
+        let empty_cache = TempDir::new().unwrap();
+        let proj_c = TempDir::new().unwrap();
+        fs::write(proj_c.path().join("package.json"), &root_peer_pkg).unwrap();
+        fs::write(proj_c.path().join("package-lock.json"), &root_peer_lock).unwrap();
+        fs::write(
+            proj_c.path().join(".npmrc"),
+            format!("registry={}\n", reg.url("")),
+        )
+        .unwrap();
+
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        for (label, first, second, expect_ok) in [
+            (
+                "lowercase-then-uppercase-false",
+                "npm_config_legacy_peer_deps=true",
+                "NPM_CONFIG_LEGACY_PEER_DEPS=false",
+                false,
+            ),
+            (
+                "uppercase-false-then-lowercase-true",
+                "NPM_CONFIG_LEGACY_PEER_DEPS=false",
+                "npm_config_legacy_peer_deps=true",
+                true,
+            ),
+            (
+                "lowercase-true-then-uppercase-empty-interpolation",
+                "npm_config_legacy_peer_deps=true",
+                "NPM_CONFIG_LEGACY_PEER_DEPS=${PEER_MODE}",
+                false,
+            ),
+            (
+                "uppercase-empty-interpolation-then-lowercase-true",
+                "NPM_CONFIG_LEGACY_PEER_DEPS=${PEER_MODE}",
+                "npm_config_legacy_peer_deps=true",
+                true,
+            ),
+        ] {
+            let run_env_order = |hooked: bool| {
+                let mut cmd = Command::new("/usr/bin/env");
+                cmd.arg("-i")
+                    .arg(format!("PATH={}", path_env.to_string_lossy()))
+                    .arg(format!("HOME={}", scratch.path().display()))
+                    .arg("PEER_MODE=")
+                    .arg(format!("npm_config_cache={}", empty_cache.path().display()))
+                    .arg(format!(
+                        "npm_config_userconfig={}",
+                        scratch.path().join("empty.npmrc").display()
+                    ))
+                    .arg(format!(
+                        "npm_config_globalconfig={}",
+                        scratch.path().join("empty-global.npmrc").display()
+                    ))
+                    .arg(first)
+                    .arg(second);
+                if hooked {
+                    cmd.arg(format!(
+                        "NODE_OPTIONS={}",
+                        node_options_for_hook(&hook_path)
+                    ))
+                    .arg(format!("NPM_REFLINK_BIN={}", bin_path().display()))
+                    .arg(format!("NPM_REFLINK_DIR={}", store_dir.path().display()))
+                    .arg("NPM_REFLINK_DEBUG=1");
+                }
+                cmd.args([
+                    "npm",
+                    "ci",
+                    "--offline",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                ])
+                .current_dir(proj_c.path())
+                .output()
+                .unwrap()
+            };
+
+            let v = run_env_order(false);
+            let h = run_env_order(true);
+            let h_stderr = String::from_utf8_lossy(&h.stderr);
+            assert_eq!(
+                v.status.success(),
+                expect_ok,
+                "vanilla ({label}) unexpected exit: {}",
+                String::from_utf8_lossy(&v.stderr)
+            );
+            assert_eq!(
+                h.status.success(),
+                v.status.success(),
+                "hooked ({label}) exit mismatch vs vanilla: {h_stderr}"
+            );
+            assert!(
+                h_stderr.contains("fast-path status=fallback"),
+                "expected Fast-Path fallback on conflicting env aliases ({label}): {h_stderr}"
+            );
+        }
+    }
+}

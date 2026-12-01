@@ -91,6 +91,7 @@ pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root: &Manifest<'_>,
     workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
 ) -> Result<(), IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
         return Ok(());
@@ -119,9 +120,15 @@ pub(crate) fn verify_root_overrides<'a>(
     }
 
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
-    check_root_edges(&tree, root_lock)?;
-    let (contexts, edges) = propagate_contexts(&tree, packages, workspace_paths)?;
-    check_context_chains(&tree, packages, workspace_paths, &contexts)?;
+    check_root_edges(&tree, root_lock, legacy_peer_deps)?;
+    let (contexts, edges) = propagate_contexts(&tree, packages, workspace_paths, legacy_peer_deps)?;
+    check_context_chains(
+        &tree,
+        packages,
+        workspace_paths,
+        &contexts,
+        legacy_peer_deps,
+    )?;
     check_overridden_edges(&tree, packages, &edges)
 }
 
@@ -130,8 +137,9 @@ pub(crate) fn verify_root_overrides<'a>(
 fn check_root_edges(
     tree: &OverrideTree,
     root_lock: &LockfilePackage<'_>,
+    legacy_peer_deps: bool,
 ) -> Result<(), IneligibleReason> {
-    for (name, (raw_spec, _)) in edge_specs(root_lock, true) {
+    for (name, (raw_spec, _)) in edge_specs(root_lock, true, legacy_peer_deps) {
         let ctx = tree.edge_rule(Some(ROOT), name, raw_spec)?;
         if let Some((spec, _)) = tree.applied_spec(ctx, name)
             && spec != raw_spec
@@ -160,6 +168,7 @@ fn propagate_contexts<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
 ) -> Result<(BTreeMap<&'a str, BTreeSet<Context>>, EdgeContexts<'a>), IneligibleReason> {
     let mut contexts: BTreeMap<&'a str, BTreeSet<Context>> = BTreeMap::new();
     let mut edges: EdgeContexts<'a> = BTreeMap::new();
@@ -187,7 +196,7 @@ fn propagate_contexts<'a>(
             continue;
         }
         let is_top = loc.is_empty() || workspace_paths.contains(loc);
-        for (name, (raw_spec, _)) in edge_specs(entry, is_top) {
+        for (name, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
             let edge_ctx = tree.edge_rule(ctx, name, raw_spec)?;
             tree.check_rematch(ctx, name, raw_spec, edge_ctx)?;
             edges
@@ -224,11 +233,12 @@ fn check_context_chains(
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     workspace_paths: &BTreeSet<String>,
     contexts: &BTreeMap<&str, BTreeSet<Context>>,
+    legacy_peer_deps: bool,
 ) -> Result<(), IneligibleReason> {
     for (&loc, candidates) in contexts {
         let has_deps = packages.get(loc).is_some_and(|entry| {
             let is_top = loc.is_empty() || workspace_paths.contains(loc);
-            !entry.link && !edge_specs(entry, is_top).is_empty()
+            !entry.link && !edge_specs(entry, is_top, legacy_peer_deps).is_empty()
         });
         if !has_deps {
             continue;
@@ -841,7 +851,7 @@ mod tests {
         );
         let manifest: Manifest<'_> = serde_json::from_str(&manifest_json).unwrap();
         let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
-        verify_root_overrides(packages, &manifest, &workspace_paths)
+        verify_root_overrides(packages, &manifest, &workspace_paths, false)
     }
 
     fn verify(overrides: Value) -> Result<(), IneligibleReason> {
