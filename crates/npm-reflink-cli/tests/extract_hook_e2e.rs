@@ -807,3 +807,138 @@ if (mode === 'hang') {
   }));
 }
 "#;
+
+/// `replace-registry-host` sends npm to another URL than the lockfile's `resolved`. The integrity
+/// memo and npm's cache are keyed by the URL npm fetches, so switching registries never installs
+/// the other registry's bytes for an entry without `integrity`.
+#[test]
+fn integrity_memo_follows_replace_registry_host_across_a_registry_switch() {
+    if !assert_npm_available() {
+        return;
+    }
+    const TARBALL: &str = "/swap-pkg/-/swap-pkg-1.0.0.tgz";
+    let serve = |body: &'static [u8]| {
+        LocalTarballRegistry::start_with(move |_| {
+            let package_json: &[u8] = br#"{"name":"swap-pkg","version":"1.0.0","license":"MIT"}"#;
+            let (tgz, _) = build_tgz(&[
+                ("package.json", package_json, 0o644),
+                ("index.js", body, 0o644),
+            ]);
+            BTreeMap::from([(TARBALL.to_owned(), tgz)])
+        })
+    };
+    let a = serve(b"module.exports = 'a';\n");
+    let b = serve(b"module.exports = 'b';\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+    let store = tmp.path().join("store");
+    // Every project's lockfile names registry A, without `integrity`.
+    let project = |name: &str, registry: &LocalTarballRegistry| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!(
+                "registry={}/\nreplace-registry-host=127.0.0.1\n",
+                registry.url("")
+            ),
+        )
+        .unwrap();
+        let deps = json!({"swap-pkg": "1.0.0"});
+        fs::write(
+            dir.join("package.json"),
+            json!({"name": "swap", "version": "1.0.0", "dependencies": deps}).to_string(),
+        )
+        .unwrap();
+        let lock = json!({
+            "name": "swap",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {"name": "swap", "version": "1.0.0", "dependencies": deps},
+                "node_modules/swap-pkg": {
+                    "version": "1.0.0",
+                    "resolved": a.url(TARBALL),
+                    "license": "MIT"
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap() + "\n",
+        )
+        .unwrap();
+        dir
+    };
+    let installed =
+        |dir: &Path| fs::read_to_string(dir.join("node_modules/swap-pkg/index.js")).unwrap();
+    let hooked = |dir: &Path, cache: &Path| {
+        let out = hooked_npm_cmd(dir, tmp.path(), cache, &store, &hook, true)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_success("hooked npm", &["ci"], &out);
+        stderr(&out)
+    };
+
+    // One npm cache for every hooked install, as on a developer's machine.
+    let cache = tmp.path().join("npm-cache");
+
+    // 1. With registry B, npm rewrites A's URL and fetches B's tarball; the Extract Hook records
+    //    its SHA-512 under B's URL, and npm caches the tarball under B's URL.
+    let one = project("one", &b);
+    let log = hooked(&one, &cache);
+    assert!(log.contains("fast-path status=fallback"), "{log}");
+    assert!(log.contains("memos=1"), "{log}");
+    assert_eq!(installed(&one), "module.exports = 'b';\n");
+    // The worker finishes the queued write after npm exits; the record names B's URL.
+    let want = format!("tarball:{}", b.url(TARBALL));
+    let memo_keys = || -> Vec<String> {
+        let mut keys = Vec::new();
+        let Ok(shards) = fs::read_dir(store.join("v2/integrity")) else {
+            return keys;
+        };
+        for shard in shards {
+            for record in fs::read_dir(shard.unwrap().path()).unwrap() {
+                let text = fs::read_to_string(record.unwrap().path()).unwrap_or_default();
+                keys.extend(text.lines().next().map(str::to_owned));
+            }
+        }
+        keys
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !memo_keys().contains(&want) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(memo_keys(), vec![want]);
+
+    // 2. Back on registry A, vanilla npm installs A's tarball.
+    let vanilla = project("vanilla", &a);
+    let out = isolated_npm_cmd(&vanilla, tmp.path(), &tmp.path().join("vanilla.cache"))
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_success("vanilla npm", &["ci"], &out);
+    assert_eq!(installed(&vanilla), "module.exports = 'a';\n");
+
+    // 3. Neither the memo nor npm's cache has anything for A's URL, so npm installs A's tarball,
+    //    though B's SHA-512 and blob are on hand.
+    let switched = project("switched", &a);
+    let log = hooked(&switched, &cache);
+    assert!(
+        log.contains(
+            "fast-path status=fallback reason=\"missing integrity for `node_modules/swap-pkg`: \
+             no integrity memo, and no cached tarball for its `resolved` URL\""
+        ),
+        "{log}"
+    );
+    assert_project_matches(&vanilla, &switched);
+
+    // 4. Now npm has cached A's tarball under A's URL: the Fast-Path Install takes its SHA-512
+    //    and writes the same tree as vanilla npm.
+    let again = project("again", &a);
+    let log = hooked(&again, &cache);
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_project_matches(&vanilla, &again);
+}

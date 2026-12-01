@@ -355,25 +355,189 @@ fn a_packument_without_the_version_or_a_sha1_without_its_tarball_is_a_miss() {
     );
 }
 
+impl Project {
+    fn evaluate_with(&self, argv: &[&str], env: &[(&str, &str)]) -> Eligibility {
+        let runtime = NpmRuntime {
+            node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
+            npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+        };
+        let env: BTreeMap<String, String> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        evaluate_dir_with_integrity_dirs(
+            &self.dir,
+            Some("ci"),
+            &argv,
+            Platform::new("darwin", "arm64", None::<String>),
+            &env,
+            None,
+            Some(&runtime),
+            &self.dirs(),
+        )
+        .decision
+    }
+}
+
+fn release_age_blocks(decision: &Eligibility) -> bool {
+    match decision {
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { path, detail, .. }) => {
+            assert_eq!(path, "node_modules/@scope/pkg");
+            assert_eq!(
+                detail,
+                "missing `resolved` URL with `before` or `min-release-age` set"
+            );
+            true
+        }
+        Eligibility::Eligible(_) => false,
+        other => panic!("unexpected decision {other:?}"),
+    }
+}
+
 #[test]
 fn before_and_min_release_age_keep_entries_without_resolved_on_npm() {
     for npmrc in ["before=2020-01-01\n", "min-release-age=3\n"] {
         let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
         fill_sources(&p);
         let (decision, lookups) = p.evaluate();
-        assert_eq!(
-            decision,
-            Eligibility::Ineligible(IneligibleReason::NonRegistryResolved {
-                path: "node_modules/@scope/pkg".to_owned(),
-                resolved: None,
-                detail: "missing `resolved` URL with `before` or `min-release-age` set".to_owned(),
-            }),
-            "{npmrc}"
-        );
+        assert!(release_age_blocks(&decision), "{npmrc}");
         assert_eq!(lookups, 0, "{npmrc}");
     }
-    // A `null` in a higher layer clears it, as in npm.
+    // `before=null` clears it, as in npm.
     let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\nbefore=null\n"));
     fill_sources(&p);
     assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));
+}
+
+/// npm flattens each config source from the lowest priority to the highest (`Config#flat`).
+/// Within one source an own `before` decides whatever the key order, and `min-release-age=null`
+/// sets nothing; `min-release-age=0` clears a lower cutoff.
+#[test]
+fn release_age_cutoffs_follow_npm_precedence_within_and_across_sources() {
+    let within_one_source = [
+        ("before=2020-01-01\nmin-release-age=null\n", true),
+        ("min-release-age=null\nbefore=2020-01-01\n", true),
+        ("before=null\nmin-release-age=7\n", false),
+        ("min-release-age=7\nbefore=null\n", false),
+        ("min-release-age=0\n", false),
+        ("min-release-age=null\n", false),
+    ];
+    for (npmrc, blocked) in within_one_source {
+        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
+        fill_sources(&p);
+        assert_eq!(
+            release_age_blocks(&p.evaluate_with(&[], &[])),
+            blocked,
+            "{npmrc:?}"
+        );
+    }
+
+    // Across sources (user < project < env), a higher source only changes the result when it
+    // sets `before`, or a non-null `min-release-age`. (Either flag on the command line already
+    // sends the install to npm.)
+    /// (user `.npmrc`, project `.npmrc`, `npm_config_*` variables, whether the cutoff applies)
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], bool);
+    let across_sources: [Case<'_>; 7] = [
+        ("before=2020-01-01\n", "min-release-age=null\n", &[], true),
+        (
+            "before=2020-01-01\n",
+            "",
+            &[("npm_config_min_release_age", "null")],
+            true,
+        ),
+        (
+            "before=2020-01-01\n",
+            "",
+            &[("npm_config_min_release_age", "0")],
+            false,
+        ),
+        ("before=2020-01-01\n", "before=null\n", &[], false),
+        (
+            "",
+            "min-release-age=7\n",
+            &[("npm_config_before", "null")],
+            false,
+        ),
+        ("before=null\n", "min-release-age=3\n", &[], true),
+        (
+            "",
+            "min-release-age=0\n",
+            &[("npm_config_before", "2020-01-01")],
+            true,
+        ),
+    ];
+    for (user, npmrc, env, blocked) in across_sources {
+        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
+        fill_sources(&p);
+        let user_rc = p.dir.parent().unwrap().join("user.npmrc");
+        fs::write(&user_rc, user).unwrap();
+        let user_rc = user_rc.to_str().unwrap().to_owned();
+        let mut env = env.to_vec();
+        env.push(("npm_config_userconfig", &user_rc));
+        assert_eq!(
+            release_age_blocks(&p.evaluate_with(&[], &env)),
+            blocked,
+            "user={user:?} project={npmrc:?} env={env:?}"
+        );
+    }
+}
+
+/// npm fetches `resolved` from the URL `replace-registry-host` rewrites it to, so a registry
+/// switch keys the memo and npm's cache by the new URL; the plan keeps the lockfile's own URL.
+#[test]
+fn a_registry_switch_reads_the_rewritten_tarball_url_only() {
+    const MIRROR: &str = "https://mirror.example.com/";
+    const MIRRORED: &str = "https://mirror.example.com/bare/-/bare-1.0.0.tgz";
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nregistry={MIRROR}\n");
+    let p = project(&npmrc);
+    fill_sources(&p);
+    put_packument(
+        &p.cacache,
+        "https://mirror.example.com/plain",
+        "1.0.0",
+        serde_json::json!({ "integrity": sha512_of(b"plain").to_sri() }),
+    );
+    // The memo holds `bare`'s SHA-512 for the npmjs URL only: npm would fetch the mirror's.
+    let (decision, _) = p.evaluate();
+    assert_eq!(
+        decision,
+        Eligibility::Ineligible(IneligibleReason::MissingIntegrity {
+            path: "node_modules/bare".to_owned(),
+            detail: "no integrity memo, and no cached tarball for its `resolved` URL".to_owned(),
+        })
+    );
+
+    // npm's cache entry for the mirror's URL answers, and is remembered under that URL.
+    put_cacache(&p.cacache, MIRRORED, b"mirrored bare");
+    let (decision, _) = p.evaluate();
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
+    };
+    assert_eq!(
+        kinds(&plan)["node_modules/bare"],
+        &PlannedNodeKind::Package {
+            integrity: sha512_of(b"mirrored bare").to_sri(),
+            resolved: Some("https://registry.npmjs.org/bare/-/bare-1.0.0.tgz".to_owned()),
+            derived: Some(DerivedIntegrity {
+                lockfile: None,
+                sha1: None
+            }),
+        }
+    );
+    assert_eq!(
+        IntegrityMemo::new(&p.store)
+            .get(&MemoKey::Tarball(MIRRORED))
+            .map(|f| f.sha512),
+        Some(sha512_of(b"mirrored bare"))
+    );
+
+    // `replace-registry-host=never` fetches the npmjs URL, which the mirror registry does not
+    // serve, so npm's normal path decides.
+    let p = project(&format!("{npmrc}replace-registry-host=never\n"));
+    fill_sources(&p);
+    assert!(matches!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
 }

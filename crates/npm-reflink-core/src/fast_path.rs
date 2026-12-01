@@ -870,9 +870,11 @@ pub fn run_fast_path(
     let lookup = evaluated.integrity_lookup;
     if opts.debug && lookup.total() > 0 {
         eprintln!(
-            "[npm-reflink] integrity lookup: memo={} packument={} sha1={} miss={} time={:.2}ms",
+            "[npm-reflink] integrity lookup: memo={} packument={} tarball={} sha1={} miss={} \
+             time={:.2}ms",
             lookup.memo,
             lookup.packument,
+            lookup.tarball,
             lookup.sha1,
             lookup.miss,
             ms(lookup.elapsed),

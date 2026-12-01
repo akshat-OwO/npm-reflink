@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
-        Sha1Digest,
+        Sha1Digest, TarballRewrite,
     },
     lockfile::{
         Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
@@ -340,9 +340,11 @@ struct ConfigLayer {
     registry: Option<String>,
     scoped_registries: BTreeMap<String, String>,
     replace_registry_host: Option<ConfigValue<String>>,
-    /// Whether `before` or `min-release-age` is set (`Some(false)` when a layer sets it to `null`
-    /// or empty, masking lower layers).
-    release_age_filter: Option<bool>,
+    /// This layer's own `before`: `Some(true)` for a cutoff, `Some(false)` for `null`.
+    before: Option<bool>,
+    /// This layer's own `min-release-age` (npm 11+): `Some(true)` for a non-zero window,
+    /// `Some(false)` for `0`. `null` sets nothing, as in npm.
+    min_release_age: Option<bool>,
     cache: Option<String>,
     userconfig: Option<String>,
     globalconfig: Option<String>,
@@ -2384,9 +2386,10 @@ fn evaluate_inner<S: ReasonSink>(
                         match lookup.lookup(&IntegrityRequest {
                             path: loc_str,
                             version: entry.version.as_deref(),
-                            resolved,
+                            tarball_url: resolved.map(|url| tarball_fetch_url(url, &effective)),
                             sha1: Some(sha1),
                             packument_url: packument_url(pkg_name, &effective),
+                            rewrite: tarball_rewrite(&effective),
                         }) {
                             Ok(found) => Some(derived(Some(raw_integrity), found)),
                             Err(detail) => {
@@ -2414,9 +2417,10 @@ fn evaluate_inner<S: ReasonSink>(
                     Ok(resolved) => lookup.lookup(&IntegrityRequest {
                         path: loc_str,
                         version: entry.version.as_deref(),
-                        resolved,
+                        tarball_url: resolved.map(|url| tarball_fetch_url(url, &effective)),
                         sha1: None,
                         packument_url: packument_url(pkg_name, &effective),
+                        rewrite: tarball_rewrite(&effective),
                     }),
                     Err(()) => Err("not looked up for a non-registry entry".to_owned()),
                 };
@@ -2860,6 +2864,7 @@ struct EffectiveConfig {
     scoped_registries: BTreeMap<String, String>,
     replace_registry_host: String,
     release_age_filter: bool,
+    npm_major: Option<u32>,
 }
 
 #[cfg(test)]
@@ -3247,11 +3252,8 @@ fn flatten_config_in<S: ReasonSink>(
         |l| l.replace_registry_host.as_ref(),
         "npmjs".to_owned(),
     )?;
-    let release_age_filter = layers
-        .iter()
-        .filter_map(|(_, layer)| layer.release_age_filter)
-        .next_back()
-        .unwrap_or(false);
+    let release_age_filter =
+        resolve_release_age_filter(layers.iter().map(|(_, layer)| *layer), config.npm_major);
 
     Ok(EffectiveConfig {
         omit,
@@ -3270,6 +3272,7 @@ fn flatten_config_in<S: ReasonSink>(
         scoped_registries,
         replace_registry_host,
         release_age_filter,
+        npm_major: config.npm_major,
     })
 }
 
@@ -3944,11 +3947,19 @@ fn apply_config_entry(
             layer.replace_registry_host = Some(parse_replace_registry_host_value(&value, env));
         }
         // Both make pacote pick versions from the full packument by publish date, which decides
-        // whether npm accepts `<name>@<version>` for an entry without `resolved`.
-        "before" | "min-release-age" => {
-            layer.release_age_filter = Some(
-                !matches!(value, IniValue::Null) && parse_non_empty_string(&value, env).is_some(),
-            );
+        // whether npm accepts `<name>@<version>` for an entry without `resolved`. A value npm
+        // might reject counts as a cutoff, which only sends the install to npm.
+        "before" => layer.before = Some(!is_null_value(&value, env)),
+        "min-release-age" => {
+            layer.min_release_age = if is_null_value(&value, env) {
+                None
+            } else {
+                Some(
+                    parse_non_empty_string(&value, env)
+                        .and_then(|age| age.parse::<f64>().ok())
+                        .is_none_or(|age| age != 0.0),
+                )
+            };
         }
         "cache" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
@@ -4073,6 +4084,35 @@ fn parse_nullable_string_value(
             reason: "expected a string or `null`".to_owned(),
         },
     }
+}
+
+/// Whether npm reads `val` as `null` for a key whose types include `null` (`nopt` maps the string
+/// `null` to `null`).
+fn is_null_value(val: &IniValue, env: &BTreeMap<String, String>) -> bool {
+    match val {
+        IniValue::Null => true,
+        _ => parse_non_empty_string(val, env).as_deref() == Some("null"),
+    }
+}
+
+/// Whether npm ends up with a `before` cutoff, mirroring `Config#flat` (`@npmcli/config`
+/// `lib/index.js`), which flattens each source from the lowest priority to the highest, and the
+/// `before` and `min-release-age` flatteners (`lib/definitions/definitions.js`, identical in npm
+/// 11 and 12). Within a source an own `before` decides, whatever the key order, and
+/// `min-release-age` is skipped; otherwise a non-null `min-release-age` sets a cutoff, or clears
+/// it when `0`. npm 10 has no `min-release-age`, so only `before` counts there.
+fn resolve_release_age_filter<'l>(
+    layers: impl IntoIterator<Item = &'l ConfigLayer>,
+    npm_major: Option<u32>,
+) -> bool {
+    let defines_min_release_age = npm_major.is_none_or(|major| major >= 11);
+    layers.into_iter().fold(false, |cutoff, layer| {
+        match (layer.before, layer.min_release_age) {
+            (Some(before), _) => before,
+            (None, Some(age)) if defines_min_release_age => age,
+            _ => cutoff,
+        }
+    })
 }
 
 fn parse_non_empty_string(val: &IniValue, env: &BTreeMap<String, String>) -> Option<String> {
@@ -4986,30 +5026,206 @@ fn configured_registry<'e>(pkg_name: &str, effective: &'e EffectiveConfig) -> &'
 /// cannot normalize the same way get `Err`, so their entries fall back.
 fn packument_url(pkg_name: &str, effective: &EffectiveConfig) -> Result<String, &'static str> {
     const UNSUPPORTED: &str = "the registry URL is not a plain HTTP(S) URL";
-    let is_url_safe = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b))
-    };
     let registry = configured_registry(pkg_name, effective);
     if registry.contains(['?', '#', '\\']) {
         return Err(UNSUPPORTED);
     }
-    let parsed = ParsedHttpUrl::parse(registry).ok_or(UNSUPPORTED)?;
-    let path = parsed.path.trim_end_matches('/');
+    let mut parsed = ParsedHttpUrl::parse(registry).ok_or(UNSUPPORTED)?;
     let escaped = pkg_name.replacen('/', "%2f", 1);
-    if !is_url_safe(path) || !is_url_safe(&escaped) || escaped.contains('/') {
+    if escaped.contains('/') {
         return Err(UNSUPPORTED);
     }
-    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
-    let port = if parsed.port == default_port {
+    parsed.path = format!("{}/{escaped}", parsed.path.trim_end_matches('/'));
+    request_cache_url(&parsed).ok_or(UNSUPPORTED)
+}
+
+/// The registry settings pacote applies to a packument's `dist.tarball`.
+fn tarball_rewrite(effective: &EffectiveConfig) -> TarballRewrite<'_> {
+    TarballRewrite {
+        registry: &effective.registry,
+        replace_registry_host: &effective.replace_registry_host,
+    }
+}
+
+/// Explains why npm's fetch URL for a lockfile `resolved` URL cannot be determined here.
+const FETCH_URL_UNKNOWN: &str = "npm's fetch URL for its `resolved` URL cannot be determined";
+
+/// The URL npm fetches for a lockfile entry's `resolved` tarball, as `make-fetch-happen` keys it in
+/// `_cacache`, or why it cannot be determined.
+///
+/// `replace-registry-host` rewrites `resolved` twice. Arborist's `#registryResolved` builds the
+/// extract spec (`reify.js`; npm 11 and 12 share one version, npm 10 has a simpler one), and
+/// pacote's `RemoteFetcher` constructor rewrites that URL again (`lib/remote.js`, the same in npm
+/// 10, 11, and 12). The lockfile keeps the original URL; only the fetch uses the rewritten one.
+fn tarball_fetch_url(resolved: &str, effective: &EffectiveConfig) -> Result<String, &'static str> {
+    npm_tarball_fetch_url(
+        resolved,
+        &effective.registry,
+        &effective.replace_registry_host,
+        effective.npm_major,
+    )
+    .ok_or(FETCH_URL_UNKNOWN)
+}
+
+fn npm_tarball_fetch_url(
+    resolved: &str,
+    registry: &str,
+    replace_registry_host: &str,
+    npm_major: Option<u32>,
+) -> Option<String> {
+    if resolved.contains(['?', '#']) || registry.contains(['?', '#']) {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(resolved)?;
+    let rewritten = if npm_major == Some(10) {
+        arborist_registry_resolved_npm10(&parsed, registry, replace_registry_host)
+    } else {
+        apply_replace_registry_host(&parsed, registry, replace_registry_host)
+    }?;
+    request_cache_url(&pacote_remote_fetch_url(
+        &rewritten,
+        registry,
+        replace_registry_host,
+    )?)
+}
+
+/// The URL npm fetches for a packument's `dist.tarball`, as `make-fetch-happen` keys it.
+///
+/// For an entry without `resolved`, pacote's `RegistryFetcher` hands `dist.tarball` to a
+/// `RemoteFetcher` (`lib/registry.js`), which applies its `replace-registry-host` rewrite.
+pub(crate) fn dist_tarball_fetch_url(
+    dist_tarball: &str,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<String> {
+    if dist_tarball.contains(['?', '#']) || registry.contains(['?', '#']) {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(dist_tarball)?;
+    request_cache_url(&pacote_remote_fetch_url(
+        &parsed,
+        registry,
+        replace_registry_host,
+    )?)
+}
+
+/// `url` as `make-fetch-happen` keys it, without any `replace-registry-host` rewrite.
+pub(crate) fn plain_request_cache_url(url: &str) -> Option<String> {
+    if url.contains(['?', '#']) {
+        return None;
+    }
+    request_cache_url(&ParsedHttpUrl::parse(url)?)
+}
+
+/// npm 10's `#registryResolved` (`@npmcli/arborist` 8 `lib/arborist/reify.js`): when
+/// `replace-registry-host` is `always` or equals the URL's hostname, the URL becomes the
+/// configured registry without trailing slashes followed by the original pathname.
+fn arborist_registry_resolved_npm10(
+    resolved_url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    let rrh = normalized_replace_registry_host(replace_registry_host);
+    if rrh != "always" && rrh != resolved_url.host {
+        return Some(resolved_url.clone());
+    }
+    let reg = ParsedHttpUrl::parse(registry)?;
+    Some(ParsedHttpUrl {
+        path: normalize_url_path(&format!(
+            "{}{}",
+            reg.path.trim_end_matches('/'),
+            resolved_url.path
+        )),
+        ..reg
+    })
+}
+
+/// pacote's `RemoteFetcher` rewrite (`lib/remote.js`, the same in npm 10, 11, and 12): when
+/// `replace-registry-host` is `always` or equals the URL's host (with a non-default port), the
+/// fetch goes to `new URL(pathname, registry)`, the registry's origin with the original pathname.
+fn pacote_remote_fetch_url(
+    url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    let rrh = normalized_replace_registry_host(replace_registry_host);
+    let default_port = if url.scheme == "https" { 443 } else { 80 };
+    let host = if url.port == default_port {
+        url.host.clone()
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    if rrh == "never" || (rrh != "always" && rrh != host) {
+        return Some(url.clone());
+    }
+    let reg = ParsedHttpUrl::parse(registry)?;
+    Some(ParsedHttpUrl {
+        path: url.path.clone(),
+        ..reg
+    })
+}
+
+/// `replace-registry-host` as arborist and pacote read it: unset or `npmjs` means
+/// `registry.npmjs.org`.
+fn normalized_replace_registry_host(value: &str) -> &str {
+    if value.is_empty() || value == "npmjs" {
+        "registry.npmjs.org"
+    } else {
+        value
+    }
+}
+
+/// Renders `url` the way `make-fetch-happen` keys a request: the WHATWG `href` without
+/// credentials or fragment (`lib/cache/key.js`). `None` when Node could render it differently
+/// from this simple form (an IPv6 or non-canonical IPv4 host, or a path character WHATWG
+/// percent-encodes), so a lookup misses instead of reading another URL's entry.
+fn request_cache_url(url: &ParsedHttpUrl) -> Option<String> {
+    let host_ok = !url.host.is_empty()
+        && url
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    let path_ok = url.path.starts_with('/')
+        && url
+            .path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b));
+    if !host_ok || !path_ok || !is_canonical_or_named_host(&url.host) {
+        return None;
+    }
+    let default_port = if url.scheme == "https" { 443 } else { 80 };
+    let port = if url.port == default_port {
         String::new()
     } else {
-        format!(":{}", parsed.port)
+        format!(":{}", url.port)
     };
-    Ok(format!(
-        "{}://{}{port}{path}/{escaped}",
-        parsed.scheme, parsed.host
-    ))
+    Some(format!("{}://{}{port}{}", url.scheme, url.host, url.path))
+}
+
+/// WHATWG parses a host whose last label is numeric as IPv4 and re-serializes it (`127.1` becomes
+/// `127.0.0.1`). Such a host is accepted only when it is already a canonical dotted quad.
+fn is_canonical_or_named_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels
+        .iter()
+        .rev()
+        .find(|l| !l.is_empty())
+        .copied()
+        .unwrap_or_default();
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last.starts_with("0x")
+            || last.starts_with("0X"));
+    if !numeric {
+        return true;
+    }
+    labels.len() == 4
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.bytes().all(|b| b.is_ascii_digit())
+                && (l.len() == 1 || !l.starts_with('0'))
+                && l.parse::<u8>().is_ok()
+        })
 }
 
 /// Returns `true` if a `package.json` dependency specifier is clearly non-registry (`git`,
@@ -5205,11 +5421,7 @@ fn apply_replace_registry_host(
     // cleanly here (e.g. an IDNA host or invalid URL), treat the rewrite as indeterminate.
     let reg = ParsedHttpUrl::parse(registry)?;
 
-    let rrh = if replace_registry_host.is_empty() || replace_registry_host == "npmjs" {
-        "registry.npmjs.org"
-    } else {
-        replace_registry_host
-    };
+    let rrh = normalized_replace_registry_host(replace_registry_host);
     if rrh == "never" {
         return Some(resolved_url.clone());
     }
@@ -5342,6 +5554,149 @@ mod tests {
 
     fn test_platform() -> Platform {
         Platform::new("darwin", "arm64", None::<String>)
+    }
+
+    /// Expected keys come from npm 10.9.9, 11.21.3, and 12.2.3's own `#registryResolved`, pacote
+    /// `RemoteFetcher`, and `make-fetch-happen` cache key code run on the same inputs.
+    #[test]
+    fn tarball_fetch_urls_follow_replace_registry_host_like_npm() {
+        const NPMJS: &str = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz";
+        let fetch = |resolved: &str, registry: &str, rrh: &str, major: u32| {
+            npm_tarball_fetch_url(resolved, registry, rrh, Some(major))
+        };
+        for major in [10, 11, 12] {
+            // The default `npmjs` sends a public pin to the configured registry.
+            assert_eq!(
+                fetch(NPMJS, "https://registry.npmjs.org/", "npmjs", major).as_deref(),
+                Some(NPMJS)
+            );
+            assert_eq!(
+                fetch(NPMJS, "https://mirror.example.com/", "npmjs", major).as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(NPMJS, "https://mirror.example.com/", "never", major).as_deref(),
+                Some(NPMJS)
+            );
+            // Another host's pin is rewritten only by `always` or a selector naming its host.
+            let other = "http://old.example.com:8080/pkg/-/pkg-1.0.0.tgz";
+            assert_eq!(
+                fetch(other, "https://mirror.example.com/", "npmjs", major).as_deref(),
+                Some(other)
+            );
+            assert_eq!(
+                fetch(other, "https://mirror.example.com/", "always", major).as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    other,
+                    "https://mirror.example.com/",
+                    "old.example.com",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            );
+            // A registry path is prepended; credentials never reach the cache key.
+            assert_eq!(
+                fetch(
+                    "https://user:pw@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                    "https://mirror.example.com/npm/",
+                    "npmjs",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com/npm/pkg/-/pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    "http://127.0.0.1:5000/swap-pkg/-/swap-pkg-1.0.0.tgz",
+                    "http://127.0.0.1:6000/",
+                    "127.0.0.1",
+                    major
+                )
+                .as_deref(),
+                Some("http://127.0.0.1:6000/swap-pkg/-/swap-pkg-1.0.0.tgz")
+            );
+            assert_eq!(
+                fetch(
+                    NPMJS,
+                    "https://mirror.example.com:8443/npm",
+                    "always",
+                    major
+                )
+                .as_deref(),
+                Some("https://mirror.example.com:8443/npm/pkg/-/pkg-1.0.0.tgz")
+            );
+            // Anything this parser cannot render exactly as Node does is unknown.
+            assert_eq!(
+                fetch(
+                    &format!("{NPMJS}?x=1"),
+                    "https://registry.npmjs.org/",
+                    "npmjs",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://127.1/pkg/-/pkg-1.0.0.tgz",
+                    "https://127.1/",
+                    "never",
+                    major
+                ),
+                None
+            );
+            assert_eq!(
+                fetch(
+                    "https://registry.npmjs.org/pkg/-/pkg 1.tgz",
+                    "https://registry.npmjs.org/",
+                    "npmjs",
+                    major
+                ),
+                None
+            );
+        }
+        // npm 10 always prepends the registry path; npm 11 and 12 skip it when the path already
+        // starts with it.
+        let prefixed = "https://registry.npmjs.org/npm/-/npm-1.0.0.tgz";
+        assert_eq!(
+            fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 10).as_deref(),
+            Some("https://mirror.example.com/npm/npm/-/npm-1.0.0.tgz")
+        );
+        assert_eq!(
+            fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 11).as_deref(),
+            Some("https://mirror.example.com/npm/-/npm-1.0.0.tgz")
+        );
+        // npm 11 and 12 accept a URL selector; npm 10 compares it to the hostname and never matches.
+        let selector = "https://registry.npmjs.org/";
+        assert_eq!(
+            fetch(NPMJS, "https://mirror.example.com/", selector, 10).as_deref(),
+            Some(NPMJS)
+        );
+        assert_eq!(
+            fetch(NPMJS, "https://mirror.example.com/", selector, 12).as_deref(),
+            Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+        );
+    }
+
+    #[test]
+    fn release_age_cutoff_ignores_min_release_age_on_npm_10() {
+        let layer = |before, min_release_age| ConfigLayer {
+            before,
+            min_release_age,
+            ..ConfigLayer::default()
+        };
+        let window = [layer(None, Some(true))];
+        assert!(!resolve_release_age_filter(&window, Some(10)));
+        assert!(resolve_release_age_filter(&window, Some(11)));
+        assert!(resolve_release_age_filter(&window, Some(12)));
+        assert!(resolve_release_age_filter(&window, None));
+        // npm 10 still reads `before`, and `min-release-age=0` cannot clear it there.
+        let layers = [layer(Some(true), None), layer(None, Some(false))];
+        assert!(resolve_release_age_filter(&layers, Some(10)));
+        assert!(!resolve_release_age_filter(&layers, Some(11)));
     }
 
     #[test]

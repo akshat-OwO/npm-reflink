@@ -524,12 +524,13 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     }
 }
 
-/// Real npm `ci` vs `npm-reflink fast-path` parity on the `missing-integrity` fixture: entries
-/// without `resolved` or `integrity` (one scoped), `sha1-`-only entries with and without
-/// `resolved`, and an entry without `resolved`. npm leaves `package-lock.json` and the Hidden
-/// Lockfile without the missing fields; the Fast-Path Install finds each SHA-512 in npm's cache
-/// (packument, or the tarball hashed by SHA-1), writes the same tree, and records the digests in
-/// the integrity memo.
+/// Real npm `ci` vs `npm-reflink fast-path` parity on the `missing-integrity` fixture, with
+/// `which` also stripped of its `integrity`: entries without `resolved` or `integrity` (one
+/// scoped), `sha1-`-only entries with and without `resolved`, an entry without `resolved`, and one
+/// with `resolved` only. npm leaves `package-lock.json` and the Hidden Lockfile without the
+/// missing fields; the Fast-Path Install finds each SHA-512 in npm's cache (packument, the tarball
+/// cached for `resolved`, or the tarball hashed by SHA-1), writes the same tree, and records the
+/// digests in the integrity memo.
 #[test]
 fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
     let Some(npm_ver) = npm_version() else {
@@ -544,6 +545,12 @@ fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
     let copy = || {
         let tmp = TempDir::new().unwrap();
         copy_dir_recursive(&fixtures_dir().join("missing-integrity"), tmp.path());
+        let lock_path = tmp.path().join("package-lock.json");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let which = lock.find("\"node_modules/which\": {").unwrap();
+        let line = lock[which..].find("      \"integrity\": ").unwrap() + which;
+        let end = lock[line..].find('\n').unwrap() + line + 1;
+        fs::write(&lock_path, format!("{}{}", &lock[..line], &lock[end..])).unwrap();
         tmp
     };
     let dir_a = copy();
@@ -617,11 +624,13 @@ fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
         )
     };
 
-    // 2. An empty Package Store and memo: the packuments and SHA-1 tarballs supply every digest.
+    // 2. An empty Package Store and memo: the packuments, the tarball cached for `resolved`, and
+    //    the SHA-1 tarballs supply every digest.
     let (json, stderr) = fast_path("ci");
     assert_eq!(json["status"], "done", "{json}\n{stderr}");
     assert!(
-        stderr.contains("[npm-reflink] integrity lookup: memo=0 packument=2 sha1=2 miss=0"),
+        stderr
+            .contains("[npm-reflink] integrity lookup: memo=0 packument=2 tarball=1 sha1=2 miss=0"),
         "{stderr}"
     );
     let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
@@ -636,7 +645,8 @@ fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
     let (json, stderr) = fast_path("install");
     assert_eq!(json["status"], "noop", "{json}\n{stderr}");
     assert!(
-        stderr.contains("[npm-reflink] integrity lookup: memo=4 packument=0 sha1=0 miss=0"),
+        stderr
+            .contains("[npm-reflink] integrity lookup: memo=5 packument=0 tarball=0 sha1=0 miss=0"),
         "{stderr}"
     );
 

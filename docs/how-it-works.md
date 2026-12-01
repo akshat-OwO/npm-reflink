@@ -31,14 +31,17 @@ Run with `NPM_REFLINK_DEBUG=1` to see the reason. A real install stops at the fi
 
 ### Lockfile entries without a SHA-512
 
-Old lockfiles and some tools leave out `integrity` or `resolved` for some entries, or record only a `sha1-` integrity. The Fast-Path Install looks up the SHA-512 for those entries on this machine, and it never contacts the registry. It tries two sources, in order:
+Old lockfiles and some tools leave out `integrity` or `resolved` for some entries, or record only a `sha1-` integrity. The Fast-Path Install looks up the SHA-512 for those entries on this machine, and it never contacts the registry. It tries these sources, in order:
 
 1. The integrity memo in the Package Store (`<store>/v2/integrity`). When npm installs such an entry, the Extract Hook records the SHA-512 that npm verified. It writes the record after the extract, so npm doesn't wait for it.
-2. The package's packument in npm's cache, if npm fetched it before. npm-reflink reads the one cache index entry for the packument URL, as npm would build it from the scope's registry, and takes `dist.integrity` for the locked version. It doesn't scan the cache.
+2. For an entry without `resolved`: the package's packument in npm's cache, if npm fetched it before. npm-reflink reads the one cache index entry for the packument URL, as npm would build it from the scope's registry, and takes `dist.integrity` for the locked version.
+3. For an entry with `resolved`: the tarball in npm's cache. npm downloads `resolved` directly, and its cache records the SHA-512 of what it downloaded under that URL. npm-reflink reads that one index entry and checks that the tarball is still in the cache.
+
+None of these lookups scans the cache. If `replace-registry-host` sends npm to another URL than `resolved`, for example after you switch `registry` to a mirror, the memo and the cache are read under the URL npm fetches. The lockfile keeps its own URL.
 
 A `sha1-` entry gets a SHA-512 only after npm-reflink hashes a cached tarball and its SHA-1 matches the lockfile's. npm-reflink then records the pair in the memo.
 
-An entry without `resolved` needs a `version`. npm fetches it by name and version from the scope's registry, so the packument URL is the one npm uses. If `before` or `min-release-age` is set, npm could reject that version, so these entries send the install to npm's normal path. An entry with `resolved` but no `integrity` is different: npm downloads the tarball and never fetches the packument. Its SHA-512 is known only after one install has gone through npm's normal path and the Extract Hook has recorded it.
+An entry without `resolved` needs a `version`. npm fetches it by name and version from the scope's registry, so the packument URL is the one npm uses. If `before` or `min-release-age` sets a cutoff, npm could reject that version, so these entries send the install to npm's normal path. npm-reflink reads those two keys the way npm does: within one config file an explicit `before` wins over `min-release-age`, `min-release-age=null` sets nothing, and `min-release-age=0` clears a cutoff from a lower-priority source. npm 10 has no `min-release-age`.
 
 The Fast-Path Install writes the lockfile entry and the Hidden Lockfile exactly as npm does: `integrity` and `resolved` stay missing, or stay `sha1-`. `npm_package_integrity` and `npm_package_resolved` in lifecycle scripts match npm too.
 

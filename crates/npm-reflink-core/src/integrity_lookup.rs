@@ -3,15 +3,17 @@
 //! npm installs a registry entry without `integrity` (with or without `resolved`), or with only a
 //! `sha1-` integrity, and leaves `package-lock.json` and the Hidden Lockfile as they were. The
 //! Package Store is keyed by SHA-512, so a Fast-Path Install needs that digest from somewhere
-//! local. Two sources are tried, in order, and only for the entries that need them:
+//! local. These sources are tried, in order, and only for the entries that need them:
 //!
 //! 1. The integrity memo inside the Package Store (`<store>/v2/integrity`), one small file per key,
 //!    written by the Extract Hook after npm verified a tarball and by earlier lookups.
-//! 2. npm's cached packument in `_cacache`, read by the key `make-fetch-happen` stores it under, so
-//!    the lookup opens one index bucket and never lists the index.
+//! 2. For an entry without `resolved`: npm's cached packument in `_cacache`.
+//! 3. For an entry with `resolved`: npm's cached tarball for that URL in `_cacache`.
 //!
-//! A `sha1-` integrity maps to a SHA-512 only after hashing the cached tarball and matching its
-//! SHA-1. Nothing here touches the network; a miss sends the install to npm, as before.
+//! Both `_cacache` sources are read by the key `make-fetch-happen` stores the response under, so
+//! a lookup opens one index bucket and never lists the index. A `sha1-` integrity maps to a
+//! SHA-512 only after hashing the cached tarball and matching its SHA-1. Nothing here touches the
+//! network; a miss sends the install to npm, as before.
 
 use std::{
     fmt, fs, io,
@@ -28,7 +30,8 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::{
     cacache::{
-        REQUEST_CACHE_KEY_PREFIX, read_index_entry, read_verified_content, sha1_content_path,
+        REQUEST_CACHE_KEY_PREFIX, content_path, read_index_entry, read_verified_content,
+        sha1_content_path,
     },
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
 };
@@ -390,6 +393,54 @@ pub fn map_sha1(
     check(&bytes)
 }
 
+/// Why npm's cached tarball for a `resolved` URL could not supply an integrity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarballMiss {
+    NotCached,
+    ContentMissing,
+    UnsupportedIntegrity,
+}
+
+impl fmt::Display for TarballMiss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotCached => "no cached tarball for its `resolved` URL",
+            Self::ContentMissing => "the cached tarball's content is missing or corrupt",
+            Self::UnsupportedIntegrity => "the cached tarball has no SHA-512 or SHA-1 integrity",
+        })
+    }
+}
+
+/// Returns the SHA-512 of the tarball npm cached for `tarball_url`.
+///
+/// npm 10, 11, and 12 fetch a lockfile entry's `resolved` URL directly when it has no
+/// `integrity`, and `make-fetch-happen` indexes the response under
+/// `make-fetch-happen:request-cache:<url>` with the SHA-512 cacache computed while writing it. A
+/// `sha1-` lockfile integrity makes npm index the same key with that SHA-1 instead and store the
+/// blob under it; such a blob is hashed in full, as for a `sha1-` lockfile entry. A SHA-512 index
+/// entry is trusted once its blob exists: cacache computed that digest from the bytes it stored,
+/// and the Cacache Bridge verifies the blob again before it unpacks it.
+pub fn read_tarball_integrity(
+    cacache_dir: &Path,
+    tarball_url: &str,
+) -> Result<FoundIntegrity, TarballMiss> {
+    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{tarball_url}");
+    let entry = read_index_entry(cacache_dir, &key)
+        .ok()
+        .flatten()
+        .ok_or(TarballMiss::NotCached)?;
+    let raw = entry.integrity.as_deref().ok_or(TarballMiss::NotCached)?;
+    if let Ok(sha512) = Integrity::parse(raw) {
+        let blob = content_path(cacache_dir, &sha512);
+        return match fs::symlink_metadata(blob) {
+            Ok(meta) if meta.is_file() => Ok(FoundIntegrity { sha512, sha1: None }),
+            _ => Err(TarballMiss::ContentMissing),
+        };
+    }
+    let sha1 = Sha1Digest::parse_sri_only(raw).ok_or(TarballMiss::UnsupportedIntegrity)?;
+    map_sha1(cacache_dir, sha1, None).ok_or(TarballMiss::ContentMissing)
+}
+
 fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     if !file.metadata()?.is_file() {
@@ -413,6 +464,26 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// The registry settings pacote applies to a tarball URL before fetching it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TarballRewrite<'a> {
+    /// The default `registry`.
+    pub registry: &'a str,
+    /// `replace-registry-host`.
+    pub replace_registry_host: &'a str,
+}
+
+impl TarballRewrite<'_> {
+    /// The cache key URL npm fetches for a packument's `dist.tarball`.
+    fn fetch_url(&self, dist_tarball: &str) -> Option<String> {
+        crate::eligibility::dist_tarball_fetch_url(
+            dist_tarball,
+            self.registry,
+            self.replace_registry_host,
+        )
+    }
+}
+
 /// One lockfile entry that needs a SHA-512 from a local source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityRequest<'a> {
@@ -420,14 +491,18 @@ pub struct IntegrityRequest<'a> {
     pub path: &'a str,
     /// Lockfile `version`.
     pub version: Option<&'a str>,
-    /// Lockfile `resolved`, already checked to be a registry tarball URL.
-    pub resolved: Option<&'a str>,
+    /// For an entry with `resolved` (already checked to be a registry tarball URL): the URL npm
+    /// fetches for it after `replace-registry-host`, as `make-fetch-happen` keys it, or why that
+    /// cannot be determined. `None` for an entry without `resolved`.
+    pub tarball_url: Option<Result<String, &'static str>>,
     /// The lockfile's `sha1-` integrity, when that is its only integrity. `None` when the entry
     /// has no integrity.
     pub sha1: Option<Sha1Digest>,
     /// The packument URL npm would request for this package, or why npm's packument cannot be
     /// used (for example, `before` is set).
     pub packument_url: Result<String, &'static str>,
+    /// How pacote rewrites a packument's `dist.tarball` before fetching it.
+    pub rewrite: TarballRewrite<'a>,
 }
 
 /// Where a SHA-512 came from.
@@ -435,6 +510,7 @@ pub struct IntegrityRequest<'a> {
 pub enum IntegritySource {
     Memo,
     Packument,
+    Tarball,
     Sha1Tarball,
 }
 
@@ -453,7 +529,7 @@ impl IntegrityLookup for NoLookup {
         Err(if req.sha1.is_some() {
             SHA1_MISS.to_owned()
         } else {
-            "no integrity memo, and no cached packument".to_owned()
+            "no integrity memo, and npm's cache directory is unknown".to_owned()
         })
     }
 }
@@ -463,6 +539,7 @@ impl IntegrityLookup for NoLookup {
 pub struct LookupStats {
     pub memo: usize,
     pub packument: usize,
+    pub tarball: usize,
     pub sha1: usize,
     pub miss: usize,
     pub elapsed: Duration,
@@ -471,7 +548,7 @@ pub struct LookupStats {
 impl LookupStats {
     /// Total entries looked up.
     pub fn total(&self) -> usize {
-        self.memo + self.packument + self.sha1 + self.miss
+        self.memo + self.packument + self.tarball + self.sha1 + self.miss
     }
 }
 
@@ -510,19 +587,21 @@ impl LocalLookup {
             if let Some(found) = self.memo.as_ref().and_then(|m| m.get(&key)) {
                 return Ok((found, IntegritySource::Memo));
             }
+            let tarball_url = req.tarball_url.as_ref().and_then(|url| url.as_deref().ok());
             let found = self
                 .cacache_dir
                 .as_deref()
                 .and_then(|dir| {
-                    map_sha1(dir, sha1, req.resolved).or_else(|| {
+                    map_sha1(dir, sha1, tarball_url).or_else(|| {
                         // Without `resolved`, npm fetches the packument's `dist.tarball` and keeps
                         // the blob under the packument's SHA-512 only: find that blob by its URL.
-                        let url = req.packument_url.as_deref().ok()?;
-                        if req.resolved.is_some() {
+                        if req.tarball_url.is_some() {
                             return None;
                         }
+                        let url = req.packument_url.as_deref().ok()?;
                         let dist = read_packument_dist(dir, url, req.version?).ok()?;
-                        map_sha1(dir, sha1, Some(dist.tarball.as_deref()?))
+                        let fetched = req.rewrite.fetch_url(dist.tarball.as_deref()?)?;
+                        map_sha1(dir, sha1, Some(&fetched))
                     })
                 })
                 .ok_or_else(|| SHA1_MISS.to_owned())?;
@@ -530,9 +609,15 @@ impl LocalLookup {
             return Ok((found, IntegritySource::Sha1Tarball));
         }
 
+        let miss = |why: &dyn fmt::Display| format!("no integrity memo, and {why}");
         let version = req.version.unwrap_or_default();
-        let key = match (req.resolved, &req.packument_url) {
-            (Some(resolved), _) => Some(MemoKey::Tarball(resolved)),
+        let tarball_url = match &req.tarball_url {
+            Some(Ok(url)) => Some(url.as_str()),
+            Some(Err(why)) => return Err(miss(why)),
+            None => None,
+        };
+        let key = match (tarball_url, &req.packument_url) {
+            (Some(url), _) => Some(MemoKey::Tarball(url)),
             (None, Ok(url)) if !version.is_empty() => Some(MemoKey::Packument { url, version }),
             (None, _) => None,
         };
@@ -540,42 +625,81 @@ impl LocalLookup {
             return Ok((found, IntegritySource::Memo));
         }
 
-        let miss = |why: &dyn fmt::Display| format!("no integrity memo, and {why}");
-        let url = req.packument_url.as_deref().map_err(|why| miss(why))?;
-        if version.is_empty() {
-            return Err(miss(&"the lockfile entry has no version"));
-        }
         let cacache_dir = self
             .cacache_dir
             .as_deref()
             .ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
-        let dist = read_packument_dist(cacache_dir, url, version).map_err(|why| miss(&why))?;
-        // With `resolved`, npm fetches that URL and never reads the packument, so the packument
-        // only vouches for the tarball it names.
-        if let Some(resolved) = req.resolved
-            && dist.tarball.as_deref() != Some(resolved)
-        {
-            return Err(miss(&"the cached packument names a different tarball"));
-        }
-        let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
-        let found = match dist.integrity.as_deref().map(Integrity::parse) {
-            Some(Ok(sha512)) => FoundIntegrity {
-                sha512,
-                sha1: shasum,
+        let (found, source) = match tarball_url {
+            // npm fetches `resolved` directly and caches the response under that URL.
+            Some(url) => match read_tarball_integrity(cacache_dir, url) {
+                Ok(found) => (found, IntegritySource::Tarball),
+                Err(why) => match self.packument_integrity(cacache_dir, req, version) {
+                    // A packument naming the same tarball still vouches for it.
+                    Ok(found) => (found, IntegritySource::Packument),
+                    Err(_) => return Err(miss(&why)),
+                },
             },
-            _ => {
-                // Older publishes carry only `shasum`; pacote then verifies the tarball by SHA-1.
-                let sha1 =
-                    shasum.ok_or_else(|| miss(&"the cached packument has no dist integrity"))?;
-                let tarball = req.resolved.or(dist.tarball.as_deref());
-                map_sha1(cacache_dir, sha1, tarball)
-                    .ok_or_else(|| miss(&"no cached tarball matches the packument's shasum"))?
-            }
+            None => (
+                self.packument_integrity(cacache_dir, req, version)
+                    .map_err(|why| miss(&why))?,
+                IntegritySource::Packument,
+            ),
         };
         if let Some(key) = key {
             self.remember(&key, found);
         }
-        Ok((found, IntegritySource::Packument))
+        Ok((found, source))
+    }
+
+    /// The SHA-512 that npm's cached packument lists for the entry's version.
+    fn packument_integrity(
+        &self,
+        cacache_dir: &Path,
+        req: &IntegrityRequest<'_>,
+        version: &str,
+    ) -> Result<FoundIntegrity, String> {
+        let url = req
+            .packument_url
+            .as_deref()
+            .map_err(|why| (*why).to_owned())?;
+        if version.is_empty() {
+            return Err("the lockfile entry has no version".to_owned());
+        }
+        let dist = read_packument_dist(cacache_dir, url, version).map_err(|why| why.to_string())?;
+        // With `resolved`, npm fetches that URL and never reads the packument, so the packument
+        // only vouches for the tarball it names.
+        let tarball_url = req.tarball_url.as_ref().and_then(|url| url.as_deref().ok());
+        if let Some(url) = tarball_url
+            && dist
+                .tarball
+                .as_deref()
+                .and_then(crate::eligibility::plain_request_cache_url)
+                .as_deref()
+                != Some(url)
+        {
+            return Err("the cached packument names a different tarball".to_owned());
+        }
+        let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
+        match dist.integrity.as_deref().map(Integrity::parse) {
+            Some(Ok(sha512)) => Ok(FoundIntegrity {
+                sha512,
+                sha1: shasum,
+            }),
+            _ => {
+                // Older publishes carry only `shasum`; pacote then verifies the tarball by SHA-1.
+                let sha1 = shasum
+                    .ok_or_else(|| "the cached packument has no dist integrity".to_owned())?;
+                let fetched = match tarball_url {
+                    Some(url) => Some(url.to_owned()),
+                    None => dist
+                        .tarball
+                        .as_deref()
+                        .and_then(|t| req.rewrite.fetch_url(t)),
+                };
+                map_sha1(cacache_dir, sha1, fetched.as_deref())
+                    .ok_or_else(|| "no cached tarball matches the packument's shasum".to_owned())
+            }
+        }
     }
 }
 
@@ -587,6 +711,7 @@ impl IntegrityLookup for LocalLookup {
         match &result {
             Ok((_, IntegritySource::Memo)) => self.stats.memo += 1,
             Ok((_, IntegritySource::Packument)) => self.stats.packument += 1,
+            Ok((_, IntegritySource::Tarball)) => self.stats.tarball += 1,
             Ok((_, IntegritySource::Sha1Tarball)) => self.stats.sha1 += 1,
             Err(_) => self.stats.miss += 1,
         }
@@ -669,13 +794,19 @@ mod tests {
     const URL: &str = "https://registry.npmjs.org/pkg";
     const TARBALL: &str = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz";
 
+    const NPMJS: TarballRewrite<'static> = TarballRewrite {
+        registry: "https://registry.npmjs.org/",
+        replace_registry_host: "npmjs",
+    };
+
     fn request<'a>(resolved: Option<&'a str>, sha1: Option<Sha1Digest>) -> IntegrityRequest<'a> {
         IntegrityRequest {
             path: "node_modules/pkg",
             version: Some("1.0.0"),
-            resolved,
+            tarball_url: resolved.map(|url| Ok(url.to_owned())),
             sha1,
             packument_url: Ok(URL.to_owned()),
+            rewrite: NPMJS,
         }
     }
 
@@ -906,7 +1037,8 @@ mod tests {
         // Without `resolved`: the packument, then the memo.
         assert_eq!(lookup.lookup(&request(None, None)).unwrap().sha512, tgz);
         assert_eq!(lookup.lookup(&request(None, None)).unwrap().sha512, tgz);
-        // With `resolved`: the packument vouches only for the tarball it names.
+        // With `resolved` and no cached tarball: the packument vouches only for the tarball it
+        // names.
         assert_eq!(
             lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
             tgz
@@ -919,13 +1051,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            "no integrity memo, and the cached packument names a different tarball"
+            "no integrity memo, and no cached tarball for its `resolved` URL"
         );
         assert_eq!(
             lookup.stats,
             LookupStats {
                 memo: 1,
                 packument: 2,
+                tarball: 0,
                 sha1: 0,
                 miss: 1,
                 elapsed: lookup.stats.elapsed,
@@ -963,6 +1096,103 @@ mod tests {
         assert_eq!(
             nothing.lookup(&req).unwrap_err(),
             "no integrity memo, and the registry URL is not a plain HTTP(S) URL"
+        );
+    }
+
+    #[test]
+    fn tarball_key_lookup_reads_the_resolved_urls_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cacache = dir.path();
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}");
+        let tarball = b"tarball bytes";
+
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Err(TarballMiss::NotCached)
+        );
+        // npm indexes a tarball fetched without an integrity under its SHA-512.
+        let sha512 = put_cacache(cacache, &key, tarball);
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Ok(FoundIntegrity { sha512, sha1: None })
+        );
+        // Another URL is another key.
+        assert_eq!(
+            read_tarball_integrity(cacache, "https://registry.npmjs.org/pkg/-/pkg-2.0.0.tgz"),
+            Err(TarballMiss::NotCached)
+        );
+        // The index entry alone is not enough: its blob must exist.
+        fs::remove_file(content_path(cacache, &sha512)).unwrap();
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Err(TarballMiss::ContentMissing)
+        );
+
+        // After a `sha1-` lockfile install npm indexes the URL by that SHA-1 and keeps the blob
+        // under it: the blob is hashed, and must match.
+        let sha1 = put_sha1_blob(cacache, tarball);
+        append_index(cacache, &key, Some(&sha1.to_sri()));
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Ok(FoundIntegrity {
+                sha512,
+                sha1: Some(sha1)
+            })
+        );
+        fs::write(sha1_content_path(cacache, &sha1.0), b"other bytes").unwrap();
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Err(TarballMiss::ContentMissing)
+        );
+
+        append_index(cacache, &key, Some("sha256-AAAA"));
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Err(TarballMiss::UnsupportedIntegrity)
+        );
+        append_index(cacache, &key, None);
+        assert_eq!(
+            read_tarball_integrity(cacache, TARBALL),
+            Err(TarballMiss::NotCached)
+        );
+    }
+
+    #[test]
+    fn local_lookup_uses_the_tarball_key_only_for_entries_with_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cacache = dir.path().join("_cacache");
+        let tarball = b"tarball bytes";
+        let sha512 = put_cacache(
+            &cacache,
+            &format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}"),
+            tarball,
+        );
+        let mut lookup = LocalLookup::new(Some(&store), Some(cacache.clone()));
+
+        // Without `resolved`, npm asks for the packument, so the tarball key is not consulted.
+        assert_eq!(
+            lookup.lookup(&request(None, None)).unwrap_err(),
+            "no integrity memo, and no cached packument"
+        );
+        // With `resolved`: the tarball key, then the memo.
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
+            sha512
+        );
+        assert_eq!(
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
+            sha512
+        );
+        assert_eq!(
+            (lookup.stats.tarball, lookup.stats.memo, lookup.stats.miss),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            IntegrityMemo::new(&store)
+                .get(&MemoKey::Tarball(TARBALL))
+                .map(|f| f.sha512),
+            Some(sha512)
         );
     }
 
