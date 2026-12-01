@@ -2,7 +2,8 @@
 //!
 //! Both operations walk only the store's own layout (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`
 //! for read-only Store Entries, `<root>/v2/writable-entries/<hex[0..2]>/<hex[2..]>` for writable
-//! ones, plus [`STAGING_PREFIX`] staging directories beside them or directly inside either
+//! ones, `<root>/v2/trash/.tmp-del-*` for displaced `node_modules` trees parked for detached
+//! deletion, plus [`STAGING_PREFIX`] staging directories beside entries or directly inside either
 //! entries directory) and never follow symlinks.
 
 use std::{
@@ -19,7 +20,8 @@ use crate::{
     fs_ops::rename_managed,
     store::{
         EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store,
-        StoreError, ensure_dir_owner_writable, remove_tree_force, seal_entry_root,
+        StoreError, TRASH_ENTRY_PREFIX, ensure_dir_owner_writable, remove_tree_force,
+        seal_entry_root,
     },
     store_lock::EvictLock,
 };
@@ -422,6 +424,18 @@ fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
         let entries_dir = store.entries_dir_of(kind);
         if real_dir_or_missing(&entries_dir)? {
             scan_entries_dir(&entries_dir, kind, &mut layout)?;
+        }
+    }
+    let trash_dir = store.trash_dir();
+    if real_dir_or_missing(&trash_dir)? {
+        for (name, path) in sorted_real_dirs(&trash_dir)? {
+            if name
+                .to_str()
+                .is_some_and(|s| s.starts_with(TRASH_ENTRY_PREFIX))
+                && let Some(staging) = staging_dir(path)?
+            {
+                layout.staging.push(staging);
+            }
         }
     }
     Ok(layout)
@@ -1214,6 +1228,68 @@ mod tests {
             let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(ro_fresh.path()), 0o555);
             assert_eq!(mode(rw_fresh.path()), 0o755);
+        }
+    }
+
+    #[test]
+    fn gc_sweeps_abandoned_trash_entries_after_grace_and_rejects_symlink_trash() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        let now = SystemTime::now();
+
+        // Park a displaced directory whose mtime is 30 days old; `rename(2)` refreshes ctime on
+        // Unix (and `park_for_deletion` refreshes mtime on non-Unix), so a concurrent `gc` run
+        // right after parking must leave it alone for the detached reaper.
+        let displaced = dir.path().join("old-node-modules");
+        fs::create_dir_all(displaced.join("pkg")).unwrap();
+        fs::write(displaced.join("pkg/index.js"), "1").unwrap();
+        set_mtime(&displaced, now - days(30));
+
+        let parked_name = store.park_for_deletion(&displaced).unwrap();
+        let parked_path = store.trash_dir().join(&parked_name);
+        assert!(parked_path.is_dir());
+
+        let u = usage(&store).unwrap();
+        assert_eq!(u.staging_dirs, 1);
+
+        let report_fresh = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: days(30),
+                now,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(report_fresh.stale_staging.is_empty());
+        assert!(parked_path.is_dir());
+
+        // After `STALE_STAGING_AGE` (1h), `gc` reaps the abandoned trash entry.
+        let report_stale = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: days(30),
+                now: now + Duration::from_secs(2 * 3600),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report_stale.stale_staging, vec![parked_path.clone()]);
+        assert!(!parked_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::remove_dir(store.trash_dir()).unwrap();
+            symlink(&outside, store.trash_dir()).unwrap();
+            let err = usage(&store).unwrap_err();
+            assert!(
+                matches!(err, MaintenanceError::UnsafeLayout { .. }),
+                "expected UnsafeLayout for symlinked v2/trash, got {err:?}"
+            );
         }
     }
 }

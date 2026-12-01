@@ -126,6 +126,7 @@ fn reasons(major: u32, key: &str, value: &str, source: Source, extra_argv: &[&st
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
     all_reasons(&opts).iter().map(ToString::to_string).collect()
 }

@@ -28,6 +28,10 @@ fn help_hides_fast_path_subcommand() {
         !stdout.contains("fast-path"),
         "help output should hide `fast-path`: {stdout}"
     );
+    assert!(
+        !stdout.contains("reap-trash"),
+        "help output should hide `reap-trash`: {stdout}"
+    );
 }
 
 #[test]
@@ -1806,6 +1810,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
 
     // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
@@ -2150,6 +2155,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
 
     for _round in 0..4 {
@@ -2528,6 +2534,7 @@ fn install_revalidates_tree_published_while_staging() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
 
     let generated = project.path().join("node_modules/builder-dep/generated.js");
@@ -2747,6 +2754,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
     let materializer = GcDuringMaterialize {
         inner: Materializer::new(),
@@ -2848,6 +2856,7 @@ fn dependency_free_install_needs_no_writable_store() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
 
     let set_mode = |mode| {
@@ -2969,6 +2978,7 @@ fn bench_typescript_fast_path() {
         fallback_on_root_scripts: false,
         debug: false,
         git: None,
+        defer_delete: false,
     };
     let materializer = Materializer::new();
     let mut noop_lib_ms = Vec::new();
@@ -2999,4 +3009,292 @@ fn bench_typescript_fast_path() {
         noop_lib_ms[noop_lib_ms.len() / 2],
         noop_lib_ms[noop_lib_ms.len() - 1]
     );
+}
+
+#[test]
+fn reap_trash_cli_removes_parked_dir_and_rejects_escape_paths() {
+    let dir = TempDir::new().unwrap();
+    let store_root = dir.path().join("store");
+    let store = Store::new(&store_root);
+
+    let displaced = dir.path().join("old-nm");
+    fs::create_dir_all(displaced.join("pkg")).unwrap();
+    fs::write(displaced.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+
+    let name = store.park_for_deletion(&displaced).unwrap();
+    let parked = store.trash_dir().join(&name);
+    assert!(parked.is_dir());
+
+    let out = Command::new(bin_path())
+        .args(["reap-trash", "--store-dir"])
+        .arg(&store_root)
+        .arg("--")
+        .arg(&name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "reap-trash failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!parked.exists());
+
+    // Escape attempt must fail non-zero and leave outside files intact.
+    let outside = dir.path().join("keep");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("sentinel"), "ok").unwrap();
+
+    let bad = Command::new(bin_path())
+        .args(["reap-trash", "--store-dir"])
+        .arg(&store_root)
+        .args(["--", "../keep"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(outside.join("sentinel").is_file());
+}
+
+#[test]
+fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+    let fake_node = fake_install.path().join("bin/node");
+    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
+    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
+
+    // Build 20 distinct packages (> DETACH_DELETE_MIN_ENTRIES = 16) in `_cacache`.
+    let count = 20usize;
+    let mut deps = serde_json::Map::new();
+    let mut lock_pkgs = serde_json::Map::new();
+    for i in 0..count {
+        let pkg_name = format!("dep-{i:02}");
+        let pkg_json = format!(r#"{{"name":"{pkg_name}","version":"1.0.0","license":"MIT"}}"#);
+        let (tgz, integrity) = build_tgz(&[
+            ("package.json", pkg_json.as_bytes(), 0o644),
+            (
+                "index.js",
+                format!("module.exports = {i};\n").as_bytes(),
+                0o644,
+            ),
+        ]);
+        let url = format!("https://registry.npmjs.org/{pkg_name}/-/{pkg_name}-1.0.0.tgz");
+        write_cacache_blob(cache_dir.path(), &integrity, &tgz);
+        deps.insert(pkg_name.clone(), serde_json::json!("1.0.0"));
+        lock_pkgs.insert(
+            format!("node_modules/{pkg_name}"),
+            serde_json::json!({
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": integrity.to_sri(),
+                "license": "MIT",
+            }),
+        );
+    }
+    lock_pkgs.insert(
+        String::new(),
+        serde_json::json!({
+            "name": "detached-delete-fixture",
+            "version": "1.0.0",
+            "dependencies": deps,
+        }),
+    );
+
+    fs::write(
+        project.path().join("package.json"),
+        serde_json::json!({
+            "name": "detached-delete-fixture",
+            "version": "1.0.0",
+            "dependencies": deps,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::json!({
+            "name": "detached-delete-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": lock_pkgs,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. First install populates `node_modules` and the store.
+    let out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "ci", "--", "--no-audit"],
+        false,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "done");
+    assert_eq!(json["added"], count);
+
+    // 2. Library call with `defer_delete: true` parks the displaced tree deterministically.
+    let store = Store::new(store_dir.path());
+    let opts = FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--no-audit".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_node.clone(),
+            npm_dir: fake_npm_dir.clone(),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        fallback_on_root_scripts: false,
+        debug: false,
+        git: None,
+        defer_delete: true,
+    };
+    let lib_res = run_fast_path(&opts, &Materializer::new()).unwrap();
+    assert_eq!(lib_res.status, FastPathStatus::Done);
+    let trash = lib_res
+        .deferred_trash
+        .expect("large displaced node_modules should be parked in v2/trash");
+    assert_eq!(trash.entries.len(), 1);
+    assert!(store.trash_dir().join(&trash.entries[0]).is_dir());
+    // Project directory has zero leftover `.npm-reflink-*` siblings immediately.
+    let siblings: Vec<_> = fs::read_dir(project.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".npm-reflink-"))
+        .collect();
+    assert!(siblings.is_empty(), "unexpected siblings: {siblings:?}");
+    // Clean up the parked entry from the library call.
+    store.remove_trash_entry(&trash.entries[0]).unwrap();
+    assert!(!store.trash_dir().join(&trash.entries[0]).exists());
+
+    // 3. CLI repeat `ci` (detached delete default) spawns `reap-trash`, leaving the project clean
+    //    immediately and draining `v2/trash` asynchronously.
+    let out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "ci", "--", "--no-audit"],
+        false,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "done");
+    let siblings: Vec<_> = fs::read_dir(project.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".npm-reflink-"))
+        .collect();
+    assert!(siblings.is_empty(), "unexpected siblings: {siblings:?}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.trash_dir().exists() && fs::read_dir(store.trash_dir()).unwrap().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "detached reap-trash did not drain v2/trash within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 4. `NPM_REFLINK_SYNC_DELETE=1` deletes synchronously without creating `v2/trash`.
+    fs::remove_dir(store.trash_dir()).unwrap();
+    let out = fast_path_cli_cmd(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "ci", "--", "--no-audit"],
+        false,
+    )
+    .env("NPM_REFLINK_SYNC_DELETE", "1")
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "done");
+    assert!(
+        !store.trash_dir().exists(),
+        "NPM_REFLINK_SYNC_DELETE=1 must not park displaced trees in v2/trash"
+    );
+    for i in 0..count {
+        assert!(
+            project
+                .path()
+                .join(format!("node_modules/dep-{i:02}/index.js"))
+                .is_file()
+        );
+    }
+
+    // 5. Relative `NPM_REFLINK_DIR` must resolve before changing the reaper's working directory so
+    //    `reap-trash` cleans up the parked tree instead of looking under `local-store/local-store`.
+    let rel_store_name = "local-store";
+    let rel_store_abs = project.path().join(rel_store_name);
+    let out = fast_path_cli_cmd(
+        project.path(),
+        std::path::Path::new(rel_store_name),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "ci", "--", "--no-audit"],
+        false,
+    )
+    .current_dir(project.path())
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "done");
+    let rel_trash = Store::new(&rel_store_abs).trash_dir();
+    assert!(
+        rel_trash.is_dir(),
+        "expected relative store trash dir `{}` to be created",
+        rel_trash.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::symlink_metadata(&rel_trash)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "v2/trash must be owner-only (0700)");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_dir(&rel_trash).unwrap().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "detached reap-trash with relative NPM_REFLINK_DIR did not drain v2/trash within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
