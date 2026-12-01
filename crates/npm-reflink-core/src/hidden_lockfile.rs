@@ -109,7 +109,7 @@ pub fn format_hidden_lockfile(
                 packages.insert(node.path.clone(), Value::Object(link_obj));
                 workspace_targets.insert(link_target.clone(), node.bins.clone());
             }
-            PlannedNodeKind::Package { .. } => {
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {
                 let entry = source_packages.get(&node.path).ok_or_else(|| {
                     HiddenLockfileError::MissingSourceEntry {
                         key: node.path.clone(),
@@ -264,6 +264,22 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
                     return false;
                 }
             }
+            // npm records a Git dependency with its `resolved` URL and the lockfile's
+            // `integrity`, if any.
+            PlannedNodeKind::Git {
+                resolved,
+                integrity,
+                ..
+            } => {
+                if entry.link
+                    || entry.version.as_deref() != node.version.as_deref()
+                    || entry.resolved.as_deref() != Some(resolved.as_str())
+                    || entry.integrity.as_deref() != integrity.as_deref()
+                    || entry.normalized_bins(Some(&node.name)) != node.bins
+                {
+                    return false;
+                }
+            }
             PlannedNodeKind::Link { link_target } => {
                 if !entry.link {
                     return false;
@@ -314,7 +330,7 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
             return false;
         };
         let expected = match &node.kind {
-            PlannedNodeKind::Package { .. } => ExpectedEntry::Dir,
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => ExpectedEntry::Dir,
             PlannedNodeKind::Link { link_target } => {
                 let parent = node.path.rsplit_once('/').map_or("", |(p, _)| p);
                 ExpectedEntry::Symlink(relative_posix_path(parent, link_target))
@@ -354,7 +370,10 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
     // Verify every package at depth >= 2 and every expected package's own `node_modules` dir does
     // not contain unrecorded nested packages.
     for node in &plan.nodes {
-        if matches!(node.kind, PlannedNodeKind::Package { .. }) {
+        if matches!(
+            node.kind,
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+        ) {
             let pkg_abs = cwd.join(&node.path);
             let nested_nm_rel = format!("{}/node_modules", node.path);
             if !expected_by_nm_dir.contains_key(&nested_nm_rel) {

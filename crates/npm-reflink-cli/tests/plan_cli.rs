@@ -281,10 +281,6 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
             "non_registry_resolved".to_owned(),
             "node_modules/my-git-pkg".to_owned(),
         ),
-        (
-            "missing_integrity".to_owned(),
-            "node_modules/my-git-pkg".to_owned(),
-        ),
     ];
     for c in 'a'..='g' {
         expected.push((
@@ -300,16 +296,14 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
             .unwrap();
     assert_eq!(
         human,
-        "Not eligible for the Fast-Path Install (11 reasons):\n\
+        "Not eligible for the Fast-Path Install (10 reasons):\n\
          \x20 - unsupported config `engine-strict=true`: `engine-strict` requires semver engine \
          enforcement against active Node/npm\n\
          \x20 - override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm \
          `EOVERRIDE`)\n\
          \x20 - non-registry resolved: incoming dependency spec \
-         `git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567` \
-         is not a registry spec: 1 lockfile entry: node_modules/my-git-pkg\n\
-         \x20 - missing integrity: not looked up for a non-registry entry: 1 lockfile entry: \
-         node_modules/my-git-pkg\n\
+         `git+https://github.com/example/my-git-pkg.git#semver:^1.0.0` is a Git semver range: 1 \
+         lockfile entry: node_modules/my-git-pkg\n\
          \x20 - missing integrity: no integrity memo, and no cached packument: 7 lockfile \
          entries: node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
          node_modules/no-meta-d, node_modules/no-meta-e, and 2 more\n"
@@ -338,9 +332,9 @@ fn fast_path_lists_every_reason_only_under_debug() {
     let debug: serde_json::Value =
         serde_json::from_slice(&run_isolated(&fast_path, "multi-blocker", true).stdout).unwrap();
     assert_eq!(debug["reason"], quiet["reason"]);
-    assert_eq!(debug["reasonCount"], 11);
+    assert_eq!(debug["reasonCount"], 10);
     let groups = debug["reasons"].as_array().unwrap();
-    assert_eq!(groups.len(), 5, "{debug}");
+    assert_eq!(groups.len(), 4, "{debug}");
     assert_eq!(groups[0], quiet["reason"]);
 }
 

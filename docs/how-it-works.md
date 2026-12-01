@@ -10,7 +10,7 @@ If the hook or the binary fails, the install falls back to plain npm.
 
 ## Fast-Path Install
 
-Before npm's Arborist loads, the hook asks the `npm-reflink` binary two things. Is `package-lock.json` (lockfile version 2 or 3) in sync with `package.json`? Is every package in it a registry package with a known SHA-512 integrity? An entry without an `integrity`, or with only a `sha1-` one, can still qualify; see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512).
+Before npm's Arborist loads, the hook asks the `npm-reflink` binary two things. Is `package-lock.json` (lockfile version 2 or 3) in sync with `package.json`? Is every package in it a registry package with a known SHA-512 integrity, or a Git dependency the Package Store has npm's prepared build of? An entry without an `integrity`, or with only a `sha1-` one, can still qualify; see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512). For Git dependencies, see [Git dependencies on the Fast-Path](#git-dependencies-on-the-fast-path).
 
 If both answers are yes and every package is already in the Package Store, the binary writes the whole `node_modules` tree, the `.bin` links, and npm's Hidden Lockfile (`node_modules/.package-lock.json`). It then swaps the new tree into place in one step. The hook runs the lifecycle scripts npm would run, using npm's own lifecycle code, and prints npm's usual summary line.
 
@@ -128,12 +128,12 @@ The hook talks to one long-running `npm-reflink worker` process over stdio for t
 For a Git dependency, npm does a lot of work on every install. It clones the repository, or downloads its tarball for a hosted repository. If the package has build scripts, it runs `npm install` with dev dependencies and then `prepare` in that copy. It packs the result with `npm-packlist` and extracts the packed tarball into `node_modules`. npm-reflink keeps that result, the way pnpm keeps a prepared Git dependency in its store:
 
 1. On the first install, npm clones, prepares, and extracts as usual. pacote also writes the packed tarball to `_cacache` under its SHA-512. After npm's extract finishes, the worker unpacks that tarball into a Store Entry and records the SHA-512 in the Git Memo (`<store>/v2/git`). npm doesn't wait for this.
-2. On a later install with the same key, the Extract Hook materializes that Store Entry and answers pacote's Git fetch with it. No `git` process runs, and no `npm install` or `prepare` runs in a clone.
+2. On a later install with the same key, the Fast-Path Install materializes that Store Entry (see [Git dependencies on the Fast-Path](#git-dependencies-on-the-fast-path)). When the install takes npm's normal path instead, the Extract Hook materializes it and answers pacote's Git fetch with it. Either way, no `git` process runs, and no `npm install` or `prepare` runs in a clone.
 
 For a hosted repository, npm downloads the host's tarball of the commit and clones only if that download fails. The two can hold different files: the tarball leaves out `export-ignore` paths and submodules. So the key records which source npm used, and the Extract Hook never serves one source's result for the other:
 
 - On a miss, the hook watches pacote's calls to `@npmcli/git` and records the result under `clone` if pacote cloned, or `tarball` if it didn't.
-- On a later install with a record, the hook first requests the tarball the way pacote does. If the download and unpack succeed, it serves only a `tarball` record. If they fail in a way pacote falls back from (an HTTP error on npm 10 and 11; an HTTP status of 400 or more, or a broken tarball, on npm 12), it serves only a `clone` record. On any other error, or with no record for that source, npm does its normal work.
+- On a later install with a record, the hook first requests the tarball the way pacote does. On the Fast-Path this request comes last, after every other check has passed and every other Store Entry is present. If the download and unpack succeed, it serves only a `tarball` record. If they fail in a way pacote falls back from (an HTTP error on npm 10 and 11; an HTTP status of 400 or more, or a broken tarball, on npm 12), it serves only a `clone` record. On any other error, or with no record for that source, npm does its normal work.
 
 So a hit for a hosted repository still makes that one tarball request, but runs no `git` and no `prepare`. A private repository whose tarball needs credentials npm doesn't send gets the HTTP error each time and keeps hitting its `clone` record.
 
@@ -152,7 +152,7 @@ The key holds everything that can change what npm's Git path produces on this ma
 | `ignore-scripts` | With it, npm doesn't run `prepare`, so the packed result differs. |
 | The configuration the inner `npm install` resolves, as a keyed digest | npm prepares a Git dependency by running `npm install` in the clone. What that install fetches and builds depends on its config: `registry`, scoped registries (`@scope:registry`), auth keys, `legacy-peer-deps`, `before`, and so on. |
 
-The hook doesn't parse any `npmrc` itself. It wraps `Config#load` of npm's own `@npmcli/config` to keep the `Config` npm loads, and builds the inner install's config from it with npm's own parser (`parse-field.js` and `env-replace.js`), the same in npm 10, 11, and 12. So `ini` decoding, `${VAR}` replacement, JSON-quoted keys and values, and keys that aren't config definitions all come out as npm resolves them. The key holds these layers, which the inner install reads:
+The hook doesn't parse any `npmrc` itself. On npm's normal path it wraps `Config#load` of npm's own `@npmcli/config` to keep the `Config` npm loads; on the Fast-Path it loads its own `Config` with that module, as npm does (see [Git dependencies on the Fast-Path](#git-dependencies-on-the-fast-path)). It builds the inner install's config from it with npm's own parser (`parse-field.js` and `env-replace.js`), the same in npm 10, 11, and 12. So `ini` decoding, `${VAR}` replacement, JSON-quoted keys and values, and keys that aren't config definitions all come out as npm resolves them. The key holds these layers, which the inner install reads:
 
 | Layer | What the inner install reads |
 | --- | --- |
@@ -188,7 +188,24 @@ What each form gets:
 - **Hosted shorthands** (`github:`, `gitlab:`, `bitbucket:`, and hosted URLs such as `git+ssh://git@github.com/…`). npm records them as `git+ssh://git@github.com/o/r.git#<sha>` and downloads the host's tarball for the commit instead of cloning. The cache skips the `prepare` and any clone. It still requests the tarball once, to learn which source npm would use.
 - **Not covered**: a Git dependency whose `resolved` isn't a full commit SHA, a SHA-256 commit on npm 10 (npm 10 treats it as unpinned), a dependency that pacote doesn't prepare because it is already being prepared further up the chain, and the clone npm makes to read `package.json` when it resolves a Git dependency without a lockfile entry (for example `npm install <git url>`). The extract that follows that clone is covered. Plain tarball URLs aren't Git dependencies, so the registry path handles them.
 
-npm 12 refuses Git dependencies unless `allow-git` allows them, and the Extract Hook applies the same check first. The Fast-Path Install still sends a project with Git dependencies to npm's normal path, so these installs go through the Extract Hook.
+npm 12 refuses Git dependencies unless `allow-git` allows them, and the Extract Hook applies the same check first.
+
+#### Git dependencies on the Fast-Path
+
+A project whose lockfile has Git entries takes the Fast-Path Install once the Git Memo has a record for each of them. The binary treats an entry as a Git dependency when its `resolved` is a Git URL pinned to a full commit, and checks what npm would check:
+
+- every edge to it is a Git spec (a Git URL or a hosted shorthand) for the repository in `resolved`, naming no other commit and no `semver:` range. As in npm's `dep-valid.js`, a hosted repository matches in any spelling of the same host, owner, and project (`github:o/r`, `o/r`, `git+ssh://git@github.com/o/r.git`, `git+https://github.com/o/r`). Any other repository matches only the same URL. A spelling npm-reflink doesn't read exactly the way `hosted-git-info` does goes to npm, and so does a hosted path with a `.` or `..` segment. So does an edge that a merge pointed at another repository while `resolved` still names the old one;
+- `allow-git` lets npm fetch it: npm 11 defaults to `all`, npm 12 to `none`, and `root` allows only dependencies of the project or a workspace;
+- `replace-registry-host` can't rewrite its URL (`npmjs`, the default, or `never`);
+- on npm 10, the commit is a SHA-1.
+
+The Git Memo key depends on npm's resolved config, which only npm can work out. So the binary checks everything else first, without reading the Git Memo records or contacting anything: the lockfile, the config, the Script Policy, whether `node_modules` is already up to date, and whether every registry package's Store Entry is present. Only then does the hook load npm's config. It does this with npm's own `@npmcli/config`, the way npm builds it (same definitions, argv, and environment), into a copy of the environment, then builds each key exactly as the Extract Hook would and asks the binary again. A project without Git entries never gets that far, so it pays nothing for this.
+
+For a hosted repository with a record, the hook then requests the host's tarball once, as described above, to learn which source's record applies, and asks the binary a third time. This request runs only when every other check has passed and every Store Entry the install needs is present, including those of the non-hosted Git dependencies. The Extract Hook reuses its answer if the install falls back after all.
+
+The tree, the `.bin` links, `package-lock.json`, and the Hidden Lockfile come out as npm writes them, with the lockfile's `resolved` URL. npm records an `integrity` for a hosted repository (the digest of the tarball it packed) and keeps it, though pacote never checks it. pacote prints `npm warn skipping integrity check for git dependency <url>` for each one, and the hook prints the same warning through npm's log. Install scripts follow the Script Policy and the [built dependencies](#built-dependencies) cache as for any other package. `npm_package_resolved` is the Git URL, and `npm_package_integrity` is the lockfile's value, or `null` without one, as npm passes them. npm 11 and 12 list a Git dependency's `prepare` among its unreviewed install scripts, though only pacote runs it, in the clone; so does the Fast-Path.
+
+A missing record, a missing Store Entry, a key the hook can't build, or a host whose answer doesn't match a record sends the install to npm's normal path before `node_modules` changes. `NPM_REFLINK_GIT_CACHE=0` does the same.
 
 ## Package Store
 

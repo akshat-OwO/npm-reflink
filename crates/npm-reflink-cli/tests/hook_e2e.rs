@@ -3854,7 +3854,7 @@ fn hook_debug_fallback_lists_every_reason() {
     );
     // The hint names this npm and Node, so it works without npm on `PATH`.
     let (node_exec, npm_dir) = detect_active_npm_runtime().unwrap();
-    let hint_start = "[npm-reflink] hook fallback: 11 reasons in all (`";
+    let hint_start = "[npm-reflink] hook fallback: 10 reasons in all (`";
     let hint = stderr
         .split_once(hint_start)
         .and_then(|(_, rest)| rest.split_once("` lists every lockfile path):"))
@@ -3888,12 +3888,12 @@ fn hook_debug_fallback_lists_every_reason() {
     );
     assert_eq!(
         stderr.matches("[npm-reflink] hook fallback:   - ").count(),
-        5,
+        4,
         "{stderr}"
     );
 
     // The printed command works as given, through a shell and without npm on `PATH`: it lists the
-    // same 11 reasons. Quoted runtime paths with spaces stay one argument each.
+    // same 10 reasons. Quoted runtime paths with spaces stay one argument each.
     let args = hint.strip_prefix("npm-reflink ").unwrap();
     let plan = Command::new("/bin/sh")
         .arg("-c")
@@ -3924,5 +3924,5 @@ fn hook_debug_fallback_lists_every_reason() {
     );
     let json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(json["status"], "ineligible", "{json}");
-    assert_eq!(json["reasons"].as_array().map(Vec::len), Some(11), "{json}");
+    assert_eq!(json["reasons"].as_array().map(Vec::len), Some(10), "{json}");
 }

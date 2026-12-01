@@ -1042,12 +1042,30 @@ pub enum PlannedNodeKind {
         /// Workspace directory path relative to the project root (POSIX path).
         link_target: String,
     },
+    /// A Git dependency pinned to a full commit. The lockfile records no integrity for it: the
+    /// Store Entry holding what npm prepared is found through the Git Memo, whose key the hook
+    /// builds from npm's resolved config (see [`crate::git_cache`]). The Fast-Path turns every Git
+    /// node into a [`PlannedNodeKind::Package`] before it reads a Store Entry, or falls back.
+    Git {
+        /// The lockfile's `resolved` URL (`git+ssh://git@github.com/o/r.git#<sha>`).
+        resolved: String,
+        /// The lockfile's `integrity`. npm records one for a hosted repository (the digest of
+        /// the tarball it packed), keeps it in the Hidden Lockfile and `npm_package_integrity`,
+        /// and pacote skips checking it with a warning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrity: Option<String>,
+        /// Whether a dependency edge of the project root or a workspace reaches this entry, which
+        /// is when npm's `allow-git=root` lets pacote fetch it (`reify.js` `_isRoot`).
+        root_dependency: bool,
+    },
 }
 
-/// A Store Entry integrity found locally for a lockfile entry without a SHA-512.
+/// A Store Entry integrity that isn't the lockfile's: found locally for a lockfile entry without
+/// a SHA-512, or through the Git Memo for a Git dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedIntegrity {
-    /// The lockfile's own `integrity`: `None` when it has none, otherwise its `sha1-` value.
+    /// The lockfile's own `integrity`: `None` when it has none, otherwise its `sha1-` value, or
+    /// whatever digest npm recorded for a Git dependency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile: Option<String>,
     /// The tarball's `sha1-` digest when known. npm stores a tarball it verified by SHA-1 only
@@ -2331,6 +2349,68 @@ fn evaluate_inner<S: ReasonSink>(
         let folder_name = name_from_folder(loc_str).unwrap_or_default();
         let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
 
+        // A Git dependency: planned as a `Git` node, whose Store Entry the Fast-Path finds through
+        // the Git Memo once the hook has supplied its key.
+        if let Some(resolved) = entry.resolved.as_deref().filter(|r| is_git_resolved(r)) {
+            let root_dependency = graph.edges_in.get(loc_str).is_some_and(|from| {
+                from.iter()
+                    .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+            });
+            let checked = validate_git_entry(
+                loc_str,
+                resolved,
+                root_dependency,
+                &effective,
+                graph.incoming_specs.get(loc_str),
+            );
+            if let Err(reason) = &checked {
+                sink.report(reason.clone())?;
+            }
+            if blocked || checked.is_err() {
+                if entry.has_install_script {
+                    sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                        path: loc_str.to_owned(),
+                        name: folder_name,
+                        version: entry.version.as_deref().map(str::to_owned),
+                        resolved: Some(resolved.to_owned()),
+                        in_bundle: entry.in_bundle,
+                    });
+                }
+                continue;
+            }
+            let optional_set = if entry.optional {
+                compute_optional_set(loc_str, &graph, &inert, &workspace_paths)
+                    .into_iter()
+                    .filter(|p| {
+                        packages
+                            .get(*p)
+                            .is_some_and(|e| !should_omit(e, &effective.omit))
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            nodes.push(PlannedNode {
+                path: loc_str.to_owned(),
+                bins: entry.normalized_bins(Some(&folder_name)),
+                name: folder_name,
+                version: entry.version.as_deref().map(str::to_owned),
+                kind: PlannedNodeKind::Git {
+                    resolved: resolved.to_owned(),
+                    integrity: entry.integrity.as_deref().map(str::to_owned),
+                    root_dependency,
+                },
+                mutable: entry.has_install_script,
+                optional: entry.optional,
+                dev: entry.dev,
+                peer: entry.peer,
+                dev_optional: entry.dev_optional,
+                optional_set,
+            });
+            continue;
+        }
+
         // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
         // Without `resolved`, npm extracts `<name>@<version>` from the registry for the package's
         // scope (`workspaces/arborist/lib/arborist/reify.js` `#extractOrLink`) and leaves the
@@ -2860,6 +2940,7 @@ struct EffectiveConfig {
     script_shell: Option<String>,
     npm_umask: Umask,
     allow_remote: Option<AllowSourceMode>,
+    allow_git: Option<AllowSourceMode>,
     registry: String,
     scoped_registries: BTreeMap<String, String>,
     replace_registry_host: String,
@@ -3121,26 +3202,26 @@ fn flatten_config_in<S: ReasonSink>(
             (false, false)
         };
 
-    // `allow-git`, `allow-directory`, and `allow-file` only govern non-registry dependencies
-    // (`git`, local directories, and local tarballs — see `build-ideal-tree.js` `#checkAllow`).
-    // Fast-Path rejects non-registry dependencies and only symlinks in-sync workspace links (which
-    // bypass `#checkAllow` and `pacote.extract`), so any valid value cannot alter an eligible
-    // install. `allow-remote` also exempts registry tarballs only when `#isRegistryResolvedTarball`
-    // holds (`reify.js#L971-L987`), so retain its resolved value for per-package validation below.
-    // Resolve every key across all layers so invalid values still fall back to npm.
+    // `allow-directory` and `allow-file` only govern local directories and tarballs (see
+    // `build-ideal-tree.js` `#checkAllow`). Fast-Path rejects those and only symlinks in-sync
+    // workspace links (which bypass `#checkAllow` and `pacote.extract`), so any valid value cannot
+    // alter an eligible install. `allow-git` decides whether pacote may fetch a Git dependency
+    // (`pacote/lib/fetcher.js` `canUse`), so retain it for the Git entries below, as `allow-remote`
+    // is retained for registry tarballs, which it exempts only when `#isRegistryResolvedTarball`
+    // holds (`reify.js#L971-L987`). Resolve every key across all layers so invalid values still
+    // fall back to npm.
     for (key, getter) in [
         (
-            "allow-git",
-            (|l: &ConfigLayer| l.allow_git.as_ref())
+            "allow-directory",
+            (|l: &ConfigLayer| l.allow_directory.as_ref())
                 as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
         ),
-        ("allow-directory", |l: &ConfigLayer| {
-            l.allow_directory.as_ref()
-        }),
         ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
     ] {
         let _ = resolve_optional_value_in(sink, &layers, key, getter)?;
     }
+    let allow_git =
+        resolve_optional_value_in(sink, &layers, "allow-git", |l| l.allow_git.as_ref())?;
     let allow_remote =
         resolve_optional_value_in(sink, &layers, "allow-remote", |l| l.allow_remote.as_ref())?;
 
@@ -3268,6 +3349,7 @@ fn flatten_config_in<S: ReasonSink>(
         script_shell,
         npm_umask,
         allow_remote,
+        allow_git,
         registry,
         scoped_registries,
         replace_registry_host,
@@ -4961,6 +5043,277 @@ fn validate_registry_resolved(
     Ok(())
 }
 
+/// Whether a lockfile `resolved` names a Git repository: npm records every Git dependency as
+/// `git+<protocol>://…` or `git://…` (hosted shortcuts become `git+ssh://git@github.com/…`).
+fn is_git_resolved(resolved: &str) -> bool {
+    resolved.starts_with("git+") || resolved.starts_with("git://")
+}
+
+/// Validates a Git lockfile entry the Fast-Path can install from the Git Memo.
+///
+/// - `resolved` is pinned to one full commit (`git_cache::normalize_git_resolved`). npm 10's
+///   pacote takes only a 40-character SHA as pinned, so a SHA-256 commit falls back there.
+/// - The entry has no `integrity`. npm never writes one for a Git dependency, and pacote drops one
+///   it finds with a warning (`git.js`), which only npm prints.
+/// - npm 11 and 12 let pacote fetch it under `allow-git` (`fetcher.js` `canUse`): `all`, or `root`
+///   for an entry a root or workspace edge reaches. npm 12 defaults to `none`, npm 11 to `all`.
+///   npm 10 has no `allow-git`.
+/// - `replace-registry-host` can't rewrite `resolved` into a registry URL
+///   (`reify.js` `#registryResolved`): only its default (`npmjs`, `registry.npmjs.org`) and `never`
+///   are accepted.
+/// - Every incoming spec is a Git spec naming the repository of `resolved`, as `dep-valid.js`
+///   requires (see [`same_git_repository`]), and one that names a full commit names exactly this
+///   one. A `#semver:` range needs the package's version checked, which only npm does. A named
+///   ref (`#main`) is trusted to match the in-sync lockfile, as the versions of registry edges
+///   are: npm 11.21+ only compares it with the requestor's lockfile spec, which the manifest
+///   check already holds equal.
+fn validate_git_entry(
+    loc: &str,
+    resolved: &str,
+    root_dependency: bool,
+    effective: &EffectiveConfig,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    let reject = |detail: String| IneligibleReason::NonRegistryResolved {
+        path: loc.to_owned(),
+        resolved: Some(resolved.to_owned()),
+        detail,
+    };
+    let normalized = crate::git_cache::normalize_git_resolved(resolved)
+        .map_err(|err| reject(format!("Git dependency: {err}")))?;
+    let commit = normalized
+        .rsplit_once('#')
+        .map_or("", |(_, fragment)| fragment)
+        .split("::")
+        .find(|part| !part.starts_with("path:"))
+        .unwrap_or_default();
+    if effective.npm_major.is_none_or(|major| major < 11) && commit.len() != 40 {
+        return Err(reject(
+            "Git dependency pinned to a SHA-256 commit, which npm 10 treats as unpinned".to_owned(),
+        ));
+    }
+    if let Some(major) = effective.npm_major.filter(|major| *major >= 11) {
+        let mode = effective.allow_git.unwrap_or(if major >= 12 {
+            AllowSourceMode::None
+        } else {
+            AllowSourceMode::All
+        });
+        if mode == AllowSourceMode::None || (mode == AllowSourceMode::Root && !root_dependency) {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-git".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses to fetch the Git dependency `{loc}`"),
+                path: Some(loc.to_owned()),
+            });
+        }
+    }
+    if !matches!(
+        normalized_replace_registry_host(&effective.replace_registry_host),
+        "registry.npmjs.org" | "never"
+    ) {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "replace-registry-host".to_owned(),
+            value: effective.replace_registry_host.clone(),
+            detail: format!("may rewrite the Git dependency `{loc}` into a registry URL"),
+            path: Some(loc.to_owned()),
+        });
+    }
+    for &spec in incoming_specs.into_iter().flatten() {
+        check_git_edge(spec, resolved, commit)
+            .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
+    }
+    Ok(())
+}
+
+/// Checks one incoming Git edge against the node's `resolved` URL pinned to `commit`, the way
+/// `dep-valid.js` would accept it: the same repository ([`same_git_repository`]), and, for a spec
+/// naming a full commit, that commit as written (`hosted.ssh()` keeps its case, so an upper-case
+/// commit is another one to npm). Errs with why npm might decide otherwise.
+fn check_git_edge(spec: &str, resolved: &str, commit: &str) -> Result<(), &'static str> {
+    let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
+    if committish.starts_with("semver:") {
+        return Err("is a Git semver range");
+    }
+    if !same_git_repository(spec, resolved) {
+        return Err("may name another repository");
+    }
+    let names_commit =
+        matches!(committish.len(), 40 | 64) && committish.bytes().all(|b| b.is_ascii_hexdigit());
+    if names_commit && committish != commit {
+        return Err("names another commit");
+    }
+    Ok(())
+}
+
+/// Hosts `hosted-git-info` knows (`hosts.js`), by domain. A URL on one of them is hosted or not
+/// depending on its protocol and path; only the forms [`git_repository`] reads exactly count.
+const GIT_HOSTS: [&str; 5] = [
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "gist.github.com",
+    "git.sr.ht",
+];
+
+/// The repository a Git spec or `resolved` URL names, as far as `dep-valid.js` compares it.
+#[derive(Debug, PartialEq, Eq)]
+enum GitRepository<'a> {
+    /// A hosted repository: `dep-valid.js` compares `hosted.ssh()`, which keeps only the host,
+    /// the user and the project (without `.git`).
+    Hosted {
+        host: &'static str,
+        user: String,
+        project: String,
+    },
+    /// A repository on any other host. `dep-valid.js` compares `npa`'s `fetchSpec`, a function of
+    /// the spec before `#`, so equal text means an equal `fetchSpec`.
+    Url(&'a str),
+    /// A form this module doesn't read exactly the way `hosted-git-info` and `npm-package-arg` do.
+    Unknown,
+}
+
+/// Whether npm takes the Git edge `spec` as satisfied by a node resolved to `resolved`, as far as
+/// the repository goes (`dep-valid.js`, Git case). Both must be read exactly: a hosted repository
+/// matches the same host, user and project in any of its spellings (`github:o/r`, `o/r`,
+/// `git+ssh://git@github.com/o/r.git`, `git+https://github.com/o/r`), and any other repository
+/// matches only the same URL. Anything else counts as another repository, so npm decides.
+fn same_git_repository(spec: &str, resolved: &str) -> bool {
+    match (git_repository(spec), git_repository(resolved)) {
+        (GitRepository::Unknown, _) | (_, GitRepository::Unknown) => false,
+        (a, b) => a == b,
+    }
+}
+
+/// Reads a Git spec or `resolved` URL the way `npm-package-arg` (`resolve`, `fromURL`) and
+/// `hosted-git-info` (`from-url.js`, `parse-url.js`, `hosts.js`) do, for the forms npm writes and
+/// users commonly type. Hosted user and project names must be plain ASCII (letters, digits, `.`,
+/// `_`, `-`), which `decodeURIComponent` and the WHATWG URL parser leave alone. Everything else
+/// is [`GitRepository::Unknown`].
+fn git_repository(spec: &str) -> GitRepository<'_> {
+    let base = spec.split_once('#').map_or(spec, |(base, _)| base);
+    if base.is_empty()
+        || base
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"\\?%".contains(&b))
+    {
+        return GitRepository::Unknown;
+    }
+    for (shortcut, host) in [
+        ("github:", "github.com"),
+        ("gitlab:", "gitlab.com"),
+        ("bitbucket:", "bitbucket.org"),
+    ] {
+        if let Some(path) = base.strip_prefix(shortcut) {
+            return hosted_repository(host, path);
+        }
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        // `owner/repo` is a GitHub shortcut (`isGitHubShorthand`): one `/`, no `:` or `@`, and no
+        // leading `.` (`npm-package-arg` reads `.`, `/`, `~/` as paths and `@` as a scope).
+        if !base.contains([':', '@']) && !base.starts_with('.') && base.matches('/').count() == 1 {
+            return hosted_repository("github.com", base);
+        }
+        return GitRepository::Unknown;
+    };
+    if !matches!(
+        scheme,
+        "git+ssh" | "git+https" | "git+http" | "git+file" | "git+rsync" | "git+ftp" | "git"
+    ) {
+        return GitRepository::Unknown;
+    }
+    // WHATWG and `parse-url.js` both split the user info at the last `@` of the authority. With
+    // at most one `@`, the scp-style `git@host:path` correction (`correctUrl`) finds the same host.
+    if base.matches('@').count() > 1 {
+        return GitRepository::Unknown;
+    }
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    let lower = host.to_ascii_lowercase();
+    if !GIT_HOSTS.contains(&lower.strip_prefix("www.").unwrap_or(&lower)) {
+        return GitRepository::Url(base);
+    }
+    // A known host is hosted only under its protocols (`git+http` never is, `git` only on GitHub)
+    // and in lower case (these schemes keep the host's case).
+    let host = match (host, scheme) {
+        ("github.com" | "www.github.com", "git+ssh" | "git+https" | "git") => "github.com",
+        ("gitlab.com" | "www.gitlab.com", "git+ssh" | "git+https") => "gitlab.com",
+        ("bitbucket.org" | "www.bitbucket.org", "git+ssh" | "git+https") => "bitbucket.org",
+        _ => return GitRepository::Unknown,
+    };
+    match port {
+        "" => path
+            .strip_prefix('/')
+            .map_or(GitRepository::Unknown, |path| hosted_repository(host, path)),
+        // The scp form `git+ssh://git@github.com:owner/repo`: `new URL` rejects the port, and
+        // `correctUrl` turns that `:` into `/`. An all-digit "port" parses as a real one instead.
+        owner if scheme == "git+ssh" && !userinfo.is_empty() => {
+            if owner.bytes().all(|b| b.is_ascii_digit()) {
+                return GitRepository::Unknown;
+            }
+            hosted_repository(host, &format!("{owner}{path}"))
+        }
+        _ => GitRepository::Unknown,
+    }
+}
+
+/// A hosted repository from its path (`owner/repo[.git]`, without a leading `/`), split the way
+/// `hosts.js` `extract` and the shortcut branch of `from-url.js` agree on: GitHub and Bitbucket
+/// take exactly two segments, GitLab takes subgroups (`group/sub/repo`) but no `/-/` route.
+/// A `.` or `..` segment is not plain: the URL parser resolves it in a full Git URL but a
+/// shortcut keeps it, so npm can read the same path as two repositories.
+fn hosted_repository(host: &'static str, path: &str) -> GitRepository<'static> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |s: &&str| {
+        !matches!(*s, "" | "-" | "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let shape_ok = match host {
+        "gitlab.com" => segments.len() >= 2 && !path.contains("archive.tar.gz"),
+        _ => segments.len() == 2,
+    };
+    let Some((last, owner)) = segments.split_last() else {
+        return GitRepository::Unknown;
+    };
+    let project = last.strip_suffix(".git").unwrap_or(last);
+    if !shape_ok || !segments.iter().all(plain) || !plain(&project) {
+        return GitRepository::Unknown;
+    }
+    GitRepository::Hosted {
+        host,
+        user: owner.join("/"),
+        project: project.to_owned(),
+    }
+}
+
+/// The committish of a Git dependency spec (`""` without one), or `None` for a spec that isn't
+/// a Git URL or a hosted shortcut (`owner/repo`; `npm-package-arg` reads a spec that starts with
+/// `.`, `/`, `\` or `~` as a path). An `https://` URL can be a hosted Git URL too, but telling it
+/// from a tarball URL takes `hosted-git-info`, so it counts as not a Git spec.
+fn git_spec_committish(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    let lower = spec.to_ascii_lowercase();
+    let is_git = lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || (!spec.starts_with(['@', '.', '/', '\\', '~'])
+            && !lower.contains(':')
+            && spec
+                .split('#')
+                .next()
+                .is_some_and(|repo| repo.contains('/')));
+    if !is_git {
+        return None;
+    }
+    Some(
+        spec.split_once('#')
+            .map_or("", |(_, committish)| committish),
+    )
+}
+
 /// Rejects non-registry dependency specifiers (git, file, remote URL) on incoming edges.
 fn check_incoming_registry_specs(
     loc: &str,
@@ -5547,6 +5900,32 @@ pub(crate) fn node_modules_depth(loc: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tests/fixtures/git-edges.json` records, for each Git edge, what arborist's `dep-valid.js`
+    /// decides (checked against npm 10.9.9, 11.21.3 and 12.2.3). The Fast-Path may only take an
+    /// edge npm takes, and must take the equivalent hosted spellings.
+    #[test]
+    fn git_edges_match_the_repository_as_npm_does() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/git-edges.json")).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() > 30);
+        for case in cases {
+            let spec = case["spec"].as_str().unwrap();
+            let resolved = case["resolved"].as_str().unwrap();
+            let npm = case["npm"].as_bool().unwrap();
+            let fast_path = case["fastPath"].as_bool().unwrap();
+            assert!(!fast_path || npm, "fixture: {case}");
+            let commit = resolved.rsplit_once('#').unwrap().1;
+            assert_eq!(
+                check_git_edge(spec, resolved, commit).is_ok(),
+                fast_path,
+                "{spec} -> {resolved}: {:?} vs {:?}",
+                git_repository(spec),
+                git_repository(resolved)
+            );
+        }
+    }
 
     fn test_platform() -> Platform {
         Platform::new("darwin", "arm64", None::<String>)
