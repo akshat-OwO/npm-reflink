@@ -86,7 +86,7 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
             continue;
         }
         match node.kind {
-            PlannedNodeKind::Package { .. } => dep_nodes.push(node),
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => dep_nodes.push(node),
             PlannedNodeKind::Link { .. } => link_nodes.push(node),
         }
     }
@@ -109,7 +109,7 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
         let bin_dir_rel = format!("{nm_dir}/.bin");
         let workspace_target = match &node.kind {
             PlannedNodeKind::Link { link_target } => Some(link_target.clone()),
-            PlannedNodeKind::Package { .. } => None,
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => None,
         };
 
         for (bin_name, target_rel) in &node.bins {

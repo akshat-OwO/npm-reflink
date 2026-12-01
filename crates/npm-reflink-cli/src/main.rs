@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -14,8 +15,8 @@ use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
-        FastPathOptions, PublishedTree, all_reasons, is_debug_enabled_in, rollback_publication,
-        run_fast_path,
+        FastPathOptions, GitKeys, PublishedTree, all_reasons, is_debug_enabled_in,
+        rollback_publication, run_fast_path,
     },
 };
 use npm_reflink_fs::Materializer;
@@ -169,6 +170,11 @@ struct FastPathArgs {
     /// root, dependency, or workspace lifecycle script would run.
     #[arg(long)]
     fallback_on_root_scripts: bool,
+
+    /// Read the Git Memo keys of the lockfile's Git dependencies from `stdin` as JSON (passed by
+    /// `hook.cjs` after a run answered `git`; see `GitKeys`).
+    #[arg(long)]
+    git_keys_stdin: bool,
 
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -345,6 +351,7 @@ fn run_plan_all_reasons(
         store_dir: None,
         cacache_dir: None,
         fallback_on_root_scripts: false,
+        git: None,
         debug: false,
     };
     let reasons = all_reasons(&opts);
@@ -385,6 +392,22 @@ fn run_plan_all_reasons(
 }
 
 fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
+    let git = if args.git_keys_stdin {
+        let mut raw = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut raw) {
+            eprintln!("npm-reflink fast-path: cannot read Git keys: {err}");
+            return ExitCode::FAILURE;
+        }
+        match serde_json::from_str::<GitKeys>(&raw) {
+            Ok(keys) => Some(keys),
+            Err(err) => {
+                eprintln!("npm-reflink fast-path: invalid Git keys: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
     let opts = FastPathOptions {
@@ -400,6 +423,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         cacache_dir: None,
         fallback_on_root_scripts: args.fallback_on_root_scripts,
         debug,
+        git,
     };
 
     let materializer = Materializer::new();

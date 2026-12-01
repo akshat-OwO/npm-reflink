@@ -125,6 +125,7 @@ fn reasons(major: u32, key: &str, value: &str, source: Source, extra_argv: &[&st
         cacache_dir: None,
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
     all_reasons(&opts).iter().map(ToString::to_string).collect()
 }

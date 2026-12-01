@@ -1804,6 +1804,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
 
     // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
@@ -2146,6 +2147,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
 
     for _round in 0..4 {
@@ -2522,6 +2524,7 @@ fn install_revalidates_tree_published_while_staging() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
 
     let generated = project.path().join("node_modules/builder-dep/generated.js");
@@ -2736,6 +2739,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
     let materializer = GcDuringMaterialize {
         inner: Materializer::new(),
@@ -2836,6 +2840,7 @@ fn dependency_free_install_needs_no_writable_store() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
 
     let set_mode = |mode| {
@@ -2956,6 +2961,7 @@ fn bench_typescript_fast_path() {
         cacache_dir: Some(cache_dir.path().join("_cacache")),
         fallback_on_root_scripts: false,
         debug: false,
+        git: None,
     };
     let materializer = Materializer::new();
     let mut noop_lib_ms = Vec::new();

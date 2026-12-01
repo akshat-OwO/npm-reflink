@@ -26,7 +26,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -94,7 +94,7 @@ pub enum GitKeyError {
 /// For a hosted repository pinned to a full commit, pacote downloads the host's archive of that
 /// commit and clones only when the download fails. The archive leaves out `export-ignore` paths
 /// and submodules, so the two sources can prepare different packages from one `resolved` URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GitSource {
     /// The host's archive of the commit (`codeload.github.com/…/tar.gz/<sha>` and the like).

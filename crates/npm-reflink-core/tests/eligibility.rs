@@ -446,7 +446,7 @@ fn golden_workspace_monorepo_is_eligible_with_links_bins_nested_and_platform_fil
 }
 
 #[test]
-fn golden_out_of_sync_git_dep_and_v1_lockfile_are_ineligible() {
+fn golden_out_of_sync_and_v1_lockfile_are_ineligible() {
     let platform = Platform::new("darwin", "arm64", None::<String>);
 
     let out_of_sync = evaluate_dir(
@@ -460,19 +460,6 @@ fn golden_out_of_sync_git_dep_and_v1_lockfile_are_ineligible() {
     assert!(matches!(
         out_of_sync,
         Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
-    ));
-
-    let git_dep = evaluate_dir(
-        &fixtures_dir().join("git-dep"),
-        &["ci".to_owned()],
-        platform.clone(),
-        &empty_env(),
-        None,
-        Some(&no_npm_runtime()),
-    );
-    assert!(matches!(
-        git_dep,
-        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
     ));
 
     let v1 = evaluate_dir(
@@ -492,8 +479,7 @@ fn golden_out_of_sync_git_dep_and_v1_lockfile_are_ineligible() {
 /// Every reason the `multi-blocker` fixture has, in the order `--all-reasons` reports them: config
 /// first, then root `overrides`, then lockfile entries in path order.
 fn multi_blocker_reasons() -> Vec<IneligibleReason> {
-    let git =
-        "git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567";
+    let git = "git+https://github.com/example/my-git-pkg.git#semver:^1.0.0";
     let mut expected = vec![
         IneligibleReason::UnsupportedConfigOption {
             key: "engine-strict".to_owned(),
@@ -513,11 +499,7 @@ fn multi_blocker_reasons() -> Vec<IneligibleReason> {
                 "git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567"
                     .to_owned(),
             ),
-            detail: format!("incoming dependency spec `{git}` is not a registry spec"),
-        },
-        IneligibleReason::MissingIntegrity {
-            path: "node_modules/my-git-pkg".to_owned(),
-            detail: "not looked up for a non-registry entry".to_owned(),
+            detail: format!("incoming dependency spec `{git}` is a Git semver range"),
         },
     ];
     // Registry entries without `resolved` or `integrity` need a SHA-512 from a local source, and
@@ -636,11 +618,8 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
              `EOVERRIDE`)"
                 .to_owned(),
             "non-registry resolved: incoming dependency spec \
-             `git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567` \
-             is not a registry spec: 1 lockfile entry: node_modules/my-git-pkg"
-                .to_owned(),
-            "missing integrity: not looked up for a non-registry entry: 1 lockfile entry: \
-             node_modules/my-git-pkg"
+             `git+https://github.com/example/my-git-pkg.git#semver:^1.0.0` is a Git semver range: \
+             1 lockfile entry: node_modules/my-git-pkg"
                 .to_owned(),
             "missing integrity: no integrity memo, and npm's cache directory is unknown: 7 \
              lockfile entries: node_modules/no-meta-a, node_modules/no-meta-b, \
@@ -1123,17 +1102,19 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         );
     }
 
-    // Lockfiles with non-registry dependencies still fall back even with `allow-git = all`.
+    // A Git lockfile entry `allow-git = all` lets npm fetch is planned as a Git node.
     let cfg_allow_git_all = NpmConfig::from_sources(
         None,
         None,
         Some("allow-git = all\nallow-remote = all\nallow-directory = all\nallow-file = all"),
         &empty_env(),
         platform.clone(),
-    );
+    )
+    .with_npm_major(Some(12));
     assert!(matches!(
         Eligibility::evaluate("ci", &[], &cfg_allow_git_all, &git_lock, &git_manifests),
-        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+        Eligibility::Eligible(ref plan)
+            if plan.nodes.iter().any(|n| matches!(n.kind, PlannedNodeKind::Git { .. }))
     ));
 
     // Under a restrictive `allow-remote` (`none` or `root`), npm only exempts a tarball when the
@@ -3171,4 +3152,323 @@ fn real_npm_parity_allow_remote_with_replace_registry_host_never() {
             );
         }
     }
+}
+
+const GIT_RESOLVED: &str =
+    "git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567";
+const GIT_SPEC: &str =
+    "git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567";
+
+/// Writes a project whose root depends on `my-git-pkg` through `spec` (a lockfile entry resolved
+/// to `resolved`), or, with `transitive`, on a registry package `via` that does.
+#[cfg(test)]
+fn write_git_project(dir: &std::path::Path, spec: &str, resolved: &str, transitive: bool) {
+    let root_deps = if transitive {
+        serde_json::json!({ "via": "^1.0.0" })
+    } else {
+        serde_json::json!({ "my-git-pkg": spec })
+    };
+    let mut packages = serde_json::json!({
+        "": { "name": "app", "version": "1.0.0", "dependencies": root_deps },
+        "node_modules/my-git-pkg": { "version": "1.0.0", "resolved": resolved, "license": "MIT" },
+    });
+    if transitive {
+        packages["node_modules/via"] = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/via/-/via-1.0.0.tgz",
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+            "dependencies": { "my-git-pkg": spec },
+        });
+    }
+    fs::write(
+        dir.join("package.json"),
+        serde_json::json!({ "name": "app", "version": "1.0.0", "dependencies": root_deps })
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn evaluate_git_project(
+    dir: &std::path::Path,
+    npm_version: &str,
+    env: &[(&str, &str)],
+) -> Eligibility {
+    let (_install, runtime) = npm_runtime_with_version(npm_version);
+    let env: BTreeMap<String, String> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    evaluate_dir(
+        dir,
+        &["ci".to_owned()],
+        Platform::new("darwin", "arm64", None::<String>),
+        &env,
+        None,
+        Some(&runtime),
+    )
+}
+
+#[cfg(test)]
+fn git_node(decision: &Eligibility) -> (String, bool) {
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected a plan, got {decision:?}");
+    };
+    plan.nodes
+        .iter()
+        .find_map(|n| match &n.kind {
+            PlannedNodeKind::Git {
+                resolved,
+                root_dependency,
+                ..
+            } => Some((resolved.clone(), *root_dependency)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Git node in {plan:?}"))
+}
+
+#[cfg(test)]
+fn ineligible_detail(decision: &Eligibility) -> String {
+    match decision {
+        Eligibility::Ineligible(reason) => reason.to_string(),
+        Eligibility::Eligible(plan) => panic!("expected a fallback, got {plan:?}"),
+    }
+}
+
+#[test]
+fn git_entries_are_planned_as_npm_would_fetch_them() {
+    let project = TempDir::new().unwrap();
+    write_git_project(project.path(), GIT_SPEC, GIT_RESOLVED, false);
+
+    // npm 10 has no `allow-git`; npm 11 defaults it to `all`.
+    for version in ["10.9.9", "11.6.2"] {
+        let decision = evaluate_git_project(project.path(), version, &[]);
+        assert_eq!(
+            git_node(&decision),
+            (GIT_RESOLVED.to_owned(), true),
+            "npm {version}"
+        );
+    }
+    // npm 12 defaults `allow-git` to `none`: npm refuses the fetch, so only npm can report it.
+    let npm12 = evaluate_git_project(project.path(), "12.2.3", &[]);
+    assert!(
+        matches!(
+            &npm12,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { key, value, .. })
+                if key == "allow-git" && value == "none"
+        ),
+        "{npm12:?}"
+    );
+    for mode in ["all", "root"] {
+        let decision =
+            evaluate_git_project(project.path(), "12.2.3", &[("npm_config_allow_git", mode)]);
+        assert_eq!(
+            git_node(&decision),
+            (GIT_RESOLVED.to_owned(), true),
+            "{mode}"
+        );
+    }
+
+    // `allow-git=root` refuses a Git dependency of a dependency.
+    let transitive = TempDir::new().unwrap();
+    write_git_project(transitive.path(), GIT_SPEC, GIT_RESOLVED, true);
+    assert_eq!(
+        git_node(&evaluate_git_project(transitive.path(), "11.6.2", &[])),
+        (GIT_RESOLVED.to_owned(), false)
+    );
+    let root_only = evaluate_git_project(
+        transitive.path(),
+        "12.2.3",
+        &[("npm_config_allow_git", "root")],
+    );
+    assert!(
+        ineligible_detail(&root_only).contains("allow-git"),
+        "{root_only:?}"
+    );
+
+    // Hosted shortcuts, URL spellings and specs without a commit name the same entry, as
+    // `dep-valid.js` compares `hosted.ssh()`.
+    for spec in [
+        "github:example/my-git-pkg",
+        "example/my-git-pkg#main",
+        "git+ssh://git@github.com/example/my-git-pkg.git",
+        "git+ssh://git@github.com:example/my-git-pkg.git",
+        "git+ssh://git@github.com/example/my-git-pkg",
+        "git+https://github.com/example/my-git-pkg",
+        "git://github.com/example/my-git-pkg.git",
+        "github:example/my-git-pkg#0123456789abcdef0123456789abcdef01234567",
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_git_project(dir.path(), spec, GIT_RESOLVED, false);
+        assert_eq!(
+            git_node(&evaluate_git_project(dir.path(), "11.6.2", &[])).0,
+            GIT_RESOLVED,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn git_entries_npm_might_handle_differently_fall_back() {
+    let sha256 = "0123456789abcdef".repeat(4);
+    let sha256_resolved = format!("git+ssh://git@github.com/example/my-git-pkg.git#{sha256}");
+    // (what, spec, resolved, npm version, environment, expected detail)
+    type Case<'a> = (
+        &'a str,
+        String,
+        String,
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        &'a str,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        // npm 10's pacote reads only a 40-digit commit as pinned.
+        (
+            "SHA-256 commit on npm 10",
+            "github:example/my-git-pkg".to_owned(),
+            sha256_resolved.clone(),
+            "10.9.9",
+            vec![],
+            "SHA-256",
+        ),
+        (
+            "a spec naming another commit",
+            GIT_SPEC.replace("0123", "fedc"),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "names another commit",
+        ),
+        (
+            "an upper-case commit, which `hosted.ssh()` compares as written",
+            "git+https://github.com/example/my-git-pkg.git#0123456789ABCDEF0123456789ABCDEF01234567"
+                .to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "names another commit",
+        ),
+        (
+            "a spec naming another hosted repository",
+            "github:example/other-pkg".to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "may name another repository",
+        ),
+        (
+            "a spec naming another local repository (stale `resolved`)",
+            "git+file:///tmp/repo-b".to_owned(),
+            "git+file:///tmp/repo-a#0123456789abcdef0123456789abcdef01234567".to_owned(),
+            "11.6.2",
+            vec![],
+            "may name another repository",
+        ),
+        (
+            "a spec on a host whose form isn't read exactly",
+            "git+ssh://git@github.com:22/example/my-git-pkg.git".to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "may name another repository",
+        ),
+        (
+            "a semver range",
+            "github:example/my-git-pkg#semver:^1.0.0".to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "semver range",
+        ),
+        (
+            "a path spec",
+            "./my-git-pkg".to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![],
+            "not a Git spec",
+        ),
+        (
+            "an unpinned resolved URL",
+            GIT_SPEC.to_owned(),
+            "git+ssh://git@github.com/example/my-git-pkg.git#main".to_owned(),
+            "11.6.2",
+            vec![],
+            "Git dependency",
+        ),
+        (
+            "`replace-registry-host=always`",
+            GIT_SPEC.to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![("npm_config_replace_registry_host", "always")],
+            "replace-registry-host",
+        ),
+        (
+            "`allow-git=none` on npm 11",
+            GIT_SPEC.to_owned(),
+            GIT_RESOLVED.to_owned(),
+            "11.6.2",
+            vec![("npm_config_allow_git", "none")],
+            "allow-git",
+        ),
+    ];
+    for (what, spec, resolved, version, env, needle) in cases {
+        let dir = TempDir::new().unwrap();
+        write_git_project(dir.path(), &spec, &resolved, false);
+        let detail = ineligible_detail(&evaluate_git_project(dir.path(), version, &env));
+        assert!(detail.contains(needle), "{what}: {detail}");
+    }
+
+    // npm 11 reads a SHA-256 commit as pinned.
+    let dir = TempDir::new().unwrap();
+    write_git_project(
+        dir.path(),
+        &format!("github:example/my-git-pkg#{sha256}"),
+        &sha256_resolved,
+        false,
+    );
+    assert_eq!(
+        git_node(&evaluate_git_project(dir.path(), "11.6.2", &[])).0,
+        sha256_resolved
+    );
+}
+
+/// npm records an `integrity` for a hosted Git dependency (the tarball it packed) and keeps it,
+/// though pacote never checks it. The plan keeps it too.
+#[test]
+fn git_entries_keep_the_lockfile_integrity() {
+    let dir = TempDir::new().unwrap();
+    write_git_project(dir.path(), GIT_SPEC, GIT_RESOLVED, false);
+    let integrity = format!("sha512-{}==", "A".repeat(86));
+    set_lock_entry_field(
+        &dir.path().join("package-lock.json"),
+        "node_modules/my-git-pkg",
+        "integrity",
+        serde_json::json!(integrity),
+    );
+    let Eligibility::Eligible(plan) = evaluate_git_project(dir.path(), "11.6.2", &[]) else {
+        panic!("expected a plan");
+    };
+    let kinds: Vec<_> = plan.nodes.iter().map(|n| n.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![PlannedNodeKind::Git {
+            resolved: GIT_RESOLVED.to_owned(),
+            integrity: Some(integrity),
+            root_dependency: true,
+        }]
+    );
 }

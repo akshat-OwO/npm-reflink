@@ -382,7 +382,7 @@ function linuxLibc() {
 
 // The parts of a Git memo or build cache key that come from this process rather than the package.
 let toolchainInputs = null;
-function keyToolchain(npmVersion) {
+function keyToolchain(npmVersion, env = process.env) {
   if (!toolchainInputs) {
     toolchainInputs = {
       npmVersion,
@@ -391,10 +391,11 @@ function keyToolchain(npmVersion) {
       platform: process.platform,
       arch: process.arch,
       libc: linuxLibc(),
-      nodeEnv: typeof process.env.NODE_ENV === 'string' ? process.env.NODE_ENV : null,
     };
   }
-  return toolchainInputs;
+  // Read on every call: npm sets `NODE_ENV` while it flattens its config (`omit=dev`).
+  const nodeEnv = typeof env.NODE_ENV === 'string' ? env.NODE_ENV : null;
+  return { ...toolchainInputs, nodeEnv };
 }
 
 // Worker requests npm never waits for, which may finish after npm exits.
@@ -539,6 +540,242 @@ function gitTarballFallbackRule(fs, path, pacotePath) {
       Boolean(er && er.constructor) && /^Http/.test(String(er.constructor.name));
   }
   return null;
+}
+
+// The configuration of the `npm install` pacote runs in a Git dependency's clone to prepare it,
+// built from the `Config` npm loaded (`captured`: `{ config, parseField, envReplace }`) and with
+// npm's own parser. That child npm reads the same npm (so the same defaults and builtin npmrc),
+// the same global and user npmrc files, npm's environment `baseEnv` (where npm exported its
+// resolved config as `npm_config_*`), and pacote's arguments. Its project npmrc is the clone's, so
+// npm's project layer is left out. Each file layer is decoded again under the child's
+// environment, as the child will. `rawEnv` holds the `npm_config_*` variables verbatim: the child
+// passes them on to the dependency's `prepare` script, which can read them, including empty values
+// npm skips. Values are encoded with `encodeConfigValue`. `null` when npm's config was not captured
+// or not loaded, or a value can't be encoded: the dependency is then not cached.
+function gitChildConfig(captured, fetcher, baseEnv) {
+  const config = captured && captured.config;
+  if (!config || !config.loaded || !(config.data instanceof Map)) {
+    return null;
+  }
+  try {
+    const { parseField, envReplace } = captured;
+    const skipped = (baseEnv._PACOTE_NO_PREPARE_ || '').split('\n').filter(Boolean);
+    const env = {
+      ...baseEnv,
+      _PACOTE_NO_PREPARE_: skipped.concat(fetcher.resolved).join('\n'),
+    };
+    const opts = { platform: config.platform, types: config.types, home: config.home, env };
+    const resolve = (raw) => {
+      // As `Config#loadObject` does: a later key that resolves to the same name wins.
+      const out = Object.create(null);
+      for (const [key, value] of Object.entries(raw || {})) {
+        const k = envReplace(key, env);
+        out[k] = parseField(value, k, opts);
+      }
+      return out;
+    };
+    const fileLayer = (where) => {
+      const layer = config.data.get(where);
+      if (!layer) {
+        throw new Error(`no ${where} config layer`);
+      }
+      return resolve(layer.loadError ? null : layer.raw);
+    };
+    // `Config#loadEnv`, the same in npm 10 to 12.
+    const fromEnv = Object.create(null);
+    const rawEnv = Object.create(null);
+    for (const [envKey, envVal] of Object.entries(env)) {
+      if (!/^npm_config_/i.test(envKey)) {
+        continue;
+      }
+      rawEnv[envKey] = String(envVal);
+      if (envVal === '') {
+        continue;
+      }
+      let key = envKey.slice('npm_config_'.length);
+      if (!key.startsWith('//')) {
+        key = key.replace(/(?!^)_/g, '-').toLowerCase();
+      }
+      fromEnv[key] = envVal;
+    }
+    const defaults = config.data.get('default');
+    if (!defaults || !defaults.data) {
+      return null;
+    }
+    return {
+      default: encodeConfigLayer(defaults.data),
+      builtin: encodeConfigLayer(fileLayer('builtin')),
+      global: encodeConfigLayer(fileLayer('global')),
+      user: encodeConfigLayer(fileLayer('user')),
+      env: encodeConfigLayer(resolve(fromEnv)),
+      rawEnv,
+      cli: [].concat(fetcher.npmInstallCmd).concat(fetcher.npmCliConfig).map(String),
+    };
+  } catch (err) {
+    debugLog(`npm config unreadable: ${err && err.message}`);
+    return null;
+  }
+}
+
+// Whether pacote would try the host's tarball before cloning, as `GitFetcher#clone` decides:
+// a hosted repository whose `resolved` is the canonical URL pinned to the commit.
+function hostedTarballEligible(pacote, fetcher) {
+  const h = fetcher.spec && fetcher.spec.hosted;
+  return Boolean(
+    h &&
+      typeof pacote.GitFetcher.repoUrl === 'function' &&
+      fetcher.resolved === pacote.GitFetcher.repoUrl(h, { noCommittish: false }) &&
+      h.tarball,
+  );
+}
+
+// Asks the host for the tarball the way `GitFetcher#clone` does, to learn which source pacote
+// would prepare from now: `tarball` when it downloads and unpacks, `clone` when it fails in a
+// way pacote falls back from (`fallsBack`, see `gitTarballFallbackRule`), and `null` for any
+// other error, which npm then reports itself.
+async function probeHostedTarball({ fs, path, pacote, fallsBack }, fetcher, tarballUrl) {
+  const os = require('node:os');
+  let tmp = null;
+  try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-reflink-git-probe-'));
+    const nameat = fetcher.spec.name ? `${fetcher.spec.name}@` : '';
+    await new pacote.RemoteFetcher(tarballUrl, {
+      ...fetcher.opts,
+      allowGitIgnore: true,
+      pkgid: `git:${nameat}${fetcher.resolved}`,
+      resolved: fetcher.resolved,
+      integrity: null,
+    }).extract(tmp);
+    return 'tarball';
+  } catch (er) {
+    const source = tmp && fallsBack(er) ? 'clone' : null;
+    debugLog(`git probe ${source ? 'fell back' : 'failed'}: ${er && (er.code || er.message)}`);
+    return source;
+  } finally {
+    if (tmp) {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+}
+
+// What a Git dependency's key needs to know about the fetcher pacote builds for it, the same for
+// the Extract Hook and the Fast-Path: whether it is pinned to a full commit, whether pacote
+// prepares it (not when it is already being prepared further up the chain), and, for a hosted
+// repository, the tarball URL pacote tries first. `sourceUnknown` when the source of a hosted
+// result can't be told: without the clone wrapper or pacote's fallback rule.
+function gitFetchFacts(pacote, fetcher, baseEnv, canTellSource) {
+  const sha = fetcher && fetcher.spec && fetcher.spec.gitCommittish;
+  const pinned =
+    fetcher instanceof pacote.GitFetcher &&
+    typeof sha === 'string' &&
+    /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) &&
+    fetcher.resolvedSha === sha;
+  // pacote skips `prepare` for a Git dependency already being prepared further up the chain of
+  // nested installs. That result is not what the key describes, so leave it to npm.
+  const prepareSkipped = (baseEnv._PACOTE_NO_PREPARE_ || '')
+    .split('\n')
+    .includes(fetcher && fetcher.resolved);
+  const hosted = pinned && hostedTarballEligible(pacote, fetcher);
+  const tarballUrl = hosted ? fetcher.spec.hosted.tarball({ noCommittish: false }) : null;
+  const sourceUnknown = hosted && (!canTellSource || typeof tarballUrl !== 'string');
+  return { cacheable: pinned && !prepareSkipped && !sourceUnknown, hosted, tarballUrl };
+}
+
+// Loads npm's configuration for the Fast-Path's Git keys before npm itself starts, with npm's
+// own `@npmcli/config` built the way `lib/npm.js` builds it, so the keys are the ones the Extract
+// Hook builds from the `Config` npm loads. `Config#load` ends with `setEnvs`, which exports npm's
+// config into `env`; it gets a copy of `process.env` here, so this process's environment is left
+// for npm's own load. The two variables npm sets after loading its config and before Arborist
+// extracts anything are added to the copy: `COLOR` (`Npm#load`) and `npm_command` (`Npm#exec`).
+// Returns what a key needs: the loaded config with npm's parser (`captured`), that environment,
+// the options Arborist passes to `pacote.extract` (`npm.flatOptions` and Arborist's defaults),
+// and npm's pacote. Throws when any of it isn't where npm 10 to 12 keep it.
+async function loadGitKeyContext({ fs, path, npmDir, npmVersion, command }) {
+  const configMain = require.resolve('@npmcli/config', { paths: [npmDir] });
+  const Config = require(configMain);
+  const defs = require(require.resolve('@npmcli/config/lib/definitions', { paths: [npmDir] }));
+  const libDir = path.dirname(configMain);
+  const parseField = require(path.join(libDir, 'parse-field.js'));
+  const envReplace = require(path.join(libDir, 'env-replace.js'));
+  const pacotePath = require.resolve('pacote', { paths: [npmDir] });
+  const pacote = require(pacotePath);
+  const getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;
+  if (
+    typeof Config !== 'function' ||
+    !defs ||
+    typeof defs.flatten !== 'function' ||
+    typeof parseField !== 'function' ||
+    typeof envReplace !== 'function' ||
+    typeof getFetcher !== 'function' ||
+    typeof pacote.GitFetcher !== 'function' ||
+    typeof pacote.RemoteFetcher !== 'function'
+  ) {
+    throw new Error('unsupported npm config or pacote API');
+  }
+  const env = { ...process.env };
+  const config = new Config({
+    npmPath: npmDir,
+    definitions: defs.definitions,
+    flatten: defs.flatten,
+    nerfDarts: defs.nerfDarts,
+    shorthands: defs.shorthands,
+    argv: [...process.argv],
+    excludeNpmCwd: false,
+    warn: false,
+    env,
+  });
+  await config.load();
+  // Flattening writes two variables straight into `process.env`: `npm_config_user_agent`, and
+  // `NODE_ENV=production` under `omit=dev`. npm's own load sets them again later, so they go into
+  // the copy, and `process.env` is put back as it was for npm's `Config#loadEnv`.
+  const written = ['npm_config_user_agent', 'NODE_ENV'];
+  const before = written.map((name) => [name, Object.hasOwn(process.env, name), process.env[name]]);
+  let flatConfig;
+  try {
+    flatConfig = config.flat;
+  } finally {
+    for (const [name, had, value] of before) {
+      if (process.env[name] !== value || Object.hasOwn(process.env, name) !== had) {
+        env[name] = process.env[name];
+      }
+      if (had) {
+        process.env[name] = value;
+      } else {
+        delete process.env[name];
+      }
+    }
+  }
+  // `Npm#flatOptions`.
+  const flat = { ...flatConfig, nodeVersion: process.version, npmVersion, npmCommand: command };
+  env.COLOR = flat.color ? '1' : '0';
+  env.npm_command = command;
+  // `Arborist`'s constructor: the options `#extractOrLink` spreads into `pacote.extract`.
+  const opts = {
+    nodeVersion: process.version,
+    ...flat,
+    cache: flat.cache || path.join(require('node:os').homedir(), '.npm/_cacache'),
+  };
+  let clonesTrackable = false;
+  try {
+    const git = require(require.resolve('@npmcli/git', { paths: [path.dirname(pacotePath)] }));
+    clonesTrackable = Boolean(git) && typeof git.clone === 'function';
+  } catch {
+    // The Extract Hook can't tell a clone from the host's tarball either.
+  }
+  const fallsBack = gitTarballFallbackRule(fs, path, pacotePath);
+  return {
+    captured: { config, parseField, envReplace },
+    env,
+    opts,
+    pacote,
+    getFetcher,
+    fallsBack,
+    canTellSource: clonesTrackable && Boolean(fallsBack),
+  };
 }
 
 // The identity (`<dev>:<ino>`) of the directory at `dir`, or `null` when it isn't one. The worker
@@ -1042,7 +1279,7 @@ function patchCreateIsolatedTree(npmDir, index) {
 // no lifecycle script has touched it yet. Git dependencies pinned to a full commit are served from
 // the Store Entry the Git Memo records for their key (`gitExtract`). Everything else goes straight
 // to the original function.
-function installExtractHook(fs, path, npmDir, bin, npmVersion) {
+function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = new Map()) {
   let pacote;
   let getFetcher;
   let pacotePath;
@@ -1172,126 +1409,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     return client;
   }
 
-  // The configuration of the `npm install` pacote runs in a Git dependency's clone to prepare it,
-  // built from the `Config` this npm loaded and with npm's own parser. That child npm reads the
-  // same npm (so the same defaults and builtin npmrc), the same global and user npmrc files, this
-  // process's environment (where npm exported its resolved config as `npm_config_*`), and
-  // pacote's arguments. Its project npmrc is the clone's, so this npm's project layer is left
-  // out. Each file layer is decoded again under the child's environment, as the child will.
-  // `rawEnv` holds the `npm_config_*` variables verbatim: the child passes them on to the
-  // dependency's `prepare` script, which can read them, including empty values npm skips.
-  // Values are encoded with `encodeConfigValue`. `null` when npm's config was not captured or
-  // not loaded, or a value can't be encoded: the dependency is then not cached.
-  function childNpmConfig(fetcher) {
-    const config = npmConfig && npmConfig.config;
-    if (!config || !config.loaded || !(config.data instanceof Map)) {
-      return null;
-    }
-    try {
-      const { parseField, envReplace } = npmConfig;
-      const skipped = (process.env._PACOTE_NO_PREPARE_ || '').split('\n').filter(Boolean);
-      const env = {
-        ...process.env,
-        _PACOTE_NO_PREPARE_: skipped.concat(fetcher.resolved).join('\n'),
-      };
-      const opts = { platform: config.platform, types: config.types, home: config.home, env };
-      const resolve = (raw) => {
-        // As `Config#loadObject` does: a later key that resolves to the same name wins.
-        const out = Object.create(null);
-        for (const [key, value] of Object.entries(raw || {})) {
-          const k = envReplace(key, env);
-          out[k] = parseField(value, k, opts);
-        }
-        return out;
-      };
-      const fileLayer = (where) => {
-        const layer = config.data.get(where);
-        if (!layer) {
-          throw new Error(`no ${where} config layer`);
-        }
-        return resolve(layer.loadError ? null : layer.raw);
-      };
-      // `Config#loadEnv`, the same in npm 10 to 12.
-      const fromEnv = Object.create(null);
-      const rawEnv = Object.create(null);
-      for (const [envKey, envVal] of Object.entries(env)) {
-        if (!/^npm_config_/i.test(envKey)) {
-          continue;
-        }
-        rawEnv[envKey] = String(envVal);
-        if (envVal === '') {
-          continue;
-        }
-        let key = envKey.slice('npm_config_'.length);
-        if (!key.startsWith('//')) {
-          key = key.replace(/(?!^)_/g, '-').toLowerCase();
-        }
-        fromEnv[key] = envVal;
-      }
-      const defaults = config.data.get('default');
-      if (!defaults || !defaults.data) {
-        return null;
-      }
-      return {
-        default: encodeConfigLayer(defaults.data),
-        builtin: encodeConfigLayer(fileLayer('builtin')),
-        global: encodeConfigLayer(fileLayer('global')),
-        user: encodeConfigLayer(fileLayer('user')),
-        env: encodeConfigLayer(resolve(fromEnv)),
-        rawEnv,
-        cli: [].concat(fetcher.npmInstallCmd).concat(fetcher.npmCliConfig).map(String),
-      };
-    } catch (err) {
-      debugLog(`npm config unreadable: ${err && err.message}`);
-      return null;
-    }
-  }
-
-  // Whether pacote would try the host's tarball before cloning, as `GitFetcher#clone` decides:
-  // a hosted repository whose `resolved` is the canonical URL pinned to the commit.
-  function hostedTarballEligible(fetcher) {
-    const h = fetcher.spec && fetcher.spec.hosted;
-    return Boolean(
-      h &&
-        typeof pacote.GitFetcher.repoUrl === 'function' &&
-        fetcher.resolved === pacote.GitFetcher.repoUrl(h, { noCommittish: false }) &&
-        h.tarball,
-    );
-  }
-
-  // Asks the host for the tarball the way `GitFetcher#clone` does, to learn which source pacote
-  // would prepare from now: `tarball` when it downloads and unpacks, `clone` when it fails in a
-  // way pacote falls back from, and `null` for any other error, which npm then reports itself.
-  async function probeHostedTarball(fetcher, tarballUrl) {
-    stats.gitProbe += 1;
-    const os = require('node:os');
-    let tmp = null;
-    try {
-      tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-reflink-git-probe-'));
-      const nameat = fetcher.spec.name ? `${fetcher.spec.name}@` : '';
-      await new pacote.RemoteFetcher(tarballUrl, {
-        ...fetcher.opts,
-        allowGitIgnore: true,
-        pkgid: `git:${nameat}${fetcher.resolved}`,
-        resolved: fetcher.resolved,
-        integrity: null,
-      }).extract(tmp);
-      return 'tarball';
-    } catch (er) {
-      const source = tmp && tarballFallsBack(er) ? 'clone' : null;
-      debugLog(`git probe ${source ? 'fell back' : 'failed'}: ${er && (er.code || er.message)}`);
-      return source;
-    } finally {
-      if (tmp) {
-        try {
-          fs.rmSync(tmp, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup.
-        }
-      }
-    }
-  }
-
   // Serves a Git dependency from the Package Store when an earlier install recorded what npm
   // prepared for the same key. On a miss npm clones (or downloads), prepares, and packs as usual,
   // and the worker then ingests the packed tarball pacote cached in `_cacache` without delaying
@@ -1303,27 +1420,18 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     // `pacote.extract`, which is `get(spec, opts).extract(dest)`. A miss reuses this fetcher, so
     // the warning prints once.
     const fetcher = getFetcher(spec, opts);
-    const sha = fetcher && fetcher.spec && fetcher.spec.gitCommittish;
-    const pinned =
-      fetcher instanceof pacote.GitFetcher &&
-      typeof sha === 'string' &&
-      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) &&
-      fetcher.resolvedSha === sha;
-    // pacote skips `prepare` for a Git dependency already being prepared further up the chain
-    // of nested installs. That result is not what the key describes, so leave it to npm.
-    const prepareSkipped = (process.env._PACOTE_NO_PREPARE_ || '')
-      .split('\n')
-      .includes(fetcher && fetcher.resolved);
-    const hosted = pinned && hostedTarballEligible(fetcher);
-    const tarballUrl = hosted ? fetcher.spec.hosted.tarball({ noCommittish: false }) : null;
     // Without the clone wrapper or pacote's fallback rule the source of a hosted result is
     // unknown, so it is neither served nor recorded.
-    const sourceUnknown =
-      hosted && (!clonesTracked || !tarballFallsBack || typeof tarballUrl !== 'string');
+    const { cacheable, hosted, tarballUrl } = gitFetchFacts(
+      pacote,
+      fetcher,
+      process.env,
+      clonesTracked && Boolean(tarballFallsBack),
+    );
     // The key holds the configuration the prepare step resolves. Without it nothing is cached.
-    const config = pinned && !prepareSkipped && !sourceUnknown ? childNpmConfig(fetcher) : null;
+    const config = cacheable ? gitChildConfig(npmConfig, fetcher, process.env) : null;
     if (!config) {
-      if (pinned && !prepareSkipped && !sourceUnknown) {
+      if (cacheable) {
         debugLog(`git cache off: npm config unavailable ${dest}`);
       }
       stats.bypass += 1;
@@ -1346,7 +1454,20 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
         const found = await worker.request({ op: 'git-lookup', key });
         answered = Boolean(found);
         const recorded = found && found.ok && Array.isArray(found.sources) ? found.sources : [];
-        source = recorded.length ? await probeHostedTarball(fetcher, tarballUrl) : null;
+        // The Fast-Path already asked the host in this process before it fell back: reuse the
+        // answer rather than ask again.
+        const probed = probedSources.get(fetcher.resolved);
+        if (recorded.length && !probed) {
+          stats.gitProbe += 1;
+        }
+        source = recorded.length
+          ? probed ||
+            (await probeHostedTarball(
+              { fs, path, pacote, fallsBack: tarballFallsBack },
+              fetcher,
+              tarballUrl,
+            ))
+          : null;
         if (!found || !found.ok) {
           reason = found ? found.error : 'worker unavailable';
         } else if (!recorded.length) {
@@ -1610,51 +1731,54 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
 
     const { spawn, spawnSync } = require('node:child_process');
-    const spawnRes = spawnSync(bin, fpArgs, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', debug ? 'inherit' : 'pipe'],
-      timeout,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-    });
+    // Runs `npm-reflink fast-path` and parses its answer: `{ result }`, `{ error }` when npm must
+    // install, or `{ spawnError }` when the binary didn't start.
+    const runFastPath = (extraArgs, input) => {
+      const args = fpArgs.slice();
+      const sep = args.indexOf('--');
+      args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs);
+      const res = spawnSync(bin, args, {
+        encoding: 'utf8',
+        input: input === undefined ? undefined : input,
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', debug ? 'inherit' : 'pipe'],
+        timeout,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+      });
+      if (res.error) {
+        return { spawnError: `spawn error (${res.error.code || res.error.message})` };
+      }
+      if (res.signal) {
+        return { error: `terminated by signal ${res.signal}` };
+      }
+      if (res.status !== 0) {
+        return { error: `fast-path exited with status ${res.status}` };
+      }
+      let parsedResult;
+      try {
+        parsedResult = JSON.parse((res.stdout || '').trim());
+      } catch (err) {
+        return { error: `invalid JSON (${err && err.message})` };
+      }
+      if (!parsedResult || typeof parsedResult !== 'object') {
+        return { error: 'non-object JSON response' };
+      }
+      return { result: parsedResult };
+    };
 
+    // Hosted Git sources the Fast-Path learned from the host, for the Extract Hook to reuse.
+    const probedSources = new Map();
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
     const fallBackToNpm = (reason) => {
       debugLog(`fallback: ${reason}`);
-      installExtractHook(fs, path, npmDir, bin, npmVersion);
+      installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources);
     };
 
-    if (spawnRes.error) {
-      debugLog(`fallback: spawn error (${spawnRes.error.code || spawnRes.error.message})`);
-      return;
-    }
-    if (spawnRes.signal) {
-      fallBackToNpm(`terminated by signal ${spawnRes.signal}`);
-      return;
-    }
-    if (spawnRes.status !== 0) {
-      fallBackToNpm(`fast-path exited with status ${spawnRes.status}`);
-      return;
-    }
-
-    let result;
-    try {
-      result = JSON.parse((spawnRes.stdout || '').trim());
-    } catch (err) {
-      fallBackToNpm(`invalid JSON (${err && err.message})`);
-      return;
-    }
-
-    if (!result || typeof result !== 'object') {
-      fallBackToNpm('non-object JSON response');
-      return;
-    }
-    if (result.status !== 'done' && result.status !== 'noop') {
-      fallBackToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
-      // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
-      // reason is already on the line above.
-      const count = typeof result.reasonCount === 'number' ? result.reasonCount : 0;
-      if (count > 1 && Array.isArray(result.reasons)) {
+    // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
+    // reason is already on the `fallback:` line.
+    const reportReasons = (res) => {
+      const count = typeof res.reasonCount === 'number' ? res.reasonCount : 0;
+      if (count > 1 && Array.isArray(res.reasons)) {
         // Name this npm and Node explicitly: behind a version-manager shim, `plan` can't find
         // npm's package directory from `PATH` on its own.
         const planCmd = [
@@ -1673,13 +1797,163 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
           .map(shellQuote)
           .join(' ');
         debugLog(`fallback: ${count} reasons in all (\`${planCmd}\` lists every lockfile path):`);
-        for (const line of result.reasons) {
+        for (const line of res.reasons) {
           debugLog(`fallback:   - ${line}`);
         }
       }
+    };
+
+    // The lockfile has Git dependencies and everything else is ready: build their Git Memo keys
+    // from npm's resolved config, as the Extract Hook would, and run the Fast-Path again with
+    // them. For a hosted repository with a record, first ask the host for the tarball the way
+    // pacote does, to learn which source's record applies. Resolves to `{ result, warnings }`
+    // (`done` or `noop`, and the warnings pacote would have logged) or `{ fallback }`.
+    const gitFastPath = async (first) => {
+      const nodes = Array.isArray(first.gitNodes) ? first.gitNodes : [];
+      if (nodes.length === 0) {
+        return { fallback: 'status=git without Git dependencies' };
+      }
+      const keysStart = Date.now();
+      let ctx;
+      try {
+        ctx = await loadGitKeyContext({ fs, path, npmDir, npmVersion, command: parsed.command });
+      } catch (err) {
+        return { fallback: `git-key: npm config unavailable (${err && err.message})` };
+      }
+      const keys = { nodes: {} };
+      const fetchers = new Map();
+      // `GitFetcher` drops a lockfile `integrity` (npm records one for a hosted repository) with
+      // this warning, logged as npm extracts each such dependency.
+      const warnings = [];
+      for (const node of nodes) {
+        let fetcher;
+        try {
+          // `reify.js` `#extractOrLink`: the spec, and the options with the npm 12 `allow-*` root
+          // flag. `getFetcher` applies the same `allow-git` gate as `pacote.extract`.
+          fetcher = ctx.getFetcher(`${node.name}@${node.resolved}`, {
+            ...ctx.opts,
+            resolved: node.resolved,
+            integrity: null,
+            _isRoot: Boolean(node.rootDependency),
+          });
+        } catch (err) {
+          return { fallback: `git-key: ${node.location}: ${err && (err.code || err.message)}` };
+        }
+        const facts = gitFetchFacts(ctx.pacote, fetcher, ctx.env, ctx.canTellSource);
+        const config = facts.cacheable ? gitChildConfig(ctx.captured, fetcher, ctx.env) : null;
+        if (!config) {
+          return { fallback: `git-key: ${node.location} has no Git Memo key` };
+        }
+        keys.nodes[node.location] = {
+          key: {
+            ...keyToolchain(npmVersion, ctx.env),
+            resolved: node.resolved,
+            ignoreScripts: Boolean(ctx.opts.ignoreScripts),
+            config,
+          },
+          hosted: facts.hosted,
+        };
+        fetchers.set(node.location, { fetcher, tarballUrl: facts.tarballUrl });
+        if (node.hasIntegrity) {
+          warnings.push(`skipping integrity check for git dependency ${fetcher.spec.fetchSpec}`);
+        }
+      }
+      debugLog(`git keys: ${nodes.length} in ${Date.now() - keysStart}ms`);
+      let res = runFastPath(['--git-keys-stdin'], JSON.stringify(keys));
+      if (!res.result) {
+        return { fallback: res.error || res.spawnError };
+      }
+      if (res.result.status === 'git_probe') {
+        const probes = Array.isArray(res.result.gitProbe) ? res.result.gitProbe : [];
+        const probeStart = Date.now();
+        const answers = await Promise.all(
+          probes.map(async (probe) => {
+            const known = fetchers.get(probe.location);
+            const source = known
+              ? await probeHostedTarball(
+                  { fs, path, pacote: ctx.pacote, fallsBack: ctx.fallsBack },
+                  known.fetcher,
+                  known.tarballUrl,
+                )
+              : null;
+            if (known && source) {
+              probedSources.set(known.fetcher.resolved, source);
+            }
+            return { probe, source };
+          }),
+        );
+        debugLog(`git probes: ${probes.length} in ${Date.now() - probeStart}ms`);
+        for (const { probe, source } of answers) {
+          if (!source) {
+            return { fallback: `git probe failed for ${probe.location}` };
+          }
+          if (!Array.isArray(probe.sources) || !probe.sources.includes(source)) {
+            return { fallback: `git-miss: no record of the ${source} for ${probe.location}` };
+          }
+          keys.nodes[probe.location].source = source;
+        }
+        res = runFastPath(['--git-keys-stdin'], JSON.stringify(keys));
+        if (!res.result) {
+          return { fallback: res.error || res.spawnError };
+        }
+      }
+      const { status } = res.result;
+      if (status === 'done' || status === 'noop') {
+        return { result: res.result, warnings };
+      }
+      reportReasons(res.result);
+      return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
+    };
+
+    const Module = require('node:module');
+    const origLoad = Module._load;
+
+    const first = runFastPath([]);
+    if (first.spawnError) {
+      debugLog(`fallback: ${first.spawnError}`);
+      return;
+    }
+    if (first.error) {
+      fallBackToNpm(first.error);
+      return;
+    }
+    const result = first.result;
+    if (result.status === 'git') {
+      // Loading npm's config is asynchronous, so take over npm's main module and decide there.
+      // Until then nothing has changed: a fallback loads npm's main module as Node would have.
+      let deferred = false;
+      Module._load = function npmReflinkGitMain(request, parent, isMain) {
+        if (!isMain || deferred) {
+          return origLoad.apply(this, arguments);
+        }
+        deferred = true;
+        Module._load = origLoad;
+        const self = this;
+        const args = arguments;
+        const runNpm = () => origLoad.apply(self, args);
+        gitFastPath(result)
+          .catch((err) => ({ fallback: `git fast-path failed (${err && err.message})` }))
+          .then((outcome) => {
+            if (outcome.result) {
+              startFinish(outcome.result, runNpm, outcome.warnings);
+              return;
+            }
+            fallBackToNpm(outcome.fallback);
+            runNpm();
+          });
+        return {};
+      };
+      return;
+    }
+    if (result.status !== 'done' && result.status !== 'noop') {
+      fallBackToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
+      reportReasons(result);
       return;
     }
 
+    // Steps 8 onward, once the Fast-Path is done: `runNpm` loads npm's main module, for when the
+    // published tree still needs npm to run its scripts.
+    function startFinish(result, runNpm, gitWarnings = []) {
     const scriptPlan = Array.isArray(result.scriptPlan) ? result.scriptPlan : [];
     const unreviewedScripts = Array.isArray(result.unreviewedScripts)
       ? result.unreviewedScripts
@@ -1700,10 +1974,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     //    `await npm.load()`, `ExitHandler`) so scripts receive npm's exact `set-envs` environment,
     //    `NODE_ENV`, display/log rendering across npm 10/11/12, and loglevel handling. Otherwise
     //    write the summary line directly without npm JS startup.
-    const Module = require('node:module');
-    const origLoad = Module._load;
-    let intercepted = false;
-
     const hasAllowScriptsReporter =
       npmMajor >= 12 ||
       (npmMajor === 11 && fs.existsSync(path.join(npmDir, 'lib/utils/check-allow-scripts.js')));
@@ -1711,7 +1981,10 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
     const needsRootLifecycle =
       !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
     const needsNpmApi =
-      scriptPlan.length > 0 || needsRootLifecycle || reportableUnreviewed.length > 0;
+      scriptPlan.length > 0 ||
+      needsRootLifecycle ||
+      reportableUnreviewed.length > 0 ||
+      gitWarnings.length > 0;
 
     const finishFastPath = async (api) => {
       if (api) {
@@ -1733,6 +2006,10 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
           }
 
           process.env.npm_command = parsed.command;
+          // What pacote would have logged extracting the Git dependencies, through npm's log.
+          for (const message of gitWarnings) {
+            log.warn(message);
+          }
           const where = npm.prefix || cwd;
           const effectiveScriptShell = npm.config.get('script-shell') || undefined;
           const foregroundScripts = Boolean(npm.config.get('foreground-scripts'));
@@ -1787,13 +2064,12 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
               npm_package_dev: boolEnv(item.dev),
               npm_package_peer: boolEnv(item.peer),
               npm_package_dev_optional: boolEnv(item.devOptional && !item.dev && !item.optional),
+              // `rebuild.js` passes `node.resolved` and `node.integrity` as they are, and a
+              // `null` one (a Git dependency's integrity, a workspace's) reaches the script as
+              // the string "null".
+              npm_package_resolved: item.resolved ?? null,
+              npm_package_integrity: item.integrity ?? null,
             };
-            if (item.resolved) {
-              env.npm_package_resolved = item.resolved;
-            }
-            if (item.integrity) {
-              env.npm_package_integrity = item.integrity;
-            }
 
             try {
               if (!built) {
@@ -1937,26 +2213,36 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion) {
       process.exitCode = 0;
     };
 
+      let api = null;
+      if (needsNpmApi) {
+        try {
+          api = loadNpmLifecycleApi(path, npmDir);
+        } catch (err) {
+          // The tree is already published; let npm run normally so scripts still run.
+          debugLog(`fallback: npm lifecycle API failed to load (${err && err.message})`);
+          runNpm();
+          return;
+        }
+      }
+      finishFastPath(api).catch((err) => {
+        debugLog(`lifecycle script failed: ${err && err.message}`);
+        const code = err && typeof err.code === 'number' && err.code > 0 ? err.code : 1;
+        process.exitCode = code;
+      });
+    }
+
+    let intercepted = false;
     Module._load = function npmReflinkInterceptMain(request, parent, isMain) {
       if (isMain && !intercepted) {
         intercepted = true;
         Module._load = origLoad;
-        let api = null;
-        if (needsNpmApi) {
-          try {
-            api = loadNpmLifecycleApi(path, npmDir);
-          } catch (err) {
-            // The tree is already published; let npm run normally so scripts still run.
-            debugLog(`fallback: npm lifecycle API failed to load (${err && err.message})`);
-            return origLoad.apply(this, arguments);
-          }
-        }
-        finishFastPath(api).catch((err) => {
-          debugLog(`lifecycle script failed: ${err && err.message}`);
-          const code = err && typeof err.code === 'number' && err.code > 0 ? err.code : 1;
-          process.exitCode = code;
+        const self = this;
+        const args = arguments;
+        let main = {};
+        startFinish(result, () => {
+          main = origLoad.apply(self, args);
         });
-        return {};
+        return main;
       }
       return origLoad.apply(this, arguments);
     };

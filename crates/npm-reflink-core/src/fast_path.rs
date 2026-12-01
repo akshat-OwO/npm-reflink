@@ -24,10 +24,12 @@ use crate::{
     build_cache::{BuildCandidate, plan_build_candidates},
     cacache::{CacacheBridge, CacacheError, sha1_content_path},
     eligibility::{
-        AllReasons, Eligibility, FirstReason, IneligibleReason, InstallCommand, IntegrityDirs,
-        NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform, ReasonSink, UnplannedScriptEntry,
-        evaluate_dir_collect, evaluate_dir_with_integrity_dirs, group_reasons, node_modules_depth,
+        AllReasons, DerivedIntegrity, Eligibility, FirstReason, IneligibleReason, InstallCommand,
+        IntegrityDirs, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform, ReasonSink,
+        UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_with_integrity_dirs,
+        group_reasons, node_modules_depth,
     },
+    git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HiddenLockfileError, en_locale_cmp, format_hidden_lockfile,
         is_tree_up_to_date,
@@ -74,6 +76,19 @@ pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 /// required dependency or workspace lifecycle script would run: rollback after a failure could not
 /// prove the tree is still this run's, so npm runs the install and keeps it retryable.
 pub const NO_ROLLBACK_IDENTITY_REASON: &str = "no-rollback-identity";
+
+/// Environment variable that leaves Git dependencies to npm when set to `0`.
+pub const GIT_CACHE_ENV: &str = "NPM_REFLINK_GIT_CACHE";
+
+/// Reason string returned when a Git dependency has no Git Memo record for its key, or the Store
+/// Entry it records is gone: npm clones and prepares it, and the Extract Hook records the result.
+pub const GIT_MISS_REASON: &str = "git-miss";
+
+/// Reason string returned when the lockfile has Git dependencies and `NPM_REFLINK_GIT_CACHE=0`.
+pub const GIT_CACHE_DISABLED_REASON: &str = "git-cache-disabled";
+
+/// Reason string returned when the hook's key for a Git dependency is missing or malformed.
+pub const GIT_KEY_REASON: &str = "git-key";
 
 /// Whether this platform records [`FsIdentity`] values, which [`rollback_publication`] requires.
 const ROLLBACK_IDENTITY_SUPPORTED: bool = cfg!(unix);
@@ -255,6 +270,15 @@ pub enum FastPathStatus {
     Noop,
     /// Project, flags, config, runtime, or cache state requires falling back to vanilla `npm`.
     Fallback,
+    /// Every check passed, but the lockfile has Git dependencies whose Git Memo keys only the hook
+    /// can build from npm's resolved config. [`FastPathResult::git_nodes`] lists them. Nothing was
+    /// changed; the hook runs the Fast-Path again with the keys ([`FastPathOptions::git`]).
+    Git,
+    /// Every check passed with the hook's keys, but a hosted Git dependency has records for one
+    /// or both sources (the host's tarball, a clone). [`FastPathResult::git_probe`] lists them.
+    /// Nothing was changed; the hook learns which source pacote would use and runs the Fast-Path
+    /// again with it.
+    GitProbe,
 }
 
 /// Lifecycle event phase matching `@npmcli/arborist/lib/arborist/rebuild.js#L147-L164`.
@@ -524,6 +548,56 @@ pub struct FastPathResult {
     /// Number of reasons behind [`FastPathResult::reasons`] before grouping.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reason_count: usize,
+    /// With [`FastPathStatus::Git`], the Git dependencies the hook must build keys for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_nodes: Vec<GitNodeRequest>,
+    /// With [`FastPathStatus::GitProbe`], the hosted Git dependencies whose source the hook must
+    /// learn, each with the sources that have a record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_probe: Vec<GitProbeRequest>,
+}
+
+/// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
+/// npm builds (`<name>@<resolved>`) and whether npm counts it as a root dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitNodeRequest {
+    pub location: String,
+    pub name: String,
+    pub resolved: String,
+    /// Whether the lockfile records an `integrity`, which pacote drops with a warning that the
+    /// hook prints in its place.
+    pub has_integrity: bool,
+    pub root_dependency: bool,
+}
+
+/// A hosted Git dependency and the sources with a Git Memo record whose Store Entry is present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitProbeRequest {
+    pub location: String,
+    pub sources: Vec<GitSource>,
+}
+
+/// The Git Memo keys the hook built for a plan's Git dependencies, keyed by lockfile location.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitKeys {
+    pub nodes: BTreeMap<String, GitNodeKey>,
+}
+
+/// One Git dependency's key, as the Extract Hook builds it for the same dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitNodeKey {
+    /// The key without its source.
+    pub key: GitKeyInputs,
+    /// Whether pacote tries the host's tarball before cloning (`GitFetcher#clone`).
+    #[serde(default)]
+    pub hosted: bool,
+    /// For a hosted repository, the source the hook learned pacote would use now.
+    #[serde(default)]
+    pub source: Option<GitSource>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -556,6 +630,8 @@ impl FastPathResult {
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
             reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
         }
     }
 
@@ -583,6 +659,8 @@ impl FastPathResult {
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
             reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
         }
     }
 
@@ -604,6 +682,8 @@ impl FastPathResult {
             script_shell: None,
             reasons: Vec::new(),
             reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
         }
     }
 
@@ -798,6 +878,9 @@ pub struct FastPathOptions {
     pub fallback_on_root_scripts: bool,
     /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
     pub debug: bool,
+    /// The hook's Git Memo keys for the plan's Git dependencies. `None` on the first run: a plan
+    /// with Git dependencies then ends in [`FastPathStatus::Git`].
+    pub git: Option<GitKeys>,
 }
 
 impl FastPathOptions {
@@ -814,6 +897,7 @@ impl FastPathOptions {
 struct PhaseTimings {
     plan: Duration,
     noop_check: Duration,
+    git: Duration,
     cacache: Duration,
     materialize: Duration,
     bin_links: Duration,
@@ -828,12 +912,15 @@ impl PhaseTimings {
             FastPathStatus::Done => "done",
             FastPathStatus::Noop => "noop",
             FastPathStatus::Fallback => "fallback",
+            FastPathStatus::Git => "git",
+            FastPathStatus::GitProbe => "git-probe",
         };
         let reason_part = reason.map_or_else(String::new, |r| format!(" reason={r:?}"));
         eprintln!(
-            "[npm-reflink] fast-path status={status_str}{reason_part} plan={:.2}ms noop_check={:.2}ms cacache={:.2}ms materialize={:.2}ms bin_links={:.2}ms hidden_lockfile={:.2}ms swap={:.2}ms touch={:.2}ms total={:.2}ms",
+            "[npm-reflink] fast-path status={status_str}{reason_part} plan={:.2}ms noop_check={:.2}ms git={:.2}ms cacache={:.2}ms materialize={:.2}ms bin_links={:.2}ms hidden_lockfile={:.2}ms swap={:.2}ms touch={:.2}ms total={:.2}ms",
             ms(self.plan),
             ms(self.noop_check),
+            ms(self.git),
             ms(self.cacache),
             ms(self.materialize),
             ms(self.bin_links),
@@ -890,7 +977,7 @@ pub fn run_fast_path(
         );
     }
 
-    let plan = match evaluated.decision {
+    let mut plan = match evaluated.decision {
         Eligibility::Eligible(plan) => plan,
         Eligibility::Ineligible(reason) => {
             let reason_str = reason.to_string();
@@ -979,10 +1066,32 @@ pub fn run_fast_path(
         return Ok(emit_fallback(UNSAFE_COMMIT_REASON, &timings));
     }
 
-    // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
-    let t_cacache = Instant::now();
-    let integrities = collect_unique_integrities(&plan)?;
+    // 3b. Find each Git dependency's Store Entry through the Git Memo, under the hook's keys.
     let store = open_store(opts)?;
+    let t_git = Instant::now();
+    let git_locations: BTreeSet<String> = plan
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
+        .map(|node| node.path.clone())
+        .collect();
+    let git = resolve_git_nodes(opts, &mut plan, &store);
+    timings.git = t_git.elapsed();
+    if let GitResolution::Fallback(reason) = &git {
+        return Ok(emit_fallback(reason, &timings));
+    }
+
+    // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge. Before the
+    //    hook builds Git keys or probes a host, every Store Entry the install needs besides the
+    //    Git ones (and, before a probe, every Git one the records name, hosted or not) must be
+    //    present, so a miss falls back before that work.
+    let t_cacache = Instant::now();
+    let mut integrities = collect_unique_integrities(&plan)?;
+    if let GitResolution::NeedProbe { candidates, .. } = &git {
+        integrities.extend(candidates.iter().cloned());
+        integrities.sort();
+        integrities.dedup();
+    }
     // Held until the last Store Entry read (and the LRU touch) so `gc` cannot evict an entry
     // between its lookup and the reads that materialize it. A plan without Store Entries reads
     // nothing, so it needs neither the lock nor a writable store.
@@ -1002,6 +1111,31 @@ pub fn run_fast_path(
     } else {
         timings.cacache = t_cacache.elapsed();
     }
+    match git {
+        GitResolution::NeedKeys(nodes) => {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Git, None, elapsed);
+            }
+            let mut result = FastPathResult::fallback(String::new(), elapsed);
+            result.status = FastPathStatus::Git;
+            result.reason = None;
+            result.git_nodes = nodes;
+            return Ok(result);
+        }
+        GitResolution::NeedProbe { probes, .. } => {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::GitProbe, None, elapsed);
+            }
+            let mut result = FastPathResult::fallback(String::new(), elapsed);
+            result.status = FastPathStatus::GitProbe;
+            result.reason = None;
+            result.git_probe = probes;
+            return Ok(result);
+        }
+        GitResolution::NoGit | GitResolution::Resolved | GitResolution::Fallback(_) => {}
+    }
 
     // 4b. Inspect unpacked Store Entries (for `hasInstallScript` and `binding.gyp`) and workspace
     //     manifests to resolve the rebuild.js-ordered script plan and npm 11+/12+ unreviewed
@@ -1009,6 +1143,7 @@ pub fn run_fast_path(
     let resolved_scripts = match resolve_plan_scripts(
         &opts.cwd,
         &plan,
+        &git_locations,
         &manifests,
         &store,
         &policy,
@@ -1323,6 +1458,176 @@ pub fn run_fast_path(
     Ok(result)
 }
 
+/// What [`resolve_git_nodes`] decided for a plan's Git dependencies.
+enum GitResolution {
+    /// The plan has none.
+    NoGit,
+    /// The hook must build their keys.
+    NeedKeys(Vec<GitNodeRequest>),
+    /// The hook must learn which source pacote would use for these hosted ones. `candidates` are
+    /// the Store Entries their records name, plus the ones already found for the other Git nodes:
+    /// all must be present before the hook probes a host, so a missing entry falls back first.
+    NeedProbe {
+        probes: Vec<GitProbeRequest>,
+        candidates: Vec<Integrity>,
+    },
+    /// Every Git node is now a [`PlannedNodeKind::Package`] for the Store Entry its record names.
+    Resolved,
+    /// npm must install them.
+    Fallback(String),
+}
+
+/// Finds the Store Entry the Git Memo records for every Git dependency of `plan`, under the keys
+/// the hook built from npm's resolved config ([`FastPathOptions::git`]), and turns each Git node
+/// into a [`PlannedNodeKind::Package`] for it. The node keeps the lockfile's `resolved` and, like
+/// npm, no integrity ([`DerivedIntegrity`] with no lockfile value): npm writes the lockfile entry
+/// unchanged to the Hidden Lockfile and passes `null` to scripts as `npm_package_integrity`.
+///
+/// Reads the Git Memo only. It never creates the store's secret or writes a record: a store
+/// without the secret has no record, so the install falls back before the hook loads npm's config.
+/// A non-hosted repository is only ever cloned, so its key's source is `clone`. For a hosted one
+/// the hook names the source once it has probed the host the way pacote does; until then every
+/// recorded source is a candidate.
+fn resolve_git_nodes(opts: &FastPathOptions, plan: &mut Plan, store: &Store) -> GitResolution {
+    let git_nodes: Vec<usize> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| matches!(node.kind, PlannedNodeKind::Git { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    if git_nodes.is_empty() {
+        return GitResolution::NoGit;
+    }
+    if opts.env.get(GIT_CACHE_ENV).is_some_and(|v| v == "0") {
+        return GitResolution::Fallback(GIT_CACHE_DISABLED_REASON.to_owned());
+    }
+    let memo = GitMemo::new(store.root());
+    let secret = match memo.secret() {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return GitResolution::Fallback(format!("{GIT_MISS_REASON}: no Git Memo record"));
+        }
+        Err(err) => {
+            return GitResolution::Fallback(format!(
+                "{GIT_MISS_REASON}: unreadable Git Memo secret: {err}"
+            ));
+        }
+    };
+    let Some(keys) = &opts.git else {
+        return GitResolution::NeedKeys(
+            git_nodes
+                .iter()
+                .filter_map(|&i| {
+                    let node = &plan.nodes[i];
+                    match &node.kind {
+                        PlannedNodeKind::Git {
+                            resolved,
+                            integrity,
+                            root_dependency,
+                        } => Some(GitNodeRequest {
+                            location: node.path.clone(),
+                            name: node.name.clone(),
+                            resolved: resolved.clone(),
+                            has_integrity: integrity.as_deref().is_some_and(|i| !i.is_empty()),
+                            root_dependency: *root_dependency,
+                        }),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        );
+    };
+
+    let mut found: Vec<(usize, Integrity)> = Vec::new();
+    let mut probes: Vec<GitProbeRequest> = Vec::new();
+    let mut candidates: Vec<Integrity> = Vec::new();
+    for &i in &git_nodes {
+        let node = &plan.nodes[i];
+        let PlannedNodeKind::Git { resolved, .. } = &node.kind else {
+            continue;
+        };
+        let key_reason = |detail: &str| {
+            GitResolution::Fallback(format!("{GIT_KEY_REASON}: `{}` {detail}", node.path))
+        };
+        let Some(input) = keys.nodes.get(&node.path) else {
+            return key_reason("has no key");
+        };
+        if input.key.resolved != *resolved {
+            return key_reason("has a key for another `resolved`");
+        }
+        let sources: &[GitSource] = match (input.hosted, input.source) {
+            (false, None | Some(GitSource::Clone)) => &[GitSource::Clone],
+            (false, Some(GitSource::Tarball)) => return key_reason("has no host tarball"),
+            (true, Some(GitSource::Tarball)) => &[GitSource::Tarball],
+            (true, Some(GitSource::Clone)) => &[GitSource::Clone],
+            (true, None) => &GitSource::ALL,
+        };
+        let mut recorded: Vec<(GitSource, Integrity)> = Vec::new();
+        for &source in sources {
+            let mut inputs = input.key.clone();
+            inputs.source = Some(source);
+            match inputs.prepare() {
+                Ok(prepared) => {
+                    if let Some(integrity) = memo.get(&prepared.key(&secret)) {
+                        recorded.push((source, integrity));
+                    }
+                }
+                Err(err) => return key_reason(&err.to_string()),
+            }
+        }
+        if recorded.is_empty() {
+            return GitResolution::Fallback(format!(
+                "{GIT_MISS_REASON}: no Git Memo record for `{}`",
+                node.path
+            ));
+        }
+        if input.hosted && input.source.is_none() {
+            probes.push(GitProbeRequest {
+                location: node.path.clone(),
+                sources: recorded.iter().map(|(source, _)| *source).collect(),
+            });
+            candidates.extend(recorded.into_iter().map(|(_, integrity)| integrity));
+        } else if let Some((_, integrity)) = recorded.into_iter().next() {
+            found.push((i, integrity));
+        }
+    }
+    if !probes.is_empty() {
+        candidates.extend(found.into_iter().map(|(_, integrity)| integrity));
+        return GitResolution::NeedProbe { probes, candidates };
+    }
+    for (i, integrity) in found {
+        let node = &mut plan.nodes[i];
+        if let PlannedNodeKind::Git {
+            resolved,
+            integrity: lockfile,
+            ..
+        } = &node.kind
+        {
+            // The Store Entry holds what npm prepared, found through the Git Memo; npm keeps the
+            // lockfile's own `integrity`, if any, like one found locally.
+            node.kind = PlannedNodeKind::Package {
+                integrity: integrity.to_sri(),
+                resolved: Some(resolved.clone()),
+                derived: Some(DerivedIntegrity {
+                    lockfile: lockfile.clone(),
+                    sha1: None,
+                }),
+            };
+        }
+    }
+    GitResolution::Resolved
+}
+
+/// The error for a Git node that reached a step after [`resolve_git_nodes`] without resolving.
+fn unresolved_git_node(path: &str) -> FastPathError {
+    FastPathError::Io {
+        operation: "resolve_git_node",
+        path: PathBuf::from(path),
+        source: io::Error::other("Git dependency without a Store Entry"),
+    }
+}
+
 /// The dependencies the build cache may serve or save (see [`plan_build_candidates`]). None when
 /// npm's `umask` config clears a bit the process umask keeps: npm extracts packages under both
 /// masks, but scripts create files under the process umask alone, so a built folder would not
@@ -1353,6 +1658,7 @@ fn build_candidates(
 fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> ScriptPackage<'_> {
     let (resolved, is_workspace) = match &node.kind {
         PlannedNodeKind::Package { resolved, .. } => (resolved.as_deref(), false),
+        PlannedNodeKind::Git { resolved, .. } => (Some(resolved.as_str()), false),
         PlannedNodeKind::Link { .. } => (None, true),
     };
     ScriptPackage {
@@ -1398,9 +1704,14 @@ fn read_pkg_install_scripts(dir: &Path, include_prepare: bool) -> Vec<(Lifecycle
         .collect()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "script planning reads the plan, its Git origins, manifests, store, and policy"
+)]
 fn resolve_plan_scripts(
     cwd: &Path,
     plan: &Plan,
+    git_locations: &BTreeSet<String>,
     manifests: &crate::lockfile::ProjectManifests<'_>,
     store: &Store,
     policy: &Policy,
@@ -1429,8 +1740,20 @@ fn resolve_plan_scripts(
                     continue;
                 }
 
-                let events = read_pkg_install_scripts(entry_dir, false);
-                if events.is_empty() {
+                // `install-scripts.js` also lists the `prepare` of a Git dependency, whose edges
+                // aren't registry specs, once it reads the scripts from disk (only for a
+                // `hasInstallScript` entry). `rebuild.js` runs `prepare` only for links: pacote
+                // ran it in the clone before packing.
+                let listed = read_pkg_install_scripts(
+                    entry_dir,
+                    node.mutable && git_locations.contains(&node.path),
+                );
+                let events: Vec<(LifecycleEvent, String)> = listed
+                    .iter()
+                    .filter(|(event, _)| *event != LifecycleEvent::Prepare)
+                    .cloned()
+                    .collect();
+                if listed.is_empty() {
                     // Mirrors `@npmcli/arborist/lib/install-scripts.js#L81-L108`: a lockfile
                     // `hasInstallScript: true` package whose unpacked tarball has no scripts and
                     // no `binding.gyp` (e.g. `fsevents@2.3.2`) has nothing for `rebuild.js` to
@@ -1460,21 +1783,24 @@ fn resolve_plan_scripts(
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         if policy.is_unreviewed(&script_pkg) {
-                            unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                            unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
                         }
-                        dep_runs.push(NodeScriptInfo {
-                            node,
-                            cwd_rel: node.path.clone(),
-                            is_workspace: false,
-                            events,
-                        });
+                        if !events.is_empty() {
+                            dep_runs.push(NodeScriptInfo {
+                                node,
+                                cwd_rel: node.path.clone(),
+                                is_workspace: false,
+                                events,
+                            });
+                        }
                     }
                     Decision::Skip(SkipReason::Unreviewed) => {
-                        unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                        unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
                     }
                     Decision::Skip(_) => {}
                 }
             }
+            PlannedNodeKind::Git { .. } => return Err(unresolved_git_node(&node.path)),
             PlannedNodeKind::Link { link_target } => {
                 let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
                     continue;
@@ -1585,12 +1911,16 @@ fn build_noop_or_fallback(
                         Decision::Skip(_) => {}
                     }
                 }
-                PlannedNodeKind::Package { .. } if npm_major >= 11 => {
+                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+                    if npm_major >= 11 =>
+                {
                     let pkg_dir = opts.cwd.join(&node.path);
                     if !node.mutable && !pkg_dir.join("binding.gyp").is_file() {
                         continue;
                     }
-                    let events = read_pkg_install_scripts(&pkg_dir, false);
+                    // A Git dependency's `prepare` is listed as in `resolve_plan_scripts`.
+                    let git = matches!(node.kind, PlannedNodeKind::Git { .. });
+                    let events = read_pkg_install_scripts(&pkg_dir, node.mutable && git);
                     let effective_events = if events.is_empty() && node.mutable {
                         vec![(
                             LifecycleEvent::Install,
@@ -1618,7 +1948,7 @@ fn build_noop_or_fallback(
                             .push(make_unreviewed_entry(&script_pkg, &effective_events));
                     }
                 }
-                PlannedNodeKind::Package { .. } => {}
+                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {}
             }
         }
     }
@@ -1723,6 +2053,12 @@ fn assemble_rebuild_ordered_scripts(
                     None => Some(integrity.clone()),
                 },
             ),
+            // npm never records an integrity for a Git dependency.
+            PlannedNodeKind::Git {
+                resolved,
+                integrity,
+                ..
+            } => (Some(resolved.clone()), integrity.clone()),
             PlannedNodeKind::Link { .. } => (None, None),
         };
         let (optional_remove_paths, optional_remove_bins) = if info.node.optional {
@@ -2171,6 +2507,7 @@ fn materialize_plan_nodes(
                             })?;
                     pkg_tasks.push((node, entry.path().to_path_buf(), dst));
                 }
+                PlannedNodeKind::Git { .. } => return Err(unresolved_git_node(&node.path)),
                 PlannedNodeKind::Link { link_target } => {
                     let parent_posix = node.path.rsplit_once('/').map_or("", |(p, _)| p);
                     let rel_target = relative_posix_path(parent_posix, link_target);
