@@ -1,7 +1,9 @@
 //! Package Store maintenance: usage statistics and garbage collection of Store Entries.
 //!
 //! Both operations walk only the store's own layout (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`
-//! plus [`STAGING_PREFIX`] staging directories beside them) and never follow symlinks.
+//! for read-only Store Entries, `<root>/v2/writable-entries/<hex[0..2]>/<hex[2..]>` for writable
+//! ones, plus [`STAGING_PREFIX`] staging directories beside them or directly inside either
+//! entries directory) and never follow symlinks.
 
 use std::{
     ffi::OsString,
@@ -16,8 +18,8 @@ use thiserror::Error;
 use crate::{
     fs_ops::rename_managed,
     store::{
-        Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store, StoreError,
-        ensure_dir_owner_writable, remove_tree_force, seal_dir_read_only,
+        EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store,
+        StoreError, ensure_dir_owner_writable, remove_tree_force, seal_entry_root,
     },
     store_lock::EvictLock,
 };
@@ -35,7 +37,8 @@ static TOMBSTONE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Errors returned by Package Store maintenance operations.
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
-    /// `v2` or `v2/entries` is a symlink or not a directory, so walking it could leave the store.
+    /// `v2`, `v2/entries`, or `v2/writable-entries` is a symlink or not a directory, so walking it
+    /// could leave the store.
     #[error("Package Store layout directory `{path}` is a symlink or not a directory")]
     UnsafeLayout {
         /// Offending layout directory.
@@ -95,6 +98,8 @@ pub struct EntryInfo {
     pub integrity: Integrity,
     /// Store Entry root directory.
     pub path: PathBuf,
+    /// Which entries directory the Store Entry is in.
+    pub kind: EntryKind,
     /// Entry directory mtime, which installs bump on use (LRU). It can lag the real last use by
     /// up to [`crate::store::LRU_TOUCH_INTERVAL`], because a use inside that window skips the
     /// write.
@@ -117,8 +122,11 @@ impl EntryInfo {
 /// Disk usage summary of a Package Store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreUsage {
-    /// Number of Store Entries.
+    /// Number of Store Entries of both kinds. An entry migrated to the writable entries directory
+    /// counts twice until `gc` evicts its read-only copy.
     pub entries: u64,
+    /// How many of [`StoreUsage::entries`] are writable Store Entries.
+    pub writable_entries: u64,
     /// Sum of the apparent sizes of every regular file in every Store Entry.
     pub logical_bytes: u64,
     /// Blocks allocated to the Store Entries (inodes counted once), when the platform reports
@@ -167,6 +175,11 @@ pub fn usage(store: &Store) -> Result<StoreUsage, MaintenanceError> {
     let layout = scan(store)?;
     let mut out = StoreUsage {
         entries: layout.entries.len() as u64,
+        writable_entries: layout
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Writable)
+            .count() as u64,
         staging_dirs: layout.staging.len() as u64,
         ..StoreUsage::default()
     };
@@ -316,10 +329,11 @@ fn retire_entry(
     let Some(shard) = entry.path.parent() else {
         return Ok(None);
     };
-    // Restore owner write permission (`0o700`) before renaming: Store Entries are sealed to
-    // `0o555`, and macOS <= 15 / classic BSD kernels fail `rename(2)` on a read-only directory
-    // with `EACCES` even for same-parent renames. `chmod(2)` does not alter `mtime`, so the
-    // `touched_since_scan` check below stays accurate.
+    // Restore owner write permission (`0o700`) before renaming: read-only Store Entries are
+    // sealed to `0o555`, and macOS <= 15 / classic BSD kernels fail `rename(2)` on a read-only
+    // directory with `EACCES` even for same-parent renames. A writable entry's `0o755` root is
+    // left as it is. `chmod(2)` does not alter `mtime`, so the `touched_since_scan` check below
+    // stays accurate.
     match ensure_dir_owner_writable(&entry.path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -337,7 +351,7 @@ fn retire_entry(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             // Best-effort re-seal if the live entry is still in place after a failed rename.
-            let _ = seal_dir_read_only(&entry.path);
+            let _ = seal_entry_root(&entry.path, entry.kind);
             return Err(MaintenanceError::Retire {
                 path: entry.path.clone(),
                 source,
@@ -350,9 +364,9 @@ fn retire_entry(
         .is_ok_and(|mtime| mtime >= cutoff);
     // Restoring fails if an Ingestion re-published the entry meanwhile; deleting the stale copy
     // is then correct. The tombstone is still owner-writable across the restore rename, then
-    // re-sealed back to `0o555` once restored.
+    // gets its published root mode back once restored (`0o555`, or `0o755` for a writable entry).
     if touched_since_scan && rename_managed(&tombstone, &entry.path).is_ok() {
-        match seal_dir_read_only(&entry.path) {
+        match seal_entry_root(&entry.path, entry.kind) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(source) => {
@@ -394,32 +408,70 @@ struct Layout {
     staging: Vec<StagingDir>,
 }
 
-/// Walks `<root>/v2/entries` in sorted order without following symlinks. Anything that is not a
-/// shard directory, a Store Entry directory, or a staging directory is ignored.
+/// Walks `<root>/v2/entries` and `<root>/v2/writable-entries` in sorted order without following
+/// symlinks. Anything that is not a shard directory, a Store Entry directory, or a staging
+/// directory is ignored. Staging directories directly inside either entries directory (such as a
+/// killed writable-entry probe's) count too.
 fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     let mut layout = Layout::default();
     let version_dir = store.root().join(STORE_VERSION_DIR);
-    let entries_dir = store.entries_dir();
-    for dir in [&version_dir, &entries_dir] {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(MaintenanceError::UnsafeLayout { path: dir.clone() }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(layout),
-            Err(source) => {
-                return Err(MaintenanceError::Read {
-                    path: dir.clone(),
-                    source,
-                });
-            }
+    if !real_dir_or_missing(&version_dir)? {
+        return Ok(layout);
+    }
+    for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+        let entries_dir = store.entries_dir_of(kind);
+        if real_dir_or_missing(&entries_dir)? {
+            scan_entries_dir(&entries_dir, kind, &mut layout)?;
         }
     }
+    Ok(layout)
+}
 
-    for (shard_name, shard_path) in sorted_real_dirs(&entries_dir)? {
-        let Some(shard) = shard_name.to_str().filter(|s| is_lower_hex(s, SHARD_LEN)) else {
+/// Returns `true` when `dir` is a real directory and `false` when it is missing. A symlink or any
+/// other file type is an [`MaintenanceError::UnsafeLayout`].
+fn real_dir_or_missing(dir: &Path) -> Result<bool, MaintenanceError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(MaintenanceError::UnsafeLayout {
+            path: dir.to_path_buf(),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(MaintenanceError::Read {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn scan_entries_dir(
+    entries_dir: &Path,
+    kind: EntryKind,
+    layout: &mut Layout,
+) -> Result<(), MaintenanceError> {
+    for (shard_name, shard_path) in sorted_real_dirs(entries_dir)? {
+        let Some(shard_name) = shard_name.to_str() else {
             continue;
         };
+        if shard_name.starts_with(STAGING_PREFIX) {
+            if let Some(staging) = staging_dir(shard_path)? {
+                layout.staging.push(staging);
+            }
+            continue;
+        }
+        if !is_lower_hex(shard_name, SHARD_LEN) {
+            continue;
+        }
         for (name, path) in sorted_real_dirs(&shard_path)? {
             let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(STAGING_PREFIX) {
+                if let Some(staging) = staging_dir(path)? {
+                    layout.staging.push(staging);
+                }
+                continue;
+            }
+            let Some(integrity) = integrity_from_hex(shard_name, name) else {
                 continue;
             };
             let meta = match fs::symlink_metadata(&path) {
@@ -427,26 +479,37 @@ fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(source) => return Err(MaintenanceError::Read { path, source }),
             };
-            let mtime = meta.modified().map_err(|source| MaintenanceError::Read {
+            let last_used = meta.modified().map_err(|source| MaintenanceError::Read {
                 path: path.clone(),
                 source,
             })?;
-            if name.starts_with(STAGING_PREFIX) {
-                layout.staging.push(StagingDir {
-                    path,
-                    mtime,
-                    ctime: change_time(&meta),
-                });
-            } else if let Some(integrity) = integrity_from_hex(shard, name) {
-                layout.entries.push(EntryInfo {
-                    integrity,
-                    path,
-                    last_used: mtime,
-                });
-            }
+            layout.entries.push(EntryInfo {
+                integrity,
+                path,
+                kind,
+                last_used,
+            });
         }
     }
-    Ok(layout)
+    Ok(())
+}
+
+/// Reads the staging directory `path`, or `None` if it vanished.
+fn staging_dir(path: PathBuf) -> Result<Option<StagingDir>, MaintenanceError> {
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(MaintenanceError::Read { path, source }),
+    };
+    let mtime = meta.modified().map_err(|source| MaintenanceError::Read {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(Some(StagingDir {
+        path,
+        mtime,
+        ctime: change_time(&meta),
+    }))
 }
 
 /// Lists the real (non-symlink) subdirectories of `dir`, sorted by name. A directory removed
@@ -957,6 +1020,7 @@ mod tests {
         let info = EntryInfo {
             integrity: *entry.integrity(),
             path: entry.path().to_path_buf(),
+            kind: entry.kind(),
             last_used: old_time,
         };
         let cutoff = now - days(30);
@@ -985,50 +1049,171 @@ mod tests {
         remove_tree_force(&tombstone).unwrap();
     }
 
+    /// Publishes writable Store Entries, as a `clonefile` store does.
+    struct WritableCopier;
+
+    impl crate::store::TreeCopier for WritableCopier {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            crate::store::PlainCopier.copy_tree(src, dst)
+        }
+
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
     #[test]
-    fn retire_entry_restores_touched_entry_and_reseals_read_only() {
+    fn retire_entry_restores_touched_entry_and_reseals_it() {
+        // (store, root mode the restored entry must get back)
+        let read_only_tmp = TempDir::new().unwrap();
+        let writable_tmp = TempDir::new().unwrap();
+        let stores = [
+            (Store::new(read_only_tmp.path()), 0o555),
+            (
+                Store::with_copier(writable_tmp.path(), WritableCopier),
+                0o755,
+            ),
+        ];
+        for (store, sealed_mode) in stores {
+            let now = SystemTime::now();
+            let entry = ingest(&store, 0x52, "touched-in-flight");
+            assert_eq!(entry.kind() == EntryKind::Writable, sealed_mode == 0o755);
+            let old_time = now - days(40);
+            // Simulate an install touching the entry after scan recorded `old_time`.
+            let touched_time = now - days(1);
+            set_mtime(entry.path(), touched_time);
+
+            let info = EntryInfo {
+                integrity: *entry.integrity(),
+                path: entry.path().to_path_buf(),
+                kind: entry.kind(),
+                last_used: old_time,
+            };
+            let cutoff = now - days(30);
+            let retired = retire_entry(&info, cutoff).unwrap();
+            assert!(retired.is_none(), "touched entry must be restored");
+            assert!(entry.path().is_dir());
+
+            let mtime_after = fs::symlink_metadata(entry.path())
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert!(
+                mtime_after >= cutoff,
+                "chmod and rename round-trip must preserve the recent mtime"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::symlink_metadata(entry.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode, sealed_mode,
+                    "restored Store Entry must get its published root mode back"
+                );
+            }
+
+            // No tombstone left in the shard.
+            let shard = entry.path().parent().unwrap();
+            let shard_entries: Vec<_> = fs::read_dir(shard).unwrap().collect();
+            assert_eq!(shard_entries.len(), 1);
+
+            // An untouched entry is retired and deleted like any other.
+            set_mtime(entry.path(), old_time);
+            let tombstone = retire_entry(&info, cutoff).unwrap().unwrap();
+            remove_tree_force(&tombstone).unwrap();
+            assert!(store.lookup(entry.integrity()).is_none());
+        }
+    }
+
+    #[test]
+    fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
         let tmp = TempDir::new().unwrap();
-        let store = Store::new(tmp.path());
+        let ro_store = Store::new(tmp.path());
+        let rw_store = Store::with_copier(tmp.path(), WritableCopier);
         let now = SystemTime::now();
-        let entry = ingest(&store, 0x52, "touched-in-flight");
-        let old_time = now - days(40);
-        // Simulate an install touching the entry after scan recorded `old_time`.
-        let touched_time = now - days(1);
-        set_mtime(entry.path(), touched_time);
 
-        let info = EntryInfo {
-            integrity: *entry.integrity(),
-            path: entry.path().to_path_buf(),
-            last_used: old_time,
-        };
-        let cutoff = now - days(30);
-        let retired = retire_entry(&info, cutoff).unwrap();
-        assert!(retired.is_none(), "touched entry must be restored");
-        assert!(entry.path().is_dir());
+        let ro_old = ingest(&ro_store, 0x61, "ro-old");
+        let ro_fresh = ingest(&ro_store, 0x62, "ro-fresh");
+        let rw_old = ingest(&rw_store, 0x63, "rw-old");
+        let rw_fresh = ingest(&rw_store, 0x64, "rw-fresh");
+        assert_eq!(ro_old.kind(), EntryKind::ReadOnly);
+        assert_eq!(ro_fresh.kind(), EntryKind::ReadOnly);
+        assert_eq!(rw_old.kind(), EntryKind::Writable);
+        assert_eq!(rw_fresh.kind(), EntryKind::Writable);
 
-        let mtime_after = fs::symlink_metadata(entry.path())
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(
-            mtime_after >= cutoff,
-            "chmod and rename round-trip must preserve the recent mtime"
+        // A migrated entry: once this build uses only the writable copy, the read-only copy
+        // ages out like any unused entry.
+        let migrated_ro = ingest(&ro_store, 0x65, "migrated");
+        let migrated_rw = rw_store.migrate(&migrated_ro).unwrap();
+        assert_eq!(migrated_rw.kind(), EntryKind::Writable);
+
+        set_mtime(ro_old.path(), now - days(40));
+        set_mtime(rw_old.path(), now - days(35));
+        set_mtime(ro_fresh.path(), now - days(2));
+        set_mtime(rw_fresh.path(), now - days(1));
+        set_mtime(migrated_ro.path(), now - days(45));
+        set_mtime(migrated_rw.path(), now - days(1));
+
+        // Abandoned staging directories in both entries directories, including a killed
+        // writable-entry probe's directly inside `v2/writable-entries`.
+        let stale = [
+            ro_store.entries_dir().join("61").join(".tmp-killed-ingest"),
+            rw_store
+                .writable_entries_dir()
+                .join("63")
+                .join(".tmp-killed-migration"),
+            rw_store.writable_entries_dir().join(".tmp-probe-killed"),
+        ];
+        for dir in &stale {
+            fs::create_dir_all(dir.join("lib")).unwrap();
+            set_mtime(dir, now - days(1));
+        }
+
+        let usage_before = usage(&ro_store).unwrap();
+        assert_eq!(usage_before.entries, 6);
+        assert_eq!(usage_before.writable_entries, 3);
+        assert_eq!(usage_before.staging_dirs, 3);
+
+        let report = collect_garbage(
+            &ro_store,
+            &GcOptions {
+                older_than: days(30),
+                // Two hours ahead, so the staging dirs' real ctime (just now) also counts as
+                // stale.
+                now: now + Duration::from_secs(2 * 3600),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.removed.len(), 3);
+        assert_eq!(report.kept, 3);
+        assert!(!ro_old.path().exists());
+        assert!(!rw_old.path().exists());
+        assert!(!migrated_ro.path().exists());
+        assert!(ro_fresh.path().is_dir());
+        assert!(rw_fresh.path().is_dir());
+        assert_eq!(
+            ro_store.lookup(migrated_rw.integrity()).unwrap(),
+            migrated_rw
         );
-
+        let mut stale_removed = report.stale_staging.clone();
+        stale_removed.sort();
+        let mut stale_expected = stale.to_vec();
+        stale_expected.sort();
+        assert_eq!(stale_removed, stale_expected);
+        assert!(stale.iter().all(|dir| !dir.exists()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::symlink_metadata(entry.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o555, "restored Store Entry must be re-sealed 0o555");
+            let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(ro_fresh.path()), 0o555);
+            assert_eq!(mode(rw_fresh.path()), 0o755);
         }
-
-        // No tombstone left in the shard.
-        let shard = entry.path().parent().unwrap();
-        let shard_entries: Vec<_> = fs::read_dir(shard).unwrap().collect();
-        assert_eq!(shard_entries.len(), 1);
     }
 }

@@ -29,7 +29,7 @@ Populating the Package Store offline by unpacking compressed tarballs already pr
 _Avoid_: npm cache reader
 
 **Store Entry**:
-An immutable unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash.
+An unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash and never changed after Ingestion. Read-only entries live in `v2/entries`; on stores where Materialization clones whole directories (macOS APFS), writable entries live in `v2/writable-entries` with npm's modes under umask `022` ([ADR 0004](docs/adr/0004-writable-store-entries-on-cow-stores.md)).
 _Avoid_: cached package, store folder, package blob
 
 **Integrity Memo**:

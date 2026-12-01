@@ -131,40 +131,22 @@ fn nlink(path: &Path) -> u64 {
     fs::symlink_metadata(path).unwrap().nlink()
 }
 
-/// Asserts every Store Entry (and everything inside it) is read-only. Shard directories stay
-/// writable so Ingestion can stage into them.
 #[cfg(unix)]
 #[cfg(test)]
-fn assert_store_read_only(store: &Path) {
-    fn walk(dir: &Path) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let meta = fs::symlink_metadata(&path).unwrap();
-            if meta.is_symlink() {
-                continue;
-            }
-            assert_eq!(
-                mode(&path) & 0o222,
-                0,
-                "store path `{}` is writable",
-                path.display()
-            );
-            if meta.is_dir() {
-                walk(&path);
-            }
-        }
-    }
-    for shard in fs::read_dir(store.join("v2/entries")).unwrap() {
-        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
-            let entry = entry.unwrap().path();
-            assert_eq!(
-                mode(&entry) & 0o222,
-                0,
-                "Store Entry `{}` is writable",
-                entry.display()
-            );
-            walk(&entry);
-        }
+fn assert_store_published(store: &Path) {
+    let writable = common::assert_store_entries_published(store);
+    let clone_supported = cfg!(target_os = "macos")
+        && npm_reflink_fs::probe(store, store).is_ok_and(|c| c.clone_supported);
+    if clone_supported {
+        assert!(
+            writable > 0,
+            "clonefile store should publish writable Store Entries"
+        );
+    } else {
+        assert_eq!(
+            writable, 0,
+            "non-clonefile store must keep Store Entries read-only"
+        );
     }
 }
 
@@ -286,7 +268,7 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
             assert_ne!(mode(&dest.join("bin/cli.js")) & 0o200, 0);
         }
         assert_eq!(nlink(&nm.join("scripted/build.js")), 1);
-        assert_store_read_only(&store);
+        assert_store_published(&store);
     }
 
     worker.finish();
@@ -349,7 +331,7 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     assert_eq!(resp["hit"], false, "{resp}");
 
     #[cfg(unix)]
-    assert_store_read_only(&store);
+    assert_store_published(&store);
     worker.finish();
 }
 
@@ -398,11 +380,17 @@ fn worker_ingests_copies_only_under_masks_that_keep_execute_bits() {
         &json!({"id": 3, "op": "ingest", "integrity": integrity(7), "src": src, "umask": 0o022}),
     );
     assert_eq!(resp, json!({"id": 3, "ok": true, "ingested": "copied"}));
-    let entry = store
-        .join("v2/entries")
-        .join(&Integrity::from_sha512_bytes([7; 64]).hex()[..2])
-        .join(&Integrity::from_sha512_bytes([7; 64]).hex()[2..]);
-    assert_eq!(mode(&entry.join("scripts/owner.sh")), 0o544);
+    let entry = npm_reflink_core::store::Store::new(&store)
+        .lookup(&Integrity::from_sha512_bytes([7; 64]))
+        .unwrap();
+    let expected_owner_exec = match entry.kind() {
+        npm_reflink_core::store::EntryKind::Writable => 0o744,
+        npm_reflink_core::store::EntryKind::ReadOnly => 0o544,
+    };
+    assert_eq!(
+        mode(&entry.path().join("scripts/owner.sh")),
+        expected_owner_exec
+    );
 
     // (request umask, package root, package dir, owner-only executable)
     for (n, (umask, root, dir, owner_exec)) in
@@ -425,7 +413,7 @@ fn worker_ingests_copies_only_under_masks_that_keep_execute_bits() {
         assert_eq!(mode(&dest.join("package.json")), 0o666 & !0o002 & !umask);
         assert_eq!(mode(&dest.join("scripts/owner.sh")), owner_exec);
     }
-    assert_store_read_only(&store);
+    assert_store_published(&store);
     worker.finish();
 }
 

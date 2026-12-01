@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,6 +14,8 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use thiserror::Error;
+
+use crate::umask::Umask;
 
 /// Environment variable overriding the default Package Store root directory.
 pub const STORE_DIR_ENV: &str = "NPM_REFLINK_DIR";
@@ -27,10 +29,52 @@ pub const STAGING_PREFIX: &str = ".tmp-";
 
 /// On-disk schema version directory inside the Package Store root.
 ///
-/// `v2` Store Entries keep each file's execute bits from the tarball (`0o444 | (mode & 0o111)`).
-/// `v1` entries collapsed them to `0o555` or `0o444`, so they are never read: a `v1` directory
-/// left by an older build is ignored, and every package is ingested again under `v2`.
+/// `v2` Store Entries keep each file's execute bits from the tarball: read-only entries as
+/// `0o444 | (mode & 0o111)`, writable entries (see [`WRITABLE_ENTRY_UMASK`]) as npm's mode under
+/// umask `0o022`. `v1` entries collapsed them to `0o555` or `0o444`, so they are never read: a `v1`
+/// directory left by an older build is ignored, and every package is ingested again under `v2`.
 pub const STORE_VERSION_DIR: &str = "v2";
+
+/// Directory under [`STORE_VERSION_DIR`] holding read-only Store Entries
+/// (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`). Every build reads it, including builds from
+/// before writable entries, so nothing in it is ever writable.
+pub const ENTRIES_DIR: &str = "entries";
+
+/// Directory under [`STORE_VERSION_DIR`] holding writable Store Entries
+/// (`<root>/v2/writable-entries/<hex[0..2]>/<hex[2..]>`). Builds from before writable entries
+/// never open it, so they can never hardlink a writable file into a project. Membership in this
+/// directory is what makes a Store Entry writable. See
+/// `docs/adr/0004-writable-store-entries-on-cow-stores.md`.
+pub const WRITABLE_ENTRIES_DIR: &str = "writable-entries";
+
+/// The umask whose npm modes a writable Store Entry records: directories (the root included)
+/// `0o755`, files `0o644`, and files with execute bits `0o644` plus those bits (`0o755` for a
+/// `0o755` tarball entry, `0o744` for a `0o744` one).
+///
+/// Ingestion publishes writable entries only where Materialization clones whole directories
+/// (macOS APFS `clonefile`), so a clone made under this umask with no npm `umask` config already
+/// has npm's modes and needs no `chmod` walk. Every other store keeps read-only entries
+/// (directories `0o555`, files `0o444` plus their execute bits).
+pub const WRITABLE_ENTRY_UMASK: Umask = Umask::new(0o022);
+
+/// Which of the two entry directories a Store Entry lives in, and so which modes it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntryKind {
+    /// In [`ENTRIES_DIR`]: files `0o444` plus their execute bits, directories `0o555`.
+    ReadOnly,
+    /// In [`WRITABLE_ENTRIES_DIR`]: npm's modes under [`WRITABLE_ENTRY_UMASK`].
+    Writable,
+}
+
+impl EntryKind {
+    /// Name of the directory under [`STORE_VERSION_DIR`] holding entries of this kind.
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => ENTRIES_DIR,
+            Self::Writable => WRITABLE_ENTRIES_DIR,
+        }
+    }
+}
 
 const SHA512_DIGEST_LEN: usize = 64;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -237,8 +281,12 @@ pub enum StoreError {
         reason: String,
     },
 
-    /// Failed to apply immutable read-only permissions to a Store Entry or staged tree.
-    #[error("failed to set read-only permissions on `{path}` for `{integrity}`: {source}")]
+    /// A staged package contains a special file (FIFO, socket, device node).
+    #[error("unsupported special file type at `{path}` for `{integrity}` during Ingestion")]
+    UnsupportedFileType { integrity: Integrity, path: PathBuf },
+
+    /// Failed to apply a Store Entry's published permissions to a Store Entry or staged tree.
+    #[error("failed to set Store Entry permissions on `{path}` for `{integrity}`: {source}")]
     SetPermissions {
         integrity: Integrity,
         path: PathBuf,
@@ -292,10 +340,15 @@ pub enum StoreError {
 pub const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// An immutable, content-addressed unpacked package directory in the Package Store.
+///
+/// Only [`Store`] creates one, after finding or publishing the entry, so a `StoreEntry` proves
+/// that its directory passed Ingestion's checks and that [`StoreEntry::kind`] says which modes it
+/// was published with.
 #[derive(Debug, Clone)]
 pub struct StoreEntry {
     integrity: Integrity,
     path: PathBuf,
+    kind: EntryKind,
     /// Root directory mtime read by [`Store::lookup`], or `None` for a freshly published entry
     /// (its mtime may have been cloned from the source tree, so it is not a reliable "last used").
     last_used: Option<SystemTime>,
@@ -303,7 +356,7 @@ pub struct StoreEntry {
 
 impl PartialEq for StoreEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.integrity == other.integrity && self.path == other.path
+        self.integrity == other.integrity && self.path == other.path && self.kind == other.kind
     }
 }
 
@@ -319,6 +372,11 @@ impl StoreEntry {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Returns which entry directory this Store Entry lives in, and so which modes it has.
+    pub fn kind(&self) -> EntryKind {
+        self.kind
+    }
 }
 
 /// Strategy for copying or cloning an unpacked package directory into a fresh staging path.
@@ -330,6 +388,26 @@ impl StoreEntry {
 pub trait TreeCopier: Send + Sync {
     /// Copies or clones the directory tree rooted at `src` to the non-existent path `dst`.
     fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()>;
+
+    /// Copies the published read-only Store Entry `src` to the non-existent staging path `dst`
+    /// for [`Store::migrate`], keeping its modes. [`Store::migrate`] checks the copy and gives it
+    /// writable modes afterwards, so an implementation that clones whole directories need not
+    /// walk it. Defaults to [`TreeCopier::copy_tree`].
+    fn copy_entry(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        self.copy_tree(src, dst)
+    }
+
+    /// Returns `true` when Store Entries may be published writable
+    /// ([`WRITABLE_ENTRY_UMASK`]) into `dir`, the store's [`WRITABLE_ENTRIES_DIR`], which may not
+    /// exist yet. Only a filesystem where Materialization clones whole directories qualifies,
+    /// because a writable Store Entry must never be hardlinked into `node_modules`. An
+    /// implementation that probes may create `dir` and must keep any scratch files inside a
+    /// [`STAGING_PREFIX`] directory in it, so `npm-reflink gc` removes what a killed probe leaves
+    /// behind. Defaults to `false`.
+    fn supports_writable_entries(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
 }
 
 /// Cross-platform fallback [`TreeCopier`] performing plain recursive filesystem copies.
@@ -379,7 +457,7 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Lexically checks that `target`, read from a symlink in `rel_dir` (relative to the package
 /// root), never climbs above the package root. This does not follow intermediate symlinks;
-/// [`validate_staged_symlinks`] additionally resolves the full chain.
+/// [`finalize_staged_tree`] additionally resolves the full chain.
 pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
         .components()
@@ -407,25 +485,37 @@ pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Resul
     Ok(())
 }
 
-/// Rejects any symlink in the staged tree rooted at `root` that is dangling, lexically climbs
-/// above the root, or resolves (following every intermediate symlink) outside the root.
+/// Checks the staged tree rooted at `root` and gives every file and directory inside it its
+/// Store Entry mode under `modes`, without changing `root` itself or following symlinks.
 ///
-/// Runs on the staged tree, so it applies to every [`TreeCopier`].
-fn validate_staged_symlinks(root: &Path, integrity: Integrity) -> Result<(), StoreError> {
-    let canonical_root = fs::canonicalize(root).map_err(|source| StoreError::CopyTree {
+/// Rejects special files (FIFOs, sockets, device nodes) and any symlink that is dangling,
+/// lexically climbs above the root, or resolves (following every intermediate symlink) outside
+/// the root. These are every check Materialization makes on a Store Entry, so a clone of a
+/// published entry can skip them. Runs on the staged tree, so it applies to every
+/// [`TreeCopier`] and every [`Store::ingest_with`] fill.
+fn finalize_staged_tree(
+    root: &Path,
+    integrity: Integrity,
+    modes: EntryKind,
+) -> Result<(), StoreError> {
+    let mut canonical_root: Option<PathBuf> = None;
+    finalize_staged_dir(
+        root,
+        root,
+        Path::new(""),
+        &mut canonical_root,
         integrity,
-        src: root.to_path_buf(),
-        dst: root.to_path_buf(),
-        source,
-    })?;
-    validate_symlinks_in(root, Path::new(""), &canonical_root, integrity)
+        modes,
+    )
 }
 
-fn validate_symlinks_in(
+fn finalize_staged_dir(
+    root: &Path,
     dir: &Path,
     rel_dir: &Path,
-    canonical_root: &Path,
+    canonical_root: &mut Option<PathBuf>,
     integrity: Integrity,
+    modes: EntryKind,
 ) -> Result<(), StoreError> {
     let io_err = |path: &Path, source: io::Error| StoreError::CopyTree {
         integrity,
@@ -439,10 +529,7 @@ fn validate_symlinks_in(
         let path = entry.path();
         let file_type = entry.file_type().map_err(|e| io_err(&path, e))?;
 
-        if file_type.is_dir() {
-            let child_rel = rel_dir.join(entry.file_name());
-            validate_symlinks_in(&path, &child_rel, canonical_root, integrity)?;
-        } else if file_type.is_symlink() {
+        if file_type.is_symlink() {
             let unsafe_link = |reason: String| StoreError::UnsafeSymlink {
                 integrity,
                 link: path.clone(),
@@ -450,15 +537,38 @@ fn validate_symlinks_in(
             };
             let target = fs::read_link(&path).map_err(|e| io_err(&path, e))?;
             lexical_target_within_root(rel_dir, &target).map_err(unsafe_link)?;
+            let root_canon = match canonical_root {
+                Some(existing) => existing.as_path(),
+                None => {
+                    let resolved = fs::canonicalize(root).map_err(|e| io_err(root, e))?;
+                    canonical_root.insert(resolved).as_path()
+                }
+            };
             let resolved = fs::canonicalize(&path)
                 .map_err(|e| unsafe_link(format!("cannot resolve `{}`: {e}", target.display())))?;
-            if !resolved.starts_with(canonical_root) {
+            if !resolved.starts_with(root_canon) {
                 return Err(unsafe_link(format!(
                     "`{}` resolves to `{}`",
                     target.display(),
                     resolved.display()
                 )));
             }
+        } else if file_type.is_dir() {
+            let child_rel = rel_dir.join(entry.file_name());
+            finalize_staged_dir(root, &path, &child_rel, canonical_root, integrity, modes)?;
+            let set_mode = match modes {
+                EntryKind::ReadOnly => seal_dir_read_only(&path),
+                EntryKind::Writable => set_dir_writable_entry_mode(&path),
+            };
+            set_mode.map_err(|source| StoreError::SetPermissions {
+                integrity,
+                path: path.clone(),
+                source,
+            })?;
+        } else if file_type.is_file() {
+            set_entry_file_mode(&path, integrity, modes)?;
+        } else {
+            return Err(StoreError::UnsupportedFileType { integrity, path });
         }
     }
 
@@ -525,6 +635,8 @@ pub fn resolve_store_root(
 pub struct Store {
     root: PathBuf,
     copier: Arc<dyn TreeCopier>,
+    /// Whether Ingestion publishes writable Store Entries, asked of the copier once.
+    writable_entries: Arc<OnceLock<bool>>,
 }
 
 impl fmt::Debug for Store {
@@ -541,9 +653,15 @@ impl Store {
 
     /// Creates a Package Store rooted at `root` with a custom [`TreeCopier`].
     pub fn with_copier(root: impl Into<PathBuf>, copier: impl TreeCopier + 'static) -> Self {
+        Self::with_shared_copier(root, Arc::new(copier))
+    }
+
+    /// Creates a Package Store rooted at `root` with a shared [`TreeCopier`].
+    pub fn with_shared_copier(root: impl Into<PathBuf>, copier: Arc<dyn TreeCopier>) -> Self {
         Self {
             root: root.into(),
-            copier: Arc::new(copier),
+            copier,
+            writable_entries: Arc::default(),
         }
     }
 
@@ -564,48 +682,104 @@ impl Store {
         &self.root
     }
 
-    /// Returns the Store Entries base directory (`<root>/v2/entries`).
+    /// Returns the read-only Store Entries directory (`<root>/v2/entries`).
     pub fn entries_dir(&self) -> PathBuf {
-        self.root.join(STORE_VERSION_DIR).join("entries")
+        self.entries_dir_of(EntryKind::ReadOnly)
     }
 
-    /// Computes the content-addressed path for a Store Entry:
+    /// Returns the writable Store Entries directory (`<root>/v2/writable-entries`).
+    pub fn writable_entries_dir(&self) -> PathBuf {
+        self.entries_dir_of(EntryKind::Writable)
+    }
+
+    /// Returns the directory holding Store Entries of `kind`.
+    pub fn entries_dir_of(&self, kind: EntryKind) -> PathBuf {
+        self.root.join(STORE_VERSION_DIR).join(kind.dir_name())
+    }
+
+    /// Computes the content-addressed path of the read-only Store Entry for `integrity`:
     /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`.
     pub fn entry_path(&self, integrity: &Integrity) -> PathBuf {
-        let hex = integrity.hex();
-        self.entries_dir().join(&hex[..2]).join(&hex[2..])
+        self.entry_path_of(integrity, EntryKind::ReadOnly)
     }
 
-    /// Looks up an existing Store Entry by its [`Integrity`].
+    /// Computes the content-addressed path of the Store Entry of `kind` for `integrity`:
+    /// `<root>/v2/<entries dir>/<hex[0..2]>/<hex[2..]>`.
+    pub fn entry_path_of(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
+        let hex = integrity.hex();
+        self.entries_dir_of(kind).join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Looks up an existing Store Entry by its [`Integrity`]: the writable entry first, then the
+    /// read-only one.
     ///
-    /// Returns `Some` only when the entry root is sealed read-only (`0o555` on Unix). If a prior
-    /// publication or GC retirement was interrupted while the root was temporarily owner-writable,
-    /// this attempts to re-seal the root before returning it; if sealing fails, returns `None` so
-    /// readers never consume an unsealed Store Entry.
+    /// A read-only entry is returned only when its root is sealed (`0o555` on Unix). If a prior
+    /// publication or GC retirement was interrupted while the root was temporarily
+    /// owner-writable, this attempts to re-seal the root before returning it; if sealing fails,
+    /// it returns `None` so readers never consume an unsealed read-only Store Entry. Lookup never
+    /// moves an entry between the two directories (see [`Store::migrate`]).
     pub fn lookup(&self, integrity: &Integrity) -> Option<StoreEntry> {
-        let path = self.entry_path(integrity);
+        self.lookup_kind(integrity, EntryKind::Writable)
+            .or_else(|| self.lookup_kind(integrity, EntryKind::ReadOnly))
+    }
+
+    fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
+        let version_dir = self.root.join(STORE_VERSION_DIR);
+        let entries_dir = self.entries_dir_of(kind);
+        let shard_dir = self.shard_dir(integrity, kind);
+        if !is_real_dir(&version_dir) || !is_real_dir(&entries_dir) || !is_real_dir(&shard_dir) {
+            return None;
+        }
+        let path = self.entry_path_of(integrity, kind);
         let meta = fs::symlink_metadata(&path).ok()?;
         if !meta.is_dir() {
             return None;
         }
-        if !is_dir_read_only(&meta) && seal_dir_read_only(&path).is_err() {
+        if kind == EntryKind::ReadOnly
+            && !is_dir_read_only(&meta)
+            && seal_dir_read_only(&path).is_err()
+        {
             return None;
         }
         Some(StoreEntry {
             integrity: *integrity,
             path,
+            kind,
             last_used: meta.modified().ok(),
+        })
+    }
+
+    /// Whether Ingestion publishes writable Store Entries into this store, asked of the copier
+    /// ([`TreeCopier::supports_writable_entries`]) once per [`Store`].
+    pub fn publishes_writable_entries(&self) -> bool {
+        *self.writable_entries.get_or_init(|| {
+            let version_dir = self.root.join(STORE_VERSION_DIR);
+            if matches!(fs::symlink_metadata(&version_dir), Ok(meta) if !meta.is_dir()) {
+                return false;
+            }
+            let writable_dir = self.writable_entries_dir();
+            if matches!(fs::symlink_metadata(&writable_dir), Ok(meta) if !meta.is_dir()) {
+                return false;
+            }
+            self.copier.supports_writable_entries(&writable_dir)
         })
     }
 
     /// Atomically ingests an unpacked package directory `src` into the Package Store.
     ///
-    /// Copies or clones `src` into `v2/entries/<hex[0..2]>/.tmp-<hex16>-<pid>-<rand>`, rejects
-    /// symlinks that are dangling or escape the package, marks all contents read-only (files
-    /// `0o444` plus their own execute bits, subdirectories `0o555`), keeps the staging root
-    /// owner-writable through the atomic rename into `v2/entries/<hex[0..2]>/<hex[2..]>`, and
-    /// seals the published root directory to `0o555`. Concurrent Ingestion races for the same
-    /// integrity clean up their staging directory and return the winning [`StoreEntry`].
+    /// Copies or clones `src` into a staging directory `.tmp-<hex16>-<pid>-<rand>` in the shard
+    /// of its final path, rejects special files and symlinks that are dangling or escape the
+    /// package, gives every file and directory its Store Entry mode, and atomically renames the
+    /// staged tree into place.
+    ///
+    /// When the store [publishes writable entries](Store::publishes_writable_entries), the entry
+    /// goes to `v2/writable-entries/<hex[0..2]>/<hex[2..]>` with npm's modes under
+    /// [`WRITABLE_ENTRY_UMASK`]. Otherwise it goes to `v2/entries/<hex[0..2]>/<hex[2..]>` with
+    /// read-only contents (files `0o444` plus their own execute bits, subdirectories `0o555`);
+    /// the staging root stays owner-writable through the rename, and the published root is
+    /// sealed to `0o555`. An existing entry of either kind is returned as it is. Concurrent
+    /// Ingestion races for the same integrity clean up their staging directory and return the
+    /// winning [`StoreEntry`].
     pub fn ingest_dir(&self, integrity: &Integrity, src: &Path) -> Result<StoreEntry, StoreError> {
         let is_src_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
         if !is_src_dir {
@@ -623,10 +797,8 @@ impl Store {
     ///
     /// The `dst` path passed to `fill` does not yet exist, while its parent shard directory is
     /// guaranteed to exist; `fill` must create `dst` as a directory and populate its contents.
-    /// After `fill` succeeds, the staged tree is validated against dangling or escaping symlinks,
-    /// its contents are marked read-only (files `0o444` plus their own execute bits,
-    /// subdirectories `0o555`), the staging root is kept owner-writable across the atomic rename
-    /// into its content-addressed Store Entry path, and the published root is sealed to `0o555`.
+    /// After `fill` succeeds, the staged tree is checked, given its Store Entry modes, and
+    /// published as [`Store::ingest_dir`] describes.
     ///
     /// If the Store Entry already exists before staging, `fill` is not called. Concurrent
     /// Ingestion races for the same integrity clean up the losing staging directory and return the
@@ -646,76 +818,164 @@ impl Store {
         fill: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
         if let Some(existing) = self.lookup(integrity) {
-            ensure_dir_read_only(existing.path(), *integrity)?;
             return Ok(existing);
         }
 
-        let final_path = self.entry_path(integrity);
-        let shard_dir = self.shard_dir(integrity);
+        let kind = if self.publishes_writable_entries() {
+            EntryKind::Writable
+        } else {
+            EntryKind::ReadOnly
+        };
+        self.publish_staged(integrity, kind, Phase::Ingest, |staging_path| {
+            let stage_err = |source: io::Error| match src {
+                Some(src_path) => StoreError::CopyTree {
+                    integrity: *integrity,
+                    src: src_path.to_path_buf(),
+                    dst: staging_path.to_path_buf(),
+                    source,
+                },
+                None => StoreError::Stage {
+                    integrity: *integrity,
+                    dst: staging_path.to_path_buf(),
+                    source,
+                },
+            };
+            fill(staging_path).map_err(stage_err)?;
+            if !is_real_dir(staging_path) {
+                return Err(stage_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staging callback did not create a directory",
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves the read-only Store Entry `entry` into the writable entries directory, once, when
+    /// this store [publishes writable entries](Store::publishes_writable_entries), and returns the
+    /// writable entry.
+    ///
+    /// Copies `entry` (a `clonefile` on APFS) into a staging directory in the shard of its
+    /// writable path, checks the copy as Ingestion does, gives it npm's modes under
+    /// [`WRITABLE_ENTRY_UMASK`], and atomically renames it into place. If another process
+    /// publishes the writable entry first, this removes its staging directory and returns that
+    /// entry. The read-only entry stays where it is, because builds from before writable entries
+    /// may still read it; `npm-reflink gc` evicts it once nothing uses it. A writable `entry`, or
+    /// a store that does not publish writable entries, is returned unchanged.
+    ///
+    /// The caller holds the store's read guard ([`Store::read_guard`]), so `gc` cannot evict
+    /// `entry` while it is copied. A process killed partway leaves at most a staging directory,
+    /// which `gc` removes.
+    pub fn migrate(&self, entry: &StoreEntry) -> Result<StoreEntry, StoreError> {
+        if entry.kind == EntryKind::Writable || !self.publishes_writable_entries() {
+            return Ok(entry.clone());
+        }
+        if let Some(existing) = self.lookup_kind(&entry.integrity, EntryKind::Writable) {
+            return Ok(existing);
+        }
+        let integrity = entry.integrity;
+        self.publish_staged(&integrity, EntryKind::Writable, Phase::Migrate, |staging| {
+            self.copier
+                .copy_entry(&entry.path, staging)
+                .map_err(|source| StoreError::CopyTree {
+                    integrity,
+                    src: entry.path.clone(),
+                    dst: staging.to_path_buf(),
+                    source,
+                })
+        })
+    }
+
+    /// Stages a Store Entry of `kind` with `stage`, checks it and gives it its modes, and
+    /// atomically publishes it.
+    fn publish_staged(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        phase: Phase,
+        stage: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<StoreEntry, StoreError> {
+        let final_path = self.entry_path_of(integrity, kind);
+        let version_dir = self.root.join(STORE_VERSION_DIR);
+        let entries_dir = self.entries_dir_of(kind);
+        let shard_dir = self.shard_dir(integrity, kind);
+        // Reject symlinks anywhere in the managed layout (`v2`, `v2/<entries>`, `<shard>`),
+        // matching `lookup_kind` and `maintenance::scan`.
+        let ensure_not_symlink = |dir: &Path| -> Result<(), StoreError> {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(_) => Err(StoreError::CreateDir {
+                    integrity: *integrity,
+                    path: dir.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "store layout directory is a symlink or not a directory",
+                    ),
+                }),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(StoreError::CreateDir {
+                    integrity: *integrity,
+                    path: dir.to_path_buf(),
+                    source,
+                }),
+            }
+        };
+        for dir in [&version_dir, &entries_dir, &shard_dir] {
+            ensure_not_symlink(dir)?;
+        }
         fs::create_dir_all(&shard_dir).map_err(|source| StoreError::CreateDir {
             integrity: *integrity,
             path: shard_dir.clone(),
             source,
         })?;
-
-        let staging_path = self.unique_staging_path(integrity);
-        let mut guard = StagingGuard::new(staging_path.clone());
-
-        let stage_err = |source: io::Error| match src {
-            Some(src_path) => StoreError::CopyTree {
-                integrity: *integrity,
-                src: src_path.to_path_buf(),
-                dst: staging_path.clone(),
-                source,
-            },
-            None => StoreError::Stage {
-                integrity: *integrity,
-                dst: staging_path.clone(),
-                source,
-            },
-        };
-
-        fill(&staging_path).map_err(stage_err)?;
-
-        if !is_real_dir(&staging_path) {
-            return Err(stage_err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "staging callback did not create a directory",
-            )));
+        for dir in [&version_dir, &entries_dir, &shard_dir] {
+            ensure_not_symlink(dir)?;
         }
 
-        // Validate containment and mark all contents read-only before publication so no file or
-        // subdirectory is ever discoverable while writable. Keep the staging root itself
+        let staging_path = self.unique_staging_path(integrity, kind);
+        let mut guard = StagingGuard::new(staging_path.clone());
+        stage(&staging_path)?;
+        fault_point(phase, FaultStep::Staged);
+
+        // Validate the tree and give every file and directory its Store Entry mode before
+        // publication, so no entry is ever discoverable with staging modes. Writable entries are
+        // complete at that point, root included. A read-only entry keeps its staging root
         // owner-writable across `rename(2)` (restoring write permission if a custom `TreeCopier`
         // preserved `0o555` on the root), because macOS <= 15 and classic BSD kernels check
-        // `VWRITE` on a moved directory even for same-parent renames and fail with `EACCES`. Seal
-        // the published root to `0o555` immediately after the rename succeeds.
-        validate_staged_symlinks(&staging_path, *integrity)?;
-        mark_contents_read_only(&staging_path, *integrity)?;
-        ensure_dir_owner_writable(&staging_path).map_err(|source| StoreError::SetPermissions {
+        // `VWRITE` on a moved directory even for same-parent renames and fail with `EACCES`, and
+        // seals the published root to `0o555` immediately after the rename succeeds.
+        finalize_staged_tree(&staging_path, *integrity, kind)?;
+        let set_root = match kind {
+            EntryKind::Writable => set_dir_writable_entry_mode(&staging_path),
+            EntryKind::ReadOnly => ensure_dir_owner_writable(&staging_path),
+        };
+        set_root.map_err(|source| StoreError::SetPermissions {
             integrity: *integrity,
             path: staging_path.clone(),
             source,
         })?;
+        fault_point(phase, FaultStep::Finalized);
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
-                ensure_dir_read_only(&final_path, *integrity)?;
+                if kind == EntryKind::ReadOnly {
+                    ensure_dir_read_only(&final_path, *integrity)?;
+                }
                 Ok(StoreEntry {
                     integrity: *integrity,
                     path: final_path,
+                    kind,
                     last_used: None,
                 })
             }
             Err(err) if is_rename_race_error(&err) => {
-                if let Some(existing) = self.lookup(integrity) {
+                if let Some(existing) = self.lookup_kind(integrity, kind) {
                     guard.remove().map_err(|source| StoreError::Cleanup {
                         integrity: *integrity,
                         path: staging_path.clone(),
                         source,
                     })?;
-                    ensure_dir_read_only(existing.path(), *integrity)?;
                     Ok(existing)
                 } else {
                     Err(StoreError::Publish {
@@ -764,11 +1024,11 @@ impl Store {
         Ok(true)
     }
 
-    fn shard_dir(&self, integrity: &Integrity) -> PathBuf {
-        self.entries_dir().join(&integrity.hex()[..2])
+    fn shard_dir(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
+        self.entries_dir_of(kind).join(&integrity.hex()[..2])
     }
 
-    fn unique_staging_path(&self, integrity: &Integrity) -> PathBuf {
+    fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
         let hex = integrity.hex();
         let hex16 = &hex[..16];
         let pid = std::process::id();
@@ -777,9 +1037,51 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let name = format!("{STAGING_PREFIX}{hex16}-{pid}-{nanos:08x}{seq:08x}");
-        self.shard_dir(integrity).join(name)
+        self.shard_dir(integrity, kind).join(name)
     }
 }
+
+/// What a [`Store::publish_staged`] call is doing, for [`fault_point`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Ingest,
+    Migrate,
+}
+
+/// Where in [`Store::publish_staged`] a [`fault_point`] sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultStep {
+    /// The staging directory is filled but not yet checked or given its modes.
+    Staged,
+    /// The staging directory is complete but not yet renamed into place.
+    Finalized,
+}
+
+/// Test-only fault injection, in debug builds only: when `NPM_REFLINK_TEST_FAULT` is
+/// `<phase>-<step>` (`ingest-staged`, `ingest-finalized`, `migrate-staged`, or
+/// `migrate-finalized`), exits the process at that point without running destructors, as a kill
+/// would. Release builds have no such variable.
+#[cfg(debug_assertions)]
+fn fault_point(phase: Phase, step: FaultStep) {
+    let Some(raw) = std::env::var_os("NPM_REFLINK_TEST_FAULT") else {
+        return;
+    };
+    let phase = match phase {
+        Phase::Ingest => "ingest",
+        Phase::Migrate => "migrate",
+    };
+    let step = match step {
+        FaultStep::Staged => "staged",
+        FaultStep::Finalized => "finalized",
+    };
+    if raw.to_str() == Some(&format!("{phase}-{step}")) {
+        // Exit code the fault-injection tests look for.
+        std::process::exit(86);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn fault_point(_phase: Phase, _step: FaultStep) {}
 
 /// Returns whether a Store Entry last used at `last_used` needs its mtime rewritten at `now`:
 /// when the time is unknown, in the future, or at least [`LRU_TOUCH_INTERVAL`] old.
@@ -855,47 +1157,15 @@ impl Drop for StagingGuard {
     }
 }
 
-/// Recursively marks every regular file and subdirectory inside `dir` read-only without changing
-/// `dir` itself (and without following symlinks).
-fn mark_contents_read_only(dir: &Path, integrity: Integrity) -> Result<(), StoreError> {
-    let entries = fs::read_dir(dir).map_err(|source| StoreError::SetPermissions {
-        integrity,
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    for entry_res in entries {
-        let entry = entry_res.map_err(|source| StoreError::SetPermissions {
-            integrity,
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|source| StoreError::SetPermissions {
-                integrity,
-                path: path.clone(),
-                source,
-            })?;
-
-        if file_type.is_symlink() {
-            continue;
-        }
-
-        if file_type.is_dir() {
-            mark_contents_read_only(&path, integrity)?;
-            ensure_dir_read_only(&path, integrity)?;
-        } else if file_type.is_file() {
-            set_file_read_only(&path, integrity)?;
-        }
-    }
-
-    Ok(())
-}
-
+/// Gives the staged regular file `path` its Store Entry mode under `modes`. Each class keeps its
+/// own execute bit, so Materialization can give a `0o744` tarball entry npm's mode (`0o764` under
+/// umask `0o002`) rather than marking it executable for everyone.
 #[cfg(unix)]
-fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
+fn set_entry_file_mode(
+    path: &Path,
+    integrity: Integrity,
+    modes: EntryKind,
+) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
@@ -903,9 +1173,14 @@ fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreErro
         path: path.to_path_buf(),
         source,
     })?;
-    // Each class keeps its own execute bit, so Materialization can give a `0o744` tarball entry
-    // npm's mode (`0o764` under umask `0o002`) rather than marking it executable for everyone.
-    let mode = 0o444 | (meta.permissions().mode() & 0o111);
+    let current = meta.permissions().mode() & 0o7777;
+    let mode = match modes {
+        EntryKind::ReadOnly => 0o444 | (current & 0o111),
+        EntryKind::Writable => WRITABLE_ENTRY_UMASK.file_mode(current),
+    };
+    if current == mode {
+        return Ok(());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
         StoreError::SetPermissions {
             integrity,
@@ -916,14 +1191,22 @@ fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreErro
 }
 
 #[cfg(not(unix))]
-fn set_file_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
+fn set_entry_file_mode(
+    path: &Path,
+    integrity: Integrity,
+    modes: EntryKind,
+) -> Result<(), StoreError> {
     let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),
         source,
     })?;
     let mut perms = meta.permissions();
-    perms.set_readonly(true);
+    let read_only = modes == EntryKind::ReadOnly;
+    if perms.readonly() == read_only {
+        return Ok(());
+    }
+    perms.set_readonly(read_only);
     fs::set_permissions(path, perms).map_err(|source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),
@@ -971,6 +1254,34 @@ pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
     let mut perms = meta.permissions();
     perms.set_readonly(true);
     fs::set_permissions(path, perms)
+}
+
+/// Gives the directory `path` a writable Store Entry's mode, [`WRITABLE_ENTRY_UMASK`]'s
+/// directory mode (`0o755`).
+#[cfg(unix)]
+fn set_dir_writable_entry_mode(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = WRITABLE_ENTRY_UMASK.dir_mode();
+    let meta = fs::symlink_metadata(path)?;
+    if meta.permissions().mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_dir_writable_entry_mode(path: &Path) -> io::Result<()> {
+    ensure_dir_owner_writable(path)
+}
+
+/// Gives the root of the published Store Entry `path` of `kind` its published mode: `0o755` for a
+/// writable entry, `0o555` for a read-only one.
+pub(crate) fn seal_entry_root(path: &Path, kind: EntryKind) -> io::Result<()> {
+    match kind {
+        EntryKind::Writable => set_dir_writable_entry_mode(path),
+        EntryKind::ReadOnly => seal_dir_read_only(path),
+    }
 }
 
 /// Ensures `path` has owner write permission so `rename(2)` succeeds on macOS <= 15 and classic
@@ -1087,12 +1398,12 @@ mod tests {
         }
     }
 
-    /// Every staging directory left anywhere under the entries dir.
+    /// Every staging directory left anywhere under either entries dir.
     fn staging_leftovers(store: &Store) -> Vec<PathBuf> {
-        let Ok(shards) = fs::read_dir(store.entries_dir()) else {
-            return Vec::new();
-        };
-        shards
+        [store.entries_dir(), store.writable_entries_dir()]
+            .iter()
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flatten()
             .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
             .map(|e| e.unwrap().path())
             .filter(|p| {
@@ -1448,6 +1759,7 @@ mod tests {
         let missing = StoreEntry {
             integrity: sample_integrity(0x92),
             path: test_store.store.entry_path(&sample_integrity(0x92)),
+            kind: EntryKind::ReadOnly,
             last_used: None,
         };
         assert!(matches!(
@@ -1629,12 +1941,13 @@ mod tests {
         let src_dir = TempDir::new().unwrap();
         create_sample_package(src_dir.path(), "ro-before-publish");
         let integrity = sample_integrity(0xb2);
-        let staging = test_store.store.unique_staging_path(&integrity);
+        let staging = test_store
+            .store
+            .unique_staging_path(&integrity, EntryKind::ReadOnly);
         let final_path = test_store.store.entry_path(&integrity);
         fs::create_dir_all(staging.parent().unwrap()).unwrap();
         PlainCopier.copy_tree(src_dir.path(), &staging).unwrap();
-        validate_staged_symlinks(&staging, integrity).unwrap();
-        mark_contents_read_only(&staging, integrity).unwrap();
+        finalize_staged_tree(&staging, integrity, EntryKind::ReadOnly).unwrap();
         ensure_dir_owner_writable(&staging).unwrap();
 
         let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
@@ -1686,6 +1999,426 @@ mod tests {
             is_dir_read_only(&after),
             "lookup must seal the entry root before returning a cache hit"
         );
+    }
+
+    /// A [`PlainCopier`] that publishes writable Store Entries, as a `clonefile` store does.
+    struct WritableCopier;
+
+    impl TreeCopier for WritableCopier {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PlainCopier.copy_tree(src, dst)
+        }
+
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_entries_record_npm_modes_under_umask_022() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let test_store = TestStore::with_copier(WritableCopier);
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "writable");
+        let owner_exec = src_dir.path().join("bin/owner.sh");
+        fs::write(&owner_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o700)).unwrap();
+        // Bits npm never gives a file are dropped.
+        fs::set_permissions(
+            src_dir.path().join("lib/index.js"),
+            fs::Permissions::from_mode(0o4666),
+        )
+        .unwrap();
+        let integrity = sample_integrity(0xc1);
+        let entry = test_store
+            .store
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+
+        assert_eq!(entry.kind(), EntryKind::Writable);
+        assert_eq!(
+            entry.path(),
+            test_store
+                .store
+                .entry_path_of(&integrity, EntryKind::Writable)
+        );
+        assert!(
+            entry
+                .path()
+                .starts_with(test_store.store.writable_entries_dir())
+        );
+        assert!(!test_store.store.entry_path(&integrity).exists());
+        assert_eq!(mode_of(entry.path()), 0o755);
+        assert_eq!(mode_of(&entry.path().join("lib")), 0o755);
+        assert_eq!(mode_of(&entry.path().join("bin")), 0o755);
+        assert_eq!(mode_of(&entry.path().join("package.json")), 0o644);
+        assert_eq!(mode_of(&entry.path().join("lib/index.js")), 0o644);
+        assert_eq!(mode_of(&entry.path().join("bin/cli.js")), 0o755);
+        assert_eq!(mode_of(&entry.path().join("bin/owner.sh")), 0o744);
+        assert!(staging_leftovers(&test_store.store).is_empty());
+
+        // Lookup and a repeated Ingestion leave the writable entry as published.
+        assert_eq!(test_store.store.lookup(&integrity).unwrap(), entry);
+        assert_eq!(
+            test_store
+                .store
+                .ingest_dir(&integrity, src_dir.path())
+                .unwrap(),
+            entry
+        );
+        assert_eq!(mode_of(entry.path()), 0o755);
+
+        // A store that publishes read-only entries still finds it.
+        assert_eq!(
+            Store::new(test_store.store.root())
+                .lookup(&integrity)
+                .unwrap(),
+            entry
+        );
+    }
+
+    /// The directory decides writability, so a package without a root `package.json` is a
+    /// writable entry like any other.
+    #[cfg(unix)]
+    #[test]
+    fn writable_store_publishes_packages_without_a_manifest() {
+        let test_store = TestStore::with_copier(WritableCopier);
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "no-manifest");
+        fs::remove_file(src_dir.path().join("package.json")).unwrap();
+        let entry = test_store
+            .store
+            .ingest_dir(&sample_integrity(0xc2), src_dir.path())
+            .unwrap();
+        assert_eq!(entry.kind(), EntryKind::Writable);
+        assert_eq!(mode_of(entry.path()), 0o755);
+        assert_eq!(mode_of(&entry.path().join("lib/index.js")), 0o644);
+    }
+
+    /// Lookup finds the writable entry before the read-only one, reseals an unsealed read-only
+    /// root, and leaves a writable entry's modes alone.
+    #[cfg(unix)]
+    #[test]
+    fn lookup_prefers_writable_entries_and_reseals_only_read_only_ones() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let test_store = TestStore::with_copier(WritableCopier);
+        let read_only_store = Store::new(test_store.store.root());
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "mixed");
+        let read_only = read_only_store
+            .ingest_dir(&sample_integrity(0xc3), src_dir.path())
+            .unwrap();
+        let writable = test_store
+            .store
+            .ingest_dir(&sample_integrity(0xc4), src_dir.path())
+            .unwrap();
+        assert_eq!(read_only.kind(), EntryKind::ReadOnly);
+        assert_eq!(writable.kind(), EntryKind::Writable);
+
+        // An interrupted publication leaves an owner-writable root over read-only contents.
+        fs::set_permissions(read_only.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            test_store.store.lookup(read_only.integrity()).unwrap(),
+            read_only
+        );
+        assert_eq!(mode_of(read_only.path()), 0o555);
+
+        assert_eq!(
+            read_only_store.lookup(writable.integrity()).unwrap(),
+            writable
+        );
+        assert_eq!(mode_of(writable.path()), 0o755);
+
+        // With both kinds present, every store reads the writable one.
+        let both = sample_integrity(0xc6);
+        let both_read_only = read_only_store.ingest_dir(&both, src_dir.path()).unwrap();
+        let both_writable = test_store.store.migrate(&both_read_only).unwrap();
+        assert_eq!(both_writable.kind(), EntryKind::Writable);
+        assert_eq!(read_only_store.lookup(&both).unwrap(), both_writable);
+        assert_eq!(test_store.store.lookup(&both).unwrap(), both_writable);
+    }
+
+    /// Ingestion rejects special files, so a Store Entry clone never needs the check.
+    #[cfg(unix)]
+    #[test]
+    fn ingest_rejects_special_files() {
+        for writable in [false, true] {
+            let test_store = if writable {
+                TestStore::with_copier(WritableCopier)
+            } else {
+                TestStore::new()
+            };
+            let integrity = sample_integrity(0xc5);
+            let err = test_store
+                .store
+                .ingest_with(&integrity, |dst| {
+                    create_sample_package(dst, "special");
+                    // Made in place, so the fixture works wherever the store lives.
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(dst.join("lib/fifo"))
+                        .status()?;
+                    assert!(status.success(), "mkfifo failed: {status}");
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::UnsupportedFileType { ref path, .. } if path.ends_with("lib/fifo")),
+                "{err}"
+            );
+            assert!(test_store.store.lookup(&integrity).is_none());
+            assert!(staging_leftovers(&test_store.store).is_empty());
+        }
+    }
+
+    /// Lookup and publication refuse symlinked layout directories (`v2`, `v2/writable-entries`,
+    /// `v2/entries`, and their shards), matching `maintenance::scan`.
+    #[cfg(unix)]
+    #[test]
+    fn lookup_and_publication_reject_symlinked_layout_directories() {
+        let outside = TempDir::new().unwrap();
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "outside");
+        let integrity = sample_integrity(0xc6);
+        let hex = integrity.hex();
+        let shard = &hex[..2];
+        let rest = &hex[2..];
+
+        // 1. Symlinked shard under `v2/writable-entries`.
+        let outside_shard = outside.path().join("shard-target");
+        fs::create_dir_all(outside_shard.join(rest)).unwrap();
+        PlainCopier
+            .copy_tree(src_dir.path(), &outside_shard.join(rest).join("inner"))
+            .unwrap();
+        let store1 = TestStore::with_copier(WritableCopier);
+        fs::create_dir_all(store1.store.writable_entries_dir()).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_shard,
+            store1.store.writable_entries_dir().join(shard),
+        )
+        .unwrap();
+        assert!(store1.store.lookup(&integrity).is_none());
+        let err = store1
+            .store
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::CreateDir { .. }), "{err}");
+
+        // 2. Symlinked `v2/writable-entries` directory.
+        let outside_ns = outside.path().join("ns-target");
+        fs::create_dir_all(outside_ns.join(shard)).unwrap();
+        PlainCopier
+            .copy_tree(src_dir.path(), &outside_ns.join(shard).join(rest))
+            .unwrap();
+        let store2 = TestStore::with_copier(WritableCopier);
+        fs::create_dir_all(store2.store.root().join(STORE_VERSION_DIR)).unwrap();
+        std::os::unix::fs::symlink(&outside_ns, store2.store.writable_entries_dir()).unwrap();
+        assert!(store2.store.lookup(&integrity).is_none());
+        assert!(!store2.store.publishes_writable_entries());
+
+        // 3. Symlinked `v2` directory.
+        let outside_v2 = outside.path().join("v2-target");
+        fs::create_dir_all(outside_v2.join(WRITABLE_ENTRIES_DIR).join(shard)).unwrap();
+        PlainCopier
+            .copy_tree(
+                src_dir.path(),
+                &outside_v2.join(WRITABLE_ENTRIES_DIR).join(shard).join(rest),
+            )
+            .unwrap();
+        let store3 = TestStore::with_copier(WritableCopier);
+        std::os::unix::fs::symlink(&outside_v2, store3.store.root().join(STORE_VERSION_DIR))
+            .unwrap();
+        assert!(store3.store.lookup(&integrity).is_none());
+        assert!(!store3.store.publishes_writable_entries());
+        let err = store3
+            .store
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::CreateDir { .. }), "{err}");
+    }
+
+    /// Migration copies a read-only entry into the writable entries directory with npm's modes,
+    /// once, and leaves the read-only entry in place for older builds.
+    #[cfg(unix)]
+    #[test]
+    fn migrate_moves_a_read_only_entry_into_the_writable_directory_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let test_store = TestStore::with_copier(WritableCopier);
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "migrate");
+        let owner_exec = src_dir.path().join("bin/owner.sh");
+        fs::write(&owner_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o700)).unwrap();
+        let integrity = sample_integrity(0xd1);
+        let read_only = Store::new(test_store.store.root())
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+        assert_eq!(read_only.kind(), EntryKind::ReadOnly);
+        assert_eq!(test_store.store.lookup(&integrity).unwrap(), read_only);
+
+        let writable = test_store.store.migrate(&read_only).unwrap();
+        assert_eq!(writable.kind(), EntryKind::Writable);
+        assert_eq!(
+            writable.path(),
+            test_store
+                .store
+                .entry_path_of(&integrity, EntryKind::Writable)
+        );
+        assert_eq!(mode_of(writable.path()), 0o755);
+        assert_eq!(mode_of(&writable.path().join("lib")), 0o755);
+        assert_eq!(mode_of(&writable.path().join("package.json")), 0o644);
+        assert_eq!(mode_of(&writable.path().join("bin/cli.js")), 0o755);
+        assert_eq!(mode_of(&writable.path().join("bin/owner.sh")), 0o744);
+        assert_eq!(
+            fs::read_link(writable.path().join("bin/link-index.js")).unwrap(),
+            PathBuf::from("../lib/index.js")
+        );
+        assert_eq!(
+            fs::read(writable.path().join("lib/index.js")).unwrap(),
+            fs::read(read_only.path().join("lib/index.js")).unwrap()
+        );
+
+        // The read-only entry keeps its read-only modes.
+        assert_eq!(mode_of(read_only.path()), 0o555);
+        assert_eq!(mode_of(&read_only.path().join("package.json")), 0o444);
+        assert_eq!(mode_of(&read_only.path().join("bin/owner.sh")), 0o544);
+
+        assert_eq!(test_store.store.lookup(&integrity).unwrap(), writable);
+        assert_eq!(test_store.store.migrate(&read_only).unwrap(), writable);
+        assert_eq!(test_store.store.migrate(&writable).unwrap(), writable);
+        assert!(staging_leftovers(&test_store.store).is_empty());
+
+        // A store that cannot publish writable entries never migrates.
+        let other = sample_integrity(0xd2);
+        let plain = Store::new(test_store.store.root());
+        let other_entry = plain.ingest_dir(&other, src_dir.path()).unwrap();
+        assert_eq!(plain.migrate(&other_entry).unwrap(), other_entry);
+        assert!(!plain.entry_path_of(&other, EntryKind::Writable).exists());
+    }
+
+    /// A [`WritableCopier`] that waits at a barrier before copying an entry, so concurrent
+    /// migrations of the same entry race on publication.
+    struct BarrierMigrator {
+        barrier: Arc<Barrier>,
+    }
+
+    impl TreeCopier for BarrierMigrator {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PlainCopier.copy_tree(src, dst)
+        }
+
+        fn copy_entry(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PlainCopier.copy_tree(src, dst)?;
+            self.barrier.wait();
+            Ok(())
+        }
+
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_migrations_publish_one_writable_entry() {
+        const THREADS: usize = 4;
+        let temp = TempDir::new().unwrap();
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "race");
+        let integrity = sample_integrity(0xd3);
+        let read_only = Store::new(temp.path())
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let results: Vec<StoreEntry> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let store = Store::with_copier(
+                        temp.path(),
+                        BarrierMigrator {
+                            barrier: Arc::clone(&barrier),
+                        },
+                    );
+                    let read_only = read_only.clone();
+                    scope.spawn(move || store.migrate(&read_only).unwrap())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let store = Store::new(temp.path());
+        let published = store.lookup(&integrity).unwrap();
+        assert_eq!(published.kind(), EntryKind::Writable);
+        assert!(results.iter().all(|entry| *entry == published));
+        assert!(staging_leftovers(&store).is_empty());
+        assert!(read_only.path().is_dir());
+        let _ = remove_tree_force(temp.path());
+    }
+
+    /// A process killed during migration leaves only a staging directory. Lookup ignores it, the
+    /// next migration publishes the entry, and the leftover keeps its staging name for `gc`.
+    #[cfg(unix)]
+    #[test]
+    fn migration_after_a_killed_one_ignores_its_staging_directory() {
+        let test_store = TestStore::with_copier(WritableCopier);
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "killed");
+        let integrity = sample_integrity(0xd4);
+        let read_only = Store::new(test_store.store.root())
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+        let leftover = test_store
+            .store
+            .unique_staging_path(&integrity, EntryKind::Writable);
+        fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+        PlainCopier.copy_tree(read_only.path(), &leftover).unwrap();
+
+        assert_eq!(test_store.store.lookup(&integrity).unwrap(), read_only);
+        let writable = test_store.store.migrate(&read_only).unwrap();
+        assert_eq!(writable.kind(), EntryKind::Writable);
+        assert_eq!(staging_leftovers(&test_store.store), vec![leftover]);
+    }
+
+    /// A failed copy leaves nothing behind and keeps serving the read-only entry.
+    #[cfg(unix)]
+    #[test]
+    fn failed_migration_leaves_no_staging_directory() {
+        struct FailingMigrator;
+
+        impl TreeCopier for FailingMigrator {
+            fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+                PlainCopier.copy_tree(src, dst)
+            }
+
+            fn copy_entry(&self, src: &Path, dst: &Path) -> io::Result<()> {
+                PlainCopier.copy_tree(src, dst)?;
+                Err(io::Error::other("injected copy failure"))
+            }
+
+            fn supports_writable_entries(&self, _dir: &Path) -> bool {
+                true
+            }
+        }
+
+        let test_store = TestStore::with_copier(FailingMigrator);
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "failing");
+        let integrity = sample_integrity(0xd5);
+        let read_only = Store::new(test_store.store.root())
+            .ingest_dir(&integrity, src_dir.path())
+            .unwrap();
+        let err = test_store.store.migrate(&read_only).unwrap_err();
+        assert!(matches!(err, StoreError::CopyTree { .. }), "{err}");
+        assert!(staging_leftovers(&test_store.store).is_empty());
+        assert_eq!(test_store.store.lookup(&integrity).unwrap(), read_only);
     }
 
     #[cfg(unix)]

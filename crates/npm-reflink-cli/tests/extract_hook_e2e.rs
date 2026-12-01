@@ -287,24 +287,26 @@ impl Harness {
     }
 
     fn store_entry_count(&self) -> usize {
-        let entries = self.store.join("v2/entries");
-        let Ok(shards) = fs::read_dir(entries) else {
-            return 0;
-        };
-        shards
-            .map(|shard| {
-                fs::read_dir(shard.unwrap().path())
-                    .unwrap()
-                    .filter(|e| {
-                        !e.as_ref()
-                            .unwrap()
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with('.')
-                    })
-                    .count()
-            })
-            .sum()
+        let mut seen = std::collections::BTreeSet::new();
+        for dir_rel in ["v2/entries", "v2/writable-entries"] {
+            let Ok(shards) = fs::read_dir(self.store.join(dir_rel)) else {
+                continue;
+            };
+            for shard in shards {
+                let shard = shard.unwrap();
+                let prefix = shard.file_name().to_string_lossy().into_owned();
+                if prefix.starts_with('.') {
+                    continue;
+                }
+                for entry in fs::read_dir(shard.path()).unwrap() {
+                    let rest = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    if !rest.starts_with('.') {
+                        seen.insert(format!("{prefix}{rest}"));
+                    }
+                }
+            }
+        }
+        seen.len()
     }
 }
 
@@ -348,7 +350,8 @@ fn assert_project_matches(vanilla: &Path, actual: &Path) {
     }
 }
 
-/// Asserts Store Entries stay read-only and pristine: no lifecycle script output was ingested.
+/// Asserts Store Entries keep their published modes and stay pristine: no lifecycle script
+/// output was ingested.
 #[cfg(test)]
 fn assert_store_pristine(store: &Path) {
     fn walk(dir: &Path) {
@@ -361,24 +364,50 @@ fn assert_store_pristine(store: &Path) {
                 path.display()
             );
             let meta = fs::symlink_metadata(&path).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                assert_eq!(
-                    meta.permissions().mode() & 0o222,
-                    0,
-                    "Store Entry path `{}` is writable",
-                    path.display()
-                );
-            }
             if meta.is_dir() {
                 walk(&path);
             }
         }
     }
-    for shard in fs::read_dir(store.join("v2/entries")).unwrap() {
-        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
-            walk(&entry.unwrap().path());
+    #[cfg(unix)]
+    {
+        let writable = common::assert_store_entries_published(store);
+        let clone_supported = cfg!(target_os = "macos")
+            && npm_reflink_fs::probe(store, store).is_ok_and(|c| c.clone_supported);
+        if clone_supported {
+            assert!(
+                writable > 0,
+                "clonefile store should publish writable Store Entries"
+            );
+        } else {
+            assert_eq!(
+                writable, 0,
+                "non-clonefile store must keep Store Entries read-only"
+            );
+        }
+    }
+    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
+            continue;
+        };
+        for shard in shards {
+            let shard_path = shard.unwrap().path();
+            if shard_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
+            for entry in fs::read_dir(shard_path).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                {
+                    continue;
+                }
+                walk(&path);
+            }
         }
     }
 }

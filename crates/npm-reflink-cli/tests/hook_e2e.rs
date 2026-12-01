@@ -3926,3 +3926,538 @@ fn hook_debug_fallback_lists_every_reason() {
     assert_eq!(json["status"], "ineligible", "{json}");
     assert_eq!(json["reasons"].as_array().map(Vec::len), Some(10), "{json}");
 }
+
+#[cfg(unix)]
+#[cfg(test)]
+fn npm_ci_under_umask(
+    cwd: &Path,
+    scratch: &Path,
+    cache_dir: &Path,
+    store_dir: Option<&Path>,
+    hook_path: Option<&Path>,
+    process_umask: &str,
+    npm_umask: Option<&str>,
+) -> Output {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "umask \"$1\" && shift && exec npm ci --no-audit --no-fund",
+        "sh",
+        process_umask,
+    ])
+    .current_dir(cwd)
+    .env("npm_config_userconfig", scratch.join("empty.npmrc"))
+    .env(
+        "npm_config_globalconfig",
+        scratch.join("empty-global.npmrc"),
+    )
+    .env("npm_config_cache", cache_dir)
+    .env("npm_config_update_notifier", "false")
+    .env("npm_config_audit", "false")
+    .env("npm_config_fund", "false")
+    .env_remove("NODE_ENV")
+    .env_remove("NODE_OPTIONS")
+    .env_remove("NPM_REFLINK")
+    .env_remove("NPM_REFLINK_BIN")
+    .env_remove("NPM_REFLINK_DIR")
+    .env_remove("NPM_REFLINK_DEBUG")
+    .env_remove("NPM_REFLINK_ACTIVE_DIRS")
+    .env_remove("NPM_REFLINK_TIMEOUT_MS")
+    .env_remove("NPM_REFLINK_WORKER_TIMEOUT_MS")
+    .env_remove("npm_config_umask")
+    .env_remove("npm_config_omit")
+    .env_remove("npm_config_include")
+    .env_remove("npm_config_production")
+    .env_remove("npm_config_install_strategy")
+    .env_remove("npm_config_loglevel")
+    .env_remove("npm_config_silent")
+    .env_remove("npm_config_quiet")
+    .env_remove("npm_config_json");
+    if let Some(mask) = npm_umask {
+        cmd.env("npm_config_umask", mask);
+    }
+    if let (Some(store), Some(hook)) = (store_dir, hook_path) {
+        cmd.env("NODE_OPTIONS", node_options_for_hook(hook))
+            .env("NPM_REFLINK_DIR", store)
+            .env("NPM_REFLINK_DEBUG", "1");
+    }
+    cmd.output().unwrap()
+}
+
+/// Fast-Path Install from writable Store Entries matches vanilla `npm ci` byte for byte (contents,
+/// modes, `.bin` links, and Hidden Lockfile) under umask `022`, umask `002`, and npm `umask`
+/// config values.
+#[cfg(unix)]
+#[test]
+fn hook_writable_entries_match_vanilla_npm_under_umasks_and_npm_umask() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (alpha_tgz, alpha_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"alpha-pkg","version":"1.0.0","license":"MIT","bin":{"alpha-bin":"bin/cli.js"}}"#,
+            0o644,
+        ),
+        ("lib/nested/index.js", b"module.exports = 'alpha';\n", 0o644),
+        (
+            "bin/cli.js",
+            b"#!/usr/bin/env node\nconsole.log('alpha');\n",
+            0o755,
+        ),
+        ("scripts/owner.sh", b"#!/bin/sh\necho owner\n", 0o744),
+    ]);
+    write_cacache_blob(cache.path(), &alpha_int, &alpha_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/alpha-pkg/-/alpha-pkg-1.0.0.tgz".to_owned(), alpha_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let write_project = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n", registry.url("")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"umask-parity","version":"1.0.0","dependencies":{"alpha-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "umask-parity",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "umask-parity",
+                    "version": "1.0.0",
+                    "dependencies": { "alpha-pkg": "1.0.0" }
+                },
+                "node_modules/alpha-pkg": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/alpha-pkg/-/alpha-pkg-1.0.0.tgz"),
+                    "integrity": alpha_int.to_sri(),
+                    "license": "MIT",
+                    "bin": { "alpha-bin": "bin/cli.js" }
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let cases: &[(&str, Option<&str>)] = &[
+        ("022", None),
+        ("002", None),
+        ("022", Some("0044")),
+        ("002", Some("0022")),
+    ];
+
+    for (i, &(process_umask, npm_umask)) in cases.iter().enumerate() {
+        let vanilla = scratch.path().join(format!("vanilla-{i}"));
+        let hooked = scratch.path().join(format!("hooked-{i}"));
+        write_project(&vanilla);
+        write_project(&hooked);
+
+        let v_out = npm_ci_under_umask(
+            &vanilla,
+            scratch.path(),
+            cache.path(),
+            None,
+            None,
+            process_umask,
+            npm_umask,
+        );
+        assert!(
+            v_out.status.success(),
+            "vanilla npm ci failed ({process_umask}, {npm_umask:?}):\n{}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        let h_out = npm_ci_under_umask(
+            &hooked,
+            scratch.path(),
+            cache.path(),
+            Some(store.path()),
+            Some(&hook_path),
+            process_umask,
+            npm_umask,
+        );
+        let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            h_out.status.success(),
+            "hooked npm ci failed ({process_umask}, {npm_umask:?}):\n{h_stderr}"
+        );
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path ({process_umask}, {npm_umask:?}):\n{h_stderr}"
+        );
+
+        let v_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let h_tree = snapshot_tree(&hooked.join("node_modules"));
+        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+    }
+
+    let writable = assert_store_entries_published(store.path());
+    let clone_supported = cfg!(target_os = "macos")
+        && npm_reflink_fs::probe(store.path(), store.path()).is_ok_and(|c| c.clone_supported);
+    if clone_supported {
+        assert_eq!(
+            writable, 1,
+            "APFS store should publish writable Store Entry"
+        );
+    } else {
+        assert_eq!(
+            writable, 0,
+            "non-APFS store must keep Store Entry read-only"
+        );
+    }
+}
+
+/// A Package Store holding both read-only and writable entries — plus entries left in states an
+/// older build can produce (an unsealed read-only root `0o755`, and a writable entry whose root
+/// an older build's `lookup` sealed to `0o555`) — materializes byte-for-byte like vanilla `npm ci`
+/// and never hardlinks any writable entry file.
+#[cfg(unix)]
+#[test]
+fn hook_mixed_store_and_legacy_entries_match_vanilla_npm() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use npm_reflink_core::{
+        cacache::CacacheBridge,
+        store::{Integrity, PlainCopier, Store, TreeCopier},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+
+    struct WritableCopier;
+    impl TreeCopier for WritableCopier {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+            PlainCopier.copy_tree(src, dst)
+        }
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let vanilla_022 = scratch.path().join("vanilla-022");
+    let hooked_022 = scratch.path().join("hooked-022");
+    let vanilla_002 = scratch.path().join("vanilla-002");
+    let hooked_002 = scratch.path().join("hooked-002");
+    let _registry = create_warm_fixtures_shared_registry(
+        &[
+            (&vanilla_022, serde_json::Value::Null),
+            (&hooked_022, serde_json::Value::Null),
+            (&vanilla_002, serde_json::Value::Null),
+            (&hooked_002, serde_json::Value::Null),
+        ],
+        cache.path(),
+    );
+
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(vanilla_022.join("package-lock.json")).unwrap())
+            .unwrap();
+    let integrity_of = |pkg_path: &str| {
+        Integrity::parse(lock["packages"][pkg_path]["integrity"].as_str().unwrap()).unwrap()
+    };
+    let alpha_int = integrity_of("node_modules/alpha-pkg");
+    let beta_int = integrity_of("node_modules/beta-pkg");
+    let tool_int = integrity_of("node_modules/@demo/tool");
+
+    // Populate a mixed store before running npm:
+    // 1. `alpha-pkg`: read-only entry left unsealed (0o755 root over 0o444 package.json).
+    let ro_bridge = CacacheBridge::from_npm_cache(Store::new(store_dir.path()), cache.path());
+    ro_bridge.ensure(&alpha_int).unwrap();
+    let alpha_entry = Store::new(store_dir.path()).entry_path(&alpha_int);
+    fs::set_permissions(&alpha_entry, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. `beta-pkg`: writable entry in `v2/writable-entries` (0o755 root, 0o644 package.json).
+    let rw_bridge = CacacheBridge::from_npm_cache(
+        Store::with_copier(store_dir.path(), WritableCopier),
+        cache.path(),
+    );
+    rw_bridge.ensure(&beta_int).unwrap();
+    let beta_lookup = Store::new(store_dir.path()).lookup(&beta_int).unwrap();
+    assert_eq!(
+        beta_lookup.kind(),
+        npm_reflink_core::store::EntryKind::Writable
+    );
+    let beta_entry = beta_lookup.path().to_path_buf();
+
+    // 3. `@demo/tool`: writable entry whose root lost its `0o755` mode (0o555 root over writable
+    //    contents, e.g. a restored store with altered modes).
+    rw_bridge.ensure(&tool_int).unwrap();
+    let tool_lookup = Store::new(store_dir.path()).lookup(&tool_int).unwrap();
+    assert_eq!(
+        tool_lookup.kind(),
+        npm_reflink_core::store::EntryKind::Writable
+    );
+    let tool_entry = tool_lookup.path().to_path_buf();
+    fs::set_permissions(&tool_entry, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    for (umask, vanilla, hooked) in [
+        ("022", &vanilla_022, &hooked_022),
+        ("002", &vanilla_002, &hooked_002),
+    ] {
+        let v_out = npm_ci_under_umask(
+            vanilla,
+            scratch.path(),
+            cache.path(),
+            None,
+            None,
+            umask,
+            None,
+        );
+        assert!(
+            v_out.status.success(),
+            "vanilla ({umask}): {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        let h_out = npm_ci_under_umask(
+            hooked,
+            scratch.path(),
+            cache.path(),
+            Some(store_dir.path()),
+            Some(&hook_path),
+            umask,
+            None,
+        );
+        let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+        assert!(h_out.status.success(), "hooked ({umask}): {h_stderr}");
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path ({umask}): {h_stderr}"
+        );
+
+        let v_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let h_tree = snapshot_tree(&hooked.join("node_modules"));
+        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+
+        // Neither writable entry (`beta-pkg` nor legacy-sealed `@demo/tool`) may ever be
+        // hardlinked into `node_modules`.
+        assert_eq!(
+            fs::symlink_metadata(beta_entry.join("package.json"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+        assert_eq!(
+            fs::symlink_metadata(tool_entry.join("package.json"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+        assert_eq!(
+            fs::symlink_metadata(hooked.join("node_modules/beta-pkg/package.json"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+        assert_eq!(
+            fs::symlink_metadata(hooked.join("node_modules/@demo/tool/package.json"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+    }
+
+    // Lookup re-sealed the interrupted read-only entry to 0o555 and left the writable entry at
+    // 0o755. On a clonefile store, `alpha-pkg` was also lazily migrated into `v2/writable-entries`
+    // while its read-only copy stayed in `v2/entries` for older builds.
+    let mode_of = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_of(&alpha_entry), 0o555);
+    assert_eq!(mode_of(&beta_entry), 0o755);
+    let clone_supported = cfg!(target_os = "macos")
+        && npm_reflink_fs::probe(store_dir.path(), store_dir.path())
+            .is_ok_and(|c| c.clone_supported);
+    let alpha_writable = Store::new(store_dir.path())
+        .entry_path_of(&alpha_int, npm_reflink_core::store::EntryKind::Writable);
+    if clone_supported {
+        assert!(
+            alpha_writable.is_dir(),
+            "expected lazy migration of alpha-pkg"
+        );
+        assert_eq!(mode_of(&alpha_writable), 0o755);
+    } else {
+        assert!(!alpha_writable.exists());
+    }
+}
+
+/// Killing the binary partway through lazy migration (`NPM_REFLINK_TEST_FAULT=migrate-staged` or
+/// `migrate-finalized`) leaves at most a staging directory in `v2/writable-entries`. Lookup keeps
+/// serving the untouched read-only entry in `v2/entries`, and the next install completes migration
+/// and matches vanilla npm.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn fast_path_survives_kill_mid_migration() {
+    use npm_reflink_core::{
+        cacache::CacacheBridge,
+        store::{EntryKind, Integrity, STAGING_PREFIX, Store},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    if !npm_reflink_fs::probe(store_dir.path(), store_dir.path()).is_ok_and(|c| c.clone_supported) {
+        return;
+    }
+
+    let hook_path = write_isolated_hook(scratch.path());
+    let vanilla = scratch.path().join("vanilla");
+    let proj = scratch.path().join("proj");
+    let _registry = create_warm_fixtures_shared_registry(
+        &[
+            (&vanilla, serde_json::Value::Null),
+            (&proj, serde_json::Value::Null),
+        ],
+        cache.path(),
+    );
+
+    let v_out = npm_ci_under_umask(
+        &vanilla,
+        scratch.path(),
+        cache.path(),
+        None,
+        None,
+        "022",
+        None,
+    );
+    assert!(
+        v_out.status.success(),
+        "vanilla: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    // Pre-populate every package into `v2/entries` as read-only, as an older build would.
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(vanilla.join("package-lock.json")).unwrap())
+            .unwrap();
+    let ro_bridge = CacacheBridge::from_npm_cache(Store::new(store_dir.path()), cache.path());
+    let mut integrities = Vec::new();
+    for (k, v) in lock["packages"].as_object().unwrap() {
+        if k.is_empty() {
+            continue;
+        }
+        let int = Integrity::parse(v["integrity"].as_str().unwrap()).unwrap();
+        ro_bridge.ensure(&int).unwrap();
+        integrities.push(int);
+    }
+
+    let (node_exec, npm_dir) = detect_active_npm_runtime().expect("active npm runtime");
+
+    for fault in ["migrate-staged", "migrate-finalized"] {
+        // Run `fast-path` directly with fault injection so the process exits with code 86
+        // mid-migration without running destructors.
+        let mut cmd = Command::new(bin_path());
+        cmd.args(["fast-path", "--cwd"])
+            .arg(&proj)
+            .args(["--command", "ci", "--node"])
+            .arg(&node_exec)
+            .arg("--npm-dir")
+            .arg(&npm_dir)
+            .args(["--", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .env("HOME", scratch.path())
+            .env("NPM_REFLINK_DIR", store_dir.path())
+            .env("npm_config_cache", cache.path())
+            .env("NPM_REFLINK_TEST_FAULT", fault);
+        let killed = cmd.output().unwrap();
+        assert_eq!(
+            killed.status.code(),
+            Some(86),
+            "expected fault exit 86 for {fault}: stdout={} stderr={}",
+            String::from_utf8_lossy(&killed.stdout),
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        // Every entry is still readable (either untouched in `v2/entries` or already migrated
+        // before another thread hit the fault).
+        let store = Store::new(store_dir.path());
+        for int in &integrities {
+            assert!(store.lookup(int).is_some(), "missing {int} after {fault}");
+        }
+        // At least one staging leftover was left in `v2/writable-entries` by the killed process.
+        let staging_count: usize = fs::read_dir(store.writable_entries_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.ok())
+            .filter(|s| s.path().is_dir())
+            .flat_map(|s| fs::read_dir(s.path()).into_iter().flatten())
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
+            .count();
+        assert!(
+            staging_count > 0,
+            "expected abandoned staging dir after {fault}"
+        );
+
+        // Reset `v2/writable-entries` staging/entries only? No — run the next real install
+        // directly over the dirty store and prove it succeeds and completes migration.
+        let h_out = npm_ci_under_umask(
+            &proj,
+            scratch.path(),
+            cache.path(),
+            Some(store_dir.path()),
+            Some(&hook_path),
+            "022",
+            None,
+        );
+        let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+        assert!(h_out.status.success(), "recovery ({fault}): {h_stderr}");
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path recovery ({fault}): {h_stderr}"
+        );
+        let npm_major = npm_major_version().unwrap_or(11);
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join("node_modules")),
+            &snapshot_tree(&proj.join("node_modules")),
+            npm_major < 11,
+        );
+        for int in &integrities {
+            let entry = store.lookup(int).unwrap();
+            assert_eq!(entry.kind(), EntryKind::Writable);
+            assert!(store.entry_path(int).is_dir());
+        }
+        // `collect_garbage` removes the abandoned staging directory (even when `migrate-staged`
+        // left it with cloned `0o555` modes).
+        let gc_report = npm_reflink_core::maintenance::collect_garbage(
+            &store,
+            &npm_reflink_core::maintenance::GcOptions {
+                older_than: std::time::Duration::from_secs(30 * 86_400),
+                now: std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(gc_report.failures.is_empty(), "{:?}", gc_report.failures);
+        assert!(
+            !gc_report.stale_staging.is_empty(),
+            "expected gc to remove abandoned staging dir for {fault}"
+        );
+        // Clean `v2/writable-entries` before testing the second fault step.
+        fs::remove_dir_all(store.writable_entries_dir()).unwrap();
+        fs::remove_dir_all(proj.join("node_modules")).unwrap();
+    }
+}

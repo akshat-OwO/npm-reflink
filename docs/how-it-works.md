@@ -56,7 +56,7 @@ One difference from npm is accepted. npm checks whether its cached packument is 
 
 A dependency's `preinstall`, `install`, and `postinstall` scripts often do the same work on every install. node-gyp compiles the same C++ code again, and a `postinstall` downloads the same binary again. The Fast-Path Install keeps what those scripts produce, the way pnpm's side-effects cache does:
 
-1. On the first install, the scripts run as usual. After every dependency script has succeeded, and before any workspace or root script runs, the worker copies each built package folder into a built Store Entry. It writes the copy to a temporary sibling, renames it into place, and seals it read-only, like any other Store Entry.
+1. On the first install, the scripts run as usual. After every dependency script has succeeded, and before any workspace or root script runs, the worker copies each built package folder into a built Store Entry. It writes the copy to a temporary sibling, renames it into place, and publishes it with the store's modes, like any other Store Entry.
 2. On a later install with the same key, the Fast-Path materializes the built Store Entry in place of the package folder before any script runs, and skips that package's scripts. The package keeps its own nested `node_modules`, which the built entry never holds. A package nested inside another one's `node_modules` is restored after the outer one. If the worker stops partway, for example on a timeout, the hook puts the folder and its nested `node_modules` back as they were and npm runs the scripts. Before the worker renames anything, it tells the hook the identities (device and inode) of the folder and of the staging directory it fills, so the hook keeps an interrupted restore as a hit only when the folder at that path is the one the restore swapped in. When another install has published its own tree at that path in the meantime, the hook leaves that tree alone and npm runs the scripts on it.
 
 `node_modules`, the `.bin` links, `package-lock.json`, and the Hidden Lockfile are the same as with plain npm.
@@ -209,7 +209,9 @@ A missing record, a missing Store Entry, a key the hook can't build, or a host w
 
 ## Package Store
 
-Store Entries are read-only, unpacked package directories, keyed by the package's SHA-512 integrity. They live in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR` if you set it.
+Store Entries are unpacked package directories, keyed by the package's SHA-512 integrity. They live in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR` if you set it.
+
+On macOS APFS, Store Entries live in `v2/writable-entries` with the modes npm gives a package under umask `022`, so a clone of one needs no `chmod` when your umask is `022`. On every other filesystem they live in `v2/entries` and are read-only, because Materialization may hardlink them. Existing read-only entries in `v2/entries` on APFS are copied into `v2/writable-entries` once on first use while the old copy stays in `v2/entries` for older builds until `gc` evicts it. [ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md) explains the layout and trade-offs.
 
 On a store miss, npm-reflink first tries to unpack the tarball from npm's own cache (`_cacache`). npm-reflink never goes to the network itself. Real network misses go to npm ([ADR 0002](adr/0002-delegate-network-fetches-to-npm.md)).
 
@@ -219,7 +221,7 @@ npm-reflink uses the fastest method the filesystem supports.
 
 | Filesystem | Method |
 | --- | --- |
-| macOS APFS | `clonefile` of each package directory |
+| macOS APFS | `clonefile` of each package directory. Under a umask other than `022`, or with an npm `umask` config, npm-reflink then `chmod`s the clone to npm's modes. |
 | Linux Btrfs, XFS with `reflink=1` | `FICLONE` per file |
 | Other filesystems, such as ext4 and tmpfs | Hardlinks to the read-only Store Entry. Packages with install scripts get a real copy, so a script never writes into the store. |
 | Store and project on different devices | Real copy |

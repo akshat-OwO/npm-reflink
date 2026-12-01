@@ -1474,11 +1474,12 @@ mod tests {
     }
 
     fn staging_leftovers(store: &Store) -> Vec<PathBuf> {
-        let Ok(shards) = fs::read_dir(store.entries_dir()) else {
-            return Vec::new();
-        };
-        shards
-            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        [store.entries_dir(), store.writable_entries_dir()]
+            .into_iter()
+            .filter_map(|root| fs::read_dir(root).ok())
+            .flat_map(|shards| shards.map(|shard| shard.unwrap().path()))
+            .filter(|p| p.is_dir())
+            .flat_map(|shard| fs::read_dir(shard).unwrap())
             .map(|e| e.unwrap().path())
             .filter(|p| {
                 p.file_name()

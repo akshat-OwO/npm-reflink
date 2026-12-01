@@ -337,3 +337,75 @@ fn doctor_runs_against_the_sandbox() {
     );
     assert!(out.contains("  filesystem    store <-> ~: "), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_removes_expired_read_only_and_writable_entries() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use npm_reflink_core::store::{Integrity, PlainCopier, Store, TreeCopier};
+
+    struct WritableCopier;
+    impl TreeCopier for WritableCopier {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+            PlainCopier.copy_tree(src, dst)
+        }
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
+    let sb = Sandbox::new();
+    let store_dir = sb.home.join("mixed-store");
+    let ro_store = Store::new(&store_dir);
+    let rw_store = Store::with_copier(&store_dir, WritableCopier);
+    let ingest = |store: &Store, seed: u8, name: &str| {
+        let id = Integrity::from_sha512_bytes([seed; 64]);
+        store
+            .ingest_with(&id, |dst| {
+                fs::create_dir(dst)?;
+                fs::write(
+                    dst.join("package.json"),
+                    format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+                )?;
+                fs::write(dst.join("index.js"), "module.exports = 1;\n")
+            })
+            .unwrap()
+    };
+
+    let ro_old = ingest(&ro_store, 0x11, "ro-old");
+    let ro_fresh = ingest(&ro_store, 0x12, "ro-fresh");
+    let rw_old = ingest(&rw_store, 0x13, "rw-old");
+    let rw_fresh = ingest(&rw_store, 0x14, "rw-fresh");
+    let sixty_days_ago = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    for entry in [&ro_old, &rw_old] {
+        fs::File::open(entry.path())
+            .unwrap()
+            .set_modified(sixty_days_ago)
+            .unwrap();
+    }
+
+    let vars = [("NPM_REFLINK_DIR", store_dir.as_path())];
+    let out = sb.ok(&["gc", "--older-than", "30d"], &vars);
+    assert!(out.starts_with("Removed 2 entries"), "{out}");
+    assert!(!ro_old.path().exists());
+    assert!(!rw_old.path().exists());
+    assert!(ro_fresh.path().is_dir());
+    assert!(rw_fresh.path().is_dir());
+    assert_eq!(
+        fs::symlink_metadata(ro_fresh.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::symlink_metadata(rw_fresh.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}

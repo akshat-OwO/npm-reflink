@@ -106,22 +106,24 @@ fn make_removable(dir: &Path) {
 #[cfg(unix)]
 fn remove_store_entries_named(store: &Path, name: &str) -> usize {
     let mut removed = 0;
-    let Ok(shards) = fs::read_dir(store.join("v2/entries")) else {
-        return 0;
-    };
-    for shard in shards.flatten() {
-        let Ok(entries) = fs::read_dir(shard.path()) else {
+    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let manifest =
-                fs::read_to_string(entry.path().join("package.json")).unwrap_or_default();
-            let named = serde_json::from_str::<serde_json::Value>(&manifest)
-                .is_ok_and(|m| m["name"] == name);
-            if named {
-                make_removable(&shard.path());
-                fs::remove_dir_all(entry.path()).unwrap();
-                removed += 1;
+        for shard in shards.flatten() {
+            let Ok(entries) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let manifest =
+                    fs::read_to_string(entry.path().join("package.json")).unwrap_or_default();
+                let named = serde_json::from_str::<serde_json::Value>(&manifest)
+                    .is_ok_and(|m| m["name"] == name);
+                if named {
+                    make_removable(&shard.path());
+                    fs::remove_dir_all(entry.path()).unwrap();
+                    removed += 1;
+                }
             }
         }
     }
@@ -623,8 +625,13 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
 
     // Store Entries gone (`gc`, a deleted directory) while the Git Memo remains: the Cacache
     // Bridge finds nothing, so npm installs as it would without the Fast-Path.
-    make_removable(&f.store.join("v2/entries"));
-    fs::remove_dir_all(f.store.join("v2/entries")).unwrap();
+    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        let dir = f.store.join(dir_rel);
+        if dir.exists() {
+            make_removable(&dir);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
     let missing = f.project("missing", true);
     f.copy_lockfile(&vanilla, &missing);
     let log = stderr(&f.hooked(&missing, PRIVATE, &[]));
