@@ -618,7 +618,8 @@ mod tests {
                 version: Some("1.0.0".to_owned()),
                 kind: PlannedNodeKind::Package {
                     integrity: "sha512-x".to_owned(),
-                    resolved: "https://registry.npmjs.org/zeta/-/zeta-1.0.0.tgz".to_owned(),
+                    resolved: Some("https://registry.npmjs.org/zeta/-/zeta-1.0.0.tgz".to_owned()),
+                    derived: None,
                 },
                 mutable: false,
                 optional: false,
@@ -634,7 +635,8 @@ mod tests {
                 version: Some("1.0.0".to_owned()),
                 kind: PlannedNodeKind::Package {
                     integrity: "sha512-y".to_owned(),
-                    resolved: "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz".to_owned(),
+                    resolved: Some("https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz".to_owned()),
+                    derived: None,
                 },
                 mutable: false,
                 optional: false,
@@ -669,7 +671,10 @@ mod tests {
                 version: Some("1.0.0".to_owned()),
                 kind: PlannedNodeKind::Package {
                     integrity: "sha512-x".to_owned(),
-                    resolved: "https://registry.npmjs.org/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(),
+                    resolved: Some(
+                        "https://registry.npmjs.org/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(),
+                    ),
+                    derived: None,
                 },
                 mutable: false,
                 optional: false,
@@ -685,7 +690,10 @@ mod tests {
                 version: Some("1.0.0".to_owned()),
                 kind: PlannedNodeKind::Package {
                     integrity: "sha512-y".to_owned(),
-                    resolved: "https://registry.npmjs.org/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(),
+                    resolved: Some(
+                        "https://registry.npmjs.org/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(),
+                    ),
+                    derived: None,
                 },
                 mutable: false,
                 optional: false,
@@ -725,7 +733,8 @@ mod tests {
             version: Some("1.0.0".to_owned()),
             kind: PlannedNodeKind::Package {
                 integrity: "sha512-x".to_owned(),
-                resolved: "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz".to_owned(),
+                resolved: Some("https://registry.npmjs.org/evil/-/evil-1.0.0.tgz".to_owned()),
+                derived: None,
             },
             mutable: false,
             optional: false,
@@ -758,7 +767,8 @@ mod tests {
             version: Some("1.0.0".to_owned()),
             kind: PlannedNodeKind::Package {
                 integrity: "sha512-y".to_owned(),
-                resolved: "https://registry.npmjs.org/good/-/good-1.0.0.tgz".to_owned(),
+                resolved: Some("https://registry.npmjs.org/good/-/good-1.0.0.tgz".to_owned()),
+                derived: None,
             },
             mutable: false,
             optional: false,

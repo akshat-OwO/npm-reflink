@@ -517,16 +517,16 @@ fn multi_blocker_reasons() -> Vec<IneligibleReason> {
         },
         IneligibleReason::MissingIntegrity {
             path: "node_modules/my-git-pkg".to_owned(),
+            detail: "not looked up for a non-registry entry".to_owned(),
         },
     ];
+    // Registry entries without `resolved` or `integrity` need a SHA-512 from a local source, and
+    // this evaluation has neither a Package Store nor an npm cache directory.
     for c in 'a'..='g' {
-        let path = format!("node_modules/no-meta-{c}");
-        expected.push(IneligibleReason::NonRegistryResolved {
-            path: path.clone(),
-            resolved: None,
-            detail: "missing `resolved` URL".to_owned(),
+        expected.push(IneligibleReason::MissingIntegrity {
+            path: format!("node_modules/no-meta-{c}"),
+            detail: "no integrity memo, and npm's cache directory is unknown".to_owned(),
         });
-        expected.push(IneligibleReason::MissingIntegrity { path });
     }
     expected
 }
@@ -639,13 +639,12 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
              `git+https://github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567` \
              is not a registry spec: 1 lockfile entry: node_modules/my-git-pkg"
                 .to_owned(),
-            "missing integrity: 8 lockfile entries: node_modules/my-git-pkg, \
-             node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
-             node_modules/no-meta-d, and 3 more"
+            "missing integrity: not looked up for a non-registry entry: 1 lockfile entry: \
+             node_modules/my-git-pkg"
                 .to_owned(),
-            "non-registry resolved: missing `resolved` URL: 7 lockfile entries: \
-             node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
-             node_modules/no-meta-d, node_modules/no-meta-e, and 2 more"
+            "missing integrity: no integrity memo, and npm's cache directory is unknown: 7 \
+             lockfile entries: node_modules/no-meta-a, node_modules/no-meta-b, \
+             node_modules/no-meta-c, node_modules/no-meta-d, node_modules/no-meta-e, and 2 more"
                 .to_owned(),
         ]
     );

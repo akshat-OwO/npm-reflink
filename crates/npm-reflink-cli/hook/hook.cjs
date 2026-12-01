@@ -601,10 +601,81 @@ function installExtractHook(fs, path, npmDir, bin) {
 
   const { spawn } = require('node:child_process');
   const originalExtract = pacote.extract;
-  const stats = { hit: 0, miss: 0, bypass: 0 };
+  const stats = { hit: 0, miss: 0, bypass: 0, memo: 0 };
   const linkedIntegrity = new Map();
   let client = null;
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
+
+  // A registry tarball whose lockfile entry has no integrity gets a memo key: its `resolved` URL,
+  // or, without one, the packument URL and version npm asks the registry for. After npm extracts
+  // it, the SHA-512 pacote verified (or computed) goes into the Package Store's integrity memo,
+  // so the next Fast-Path Install finds it with one keyed lookup. Entries with only a `sha1-`
+  // integrity are left to the Fast-Path, which hashes the cached tarball itself.
+  function integrityMemoKey(spec, dest, opts) {
+    if (typeof dest !== 'string' || !path.isAbsolute(dest) || !opts || typeof opts !== 'object') {
+      return null;
+    }
+    if (opts.integrity) {
+      return null;
+    }
+    let fetcher;
+    try {
+      fetcher = getFetcher(spec, opts);
+    } catch {
+      return null;
+    }
+    if (typeof opts.resolved === 'string') {
+      const registryTarball =
+        fetcher instanceof pacote.RegistryFetcher || fetcher instanceof pacote.RemoteFetcher;
+      return registryTarball && /^https?:\/\//.test(opts.resolved) ? { tarball: opts.resolved } : null;
+    }
+    if (
+      !(fetcher instanceof pacote.RegistryFetcher) ||
+      typeof fetcher.packumentUrl !== 'string' ||
+      !fetcher.spec ||
+      fetcher.spec.type !== 'version' ||
+      typeof fetcher.spec.fetchSpec !== 'string'
+    ) {
+      return null;
+    }
+    try {
+      // `make-fetch-happen` keys the packument by this normalized URL without credentials.
+      const url = new URL(fetcher.packumentUrl);
+      url.username = '';
+      url.password = '';
+      url.hash = '';
+      return { packument: url.href, version: fetcher.spec.fetchSpec };
+    } catch {
+      return null;
+    }
+  }
+
+  // Fire and forget: npm never waits on the memo write, and a lost write only costs the next
+  // install a packument lookup.
+  function rememberIntegrity(key, result, opts) {
+    const integrity = result && result.integrity ? String(result.integrity) : '';
+    if (!pickSha512(integrity)) {
+      return;
+    }
+    if (!client) {
+      client = createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+      });
+    }
+    if (client.dead) {
+      return;
+    }
+    stats.memo += 1;
+    client.request({ op: 'memo', key, integrity }).then((res) => {
+      if (!res || !res.ok) {
+        debugLog(`integrity memo not written: ${res ? res.error : 'worker unavailable'}`);
+      }
+    });
+  }
 
   const extract = function npmReflinkExtract(spec, dest, opts) {
     const integrity =
@@ -615,7 +686,14 @@ function installExtractHook(fs, path, npmDir, bin) {
         : null;
     if (!integrity || (client && client.dead)) {
       stats.bypass += 1;
-      return originalExtract.apply(this, arguments);
+      const memoKey = !integrity ? integrityMemoKey(spec, dest, opts) : null;
+      if (!memoKey) {
+        return originalExtract.apply(this, arguments);
+      }
+      return originalExtract.apply(this, arguments).then((result) => {
+        rememberIntegrity(memoKey, result, opts);
+        return result;
+      });
     }
 
     // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
@@ -671,7 +749,9 @@ function installExtractHook(fs, path, npmDir, bin) {
   extract.npmReflinkExtractHook = true;
   pacote.extract = extract;
   process.once('exit', () => {
-    debugLog(`extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}`);
+    debugLog(
+      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}`,
+    );
   });
   debugLog('extract hook installed');
 }

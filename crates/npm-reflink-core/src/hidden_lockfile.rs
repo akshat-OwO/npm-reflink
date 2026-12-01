@@ -240,6 +240,7 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
             PlannedNodeKind::Package {
                 integrity,
                 resolved,
+                derived,
             } => {
                 if entry.link {
                     return false;
@@ -247,10 +248,16 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
                 if entry.version.as_deref() != node.version.as_deref() {
                     return false;
                 }
-                if entry.resolved.as_deref() != Some(resolved.as_str()) {
+                if entry.resolved.as_deref() != resolved.as_deref() {
                     return false;
                 }
-                if !integrity_matches(entry.integrity.as_deref(), integrity) {
+                // npm writes the lockfile's own `integrity` (none, or `sha1-`) for an entry whose
+                // SHA-512 was found locally.
+                let integrity_ok = match derived {
+                    Some(derived) => entry.integrity.as_deref() == derived.lockfile.as_deref(),
+                    None => integrity_matches(entry.integrity.as_deref(), integrity),
+                };
+                if !integrity_ok {
                     return false;
                 }
                 if entry.normalized_bins(Some(&node.name)) != node.bins {

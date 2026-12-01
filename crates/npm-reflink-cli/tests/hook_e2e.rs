@@ -3854,7 +3854,7 @@ fn hook_debug_fallback_lists_every_reason() {
     );
     // The hint names this npm and Node, so it works without npm on `PATH`.
     let (node_exec, npm_dir) = detect_active_npm_runtime().unwrap();
-    let hint_start = "[npm-reflink] hook fallback: 18 reasons in all (`";
+    let hint_start = "[npm-reflink] hook fallback: 11 reasons in all (`";
     let hint = stderr
         .split_once(hint_start)
         .and_then(|(_, rest)| rest.split_once("` lists every lockfile path):"))
@@ -3880,9 +3880,9 @@ fn hook_debug_fallback_lists_every_reason() {
     assert_eq!(hint, expected, "{stderr}");
     assert!(
         stderr.contains(
-            "[npm-reflink] hook fallback:   - missing integrity: 8 lockfile entries: \
-             node_modules/my-git-pkg, node_modules/no-meta-a, node_modules/no-meta-b, \
-             node_modules/no-meta-c, node_modules/no-meta-d, and 3 more\n"
+            "[npm-reflink] hook fallback:   - missing integrity: no integrity memo, and no cached \
+             packument: 7 lockfile entries: node_modules/no-meta-a, node_modules/no-meta-b, \
+             node_modules/no-meta-c, node_modules/no-meta-d, node_modules/no-meta-e, and 2 more\n"
         ),
         "{stderr}"
     );
@@ -3893,7 +3893,7 @@ fn hook_debug_fallback_lists_every_reason() {
     );
 
     // The printed command works as given, through a shell and without npm on `PATH`: it lists the
-    // same 18 reasons. Quoted runtime paths with spaces stay one argument each.
+    // same 11 reasons. Quoted runtime paths with spaces stay one argument each.
     let args = hint.strip_prefix("npm-reflink ").unwrap();
     let plan = Command::new("/bin/sh")
         .arg("-c")
@@ -3924,5 +3924,5 @@ fn hook_debug_fallback_lists_every_reason() {
     );
     let json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(json["status"], "ineligible", "{json}");
-    assert_eq!(json["reasons"].as_array().map(Vec::len), Some(18), "{json}");
+    assert_eq!(json["reasons"].as_array().map(Vec::len), Some(11), "{json}");
 }

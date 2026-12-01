@@ -32,6 +32,10 @@ _Avoid_: npm cache reader
 An immutable unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash.
 _Avoid_: cached package, store folder, package blob
 
+**Integrity Memo**:
+The record in the Package Store (`<store>/v2/integrity`) of SHA-512 integrities that npm verified for lockfile entries that have no `integrity` or only a `sha1-` one, keyed by tarball URL, packument URL and version, or SHA-1.
+_Avoid_: integrity cache, sha cache
+
 **Store Lock**:
 The advisory lock on `<store>/store.lock` (and, on Unix, the Package Store root directory) that readers of Store Entries hold shared and `npm-reflink gc` takes exclusively without waiting, so garbage collection never deletes an entry an install is reading and reports the store as busy instead.
 _Avoid_: gc lock, store mutex

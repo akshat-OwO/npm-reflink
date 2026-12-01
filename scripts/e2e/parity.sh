@@ -17,7 +17,7 @@ readonly SCRIPT_DIR REPO_ROOT
 readonly FIXTURES_DIR="${SCRIPT_DIR}/fixtures"
 readonly MANIFEST="${SCRIPT_DIR}/tree-manifest.cjs"
 readonly COMPARE="${SCRIPT_DIR}/compare-trees.cjs"
-readonly ALL_FIXTURES="hoisted workspaces scripts nested linked"
+readonly ALL_FIXTURES="hoisted workspaces scripts nested linked missing-integrity"
 # Package added by the `add` steps to exercise the Extract Hook (`npm install <pkg>`).
 readonly ADD_SPEC="is-odd@3.0.1"
 
@@ -253,6 +253,11 @@ check_path() {
       if [ "$fixture" = linked ]; then
         want_status=fallback
         want_reason="unsupported install-strategy"
+      elif [ "$fixture" = missing-integrity ] && [ "$step" = ci-cold-store ]; then
+        # `which` has `resolved` but no `integrity`, so npm fetched its tarball without its
+        # packument: no local source has its SHA-512 until the Extract Hook records it.
+        want_status=fallback
+        want_reason='missing integrity for `node_modules/which`'
       elif [ "$fixture" = scripts ] && [ "$NPM_MAJOR" -ge 12 ]; then
         want_status=fallback
         want_reason="root-preinstall"
