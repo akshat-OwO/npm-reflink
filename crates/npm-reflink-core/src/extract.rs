@@ -121,6 +121,9 @@ pub enum IngestOutcome {
     /// Nothing was stored, because npm extracted `src` under a mask that clears execute bits, so
     /// `src` no longer shows which files the tarball marks executable.
     SkippedMaskedModes,
+    /// Nothing was stored, because `_cacache` has no tarball with that integrity
+    /// ([`ExtractService::ingest_cached`] only).
+    NotCached,
 }
 
 impl IngestOutcome {
@@ -132,6 +135,7 @@ impl IngestOutcome {
             Self::Copied => "copied",
             Self::SkippedNestedNodeModules => "skipped-nested-node-modules",
             Self::SkippedMaskedModes => "skipped-masked-modes",
+            Self::NotCached => "not-cached",
         }
     }
 }
@@ -295,6 +299,29 @@ impl<M: PackageMaterializer> ExtractService<M> {
             Ok(_) => Ok(IngestOutcome::Copied),
             Err(_) if saw_nested => Ok(IngestOutcome::SkippedNestedNodeModules),
             Err(err) => Err(ExtractError::Store(Box::new(err))),
+        }
+    }
+
+    /// Adds the package identified by `integrity` to the Package Store from the tarball npm wrote
+    /// to `_cacache`, without reading any extracted directory.
+    ///
+    /// Safe to run after npm moved on: lifecycle scripts may already be changing the extracted
+    /// copy, but the cached tarball is what npm extracted. Returns [`IngestOutcome::NotCached`]
+    /// when `_cacache` has no tarball for `integrity`.
+    pub fn ingest_cached(&self, integrity: &Integrity) -> Result<IngestOutcome, ExtractError> {
+        let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
+        if self.bridge.store().lookup(integrity).is_some() {
+            return Ok(IngestOutcome::Present);
+        }
+        match self.bridge.ensure(integrity) {
+            Ok(BridgeOutcome::Hit(_)) => Ok(IngestOutcome::Present),
+            Ok(BridgeOutcome::Bridged(_)) => Ok(IngestOutcome::Bridged),
+            Ok(BridgeOutcome::Missing) => Ok(IngestOutcome::NotCached),
+            Err(err) => Err(ExtractError::Io {
+                action: "bridge",
+                path: self.bridge.content_path(integrity),
+                source: io::Error::other(err.to_string()),
+            }),
         }
     }
 

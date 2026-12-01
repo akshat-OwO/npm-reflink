@@ -1148,3 +1148,897 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     assert!(log.contains("tarball=1"), "{log}");
     assert_project_matches(&ae_want, &ae_fast);
 }
+
+/// Runs `git` with no user or system config, so the test never reads or writes the user's.
+#[cfg(test)]
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Commits `files` to a new bare repository at `<root>/<name>.git` and returns the
+/// `git+file://…#<sha>` spec npm records for it.
+#[cfg(test)]
+#[cfg(unix)]
+fn bare_git_dependency(root: &Path, name: &str, files: &[(&str, &str)]) -> String {
+    let work = root.join(format!("{name}-src"));
+    fs::create_dir_all(&work).unwrap();
+    for (rel, content) in files {
+        let path = work.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    git(&work, &["init", "-q"]);
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "init"]);
+    let bare = root.join(format!("{name}.git"));
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    format!(
+        "git+file://{}#{}",
+        bare.display(),
+        git(&work, &["rev-parse", "HEAD"])
+    )
+}
+
+/// Every Git memo record file under `<store>/v2/git/<hh>/`.
+#[cfg(test)]
+fn git_records(store: &Path) -> Vec<PathBuf> {
+    let Ok(shards) = fs::read_dir(store.join("v2/git")) else {
+        return Vec::new();
+    };
+    shards
+        .map(|shard| shard.unwrap().path())
+        .filter(|shard| shard.is_dir())
+        .flat_map(|shard| fs::read_dir(shard).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect()
+}
+
+#[cfg(test)]
+fn git_record_count(store: &Path) -> usize {
+    git_records(store).len()
+}
+
+/// Git Ingestion runs after npm moved on and may finish after npm exits.
+#[cfg(test)]
+fn wait_for_git_records(store: &Path, expected: usize) {
+    for _ in 0..100 {
+        if git_record_count(store) >= expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_dependencies_are_prepared_once_then_served_from_the_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !assert_npm_available() {
+        return;
+    }
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let h = Harness::new();
+    let repos = h.path("repos");
+    fs::create_dir_all(&repos).unwrap();
+    let marker = h.path("prepare-runs.log");
+    let prep = bare_git_dependency(
+        &repos,
+        "git-prep",
+        &[
+            (
+                "package.json",
+                r#"{
+  "name": "git-prep",
+  "version": "1.0.0",
+  "bin": { "git-prep": "dist/cli.js" },
+  "files": ["dist", "src"],
+  "scripts": {
+    "prepare": "node build.js",
+    "postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'ok')\""
+  }
+}
+"#,
+            ),
+            (
+                "build.js",
+                "const fs = require('fs');\n\
+                 fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
+                 fs.mkdirSync('dist', { recursive: true });\n\
+                 fs.writeFileSync('dist/index.js', \"module.exports = require('../src/v.js');\\n\");\n\
+                 fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
+            ),
+            ("src/v.js", "module.exports = 'v1';\n"),
+            (".gitignore", "dist\nnode_modules\n"),
+        ],
+    );
+    let plain = bare_git_dependency(
+        &repos,
+        "git-plain",
+        &[
+            (
+                "package.json",
+                "{\"name\":\"git-plain\",\"version\":\"2.0.0\"}\n",
+            ),
+            ("index.js", "module.exports = 'plain';\n"),
+        ],
+    );
+    // A `git` that fails every call: an install that still clones cannot succeed.
+    let no_git = h.path("no-git");
+    fs::create_dir_all(&no_git).unwrap();
+    fs::write(
+        no_git.join("git"),
+        "#!/bin/sh\necho \"git disabled: $*\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(no_git.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path_without_git = format!(
+        "{}:{}",
+        no_git.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let allow_git = if npm_major_version().unwrap_or(0) >= 12 {
+        "allow-git=all\n"
+    } else {
+        ""
+    };
+    let package_json = format!(
+        "{{\n  \"name\": \"git-fixture\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {{\n    \
+         \"git-plain\": \"{plain}\",\n    \"git-prep\": \"{prep}\"\n  }}\n}}\n"
+    );
+    let projects: Vec<PathBuf> = [
+        "vanilla",
+        "first",
+        "second",
+        "node-env",
+        "opt-out",
+        "cfg-base",
+        "cfg-plain",
+        "cfg-escaped",
+        "cfg-array",
+        "cfg-same",
+        "cfg-global",
+        "cfg-undefined",
+        "cfg-null",
+        "cfg-agent",
+        "cfg-before-null",
+        "cfg-before-one",
+        "cfg-before-two",
+        "cfg-unknown",
+    ]
+    .iter()
+    .map(|name| {
+        let dir = h.project(name, allow_git);
+        fs::write(dir.join("package.json"), &package_json).unwrap();
+        dir
+    })
+    .collect();
+    let [
+        vanilla,
+        first,
+        second,
+        node_env,
+        opt_out,
+        cfg_base,
+        cfg_plain,
+        cfg_escaped,
+        cfg_array,
+        cfg_same,
+        cfg_global,
+        cfg_undefined,
+        cfg_null,
+        cfg_agent,
+        cfg_before_null,
+        cfg_before_one,
+        cfg_before_two,
+        cfg_unknown,
+    ] = projects.as_slice()
+    else {
+        unreachable!()
+    };
+    let git_env: [(&str, &Path); 3] = [
+        ("GIT_PREP_MARKER", &marker),
+        ("GIT_CONFIG_GLOBAL", Path::new("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+    ];
+    let prepare_runs = || {
+        fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // Every hooked install gets the same npm cache path, emptied first. npm passes that path to
+    // the `npm install` that prepares a Git dependency, so it is part of the key.
+    let npm_cache = h.path("hooked-npm-cache");
+    let hooked = |project: &Path, env: &[(&str, &Path)]| {
+        let _ = fs::remove_dir_all(&npm_cache);
+        let mut env = env.to_vec();
+        env.push(("npm_config_cache", npm_cache.as_path()));
+        stderr(&h.hooked_with(project, &["ci"], &env))
+    };
+
+    // Vanilla npm writes the lockfile; every other project installs from it with `npm ci`.
+    let out = isolated_npm_cmd(vanilla, h.tmp.path(), &vanilla.with_extension("cache"))
+        .envs(git_env)
+        .args(["install"])
+        .output()
+        .unwrap();
+    assert_success("vanilla npm", &["install"], &out);
+    let runs_per_prepare = prepare_runs();
+    assert!(
+        runs_per_prepare > 0,
+        "npm never ran the Git dependency's prepare"
+    );
+    for project in [
+        first,
+        second,
+        node_env,
+        opt_out,
+        cfg_base,
+        cfg_plain,
+        cfg_escaped,
+        cfg_array,
+        cfg_same,
+        cfg_global,
+        cfg_undefined,
+        cfg_null,
+        cfg_agent,
+        cfg_before_null,
+        cfg_before_one,
+        cfg_before_two,
+        cfg_unknown,
+    ] {
+        fs::copy(
+            vanilla.join("package-lock.json"),
+            project.join("package-lock.json"),
+        )
+        .unwrap();
+    }
+    fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
+    let out = isolated_npm_cmd(vanilla, h.tmp.path(), &vanilla.with_extension("cache"))
+        .envs(git_env)
+        .args(["ci"])
+        .output()
+        .unwrap();
+    assert_success("vanilla npm", &["ci"], &out);
+
+    // First install: npm clones and prepares; the worker records both results afterwards.
+    let before = prepare_runs();
+    let log = hooked(first, &git_env);
+    assert_eq!(count(&log, "hook git miss (not-recorded)"), 2, "{log}");
+    assert_eq!(prepare_runs() - before, runs_per_prepare, "{log}");
+    let records = || git_record_count(&h.store);
+    wait_for_git_records(&h.store, 2);
+    assert_eq!(records(), 2, "{log}");
+
+    // A later install, with an empty npm cache and a failing `git`, runs neither git nor prepare.
+    let before = prepare_runs();
+    let log = hooked(
+        second,
+        &[
+            git_env[0],
+            git_env[1],
+            git_env[2],
+            ("PATH", Path::new(&path_without_git)),
+        ],
+    );
+    assert_eq!(count(&log, "hook git hit (store"), 2, "{log}");
+    assert!(log.contains("git-hits=2 git-misses=0"), "{log}");
+    assert!(!log.contains("git disabled"), "{log}");
+    assert_eq!(prepare_runs(), before, "{log}");
+    // The dependency's own `postinstall` follows npm's rules, in the project and not in the
+    // store: it runs before npm 12, whose default Script Policy blocks it.
+    let built = |project: &Path| project.join("node_modules/git-prep/built.txt").is_file();
+    assert_eq!(built(second), built(vanilla));
+    assert_eq!(built(second), npm_major_version().unwrap_or(0) < 12);
+    assert_store_pristine(&h.store);
+
+    for project in [first, second] {
+        assert_project_matches(vanilla, project);
+        assert_eq!(
+            fs::read(project.join("node_modules/.package-lock.json")).unwrap(),
+            fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap()
+        );
+    }
+
+    // Another `NODE_ENV` is another key: npm prepares again.
+    let mut env = git_env.to_vec();
+    env.push(("NODE_ENV", Path::new("production")));
+    let log = hooked(node_env, &env);
+    assert_eq!(count(&log, "hook git miss (not-recorded)"), 2, "{log}");
+    wait_for_git_records(&h.store, 4);
+
+    // A user `.npmrc` whose scoped registries come from environment variables in three forms npm's
+    // `ini` parser hands its config differently: a plain `${…}`, a JSON escape decoded before the
+    // replacement, and a key that is a one-element JSON array. The key holds the config npm
+    // resolved, so a change to any variable is a change of key.
+    let npmrc = "@fixture:registry=${FIXTURE_REGISTRY}\n\
+                 @other:registry=\"\\u0024{OTHER_REGISTRY}\"\n\
+                 '[\"@\\u0024{FIXTURE_SCOPE}:registry\"]'=https://registry.example/\n";
+    let user_npmrc = h.path("placeholder.npmrc");
+    fs::write(&user_npmrc, npmrc).unwrap();
+    let with_config = |userconfig: &Path, vars: [(&'static str, &'static str); 3]| {
+        let mut env: Vec<(&str, PathBuf)> =
+            git_env.iter().map(|(k, v)| (*k, v.to_path_buf())).collect();
+        env.push(("npm_config_userconfig", userconfig.to_path_buf()));
+        env.extend(vars.map(|(k, v)| (k, PathBuf::from(v))));
+        env
+    };
+    let base = [
+        ("FIXTURE_REGISTRY", "https://one.example/"),
+        ("OTHER_REGISTRY", "https://one.example/"),
+        ("FIXTURE_SCOPE", "scope-one"),
+    ];
+    let install = |project: &Path, env: &[(&str, PathBuf)]| {
+        let env: Vec<(&str, &Path)> = env.iter().map(|(k, v)| (*k, v.as_path())).collect();
+        hooked(project, &env)
+    };
+    let log = install(cfg_base, &with_config(&user_npmrc, base));
+    assert_eq!(count(&log, "hook git miss (not-recorded)"), 2, "{log}");
+    wait_for_git_records(&h.store, 6);
+    for (i, (project, changed)) in [
+        (cfg_plain, ("FIXTURE_REGISTRY", "https://two.example/")),
+        (cfg_escaped, ("OTHER_REGISTRY", "https://two.example/")),
+        (cfg_array, ("FIXTURE_SCOPE", "scope-two")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut vars = base;
+        for var in &mut vars {
+            if var.0 == changed.0 {
+                *var = changed;
+            }
+        }
+        let log = install(project, &with_config(&user_npmrc, vars));
+        assert_eq!(
+            count(&log, "hook git miss (not-recorded)"),
+            2,
+            "{changed:?}: {log}"
+        );
+        wait_for_git_records(&h.store, 8 + 2 * i);
+    }
+    // Nothing npm resolves changes: the same settings with a comment added to the file, another
+    // worktree (another `local-prefix`, the one config key the key leaves out), and an unrelated
+    // variable. The install hits.
+    fs::write(&user_npmrc, format!("; the same settings\n{npmrc}")).unwrap();
+    let mut env = with_config(&user_npmrc, base);
+    env.push(("UNRELATED_SETTING", PathBuf::from("changed")));
+    let log = install(cfg_same, &env);
+    assert!(log.contains("git-hits=2 git-misses=0"), "{log}");
+    assert_eq!(records(), 12);
+
+    // Each run below differs from the first only by one user `.npmrc` line. A user
+    // `@masked:registry=undefined` is an own key that hides the global `@masked:registry`, so npm
+    // falls back to the default registry for that scope; `null` is another value again. npm
+    // exports a set `user-agent` to the `prepare` script. npm parses `before` into a `Date`:
+    // `null` and two dates are three keys. Each is another key.
+    //
+    // The two dated projects set `before=null` in their own `.npmrc`, which hides the user
+    // cutoff from this npm, so pacote passes no `--before` to the `npm install` in the clone.
+    // That install doesn't read this project's `.npmrc` and applies the user's cutoff, so the
+    // encoded date is all that tells the two runs apart.
+    for project in [cfg_before_one, cfg_before_two] {
+        let npmrc = project.join(".npmrc");
+        let mut text = fs::read_to_string(&npmrc).unwrap();
+        text.push_str("before=null\n");
+        fs::write(&npmrc, text).unwrap();
+    }
+    let global_npmrc = h.path("masking-global.npmrc");
+    fs::write(&global_npmrc, "@masked:registry=https://global.example/\n").unwrap();
+    for (i, (project, line)) in [
+        (cfg_global, ""),
+        (cfg_undefined, "@masked:registry=undefined\n"),
+        (cfg_null, "@masked:registry=null\n"),
+        (cfg_agent, "user-agent=custom-agent/1\n"),
+        (cfg_before_null, "before=null\n"),
+        (cfg_before_one, "before=2020-01-01\n"),
+        (cfg_before_two, "before=2021-06-01\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&user_npmrc, format!("{npmrc}{line}")).unwrap();
+        let mut env = with_config(&user_npmrc, base);
+        env.push(("npm_config_globalconfig", global_npmrc.clone()));
+        let log = install(project, &env);
+        assert_eq!(
+            count(&log, "hook git miss (not-recorded)"),
+            2,
+            "{line:?}: {log}"
+        );
+        wait_for_git_records(&h.store, 14 + 2 * i);
+    }
+    for project in [
+        cfg_base,
+        cfg_plain,
+        cfg_escaped,
+        cfg_array,
+        cfg_same,
+        cfg_global,
+        cfg_undefined,
+        cfg_null,
+        cfg_agent,
+        cfg_before_null,
+        cfg_before_one,
+        cfg_before_two,
+    ] {
+        assert_project_matches(vanilla, project);
+    }
+
+    // A config value of a type npm's config never holds (here a `Map`) builds no key: npm
+    // prepares as usual, and nothing is served or recorded.
+    let stub = h.path("config-stub.cjs");
+    fs::write(&stub, CONFIG_STUB).unwrap();
+    let stub_options = format!(
+        "{} --require {}",
+        node_options_for_hook(&h.hook),
+        stub.display()
+    );
+    let mut env = with_config(&user_npmrc, base);
+    env.push(("NODE_OPTIONS", PathBuf::from(&stub_options)));
+    env.push(("FAKE_CONFIG_VALUE", PathBuf::from("map")));
+    let before_unknown = records();
+    let log = install(cfg_unknown, &env);
+    assert_eq!(
+        count(&log, "hook git cache off: npm config unavailable"),
+        2,
+        "{log}"
+    );
+    assert!(
+        log.contains("cannot encode a [object Map] config value"),
+        "{log}"
+    );
+    assert!(!log.contains("hook git hit"), "{log}");
+    assert_eq!(records(), before_unknown);
+    assert_project_matches(vanilla, cfg_unknown);
+    // Records hold only digests: no variable's name or value.
+    for record in git_records(&h.store) {
+        let text = fs::read_to_string(record).unwrap();
+        for leak in [
+            "example",
+            "FIXTURE",
+            "scope-",
+            "REGISTRY",
+            "masked",
+            "custom-agent",
+        ] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+    }
+
+    // `NPM_REFLINK_GIT_CACHE=0` leaves Git dependencies to npm.
+    let mut env = git_env.to_vec();
+    env.push(("NPM_REFLINK_GIT_CACHE", Path::new("0")));
+    let log = hooked(opt_out, &env);
+    assert!(!log.contains("hook git "), "{log}");
+    assert_project_matches(vanilla, opt_out);
+}
+
+/// The hook encodes each config value by type and value, and refuses the types npm's config
+/// never holds, so a Git dependency's key can't miss a change or digest an object it can't see
+/// into.
+#[test]
+fn hook_config_encoding_keeps_values_apart_and_refuses_unknown_types() {
+    if !assert_npm_available() {
+        return;
+    }
+    const SCRIPT: &str = r#"
+const { encodeConfigValue, encodeConfigLayer } = require(process.argv[1]);
+const enc = (v) => JSON.stringify(encodeConfigValue(v));
+const values = {
+  missing: JSON.stringify(encodeConfigLayer({})),
+  undefinedKey: JSON.stringify(encodeConfigLayer({ k: undefined })),
+  nullKey: JSON.stringify(encodeConfigLayer({ k: null })),
+  undefinedString: JSON.stringify(encodeConfigLayer({ k: 'undefined' })),
+  nullString: JSON.stringify(encodeConfigLayer({ k: 'null' })),
+  dateEpoch: enc(new Date(0)),
+  dateOne: enc(new Date('2020-01-01T00:00:00Z')),
+  dateTwo: enc(new Date('2021-06-01T00:00:00Z')),
+  dateInvalid: enc(new Date('not a date')),
+  timeString: enc('0'),
+  nan: enc(NaN),
+  nanString: enc('NaN'),
+  zero: enc(0),
+  minusZero: enc(-0),
+  emptyArray: enc([]),
+  arrayOfUndefined: enc([undefined]),
+  emptyObject: enc({}),
+  nestedUndefined: enc({ a: undefined }),
+  nestedDate: enc({ a: [new Date(0)] }),
+};
+const same = enc(Object.assign(Object.create(null), { b: 1, a: 2 })) === enc({ a: 2, b: 1 });
+class Custom {}
+const cycle = {};
+cycle.self = cycle;
+const refused = {};
+for (const [name, value] of Object.entries({
+  map: new Map([['k', 'v']]),
+  set: new Set(['v']),
+  buffer: Buffer.from('v'),
+  regexp: /v/,
+  instance: new Custom(),
+  fn: () => 1,
+  symbol: Symbol('v'),
+  bigint: 1n,
+  dateLike: Object.create(Date.prototype),
+  nestedMap: { a: [new Map()] },
+  cycle,
+})) {
+  try {
+    encodeConfigValue(value);
+    refused[name] = false;
+  } catch {
+    refused[name] = true;
+  }
+}
+process.stdout.write(JSON.stringify({ values, same, refused }));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = std::process::Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    let mut seen = BTreeMap::new();
+    for (name, encoded) in report["values"].as_object().unwrap() {
+        if let Some(other) = seen.insert(encoded.as_str().unwrap().to_owned(), name.clone()) {
+            panic!("{name} encodes like {other}: {encoded}");
+        }
+    }
+    assert_eq!(report["values"]["dateOne"], r#"["date","1577836800000"]"#);
+    assert_eq!(report["values"]["dateInvalid"], r#"["date","NaN"]"#);
+    assert_eq!(report["same"], true, "key order changed the encoding");
+    for (name, refused) in report["refused"].as_object().unwrap() {
+        assert_eq!(refused, true, "{name} was encoded");
+    }
+}
+
+/// A preload that changes npm's loaded user config after the fact: `FAKE_CONFIG_VALUE=map` puts
+/// a `Map` under `@stub:value`, a type npm's config never holds.
+#[cfg(test)]
+const CONFIG_STUB: &str = r#"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+let entry = '';
+try {
+  entry = fs.realpathSync(process.argv[1] || '');
+} catch {}
+if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) {
+  const npmDir = path.dirname(path.dirname(entry));
+  const Config = require(require.resolve('@npmcli/config', { paths: [npmDir] }));
+  const load = Config.prototype.load;
+  Config.prototype.load = async function stubLoad(...args) {
+    const loaded = await load.apply(this, args);
+    if (process.env.FAKE_CONFIG_VALUE === 'map') {
+      this.data.get('user').raw['@stub:value'] = new Map([['k', 'v']]);
+    }
+    return loaded;
+  };
+}
+"#;
+
+/// A preload that answers pacote's requests for `https://codeload.github.com/…` tarballs without
+/// the network: with the archive at `FAKE_CODELOAD_TARBALL`, or, when `FAKE_CODELOAD_STATUS` is
+/// set, with the HTTP error `make-fetch-happen` raises. Each request is logged to
+/// `FAKE_CODELOAD_LOG`. A preload that cannot install itself exits, so nothing reaches GitHub.
+#[cfg(test)]
+const CODELOAD_STUB: &str = r#"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+let entry = '';
+try {
+  entry = fs.realpathSync(process.argv[1] || '');
+} catch {}
+if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) {
+  try {
+    const npmDir = path.dirname(path.dirname(entry));
+    const pacoteMain = require.resolve('pacote', { paths: [npmDir] });
+    const pacoteDir = path.dirname(pacoteMain);
+    const { RemoteFetcher } = require(pacoteMain);
+    const minipass = require(require.resolve('minipass', { paths: [pacoteDir] }));
+    const Minipass = minipass.Minipass || minipass;
+    const key = Symbol.for('pacote.Fetcher._tarballFromResolved');
+    const original = RemoteFetcher.prototype[key];
+    if (typeof original !== 'function') {
+      throw new Error('RemoteFetcher has no tarballFromResolved');
+    }
+    RemoteFetcher.prototype[key] = function codeloadStub() {
+      const url = String(this.resolved);
+      if (!url.startsWith('https://codeload.github.com/')) {
+        return original.call(this);
+      }
+      fs.appendFileSync(process.env.FAKE_CODELOAD_LOG, `${url}\n`);
+      const stream = new Minipass();
+      setImmediate(() => {
+        const status = Number(process.env.FAKE_CODELOAD_STATUS || 0);
+        if (status) {
+          class HttpErrorGeneral extends Error {}
+          const er = new HttpErrorGeneral(`${status} Not Found - GET ${url}`);
+          er.statusCode = status;
+          er.code = `E${status}`;
+          stream.emit('error', er);
+          return;
+        }
+        fs.createReadStream(process.env.FAKE_CODELOAD_TARBALL)
+          .on('error', (er) => stream.emit('error', er))
+          .pipe(stream);
+      });
+      return stream;
+    };
+  } catch (err) {
+    process.stderr.write(`codeload stub failed: ${err && err.message}\n`);
+    process.exit(97);
+  }
+}
+"#;
+
+/// A hosted Git dependency pinned to a commit comes from the host's tarball, or from a clone
+/// when the tarball fails. The two hold different files here (`export-ignore`), so a record of
+/// one source must never serve an install that would have used the other.
+#[cfg(unix)]
+#[test]
+fn hosted_git_tarball_and_clone_fallback_never_stand_in_for_each_other() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !assert_npm_available() {
+        return;
+    }
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let h = Harness::new();
+    let repos = h.path("repos");
+    fs::create_dir_all(&repos).unwrap();
+    let spec = bare_git_dependency(
+        &repos,
+        "hosted",
+        &[
+            (
+                "package.json",
+                "{\"name\":\"hosted\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("index.js", "module.exports = 'hosted';\n"),
+            ("extra.txt", "only in a clone\n"),
+            (".gitattributes", "extra.txt export-ignore\n"),
+        ],
+    );
+    let sha = spec.rsplit('#').next().unwrap().to_owned();
+    let bare = repos.join("hosted.git");
+    let archive = h.path("codeload.tgz");
+    git(
+        &bare,
+        &[
+            "archive",
+            "--format=tar.gz",
+            &format!("--prefix=hosted-{sha}/"),
+            "-o",
+            archive.to_str().unwrap(),
+            &sha,
+        ],
+    );
+    // GitHub URLs clone from the local bare repository instead.
+    let git_config = h.path("gitconfig");
+    fs::write(
+        &git_config,
+        format!(
+            "[url \"file://{}\"]\n\tinsteadOf = https://github.com/fixture/hosted.git\n\
+             \tinsteadOf = ssh://git@github.com/fixture/hosted.git\n\
+             \tinsteadOf = git@github.com:fixture/hosted.git\n",
+            bare.display()
+        ),
+    )
+    .unwrap();
+    let stub = h.path("codeload-stub.cjs");
+    fs::write(&stub, CODELOAD_STUB).unwrap();
+    let codeload_log = h.path("codeload.log");
+    let codeload_requests = || {
+        let n = fs::read_to_string(&codeload_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let _ = fs::remove_file(&codeload_log);
+        n
+    };
+    let no_git = h.path("no-git");
+    fs::create_dir_all(&no_git).unwrap();
+    fs::write(
+        no_git.join("git"),
+        "#!/bin/sh\necho \"git disabled: $*\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(no_git.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path_without_git = format!(
+        "{}:{}",
+        no_git.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vanilla_options = node_options_for_hook(&stub);
+    let hooked_options = format!("{} {vanilla_options}", node_options_for_hook(&h.hook));
+
+    let allow_git = if npm_major_version().unwrap_or(0) >= 12 {
+        "allow-git=all\n"
+    } else {
+        ""
+    };
+    let package_json = format!(
+        "{{\n  \"name\": \"hosted-fixture\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {{\n    \
+         \"hosted\": \"github:fixture/hosted#{sha}\"\n  }}\n}}\n"
+    );
+    let names = [
+        "vanilla-tarball",
+        "vanilla-clone",
+        "clone-first",
+        "tarball-after-clone",
+        "tarball-hit",
+        "clone-hit",
+    ];
+    let projects: Vec<PathBuf> = names
+        .iter()
+        .map(|name| {
+            let dir = h.project(name, allow_git);
+            fs::write(dir.join("package.json"), &package_json).unwrap();
+            dir
+        })
+        .collect();
+    let [
+        vanilla_tarball,
+        vanilla_clone,
+        clone_first,
+        tarball_after_clone,
+        tarball_hit,
+        clone_hit,
+    ] = projects.as_slice()
+    else {
+        unreachable!()
+    };
+
+    // `failing_tarball` makes codeload answer 404, so pacote falls back to a clone; `git` is
+    // `None` for a `git` that fails every call.
+    let env = |failing_tarball: bool, git: bool| {
+        let mut env: Vec<(&str, String)> = vec![
+            ("GIT_CONFIG_GLOBAL", git_config.display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("FAKE_CODELOAD_LOG", codeload_log.display().to_string()),
+            ("FAKE_CODELOAD_TARBALL", archive.display().to_string()),
+        ];
+        if failing_tarball {
+            env.push(("FAKE_CODELOAD_STATUS", "404".into()));
+        }
+        if !git {
+            env.push(("PATH", path_without_git.clone()));
+        }
+        env
+    };
+    let vanilla = |project: &Path, args: &[&str], failing_tarball: bool| {
+        let out = isolated_npm_cmd(project, h.tmp.path(), &project.with_extension("cache"))
+            .envs(env(failing_tarball, true))
+            .env("NODE_OPTIONS", &vanilla_options)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success("vanilla npm", args, &out);
+    };
+    let npm_cache = h.path("hooked-npm-cache");
+    let hooked = |project: &Path, failing_tarball: bool, git: bool| {
+        let env = env(failing_tarball, git);
+        let mut pairs: Vec<(&str, &Path)> = env
+            .iter()
+            .map(|(name, value)| (*name, Path::new(value.as_str())))
+            .collect();
+        pairs.push(("NODE_OPTIONS", Path::new(&hooked_options)));
+        // The same npm cache path every time, emptied first: the path is part of the key.
+        let _ = fs::remove_dir_all(&npm_cache);
+        pairs.push(("npm_config_cache", &npm_cache));
+        stderr(&h.hooked_with(project, &["ci"], &pairs))
+    };
+    let has_extra = |project: &Path| project.join("node_modules/hosted/extra.txt").is_file();
+
+    // Vanilla npm: the tarball leaves out `extra.txt`, the clone fallback keeps it.
+    vanilla(vanilla_tarball, &["install"], false);
+    assert_eq!(
+        codeload_requests(),
+        2,
+        "manifest and extract each fetch the tarball"
+    );
+    for project in &projects[1..] {
+        fs::copy(
+            vanilla_tarball.join("package-lock.json"),
+            project.join("package-lock.json"),
+        )
+        .unwrap();
+    }
+    fs::remove_dir_all(vanilla_tarball.join("node_modules")).unwrap();
+    vanilla(vanilla_tarball, &["ci"], false);
+    vanilla(vanilla_clone, &["ci"], true);
+    codeload_requests();
+    assert!(!has_extra(vanilla_tarball));
+    assert!(has_extra(vanilla_clone));
+
+    // The tarball fails, npm clones, and the result is recorded as the clone's.
+    let log = hooked(clone_first, true, true);
+    assert_eq!(count(&log, "hook git miss (not-recorded)"), 1, "{log}");
+    assert_eq!(codeload_requests(), 1, "{log}");
+    wait_for_git_records(&h.store, 1);
+    assert_eq!(git_record_count(&h.store), 1, "{log}");
+    assert!(has_extra(clone_first));
+    assert_project_matches(vanilla_clone, clone_first);
+
+    // The tarball works again: the clone's record must not serve this install. The probe and
+    // npm's own download are the only requests, and nothing clones.
+    let log = hooked(tarball_after_clone, false, false);
+    assert!(
+        !has_extra(tarball_after_clone),
+        "served the clone's files: {log}"
+    );
+    assert_project_matches(vanilla_tarball, tarball_after_clone);
+    assert_eq!(
+        count(&log, "hook git miss (not-recorded for tarball)"),
+        1,
+        "{log}"
+    );
+    assert_eq!(codeload_requests(), 2, "{log}");
+    assert!(!log.contains("git disabled"), "{log}");
+    wait_for_git_records(&h.store, 2);
+    assert_eq!(git_record_count(&h.store), 2, "{log}");
+
+    // Each source now has a record, and each install gets the one pacote would have used.
+    let log = hooked(tarball_hit, false, false);
+    assert_eq!(count(&log, "hook git hit (store, tarball)"), 1, "{log}");
+    assert!(
+        log.contains("git-hits=1 git-misses=0 git-probes=1"),
+        "{log}"
+    );
+    assert_eq!(codeload_requests(), 1, "only the probe: {log}");
+    assert_project_matches(vanilla_tarball, tarball_hit);
+
+    let log = hooked(clone_hit, true, false);
+    assert_eq!(count(&log, "hook git hit (store, clone)"), 1, "{log}");
+    assert!(!log.contains("git disabled"), "{log}");
+    assert_eq!(codeload_requests(), 1, "only the probe: {log}");
+    assert_project_matches(vanilla_clone, clone_hit);
+    assert_store_pristine(&h.store);
+}

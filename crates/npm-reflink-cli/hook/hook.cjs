@@ -362,6 +362,168 @@ function pickSha512(integrity) {
   return /^sha512-[A-Za-z0-9+/]{86}==$/.test(digest) ? digest : null;
 }
 
+// The C library a native build on Linux links against, as npm's `npm-install-checks` detects
+// it; `null` elsewhere. Read once, and only when a Git dependency needs a key.
+function linuxLibc() {
+  if (process.platform !== 'linux') {
+    return null;
+  }
+  try {
+    const report = process.report;
+    const excludeNetwork = report.excludeNetwork;
+    report.excludeNetwork = true;
+    const header = report.getReport().header;
+    report.excludeNetwork = excludeNetwork;
+    return header.glibcVersionRuntime ? `glibc ${header.glibcVersionRuntime}` : 'musl';
+  } catch {
+    return 'unknown';
+  }
+}
+
+// Worker requests npm never waits for, which may finish after npm exits.
+const BACKGROUND_OPS = new Set(['memo', 'git-ingest']);
+
+// Wraps `@npmcli/git`'s `clone` as pacote's `GitFetcher` calls it, adding the npa spec of every
+// clone to `clonedSpecs`. That tells a hosted Git dependency's clone fallback apart from the
+// host's tarball, which can hold different files. Returns whether the wrapper is in place.
+function trackGitClones(path, pacotePath, clonedSpecs) {
+  try {
+    const git = require(require.resolve('@npmcli/git', { paths: [path.dirname(pacotePath)] }));
+    if (!git || typeof git.clone !== 'function') {
+      return false;
+    }
+    const original = git.clone;
+    const wrapped = function npmReflinkGitClone(repo, ref, target, opts) {
+      if (opts && typeof opts.spec === 'object' && opts.spec !== null) {
+        clonedSpecs.add(opts.spec);
+      }
+      return original.apply(this, arguments);
+    };
+    git.clone = wrapped;
+    return git.clone === wrapped;
+  } catch (err) {
+    debugLog(`git clone tracking unavailable: ${err && err.message}`);
+    return false;
+  }
+}
+
+// Wraps `Config.prototype.load` of npm's own `@npmcli/config` to keep the `Config` npm loads, so
+// a Git dependency's key can hold the configuration npm resolved rather than a reparse of its
+// npmrc files. The hook runs before npm requires the module, so npm builds its `Config` from the
+// class patched here. Returns `{ config, parseField, envReplace }` with `config` set once npm calls
+// `load()`, or `null` when the module or its parser is not where npm 10 to 12 keep them.
+function captureNpmConfig(path, npmDir) {
+  try {
+    const main = require.resolve('@npmcli/config', { paths: [npmDir] });
+    const Config = require(main);
+    const parseField = require(path.join(path.dirname(main), 'parse-field.js'));
+    const envReplace = require(path.join(path.dirname(main), 'env-replace.js'));
+    if (
+      typeof Config !== 'function' ||
+      typeof Config.prototype.load !== 'function' ||
+      typeof parseField !== 'function' ||
+      typeof envReplace !== 'function'
+    ) {
+      return null;
+    }
+    const captured = { config: null, parseField, envReplace };
+    const original = Config.prototype.load;
+    Config.prototype.load = function npmReflinkConfigLoad(...args) {
+      if (!captured.config) {
+        captured.config = this;
+      }
+      return original.apply(this, args);
+    };
+    return captured;
+  } catch (err) {
+    debugLog(`npm config capture unavailable: ${err && err.message}`);
+    return null;
+  }
+}
+
+// Encodes a resolved config value as JSON that tells apart every value npm can hold, so a
+// Git dependency's key changes whenever the value does. `JSON.stringify` alone would drop an
+// own key set to `undefined` (which masks the same key in a lower layer, as a user
+// `@scope:registry=undefined` masks a global one), print `NaN` as `null`, and print a `Date` as
+// a string. Each value becomes `[type, payload]`; objects list every own key, sorted.
+//
+// npm 10 to 12 hold these types in a config layer: `parse-field.js` produces strings, booleans,
+// numbers, `null`, `undefined`, `Date` (for `before`, invalid when unparsable), and arrays of
+// them, and passes through what `ini` produced (strings, booleans, `null`, arrays, and plain or
+// null-prototype section objects); the defaults are strings, booleans, numbers, `null`, and
+// arrays. Each is encoded by value. Anything else (a class instance, Map, Set, Buffer, RegExp,
+// function, symbol, bigint, or a cycle) throws, and the caller then builds no key at all.
+function encodeConfigValue(value, depth = 0) {
+  if (depth > 64) {
+    throw new Error('config value nested too deeply');
+  }
+  if (value === undefined) {
+    return ['undefined'];
+  }
+  if (value === null) {
+    return ['null'];
+  }
+  switch (typeof value) {
+    case 'boolean':
+      return ['boolean', value];
+    case 'string':
+      return ['string', value];
+    case 'number':
+      return ['number', Object.is(value, -0) ? '-0' : String(value)];
+    case 'object':
+      break;
+    default:
+      throw new Error(`cannot encode a ${typeof value} config value`);
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Date.prototype) {
+    // `getTime()` is NaN for an invalid Date, and "NaN" is no valid Date's time.
+    return ['date', String(Date.prototype.getTime.call(value))];
+  }
+  if (proto === Array.prototype && Array.isArray(value)) {
+    return ['array', Array.from(value, (item) => encodeConfigValue(item, depth + 1))];
+  }
+  if (proto === Object.prototype || proto === null) {
+    return ['object', encodeConfigLayer(value, depth + 1)];
+  }
+  throw new Error(`cannot encode a ${Object.prototype.toString.call(value)} config value`);
+}
+
+// Every own string key of `layer` (enumerable or not) with its encoded value, as a
+// null-prototype object, so a key such as `__proto__` stays an ordinary key.
+function encodeConfigLayer(layer, depth = 0) {
+  const out = Object.create(null);
+  for (const key of Object.getOwnPropertyNames(layer || {}).sort()) {
+    out[key] = encodeConfigValue(layer[key], depth);
+  }
+  return out;
+}
+
+// The rule pacote's `GitFetcher` uses to fall back from a hosted tarball to a clone, read from
+// npm's own pacote: an `Http*` error class through pacote 21 (npm 10 and 11), any HTTP status of
+// 400 or more or a `TAR_*` error from pacote 22 (npm 12). `null` when neither rule is there.
+function gitTarballFallbackRule(fs, path, pacotePath) {
+  let source;
+  try {
+    source = fs.readFileSync(path.join(path.dirname(pacotePath), 'git.js'), 'utf8');
+  } catch {
+    return null;
+  }
+  if (
+    source.includes("typeof er.statusCode === 'number' && er.statusCode >= 400") &&
+    source.includes('/^TAR_/.test(er.code)')
+  ) {
+    return (er) =>
+      Boolean(er) &&
+      ((typeof er.statusCode === 'number' && er.statusCode >= 400) || /^TAR_/.test(er.code));
+  }
+  if (source.includes('er.constructor.name.match(/^Http/)')) {
+    return (er) =>
+      Boolean(er && er.constructor) && /^Http/.test(String(er.constructor.name));
+  }
+  return null;
+}
+
 // Talks to one lazily spawned `npm-reflink worker` over NDJSON. Every failure (spawn error, crash,
 // timeout, closed pipe) marks the client dead and resolves pending and future requests with
 // `null`, so callers fall back to npm's own `pacote.extract`. The child is unref'd while idle so
@@ -398,7 +560,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   function settlePending() {
     for (const [id, entry] of pending) {
       clearTimeout(entry.timer);
-      if (entry.msg.op === 'extract' && child && child.pid) {
+      if ((entry.msg.op === 'extract' || entry.msg.op === 'git-extract') && child && child.pid) {
         const staging = path.join(
           path.dirname(entry.msg.dest),
           `.npm-reflink-x-${child.pid}-${id}-${path.basename(entry.msg.dest)}`,
@@ -476,12 +638,14 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     child.stdout.on('data', onData);
     process.once('exit', () => {
       try {
-        // Integrity memo writes are fire-and-forget, so npm may exit with some still queued. The
-        // worker answers every request it has read and exits once its stdin closes, which the OS
-        // does as npm exits, so leave it running to record them. Anything else is killed.
-        const memosOnly =
-          pending.size > 0 && [...pending.values()].every((entry) => entry.msg.op === 'memo');
-        if (!exited && !memosOnly) {
+        // Integrity memo writes and Git Ingestion are fire-and-forget, so npm may exit with some
+        // still queued. The worker answers every request it has read and exits once its stdin
+        // closes, which the OS does as npm exits, so leave it running to record them. Anything
+        // else is killed.
+        const backgroundOnly =
+          pending.size > 0 &&
+          [...pending.values()].every((entry) => BACKGROUND_OPS.has(entry.msg.op));
+        if (!exited && !backgroundOnly) {
           child.kill();
         }
       } catch {
@@ -578,12 +742,15 @@ function patchCreateIsolatedTree(npmDir, index) {
 // Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
 // are served from the Package Store (or bridged from `_cacache`) by `npm-reflink worker`. On a
 // miss, npm extracts the package itself and the worker ingests it before the promise resolves, so
-// no lifecycle script has touched it yet. Everything else goes straight to the original function.
-function installExtractHook(fs, path, npmDir, bin) {
+// no lifecycle script has touched it yet. Git dependencies pinned to a full commit are served from
+// the Store Entry the Git Memo records for their key (`gitExtract`). Everything else goes straight
+// to the original function.
+function installExtractHook(fs, path, npmDir, bin, npmVersion) {
   let pacote;
   let getFetcher;
+  let pacotePath;
   try {
-    const pacotePath = require.resolve('pacote', { paths: [npmDir] });
+    pacotePath = require.resolve('pacote', { paths: [npmDir] });
     pacote = require(pacotePath);
     getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;
   } catch (err) {
@@ -595,6 +762,7 @@ function installExtractHook(fs, path, npmDir, bin) {
     typeof pacote.extract !== 'function' ||
     typeof pacote.RegistryFetcher !== 'function' ||
     typeof pacote.RemoteFetcher !== 'function' ||
+    typeof pacote.GitFetcher !== 'function' ||
     typeof getFetcher !== 'function'
   ) {
     debugLog('extract hook disabled: unsupported pacote API');
@@ -606,7 +774,12 @@ function installExtractHook(fs, path, npmDir, bin) {
 
   const { spawn } = require('node:child_process');
   const originalExtract = pacote.extract;
-  const stats = { hit: 0, miss: 0, bypass: 0, memo: 0 };
+  const stats = { hit: 0, miss: 0, bypass: 0, memo: 0, gitHit: 0, gitMiss: 0, gitProbe: 0 };
+  const gitCacheEnabled = process.env.NPM_REFLINK_GIT_CACHE !== '0';
+  const clonedSpecs = new WeakSet();
+  const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
+  const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
+  const npmConfig = gitCacheEnabled ? captureNpmConfig(path, npmDir) : null;
   const linkedIntegrity = new Map();
   let client = null;
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
@@ -678,16 +851,7 @@ function installExtractHook(fs, path, npmDir, bin) {
     if (!pickSha512(integrity)) {
       return;
     }
-    if (!client) {
-      client = createWorkerClient({
-        spawn,
-        fs,
-        path,
-        bin,
-        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
-      });
-    }
-    if (client.dead) {
+    if (ensureClient(opts).dead) {
       return;
     }
     stats.memo += 1;
@@ -698,7 +862,271 @@ function installExtractHook(fs, path, npmDir, bin) {
     });
   }
 
+  function ensureClient(opts) {
+    if (!client) {
+      client = createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+      });
+    }
+    return client;
+  }
+
+  // The parts of a Git dependency's key that come from this process rather than the dependency.
+  let gitEnvironment = null;
+  function gitKeyEnvironment() {
+    if (!gitEnvironment) {
+      gitEnvironment = {
+        npmVersion,
+        nodeVersion: process.versions.node,
+        nodeAbi: process.versions.modules,
+        platform: process.platform,
+        arch: process.arch,
+        libc: linuxLibc(),
+        nodeEnv: typeof process.env.NODE_ENV === 'string' ? process.env.NODE_ENV : null,
+      };
+    }
+    return gitEnvironment;
+  }
+
+  // The configuration of the `npm install` pacote runs in a Git dependency's clone to prepare it,
+  // built from the `Config` this npm loaded and with npm's own parser. That child npm reads the
+  // same npm (so the same defaults and builtin npmrc), the same global and user npmrc files, this
+  // process's environment (where npm exported its resolved config as `npm_config_*`), and
+  // pacote's arguments. Its project npmrc is the clone's, so this npm's project layer is left
+  // out. Each file layer is decoded again under the child's environment, as the child will.
+  // `rawEnv` holds the `npm_config_*` variables verbatim: the child passes them on to the
+  // dependency's `prepare` script, which can read them, including empty values npm skips.
+  // Values are encoded with `encodeConfigValue`. `null` when npm's config was not captured or
+  // not loaded, or a value can't be encoded: the dependency is then not cached.
+  function childNpmConfig(fetcher) {
+    const config = npmConfig && npmConfig.config;
+    if (!config || !config.loaded || !(config.data instanceof Map)) {
+      return null;
+    }
+    try {
+      const { parseField, envReplace } = npmConfig;
+      const skipped = (process.env._PACOTE_NO_PREPARE_ || '').split('\n').filter(Boolean);
+      const env = {
+        ...process.env,
+        _PACOTE_NO_PREPARE_: skipped.concat(fetcher.resolved).join('\n'),
+      };
+      const opts = { platform: config.platform, types: config.types, home: config.home, env };
+      const resolve = (raw) => {
+        // As `Config#loadObject` does: a later key that resolves to the same name wins.
+        const out = Object.create(null);
+        for (const [key, value] of Object.entries(raw || {})) {
+          const k = envReplace(key, env);
+          out[k] = parseField(value, k, opts);
+        }
+        return out;
+      };
+      const fileLayer = (where) => {
+        const layer = config.data.get(where);
+        if (!layer) {
+          throw new Error(`no ${where} config layer`);
+        }
+        return resolve(layer.loadError ? null : layer.raw);
+      };
+      // `Config#loadEnv`, the same in npm 10 to 12.
+      const fromEnv = Object.create(null);
+      const rawEnv = Object.create(null);
+      for (const [envKey, envVal] of Object.entries(env)) {
+        if (!/^npm_config_/i.test(envKey)) {
+          continue;
+        }
+        rawEnv[envKey] = String(envVal);
+        if (envVal === '') {
+          continue;
+        }
+        let key = envKey.slice('npm_config_'.length);
+        if (!key.startsWith('//')) {
+          key = key.replace(/(?!^)_/g, '-').toLowerCase();
+        }
+        fromEnv[key] = envVal;
+      }
+      const defaults = config.data.get('default');
+      if (!defaults || !defaults.data) {
+        return null;
+      }
+      return {
+        default: encodeConfigLayer(defaults.data),
+        builtin: encodeConfigLayer(fileLayer('builtin')),
+        global: encodeConfigLayer(fileLayer('global')),
+        user: encodeConfigLayer(fileLayer('user')),
+        env: encodeConfigLayer(resolve(fromEnv)),
+        rawEnv,
+        cli: [].concat(fetcher.npmInstallCmd).concat(fetcher.npmCliConfig).map(String),
+      };
+    } catch (err) {
+      debugLog(`npm config unreadable: ${err && err.message}`);
+      return null;
+    }
+  }
+
+  // Whether pacote would try the host's tarball before cloning, as `GitFetcher#clone` decides:
+  // a hosted repository whose `resolved` is the canonical URL pinned to the commit.
+  function hostedTarballEligible(fetcher) {
+    const h = fetcher.spec && fetcher.spec.hosted;
+    return Boolean(
+      h &&
+        typeof pacote.GitFetcher.repoUrl === 'function' &&
+        fetcher.resolved === pacote.GitFetcher.repoUrl(h, { noCommittish: false }) &&
+        h.tarball,
+    );
+  }
+
+  // Asks the host for the tarball the way `GitFetcher#clone` does, to learn which source pacote
+  // would prepare from now: `tarball` when it downloads and unpacks, `clone` when it fails in a
+  // way pacote falls back from, and `null` for any other error, which npm then reports itself.
+  async function probeHostedTarball(fetcher, tarballUrl) {
+    stats.gitProbe += 1;
+    const os = require('node:os');
+    let tmp = null;
+    try {
+      tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-reflink-git-probe-'));
+      const nameat = fetcher.spec.name ? `${fetcher.spec.name}@` : '';
+      await new pacote.RemoteFetcher(tarballUrl, {
+        ...fetcher.opts,
+        allowGitIgnore: true,
+        pkgid: `git:${nameat}${fetcher.resolved}`,
+        resolved: fetcher.resolved,
+        integrity: null,
+      }).extract(tmp);
+      return 'tarball';
+    } catch (er) {
+      const source = tmp && tarballFallsBack(er) ? 'clone' : null;
+      debugLog(`git probe ${source ? 'fell back' : 'failed'}: ${er && (er.code || er.message)}`);
+      return source;
+    } finally {
+      if (tmp) {
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+  }
+
+  // Serves a Git dependency from the Package Store when an earlier install recorded what npm
+  // prepared for the same key. On a miss npm clones (or downloads), prepares, and packs as usual,
+  // and the worker then ingests the packed tarball pacote cached in `_cacache` without delaying
+  // npm. The key names the source the files came from, because a hosted repository's tarball and
+  // its clone can differ (`export-ignore`, submodules): a hit serves only a record of the source
+  // pacote would use now, and a miss records only the source pacote was seen to use.
+  function gitExtract(spec, dest, opts) {
+    // The same synchronous spec parsing, npm 12 `allow-git` gate, and integrity warning as
+    // `pacote.extract`, which is `get(spec, opts).extract(dest)`. A miss reuses this fetcher, so
+    // the warning prints once.
+    const fetcher = getFetcher(spec, opts);
+    const sha = fetcher && fetcher.spec && fetcher.spec.gitCommittish;
+    const pinned =
+      fetcher instanceof pacote.GitFetcher &&
+      typeof sha === 'string' &&
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) &&
+      fetcher.resolvedSha === sha;
+    // pacote skips `prepare` for a Git dependency already being prepared further up the chain
+    // of nested installs. That result is not what the key describes, so leave it to npm.
+    const prepareSkipped = (process.env._PACOTE_NO_PREPARE_ || '')
+      .split('\n')
+      .includes(fetcher && fetcher.resolved);
+    const hosted = pinned && hostedTarballEligible(fetcher);
+    const tarballUrl = hosted ? fetcher.spec.hosted.tarball({ noCommittish: false }) : null;
+    // Without the clone wrapper or pacote's fallback rule the source of a hosted result is
+    // unknown, so it is neither served nor recorded.
+    const sourceUnknown =
+      hosted && (!clonesTracked || !tarballFallsBack || typeof tarballUrl !== 'string');
+    // The key holds the configuration the prepare step resolves. Without it nothing is cached.
+    const config = pinned && !prepareSkipped && !sourceUnknown ? childNpmConfig(fetcher) : null;
+    if (!config) {
+      if (pinned && !prepareSkipped && !sourceUnknown) {
+        debugLog(`git cache off: npm config unavailable ${dest}`);
+      }
+      stats.bypass += 1;
+      return fetcher.extract(dest);
+    }
+
+    const key = {
+      ...gitKeyEnvironment(),
+      resolved: opts.resolved,
+      ignoreScripts: Boolean(opts.ignoreScripts),
+      config,
+    };
+    const worker = ensureClient(opts);
+    const umask = opts.umask;
+    return (async () => {
+      let source = 'clone';
+      let reason = null;
+      let answered = false;
+      if (hosted) {
+        const found = await worker.request({ op: 'git-lookup', key });
+        answered = Boolean(found);
+        const recorded = found && found.ok && Array.isArray(found.sources) ? found.sources : [];
+        source = recorded.length ? await probeHostedTarball(fetcher, tarballUrl) : null;
+        if (!found || !found.ok) {
+          reason = found ? found.error : 'worker unavailable';
+        } else if (!recorded.length) {
+          reason = 'not-recorded';
+        } else if (!source) {
+          reason = 'probe failed';
+        } else if (!recorded.includes(source)) {
+          reason = `not-recorded for ${source}`;
+          source = null;
+        }
+      }
+      if (source) {
+        const res = await worker.request({ op: 'git-extract', key: { ...key, source }, dest, umask });
+        answered = Boolean(res);
+        if (res && res.ok && res.hit) {
+          stats.gitHit += 1;
+          debugLog(`git hit (${res.source}${res.mutable ? ', mutable' : ''}, ${source}) ${dest}`);
+          return {
+            resolved: fetcher.resolved,
+            integrity: res.integrity,
+            from: fetcher.from,
+          };
+        }
+        reason = res ? res.reason || res.error : 'worker unavailable';
+      }
+      stats.gitMiss += 1;
+      debugLog(`git miss (${reason}) ${dest}`);
+      clonedSpecs.delete(fetcher.spec);
+      const result = await fetcher.extract(dest);
+      // Without a hosted tarball pacote can only clone. With one, it cloned only if the wrapper
+      // saw this spec.
+      const produced = clonedSpecs.has(fetcher.spec) || !hosted ? 'clone' : 'tarball';
+      // pacote computed this SHA-512 over the packed tarball it extracted and wrote to `_cacache`.
+      const integrity = pickSha512(result && result.integrity);
+      if (answered && integrity && !worker.dead) {
+        worker
+          .request({ op: 'git-ingest', key: { ...key, source: produced }, integrity })
+          .then((ingested) => {
+            debugLog(
+              `git ingest ${produced} ${ingested ? (ingested.ok ? `${ingested.ingested} recorded=${ingested.recorded}` : `failed: ${ingested.error}`) : 'skipped (worker unavailable)'} ${dest}`,
+            );
+          });
+      }
+      return result;
+    })();
+  }
+
   const extract = function npmReflinkExtract(spec, dest, opts) {
+    if (
+      gitCacheEnabled &&
+      opts &&
+      typeof opts === 'object' &&
+      typeof opts.resolved === 'string' &&
+      /^git(?:\+[a-z]+)?:\/\//.test(opts.resolved) &&
+      typeof dest === 'string' &&
+      path.isAbsolute(dest) &&
+      !(client && client.dead)
+    ) {
+      return gitExtract(spec, dest, opts);
+    }
     const integrity =
       typeof dest === 'string' && path.isAbsolute(dest) && opts && typeof opts === 'object'
         ? pickSha512(opts.integrity) ||
@@ -725,15 +1153,7 @@ function installExtractHook(fs, path, npmDir, bin) {
       return originalExtract.apply(this, arguments);
     }
 
-    if (!client) {
-      client = createWorkerClient({
-        spawn,
-        fs,
-        path,
-        bin,
-        cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
-      });
-    }
+    ensureClient(opts);
 
     const self = this;
     const args = arguments;
@@ -771,7 +1191,7 @@ function installExtractHook(fs, path, npmDir, bin) {
   pacote.extract = extract;
   process.once('exit', () => {
     debugLog(
-      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}`,
+      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
     );
   });
   debugLog('extract hook installed');
@@ -816,11 +1236,13 @@ function installExtractHook(fs, path, npmDir, bin) {
     // 4. Read npm's own package.json to verify npm install dir and active major version.
     const npmDir = path.dirname(path.dirname(realEntry));
     let npmMajor = null;
+    let npmVersion = null;
     try {
       const npmPkg = JSON.parse(fs.readFileSync(path.join(npmDir, 'package.json'), 'utf8'));
       if (!npmPkg || npmPkg.name !== 'npm' || typeof npmPkg.version !== 'string') {
         return;
       }
+      npmVersion = npmPkg.version;
       const major = Number.parseInt(npmPkg.version.split('.')[0], 10);
       if (Number.isInteger(major) && major > 0) {
         npmMajor = major;
@@ -864,7 +1286,7 @@ function installExtractHook(fs, path, npmDir, bin) {
 
     const bin = resolveBinary(fs, path);
     if (parsed.extractOnly) {
-      installExtractHook(fs, path, npmDir, bin);
+      installExtractHook(fs, path, npmDir, bin, npmVersion);
       return;
     }
 
@@ -919,7 +1341,7 @@ function installExtractHook(fs, path, npmDir, bin) {
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
     const fallBackToNpm = (reason) => {
       debugLog(`fallback: ${reason}`);
-      installExtractHook(fs, path, npmDir, bin);
+      installExtractHook(fs, path, npmDir, bin, npmVersion);
     };
 
     if (spawnRes.error) {
@@ -1226,3 +1648,6 @@ function installExtractHook(fs, path, npmDir, bin) {
     debugLog(`caught unexpected error: ${err && err.message}`);
   }
 })();
+
+// For tests: requiring the hook outside npm installs nothing and exposes the config encoder.
+module.exports = { encodeConfigValue, encodeConfigLayer };

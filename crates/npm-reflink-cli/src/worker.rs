@@ -18,6 +18,23 @@
 //!   → `{"id":3,"ok":true}`: records the SHA-512 npm verified for a registry tarball whose
 //!   lockfile entry has no integrity, in the Package Store's integrity memo.
 //!
+//! - `{"id":7,"op":"git-lookup","key":{…}}` → `{"id":7,"ok":true,"sources":["clone"]}`: which
+//!   [`GitSource`](npm_reflink_core::git_cache::GitSource)s the Git memo has a record for, given a
+//!   Git dependency's [`GitKeyInputs`](npm_reflink_core::git_cache::GitKeyInputs) (`key`,
+//!   camelCase fields) without `source`.
+//! - `{"id":5,"op":"git-extract","key":{…},"dest":"/abs","umask":0}` → the `extract` response,
+//!   plus `"integrity"` on a hit, or `{"id":5,"ok":true,"hit":false,"reason":"not-recorded"}`:
+//!   materializes the Store Entry the Git memo records for `key`, which names its `source`.
+//! - `{"id":6,"op":"git-ingest","key":{…},"integrity":"sha512-…"}` →
+//!   `{"id":6,"ok":true,"ingested":"cacache","recorded":true}`: adds the tarball npm packed and
+//!   extracted for a Git dependency to the Package Store from `_cacache`, then records its
+//!   SHA-512 under the key. `"ingested":"not-cached"` with `"recorded":false` means `_cacache`
+//!   has no such tarball.
+//!
+//! `git-*` requests validate `key` before they touch the store, and only a `git-ingest` that
+//! records something creates the Git memo's secret, so a rejected or bypassed request writes
+//! nothing.
+//!
 //! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
 //! to `0` when absent.
 //! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
@@ -37,6 +54,7 @@ use std::{
 use npm_reflink_core::{
     cacache::CacacheBridge,
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    git_cache::{GitKeyInputs, GitMemo, GitSource, PreparedGitKey},
     integrity_lookup::{
         FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
     },
@@ -189,28 +207,92 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
                 .get("mutable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let tag = format!("{}-{}", std::process::id(), id_tag(id));
-            match service.extract(&integrity, &dest, mutable, &tag, npm_umask) {
-                Ok(ExtractOutcome::Hit { source, mutable }) => json!({
-                    "id": id,
-                    "ok": true,
-                    "hit": true,
-                    "source": source.as_str(),
-                    "mutable": mutable,
-                }),
-                Ok(ExtractOutcome::Miss(reason)) => {
-                    let mut response = json!({
-                        "id": id,
-                        "ok": true,
-                        "hit": false,
-                        "reason": reason.as_str(),
-                    });
-                    if let MissReason::BridgeFailed(detail) = &reason {
-                        response["detail"] = Value::String(detail.clone());
-                    }
-                    response
+            extract_response(service, id, &integrity, &dest, mutable, npm_umask)
+        }
+        "git-lookup" => {
+            let inputs = match parse_git_inputs(request) {
+                Ok(inputs) => inputs,
+                Err(msg) => return error_response(id.clone(), &msg),
+            };
+            let mut prepared = Vec::new();
+            for source in GitSource::ALL {
+                let mut inputs = inputs.clone();
+                inputs.source = Some(source);
+                match prepare_git_key(&inputs) {
+                    Ok(key) => prepared.push((source, key)),
+                    Err(msg) => return error_response(id.clone(), &msg),
                 }
-                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+            let memo = GitMemo::new(service.bridge().store().root());
+            let secret = match memo.secret() {
+                Ok(Some(secret)) => secret,
+                Ok(None) => return json!({ "id": id, "ok": true, "sources": [] }),
+                Err(err) => return error_response(id.clone(), &format!("Git memo secret: {err}")),
+            };
+            let sources: Vec<_> = prepared
+                .iter()
+                .filter(|(_, key)| memo.get(&key.key(&secret)).is_some())
+                .map(|(source, _)| source.as_str())
+                .collect();
+            json!({ "id": id, "ok": true, "sources": sources })
+        }
+        "git-extract" => {
+            let (prepared, dest, npm_umask) = match (
+                parse_git_inputs(request).and_then(|inputs| prepare_git_key(&inputs)),
+                absolute_path(request, "dest"),
+                parse_npm_umask(request),
+            ) {
+                (Ok(prepared), Ok(dest), Ok(npm_umask)) => (prepared, dest, npm_umask),
+                (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+                    return error_response(id.clone(), &msg);
+                }
+            };
+            let memo = GitMemo::new(service.bridge().store().root());
+            let secret = match memo.secret() {
+                Ok(Some(secret)) => secret,
+                Ok(None) => {
+                    return json!({ "id": id, "ok": true, "hit": false, "reason": "not-recorded" });
+                }
+                Err(err) => return error_response(id.clone(), &format!("Git memo secret: {err}")),
+            };
+            let Some(integrity) = memo.get(&prepared.key(&secret)) else {
+                return json!({ "id": id, "ok": true, "hit": false, "reason": "not-recorded" });
+            };
+            let mut response = extract_response(service, id, &integrity, &dest, false, npm_umask);
+            if response["hit"] == true {
+                response["integrity"] = Value::String(integrity.to_sri());
+            }
+            response
+        }
+        "git-ingest" => {
+            let (prepared, integrity) = match (
+                parse_git_inputs(request).and_then(|inputs| prepare_git_key(&inputs)),
+                parse_integrity(request),
+            ) {
+                (Ok(prepared), Ok(integrity)) => (prepared, integrity),
+                (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+            };
+            let outcome = match service.ingest_cached(&integrity) {
+                Ok(outcome) => outcome,
+                Err(err) => return error_response(id.clone(), &err.to_string()),
+            };
+            if outcome == IngestOutcome::NotCached {
+                return json!({
+                    "id": id, "ok": true, "ingested": outcome.as_str(), "recorded": false,
+                });
+            }
+            // The secret is created only now, when a record is about to be written, so requests
+            // that are rejected or record nothing leave the store as they found it.
+            let memo = GitMemo::new(service.bridge().store().root());
+            let secret = match memo.secret_or_create() {
+                Ok(secret) => secret,
+                Err(err) => return error_response(id.clone(), &format!("Git memo secret: {err}")),
+            };
+            match memo.put(&prepared.key(&secret), &integrity) {
+                Ok(()) => json!({
+                    "id": id, "ok": true, "ingested": outcome.as_str(), "recorded": true,
+                }),
+                Err(err) => error_response(id.clone(), &format!("Git memo write failed: {err}")),
             }
         }
         "ingest" => {
@@ -254,6 +336,51 @@ fn handle_request(service: &ExtractService<Materializer>, request: &Value, id: &
         },
         other => error_response(id.clone(), &format!("unknown op `{other}`")),
     }
+}
+
+/// Materializes the Store Entry for `integrity` into `dest` and formats the `extract` response.
+fn extract_response(
+    service: &ExtractService<Materializer>,
+    id: &Value,
+    integrity: &Integrity,
+    dest: &Path,
+    mutable: bool,
+    npm_umask: Umask,
+) -> Value {
+    let tag = format!("{}-{}", std::process::id(), id_tag(id));
+    match service.extract(integrity, dest, mutable, &tag, npm_umask) {
+        Ok(ExtractOutcome::Hit { source, mutable }) => json!({
+            "id": id,
+            "ok": true,
+            "hit": true,
+            "source": source.as_str(),
+            "mutable": mutable,
+        }),
+        Ok(ExtractOutcome::Miss(reason)) => {
+            let mut response = json!({
+                "id": id,
+                "ok": true,
+                "hit": false,
+                "reason": reason.as_str(),
+            });
+            if let MissReason::BridgeFailed(detail) = &reason {
+                response["detail"] = Value::String(detail.clone());
+            }
+            response
+        }
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+/// Parses the `key` object of a `git-*` request.
+fn parse_git_inputs(request: &Value) -> Result<GitKeyInputs, String> {
+    let raw = request.get("key").ok_or("missing `key`")?;
+    serde_json::from_value::<GitKeyInputs>(raw.clone()).map_err(|e| format!("invalid `key`: {e}"))
+}
+
+/// Validates `inputs`; see [`GitKeyInputs::prepare`].
+fn prepare_git_key(inputs: &GitKeyInputs) -> Result<PreparedGitKey, String> {
+    inputs.prepare().map_err(|e| e.to_string())
 }
 
 /// A tarball memo is keyed by URL alone, so it may only mirror a `_cacache` record npm would
@@ -541,6 +668,93 @@ mod tests {
             let resp = handle_line(&service, &bad.to_string(), false);
             assert_eq!(resp["ok"], false, "{bad}: {resp}");
         }
+    }
+
+    /// Every file and directory under `root`, sorted.
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn git_requests_write_nothing_until_a_record_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(store_dir.clone()),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+        let before = tree(dir.path());
+        let key = json!({
+            "resolved": format!("git+ssh://git@github.com/o/r.git#{}", "a".repeat(40)),
+            "source": "clone",
+            "npmVersion": "11.6.2",
+            "nodeVersion": "v22.11.0",
+            "nodeAbi": "127",
+            "platform": "darwin",
+            "arch": "arm64",
+            "config": {"default":{},"builtin":{},"global":{},"user":{},"env":{},"rawEnv":{},"cli":[]},
+        });
+        let mut unpinned = key.clone();
+        unpinned["resolved"] = json!("git+ssh://git@github.com/o/r.git#main");
+        let mut no_config = key.clone();
+        no_config.as_object_mut().unwrap().remove("config");
+        let mut bad_config = key.clone();
+        bad_config["config"]["user"] = json!("x");
+        let sha512 = format!("sha512-{}", "A".repeat(86) + "==");
+        let dest = dir.path().join("dest");
+
+        let resp = handle_line(
+            &service,
+            &json!({"id":1,"op":"git-lookup","key":key}).to_string(),
+            false,
+        );
+        assert_eq!(resp, json!({"id":1,"ok":true,"sources":[]}));
+        let resp = handle_line(
+            &service,
+            &json!({"id":2,"op":"git-extract","key":key,"dest":dest}).to_string(),
+            false,
+        );
+        assert_eq!(resp["reason"], "not-recorded", "{resp}");
+        for (op, bad) in [
+            ("git-lookup", &no_config),
+            ("git-extract", &bad_config),
+            ("git-ingest", &unpinned),
+            ("git-ingest", &no_config),
+            ("git-ingest", &bad_config),
+        ] {
+            let resp = handle_line(
+                &service,
+                &json!({"id":3,"op":op,"key":bad,"dest":dest,"integrity":sha512}).to_string(),
+                false,
+            );
+            assert_eq!(resp["ok"], false, "{op} {bad}: {resp}");
+        }
+        assert_eq!(tree(dir.path()), before);
+        assert!(!dest.exists());
+
+        // An ingest of a tarball `_cacache` lacks takes the store's read lock like any ingest,
+        // but records nothing, so it creates neither the Git memo nor its secret.
+        let resp = handle_line(
+            &service,
+            &json!({"id":4,"op":"git-ingest","key":key,"integrity":sha512}).to_string(),
+            false,
+        );
+        assert_eq!(resp["recorded"], false, "{resp}");
+        assert!(!store_dir.join("v2").exists());
     }
 
     #[test]

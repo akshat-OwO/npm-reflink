@@ -164,24 +164,10 @@ impl IntegrityMemo {
         }
     }
 
-    fn path_for(&self, rendered: &str) -> PathBuf {
-        let hex = hex_lower(&Sha256::digest(rendered.as_bytes()));
-        self.dir.join(&hex[..2]).join(&hex[2..])
-    }
-
     /// Reads the record for `key`.
     pub fn get(&self, key: &MemoKey<'_>) -> Option<FoundIntegrity> {
-        let rendered = key.render();
-        let mut content = String::new();
-        fs::File::open(self.path_for(&rendered))
-            .ok()?
-            .read_to_string(&mut content)
-            .ok()?;
-        let (stored_key, value) = content.split_once('\n')?;
-        if stored_key != rendered {
-            return None;
-        }
-        let found = FoundIntegrity::parse(value.trim_end_matches('\n'))?;
+        let value = read_record(&self.dir, &key.render())?;
+        let found = FoundIntegrity::parse(&value)?;
         if let MemoKey::Sha1(sha1) = key
             && found.sha1 != Some(*sha1)
         {
@@ -192,35 +178,62 @@ impl IntegrityMemo {
 
     /// Writes the record for `key` atomically.
     pub fn put(&self, key: &MemoKey<'_>, value: FoundIntegrity) -> io::Result<()> {
-        let rendered = key.render();
-        if rendered.contains('\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "integrity memo key contains a newline",
-            ));
-        }
-        let path = self.path_for(&rendered);
-        let (Some(shard), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::Error::other("integrity memo path has no parent"));
-        };
-        fs::create_dir_all(shard)?;
-        let tmp = shard.join(format!(
-            "{STAGING_PREFIX}{}-{}-{}",
-            std::process::id(),
-            MEMO_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
-            name.to_string_lossy()
-        ));
-        let write = (|| {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(format!("{rendered}\n{}\n", value.to_sri()).as_bytes())?;
-            // No fsync: a record cut short by a crash fails to parse and reads as missing.
-            fs::rename(&tmp, &path)
-        })();
-        if write.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        write
+        write_record(&self.dir, &key.render(), &value.to_sri())
     }
+}
+
+/// Path of the record for `rendered` under `dir`: `<dir>/<hh>/<rest of sha256(rendered)>`.
+fn record_path(dir: &Path, rendered: &str) -> PathBuf {
+    let hex = hex_lower(&Sha256::digest(rendered.as_bytes()));
+    dir.join(&hex[..2]).join(&hex[2..])
+}
+
+/// Reads the one-line value of the record for `rendered` under `dir`. A record holds its key on
+/// the first line and its value on the second; one whose first line is another key (a SHA-256
+/// collision or a damaged file) counts as missing.
+pub(crate) fn read_record(dir: &Path, rendered: &str) -> Option<String> {
+    let mut content = String::new();
+    fs::File::open(record_path(dir, rendered))
+        .ok()?
+        .read_to_string(&mut content)
+        .ok()?;
+    let (stored_key, value) = content.split_once('\n')?;
+    if stored_key != rendered {
+        return None;
+    }
+    Some(value.trim_end_matches('\n').to_owned())
+}
+
+/// Writes the record `rendered -> value` under `dir` to a sibling temporary file and renames it
+/// into place, so readers see a whole record or none.
+pub(crate) fn write_record(dir: &Path, rendered: &str, value: &str) -> io::Result<()> {
+    if rendered.contains('\n') || value.contains('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "record key or value contains a newline",
+        ));
+    }
+    let path = record_path(dir, rendered);
+    let (Some(shard), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("record path has no parent"));
+    };
+    fs::create_dir_all(shard)?;
+    let tmp = shard.join(format!(
+        "{STAGING_PREFIX}{}-{}-{}",
+        std::process::id(),
+        MEMO_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        name.to_string_lossy()
+    ));
+    let write = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(format!("{rendered}\n{value}\n").as_bytes())?;
+        // No fsync: a record cut short by a crash fails to parse and reads as missing.
+        fs::rename(&tmp, &path)
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write
 }
 
 /// The `dist` fields of one version in a cached packument.
@@ -1047,7 +1060,7 @@ mod tests {
         assert_eq!(memo.get(&MemoKey::Sha1(Sha1Digest([2; 20]))), None);
 
         // A record for another key (hash collision or tampering) or a torn record is a miss.
-        let path = memo.path_for(&keys[1].render());
+        let path = record_path(&memo.dir, &keys[1].render());
         fs::write(&path, format!("tarball:elsewhere\n{}\n", found.to_sri())).unwrap();
         assert_eq!(memo.get(&keys[1]), None);
         fs::write(&path, format!("{}\nsha512-", keys[1].render())).unwrap();
