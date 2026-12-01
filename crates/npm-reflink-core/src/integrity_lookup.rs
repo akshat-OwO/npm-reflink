@@ -3,14 +3,18 @@
 //! npm installs a registry entry without `integrity` (with or without `resolved`), or with only a
 //! `sha1-` integrity, and leaves `package-lock.json` and the Hidden Lockfile as they were. The
 //! Package Store is keyed by SHA-512, so a Fast-Path Install needs that digest from somewhere
-//! local. These sources are tried, in order, and only for the entries that need them:
+//! local. Only what npm itself reads for the entry is a source, and only entries that need a
+//! lookup pay for one:
 //!
-//! 1. The integrity memo inside the Package Store (`<store>/v2/integrity`), one small file per key,
-//!    written by the Extract Hook after npm verified a tarball and by earlier lookups.
-//! 2. For an entry without `resolved`: npm's cached packument in `_cacache`.
-//! 3. For an entry with `resolved`: npm's cached tarball for that URL in `_cacache`, when npm
-//!    would reuse that response for this request.
+//! - Without `resolved`, npm reads the packument: the integrity memo inside the Package Store
+//!   (`<store>/v2/integrity`), then npm's cached packument in `_cacache`.
+//! - With `resolved` and no integrity, npm fetches that URL directly and never reads the
+//!   packument: npm's cached response for the fetch URL, when npm would reuse it, and the memo
+//!   standing in for it. npm's record, when it has one, decides over the memo; anything short of a
+//!   clean hit is a miss.
 //!
+//! The memo holds one small file per key, written by the Extract Hook after npm verified a tarball
+//! and by earlier lookups.
 //! Both `_cacache` sources are read by the key `make-fetch-happen` stores the response under, so
 //! a lookup opens one index bucket and never lists the index. A `sha1-` integrity maps to a
 //! SHA-512 only after hashing the cached tarball and matching its SHA-1. Nothing here touches the
@@ -753,57 +757,74 @@ impl LocalLookup {
             Some(Err(why)) => return Err((*why).to_owned()),
             None => None,
         };
-        let key = match (tarball_url, &req.packument_url) {
-            (Some(url), _) => Some(MemoKey::Tarball(url)),
-            (None, Ok(url)) if !version.is_empty() => Some(MemoKey::Packument { url, version }),
-            (None, _) => None,
-        };
-        if let Some(found) = key.and_then(|k| self.memo.as_ref().and_then(|m| m.get(&k))) {
-            match (tarball_url, self.cacache_dir.as_deref()) {
-                (Some(url), Some(dir)) => match memo_against_cache(dir, url, found) {
-                    MemoCheck::Agrees => return Ok((found, IntegritySource::Memo)),
-                    MemoCheck::RequestDependent => {
-                        return Err(TarballMiss::RequestDependent.to_string());
-                    }
-                    // npm would answer from its newer cached record: read that instead.
-                    MemoCheck::Superseded => {}
-                },
-                _ => return Ok((found, IntegritySource::Memo)),
-            }
+        if let Some(url) = tarball_url {
+            return self.resolved_integrity(url);
         }
 
+        // Without `resolved`, npm reads the packument and fetches its `dist.tarball`.
+        let key = match &req.packument_url {
+            Ok(url) if !version.is_empty() => Some(MemoKey::Packument { url, version }),
+            _ => None,
+        };
+        if let Some(found) = key.and_then(|k| self.memo.as_ref().and_then(|m| m.get(&k))) {
+            return Ok((found, IntegritySource::Memo));
+        }
         let cacache_dir = self
             .cacache_dir
             .as_deref()
             .ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
-        let (found, source) = match tarball_url {
-            // npm fetches `resolved` directly and caches the response under that URL.
-            Some(url) => match read_tarball_integrity(cacache_dir, url) {
-                Ok(found) => (found, IntegritySource::Tarball),
-                // npm's response depends on request headers, so a packument naming this URL
-                // does not tell which variant npm will get.
-                Err(TarballMiss::RequestDependent) => {
-                    return Err(TarballMiss::RequestDependent.to_string());
-                }
-                Err(why) => match self.packument_integrity(cacache_dir, req, version) {
-                    // A packument naming the same tarball still vouches for it.
-                    Ok(found) => (found, IntegritySource::Packument),
-                    Err(_) => return Err(miss(&why)),
-                },
-            },
-            None => (
-                self.packument_integrity(cacache_dir, req, version)
-                    .map_err(|why| miss(&why))?,
-                IntegritySource::Packument,
-            ),
-        };
+        let found = self
+            .packument_integrity(cacache_dir, req, version)
+            .map_err(|why| miss(&why))?;
         if let Some(key) = key {
             self.remember(&key, found);
         }
-        Ok((found, source))
+        Ok((found, IntegritySource::Packument))
     }
 
-    /// The SHA-512 that npm's cached packument lists for the entry's version.
+    /// The SHA-512 for an entry with `resolved` and no integrity. npm fetches that URL directly
+    /// and never reads the packument, so the only sources are npm's cached response for the fetch
+    /// URL and the memo standing in for it. npm's record, when it has one, decides over the memo;
+    /// anything short of a clean hit is a miss and writes no memo. Without a cached response npm
+    /// needs the network anyway.
+    fn resolved_integrity(
+        &mut self,
+        url: &str,
+    ) -> Result<(FoundIntegrity, IntegritySource), String> {
+        let key = MemoKey::Tarball(url);
+        let memo = self.memo.as_ref().and_then(|m| m.get(&key));
+        let Some(cacache_dir) = self.cacache_dir.as_deref() else {
+            return memo
+                .map(|found| (found, IntegritySource::Memo))
+                .ok_or_else(|| {
+                    "no integrity memo, and npm's cache directory is unknown".to_owned()
+                });
+        };
+        let mut superseded = false;
+        if let Some(found) = memo {
+            match memo_against_cache(cacache_dir, url, found) {
+                MemoCheck::Agrees => return Ok((found, IntegritySource::Memo)),
+                MemoCheck::RequestDependent => {
+                    return Err(TarballMiss::RequestDependent.to_string());
+                }
+                MemoCheck::Superseded => superseded = true,
+            }
+        }
+        match read_tarball_integrity(cacache_dir, url) {
+            Ok(found) => {
+                self.remember(&key, found);
+                Ok((found, IntegritySource::Tarball))
+            }
+            Err(TarballMiss::RequestDependent) => Err(TarballMiss::RequestDependent.to_string()),
+            Err(why) if superseded => Err(format!(
+                "npm's newer cached tarball replaces the integrity memo, and {why}"
+            )),
+            Err(why) => Err(format!("no integrity memo, and {why}")),
+        }
+    }
+
+    /// The SHA-512 that npm's cached packument lists for the entry's version (entries without
+    /// `resolved` only).
     fn packument_integrity(
         &self,
         cacache_dir: &Path,
@@ -818,19 +839,6 @@ impl LocalLookup {
             return Err("the lockfile entry has no version".to_owned());
         }
         let dist = read_packument_dist(cacache_dir, url, version).map_err(|why| why.to_string())?;
-        // With `resolved`, npm fetches that URL and never reads the packument, so the packument
-        // only vouches for the tarball it names.
-        let tarball_url = req.tarball_url.as_ref().and_then(|url| url.as_deref().ok());
-        if let Some(url) = tarball_url
-            && dist
-                .tarball
-                .as_deref()
-                .and_then(crate::eligibility::plain_request_cache_url)
-                .as_deref()
-                != Some(url)
-        {
-            return Err("the cached packument names a different tarball".to_owned());
-        }
         let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
         match dist.integrity.as_deref().map(Integrity::parse) {
             Some(Ok(sha512)) => Ok(FoundIntegrity {
@@ -841,13 +849,10 @@ impl LocalLookup {
                 // Older publishes carry only `shasum`; pacote then verifies the tarball by SHA-1.
                 let sha1 = shasum
                     .ok_or_else(|| "the cached packument has no dist integrity".to_owned())?;
-                let fetched = match tarball_url {
-                    Some(url) => Some(url.to_owned()),
-                    None => dist
-                        .tarball
-                        .as_deref()
-                        .and_then(|t| req.rewrite.fetch_url(t)),
-                };
+                let fetched = dist
+                    .tarball
+                    .as_deref()
+                    .and_then(|t| req.rewrite.fetch_url(t));
                 map_sha1(cacache_dir, sha1, fetched.as_deref())
                     .ok_or_else(|| "no cached tarball matches the packument's shasum".to_owned())
             }
@@ -1198,27 +1203,17 @@ mod tests {
         // Without `resolved`: the packument, then the memo.
         assert_eq!(lookup.lookup(&request(None, None)).unwrap().sha512, tgz);
         assert_eq!(lookup.lookup(&request(None, None)).unwrap().sha512, tgz);
-        // With `resolved` and no cached tarball: the packument vouches only for the tarball it
-        // names.
+        // With `resolved`, npm fetches that URL and never reads the packument, so a packument
+        // naming the same tarball is not a source: no cached tarball is a miss.
         assert_eq!(
-            lookup.lookup(&request(Some(TARBALL), None)).unwrap().sha512,
-            tgz
-        );
-        let err = lookup
-            .lookup(&request(
-                Some("https://registry.npmjs.org/pkg/-/other.tgz"),
-                None,
-            ))
-            .unwrap_err();
-        assert_eq!(
-            err,
+            lookup.lookup(&request(Some(TARBALL), None)).unwrap_err(),
             "no integrity memo, and no cached tarball for its `resolved` URL"
         );
         assert_eq!(
             lookup.stats,
             LookupStats {
                 memo: 1,
-                packument: 2,
+                packument: 1,
                 tarball: 0,
                 sha1: 0,
                 miss: 1,
@@ -1234,10 +1229,7 @@ mod tests {
             .map(|f| f.sha512),
             Some(tgz)
         );
-        assert_eq!(
-            memo.get(&MemoKey::Tarball(TARBALL)).map(|f| f.sha512),
-            Some(tgz)
-        );
+        assert_eq!(memo.get(&MemoKey::Tarball(TARBALL)), None);
 
         // A memo record answers even with the npm cache gone.
         let mut memo_only = LocalLookup::new(Some(&store), None);
@@ -1551,6 +1543,71 @@ mod tests {
             sha512_b
         );
         assert_eq!(lookup.stats.memo, 2);
+    }
+
+    /// npm refetched the URL and cached a newer record the Fast-Path cannot read. npm would serve
+    /// that record (or refetch), never the memo's or the packument's older digest.
+    #[test]
+    fn a_superseded_memo_with_an_unreadable_record_is_a_miss_without_the_packument() {
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}");
+        let variant_a = sha512_of(b"variant a");
+        let newer_sha1 = Sha1Digest(Sha1::digest(b"variant b").into());
+        for (newer, why) in [
+            (
+                newer_sha1.to_sri(),
+                "the cached tarball's content is missing or corrupt",
+            ),
+            (
+                "sha384-dmFyaWFudCBi".to_owned(),
+                "the cached tarball has no SHA-512 or SHA-1 integrity",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("store");
+            let cacache = dir.path().join("_cacache");
+            put_cacache(
+                &cacache,
+                &format!("{REQUEST_CACHE_KEY_PREFIX}{URL}"),
+                &packument(&[(
+                    "1.0.0",
+                    serde_json::json!({ "integrity": variant_a.to_sri(), "tarball": TARBALL }),
+                )]),
+            );
+            let memo = IntegrityMemo::new(&store);
+            let old = FoundIntegrity {
+                sha512: variant_a,
+                sha1: None,
+            };
+            memo.put(&MemoKey::Tarball(TARBALL), old).unwrap();
+            // The newer record's blob is absent: a `sha1-` record whose blob was removed, or an
+            // algorithm the Fast-Path does not read.
+            append_record(
+                &cacache,
+                &key,
+                Some(&newer),
+                npm_record(None, serde_json::json!({})),
+            );
+
+            let mut lookup = LocalLookup::new(Some(&store), Some(cacache.clone()));
+            assert_eq!(
+                lookup.lookup(&request(Some(TARBALL), None)).unwrap_err(),
+                format!("npm's newer cached tarball replaces the integrity memo, and {why}")
+            );
+            assert_eq!(
+                (lookup.stats.memo, lookup.stats.packument, lookup.stats.miss),
+                (0, 0, 1),
+                "{newer}"
+            );
+            assert_eq!(memo.get(&MemoKey::Tarball(TARBALL)), Some(old), "{newer}");
+            // Without the memo it is the same miss: the packument is never a source here.
+            fs::remove_dir_all(store.join(STORE_VERSION_DIR).join(MEMO_DIR_NAME)).unwrap();
+            assert_eq!(
+                lookup.lookup(&request(Some(TARBALL), None)).unwrap_err(),
+                format!("no integrity memo, and {why}")
+            );
+            assert_eq!(lookup.stats.packument, 0);
+            assert_eq!(memo.get(&MemoKey::Tarball(TARBALL)), None);
+        }
     }
 
     #[test]

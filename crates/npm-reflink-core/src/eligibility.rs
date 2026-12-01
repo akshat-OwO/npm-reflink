@@ -5109,14 +5109,6 @@ pub(crate) fn dist_tarball_fetch_url(
     )?)
 }
 
-/// `url` as `make-fetch-happen` keys it, without any `replace-registry-host` rewrite.
-pub(crate) fn plain_request_cache_url(url: &str) -> Option<String> {
-    if url.contains(['?', '#']) {
-        return None;
-    }
-    request_cache_url(&ParsedHttpUrl::parse(url)?)
-}
-
 /// npm 10's `#registryResolved` (`@npmcli/arborist` 8 `lib/arborist/reify.js`): when
 /// `replace-registry-host` is `always` or equals the URL's hostname, the URL becomes the
 /// configured registry without trailing slashes followed by the original pathname.
