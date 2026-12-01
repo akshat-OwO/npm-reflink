@@ -9,7 +9,7 @@ use std::{
 use npm_reflink_core::{
     eligibility::{NpmRuntime, Platform},
     fast_path::{FastPathOptions, FastPathStatus, run_fast_path},
-    store::Store,
+    store::{Store, StoreEntry},
 };
 use npm_reflink_fs::Materializer;
 use tempfile::TempDir;
@@ -365,7 +365,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
 
     // Verify Store Entry LRU touch updates mtime on subsequent install.
     let store = Store::new(store_dir.path());
-    let entry_path = store.entry_path(&lp1_int);
+    let entry_path = store.lookup(&lp1_int).unwrap().path().to_path_buf();
     let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     fs::File::open(&entry_path)
         .unwrap()
@@ -1582,12 +1582,13 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
     impl PackageMaterializer for FailOnRootSwap {
         fn materialize_package(
             &self,
-            src: &Path,
+            entry: &StoreEntry,
             dst: &Path,
             mutable: bool,
             npm_umask: npm_reflink_core::umask::Umask,
         ) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable, npm_umask)
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)
         }
 
         fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -1911,12 +1912,13 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
     impl PackageMaterializer for SynchronizedMaterializer {
         fn materialize_package(
             &self,
-            src: &Path,
+            entry: &StoreEntry,
             dst: &Path,
             mutable: bool,
             npm_umask: npm_reflink_core::umask::Umask,
         ) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable, npm_umask)
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)
         }
 
         fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -2394,12 +2396,13 @@ fn install_revalidates_tree_published_while_staging() {
     impl PackageMaterializer for BeforeLockMaterializer {
         fn materialize_package(
             &self,
-            src: &Path,
+            entry: &StoreEntry,
             dst: &Path,
             mutable: bool,
             npm_umask: npm_reflink_core::umask::Umask,
         ) -> io::Result<()> {
-            self.inner.materialize_package(src, dst, mutable, npm_umask)
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)
         }
 
         fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -2613,7 +2616,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     impl PackageMaterializer for GcDuringMaterialize {
         fn materialize_package(
             &self,
-            src: &Path,
+            entry: &StoreEntry,
             dst: &Path,
             mutable: bool,
             npm_umask: npm_reflink_core::umask::Umask,
@@ -2621,8 +2624,12 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
             let err = self.gc().unwrap_err();
             assert!(matches!(err, MaintenanceError::Busy { .. }), "{err}");
             self.gc_attempts.fetch_add(1, Ordering::SeqCst);
-            assert!(src.join("index.js").is_file(), "gc evicted the source");
-            self.inner.materialize_package(src, dst, mutable, npm_umask)
+            assert!(
+                entry.path().join("index.js").is_file(),
+                "gc evicted the source"
+            );
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)
         }
 
         fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {

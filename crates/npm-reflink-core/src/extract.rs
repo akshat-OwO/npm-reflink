@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::{
     cacache::{BridgeOutcome, CacacheBridge},
     fast_path::PackageMaterializer,
-    store::{Integrity, StoreEntry, StoreError},
+    store::{EntryKind, Integrity, StoreEntry, StoreError},
     umask::Umask,
 };
 
@@ -226,7 +226,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
 
         let mut guard = StagingCleanup::new(staging.clone());
         self.materializer
-            .materialize_package(entry.path(), &staging, mutable, npm_umask)
+            .materialize_package(&entry, &staging, mutable, npm_umask)
             .map_err(|source| ExtractError::Io {
                 action: "materialize",
                 path: staging.clone(),
@@ -335,6 +335,11 @@ impl<M: PackageMaterializer> ExtractService<M> {
         integrity: &Integrity,
     ) -> Result<(StoreEntry, EntrySource), MissReason> {
         if let Some(entry) = self.bridge.store().lookup(integrity) {
+            let entry = if entry.kind() == EntryKind::ReadOnly {
+                self.bridge.store().migrate(&entry).unwrap_or(entry)
+            } else {
+                entry
+            };
             return Ok((entry, EntrySource::Store));
         }
         match self.bridge.ensure(integrity) {
@@ -865,12 +870,12 @@ mod tests {
         impl PackageMaterializer for TestMaterializer {
             fn materialize_package(
                 &self,
-                src: &Path,
+                entry: &StoreEntry,
                 dst: &Path,
                 _mutable: bool,
                 _npm_umask: Umask,
             ) -> io::Result<()> {
-                PlainCopier.copy_tree(src, dst)
+                PlainCopier.copy_tree(entry.path(), dst)
             }
 
             fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {

@@ -9,6 +9,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -37,7 +38,7 @@ use crate::{
     integrity_lookup::Sha1Digest,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
-    store::{Integrity, Store, StoreError},
+    store::{EntryKind, Integrity, PlainCopier, Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
 };
 
@@ -130,15 +131,16 @@ pub enum SwapHandleKind {
 /// `npm-reflink-fs::Materializer` (with APFS `clonefile`, Linux `FICLONE`, hardlinks, atomic
 /// `RENAME_SWAP`/`RENAME_EXCHANGE`, project-level locking, and stale sibling cleanup).
 pub trait PackageMaterializer: Send + Sync {
-    /// Materializes an immutable Store Entry directory `src` into the non-existent path `dst`.
-    /// When `mutable` is `true` (`hasInstallScript`), never hardlinks.
+    /// Materializes the Store Entry `entry` into the non-existent path `dst`. When `mutable` is
+    /// `true` (`hasInstallScript`), never hardlinks, and a writable Store Entry
+    /// ([`StoreEntry::kind`]) is never hardlinked either.
     ///
     /// `dst` gets npm's directory mode under [`Self::umask`]. The files and directories inside it
     /// get npm's modes under `npm_umask` (npm's `umask` config) combined with [`Self::umask`], as
     /// pacote extracts them.
     fn materialize_package(
         &self,
-        src: &Path,
+        entry: &StoreEntry,
         dst: &Path,
         mutable: bool,
         npm_umask: Umask,
@@ -199,6 +201,14 @@ pub trait PackageMaterializer: Send + Sync {
     /// Process umask that Materialization applies, so every file and directory the Fast-Path
     /// writes gets the mode npm would give it.
     fn umask(&self) -> Umask;
+
+    /// Returns the [`TreeCopier`] the Fast-Path's Package Store uses for Ingestion, which also
+    /// decides whether new Store Entries are writable
+    /// ([`TreeCopier::supports_writable_entries`]). Defaults to [`PlainCopier`], which publishes
+    /// read-only entries.
+    fn tree_copier(&self) -> Arc<dyn TreeCopier> {
+        Arc::new(PlainCopier)
+    }
 }
 
 /// Errors returned for internal Fast-Path failures (which exit non-zero so `hook.cjs` degrades to
@@ -1067,7 +1077,7 @@ pub fn run_fast_path(
     }
 
     // 3b. Find each Git dependency's Store Entry through the Git Memo, under the hook's keys.
-    let store = open_store(opts)?;
+    let store = open_store(opts, materializer.tree_copier())?;
     let t_git = Instant::now();
     let git_locations: BTreeSet<String> = plan
         .nodes
@@ -2378,21 +2388,21 @@ fn collect_sha1_aliases(
     aliases
 }
 
-fn open_store(opts: &FastPathOptions) -> Result<Store, FastPathError> {
-    if let Some(dir) = &opts.store_dir {
-        return Ok(Store::new(dir));
-    }
-    if let Some(env_dir) = opts
+fn open_store(opts: &FastPathOptions, copier: Arc<dyn TreeCopier>) -> Result<Store, FastPathError> {
+    let root = if let Some(dir) = &opts.store_dir {
+        dir.clone()
+    } else if let Some(env_dir) = opts
         .env
         .get(crate::store::STORE_DIR_ENV)
         .filter(|v| !v.is_empty())
     {
-        return Ok(Store::new(env_dir));
-    }
-    if let Some(home) = &opts.home {
-        return Ok(Store::new(home.join(crate::store::DEFAULT_STORE_DIR_NAME)));
-    }
-    Ok(Store::open_default()?)
+        PathBuf::from(env_dir)
+    } else if let Some(home) = &opts.home {
+        home.join(crate::store::DEFAULT_STORE_DIR_NAME)
+    } else {
+        crate::store::default_store_root()?
+    };
+    Ok(Store::with_shared_copier(root, copier))
 }
 
 fn open_cacache_bridge(
@@ -2461,6 +2471,42 @@ fn materialize_plan_nodes(
     extra_mutable_paths: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(), FastPathError> {
+    // Resolve every unique integrity once. If any entry is read-only and this store publishes
+    // writable entries, each read-only entry migrates at most once (via a per-integrity
+    // `OnceLock`) right before its first Materialization, avoiding a global barrier between
+    // migration and Materialization. Steady-state installs where every entry is already writable
+    // never probe `publishes_writable_entries`.
+    let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
+    let mut has_read_only = false;
+    for node in &plan.nodes {
+        if let PlannedNodeKind::Package { integrity, .. } = &node.kind {
+            let parsed = Integrity::parse(integrity)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(parsed) {
+                let entry =
+                    store
+                        .lookup(&parsed)
+                        .ok_or_else(|| FastPathError::MissingStoreEntry {
+                            integrity: integrity.clone(),
+                            path: store.entry_path(&parsed),
+                        })?;
+                if entry.kind() == EntryKind::ReadOnly {
+                    has_read_only = true;
+                }
+                slot.insert(entry);
+            }
+        }
+    }
+    let migrate_slots: BTreeMap<Integrity, std::sync::OnceLock<StoreEntry>> =
+        if has_read_only && store.publishes_writable_entries() {
+            entries
+                .iter()
+                .filter(|(_, entry)| entry.kind() == EntryKind::ReadOnly)
+                .map(|(integrity, _)| (*integrity, std::sync::OnceLock::new()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let mut by_depth: BTreeMap<usize, Vec<&PlannedNode>> = BTreeMap::new();
     for node in &plan.nodes {
         by_depth
@@ -2489,7 +2535,7 @@ fn materialize_plan_nodes(
         }
 
         // Partition packages vs links at this depth.
-        let mut pkg_tasks: Vec<(&PlannedNode, PathBuf, PathBuf)> =
+        let mut pkg_tasks: Vec<(&PlannedNode, &StoreEntry, PathBuf)> =
             Vec::with_capacity(level_nodes.len());
         let mut link_tasks: Vec<(&PlannedNode, PathBuf, String)> = Vec::new();
 
@@ -2499,13 +2545,13 @@ fn materialize_plan_nodes(
                 PlannedNodeKind::Package { integrity, .. } => {
                     let parsed = Integrity::parse(integrity)?;
                     let entry =
-                        store
-                            .lookup(&parsed)
+                        entries
+                            .get(&parsed)
                             .ok_or_else(|| FastPathError::MissingStoreEntry {
                                 integrity: integrity.clone(),
                                 path: store.entry_path(&parsed),
                             })?;
-                    pkg_tasks.push((node, entry.path().to_path_buf(), dst));
+                    pkg_tasks.push((node, entry, dst));
                 }
                 PlannedNodeKind::Git { .. } => return Err(unresolved_git_node(&node.path)),
                 PlannedNodeKind::Link { link_target } => {
@@ -2519,13 +2565,18 @@ fn materialize_plan_nodes(
         // Materialize all disjoint packages at this depth in parallel.
         pkg_tasks
             .par_iter()
-            .try_for_each(|(node, src, dst)| -> Result<(), FastPathError> {
+            .try_for_each(|(node, entry, dst)| -> Result<(), FastPathError> {
+                let entry = match migrate_slots.get(entry.integrity()) {
+                    Some(slot) => slot
+                        .get_or_init(|| store.migrate(entry).unwrap_or_else(|_| (*entry).clone())),
+                    None => *entry,
+                };
                 let mutable = node.mutable || extra_mutable_paths.contains(&node.path);
                 materializer
-                    .materialize_package(src, dst, mutable, Umask::new(plan.npm_umask))
+                    .materialize_package(entry, dst, mutable, Umask::new(plan.npm_umask))
                     .map_err(|source| FastPathError::Materialize {
                         package: node.path.clone(),
-                        src: src.clone(),
+                        src: entry.path().to_path_buf(),
                         dst: dst.clone(),
                         source,
                     })

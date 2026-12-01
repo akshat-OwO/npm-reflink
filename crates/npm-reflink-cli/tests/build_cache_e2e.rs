@@ -418,26 +418,30 @@ impl Env {
 
     /// Store Entries that are not a fixture tarball: the built ones.
     fn built_entries(&self) -> usize {
-        let entries = self.store.path().join("v2/entries");
-        let Ok(shards) = fs::read_dir(&entries) else {
-            return 0;
-        };
-        let mut built = 0;
-        for shard in shards {
-            let shard = shard.unwrap();
-            let prefix = shard.file_name().into_string().unwrap();
-            for entry in fs::read_dir(shard.path()).unwrap() {
-                let rest = entry.unwrap().file_name().into_string().unwrap();
-                if rest.starts_with('.') {
+        let mut built = std::collections::BTreeSet::new();
+        for dir_rel in ["v2/entries", "v2/writable-entries"] {
+            let Ok(shards) = fs::read_dir(self.store.path().join(dir_rel)) else {
+                continue;
+            };
+            for shard in shards {
+                let shard = shard.unwrap();
+                let prefix = shard.file_name().into_string().unwrap();
+                if prefix.starts_with('.') {
                     continue;
                 }
-                let hex = format!("{prefix}{rest}");
-                if !self.tarballs.iter().any(|i| i.hex() == hex) {
-                    built += 1;
+                for entry in fs::read_dir(shard.path()).unwrap() {
+                    let rest = entry.unwrap().file_name().into_string().unwrap();
+                    if rest.starts_with('.') {
+                        continue;
+                    }
+                    let hex = format!("{prefix}{rest}");
+                    if !self.tarballs.iter().any(|i| i.hex() == hex) {
+                        built.insert(hex);
+                    }
                 }
             }
         }
-        built
+        built.len()
     }
 
     fn secret_exists(&self) -> bool {
@@ -537,6 +541,11 @@ impl Env {
         let node_modules = dir.join("node_modules");
         assert_trees_match_npm(vanilla, &snapshot_tree(&node_modules), npm_major < 11);
         assert_store_links_read_only(self.store.path(), &node_modules);
+        if self.store.path().join("v2/entries").is_dir()
+            || self.store.path().join("v2/writable-entries").is_dir()
+        {
+            assert_store_entries_published(self.store.path());
+        }
     }
 }
 
@@ -803,6 +812,18 @@ Object.defineProperty(process, 'version', { value: 'v99.1.2', configurable: true
     assert!(stderr(&out).contains("build hit"), "{}", stderr(&out));
     assert_eq!(env.downloads.load(Ordering::SeqCst), 3);
     assert_eq!(env.built_entries(), 2);
+    let writable = assert_store_entries_published(env.store.path());
+    let clone_supported = cfg!(target_os = "macos")
+        && npm_reflink_fs::probe(env.store.path(), env.store.path())
+            .is_ok_and(|c| c.clone_supported);
+    if clone_supported {
+        assert!(
+            writable >= 3,
+            "clonefile store should publish both regular and built Store Entries as writable (got {writable})"
+        );
+    } else {
+        assert_eq!(writable, 0);
+    }
 }
 
 #[test]

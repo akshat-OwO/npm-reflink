@@ -910,3 +910,103 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
   }
 }
 "#;
+
+/// Asserts every Store Entry under `store` has the modes it was published with, and returns how
+/// many entries were writable.
+///
+/// Every entry in `v2/entries` (root included) must have no write bit anywhere. Every entry in
+/// `v2/writable-entries` (only on stores where Materialization clones whole directories, such as
+/// APFS) must have npm's modes under umask `0o022`: directories `0o755`, files `0o644` plus their
+/// execute bits, and no file hardlinked to a path outside its own entry. Shard directories stay
+/// writable so Ingestion can stage into them.
+#[cfg(unix)]
+pub fn assert_store_entries_published(store: &Path) -> usize {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    // `inode -> (nlink, paths seen in this entry)`, so a writable entry may hold hardlinks
+    // between its own files (as a tarball can) but none to a path outside it.
+    fn walk(dir: &Path, writable: bool, links: &mut BTreeMap<u64, (u64, u64)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_symlink() {
+                continue;
+            }
+            let mode = meta.permissions().mode() & 0o7777;
+            if !writable {
+                assert_eq!(
+                    mode & 0o222,
+                    0,
+                    "store path `{}` is writable",
+                    path.display()
+                );
+            } else if meta.is_dir() {
+                assert_eq!(mode, 0o755, "writable entry dir `{}`", path.display());
+            } else {
+                assert_eq!(
+                    mode & !0o111,
+                    0o644,
+                    "writable entry file `{}`",
+                    path.display()
+                );
+                links.entry(meta.ino()).or_insert((meta.nlink(), 0)).1 += 1;
+            }
+            if meta.is_dir() {
+                walk(&path, writable, links);
+            }
+        }
+    }
+
+    let mut writable_entries = 0;
+    for (dir_rel, writable) in [("v2/entries", false), ("v2/writable-entries", true)] {
+        let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
+            continue;
+        };
+        for shard in shards {
+            let shard_path = shard.unwrap().path();
+            if shard_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
+            for entry in fs::read_dir(&shard_path).unwrap() {
+                let entry = entry.unwrap().path();
+                if entry
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                {
+                    continue;
+                }
+                let root_mode = fs::symlink_metadata(&entry).unwrap().permissions().mode() & 0o7777;
+                if writable {
+                    writable_entries += 1;
+                    assert_eq!(
+                        root_mode,
+                        0o755,
+                        "writable Store Entry `{}`",
+                        entry.display()
+                    );
+                } else {
+                    assert_eq!(
+                        root_mode & 0o222,
+                        0,
+                        "Store Entry `{}` is writable",
+                        entry.display()
+                    );
+                }
+                let mut links = BTreeMap::new();
+                walk(&entry, writable, &mut links);
+                for (inode, (nlink, seen)) in links {
+                    assert_eq!(
+                        nlink,
+                        seen,
+                        "writable Store Entry `{}` shares inode {inode} with a path outside it",
+                        entry.display()
+                    );
+                }
+            }
+        }
+    }
+    writable_entries
+}

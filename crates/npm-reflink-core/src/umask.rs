@@ -17,8 +17,9 @@
 //! - Arborist creates `node_modules`, scope, and `.bin` directories with `mkdir`, and writes the
 //!   Hidden Lockfile with `writeFile`, so only the process umask applies there.
 //!
-//! A Store Entry keeps each file's execute bits from the tarball (`0o444 | (mode & 0o111)`), so
-//! [`Umask::file_mode`] takes those bits rather than the tarball's whole mode.
+//! A Store Entry keeps each file's execute bits from the tarball (`0o444 | (mode & 0o111)` when
+//! read-only, `0o644 | (mode & 0o111)` when writable), so [`Umask::file_mode`] takes those bits
+//! rather than the tarball's whole mode.
 
 /// File mode creation mask (`umask(2)`, or npm's `umask` config), applied to Materialization the
 /// way npm applies it.
@@ -49,8 +50,9 @@ impl Umask {
     }
 
     /// Returns `true` when this umask clears a read or execute bit of the group or other class.
-    /// A Store Entry file is readable by everyone (`0o444` plus its execute bits), so a hardlink
-    /// to it would grant access that npm's own file, extracted under this umask, withholds.
+    /// A Store Entry file is readable by everyone (`0o444` or `0o644` plus its execute bits), so a
+    /// hardlink or an unfinished clone of it would grant access that npm's own file, extracted
+    /// under this umask, withholds.
     pub const fn hides_from_group_or_other(self) -> bool {
         self.0 & 0o055 != 0
     }

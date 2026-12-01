@@ -82,10 +82,10 @@ use npm_reflink_core::{
     integrity_lookup::{
         FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
     },
-    store::Integrity,
+    store::{Integrity, Store},
     umask::Umask,
 };
-use npm_reflink_fs::{Materializer, open_default_store, open_store};
+use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
 const MAX_THREADS: usize = 8;
@@ -168,15 +168,16 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
 }
 
 fn open_service(opts: &WorkerOptions) -> Result<ExtractService<Materializer>, String> {
+    let materializer = Materializer::new();
     let store = match &opts.store_dir {
-        Some(dir) => open_store(dir),
-        None => open_default_store().map_err(|e| e.to_string())?,
+        Some(dir) => Store::with_copier(dir, materializer.clone()),
+        None => Store::open_default_with_copier(materializer.clone()).map_err(|e| e.to_string())?,
     };
     let bridge = match &opts.cacache_dir {
         Some(dir) => CacacheBridge::new(store, dir),
         None => CacacheBridge::open_default(store).map_err(|e| e.to_string())?,
     };
-    Ok(ExtractService::new(bridge, Materializer::new()))
+    Ok(ExtractService::new(bridge, materializer))
 }
 
 /// Writes one NDJSON line and flushes it, so the hook has it even if the worker dies next.

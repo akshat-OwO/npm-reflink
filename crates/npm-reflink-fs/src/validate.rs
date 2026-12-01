@@ -63,9 +63,11 @@ pub(crate) fn validate_symlink_list(
 
 /// Validates all symlinks and file types inside a tree produced by macOS `clonefile`, and gives
 /// the root directory npm's mode under `root_umask` and every file and directory inside it npm's
-/// mode under `umask`. `clonefile` copies the Store Entry's read-only modes, but a CoW clone is
-/// independent of the store, so it gets npm's normal writable modes in both [`Mode`]s (read-only
-/// directories would make `rm -rf node_modules` fail).
+/// mode under `umask`. `clonefile` copies the Store Entry's modes (read-only, or npm's under
+/// umask `0o022` for a writable entry), but a CoW clone is independent of the store, so it gets
+/// npm's normal writable modes under the masks in both [`Mode`]s (read-only directories would
+/// make `rm -rf node_modules` fail). Materialization skips this walk when the clone of a writable
+/// entry already has npm's modes, so every check here must also run at Ingestion.
 #[cfg(target_os = "macos")]
 pub(crate) fn finalize_cloned_tree(
     root: &Path,

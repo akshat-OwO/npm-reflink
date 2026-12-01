@@ -40,7 +40,7 @@ use crate::{
         json_digest,
     },
     lockfile::LockfilePackage,
-    store::{Integrity, Store, StoreError, lexical_target_within_root},
+    store::{EntryKind, Integrity, Store, StoreError, lexical_target_within_root},
     umask::Umask,
 };
 
@@ -565,6 +565,11 @@ pub fn extract_built(
     let Some(entry) = store.lookup(&id) else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
+    let entry = if entry.kind() == EntryKind::ReadOnly {
+        store.migrate(&entry).unwrap_or(entry)
+    } else {
+        entry
+    };
     let _ = store.touch(&entry);
 
     if fs::symlink_metadata(staging).is_ok() {
@@ -579,7 +584,7 @@ pub fn extract_built(
         err
     };
     materializer
-        .materialize_package(entry.path(), staging, true, npm_umask)
+        .materialize_package(&entry, staging, true, npm_umask)
         .map_err(io_err("materialize", staging))
         .map_err(fail)?;
 

@@ -6,14 +6,17 @@
 //! - **macOS APFS:** whole-directory `clonefile(src, dst, 0)`
 //! - **Linux Btrfs / XFS (`reflink=1`):** per-file `FICLONE` ioctl
 //! - **Non-CoW filesystems (ext4, tmpfs):** hardlinks to read-only Store Entries for
-//!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`]
+//!   [`Mode::Shared`], real recursive copy for [`Mode::Mutable`] and for writable Store Entries
 //! - **Cross-device (`EXDEV`) or unsupported clone:** real recursive copy with cached fallback
 //!   diagnostics for `doctor` and `NPM_REFLINK_DEBUG=1`
 //!
 //! Every file and directory Materialization writes gets the mode npm would give it (see
 //! [`npm_reflink_core::umask`]): the package root directory under the process umask, and the
 //! package's files and directories under npm's `umask` config combined with the process umask.
-//! Hardlinked files keep the Store Entry's read-only modes.
+//! Hardlinked files keep the Store Entry's read-only modes. A clone of a writable Store Entry
+//! (see [`npm_reflink_core::store::WRITABLE_ENTRY_UMASK`]) already has npm's modes under that
+//! umask, so [`Materializer::materialize_entry`] skips the `chmod` walk when both masks equal it.
+//! A raw directory passed to [`Materializer::materialize`] is always walked.
 
 #![deny(unsafe_code)]
 
@@ -32,7 +35,7 @@ use std::{
 
 use npm_reflink_core::{
     fast_path::{PackageMaterializer, SwapHandle},
-    store::{Store, StoreError, TreeCopier},
+    store::{EntryKind, Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
 };
 use thiserror::Error;
@@ -57,10 +60,10 @@ pub fn process_umask() -> Umask {
     *PROCESS_UMASK.get_or_init(|| Umask::new(sys::read_umask()))
 }
 
-/// Mask an Ingestion copy applies before the Store marks the tree read-only: owner-only write
-/// access, and every execute bit kept exactly (files `0o600 | (mode & 0o111)`, directories
-/// `0o711`), so the Store Entry records the extracted package's execute bits whatever the process
-/// umask is.
+/// Mask an Ingestion copy applies before the Store gives the tree its Store Entry modes:
+/// owner-only write access, and every execute bit kept exactly (files `0o600 | (mode & 0o111)`,
+/// directories `0o711`), so the Store Entry records the extracted package's execute bits whatever
+/// the process umask is.
 const INGESTION_UMASK: Umask = Umask::new(0o066);
 
 /// Masks one package Materialization applies.
@@ -78,9 +81,10 @@ struct Masks {
 pub enum Mode {
     /// Package without lifecycle install scripts.
     ///
-    /// On non-CoW filesystems, files may be hardlinks to the read-only Store Entry files, so they
-    /// stay read-only. Every other file, and every directory, is owner-writable like an npm
-    /// install, so `node_modules` can be removed or patched normally.
+    /// On non-CoW filesystems, files may be hardlinks to read-only Store Entry files, so they stay
+    /// read-only. A writable Store Entry is never hardlinked. Every other file, and every
+    /// directory, is owner-writable like an npm install, so `node_modules` can be removed or
+    /// patched normally.
     Shared,
     /// Package whose build scripts may write into it (for example, `hasInstallScript: true`).
     ///
@@ -97,6 +101,7 @@ pub enum Backend {
     /// Linux per-file `FICLONE` copy-on-write ioctl (Btrfs, XFS with `reflink=1`).
     Reflink,
     /// Per-file hardlinks to read-only Store Entry files (non-CoW filesystems, [`Mode::Shared`]).
+    /// Never used for a writable Store Entry.
     Hardlink,
     /// Recursive byte-for-byte copy fallback.
     Copy,
@@ -402,6 +407,10 @@ impl Materializer {
     /// backend supported for `(src_dev, dst_dev)` and `mode`, with npm's modes under the process
     /// umask and no npm `umask` config.
     ///
+    /// `src` is any directory: a clone of it is always walked to check it and give it npm's
+    /// modes, and [`Mode::Shared`] may hardlink its files. Materialize a Store Entry with
+    /// [`Self::materialize_entry`] instead.
+    ///
     /// Returns the [`Backend`] that was actually used.
     pub fn materialize(&self, src: &Path, dst: &Path, mode: Mode) -> Result<Backend, FsError> {
         self.materialize_with_npm_umask(src, dst, mode, Umask::default())
@@ -421,18 +430,42 @@ impl Materializer {
             root: self.umask,
             contents: self.umask.union(npm_umask),
         };
-        self.materialize_masked(src, dst, mode, masks)
+        self.materialize_masked(src, dst, mode, masks, Source::Tree)
+    }
+
+    /// Materializes the Store Entry `entry` like [`Self::materialize_with_npm_umask`].
+    ///
+    /// A writable Store Entry ([`EntryKind::Writable`]) is never hardlinked, in either [`Mode`]:
+    /// a write through `node_modules` would change the shared store file. Ingestion checked it and
+    /// gave it npm's modes under [`WRITABLE_ENTRY_UMASK`](npm_reflink_core::store::WRITABLE_ENTRY_UMASK),
+    /// so a `clonefile` of it under exactly that umask, with no npm `umask` config, skips the walk.
+    pub fn materialize_entry(
+        &self,
+        entry: &StoreEntry,
+        dst: &Path,
+        mode: Mode,
+        npm_umask: Umask,
+    ) -> Result<Backend, FsError> {
+        let masks = Masks {
+            root: self.umask,
+            contents: self.umask.union(npm_umask),
+        };
+        let source = match entry.kind() {
+            EntryKind::ReadOnly => Source::ReadOnlyEntry,
+            EntryKind::Writable => Source::WritableEntry,
+        };
+        self.materialize_masked(entry.path(), dst, mode, masks, source)
     }
 
     /// Copies (or clones) the extracted package `src` into the Ingestion staging path `dst`,
     /// never hardlinking, and keeps each file's execute bits exactly as `src` has them. Write
-    /// access stays owner-only until the Store marks the tree read-only.
+    /// access stays owner-only until the Store gives the tree its Store Entry modes.
     pub fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> Result<Backend, FsError> {
         let masks = Masks {
             root: INGESTION_UMASK,
             contents: INGESTION_UMASK,
         };
-        self.materialize_masked(src, dst, Mode::Mutable, masks)
+        self.materialize_masked(src, dst, Mode::Mutable, masks, Source::Tree)
     }
 
     fn materialize_masked(
@@ -441,6 +474,7 @@ impl Materializer {
         dst: &Path,
         mode: Mode,
         masks: Masks,
+        source: Source,
     ) -> Result<Backend, FsError> {
         let src_meta = fs::metadata(src).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
@@ -507,7 +541,7 @@ impl Materializer {
             dst_dev: sys::device_id(&dst_parent_meta),
         };
 
-        self.materialize_for_pair(src, dst, mode, pair, masks)
+        self.materialize_for_pair(src, dst, mode, pair, masks, source)
     }
 
     /// Probes filesystem capabilities between existing directories `dir_a` and `dir_b` and caches
@@ -572,14 +606,15 @@ impl Materializer {
         mode: Mode,
         pair: DevicePair,
         masks: Masks,
+        source: Source,
     ) -> Result<Backend, FsError> {
         #[cfg(target_os = "macos")]
         {
-            if let Some(backend) = self.try_macos_clonefile(src, dst, pair, masks)? {
+            if let Some(backend) = self.try_macos_clonefile(src, dst, pair, masks, source)? {
                 return Ok(backend);
             }
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks, source)
         }
 
         #[cfg(target_os = "linux")]
@@ -592,14 +627,14 @@ impl Materializer {
                     self.non_cow_strategy_from_entry(pair, mode, &cached)
                 }
             };
-            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks, source)
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             self.record_clone_unsupported(pair, FallbackReason::UnsupportedPlatform);
             let strategy = self.non_cow_strategy(pair, mode);
-            self.materialize_by_walk(src, dst, mode, pair, strategy, masks)
+            self.materialize_by_walk(src, dst, mode, pair, strategy, masks, source)
         }
     }
 
@@ -610,6 +645,7 @@ impl Materializer {
         dst: &Path,
         pair: DevicePair,
         masks: Masks,
+        source: Source,
     ) -> Result<Option<Backend>, FsError> {
         let cached = self.get_cached(pair);
         if matches!(cached.clone, Some(CachedClone::Unsupported(_))) {
@@ -639,7 +675,11 @@ impl Materializer {
         match sys::macos::clone_path(src, &clone_dst) {
             Ok(()) => {
                 let mut guard = CleanupGuard::new(clone_dst.clone());
-                validate::finalize_cloned_tree(&clone_dst, masks.root, masks.contents)?;
+                // A writable Store Entry already has npm's modes under its umask, and Ingestion
+                // made every check the walk makes, so a clone under that same umask is done.
+                if !(source == Source::WritableEntry && clone_has_npm_modes(&clone_dst, masks)) {
+                    validate::finalize_cloned_tree(&clone_dst, masks.root, masks.contents)?;
+                }
                 if private.is_some() {
                     sys::macos::rename_noreplace(&clone_dst, dst).map_err(|source| {
                         if source.kind() == io::ErrorKind::AlreadyExists {
@@ -700,6 +740,10 @@ impl Materializer {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct input of one Materialization"
+    )]
     fn materialize_by_walk(
         &self,
         src: &Path,
@@ -708,6 +752,7 @@ impl Materializer {
         pair: DevicePair,
         initial_strategy: WalkStrategy,
         masks: Masks,
+        source: Source,
     ) -> Result<Backend, FsError> {
         match fs::create_dir(dst) {
             Ok(()) => {}
@@ -729,6 +774,7 @@ impl Materializer {
         apply_dir_permissions(dst, masks.root)?;
 
         let mut state = WalkState {
+            hardlink_allowed: source != Source::WritableEntry,
             mode,
             umask: masks.contents,
             pair,
@@ -920,7 +966,9 @@ impl Materializer {
     ) -> Result<(), FsError> {
         // A hardlink shares the world-readable Store Entry inode. When the mask withholds group or
         // other access, npm's file would be more private than the link, so copy this file instead.
-        if state.umask.hides_from_group_or_other() {
+        // A writable Store Entry is never hardlinked: a write through `node_modules` would change
+        // the shared store file.
+        if state.umask.hides_from_group_or_other() || !state.hardlink_allowed {
             copy_regular_file(src_path, dst_path, state.umask)?;
             state.used_copy = true;
             return Ok(());
@@ -1083,24 +1131,93 @@ impl Materializer {
 impl TreeCopier for Materializer {
     fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
         // Ingestion must always create an independent tree (CoW clone or real copy, never
-        // hardlinks to `src`), because `Store::ingest_dir` marks the staged tree read-only and
+        // hardlinks to `src`), because `Store::ingest_dir` changes the staged tree's modes and
         // the caller may independently modify or delete `src`.
         self.copy_for_ingestion(src, dst)
             .map(|_| ())
             .map_err(FsError::into_io_error)
+    }
+
+    /// Clones the read-only Store Entry `src` with one `clonefile` on macOS, without walking it:
+    /// `Store::migrate` checks the clone and gives it writable modes next. Elsewhere, or where
+    /// the clone fails, copies it like [`TreeCopier::copy_tree`].
+    fn copy_entry(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        match sys::macos::clone_path(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if sys::is_clone_fallback_error(&err) => {}
+            Err(err) => return Err(err),
+        }
+        self.copy_tree(src, dst)
+    }
+
+    /// Writable Store Entries need a store where Materialization clones whole directories, so
+    /// a Store Entry inode never reaches `node_modules`: macOS `clonefile` of a directory tree
+    /// within `dir`'s filesystem. Linux `FICLONE` stores keep read-only entries, because
+    /// Materialization there falls back to hardlinks file by file.
+    ///
+    /// Creates `dir` and clones a scratch directory holding one file inside it. The scratch lives
+    /// in a staging-named directory directly inside `dir`, so if the process dies mid-probe, `gc`
+    /// removes the leftover like any abandoned staging directory. When the probe fails, `dir` is
+    /// removed again if this call created it.
+    fn supports_writable_entries(&self, dir: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(parent) = dir.parent()
+                && matches!(fs::symlink_metadata(parent), Ok(meta) if !meta.is_dir())
+            {
+                return false;
+            }
+            let existed = match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => true,
+                Ok(_) => return false,
+                Err(_) => false,
+            };
+            if fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+            let supported = probe_dir_clone(dir).unwrap_or(false);
+            if !supported && !existed {
+                let _ = fs::remove_dir(dir);
+            }
+            supported
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dir;
+            false
+        }
+    }
+}
+
+/// Returns whether `clonefile` clones a directory tree within `dir`, using a scratch directory
+/// tree inside a [`STAGING_PREFIX`](npm_reflink_core::store::STAGING_PREFIX) directory in `dir`.
+#[cfg(target_os = "macos")]
+fn probe_dir_clone(dir: &Path) -> io::Result<bool> {
+    let scratch = owner_only_tempdir_in(
+        dir,
+        &format!("{}probe-", npm_reflink_core::store::STAGING_PREFIX),
+    )?;
+    let src = scratch.path().join("src");
+    fs::create_dir(&src)?;
+    fs::write(src.join("file"), b"npm-reflink directory clone probe")?;
+    match sys::macos::clone_path(&src, &scratch.path().join("dst")) {
+        Ok(()) => Ok(true),
+        Err(err) if sys::is_clone_fallback_error(&err) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
 impl PackageMaterializer for Materializer {
     fn materialize_package(
         &self,
-        src: &Path,
+        entry: &StoreEntry,
         dst: &Path,
         mutable: bool,
         npm_umask: Umask,
     ) -> io::Result<()> {
         let mode = if mutable { Mode::Mutable } else { Mode::Shared };
-        self.materialize_with_npm_umask(src, dst, mode, npm_umask)
+        self.materialize_entry(entry, dst, mode, npm_umask)
             .map(|_| ())
             .map_err(FsError::into_io_error)
     }
@@ -1164,6 +1281,10 @@ impl PackageMaterializer for Materializer {
 
     fn umask(&self) -> Umask {
         self.umask
+    }
+
+    fn tree_copier(&self) -> Arc<dyn TreeCopier> {
+        Arc::new(self.clone())
     }
 }
 
@@ -1301,7 +1422,22 @@ enum WalkStrategy {
     Copy,
 }
 
+/// What a Materialization source is, which decides whether its clone may skip the walk and
+/// whether its files may be hardlinked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Any directory, passed by path: always walked, and hardlinked in [`Mode::Shared`].
+    Tree,
+    /// A read-only Store Entry from [`Store`]: always walked, and hardlinked in [`Mode::Shared`].
+    ReadOnlyEntry,
+    /// A writable Store Entry from [`Store`]: its clone may skip the walk, and it is never
+    /// hardlinked.
+    WritableEntry,
+}
+
 struct WalkState {
+    /// Whether files may be hardlinked to the source. Never for a writable Store Entry.
+    hardlink_allowed: bool,
     mode: Mode,
     /// Mask for the package's files and directories (see [`Masks::contents`]).
     umask: Umask,
@@ -1311,6 +1447,34 @@ struct WalkState {
     used_hardlink: bool,
     used_copy: bool,
     symlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Returns `true` when the fresh clone `clone` of a writable Store Entry already has npm's modes
+/// under `masks`: both masks are exactly
+/// [`WRITABLE_ENTRY_UMASK`](npm_reflink_core::store::WRITABLE_ENTRY_UMASK), the clone's root has
+/// the published `0o755`, and its `package.json` is a regular file with npm's `0o022` file mode
+/// (`0o644` plus any execute bits).
+///
+/// Checking both the root directory and `package.json` costs two `stat`s and catches a store
+/// restore that reset directory modes or reset regular-file modes (for example `0o755` directories
+/// over `0o444` files). A writable entry without a regular `package.json` takes the walk. The
+/// check reads the clone, not the Store Entry, because `clonefile` copies the modes the entry has
+/// at clone time.
+#[cfg(target_os = "macos")]
+fn clone_has_npm_modes(clone: &Path, masks: Masks) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use npm_reflink_core::store::WRITABLE_ENTRY_UMASK;
+
+    masks.root == WRITABLE_ENTRY_UMASK
+        && masks.contents == WRITABLE_ENTRY_UMASK
+        && fs::symlink_metadata(clone).is_ok_and(|meta| {
+            meta.is_dir() && meta.permissions().mode() & 0o7777 == WRITABLE_ENTRY_UMASK.dir_mode()
+        })
+        && fs::symlink_metadata(clone.join("package.json")).is_ok_and(|meta| {
+            let mode = meta.permissions().mode() & 0o7777;
+            meta.is_file() && mode == WRITABLE_ENTRY_UMASK.file_mode(mode)
+        })
 }
 
 fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(), FsError> {
@@ -1594,11 +1758,46 @@ mod tests {
         }
     }
 
+    /// Ingests a sample package through a platform [`Materializer`], which publishes a writable
+    /// Store Entry where `clonefile` works (macOS APFS) and a read-only one elsewhere.
     fn ingest_sample_entry(store_root: &Path, name: &str, seed: u8) -> (Store, StoreEntry) {
-        let src_holder = ForceCleanDir::new_in(store_root);
+        ingest_sample_entry_into(open_store(store_root), name, seed)
+    }
+
+    /// Ingests a sample package as a read-only Store Entry on every platform, as every build
+    /// before writable entries did.
+    fn ingest_read_only_sample_entry(store_root: &Path, name: &str, seed: u8) -> StoreEntry {
+        let entry = ingest_sample_entry_into(Store::new(store_root), name, seed).1;
+        assert_eq!(entry.kind(), EntryKind::ReadOnly);
+        entry
+    }
+
+    /// A [`TreeCopier`] that copies like a platform [`Materializer`] and always publishes
+    /// writable Store Entries, so writable-entry behavior is testable on every platform.
+    struct WritableEntries(Materializer);
+
+    impl TreeCopier for WritableEntries {
+        fn copy_tree(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            self.0.copy_tree(src, dst)
+        }
+
+        fn supports_writable_entries(&self, _dir: &Path) -> bool {
+            true
+        }
+    }
+
+    /// Ingests a sample package as a writable Store Entry on every platform.
+    fn ingest_writable_sample_entry(store_root: &Path, name: &str, seed: u8) -> StoreEntry {
+        let store = Store::with_copier(store_root, WritableEntries(Materializer::new()));
+        let entry = ingest_sample_entry_into(store, name, seed).1;
+        assert_eq!(entry.kind(), EntryKind::Writable);
+        entry
+    }
+
+    fn ingest_sample_entry_into(store: Store, name: &str, seed: u8) -> (Store, StoreEntry) {
+        let src_holder = ForceCleanDir::new_in(store.root().parent().unwrap());
         let src_dir = src_holder.path().join("pkg");
         create_sample_package(&src_dir, name);
-        let store = open_store(store_root);
         let integrity = sample_integrity(seed);
         let entry = store.ingest_dir(&integrity, &src_dir).unwrap();
         (store, entry)
@@ -1689,7 +1888,8 @@ mod tests {
             }
         }
 
-        let (_store, entry) = ingest_sample_entry(&store_root, "matrix-pkg", 0x11);
+        // A read-only Store Entry, as every build before writable entries published.
+        let entry = ingest_read_only_sample_entry(&store_root, "matrix-pkg", 0x11);
 
         // 1. Shared Materialization (cold cache on a fresh Materializer). The umask is passed in
         // rather than set on the process, so parallel tests never see it. It withholds no group or
@@ -1869,7 +2069,17 @@ mod tests {
                 "Ingestion must never hardlink Store Entry to mutable source"
             );
             assert_ne!(mode_bits(&ingest_src.join("package.json")) & 0o200, 0);
-            assert_eq!(mode_bits(&ingested.path().join("package.json")) & 0o222, 0);
+            // Writable entries only where `clonefile` works, so they are never hardlinked.
+            let writable = ingested.kind() == EntryKind::Writable;
+            assert_eq!(writable, cfg!(target_os = "macos") && caps.clone_supported);
+            let (root, pkg, cli) = if writable {
+                (0o755, 0o644, 0o755)
+            } else {
+                (0o555, 0o444, 0o555)
+            };
+            assert_eq!(mode_bits(ingested.path()), root);
+            assert_eq!(mode_bits(&ingested.path().join("package.json")), pkg);
+            assert_eq!(mode_bits(&ingested.path().join("bin/cli.js")), cli);
         }
         fs::write(ingest_src.join("package.json"), "modified-after-ingest").unwrap();
         assert_eq!(
@@ -2158,11 +2368,373 @@ mod tests {
             Materializer::with_umask(Umask::new(0o077)),
         );
         let entry = store.ingest_dir(&sample_integrity(0x52), &src).unwrap();
-        assert_eq!(mode_bits(entry.path()), 0o555);
-        assert_eq!(mode_bits(&entry.path().join("lib")), 0o555);
-        assert_eq!(mode_bits(&entry.path().join("package.json")), 0o444);
-        assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), 0o555);
-        assert_eq!(mode_bits(&entry.path().join("bin/owner.sh")), 0o544);
+        // (root and dirs, file, executable, owner-only executable)
+        let (dir, file, exe, owner_exe) = if entry.kind() == EntryKind::Writable {
+            (0o755, 0o644, 0o755, 0o744)
+        } else {
+            (0o555, 0o444, 0o555, 0o544)
+        };
+        assert_eq!(mode_bits(entry.path()), dir);
+        assert_eq!(mode_bits(&entry.path().join("lib")), dir);
+        assert_eq!(mode_bits(&entry.path().join("package.json")), file);
+        assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), exe);
+        assert_eq!(mode_bits(&entry.path().join("bin/owner.sh")), owner_exe);
+    }
+
+    /// npm's modes under `umask` for the sample package: (root, dirs, file, executable,
+    /// owner-only executable).
+    #[cfg(unix)]
+    fn sample_npm_modes(root: Umask, contents: Umask) -> [u32; 5] {
+        [
+            root.dir_mode(),
+            contents.dir_mode(),
+            contents.file_mode(0),
+            contents.file_mode(0o111),
+            contents.file_mode(0o100),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn sample_modes(dir: &Path) -> [u32; 5] {
+        [
+            mode_bits(dir),
+            mode_bits(&dir.join("lib/nested")),
+            mode_bits(&dir.join("package.json")),
+            mode_bits(&dir.join("bin/cli.js")),
+            mode_bits(&dir.join("bin/owner.sh")),
+        ]
+    }
+
+    /// A writable Store Entry has npm's modes under umask `0o022`, keeps each class's execute
+    /// bits, and stays put through lookup.
+    #[cfg(unix)]
+    #[test]
+    fn writable_entry_ingestion_records_npm_modes_under_umask_022() {
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let entry = ingest_writable_sample_entry(&store_root, "writable-pkg", 0x61);
+        assert_eq!(
+            sample_modes(entry.path()),
+            sample_npm_modes(Umask::new(0o022), Umask::new(0o022))
+        );
+        assert_eq!(
+            sample_modes(entry.path()),
+            [0o755, 0o755, 0o644, 0o755, 0o744]
+        );
+        let looked_up = Store::new(&store_root).lookup(entry.integrity()).unwrap();
+        assert_eq!(mode_bits(looked_up.path()), 0o755);
+    }
+
+    /// Materializing a writable Store Entry gives npm's modes under every mask: a `clonefile`
+    /// under umask `0o022` skips the walk, and every other mask still walks the clone.
+    #[cfg(unix)]
+    #[test]
+    fn writable_entry_materializes_npm_modes_under_every_mask() {
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let entry = ingest_writable_sample_entry(&store_root, "writable-pkg", 0x62);
+        let parent = temp.path().join("node_modules");
+        fs::create_dir_all(&parent).unwrap();
+
+        // (process umask, npm `umask` config)
+        let cases = [
+            (0o022, 0o000),
+            (0o022, 0o002),
+            (0o027, 0o000),
+            (0o002, 0o000),
+            (0o022, 0o007),
+            (0o022, 0o200),
+            (0o077, 0o000),
+        ];
+        for (n, (process, npm)) in cases.into_iter().enumerate() {
+            let (process, npm) = (Umask::new(process), Umask::new(npm));
+            for mode in [Mode::Shared, Mode::Mutable] {
+                let dst = parent.join(format!("pkg-{n}-{mode:?}"));
+                Materializer::with_umask(process)
+                    .materialize_entry(&entry, &dst, mode, npm)
+                    .unwrap();
+                assert_eq!(
+                    sample_modes(&dst),
+                    sample_npm_modes(process, process.union(npm)),
+                    "process umask {:#o}, npm umask {:#o}, {mode:?}",
+                    process.bits(),
+                    npm.bits()
+                );
+                assert_eq!(
+                    fs::read_link(dst.join("bin/link-index.js")).unwrap(),
+                    PathBuf::from("../lib/index.js")
+                );
+                assert_trees_equal(entry.path(), &dst);
+                // The clone is independent of the store, so `rm -rf node_modules` works.
+                fs::remove_dir_all(&dst).unwrap();
+            }
+        }
+        assert_eq!(
+            sample_modes(entry.path()),
+            [0o755, 0o755, 0o644, 0o755, 0o744],
+            "Materialization must not change the Store Entry"
+        );
+    }
+
+    /// Only a writable Store Entry with its published root, cloned under exactly umask `0o022`
+    /// on both masks, skips the walk. Raw-path `Materializer::materialize` and read-only Store
+    /// Entries always walk.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clone_skips_the_walk_only_for_writable_entries_under_umask_022() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let writable = ingest_writable_sample_entry(&store_root, "writable", 0x63);
+        let read_only = ingest_read_only_sample_entry(&store_root, "read-only", 0x64);
+        let masks = |root: u32, contents: u32| Masks {
+            root: Umask::new(root),
+            contents: Umask::new(contents),
+        };
+        let skips = |source: Source, path: &Path, m: Masks| {
+            source == Source::WritableEntry && clone_has_npm_modes(path, m)
+        };
+
+        assert!(skips(
+            Source::WritableEntry,
+            writable.path(),
+            masks(0o022, 0o022)
+        ));
+        for (root, contents) in [
+            (0o022, 0o027),
+            (0o027, 0o027),
+            (0o002, 0o002),
+            (0o022, 0o222),
+        ] {
+            assert!(!skips(
+                Source::WritableEntry,
+                writable.path(),
+                masks(root, contents)
+            ));
+        }
+        assert!(!skips(
+            Source::ReadOnlyEntry,
+            read_only.path(),
+            masks(0o022, 0o022)
+        ));
+        assert!(!skips(Source::Tree, writable.path(), masks(0o022, 0o022)));
+
+        // Even if a read-only entry's root was left `0o755`, its provenance is `ReadOnlyEntry`,
+        // so it still walks.
+        fs::set_permissions(read_only.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!skips(
+            Source::ReadOnlyEntry,
+            read_only.path(),
+            masks(0o022, 0o022)
+        ));
+        // A writable entry whose root lost its `0o755` mode (for example a cache restored without
+        // modes) still walks.
+        fs::set_permissions(writable.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!skips(
+            Source::WritableEntry,
+            writable.path(),
+            masks(0o022, 0o022)
+        ));
+        fs::set_permissions(writable.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(read_only.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        // A cache restore can keep directories at `0o755` while resetting regular files to
+        // `0o444`. `materialize_entry` must detect that via `package.json` and walk the clone so
+        // both `package.json` and regular data files receive npm's `0o644` mode.
+        fs::set_permissions(
+            writable.path().join("package.json"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            writable.path().join("lib/nested/data.bin"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        assert!(!skips(
+            Source::WritableEntry,
+            writable.path(),
+            masks(0o022, 0o022)
+        ));
+        let restored_dst = temp.path().join("restored-out");
+        Materializer::with_umask(Umask::new(0o022))
+            .materialize_entry(&writable, &restored_dst, Mode::Shared, Umask::new(0))
+            .unwrap();
+        assert_eq!(mode_bits(&restored_dst), 0o755);
+        assert_eq!(mode_bits(&restored_dst.join("package.json")), 0o644);
+        assert_eq!(mode_bits(&restored_dst.join("lib/nested/data.bin")), 0o644);
+        fs::set_permissions(
+            writable.path().join("package.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(
+            writable.path().join("lib/nested/data.bin"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+
+    /// Raw-path `Materializer::materialize` must never skip the validation and normalization walk,
+    /// even when given an ordinary package tree with a `0o755` root and writable `package.json`.
+    #[cfg(unix)]
+    #[test]
+    fn raw_path_materialize_always_normalizes_modes_and_validates_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = ForceCleanDir::new();
+        let src = temp.path().join("raw-pkg");
+        fs::create_dir_all(src.join("lib")).unwrap();
+        fs::write(
+            src.join("package.json"),
+            r#"{"name":"raw","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("lib/data.txt"), "hello").unwrap();
+        fs::write(src.join("lib/world-writable.txt"), "needs-norm").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(src.join("package.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(src.join("lib/data.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(
+            src.join("lib/world-writable.txt"),
+            fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+
+        let mat = Materializer::with_umask(Umask::new(0o022));
+        let dst = temp.path().join("out");
+        mat.materialize(&src, &dst, Mode::Mutable).unwrap();
+        assert_eq!(mode_bits(&dst), 0o755);
+        assert_eq!(mode_bits(&dst.join("package.json")), 0o644);
+        assert_eq!(mode_bits(&dst.join("lib/data.txt")), 0o644);
+        assert_eq!(mode_bits(&dst.join("lib/world-writable.txt")), 0o644);
+
+        // An escaping symlink in a raw directory with a `0o755` root and writable `package.json`
+        // must still be rejected.
+        let evil = temp.path().join("evil-pkg");
+        fs::create_dir_all(&evil).unwrap();
+        fs::write(
+            evil.join("package.json"),
+            r#"{"name":"evil","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(evil.join("package.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("../../outside", evil.join("escape")).unwrap();
+
+        let evil_dst = temp.path().join("evil-out");
+        let err = mat
+            .materialize(&evil, &evil_dst, Mode::Mutable)
+            .unwrap_err();
+        assert!(matches!(err, FsError::UnsafeSymlink { .. }), "{err:?}");
+        assert!(!evil_dst.exists());
+    }
+
+    /// `supports_writable_entries` probes directory cloning in a staging-named scratch directory,
+    /// cleans it up, and refuses to follow a symlinked entries directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn supports_writable_entries_probes_directory_tree_and_refuses_symlinks() {
+        let temp = ForceCleanDir::new();
+        let writable_dir = temp.path().join("v2/writable-entries");
+        let mat = Materializer::new();
+        let caps = mat.probe(temp.path(), temp.path()).unwrap();
+        assert_eq!(
+            mat.supports_writable_entries(&writable_dir),
+            caps.clone_supported
+        );
+        if caps.clone_supported {
+            assert!(writable_dir.is_dir());
+            assert_eq!(fs::read_dir(&writable_dir).unwrap().count(), 0);
+        } else {
+            assert!(!writable_dir.exists());
+        }
+
+        let real_target = temp.path().join("elsewhere");
+        fs::create_dir(&real_target).unwrap();
+        let symlink_dir = temp.path().join("symlink-writable-entries");
+        std::os::unix::fs::symlink(&real_target, &symlink_dir).unwrap();
+        assert!(!mat.supports_writable_entries(&symlink_dir));
+    }
+
+    /// The hardlink fallback copies every file of a writable Store Entry (even if its root was
+    /// set to `0o555`), so nothing in `node_modules` shares its inodes, and still hardlinks a
+    /// read-only one.
+    #[cfg(unix)]
+    #[test]
+    fn walk_never_hardlinks_a_writable_entry() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let temp = ForceCleanDir::new();
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let writable = ingest_writable_sample_entry(&store_root, "writable", 0x65);
+        let read_only = ingest_read_only_sample_entry(&store_root, "read-only", 0x66);
+        let parent = temp.path().join("node_modules");
+        fs::create_dir_all(&parent).unwrap();
+
+        let umask = Umask::new(0o022);
+        let masks = Masks {
+            root: umask,
+            contents: umask,
+        };
+        let mat = Materializer::with_umask(umask);
+        let dev = sys::device_id(&fs::metadata(&store_root).unwrap());
+        let pair = DevicePair {
+            src_dev: dev,
+            dst_dev: dev,
+        };
+        for root_mode in [0o755, 0o555] {
+            fs::set_permissions(writable.path(), fs::Permissions::from_mode(root_mode)).unwrap();
+            for strategy in [WalkStrategy::TryHardlink, WalkStrategy::Hardlink] {
+                let dst = parent.join(format!("writable-{root_mode:o}-{strategy:?}"));
+                let backend = mat
+                    .materialize_by_walk(
+                        writable.path(),
+                        &dst,
+                        Mode::Shared,
+                        pair,
+                        strategy,
+                        masks,
+                        Source::WritableEntry,
+                    )
+                    .unwrap();
+                assert_eq!(backend, Backend::Copy, "{root_mode:o} {strategy:?}");
+                for file in ["package.json", "lib/nested/data.bin", "bin/cli.js"] {
+                    assert_eq!(fs::metadata(dst.join(file)).unwrap().nlink(), 1, "{file}");
+                    assert_eq!(
+                        fs::metadata(writable.path().join(file)).unwrap().nlink(),
+                        1,
+                        "{file}"
+                    );
+                }
+                assert_eq!(
+                    sample_modes(&dst),
+                    sample_npm_modes(umask, umask),
+                    "{root_mode:o} {strategy:?}"
+                );
+            }
+        }
+        fs::set_permissions(writable.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dst = parent.join("read-only");
+        let backend = mat
+            .materialize_by_walk(
+                read_only.path(),
+                &dst,
+                Mode::Shared,
+                pair,
+                WalkStrategy::TryHardlink,
+                masks,
+                Source::ReadOnlyEntry,
+            )
+            .unwrap();
+        assert_eq!(backend, Backend::Hardlink);
+        assert_eq!(fs::metadata(dst.join("package.json")).unwrap().nlink(), 2);
     }
 
     #[test]
