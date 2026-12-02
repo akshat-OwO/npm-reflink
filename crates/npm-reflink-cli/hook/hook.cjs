@@ -1707,9 +1707,11 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
   const hitDirs = new Set();
   const ran = new Map();
   let saved = null;
-  // npm's bin-link pass makes each bin target executable before `install` runs, so a script that
-  // later changed a bin's mode left a built entry with that mode. On a hit the pass runs after the
-  // restore, so put back the modes the hit restored.
+  // npm's bin-link pass makes each bin target executable between the `preinstall` and `install`
+  // phases, so a script that later changed a bin's mode left a built entry with that mode. On a
+  // hit the pass runs after the restore, so put back the modes the hit restored once it has run:
+  // before the first `install` or `postinstall` script, which a dependent's script may read them
+  // in, or at `save()` when there is none.
   const hitBinModes = new Map();
   const binModes = (entry) => {
     const modes = [];
@@ -1744,6 +1746,7 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
   return {
     hitDirs,
     linkDirs,
+    binsLinked: restoreBinModes,
     // A restore moves its package's whole nested `node_modules`, which holds every candidate
     // nested below it. Each restore therefore starts after its ancestors' have finished, and
     // restores in disjoint trees run in parallel.
@@ -2016,6 +2019,10 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         const dir =
           build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
         const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
+        if (dir && (options.event === 'install' || options.event === 'postinstall')) {
+          // `rebuild.js` has linked the bins of the dependencies it builds.
+          build.binsLinked();
+        }
         if (buildEvent && build.hitDirs.has(dir)) {
           // Served from a built Store Entry: what this script built is already there.
           build.ran(dir, options.event);

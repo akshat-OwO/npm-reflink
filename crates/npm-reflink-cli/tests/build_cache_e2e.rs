@@ -2118,45 +2118,68 @@ fs.writeFileSync('out/seen.txt', fs.existsSync(path.join(dep, 'out/built.txt')) 
     );
 }
 
-/// A bin whose mode a script changed after npm's bin-link pass keeps that mode on a hit, where
-/// the pass runs after the restore.
+/// A bin whose mode an `install` script changed after npm's bin-link pass keeps that mode on a
+/// hit, where the pass runs after the restore: at the end, and for a dependent's `postinstall`,
+/// which reads it.
 #[test]
 fn a_bin_mode_set_by_a_script_survives_a_hit() {
     let test = "a_bin_mode_set_by_a_script_survives_a_hit";
     if !assert_npm_available() {
         return;
     }
-    let chmod = pkg(
+    let tool = pkg(
         "fixture-chmod-bin",
         "1.0.0",
         json!({
             "bin": { "chmod-bin": "bin/chmod-bin.js" },
-            "scripts": { "postinstall": "node build.js" },
+            "scripts": { "install": "node build.js" },
         }),
         &[
             ("bin/chmod-bin.js", b"#!/usr/bin/env node\n", 0o755),
             (
                 "build.js",
-                format!("{LOG_JS}require('node:fs').chmodSync('bin/chmod-bin.js', 0o644);\n")
-                    .as_bytes(),
+                format!(
+                    "{LOG_JS}require('node:fs').chmodSync('bin/chmod-bin.js', 0o666 & ~process.umask());\n"
+                )
+                .as_bytes(),
                 0o644,
             ),
         ],
         json!({ "hasInstallScript": true, "bin": { "chmod-bin": "bin/chmod-bin.js" } }),
     );
-    let env = Env::new(&[&chmod]);
+    let watcher = pkg(
+        "fixture-bin-watcher",
+        "1.0.0",
+        json!({
+            "dependencies": { "fixture-chmod-bin": "^1.0.0" },
+            "scripts": { "postinstall": "node build.js" },
+        }),
+        &[(
+            "build.js",
+            format!(
+                "{LOG_JS}const fs = require('node:fs');\n\
+const mode = fs.statSync(require.resolve('fixture-chmod-bin/bin/chmod-bin.js')).mode & 0o777;\n\
+fs.writeFileSync('mode.txt', mode.toString(8) + '\\n');\n"
+            )
+            .as_bytes(),
+            0o644,
+        )],
+        json!({ "hasInstallScript": true, "dependencies": { "fixture-chmod-bin": "^1.0.0" } }),
+    );
+    let env = Env::new(&[&tool, &watcher]);
+
+    // The tool alone: saved, then a hit with npm's final mode.
     let project = TempDir::new().unwrap();
     let dir = project.path();
-    env.write_project(dir, &[&chmod], &[&chmod], json!({}));
+    env.write_project(dir, &[&tool], &[&tool], json!({}));
     let out = env.vanilla(dir);
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
-
     let out = env.npm_path(dir);
     assert_ok(&out, "cold npm-path install");
     assert!(
         stderr(&out).contains("build save saved node_modules/fixture-chmod-bin"),
-        "{}",
+        "{test}:\n{}",
         stderr(&out)
     );
     env.parity(&vanilla, dir);
@@ -2168,6 +2191,26 @@ fn a_bin_mode_set_by_a_script_survives_a_hit() {
         stderr(&out)
     );
     env.parity(&vanilla, dir);
+
+    // A new dependent's `postinstall` sees the mode npm's own install gives it.
+    let with_watcher = |dir: &Path| {
+        env.write_project(dir, &[&tool, &watcher], &[&tool, &watcher], json!({}));
+    };
+    let vanilla_dir = TempDir::new().unwrap();
+    with_watcher(vanilla_dir.path());
+    let out = env.vanilla(vanilla_dir.path());
+    assert_ok(&out, "vanilla npm ci with a dependent");
+    let vanilla = snapshot_tree(&vanilla_dir.path().join("node_modules"));
+    let hooked = TempDir::new().unwrap();
+    with_watcher(hooked.path());
+    let out = env.npm_path(hooked.path());
+    assert_ok(&out, "npm-path install with a dependent");
+    assert!(
+        stderr(&out).contains("build hit node_modules/fixture-chmod-bin"),
+        "{test}:\n{}",
+        stderr(&out)
+    );
+    env.parity(&vanilla, hooked.path());
 }
 
 #[test]
