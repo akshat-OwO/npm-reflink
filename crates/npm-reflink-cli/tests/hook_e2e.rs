@@ -5993,8 +5993,22 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     let store_dir = TempDir::new().unwrap();
     let hook_path = write_isolated_hook(scratch.path());
     let npm_major = npm_major_version().unwrap_or(11);
+    let active_supports_semantic = detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+        if let Ok(edge_js) = fs::read_to_string(lib.join("edge.js")) {
+            if !edge_js.contains("doOverrideSetsConflict") {
+                return true;
+            }
+            return fs::read_to_string(lib.join("override-set.js"))
+                .is_ok_and(|s| s.contains("haveConflictingRules"))
+                && edge_js.contains("this.#to.overrides");
+        }
+        true
+    });
 
-    // Pre-warm the npm cache so Fast-Path can materialize without fetching.
+    // Pre-warm the npm cache with the four tarballs by integrity only (no packuments cached),
+    // so `--offline` exposes any npm release that marks the shared edge `INVALID` and tries to
+    // re-resolve `shared-pkg` from the registry (e.g. npm 11.6.2 failing with `ENOTCACHED`).
     for (int, tgz) in [
         (&pkg_a_int, &pkg_a_tgz),
         (&pkg_b_int, &pkg_b_tgz),
@@ -6069,7 +6083,9 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         (vanilla, hooked)
     };
 
-    // 1. Non-conflicting flat and nested overrides take the Fast-Path and match vanilla `npm ci`.
+    // 1. Non-conflicting flat and nested overrides tested with `--offline` and uncached
+    //    packuments: take the Fast-Path on npm 10, 11.6.4+, and 12+, and preserve the structural
+    //    fallback on early npm 11 (`11.0.0`–`11.6.3`) where vanilla `npm ci --offline` fails.
     for (label, overrides) in [
         (
             "flat unrelated overrides",
@@ -6092,14 +6108,15 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     ] {
         let (vanilla, hooked) = write_pair(overrides);
         let v_out = isolated_npm_cmd(vanilla.path(), scratch.path(), cache.path())
-            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .args([
+                "ci",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
             .output()
             .unwrap();
-        assert!(
-            v_out.status.success(),
-            "vanilla ci ({label}) failed: {}",
-            String::from_utf8_lossy(&v_out.stderr)
-        );
         let h_out = hooked_npm_cmd(
             hooked.path(),
             scratch.path(),
@@ -6108,23 +6125,51 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
             &hook_path,
             true,
         )
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
         .output()
         .unwrap();
         let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-        assert!(
+        assert_eq!(
             h_out.status.success(),
-            "hooked ci ({label}) failed: {h_stderr}"
+            v_out.status.success(),
+            "hooked vs vanilla offline exit mismatch ({label})\nvanilla: {}\nhooked: {h_stderr}",
+            String::from_utf8_lossy(&v_out.stderr)
         );
-        assert!(
-            h_stderr.contains("fast-path status=done"),
-            "expected Fast-Path done for {label}, got stderr: {h_stderr}"
-        );
-        assert_trees_match_npm(
-            &snapshot_tree(&vanilla.path().join("node_modules")),
-            &snapshot_tree(&hooked.path().join("node_modules")),
-            npm_major < 11,
-        );
+        if active_supports_semantic {
+            assert!(
+                v_out.status.success(),
+                "vanilla ci --offline ({label}) failed: {}",
+                String::from_utf8_lossy(&v_out.stderr)
+            );
+            assert!(
+                h_stderr.contains("fast-path status=done"),
+                "expected Fast-Path done for {label}, got stderr: {h_stderr}"
+            );
+            assert_trees_match_npm(
+                &snapshot_tree(&vanilla.path().join("node_modules")),
+                &snapshot_tree(&hooked.path().join("node_modules")),
+                npm_major < 11,
+            );
+        } else {
+            assert!(
+                !v_out.status.success(),
+                "expected early npm 11 vanilla ci --offline ({label}) to fail"
+            );
+            assert!(
+                h_stderr.contains("fast-path status=fallback"),
+                "expected Fast-Path fallback on early npm 11 for {label}, got stderr: {h_stderr}"
+            );
+            assert!(
+                h_stderr.contains("unrelated overrides"),
+                "expected structural fallback reason for {label}, got stderr: {h_stderr}"
+            );
+        }
     }
 
     // 2. Conflicting unrelated nested overrides fall back to npm and match vanilla `npm ci`.
@@ -6133,7 +6178,13 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         "pkg-b": { "other-pkg": "2.0.0" }
     }));
     let v_out = isolated_npm_cmd(vanilla_c.path(), scratch.path(), cache.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
         .output()
         .unwrap();
     let h_out = hooked_npm_cmd(
@@ -6144,13 +6195,24 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         &hook_path,
         true,
     )
-    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .args([
+        "ci",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
     .output()
     .unwrap();
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    let expected_reason = if active_supports_semantic {
+        "conflicting overrides"
+    } else {
+        "unrelated overrides"
+    };
     assert!(
-        h_stderr.contains("conflicting overrides"),
-        "expected conflicting overrides fallback in debug stderr, got: {h_stderr}"
+        h_stderr.contains(expected_reason),
+        "expected `{expected_reason}` fallback in debug stderr, got: {h_stderr}"
     );
     assert_eq!(
         h_out.status.success(),
@@ -6165,4 +6227,80 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
             npm_major < 11,
         );
     }
+
+    // 3. Explicit npm 11.6.2 runtime regression: flat overrides on `pkg-a` and `pkg-b` sharing
+    //    `shared-pkg -> leaf-pkg` must fall back structurally when `--npm-dir` is npm 11.6.2,
+    //    while npm 11.6.4 takes the Fast-Path on the same cached offline fixture.
+    let (_v_unused, fp_proj) =
+        write_pair(serde_json::json!({ "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }));
+    let make_fake_npm = |ver: &str, edge_js: &str, override_set_js: &str| {
+        let dir = TempDir::new().unwrap();
+        let npm_dir = dir.path().join("lib/node_modules/npm");
+        let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            npm_dir.join("package.json"),
+            serde_json::json!({ "name": "npm", "version": ver }).to_string(),
+        )
+        .unwrap();
+        fs::write(lib.join("edge.js"), edge_js).unwrap();
+        fs::write(lib.join("override-set.js"), override_set_js).unwrap();
+        (dir, npm_dir)
+    };
+    let (_npm1162_dir, npm1162_npm) = make_fake_npm(
+        "11.6.2",
+        "OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "static doOverrideSetsConflict (first, second) { return this.findSpecificOverrideSet(first, second) === undefined }",
+    );
+    let (_npm1164_dir, npm1164_npm) = make_fake_npm(
+        "11.6.4",
+        "this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "static haveConflictingRules (first, second) { return false }",
+    );
+    let run_fast_path_for_npm = |npm_dir: &Path| {
+        let out = Command::new(bin_path())
+            .args([
+                "fast-path",
+                "--cwd",
+                &fp_proj.path().to_string_lossy(),
+                "--node",
+                &scratch.path().join("bin/node").to_string_lossy(),
+                "--npm-dir",
+                &npm_dir.to_string_lossy(),
+                "--",
+                "ci",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .env("NPM_REFLINK_DIR", store_dir.path())
+            .env("npm_config_cache", cache.path())
+            .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+            .env(
+                "npm_config_globalconfig",
+                scratch.path().join("empty-global.npmrc"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fast-path command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    let res_1162 = run_fast_path_for_npm(&npm1162_npm);
+    assert_eq!(res_1162["status"], "fallback", "{res_1162}");
+    assert!(
+        res_1162["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrelated overrides"),
+        "expected structural fallback on npm 11.6.2, got {res_1162}"
+    );
+
+    let res_1164 = run_fast_path_for_npm(&npm1164_npm);
+    assert_eq!(res_1164["status"], "done", "{res_1164}");
 }

@@ -363,6 +363,23 @@ pub struct NpmRuntime {
 }
 
 impl NpmRuntime {
+    /// Parses `(major, minor, patch)` from npm's own `package.json`, or `None` when it cannot be
+    /// read.
+    pub(crate) fn npm_semver(&self) -> Option<(u32, u32, u32)> {
+        let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
+            return None;
+        }
+        let version = val.get("version").and_then(serde_json::Value::as_str)?;
+        let core = version.split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u32>().ok().filter(|&m| m > 0)?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch = parts.next()?.parse::<u32>().ok()?;
+        Some((major, minor, patch))
+    }
+
     /// Major version from npm's own `package.json`, or `None` when it cannot be read.
     pub fn npm_major(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
@@ -377,6 +394,33 @@ impl NpmRuntime {
             .parse::<u32>()
             .ok()
             .filter(|&m| m > 0)
+    }
+
+    /// Whether this npm accepts non-conflicting incomparable override contexts on shared packages
+    /// with dependencies.
+    ///
+    /// npm 10 has no `doOverrideSetsConflict` check in `Edge#error`; npm 11.0.0–11.6.2 reject
+    /// every incomparable pair structurally; npm 11.6.3 added `haveConflictingRules` without
+    /// guarding `this.#to.overrides` in `Edge#error` (fixed in 11.6.4); npm 11.6.4+ and 12+ check
+    /// semantic conflicts via `haveConflictingRules`. Inspects Arborist's installed files when
+    /// present, falling back to npm's `package.json` version, and returns `false` when unknown.
+    pub(crate) fn supports_semantic_override_conflicts(&self) -> bool {
+        let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        if let Ok(edge_js) = fs::read_to_string(arborist_lib.join("edge.js")) {
+            if !edge_js.contains("doOverrideSetsConflict") {
+                return true;
+            }
+            if let Ok(override_set_js) = fs::read_to_string(arborist_lib.join("override-set.js")) {
+                return override_set_js.contains("haveConflictingRules")
+                    && edge_js.contains("this.#to.overrides");
+            }
+            return false;
+        }
+        match self.npm_semver() {
+            Some((major, _, _)) if major <= 10 || major >= 12 => true,
+            Some((11, minor, patch)) => (minor, patch) >= (6, 4),
+            _ => false,
+        }
     }
 
     /// Whether this npm may read manifest extensions (root `packageExtensions` and
@@ -431,6 +475,9 @@ pub struct NpmConfig {
     env: ConfigLayer,
     /// Major version of the npm whose config definitions apply, when known.
     npm_major: Option<u32>,
+    /// Whether the active npm accepts non-conflicting incomparable override contexts (npm 10,
+    /// npm 11.6.4+, and npm 12+; false on npm 11.0.0–11.6.3 and unknown runtimes loaded from disk).
+    semantic_override_conflicts: bool,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -455,6 +502,7 @@ impl NpmConfig {
             project: ConfigLayer::default(),
             env: ConfigLayer::default(),
             npm_major: None,
+            semantic_override_conflicts: true,
         }
     }
 
@@ -507,6 +555,7 @@ impl NpmConfig {
             project,
             env: env_layer,
             npm_major: None,
+            semantic_override_conflicts: true,
         }
     }
 
@@ -588,6 +637,7 @@ impl NpmConfig {
             project,
             env: env_layer,
             npm_major: runtime.npm_major(),
+            semantic_override_conflicts: runtime.supports_semantic_override_conflicts(),
         }
     }
 
@@ -2201,6 +2251,7 @@ fn evaluate_inner<S: ReasonSink>(
             &manifests.root,
             &workspace_paths,
             effective.legacy_peer_deps,
+            config.semantic_override_conflicts,
         ),
         || (),
     )?;

@@ -13,13 +13,16 @@
 //! through workspace links, and `name@range` rules that stop matching once applied). Whatever
 //! falls outside the verified subset is ineligible.
 //!
-//! `override-set.js` in npm 11 and 12 resolves incomparable override sets on a shared package via
-//! `findSpecificOverrideSet` / `haveConflictingRules` / `findCommonAncestor` and checks
-//! `doOverrideSetsConflict` in `Edge#error` when the target has outgoing edges. npm 10 does not
-//! run `doOverrideSetsConflict` and assigns the last incoming edge's override set (`addEdgeIn`),
-//! and its `getEdgeRule` matches `edge.spec` (already overridden) where later versions match
-//! `edge.rawSpec`. All three try same-name rules in `package.json` key order and treat a `*` key
-//! as a rule for a package named `*`.
+//! `override-set.js` in npm 11.6.4+ and 12 resolves incomparable override sets on a shared
+//! package via `haveConflictingRules` (and `findCommonAncestor` in 11.12+) and checks
+//! `doOverrideSetsConflict` in `Edge#error` when the target has outgoing edges. Earlier npm 11
+//! releases (`11.0.0`–`11.6.2`) treat every incomparable pair as a structural conflict in
+//! `doOverrideSetsConflict` (and `11.6.3` lacks a `#to.overrides` guard in `Edge#error`), so
+//! `semantic_conflicts = false` preserves the structural fallback for them. npm 10 does not run
+//! `doOverrideSetsConflict` and assigns the last incoming edge's override set (`addEdgeIn`), and
+//! its `getEdgeRule` matches `edge.spec` (already overridden) where later versions match
+//! `edge.rawSpec`. All versions try same-name rules in `package.json` key order and treat a `*`
+//! key as a rule for a package named `*`.
 
 use std::{
     borrow::Cow,
@@ -108,11 +111,17 @@ struct OverrideTree {
 
 /// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
 /// locked package with the overrides applied.
+///
+/// When `semantic_conflicts` is `true` (npm 10, npm 11.6.4+, and npm 12+), incomparable override
+/// contexts reaching a package with dependencies are accepted if their rulesets have no
+/// conflicting rules; when `false` (npm 11.0.0–11.6.3 or unknown runtime), any incomparable pair
+/// falls back to npm.
 pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root: &Manifest<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
+    semantic_conflicts: bool,
 ) -> Result<(), IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
         return Ok(());
@@ -142,13 +151,21 @@ pub(crate) fn verify_root_overrides<'a>(
 
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
     check_root_edges(&tree, root_lock, legacy_peer_deps)?;
-    let (contexts, edges) = propagate_contexts(&tree, packages, workspace_paths, legacy_peer_deps)?;
+    let (contexts, edges, multi_member_groups) = propagate_contexts(
+        &tree,
+        packages,
+        workspace_paths,
+        legacy_peer_deps,
+        semantic_conflicts,
+    )?;
     check_context_chains(
         &tree,
         packages,
         workspace_paths,
         &contexts,
+        &multi_member_groups,
         legacy_peer_deps,
+        semantic_conflicts,
     )?;
     check_overridden_edges(&tree, packages, &edges)
 }
@@ -193,27 +210,42 @@ fn has_deps(
     })
 }
 
+/// First pair of distinct same-name sibling rules that actually reached a target via incoming
+/// edges (used to preserve structural conflict fallback on npm 11.0.0–11.6.3 even though a
+/// same-name group expands as a unit into `contexts`).
+type MultiMemberGroups<'a> = BTreeMap<&'a str, (SetId, SetId)>;
+
+/// Result of propagating candidate override contexts through the locked dependency graph.
+type PropagatedContexts<'a> = (
+    BTreeMap<&'a str, BTreeSet<Context>>,
+    EdgeContexts<'a>,
+    MultiMemberGroups<'a>,
+);
+
 /// Propagates candidate override contexts along locked edges until nothing changes.
 ///
 /// An edge takes `getEdgeRule` of its source's context (`override-set.js#L86-L131`) and hands
 /// it to its target (`node.js#L1455-L1477`, `updateOverridesEdgeInAdded`), through workspace
 /// links too (`build-ideal-tree.js#L1630-L1633`). When two incomparable override sets reach a
-/// package with dependencies, npm 11 and 12 settle it on their nearest common ancestor
-/// (`findSpecificOverrideSet` / `findCommonAncestor`) while npm 10 keeps whichever incoming edge
-/// arrived last; we keep both the incoming contexts and their common ancestor so every outgoing
-/// overridden edge is verified under all of them. npm 10 also does not forward contexts through
-/// links, so workspaces get the empty context as well.
+/// package with dependencies under `semantic_conflicts`, npm 11.12+ and 12 settle it on their
+/// nearest common ancestor (`findSpecificOverrideSet` / `findCommonAncestor`) while npm 10 and
+/// npm 11.6.4–11.11 keep an incoming edge's set; we keep both the incoming contexts and their
+/// common ancestor so every outgoing overridden edge is verified under all of them. npm 10 also
+/// does not forward contexts through links, so workspaces get the empty context as well.
 fn propagate_contexts<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-) -> Result<(BTreeMap<&'a str, BTreeSet<Context>>, EdgeContexts<'a>), IneligibleReason> {
+    semantic_conflicts: bool,
+) -> Result<PropagatedContexts<'a>, IneligibleReason> {
     let mut contexts: BTreeMap<&'a str, BTreeSet<Context>> = BTreeMap::new();
     let mut lca_sets: BTreeMap<&'a str, Vec<SetId>> = BTreeMap::new();
     let mut edges: EdgeContexts<'a> = BTreeMap::new();
     let mut queue: VecDeque<(&'a str, Context)> = VecDeque::new();
     let mut expanded: BTreeSet<(&'a str, usize)> = BTreeSet::new();
+    let mut group_first_member: BTreeMap<(&'a str, usize), SetId> = BTreeMap::new();
+    let mut multi_member_groups: MultiMemberGroups<'a> = BTreeMap::new();
 
     let insert_context = |target: &'a str,
                           ctx: Context,
@@ -228,11 +260,14 @@ fn propagate_contexts<'a>(
         let Some(id) = ctx else {
             return;
         };
+        // In structural mode (`!semantic_conflicts`), any incomparable pair on a package with
+        // outgoing edges is rejected by `check_context_chains`, so LCAs are never needed.
         // Packages without outgoing edges neither propagate contexts nor trigger
         // `doOverrideSetsConflict`. Members of a same-name group are childless and expanded
         // alongside their parent, which produces the exact same common ancestors with every
         // other set.
-        if tree.group_of[id].is_some()
+        if !semantic_conflicts
+            || tree.group_of[id].is_some()
             || !has_deps(packages, target, workspace_paths, legacy_peer_deps)
         {
             return;
@@ -288,6 +323,14 @@ fn propagate_contexts<'a>(
             let Some(target) = resolve_dep_location(packages, loc, name) else {
                 continue;
             };
+            if let Some(id) = edge_ctx
+                && let Some(group) = tree.group_of[id]
+            {
+                let first = *group_first_member.entry((target, group)).or_insert(id);
+                if first != id {
+                    multi_member_groups.entry(target).or_insert((first, id));
+                }
+            }
             // A group always enters a package whole, so each of its members reaching the same
             // target would add the same contexts again: expand it once per target.
             let target_contexts: Vec<Context> = match edge_ctx.and_then(|id| tree.group_of[id]) {
@@ -300,24 +343,34 @@ fn propagate_contexts<'a>(
             }
         }
     }
-    Ok((contexts, edges))
+    Ok((contexts, edges, multi_member_groups))
 }
 
 /// Mirrors `Edge#error` (`edge.js#L278-L289`) and `OverrideSet.doOverrideSetsConflict`
 /// (`override-set.js#L223-L301`): when a package with outgoing edges is reached through
-/// incomparable override sets whose rulesets define conflicting version requirements for the same
-/// key, npm 11 and 12 mark the edge `INVALID` and re-resolve it. Non-conflicting incomparable
-/// sets settle on their common ancestor (already added to `contexts` by [`propagate_contexts`]).
+/// incomparable override sets, npm 11.0.0–11.6.2 (`!semantic_conflicts`) always mark the edge
+/// `INVALID`, while npm 11.6.4+ and 12 (`semantic_conflicts`) only reject when the two rulesets
+/// define conflicting version requirements for the same key and otherwise settle on their common
+/// ancestor (already added to `contexts` by [`propagate_contexts`]).
 fn check_context_chains(
     tree: &OverrideTree,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     workspace_paths: &BTreeSet<String>,
     contexts: &BTreeMap<&str, BTreeSet<Context>>,
+    multi_member_groups: &MultiMemberGroups<'_>,
     legacy_peer_deps: bool,
+    semantic_conflicts: bool,
 ) -> Result<(), IneligibleReason> {
     for (&loc, candidates) in contexts {
         if !has_deps(packages, loc, workspace_paths, legacy_peer_deps) {
             continue;
+        }
+        if !semantic_conflicts && let Some(&(a, b)) = multi_member_groups.get(loc) {
+            return Err(unsupported(format!(
+                "`{loc}` is reached through unrelated overrides `{}` and `{}`",
+                tree.describe(a),
+                tree.describe(b)
+            )));
         }
         // Members of one same-name group have no nested overrides and share a parent, so they
         // have the same ruleset entries and relate to every set outside the group the same way:
@@ -331,15 +384,21 @@ fn check_context_chains(
             .collect();
         for (i, &a) in sets.iter().enumerate() {
             for &b in &sets[i + 1..] {
-                if !tree.is_ancestor(a, b)
-                    && !tree.is_ancestor(b, a)
-                    && tree.have_conflicting_rules(a, b)
-                {
-                    return Err(unsupported(format!(
-                        "`{loc}` is reached through conflicting overrides `{}` and `{}`",
-                        tree.describe(a),
-                        tree.describe(b)
-                    )));
+                if !tree.is_ancestor(a, b) && !tree.is_ancestor(b, a) {
+                    if !semantic_conflicts {
+                        return Err(unsupported(format!(
+                            "`{loc}` is reached through unrelated overrides `{}` and `{}`",
+                            tree.describe(a),
+                            tree.describe(b)
+                        )));
+                    }
+                    if tree.have_conflicting_rules(a, b) {
+                        return Err(unsupported(format!(
+                            "`{loc}` is reached through conflicting overrides `{}` and `{}`",
+                            tree.describe(a),
+                            tree.describe(b)
+                        )));
+                    }
                 }
             }
         }
@@ -1019,11 +1078,11 @@ mod tests {
         verify_raw(packages, &overrides.to_string(), workspaces)
     }
 
-    /// Like [`verify_with`], with `overrides` as JSON text so its key order is kept.
-    fn verify_raw(
+    fn verify_raw_with_mode(
         packages: &Value,
         overrides: &str,
         workspaces: &[&str],
+        semantic_conflicts: bool,
     ) -> Result<(), IneligibleReason> {
         let lock = json!({ "lockfileVersion": 3, "packages": packages }).to_string();
         let lock = Lockfile::parse(&lock).unwrap();
@@ -1039,7 +1098,22 @@ mod tests {
         );
         let manifest: Manifest<'_> = serde_json::from_str(&manifest_json).unwrap();
         let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
-        verify_root_overrides(packages, &manifest, &workspace_paths, false)
+        verify_root_overrides(
+            packages,
+            &manifest,
+            &workspace_paths,
+            false,
+            semantic_conflicts,
+        )
+    }
+
+    /// Like [`verify_with`], with `overrides` as JSON text so its key order is kept.
+    fn verify_raw(
+        packages: &Value,
+        overrides: &str,
+        workspaces: &[&str],
+    ) -> Result<(), IneligibleReason> {
+        verify_raw_with_mode(packages, overrides, workspaces, true)
     }
 
     fn verify(overrides: Value) -> Result<(), IneligibleReason> {
@@ -1221,6 +1295,30 @@ mod tests {
                 json!({ "a": { "x": "1.0.0" }, "b": { "x": "2.0.0" } }),
                 &[]
             ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn structural_mode_preserves_fallback_for_incomparable_overrides() {
+        // Early npm 11 (`11.0.0`–`11.6.2`) rejects every incomparable pair on a package with deps,
+        // including flat non-conflicting overrides and distinct same-name sibling rules.
+        assert_unsupported(
+            verify_raw_with_mode(&hoisted_tree(), r#"{ "a": "^1", "b": "^1" }"#, &[], false),
+            "unrelated overrides `a` and `b`",
+        );
+        assert_unsupported(
+            verify_raw_with_mode(
+                &two_glob_majors(),
+                r#"{ "glob@10": "10.4.5", "glob@11": "11.0.3" }"#,
+                &[],
+                false,
+            ),
+            "unrelated overrides `glob@10` and `glob@11`",
+        );
+        // Nesting contexts still pass in structural mode.
+        assert_eq!(
+            verify_raw_with_mode(&hoisted_tree(), r#"{ "a": { "c": "1.5.0" } }"#, &[], false),
             Ok(())
         );
     }
