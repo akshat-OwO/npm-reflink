@@ -102,7 +102,7 @@ Nothing is served or saved when:
 
 If any dependency script fails, the install fails as it does with npm and nothing is saved. When an optional dependency's script fails, npm removes that dependency, and it isn't saved either.
 
-The worker saves a folder only if a hit would recreate it exactly. A folder isn't saved when its scripts wrote into its nested `node_modules`, left a symlink that points outside the package or at nothing, or gave a file or directory a mode the Package Store wouldn't reproduce. In those cases npm runs the scripts again next time. For example, on macOS node-gyp writes `build/gyp-mac-tool` with mode `0755` whatever the umask, so with a umask other than `022` a native addon built on macOS isn't saved.
+The worker saves a folder only if a hit would recreate it exactly. A folder isn't saved when its scripts wrote into its nested `node_modules`, left a symlink that points outside the package or at nothing, or gave a file or directory a mode the Package Store wouldn't reproduce. It also isn't saved when a script changed the mode of one of the package's bin targets: npm makes each target executable between `preinstall` and `install`, so a dependent's script that runs before that change sees the executable mode, and a hit holds only the mode the last script left. In those cases npm runs the scripts again next time. For example, on macOS node-gyp writes `build/gyp-mac-tool` with mode `0755` whatever the umask, so with a umask other than `022` a native addon built on macOS isn't saved.
 
 The key holds everything this machine's npm passes to the scripts that can change their output:
 
@@ -154,7 +154,7 @@ When an install takes npm's normal path, for example with `install-strategy=nest
 npm's Arborist runs the install scripts in its `rebuild` step, after it has extracted every package. The hook wraps that step:
 
 1. Before any script runs, the hook finds the candidates among the packages Arborist added or changed. It applies the rules in [Built dependencies](#built-dependencies) to Arborist's tree instead of the lockfile, and builds each key from the same inputs. Then it restores each candidate that has a built Store Entry, as the Fast-Path does. A package nested inside another one's `node_modules` is restored after the outer one.
-2. Arborist links bins and runs scripts as usual. For a restored package, the hook answers each `preinstall`, `install`, and `postinstall` call to npm's `@npmcli/run-script` without running the script. Arborist still links the package's bins, which makes each bin target executable. A script may have changed that mode after npm linked the bin, so the hook puts back the mode each restored bin target had in its Store Entry before the first `install` or `postinstall` script runs, where a dependent's script could read it.
+2. Arborist links bins and runs scripts as usual. For a restored package, the hook answers each `preinstall`, `install`, and `postinstall` call to npm's `@npmcli/run-script` without running the script. Arborist still links the package's bins.
 3. After every dependency script has succeeded, and before the first workspace or link script runs, the worker saves each candidate whose scripts all ran and succeeded. It skips a package that npm removed as a failed optional dependency, and a package whose dependency graph includes one.
 
 Some differences from the Fast-Path:

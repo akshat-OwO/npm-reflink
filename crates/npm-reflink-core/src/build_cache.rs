@@ -148,6 +148,11 @@ pub struct BuildCandidate {
     /// after its scripts ran is not saved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_modules: Vec<String>,
+    /// The targets of the package's linked bins, relative to its folder, sorted. npm makes each
+    /// one executable between `preinstall` and `install`, so the hook saves no folder where a
+    /// script changed that mode: a hit holds only the final mode, not the one scripts saw before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<String>,
 }
 
 /// Everything a build key holds: the Fast-Path's [`BuildPackageKey`], and what the hook adds about
@@ -320,6 +325,13 @@ pub fn plan_build_candidates(
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),
+            bins: planned_bins
+                .iter()
+                .filter(|bin| bin.node_path == location)
+                .map(|bin| bin.target_rel_in_pkg.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
         });
     }
     candidates
@@ -1459,6 +1471,15 @@ mod tests {
         fs::create_dir_all(root.path().join("node_modules/p/bin")).unwrap();
         fs::write(root.path().join("node_modules/p/bin/cli.js"), "").unwrap();
         assert_eq!(candidates(root.path()), ["node_modules/p"]);
+        // The hook checks each target's mode before it saves the build.
+        let planned = plan_build_candidates(
+            &plan,
+            &packages,
+            &[script("node_modules/p")],
+            &bins,
+            root.path(),
+        );
+        assert_eq!(planned[0].bins, ["bin/cli.js"]);
     }
 
     #[cfg(unix)]

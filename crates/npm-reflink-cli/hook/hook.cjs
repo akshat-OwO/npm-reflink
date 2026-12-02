@@ -1148,9 +1148,10 @@ function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, w
       dir: path.resolve(where, c.location),
       key: { ...toolchain, ...c.key, config },
       nodeModules: Array.isArray(c.nodeModules) ? c.nodeModules : [],
+      bins: Array.isArray(c.bins) ? c.bins.map((t) => path.resolve(where, c.location, t)) : [],
     }));
   const hits = new Set();
-  const requests = buildCacheRequests(worker, umask);
+  const requests = buildCacheRequests(fs, worker, umask);
   return {
     hits,
     // A restore moves its package's whole nested `node_modules`, which holds every candidate
@@ -1194,9 +1195,13 @@ function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, w
 }
 
 // The `build-extract` and `build-ingest` requests both build cache paths send for an entry
-// `{ location, dir, key, nodeModules }`, with their debug lines and counts. `restore` resolves to
-// whether the built folder now replaces `entry.dir`; neither ever rejects.
-function buildCacheRequests(worker, umask) {
+// `{ location, dir, key, nodeModules, bins }`, with their debug lines and counts. `restore`
+// resolves to whether the built folder now replaces `entry.dir`; neither ever rejects.
+//
+// `save` skips an entry when a bin target (an absolute path in `bins`) no longer has the mode
+// npm's bin links give it. npm sets that mode between `preinstall` and `install`, so scripts that
+// run later see it, but a hit holds only the mode the last script left.
+function buildCacheRequests(fs, worker, umask) {
   const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
   const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
   return {
@@ -1218,6 +1223,20 @@ function buildCacheRequests(worker, umask) {
       return false;
     },
     async save(entry) {
+      // `bin-links` `fixBin`'s mode, under npm's process umask.
+      const execMode = 0o777 & ~process.umask();
+      const changed = (entry.bins || []).find((file) => {
+        try {
+          return (fs.statSync(file).mode & 0o777) !== execMode;
+        } catch {
+          return true;
+        }
+      });
+      if (changed) {
+        stats.skipped += 1;
+        debugLog(`build save skipped (a script changed bin target ${changed}) ${entry.location}`);
+        return;
+      }
       const res = await worker.request({
         op: 'build-ingest',
         key: entry.key,
@@ -1702,51 +1721,14 @@ function planExtractHookBuild(arb, nodes, ctx) {
 // candidate only when every script planned for it ran and succeeded (`ran`) and nothing in its
 // graph was trashed.
 function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, linkDirs }) {
-  const requests = buildCacheRequests(worker, umask);
+  const requests = buildCacheRequests(fs, worker, umask);
   const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
   const hitDirs = new Set();
   const ran = new Map();
   let saved = null;
-  // npm's bin-link pass makes each bin target executable between the `preinstall` and `install`
-  // phases, so a script that later changed a bin's mode left a built entry with that mode. On a
-  // hit the pass runs after the restore, so put back the modes the hit restored once it has run:
-  // before the first `install` or `postinstall` script, which a dependent's script may read them
-  // in, or at `save()` when there is none.
-  const hitBinModes = new Map();
-  const binModes = (entry) => {
-    const modes = [];
-    for (const file of entry.bins || []) {
-      try {
-        const st = fs.lstatSync(file);
-        if (st.isFile()) {
-          modes.push([file, st.mode & 0o7777]);
-        }
-      } catch {
-        // Gone: nothing to put back.
-      }
-    }
-    return modes;
-  };
-  const restoreBinModes = () => {
-    for (const [dir, modes] of hitBinModes) {
-      for (const [file, mode] of modes) {
-        try {
-          const st = fs.lstatSync(file);
-          if (st.isFile() && (st.mode & 0o7777) !== mode) {
-            fs.chmodSync(file, mode);
-            debugLog(`build hit ${dir}: put back mode ${mode.toString(8)} of ${file}`);
-          }
-        } catch (err) {
-          debugLog(`build hit ${dir}: cannot put back the mode of ${file} (${err && err.message})`);
-        }
-      }
-    }
-    hitBinModes.clear();
-  };
   return {
     hitDirs,
     linkDirs,
-    binsLinked: restoreBinModes,
     // A restore moves its package's whole nested `node_modules`, which holds every candidate
     // nested below it. Each restore therefore starts after its ancestors' have finished, and
     // restores in disjoint trees run in parallel.
@@ -1762,7 +1744,6 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
           .then((hit) => {
             if (hit) {
               hitDirs.add(entry.dir);
-              hitBinModes.set(entry.dir, binModes(entry));
             }
           });
         started.push([entry.dir, promise]);
@@ -1777,11 +1758,8 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
         ran.get(dir).add(event);
       }
     },
-    // Runs once dependency scripts are done: before the first workspace or link script, or after
-    // `rebuild`. npm has linked every dependency's bins by then.
     save() {
       if (!saved) {
-        restoreBinModes();
         saved = Promise.all(
           candidates
             .filter(
@@ -2019,10 +1997,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         const dir =
           build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
         const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
-        if (dir && (options.event === 'install' || options.event === 'postinstall')) {
-          // `rebuild.js` has linked the bins of the dependencies it builds.
-          build.binsLinked();
-        }
         if (buildEvent && build.hitDirs.has(dir)) {
           // Served from a built Store Entry: what this script built is already there.
           build.ran(dir, options.event);
