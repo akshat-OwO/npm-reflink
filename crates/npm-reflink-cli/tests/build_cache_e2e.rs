@@ -1682,7 +1682,12 @@ fn npm_path_follows_the_script_policy() {
             "{test}: only a package whose scripts npm runs is saved:\n{err}"
         );
     }
-    assert_eq!(env.log_lines()[ran.len()..], ran[..]);
+    // npm runs the scripts of one phase concurrently, so their order varies.
+    let mut cold = env.log_lines()[ran.len()..].to_vec();
+    let mut expected = ran.clone();
+    cold.sort();
+    expected.sort();
+    assert_eq!(cold, expected);
     env.parity(&vanilla, dir);
 
     let out = env.npm_path(dir);
