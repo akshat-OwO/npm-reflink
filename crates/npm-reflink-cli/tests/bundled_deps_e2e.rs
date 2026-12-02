@@ -708,10 +708,10 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         .output()
         .unwrap();
     assert_success("warm git bundler ci", &warm_out);
+    let warm_err = stderr(&warm_out);
     assert!(
-        stderr(&warm_out).contains("hook git ingest"),
-        "expected Extract Hook to record Git bundler:\n{}",
-        stderr(&warm_out)
+        warm_err.contains("hook git miss (not-recorded)") && warm_err.contains("\"recorded\":true"),
+        "expected Extract Hook to record Git bundler:\n{warm_err}"
     );
 
     // Second hooked install in a fresh directory takes the Fast-Path and matches vanilla `npm ci`.
