@@ -19,7 +19,7 @@
 //! confirm.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -541,6 +541,45 @@ impl GitMemo {
     /// Records `integrity` for `key` atomically.
     pub fn put(&self, key: &GitKey, integrity: &Integrity) -> io::Result<()> {
         write_record(&self.dir, key.render(), &integrity.to_sri())
+    }
+
+    /// Lists every SHA-512 recorded in the memo, deduplicated, without needing a [`GitKey`].
+    ///
+    /// Names the Store Entries that hold Git dependencies, so retained-tree isolation can confirm
+    /// that an installed Git dependency's file is a Store alias when no lockfile records its
+    /// integrity. Unreadable or malformed records are skipped.
+    pub fn recorded_integrities(&self) -> BTreeSet<Integrity> {
+        let mut out = BTreeSet::new();
+        let Ok(shards) = fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for shard in shards.flatten() {
+            if !shard.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Ok(records) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for record in records.flatten() {
+                if record
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| name.starts_with(STAGING_PREFIX))
+                    || !record.file_type().is_ok_and(|ft| ft.is_file())
+                {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(record.path()) else {
+                    continue;
+                };
+                if let Some((_, value)) = content.split_once('\n')
+                    && let Ok(integrity) = Integrity::parse(value.trim_end_matches('\n'))
+                {
+                    out.insert(integrity);
+                }
+            }
+        }
+        out
     }
 }
 

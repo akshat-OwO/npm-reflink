@@ -1108,6 +1108,129 @@ fn git_dependency_retained_from_ignore_scripts_is_isolated_for_root_postinstall(
     );
 }
 
+/// A script-free `git+file:` dependency has no integrity in either lockfile, so after its package
+/// directory loses the hardlink marker (for example, through a copy that strips xattrs), retained
+/// isolation must confirm its Store alias through the Git Memo. A bare `npm install` that hits
+/// `noop` then gives root `postinstall` a private writable file and leaves the Store Entry
+/// untouched.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_dependency_without_integrity_is_isolated_after_marker_loss() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use npm_reflink_core::fast_path::PackageMaterializer as _;
+
+    if skip() || !common::active_npm_has_lifecycle_api() {
+        return;
+    }
+    let f = Fixture::new();
+    let plain = bare_git_dependency(
+        &f.tmp.path().join("repos"),
+        "plain-git",
+        &[
+            (
+                "package.json",
+                "{\"name\":\"plain-git\",\"version\":\"1.0.0\"}\n",
+            ),
+            ("index.js", "module.exports = 'plain';\n"),
+        ],
+    );
+    let manifest = |scripts: serde_json::Value| {
+        json!({
+            "name": "plain-git-project",
+            "version": "1.0.0",
+            "dependencies": { "plain-git": plain },
+            "scripts": scripts,
+        })
+        .to_string()
+    };
+    let hooked = |proj: &Path, net: Net, args: &[&str]| {
+        let mut cmd = hooked_npm_cmd(proj, f.tmp.path(), &f.hooked_cache, &f.store, &f.hook, true);
+        f.env(&mut cmd, net);
+        cmd.env("NODE_OPTIONS", &f.hooked_options).args(args);
+        cmd.output().unwrap()
+    };
+
+    let vanilla = f.project("plain-vanilla", true);
+    fs::write(vanilla.join("package.json"), manifest(json!({}))).unwrap();
+    f.vanilla(&vanilla, &["install"]);
+
+    // Seed the Git Memo with `--ignore-scripts`.
+    let seed = f.project("plain-seed", true);
+    fs::write(seed.join("package.json"), manifest(json!({}))).unwrap();
+    f.copy_lockfile(&vanilla, &seed);
+    assert_success(
+        "seed plain git ci --ignore-scripts",
+        &hooked(&seed, PRIVATE, &["ci", "--ignore-scripts"]),
+    );
+    wait_for_git_records(&f.store, 1);
+
+    let patched_body = "module.exports = 'plain-patched';\n";
+    let proj = f.project("plain-patch", true);
+    fs::write(
+        proj.join("package.json"),
+        manifest(json!({ "postinstall": "node patch-plain.js" })),
+    )
+    .unwrap();
+    f.copy_lockfile(&vanilla, &proj);
+    fs::write(
+        proj.join("patch-plain.js"),
+        format!(
+            "require('node:fs').writeFileSync('node_modules/plain-git/index.js', {});\n",
+            serde_json::to_string(patched_body).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1. Warm Fast-Path `npm ci --ignore-scripts` (hardlinks `plain-git` on Linux).
+    let ci_out = hooked(&proj, OFFLINE, &["ci", "--ignore-scripts"]);
+    assert_success("warm plain git ci --ignore-scripts", &ci_out);
+    let ci_log = stderr(&ci_out);
+    assert!(ci_log.contains("fast-path status=done "), "{ci_log}");
+
+    for lock in ["package-lock.json", "node_modules/.package-lock.json"] {
+        let raw = fs::read_to_string(proj.join(lock)).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entry = &val["packages"]["node_modules/plain-git"];
+        assert!(entry.is_object(), "{lock}: {val}");
+        assert!(
+            entry.get("integrity").is_none(),
+            "{lock} must not record an integrity for the Git dependency: {entry}"
+        );
+    }
+
+    let store_index = find_store_entry_file(&f.store, "plain-git", "index.js")
+        .expect("plain-git Store Entry must exist");
+    let orig_store_bytes = fs::read_to_string(&store_index).unwrap();
+    assert_eq!(orig_store_bytes, "module.exports = 'plain';\n");
+
+    // Drop the hardlink marker, as a copy that strips xattrs would.
+    let plain_dir = proj.join("node_modules/plain-git");
+    let materializer = npm_reflink_fs::Materializer::new();
+    materializer.clear_hardlink_marker(&plain_dir);
+    assert!(!materializer.has_hardlink_marker(&plain_dir));
+
+    // 2. Bare `npm install` hits `noop`, isolates the Store alias found through the Git Memo,
+    //    and runs root `postinstall`.
+    let install_out = hooked(&proj, OFFLINE, &["install"]);
+    assert_success("bare npm install patching unmarked git dep", &install_out);
+    let install_log = stderr(&install_out);
+    assert!(
+        install_log.contains("fast-path status=noop "),
+        "{install_log}"
+    );
+
+    let index = plain_dir.join("index.js");
+    assert_eq!(fs::read_to_string(&index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(&store_index).unwrap(),
+        orig_store_bytes,
+        "root postinstall patching an unmarked Git dependency must never modify the Package Store"
+    );
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 fn find_store_entry_file(store_root: &Path, pkg_name: &str, file: &str) -> Option<PathBuf> {
