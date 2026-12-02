@@ -1714,6 +1714,49 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         "built\n"
     );
 
+    // `timing` asks npm to write its timing file as it finishes, so npm still loads when every
+    // build hits. It is config, so the first install with it misses and saves.
+    let timing_files = || {
+        fs::read_dir(env.cache.path().join("_logs"))
+            .map(|dir| {
+                dir.filter(|e| {
+                    e.as_ref()
+                        .is_ok_and(|e| e.file_name().to_string_lossy().ends_with("-timing.json"))
+                })
+                .count()
+            })
+            .unwrap_or(0)
+    };
+    let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
+    fs::write(dir.join(".npmrc"), format!("{npmrc}timing=true\n")).unwrap();
+    let out = env.hooked(dir);
+    assert_ok(&out, "hooked npm ci with timing=true");
+    assert!(
+        stderr(&out).contains("hook npm load: 2 of 2 scripts still run (timing)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.log_lines().len(), 6);
+    let before = timing_files();
+    let out = env.hooked(dir);
+    fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    assert_ok(&out, "hooked npm ci with timing=true and every build a hit");
+    assert_fast_path(&out, "hooked npm ci with timing=true and every build a hit");
+    let err = stderr(&out);
+    assert!(
+        err.contains("hook npm load: 0 of 2 scripts still run (timing)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("build cache: hits=2 misses=0 saved=0 skipped=0"),
+        "{err}"
+    );
+    assert_eq!(timing_files(), before + 1, "{err}");
+    assert_eq!(env.log_lines().len(), 6, "a hit runs no script");
+    env.parity(&vanilla, dir);
+    assert_eq!(summary(&out), vanilla_summary);
+    assert_eq!(out.status.code(), Some(0));
+
     // The Hidden Lockfile stays newer than every restored folder, so `npm install` has nothing
     // to do.
     let install = hooked_npm_cmd(
@@ -1735,7 +1778,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         "{}",
         stderr(&out)
     );
-    assert_eq!(env.log_lines().len(), 4);
+    assert_eq!(env.log_lines().len(), 6);
 
     // npm 11.20+ and 12 report unreviewed scripts through npm's own log, so npm loads.
     if npm_reports_unreviewed_scripts() {

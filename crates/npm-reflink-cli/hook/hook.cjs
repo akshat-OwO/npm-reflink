@@ -2984,7 +2984,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         }
         // Something changed since the first run: take this run's answer as any other.
         if (opening.result.status !== 'git') {
-          return finishGitSession(session, opening, [], ctx);
+          return await finishGitSession(session, opening, [], ctx);
         }
         const nodes = Array.isArray(opening.result.gitNodes) ? opening.result.gitNodes : [];
         if (nodes.length === 0) {
@@ -3063,7 +3063,9 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           session.send(keys);
           res = await session.next();
         }
-        return finishGitSession(session, res, warnings, ctx);
+        // Awaited, so `close()` runs once the session has exited and never ends one that has
+        // already published `node_modules`.
+        return await finishGitSession(session, res, warnings, ctx);
       } finally {
         session.close();
       }
@@ -3263,6 +3265,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
       process.env.NPM_REFLINK_BUILD_CACHE !== '0' &&
       scriptPlan.every((item) => !item.isWorkspace && candidateLocations.has(item.location));
 
+    // `timing` asks npm to write its timing file when it finishes, so npm still loads then.
+    let npmWritesTiming = false;
     // Serves the build cache with npm's config loaded on its own. Resolves to the build cache, or
     // `null` when it can't be served this way (npm loads and serves it as usual).
     const serveWithoutNpm = async () => {
@@ -3278,6 +3282,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         }
       }
       const { config } = loaded.captured;
+      npmWritesTiming = Boolean(config.get('timing'));
       const buildCache = createBuildCache({
         spawn,
         fs,
@@ -3592,12 +3597,14 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
             const misses = served
               ? scriptPlan.filter((item) => !served.hits.has(item.location)).length
               : scriptPlan.length;
-            if (served && misses === 0) {
+            if (served && misses === 0 && !npmWritesTiming) {
               debugLog('npm load skipped: the build cache served every script');
               finishServed(served);
               return;
             }
-            debugLog(`npm load: ${misses} of ${scriptPlan.length} scripts still run`);
+            debugLog(
+              `npm load: ${misses} of ${scriptPlan.length} scripts still run${npmWritesTiming ? ' (timing)' : ''}`,
+            );
             finishWithNpm(served);
           })
           .catch(onFinishError);

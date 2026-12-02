@@ -538,6 +538,34 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
         f.codeload_requests();
     }
 
+    // A session that lingers after its last answer: the hook waits for it to exit and keeps
+    // the Fast-Path result, instead of ending it and falling back over the published tree.
+    let wrapper = f.tmp.path().join("slow-exit-npm-reflink");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\"\nstatus=$?\n\
+             case \" $* \" in *\" --git-session \"*) sleep 1 ;; esac\nexit $status\n",
+            bin_path().display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+    let slow = f.project("slow-exit", true);
+    f.copy_lockfile(&vanilla, &slow);
+    let wrapper = wrapper.to_string_lossy();
+    let log = stderr(&f.hooked(&slow, OFFLINE, &[("NPM_REFLINK_BIN", &wrapper)]));
+    assert!(
+        log.contains("hook git session: 3 answers from one fast-path run"),
+        "{log}"
+    );
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert!(!log.contains("hook extract hook installed"), "{log}");
+    assert_project_matches(&vanilla, &slow);
+    f.codeload_requests();
+
     // `npm install` on the installed tree: nothing to do, and no key or probe needed.
     let mut install = hooked_npm_cmd(
         &warm,
