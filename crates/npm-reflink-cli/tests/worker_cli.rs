@@ -335,6 +335,49 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     worker.finish();
 }
 
+/// `ingest-cached` adds a package to the Package Store only from npm's `_cacache`. Without a
+/// usable blob it publishes nothing, even when a directory sits where `ingest` would copy from.
+#[test]
+fn worker_ingest_cached_reads_only_npm_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let (tgz, cached) = pkg_tgz("cached", "", &[("index.js", b"1\n", 0o644)]);
+    write_cacache_blob(&cache, &cached, &tgz);
+    let (_, missing) = pkg_tgz("missing", "", &[("index.js", b"2\n", 0o644)]);
+    let (_, corrupt) = pkg_tgz("corrupt", "", &[("index.js", b"3\n", 0o644)]);
+    // A blob under `corrupt`'s digest whose bytes are another tarball's.
+    write_cacache_blob(&cache, &corrupt, &tgz);
+    // A stray directory, such as one another user created in a shared temporary directory.
+    let stray = tmp.path().join("stray");
+    fs::create_dir_all(&stray).unwrap();
+    fs::write(stray.join("package.json"), r#"{"name":"stray"}"#).unwrap();
+
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+    let resp = worker.call(&json!({"id": 1, "op": "ingest-cached", "integrity": cached.to_sri()}));
+    assert_eq!(resp, json!({"id": 1, "ok": true, "ingested": "cacache"}));
+    let resp = worker.call(&json!({"id": 2, "op": "ingest-cached", "integrity": cached.to_sri()}));
+    assert_eq!(resp, json!({"id": 2, "ok": true, "ingested": "present"}));
+    let resp = worker.call(
+        &json!({"id": 3, "op": "ingest-cached", "integrity": missing.to_sri(), "src": stray}),
+    );
+    assert_eq!(resp, json!({"id": 3, "ok": true, "ingested": "not-cached"}));
+    let resp = worker.call(&json!({"id": 4, "op": "ingest-cached", "integrity": corrupt.to_sri()}));
+    assert_ne!(resp["ingested"], "cacache", "{resp}");
+    assert_ne!(resp["ingested"], "present", "{resp}");
+    let resp = worker.call(&json!({"id": 5, "op": "ingest-cached"}));
+    assert_eq!(resp["ok"], false, "{resp}");
+
+    for (id, integrity) in [(6, &missing), (7, &corrupt)] {
+        let dest = tmp.path().join(format!("project/node_modules/p{id}"));
+        let resp = worker.call(
+            &json!({"id": id, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}),
+        );
+        assert_eq!(resp["hit"], false, "{resp}");
+    }
+    worker.finish();
+}
+
 /// Ingestion from npm's extracted directory keeps each file's execute bits only when neither
 /// npm's `umask` config nor the process umask cleared one; otherwise it stores nothing. Extract
 /// hits apply npm's `umask` config to the package contents but not to the package root.

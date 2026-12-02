@@ -12,6 +12,9 @@
 //!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`
 //! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
+//! - `{"id":9,"op":"ingest-cached","integrity":"sha512-…"}` → `{"id":9,"ok":true,"ingested":"cacache"}`,
+//!   `"present"`, or `"not-cached"`: adds the package to the Package Store from `_cacache` only.
+//!   Unlike `ingest`, it never copies a directory, so a missing or unusable blob publishes nothing.
 //!
 //! - `{"id":3,"op":"memo","key":{"tarball":"https://…"},"integrity":"sha512-…"}` or
 //!   `{"id":3,"op":"memo","key":{"packument":"https://…/name","version":"1.0.0"},"integrity":"…"}`
@@ -441,6 +444,16 @@ fn handle_request(
                 }
             };
             match service.ingest(&integrity, &src, npm_umask) {
+                Ok(outcome) => ingest_response(id, &outcome),
+                Err(err) => error_response(id.clone(), &err.to_string()),
+            }
+        }
+        "ingest-cached" => {
+            let integrity = match parse_integrity(request) {
+                Ok(integrity) => integrity,
+                Err(msg) => return error_response(id.clone(), &msg),
+            };
+            match service.ingest_cached(&integrity) {
                 Ok(outcome) => ingest_response(id, &outcome),
                 Err(err) => error_response(id.clone(), &err.to_string()),
             }

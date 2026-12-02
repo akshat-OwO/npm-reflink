@@ -2127,8 +2127,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         bin,
         cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
       });
-      // `ingest` reads the tarball pacote just cached, so it never reads this folder.
-      const noSource = path.join(require('node:os').tmpdir(), 'npm-reflink-prefetch');
       const drain = (stream) =>
         new Promise((resolve, reject) => {
           stream.on('end', resolve).on('error', reject);
@@ -2143,12 +2141,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           // A failure sends the install to npm, which fetches with its own retries.
           retry: { ...ctx.opts.retry, retries: 0 },
         });
-        const res = await worker.request({
-          op: 'ingest',
-          integrity: req.integrity,
-          src: noSource,
-          umask: ctx.opts.umask,
-        });
+        // Only from `_cacache`: without the blob pacote just verified, nothing is published.
+        const res = await worker.request({ op: 'ingest-cached', integrity: req.integrity });
         if (!res || !res.ok || (res.ingested !== 'cacache' && res.ingested !== 'present')) {
           throw new Error(
             `ingest ${req.location}: ${res ? res.error || res.ingested : 'worker unavailable'}`,
