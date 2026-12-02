@@ -1150,8 +1150,7 @@ function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, w
       nodeModules: Array.isArray(c.nodeModules) ? c.nodeModules : [],
     }));
   const hits = new Set();
-  const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
-  const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
+  const requests = buildCacheRequests(worker, umask);
   return {
     hits,
     // A restore moves its package's whole nested `node_modules`, which holds every candidate
@@ -1160,20 +1159,8 @@ function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, w
     async serve() {
       const done = new Map();
       const restore = async (entry) => {
-        debugLog(`build restore start ${entry.location}`);
-        const res = await worker.request({
-          op: 'build-extract',
-          key: entry.key,
-          dest: entry.dir,
-          umask,
-        });
-        if (res && res.ok && res.hit) {
+        if (await requests.restore(entry)) {
           hits.add(entry.location);
-          stats.hit += 1;
-          debugLog(`build hit ${entry.location}`);
-        } else {
-          stats.miss += 1;
-          debugLog(`build miss (${reason(res)}) ${entry.location}`);
         }
       };
       // Locations sort before their descendants, so an ancestor's promise is always set first.
@@ -1199,29 +1186,492 @@ function createBuildCache({ spawn, fs, path, bin, npm, npmVersion, candidates, w
       await Promise.all(
         entries
           .filter((entry) => !hits.has(entry.location) && !skip.has(entry.location))
-          .map(async (entry) => {
-            const res = await worker.request({
-              op: 'build-ingest',
-              key: entry.key,
-              src: entry.dir,
-              nodeModules: entry.nodeModules,
-              umask,
-            });
-            if (res && res.ok && res.saved !== 'skipped') {
-              stats.saved += 1;
-              debugLog(`build save ${res.saved} ${entry.location}`);
-            } else {
-              stats.skipped += 1;
-              debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
-            }
-          }),
+          .map((entry) => requests.save(entry)),
       );
+    },
+    report: requests.report,
+  };
+}
+
+// The `build-extract` and `build-ingest` requests both build cache paths send for an entry
+// `{ location, dir, key, nodeModules }`, with their debug lines and counts. `restore` resolves to
+// whether the built folder now replaces `entry.dir`; neither ever rejects.
+function buildCacheRequests(worker, umask) {
+  const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
+  const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
+  return {
+    async restore(entry) {
+      debugLog(`build restore start ${entry.location}`);
+      const res = await worker.request({
+        op: 'build-extract',
+        key: entry.key,
+        dest: entry.dir,
+        umask,
+      });
+      if (res && res.ok && res.hit) {
+        stats.hit += 1;
+        debugLog(`build hit ${entry.location}`);
+        return true;
+      }
+      stats.miss += 1;
+      debugLog(`build miss (${reason(res)}) ${entry.location}`);
+      return false;
+    },
+    async save(entry) {
+      const res = await worker.request({
+        op: 'build-ingest',
+        key: entry.key,
+        src: entry.dir,
+        nodeModules: entry.nodeModules,
+        umask,
+      });
+      if (res && res.ok && res.saved !== 'skipped') {
+        stats.saved += 1;
+        debugLog(`build save ${res.saved} ${entry.location}`);
+      } else {
+        stats.skipped += 1;
+        debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
+      }
     },
     report() {
       debugLog(
         `build cache: hits=${stats.hit} misses=${stats.miss} saved=${stats.saved} skipped=${stats.skipped}`,
       );
     },
+  };
+}
+
+// Install script events of a dependency that the build cache replaces. Arborist runs a
+// dependency's `prepare` only for links, so it never runs for a build candidate.
+const BUILD_SCRIPT_EVENTS = ['preinstall', 'install', 'postinstall'];
+
+// Orders strings like Rust's `str` `Ord`: by their UTF-8 bytes.
+function utf8Compare(a, b) {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+// The digest of a package's resolved dependency graph, exactly as `subtree_digest` in
+// `build_cache.rs` computes it, so the Fast-Path and npm's own install share built Store
+// Entries. `graph` describes the tree:
+// - `contentId(node)`: the node's integrity, `['bundled', <bundler integrity>, <path below the
+//   bundler>]` for a bundled dependency, or `null` when it has neither (no digest).
+// - `runs(node)`: whether npm runs the node's own install scripts.
+// - `depNames(node)`: its `dependencies`, `optionalDependencies`, and `peerDependencies` names.
+// - `resolve(node, name)`: the installed node `name` resolves to from `node` as Node's `require`
+//   finds it, `null` when none is installed, or `undefined` when it is a link (no digest).
+// Returns `{ digest, nodes }`, with every node the graph reaches, or `null`.
+function subtreeDigest(crypto, root, graph) {
+  const order = [root];
+  const index = new Map([[root, 0]]);
+  const listed = [];
+  for (let next = 0; next < order.length; next += 1) {
+    const node = order[next];
+    const content = graph.contentId(node);
+    if (content === null || content === undefined) {
+      return null;
+    }
+    const names = [...new Set(graph.depNames(node))].sort(utf8Compare);
+    const edges = [];
+    for (const name of names) {
+      const target = graph.resolve(node, name);
+      if (target === undefined) {
+        return null;
+      }
+      if (target === null) {
+        edges.push([name, null]);
+        continue;
+      }
+      let number = index.get(target);
+      if (number === undefined) {
+        number = order.length;
+        order.push(target);
+        index.set(target, number);
+      }
+      edges.push([name, number]);
+    }
+    listed.push([content, Boolean(graph.runs(node)), edges]);
+  }
+  const digest = crypto.createHash('sha256').update(JSON.stringify(listed)).digest('hex');
+  return { digest, nodes: order };
+}
+
+// The Script Policy gate of the `rebuild.js` this npm runs, as `(node, options) => boolean`
+// (whether it queues a dependency's install scripts), or `null` when the gate isn't one this
+// hook knows, so nothing is served or saved. npm 10 runs every script; npm 11 skips a package
+// `allowScripts` denies; npm 12 runs only a package it allows. Read from npm's own source, since
+// the gate changed within npm 11.
+function arboristScriptGate(fs, path, arboristLib) {
+  let source;
+  let isScriptAllowed = null;
+  try {
+    source = fs.readFileSync(path.join(arboristLib, 'arborist', 'rebuild.js'), 'utf8');
+    if (source.includes('isScriptAllowed')) {
+      ({ isScriptAllowed } = require(path.join(arboristLib, 'script-allowed.js')));
+    }
+  } catch (err) {
+    debugLog(`build cache off: cannot read Arborist's script gate (${err && err.message})`);
+    return null;
+  }
+  if (!source.includes('isScriptAllowed')) {
+    return () => true;
+  }
+  if (typeof isScriptAllowed !== 'function') {
+    return null;
+  }
+  if (source.includes('isScriptAllowed(node.target, this.options.allowScripts) === true')) {
+    return (node, options) =>
+      Boolean(options.dangerouslyAllowAllScripts) ||
+      Boolean(node.isWorkspace) ||
+      isScriptAllowed(node, options.allowScripts) === true;
+  }
+  if (source.includes('isScriptAllowed(node, this.options.allowScripts) === false')) {
+    return (node, options) =>
+      Boolean(options.dangerouslyAllowAllScripts) ||
+      isScriptAllowed(node, options.allowScripts) !== false;
+  }
+  debugLog("build cache off: unknown Script Policy gate in Arborist's rebuild.js");
+  return null;
+}
+
+// The entries of a nested `node_modules`, as `node_modules_entries` in `build_cache.rs` lists
+// them: a package name, `@scope/name`, `@scope/` for an empty scope, or another name.
+function nestedNodeModules(fs, path, dir) {
+  const entries = [];
+  let names;
+  try {
+    names = fs.readdirSync(path.join(dir, 'node_modules'), { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return entries;
+    }
+    throw err;
+  }
+  for (const dirent of names) {
+    if (dirent.name.startsWith('@') && dirent.isDirectory()) {
+      const children = fs.readdirSync(path.join(dir, 'node_modules', dirent.name));
+      if (children.length === 0) {
+        entries.push(`${dirent.name}/`);
+      }
+      for (const child of children) {
+        entries.push(`${dirent.name}/${child}`);
+      }
+    } else {
+      entries.push(dirent.name);
+    }
+  }
+  return entries.sort(utf8Compare);
+}
+
+// Plans the build cache for the dependencies Arborist's `rebuild` is about to build during a
+// reify on npm's own path: the same candidates and keys `plan_build_candidates` gives the
+// Fast-Path, read from Arborist's tree instead of the lockfile. `arb` is the Arborist, `nodes` the
+// nodes `reify.js` `[_build]` passes, and `ctx` what the Extract Hook knows. Returns the build
+// candidates as `{ location, dir, key, nodeModules, events, graph }`, or `null` when there is
+// nothing to serve or save. Cheap when no dependency has an install script: one pass over `nodes`.
+function planExtractHookBuild(arb, nodes, ctx) {
+  const { fs, path, crypto } = ctx;
+  const options = (arb && arb.options) || {};
+  if (options.ignoreScripts || options.global || options.dryRun || options.packageLockOnly) {
+    return null;
+  }
+  const installable = (node) =>
+    node &&
+    !node.isLink &&
+    !node.isProjectRoot &&
+    !node.isRoot &&
+    !node.isWorkspace &&
+    !node.inBundle &&
+    !node.isInStore &&
+    !node.patched &&
+    typeof node.path === 'string' &&
+    typeof node.location === 'string';
+  const hasScripts = (node) => {
+    const scripts = node.package && node.package.scripts;
+    return Boolean(
+      node.hasInstallScript ||
+        (scripts && BUILD_SCRIPT_EVENTS.some((event) => scripts[event])),
+    );
+  };
+  const first = [];
+  for (const node of nodes) {
+    if (installable(node) && hasScripts(node)) {
+      first.push(node);
+    }
+  }
+  if (first.length === 0) {
+    return null;
+  }
+
+  const config = ctx.config();
+  if (!config) {
+    return null;
+  }
+  // npm's `umask` config, which pacote applies on top of the process umask. Scripts create files
+  // under the process umask alone, so a built folder can't show which mask a file had.
+  const npmUmask = typeof options.umask === 'number' ? options.umask : 0;
+  if (npmUmask & ~process.umask() & 0o777) {
+    debugLog("build cache off: npm's umask config clears bits the process umask keeps");
+    return null;
+  }
+  const gate = ctx.scriptGate();
+  if (!gate) {
+    return null;
+  }
+  const trash = arb[Symbol.for('trashList')] instanceof Set ? arb[Symbol.for('trashList')] : new Set();
+  const omit = new Set(Array.isArray(options.omit) ? options.omit : []);
+  const rootMeta = first[0].root && first[0].root.meta;
+  // `rebuild.js`: a lockfile older than version 2 may not record scripts, so read them from disk.
+  const oldMeta = Boolean(
+    rootMeta && rootMeta.loadedFromDisk && !(rootMeta.originalLockfileVersion >= 2),
+  );
+  const installed = (node) =>
+    !node.inert &&
+    !(omit.size > 0 && typeof node.shouldOmit === 'function' && node.shouldOmit(omit)) &&
+    !trash.has(node.path);
+
+  // The install script events `rebuild.js` queues for a dependency (`#addToBuildSet` and
+  // `#buildQueues`), before the Script Policy: scripts from the tree, or from `package.json` on
+  // disk when the tree knows of none, and npm's implicit `node-gyp rebuild` for a `binding.gyp`.
+  const eventsMemo = new Map();
+  const scriptEvents = (node) => {
+    if (eventsMemo.has(node)) {
+      return eventsMemo.get(node);
+    }
+    const pkg = node.package || {};
+    let scripts = pkg.scripts || {};
+    const any = (s) => ['preinstall', 'install', 'postinstall', 'prepare'].some((ev) => s[ev]);
+    if (!any(scripts) && (node.hasInstallScript || oldMeta)) {
+      try {
+        scripts = JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8')).scripts || {};
+      } catch {
+        scripts = {};
+      }
+    }
+    const events = BUILD_SCRIPT_EVENTS.filter((ev) => scripts[ev]);
+    if (pkg.gypfile !== false && !scripts.install && !scripts.preinstall) {
+      try {
+        if (fs.statSync(path.join(node.path, 'binding.gyp')).isFile()) {
+          events.push('install');
+        }
+      } catch {
+        // No `binding.gyp`.
+      }
+    }
+    const ordered = BUILD_SCRIPT_EVENTS.filter((ev) => events.includes(ev));
+    eventsMemo.set(node, ordered);
+    return ordered;
+  };
+  const runs = (node) =>
+    !node.isLink &&
+    !node.isWorkspace &&
+    !node.isProjectRoot &&
+    (!node.inBundle || options.rebuildBundle !== false) &&
+    scriptEvents(node).length > 0 &&
+    gate(node, options);
+
+  const isGit = (node) =>
+    typeof node.resolved === 'string' && /^git(?:\+[a-z]+)?:\/\//.test(node.resolved);
+  const bundlerOf = (node) => {
+    let cur = node.parent;
+    while (cur && cur.inBundle) {
+      cur = cur.parent;
+    }
+    return cur;
+  };
+  const packageIntegrity = (node) =>
+    node.isLink || node.isInStore || node.patched || node.isProjectRoot || node.isWorkspace || isGit(node)
+      ? null
+      : pickSha512(node.integrity);
+  const graph = {
+    contentId(node) {
+      if (!node.inBundle) {
+        return packageIntegrity(node);
+      }
+      const bundler = bundlerOf(node);
+      const integrity = bundler && !bundler.isProjectRoot ? packageIntegrity(bundler) : null;
+      const prefix = bundler ? `${bundler.location}/` : null;
+      if (!integrity || node.patched || !node.location.startsWith(prefix)) {
+        return null;
+      }
+      return ['bundled', integrity, node.location.slice(prefix.length)];
+    },
+    runs,
+    depNames(node) {
+      const pkg = node.package || {};
+      return ['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) =>
+        pkg[field] && typeof pkg[field] === 'object' ? Object.keys(pkg[field]) : [],
+      );
+    },
+    resolve(node, name) {
+      for (let cur = node; cur; cur = cur.parent || cur.fsParent) {
+        const child = cur.children && cur.children.get(name);
+        if (child && installed(child)) {
+          return child.isLink ? undefined : child;
+        }
+      }
+      return null;
+    },
+  };
+  const isBundler = (node) => {
+    const bd = node.package && (node.package.bundleDependencies || node.package.bundledDependencies);
+    if (bd === true || (Array.isArray(bd) && bd.length > 0)) {
+      return true;
+    }
+    return [...(node.children ? node.children.values() : [])].some((child) => child.inBundle);
+  };
+  const binTargets = (pkg) => {
+    let bin = pkg && pkg.bin;
+    try {
+      const normalized = ctx.normalizeBin && ctx.normalizeBin({ name: pkg.name, bin });
+      if (normalized && normalized.bin !== undefined) {
+        bin = normalized.bin;
+      }
+    } catch {
+      // Use `bin` as the tree has it.
+    }
+    if (typeof bin === 'string') {
+      return [bin];
+    }
+    return bin && typeof bin === 'object' ? Object.values(bin).filter((t) => typeof t === 'string') : [];
+  };
+  const hasBins = (node) => binTargets(node.package).length > 0;
+
+  const candidates = [];
+  for (const node of first) {
+    if (!installed(node) || isBundler(node) || !runs(node)) {
+      continue;
+    }
+    const integrity = packageIntegrity(node);
+    if (!integrity) {
+      continue;
+    }
+    // A bin target its scripts create can't be linked the same way on a hit (see
+    // `plan_build_candidates`).
+    const missingBin = binTargets(node.package).some((target) => {
+      try {
+        fs.statSync(path.resolve(node.path, target));
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    if (missingBin) {
+      debugLog(`build skip ${node.location}: a bin target isn't in its tarball`);
+      continue;
+    }
+    const sub = subtreeDigest(crypto, node, graph);
+    if (!sub) {
+      debugLog(`build skip ${node.location}: its dependency graph isn't fully known`);
+      continue;
+    }
+    let nodeModules;
+    try {
+      nodeModules = nestedNodeModules(fs, path, node.path);
+    } catch (err) {
+      debugLog(`build skip ${node.location}: ${err && err.message}`);
+      continue;
+    }
+    // `rebuild.js` links the bins of nested packages it builds into `node_modules/.bin`.
+    if (
+      options.binLinks !== false &&
+      !nodeModules.includes('.bin') &&
+      [...node.children.values()].some((child) => installed(child) && !child.isLink && hasBins(child))
+    ) {
+      nodeModules = [...nodeModules, '.bin'].sort(utf8Compare);
+    }
+    candidates.push({
+      location: node.location,
+      dir: path.resolve(node.path),
+      key: {
+        ...ctx.toolchain(),
+        integrity,
+        lockfileIntegrity: integrity,
+        resolved: typeof node.resolved === 'string' ? node.resolved : null,
+        optional: Boolean(node.optional),
+        dev: Boolean(node.dev),
+        peer: Boolean(node.peer),
+        devOptional: Boolean(node.devOptional),
+        subtree: sub.digest,
+        config,
+      },
+      nodeModules,
+      events: scriptEvents(node),
+      graph: sub.nodes.map((n) => n.path),
+    });
+  }
+  return candidates.length > 0 ? candidates : null;
+}
+
+// The build cache while Arborist's `rebuild` runs on npm's path, for the `@npmcli/run-script`
+// wrapper. `serve()` restores every candidate before `rebuild` runs any script, as the Fast-Path
+// does; the wrapper then skips the install scripts of each folder in `hitDirs`. `save()` runs
+// once, before the first workspace or link script and otherwise after `rebuild`, and saves a
+// candidate only when every script planned for it ran and succeeded (`ran`) and nothing in its
+// graph was trashed.
+function extractHookBuildSession({ path, candidates, worker, umask, trash, linkDirs }) {
+  const requests = buildCacheRequests(worker, umask);
+  const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
+  const hitDirs = new Set();
+  const ran = new Map();
+  let saved = null;
+  return {
+    hitDirs,
+    linkDirs,
+    // A restore moves its package's whole nested `node_modules`, which holds every candidate
+    // nested below it. Each restore therefore starts after its ancestors' have finished, and
+    // restores in disjoint trees run in parallel.
+    async serve() {
+      const started = [];
+      const sorted = [...candidates].sort((a, b) => utf8Compare(a.dir, b.dir));
+      for (const entry of sorted) {
+        const waits = started
+          .filter(([dir]) => entry.dir.startsWith(`${dir}${path.sep}`))
+          .map(([, promise]) => promise);
+        const promise = Promise.all(waits)
+          .then(() => requests.restore(entry))
+          .then((hit) => {
+            if (hit) {
+              hitDirs.add(entry.dir);
+            }
+          });
+        started.push([entry.dir, promise]);
+      }
+      await Promise.all(started.map(([, promise]) => promise));
+    },
+    ran(dir, event) {
+      if (byDir.has(dir)) {
+        if (!ran.has(dir)) {
+          ran.set(dir, new Set());
+        }
+        ran.get(dir).add(event);
+      }
+    },
+    save() {
+      if (!saved) {
+        saved = Promise.all(
+          candidates
+            .filter(
+              (entry) =>
+                !hitDirs.has(entry.dir) &&
+                entry.events.every((event) => ran.has(entry.dir) && ran.get(entry.dir).has(event)) &&
+                !entry.graph.some((p) => trash.has(p)),
+            )
+            .map((entry) => requests.save(entry)),
+        );
+      }
+      return saved;
+    },
+    // A hit whose scripts `rebuild` never asked to run means this hook's view of which scripts
+    // npm runs disagrees with npm's. Logged, so a test catches it.
+    checkHits() {
+      for (const entry of candidates) {
+        const asked = ran.get(entry.dir);
+        if (hitDirs.has(entry.dir) && !entry.events.every((event) => asked && asked.has(event))) {
+          debugLog(`build hit ${entry.location} without its scripts in npm's rebuild`);
+        }
+      }
+    },
+    report: requests.report,
   };
 }
 
@@ -1322,7 +1772,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
   const linkedIntegrity = new Map();
   let client = null;
   let projectMutablePromise = null;
-  patchCreateIsolatedTree(npmDir, linkedIntegrity);
+  // The build cache session of the Arborist `rebuild` running now (`extractHookBuildSession`).
+  let activeBuild = null;
 
   // Shared once-per-prefix retained-tree isolation helper used by both `Arborist#reify` and
   // `@npmcli/run-script`. On npm 12, `npm install` runs root `preinstall` before calling
@@ -1357,50 +1808,110 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     return promise;
   }
 
-  // Wrap `@npmcli/run-script` before npm loads its command modules so npm 12's pre-reify root
-  // `preinstall` sees private writable dependency files even when Fast-Path fell back early.
-  (function patchRunScript() {
-    let rsPath;
-    let originalRunScript;
+  // `@npmcli/arborist`'s `lib` directory, and whether its `rebuild.js` hasn't loaded yet. It binds
+  // `@npmcli/run-script` as it loads, so only a wrapper in place before then sees its calls.
+  let arboristLib = null;
+  let rebuildUnloaded = false;
+  try {
+    arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    rebuildUnloaded = !require.cache[path.join(arboristLib, 'arborist', 'rebuild.js')];
+  } catch {
+    // npm can't reify without Arborist, so nothing below applies.
+  }
+
+  // Wrap `@npmcli/run-script` before npm loads its command modules, and before Arborist loads:
+  // - npm 12's pre-reify root `preinstall` sees private writable dependency files even when the
+  //   Fast-Path fell back early.
+  // - The build cache skips the install scripts of a dependency it served while Arborist's
+  //   `rebuild` runs (`activeBuild`), and saves what dependency scripts built before the first
+  //   workspace or link script runs.
+  // Whether `rebuild.js` will call the wrapper.
+  const runScriptHooked = (function patchRunScript() {
+    let arboristRunScript = null;
+    const rsPaths = new Set();
     try {
-      rsPath = require.resolve('@npmcli/run-script', { paths: [npmDir] });
-      originalRunScript = require(rsPath);
+      rsPaths.add(require.resolve('@npmcli/run-script', { paths: [npmDir] }));
     } catch {
-      return;
+      // npm without its own `@npmcli/run-script`.
     }
-    if (typeof originalRunScript !== 'function' || originalRunScript.npmReflinkRunScriptHook) {
-      return;
-    }
-    const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
-      try {
-        const cfg = npmConfig && npmConfig.config;
-        const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
-        const isDry = Boolean(
-          getCfg('dry-run') || getCfg('package-lock-only') || getCfg('global'),
-        );
-        if (!isDry) {
-          const prefix = path.resolve(
-            (cfg && typeof cfg.localPrefix === 'string' && cfg.localPrefix) ||
-              (typeof options.path === 'string' && options.path) ||
-              process.cwd(),
-          );
-          await isolateTreeOnce(prefix, {
-            cache: getCfg('cache'),
-            umask: getCfg('umask'),
-            ignoreScripts: Boolean(getCfg('ignore-scripts')),
-          });
-        }
-      } catch (err) {
-        debugLog(`isolate-tree before run-script failed: ${err && err.message}`);
+    try {
+      if (arboristLib) {
+        arboristRunScript = require.resolve('@npmcli/run-script', {
+          paths: [path.join(arboristLib, 'arborist')],
+        });
+        rsPaths.add(arboristRunScript);
       }
-      return originalRunScript.call(this, options);
-    };
-    Object.assign(wrappedRunScript, originalRunScript);
-    wrappedRunScript.npmReflinkRunScriptHook = true;
-    if (require.cache[rsPath]) {
-      require.cache[rsPath].exports = wrappedRunScript;
+    } catch {
+      // Arborist without `@npmcli/run-script`.
     }
+    let arboristWrapped = false;
+    for (const rsPath of rsPaths) {
+      let originalRunScript;
+      try {
+        originalRunScript = require(rsPath);
+      } catch {
+        continue;
+      }
+      if (typeof originalRunScript !== 'function') {
+        continue;
+      }
+      if (originalRunScript.npmReflinkRunScriptHook) {
+        arboristWrapped = arboristWrapped || rsPath === arboristRunScript;
+        continue;
+      }
+      const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+        try {
+          const cfg = npmConfig && npmConfig.config;
+          const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
+          const isDry = Boolean(
+            getCfg('dry-run') || getCfg('package-lock-only') || getCfg('global'),
+          );
+          if (!isDry) {
+            const prefix = path.resolve(
+              (cfg && typeof cfg.localPrefix === 'string' && cfg.localPrefix) ||
+                (typeof options.path === 'string' && options.path) ||
+                process.cwd(),
+            );
+            await isolateTreeOnce(prefix, {
+              cache: getCfg('cache'),
+              umask: getCfg('umask'),
+              ignoreScripts: Boolean(getCfg('ignore-scripts')),
+            });
+          }
+        } catch (err) {
+          debugLog(`isolate-tree before run-script failed: ${err && err.message}`);
+        }
+        const build = activeBuild;
+        const dir =
+          build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
+        const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
+        if (buildEvent && build.hitDirs.has(dir)) {
+          // Served from a built Store Entry: what this script built is already there.
+          build.ran(dir, options.event);
+          return { code: 0, signal: null };
+        }
+        if (dir && build.linkDirs.has(dir)) {
+          // A workspace or link script may change a dependency's folder: save before it runs.
+          await build.save().catch((err) => debugLog(`build save failed: ${err && err.message}`));
+        }
+        const result = await originalRunScript.call(this, options);
+        if (buildEvent) {
+          build.ran(dir, options.event);
+        }
+        return result;
+      };
+      Object.assign(wrappedRunScript, originalRunScript);
+      wrappedRunScript.npmReflinkRunScriptHook = true;
+      if (require.cache[rsPath]) {
+        require.cache[rsPath].exports = wrappedRunScript;
+        arboristWrapped = arboristWrapped || rsPath === arboristRunScript;
+      }
+    }
+    return rebuildUnloaded && arboristWrapped;
   })();
+
+  // Loads Arborist, so it comes after the `@npmcli/run-script` wrapper.
+  patchCreateIsolatedTree(npmDir, linkedIntegrity);
 
   // Wrap `Arborist.prototype.reify` so any fallback incremental install (`--install-strategy=nested`,
   // positional args, `npm update`, etc.) that retains existing hardlinked packages isolates their
@@ -1433,6 +1944,122 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     };
     wrappedReify.npmReflinkReifyHook = true;
     proto.reify = wrappedReify;
+  })();
+
+  // Build cache on npm's path: wrap `Arborist.prototype.rebuild`, which `reify.js` `[_build]`
+  // calls with the nodes it added or changed, to serve built Store Entries before dependency
+  // install scripts run and save what they built afterwards (see `planExtractHookBuild`).
+  (function patchArboristRebuild() {
+    if (process.env.NPM_REFLINK_BUILD_CACHE === '0') {
+      return;
+    }
+    if (!runScriptHooked) {
+      debugLog("build cache off on npm's path: Arborist's run-script can't be wrapped");
+      return;
+    }
+    let Arborist;
+    try {
+      Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    } catch {
+      return;
+    }
+    const proto = Arborist && Arborist.prototype;
+    const originalRebuild = proto && proto.rebuild;
+    if (typeof originalRebuild !== 'function' || originalRebuild.npmReflinkRebuildHook) {
+      return;
+    }
+    let gate;
+    let normalizeBin;
+    const ctx = {
+      fs,
+      path,
+      crypto: require('node:crypto'),
+      config: () => buildCacheConfig(npmConfig && npmConfig.config),
+      scriptGate: () => {
+        if (gate === undefined) {
+          gate = arboristScriptGate(fs, path, arboristLib);
+        }
+        return gate;
+      },
+      get normalizeBin() {
+        if (normalizeBin === undefined) {
+          try {
+            normalizeBin = require(require.resolve('npm-normalize-package-bin', { paths: [npmDir] }));
+          } catch {
+            normalizeBin = null;
+          }
+        }
+        return typeof normalizeBin === 'function' ? normalizeBin : null;
+      },
+      toolchain: () => keyToolchain(npmVersion),
+    };
+    const wrappedRebuild = async function npmReflinkRebuild(options = {}) {
+      let session = null;
+      let args = options;
+      // Only the rebuild a reify runs (`[_build]`) builds what it just extracted; `npm rebuild`
+      // passes no nodes.
+      if (
+        !activeBuild &&
+        options &&
+        options.handleOptionalFailure === true &&
+        options.nodes &&
+        typeof options.nodes[Symbol.iterator] === 'function'
+      ) {
+        try {
+          // `[_build]` passes an array; any other iterable is read once, here.
+          const nodes = Array.isArray(options.nodes) ? options.nodes : [...options.nodes];
+          args = nodes === options.nodes ? options : { ...options, nodes };
+          const candidates = planExtractHookBuild(this, nodes, ctx);
+          if (candidates) {
+            const opts = this.options || {};
+            const trashList = this[Symbol.for('trashList')];
+            const linkDirs = new Set();
+            for (const node of nodes) {
+              if (node && node.isLink && !node.isStoreLink && node.target) {
+                linkDirs.add(path.resolve(node.target.path));
+              } else if (node && (node.isWorkspace || node.isProjectRoot)) {
+                linkDirs.add(path.resolve(node.path));
+              }
+            }
+            session = extractHookBuildSession({
+              path,
+              candidates,
+              worker: ensureClient(opts),
+              umask: typeof opts.umask === 'number' ? opts.umask : undefined,
+              trash: trashList instanceof Set ? trashList : new Set(),
+              linkDirs,
+            });
+          }
+        } catch (err) {
+          debugLog(`build cache off: planning failed (${err && err.message})`);
+          session = null;
+        }
+      }
+      if (!session) {
+        return originalRebuild.call(this, args);
+      }
+      // Serving and saving never fail the install: `hitDirs` holds only completed restores.
+      const quietly = async (what, task) => {
+        try {
+          await task();
+        } catch (err) {
+          debugLog(`build ${what} failed: ${err && err.message}`);
+        }
+      };
+      activeBuild = session;
+      try {
+        await quietly('restore', () => session.serve());
+        const result = await originalRebuild.call(this, args);
+        await quietly('save', () => session.save());
+        session.checkHits();
+        return result;
+      } finally {
+        activeBuild = null;
+        session.report();
+      }
+    };
+    wrappedRebuild.npmReflinkRebuildHook = true;
+    proto.rebuild = wrappedRebuild;
   })();
 
   // Root and workspace lifecycle scripts (for example `postinstall: "patch-package"`) can edit
@@ -1884,6 +2511,12 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
 
     const bin = resolveBinary(fs, path);
     if (parsed.extractOnly) {
+      installExtractHook(fs, path, npmDir, bin, npmVersion);
+      return;
+    }
+    // `NPM_REFLINK_FAST_PATH=0`: npm installs, with the Extract Hook only.
+    if (process.env.NPM_REFLINK_FAST_PATH === '0') {
+      debugLog('fallback: NPM_REFLINK_FAST_PATH=0');
       installExtractHook(fs, path, npmDir, bin, npmVersion);
       return;
     }
@@ -2545,5 +3178,6 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
   }
 })();
 
-// For tests: requiring the hook outside npm installs nothing and exposes the config encoder.
-module.exports = { encodeConfigValue, encodeConfigLayer };
+// For tests: requiring the hook outside npm installs nothing and exposes the config encoder and
+// the build cache planner of npm's path.
+module.exports = { encodeConfigValue, encodeConfigLayer, subtreeDigest, planExtractHookBuild };

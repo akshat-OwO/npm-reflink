@@ -1250,6 +1250,12 @@ mod tests {
             ("node_modules/e", &[], &[]),
         ];
         let base = digest(base_nodes(), base_entries, &["node_modules/p"]).unwrap();
+        // `hook.cjs` computes the same digest from Arborist's tree on npm's own path, so the two
+        // paths share built Store Entries. `extract_hook_e2e.rs` checks the hook gives this value.
+        assert_eq!(
+            base,
+            "bd45670e45bf859d877a1899c1bc509098daaeaf2d1382adddc0ce81bf834004"
+        );
 
         // The same graph placed elsewhere digests the same: nested under another package.
         let nested = digest(

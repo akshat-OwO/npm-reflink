@@ -78,7 +78,7 @@ One difference from npm is accepted. npm checks whether its cached packument is 
 
 ### Built dependencies
 
-A dependency's `preinstall`, `install`, and `postinstall` scripts often do the same work on every install. node-gyp compiles the same C++ code again, and a `postinstall` downloads the same binary again. The Fast-Path Install keeps what those scripts produce, the way pnpm's side-effects cache does:
+A dependency's `preinstall`, `install`, and `postinstall` scripts often do the same work on every install. node-gyp compiles the same C++ code again, and a `postinstall` downloads the same binary again. The Fast-Path Install keeps what those scripts produce, the way pnpm's side-effects cache does. An install on npm's normal path uses the same cache, with the same keys (see [Built dependencies on npm's normal path](#built-dependencies-on-npms-normal-path)):
 
 1. On the first install, the scripts run as usual. After every dependency script has succeeded, and before any workspace or root script runs, the worker copies each built package folder into a built Store Entry. It writes the copy to a temporary sibling, renames it into place, and publishes it with the store's modes, like any other Store Entry.
 2. On a later install with the same key, the Fast-Path materializes the built Store Entry in place of the package folder before any script runs, and skips that package's scripts. The package keeps its own nested `node_modules`, which the built entry never holds. A package nested inside another one's `node_modules` is restored after the outer one. If the worker stops partway, for example on a timeout, the hook puts the folder and its nested `node_modules` back as they were and npm runs the scripts. Before the worker renames anything, it tells the hook the identities (device and inode) of the folder and of the staging directory it fills, so the hook keeps an interrupted restore as a hit only when the folder at that path is the one the restore swapped in. When another install has published its own tree at that path in the meantime, the hook leaves that tree alone and npm runs the scripts on it.
@@ -139,13 +139,33 @@ Some differences from npm are accepted. A built Store Entry keeps the result of 
 
 Settings that differ do not share a key. That includes `progress`: on npm 11 and 12 its default depends on whether npm's output goes to a terminal, so an install in a terminal and one with piped output build and save separately.
 
-To get npm's behavior, set `NPM_REFLINK_BUILD_CACHE=0`. Only the Fast-Path Install uses the build cache. When an install goes through npm's normal path, npm runs every script.
+To get npm's behavior, set `NPM_REFLINK_BUILD_CACHE=0`. That turns the cache off on npm's normal path too.
 
 ## Extract Hook
 
 When npm runs its normal install, the hook replaces npm's `pacote.extract` for that process. If a package npm wants to unpack is in the Package Store, npm-reflink materializes it from there. If not, npm extracts it as usual and npm-reflink copies it into the store afterwards (Ingestion).
 
 The hook talks to one long-running `npm-reflink worker` process over stdio for the whole install. [ADR 0003](adr/0003-single-binary-stdio-worker-bridge.md) covers that design.
+
+### Built dependencies on npm's normal path
+
+When an install takes npm's normal path, for example with `install-strategy=nested`, with `npm update`, or with a lockfile the Fast-Path doesn't cover, the hook uses the same [built dependencies](#built-dependencies) cache. It computes the same keys, so a build that one path saves, the other path serves.
+
+npm's Arborist runs the install scripts in its `rebuild` step, after it has extracted every package. The hook wraps that step:
+
+1. Before any script runs, the hook finds the candidates among the packages Arborist added or changed. It applies the rules in [Built dependencies](#built-dependencies) to Arborist's tree instead of the lockfile, and builds each key from the same inputs. Then it restores each candidate that has a built Store Entry, as the Fast-Path does. A package nested inside another one's `node_modules` is restored after the outer one.
+2. Arborist links bins and runs scripts as usual. For a restored package, the hook answers each `preinstall`, `install`, and `postinstall` call to npm's `@npmcli/run-script` without running the script. Arborist still links the package's bins.
+3. After every dependency script has succeeded, and before the first workspace or link script runs, the worker saves each candidate whose scripts all ran and succeeded. It skips a package that npm removed as a failed optional dependency, and a package whose dependency graph includes one.
+
+Some differences from the Fast-Path:
+
+- Only packages that Arborist installs in this run are candidates. A package that `npm install` keeps as it is runs no script, so the hook serves and saves nothing for it.
+- The hook reads which packages run scripts from npm's own Script Policy code in Arborist (`rebuild.js` and `script-allowed.js`). If it doesn't recognize that code, it serves and saves nothing for that install.
+- A package needs a SHA-512 `integrity` in Arborist's tree. The Fast-Path looks up a missing one (see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512)); npm's normal path doesn't, so such a package isn't a candidate, and a dependency graph that reaches one gets no key. The same applies to Git dependencies, links, and packages patched by npm 12's `patchedDependencies`.
+- With `install-strategy=linked`, npm installs packages into `node_modules/.store`, and Arborist's tree doesn't record how a package's dependencies resolve there. The hook serves and saves nothing, and npm runs every script.
+- The hook must wrap `@npmcli/run-script` before Arborist loads. If Arborist loaded first, the hook serves and saves nothing for that install.
+
+If a request to the worker fails, npm runs the scripts. To send one install to npm's normal path, set `NPM_REFLINK_FAST_PATH=0`.
 
 ### Git dependencies
 
