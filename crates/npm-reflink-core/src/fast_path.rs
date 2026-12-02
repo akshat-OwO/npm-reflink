@@ -1254,11 +1254,26 @@ pub fn run_fast_path(
     // 4b. Inspect unpacked Store Entries (for `hasInstallScript` and `binding.gyp`) and workspace
     //     manifests to resolve the rebuild.js-ordered script plan and npm 11+/12+ unreviewed
     //     scripts list BEFORE staging or mutating `node_modules`.
+    // Resolve every unique integrity's Store Entry once; the script plan, Materialization and the
+    // LRU touch all reuse this map instead of re-statting each entry.
+    let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
+    // `integrities` is exactly the plan's unique integrities here: Git probe candidates are only
+    // added on the `NeedProbe` path, which returned above.
+    for integrity in integrities {
+        let entry = store
+            .lookup(&integrity)
+            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                integrity: integrity.to_string(),
+                path: store.entry_path(&integrity),
+            })?;
+        entries.insert(integrity, entry);
+    }
     let resolved_scripts = match resolve_plan_scripts(
         &opts.cwd,
         &plan,
         &git_locations,
         &manifests,
+        &entries,
         &store,
         &policy,
         npm_major,
@@ -1384,9 +1399,10 @@ pub fn run_fast_path(
                 .iter()
                 .any(|script| script.is_workspace));
     let t_mat = Instant::now();
-    materialize_plan_nodes(
+    let entries = materialize_plan_nodes(
         &opts.cwd,
         &plan,
+        entries,
         &store,
         &staged_nm_roots,
         &resolved_scripts.extra_mutable_paths,
@@ -1561,12 +1577,10 @@ pub fn run_fast_path(
     // 10. Touch Store Entries for LRU garbage collection. `Store::touch` reuses the mtime this
     //     `lookup` already read and skips entries whose mtime is under `LRU_TOUCH_INTERVAL` old.
     let t_touch = Instant::now();
-    integrities
+    entries
         .par_iter()
-        .try_for_each(|integrity| -> Result<(), FastPathError> {
-            if let Some(entry) = store.lookup(integrity) {
-                store.touch(&entry)?;
-            }
+        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
+            store.touch(entry)?;
             Ok(())
         })?;
     timings.touch = t_touch.elapsed();
@@ -1853,6 +1867,7 @@ fn resolve_plan_scripts(
     plan: &Plan,
     git_locations: &BTreeSet<String>,
     manifests: &crate::lockfile::ProjectManifests<'_>,
+    entries: &BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     policy: &Policy,
     npm_major: u32,
@@ -1868,8 +1883,8 @@ fn resolve_plan_scripts(
             PlannedNodeKind::Package { integrity, .. } => {
                 let parsed = Integrity::parse(integrity)?;
                 let entry =
-                    store
-                        .lookup(&parsed)
+                    entries
+                        .get(&parsed)
                         .ok_or_else(|| FastPathError::MissingStoreEntry {
                             integrity: integrity.clone(),
                             path: store.entry_path(&parsed),
@@ -3252,40 +3267,28 @@ fn resolve_planned_in_staged(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Materialization reuses the run's resolved Store Entries alongside the store itself"
+)]
 fn materialize_plan_nodes(
     cwd: &Path,
     plan: &Plan,
+    mut entries: BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     extra_mutable_paths: &BTreeSet<String>,
     all_mutable: bool,
     materializer: &dyn PackageMaterializer,
-) -> Result<(), FastPathError> {
+) -> Result<BTreeMap<Integrity, StoreEntry>, FastPathError> {
     // Resolve every unique integrity once. If any entry is read-only and this store publishes
     // writable entries, each read-only entry migrates at most once (via a per-integrity
     // `OnceLock`) right before its first Materialization, avoiding a global barrier between
     // migration and Materialization. Steady-state installs where every entry is already writable
     // never probe `publishes_writable_entries`.
-    let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
-    let mut has_read_only = false;
-    for node in &plan.nodes {
-        if let PlannedNodeKind::Package { integrity, .. } = &node.kind {
-            let parsed = Integrity::parse(integrity)?;
-            if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(parsed) {
-                let entry =
-                    store
-                        .lookup(&parsed)
-                        .ok_or_else(|| FastPathError::MissingStoreEntry {
-                            integrity: integrity.clone(),
-                            path: store.entry_path(&parsed),
-                        })?;
-                if entry.kind() == EntryKind::ReadOnly {
-                    has_read_only = true;
-                }
-                slot.insert(entry);
-            }
-        }
-    }
+    let has_read_only = entries
+        .values()
+        .any(|entry| entry.kind() == EntryKind::ReadOnly);
     let migrate_slots: BTreeMap<Integrity, std::sync::OnceLock<StoreEntry>> =
         if has_read_only && store.publishes_writable_entries() {
             entries
@@ -3399,7 +3402,14 @@ fn materialize_plan_nodes(
         }
     }
 
-    Ok(())
+    // Hand back the entries as they now stand: a migrated entry lives under the writable
+    // directory, so the LRU touch must use its new path.
+    for (integrity, slot) in migrate_slots {
+        if let Some(migrated) = slot.into_inner() {
+            entries.insert(integrity, migrated);
+        }
+    }
+    Ok(entries)
 }
 
 fn write_hidden_lockfile(path: &Path, content: &str, umask: Umask) -> Result<(), FastPathError> {
