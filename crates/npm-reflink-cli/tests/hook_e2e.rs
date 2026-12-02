@@ -4959,3 +4959,937 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
         }
     }
 }
+
+/// A root `postinstall` script (such as `patch-package`) may edit a file inside a regular
+/// dependency that has no install script of its own. Both the Fast-Path Install and the Extract
+/// Hook must materialize private writable inodes so the in-place edit succeeds and never modifies
+/// the shared Package Store entry. Setting `NPM_REFLINK_HARDLINKS=0` must also give private
+/// writable inodes in both paths when no root script is present.
+#[cfg(unix)]
+#[test]
+fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if skip_without_npm_lifecycle_api(
+        "hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out",
+    ) {
+        return;
+    }
+
+    let original_body = "module.exports = 'original';\n";
+    let patched_body = "module.exports = 'patched-by-root-postinstall';\n";
+
+    let (tgz, parsed_integrity) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"plain-dep","version":"1.0.0","license":"MIT","main":"index.js"}"#
+                .as_slice(),
+            0o644,
+        ),
+        ("index.js", original_body.as_bytes(), 0o644),
+    ]);
+    let integrity = parsed_integrity.to_sri();
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        routes.insert("/plain-dep/-/plain-dep-1.0.0.tgz".to_owned(), tgz.clone());
+        let pack = serde_json::json!({
+            "name": "plain-dep",
+            "versions": {
+                "1.0.0": {
+                    "name": "plain-dep",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{base}/plain-dep/-/plain-dep-1.0.0.tgz"),
+                        "integrity": integrity,
+                    }
+                }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+        });
+        routes.insert("/plain-dep".to_owned(), pack.to_string().into_bytes());
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let patch_js = format!(
+        "const fs = require('node:fs');\nfs.writeFileSync('node_modules/plain-dep/index.js', {});\n",
+        serde_json::to_string(patched_body).unwrap()
+    );
+
+    let make_project = |with_postinstall: bool, extra_npmrc: &str| {
+        let dir = TempDir::new().unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "patch-consumer",
+            "version": "1.0.0",
+            "dependencies": { "plain-dep": "1.0.0" }
+        });
+        if with_postinstall {
+            fs::write(dir.path().join("patch.js"), &patch_js).unwrap();
+            pkg["scripts"] = serde_json::json!({ "postinstall": "node patch.js" });
+        }
+        fs::write(dir.path().join("package.json"), pkg.to_string()).unwrap();
+        fs::write(
+            dir.path().join("package-lock.json"),
+            serde_json::json!({
+                "name": "patch-consumer",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "patch-consumer",
+                        "version": "1.0.0",
+                        "dependencies": { "plain-dep": "1.0.0" }
+                    },
+                    "node_modules/plain-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/plain-dep/-/plain-dep-1.0.0.tgz"),
+                        "integrity": integrity
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".npmrc"),
+            format!("registry={}\n{extra_npmrc}", reg.url("")),
+        )
+        .unwrap();
+        dir
+    };
+
+    // Warm npm's cache and the Package Store with a clean install first.
+    let warm = make_project(false, "");
+    let warm_out = hooked_npm_cmd(
+        warm.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        warm_out.status.success(),
+        "warm install failed: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+
+    let store = npm_reflink_core::store::Store::new(store_dir.path());
+    let store_entry = store
+        .lookup(&parsed_integrity)
+        .expect("plain-dep must be in the Package Store");
+
+    // 1. Fast-Path Install with root `postinstall` patching `plain-dep/index.js` in place.
+    let fp_proj = make_project(true, "");
+    let fp_out = hooked_npm_cmd(
+        fp_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let fp_stderr = String::from_utf8_lossy(&fp_out.stderr);
+    assert!(
+        fp_out.status.success(),
+        "Fast-Path install with root postinstall patch failed: {fp_stderr}"
+    );
+    assert!(
+        fp_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done: {fp_stderr}"
+    );
+    let fp_index = fp_proj.path().join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&fp_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&fp_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "Fast-Path root postinstall patch must never modify the Package Store"
+    );
+
+    // 2. Extract Hook (`install-strategy=linked`) with root `postinstall` patching in place.
+    let eh_proj = make_project(true, "install-strategy=linked\n");
+    let eh_out = hooked_npm_cmd(
+        eh_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let eh_stderr = String::from_utf8_lossy(&eh_out.stderr);
+    assert!(
+        eh_out.status.success(),
+        "Extract Hook install with root postinstall patch failed: {eh_stderr}"
+    );
+    assert!(
+        eh_stderr.contains("fast-path status=fallback"),
+        "expected Extract Hook fallback for install-strategy=linked: {eh_stderr}"
+    );
+    assert!(
+        eh_stderr.contains("extract hit"),
+        "expected Extract Hook hit for plain-dep: {eh_stderr}"
+    );
+    let eh_index = eh_proj.path().join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&eh_index).unwrap(), patched_body);
+    assert_eq!(fs::metadata(&eh_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "Extract Hook root postinstall patch must never modify the Package Store"
+    );
+
+    // 3. `npm ci --ignore-scripts` followed by bare `npm install` on a project with root
+    //    `postinstall`: the first run may hardlink `plain-dep`, and the second run's `noop`
+    //    must isolate retained hardlinks before dispatching root `postinstall`.
+    let noop_proj = make_project(true, "");
+    let ign_out = hooked_npm_cmd(
+        noop_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let ign_stderr = String::from_utf8_lossy(&ign_out.stderr);
+    assert!(
+        ign_out.status.success(),
+        "initial --ignore-scripts ci failed: {ign_stderr}"
+    );
+    assert!(
+        ign_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done on --ignore-scripts ci: {ign_stderr}"
+    );
+    let bare_out = hooked_npm_cmd(
+        noop_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
+    assert!(
+        bare_out.status.success(),
+        "bare npm install after --ignore-scripts ci failed: {bare_stderr}"
+    );
+    assert!(
+        bare_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop on bare npm install: {bare_stderr}"
+    );
+    let noop_index = noop_proj.path().join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&noop_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&noop_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "bare npm install root postinstall patch must never modify the Package Store"
+    );
+
+    // 3b. Store GC between `--ignore-scripts` CI and bare `npm install`: even after `gc`
+    //     evicts the Store Entry and drops `nlink` back to 1, `noop` must restore npm's
+    //     writable mode on the retained Store-backed files before running root `postinstall`.
+    let gc_store = TempDir::new().unwrap();
+    let gc_proj = make_project(true, "");
+    let gc_ci_out = hooked_npm_cmd(
+        gc_proj.path(),
+        scratch.path(),
+        cache.path(),
+        gc_store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        gc_ci_out.status.success(),
+        "gc-sequence --ignore-scripts ci failed: {}",
+        String::from_utf8_lossy(&gc_ci_out.stderr)
+    );
+    let gc_out = Command::new(bin_path())
+        .env("NPM_REFLINK_DIR", gc_store.path())
+        .args(["gc", "--older-than", "0s"])
+        .output()
+        .unwrap();
+    assert!(
+        gc_out.status.success(),
+        "npm-reflink gc failed: {}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+    let gc_bare_out = hooked_npm_cmd(
+        gc_proj.path(),
+        scratch.path(),
+        cache.path(),
+        gc_store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let gc_bare_stderr = String::from_utf8_lossy(&gc_bare_out.stderr);
+    assert!(
+        gc_bare_out.status.success(),
+        "bare npm install after gc failed: {gc_bare_stderr}"
+    );
+    assert!(
+        gc_bare_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop after gc: {gc_bare_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(gc_proj.path().join("node_modules/plain-dep/index.js")).unwrap(),
+        patched_body
+    );
+
+    // 3c. `existing-tree` handoff when `node_modules/plain-dep` is a symlink to a sibling
+    //     checkout holding a hardlinked read-only file: retained-tree isolation must never
+    //     follow the symlink or replace inodes inside the sibling checkout.
+    let sym_proj = make_project(true, "");
+    let sibling_checkout = TempDir::new().unwrap();
+    let sibling_witness = TempDir::new().unwrap();
+    let witness_file = sibling_witness.path().join("witness.js");
+    fs::write(&witness_file, original_body).unwrap();
+    fs::set_permissions(&witness_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(
+        sibling_checkout.path().join("package.json"),
+        r#"{"name":"plain-dep","version":"1.0.0","license":"MIT","main":"index.js"}"#,
+    )
+    .unwrap();
+    let sibling_index = sibling_checkout.path().join("index.js");
+    fs::hard_link(&witness_file, &sibling_index).unwrap();
+    let sibling_ino_before = fs::symlink_metadata(&sibling_index).unwrap().ino();
+    // Point `node_modules/plain-dep` at the sibling checkout, with no `.package-lock.json` so
+    // `npm install` takes the `existing-tree` handoff. Use a no-op root `postinstall` so npm
+    // itself does not modify the linked checkout either.
+    fs::write(sym_proj.path().join("patch.js"), "").unwrap();
+    fs::create_dir(sym_proj.path().join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(
+        sibling_checkout.path(),
+        sym_proj.path().join("node_modules/plain-dep"),
+    )
+    .unwrap();
+    let sym_out = hooked_npm_cmd(
+        sym_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+    assert!(
+        sym_out.status.success(),
+        "existing-tree symlink install failed: {sym_stderr}"
+    );
+    assert!(
+        sym_stderr.contains("reason=\"existing-tree\""),
+        "expected existing-tree fallback: {sym_stderr}"
+    );
+    let sibling_meta_after = fs::symlink_metadata(&sibling_index).unwrap();
+    assert_eq!(
+        sibling_meta_after.ino(),
+        sibling_ino_before,
+        "existing-tree isolation must never replace an inode inside a symlinked checkout"
+    );
+    assert_eq!(sibling_meta_after.nlink(), 2);
+    assert_eq!(sibling_meta_after.permissions().mode() & 0o777, 0o444);
+
+    // 3d. Vanilla-installed package whose `package.json` and `index.js` were deliberately made
+    //     read-only (`0444`): hooked `npm install` (`noop`) with a root `postinstall` must
+    //     preserve both inodes and both `0444` modes because there is no Store-hardlink marker.
+    let van_ro_proj = make_project(true, "");
+    fs::write(van_ro_proj.path().join("patch.js"), "").unwrap();
+    let van_ci_out = isolated_npm_cmd(van_ro_proj.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        van_ci_out.status.success(),
+        "vanilla ci failed: {}",
+        String::from_utf8_lossy(&van_ci_out.stderr)
+    );
+    let van_pkg_json = van_ro_proj
+        .path()
+        .join("node_modules/plain-dep/package.json");
+    let van_index = van_ro_proj.path().join("node_modules/plain-dep/index.js");
+    fs::set_permissions(&van_pkg_json, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&van_index, fs::Permissions::from_mode(0o444)).unwrap();
+    let van_pkg_ino_before = fs::symlink_metadata(&van_pkg_json).unwrap().ino();
+    let van_idx_ino_before = fs::symlink_metadata(&van_index).unwrap().ino();
+    let empty_store = TempDir::new().unwrap();
+    let van_ro_out = hooked_npm_cmd(
+        van_ro_proj.path(),
+        scratch.path(),
+        cache.path(),
+        empty_store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let van_ro_stderr = String::from_utf8_lossy(&van_ro_out.stderr);
+    assert!(
+        van_ro_out.status.success(),
+        "hooked noop on vanilla read-only package failed: {van_ro_stderr}"
+    );
+    assert!(
+        van_ro_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop on vanilla read-only package: {van_ro_stderr}"
+    );
+    let van_pkg_after = fs::symlink_metadata(&van_pkg_json).unwrap();
+    let van_idx_after = fs::symlink_metadata(&van_index).unwrap();
+    assert_eq!(
+        van_pkg_after.ino(),
+        van_pkg_ino_before,
+        "vanilla package.json inode must be preserved"
+    );
+    assert_eq!(
+        van_idx_after.ino(),
+        van_idx_ino_before,
+        "vanilla index.js inode must be preserved"
+    );
+    assert_eq!(van_pkg_after.permissions().mode() & 0o777, 0o444);
+    assert_eq!(van_idx_after.permissions().mode() & 0o777, 0o444);
+
+    // 4. Root `predependencies`-only script (without `dependencies`) under Extract Hook
+    //    (`--install-strategy=linked`) must also receive private writable dependency files.
+    let predeps_proj = make_project(false, "install-strategy=linked\n");
+    fs::write(predeps_proj.path().join("patch.js"), &patch_js).unwrap();
+    fs::write(
+        predeps_proj.path().join("package.json"),
+        serde_json::json!({
+            "name": "patch-consumer",
+            "version": "1.0.0",
+            "dependencies": { "plain-dep": "1.0.0" },
+            "scripts": { "predependencies": "node patch.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let predeps_out = hooked_npm_cmd(
+        predeps_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let predeps_stderr = String::from_utf8_lossy(&predeps_out.stderr);
+    assert!(
+        predeps_out.status.success(),
+        "predependencies-only Extract Hook install failed: {predeps_stderr}"
+    );
+    assert!(
+        predeps_stderr.contains("extract hit"),
+        "expected Extract Hook hit for predependencies project: {predeps_stderr}"
+    );
+    let predeps_index = predeps_proj.path().join("node_modules/plain-dep/index.js");
+    let predeps_meta = fs::metadata(&predeps_index).unwrap();
+    assert_eq!(predeps_meta.nlink(), 1);
+    assert_ne!(
+        predeps_meta.permissions().mode() & 0o200,
+        0,
+        "predependencies-only project must keep owner write bit on dependency files"
+    );
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "predependencies script must never modify the Package Store"
+    );
+
+    // 5. `NPM_REFLINK_HARDLINKS=0` gives private writable inodes in both Fast-Path and Extract
+    //    Hook even when no root script is present.
+    for (label, extra_npmrc, expect_line) in [
+        ("fast-path", "", "fast-path status=done"),
+        ("extract-hook", "install-strategy=linked\n", "extract hit"),
+    ] {
+        let opt_proj = make_project(false, extra_npmrc);
+        let opt_out = hooked_npm_cmd(
+            opt_proj.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .env("NPM_REFLINK_HARDLINKS", "0")
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        let opt_stderr = String::from_utf8_lossy(&opt_out.stderr);
+        assert!(
+            opt_out.status.success(),
+            "NPM_REFLINK_HARDLINKS=0 ({label}) failed: {opt_stderr}"
+        );
+        assert!(
+            opt_stderr.contains(expect_line),
+            "expected `{expect_line}` for {label}: {opt_stderr}"
+        );
+        let idx = opt_proj.path().join("node_modules/plain-dep/index.js");
+        let meta = fs::metadata(&idx).unwrap();
+        assert_eq!(
+            meta.nlink(),
+            1,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must produce private inodes"
+        );
+        assert_ne!(
+            meta.permissions().mode() & 0o200,
+            0,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must keep owner write bit"
+        );
+        fs::write(&idx, patched_body).unwrap();
+        assert_eq!(
+            fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+            original_body,
+            "post-install edit with NPM_REFLINK_HARDLINKS=0 ({label}) must not modify Store Entry"
+        );
+    }
+
+    // 6. Warm `npm ci --ignore-scripts` followed by `npm install --install-strategy=nested`
+    //    (eligibility fallback that retains installed packages): `Arborist#reify` hook must
+    //    isolate retained Store-backed files before root `postinstall` patches `plain-dep`.
+    let nested_proj = make_project(true, "");
+    let nested_ci_out = hooked_npm_cmd(
+        nested_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        nested_ci_out.status.success(),
+        "warm ci --ignore-scripts before nested fallback failed: {}",
+        String::from_utf8_lossy(&nested_ci_out.stderr)
+    );
+    let nested_install_out = hooked_npm_cmd(
+        nested_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "install",
+        "--install-strategy=nested",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let nested_stderr = String::from_utf8_lossy(&nested_install_out.stderr);
+    assert!(
+        nested_install_out.status.success(),
+        "fallback npm install --install-strategy=nested failed: {nested_stderr}"
+    );
+    assert!(
+        nested_stderr.contains("fast-path status=fallback"),
+        "expected Fast-Path fallback on --install-strategy=nested: {nested_stderr}"
+    );
+    let nested_index = nested_proj.path().join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&nested_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&nested_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "fallback --install-strategy=nested root postinstall patch must not modify Store Entry"
+    );
+
+    // 6b. Same warm `npm ci --ignore-scripts` followed by `npm install --install-strategy=nested`,
+    //     but with a root `preinstall` script. On npm 12, root `preinstall` runs before
+    //     `Arborist#reify`, so `@npmcli/run-script` hook must isolate retained Store hardlinks
+    //     before `preinstall` writes to `plain-dep/index.js`.
+    let nested_pre_proj = make_project(false, "");
+    fs::write(nested_pre_proj.path().join("patch.js"), &patch_js).unwrap();
+    let mut nested_pre_pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(nested_pre_proj.path().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    nested_pre_pkg["scripts"] = serde_json::json!({ "preinstall": "node patch.js" });
+    fs::write(
+        nested_pre_proj.path().join("package.json"),
+        serde_json::to_string_pretty(&nested_pre_pkg).unwrap(),
+    )
+    .unwrap();
+    let nested_pre_ci_out = hooked_npm_cmd(
+        nested_pre_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        nested_pre_ci_out.status.success(),
+        "warm ci --ignore-scripts before nested preinstall fallback failed: {}",
+        String::from_utf8_lossy(&nested_pre_ci_out.stderr)
+    );
+    let nested_pre_install_out = hooked_npm_cmd(
+        nested_pre_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "install",
+        "--install-strategy=nested",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let nested_pre_stderr = String::from_utf8_lossy(&nested_pre_install_out.stderr);
+    assert!(
+        nested_pre_install_out.status.success(),
+        "fallback npm install --install-strategy=nested with root preinstall failed: {nested_pre_stderr}"
+    );
+    assert!(
+        nested_pre_stderr.contains("fast-path status=fallback"),
+        "expected Fast-Path fallback on --install-strategy=nested preinstall: {nested_pre_stderr}"
+    );
+    let nested_pre_index = nested_pre_proj
+        .path()
+        .join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&nested_pre_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&nested_pre_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "fallback --install-strategy=nested root preinstall patch must not modify Store Entry"
+    );
+
+    // 7. Hardlinked install on a script-free project followed by `NPM_REFLINK_HARDLINKS=0 npm
+    //    install` (`noop`): the opt-out must isolate retained Store-backed files into private
+    //    writable inodes before returning `noop`.
+    let opt_noop_proj = make_project(false, "");
+    let opt_ci_out = hooked_npm_cmd(
+        opt_noop_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        opt_ci_out.status.success(),
+        "initial script-free ci failed: {}",
+        String::from_utf8_lossy(&opt_ci_out.stderr)
+    );
+    let opt_noop_out = hooked_npm_cmd(
+        opt_noop_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .env("NPM_REFLINK_HARDLINKS", "0")
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let opt_noop_stderr = String::from_utf8_lossy(&opt_noop_out.stderr);
+    assert!(
+        opt_noop_out.status.success(),
+        "NPM_REFLINK_HARDLINKS=0 noop install failed: {opt_noop_stderr}"
+    );
+    assert!(
+        opt_noop_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop with NPM_REFLINK_HARDLINKS=0: {opt_noop_stderr}"
+    );
+    for rel in [
+        "node_modules/plain-dep/package.json",
+        "node_modules/plain-dep/index.js",
+    ] {
+        let p = opt_noop_proj.path().join(rel);
+        let meta = fs::symlink_metadata(&p).unwrap();
+        assert_eq!(
+            meta.nlink(),
+            1,
+            "NPM_REFLINK_HARDLINKS=0 noop must isolate `{rel}`"
+        );
+        assert_ne!(
+            meta.permissions().mode() & 0o200,
+            0,
+            "NPM_REFLINK_HARDLINKS=0 noop must make `{rel}` owner-writable"
+        );
+    }
+    fs::write(
+        opt_noop_proj.path().join("node_modules/plain-dep/index.js"),
+        patched_body,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "editing after NPM_REFLINK_HARDLINKS=0 noop must never modify Store Entry"
+    );
+
+    // 8. Live Store hardlink whose permissions were already changed (`chmod u+w`) before opting
+    //    out with `NPM_REFLINK_HARDLINKS=0 npm install --ignore-scripts`: must still detach from
+    //    the Store inode so project and Store no longer share the same inode.
+    let chmod_proj = make_project(false, "");
+    let chmod_ci_out = hooked_npm_cmd(
+        chmod_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        chmod_ci_out.status.success(),
+        "warm ci before chmod u+w opt-out failed: {}",
+        String::from_utf8_lossy(&chmod_ci_out.stderr)
+    );
+    let chmod_pkg_json = chmod_proj
+        .path()
+        .join("node_modules/plain-dep/package.json");
+    let store_pkg_json = store_entry.path().join("package.json");
+    let mut perms = fs::symlink_metadata(&chmod_pkg_json).unwrap().permissions();
+    perms.set_mode(perms.mode() | 0o200);
+    fs::set_permissions(&chmod_pkg_json, perms).unwrap();
+    let store_ino = fs::symlink_metadata(&store_pkg_json).unwrap().ino();
+    let chmod_opt_out = hooked_npm_cmd(
+        chmod_proj.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .env("NPM_REFLINK_HARDLINKS", "0")
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let chmod_opt_stderr = String::from_utf8_lossy(&chmod_opt_out.stderr);
+    assert!(
+        chmod_opt_out.status.success(),
+        "NPM_REFLINK_HARDLINKS=0 --ignore-scripts after chmod u+w failed: {chmod_opt_stderr}"
+    );
+    assert!(
+        chmod_opt_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop after chmod u+w opt-out: {chmod_opt_stderr}"
+    );
+    let detached_meta = fs::symlink_metadata(&chmod_pkg_json).unwrap();
+    assert_eq!(
+        detached_meta.nlink(),
+        1,
+        "mode-changed live Store hardlink must be detached to nlink == 1 on opt-out"
+    );
+    assert_ne!(
+        detached_meta.ino(),
+        store_ino,
+        "mode-changed live Store hardlink must no longer share the Store inode after opt-out"
+    );
+
+    // 9. Hardlinks created outside the Package Store inside an unmarked vanilla package (both a
+    //    writable `0644` alias and an intentionally read-only `0444` alias) must keep their shared
+    //    inodes and modes across both `NPM_REFLINK_HARDLINKS=0` Fast-Path `noop` and
+    //    `--install-strategy=nested` fallback.
+    let vanilla_link_proj = make_project(false, "");
+    let vanilla_ci_out = isolated_npm_cmd(vanilla_link_proj.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        vanilla_ci_out.status.success(),
+        "vanilla ci failed: {}",
+        String::from_utf8_lossy(&vanilla_ci_out.stderr)
+    );
+    let vanilla_pkg_json = vanilla_link_proj
+        .path()
+        .join("node_modules/plain-dep/package.json");
+    let alias_rw = vanilla_link_proj.path().join("alias-package.json");
+    fs::hard_link(&vanilla_pkg_json, &alias_rw).unwrap();
+    let expected_rw_ino = fs::symlink_metadata(&alias_rw).unwrap().ino();
+
+    let vanilla_index_js = vanilla_link_proj
+        .path()
+        .join("node_modules/plain-dep/index.js");
+    fs::set_permissions(&vanilla_index_js, fs::Permissions::from_mode(0o444)).unwrap();
+    let alias_ro = vanilla_link_proj.path().join("alias-index-ro.js");
+    fs::hard_link(&vanilla_index_js, &alias_ro).unwrap();
+    let expected_ro_ino = fs::symlink_metadata(&alias_ro).unwrap().ino();
+
+    for (label, extra_args) in [
+        (
+            "noop",
+            &["install", "--ignore-scripts", "--no-audit", "--no-fund"][..],
+        ),
+        (
+            "nested-fallback",
+            &[
+                "install",
+                "--install-strategy=nested",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ][..],
+        ),
+    ] {
+        let out = hooked_npm_cmd(
+            vanilla_link_proj.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .env("NPM_REFLINK_HARDLINKS", "0")
+        .args(extra_args)
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "NPM_REFLINK_HARDLINKS=0 ({label}) on vanilla hardlinks failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rw_meta = fs::symlink_metadata(&vanilla_pkg_json).unwrap();
+        assert_eq!(
+            rw_meta.ino(),
+            expected_rw_ino,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must preserve external writable hardlink inode"
+        );
+        assert_eq!(rw_meta.nlink(), 2);
+        let ro_meta = fs::symlink_metadata(&vanilla_index_js).unwrap();
+        assert_eq!(
+            ro_meta.ino(),
+            expected_ro_ino,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must preserve external read-only hardlink inode"
+        );
+        assert_eq!(ro_meta.nlink(), 2);
+        assert_eq!(
+            ro_meta.permissions().mode() & 0o777,
+            0o444,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must preserve external read-only hardlink mode"
+        );
+    }
+
+    // 10. Unmarked hardlink-preserving checkout copy (`cp -lR --preserve=mode,timestamps` style,
+    //     which drops directory xattrs while keeping Store inodes) followed by `chmod u+w` on
+    //     `plain-dep/package.json`: `NPM_REFLINK_HARDLINKS=0` must still detach the live Store
+    //     alias via `(st_dev, st_ino)` in both Fast-Path `noop` and `--install-strategy=nested`.
+    fn copy_hardlink_tree_no_xattr(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&from).unwrap();
+            if meta.file_type().is_dir() {
+                copy_hardlink_tree_no_xattr(&from, &to);
+            } else if meta.file_type().is_file() {
+                fs::hard_link(&from, &to).unwrap();
+            }
+        }
+    }
+
+    for (label, extra_args) in [
+        (
+            "noop",
+            &["install", "--ignore-scripts", "--no-audit", "--no-fund"][..],
+        ),
+        (
+            "nested-fallback",
+            &[
+                "install",
+                "--install-strategy=nested",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ][..],
+        ),
+    ] {
+        let src_proj = make_project(false, "");
+        let src_ci = hooked_npm_cmd(
+            src_proj.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(src_ci.status.success());
+
+        let cp_proj = TempDir::new().unwrap();
+        copy_hardlink_tree_no_xattr(src_proj.path(), cp_proj.path());
+        let cp_pkg_json = cp_proj.path().join("node_modules/plain-dep/package.json");
+        let mut cp_perms = fs::symlink_metadata(&cp_pkg_json).unwrap().permissions();
+        cp_perms.set_mode(cp_perms.mode() | 0o200);
+        fs::set_permissions(&cp_pkg_json, cp_perms).unwrap();
+        let store_pkg_ino = fs::symlink_metadata(store_entry.path().join("package.json"))
+            .unwrap()
+            .ino();
+
+        let opt_out = hooked_npm_cmd(
+            cp_proj.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .env("NPM_REFLINK_HARDLINKS", "0")
+        .args(extra_args)
+        .output()
+        .unwrap();
+        assert!(
+            opt_out.status.success(),
+            "NPM_REFLINK_HARDLINKS=0 ({label}) on unmarked cp -lR + chmod u+w failed: {}",
+            String::from_utf8_lossy(&opt_out.stderr)
+        );
+        let detached = fs::symlink_metadata(&cp_pkg_json).unwrap();
+        assert_ne!(
+            detached.ino(),
+            store_pkg_ino,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must detach unmarked Store hardlink after chmod u+w"
+        );
+    }
+}

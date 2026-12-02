@@ -158,6 +158,16 @@ pub enum SwapHandleKind {
 /// `npm-reflink-fs::Materializer` (with APFS `clonefile`, Linux `FICLONE`, hardlinks, atomic
 /// `RENAME_SWAP`/`RENAME_EXCHANGE`, project-level locking, and stale sibling cleanup).
 pub trait PackageMaterializer: Send + Sync {
+    /// Probes filesystem capabilities once upfront between a Store Entry directory `src_dir` and
+    /// a staging directory `dst_dir` so parallel workers read a warm cache instead of racing on
+    /// per-package probes.
+    ///
+    /// When `needs_clone` is `false`, a same-device Linux install only needs to confirm hardlinks
+    /// without creating a `FICLONE` scratch file. Defaults to a no-op for test doubles.
+    fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
+        let _ = (src_dir, dst_dir, needs_clone);
+    }
+
     /// Materializes the Store Entry `entry` into the non-existent path `dst`. When `mutable` is
     /// `true` (`hasInstallScript`), never hardlinks, and a writable Store Entry
     /// ([`StoreEntry::kind`]) is never hardlinked either.
@@ -172,6 +182,32 @@ pub trait PackageMaterializer: Send + Sync {
         mutable: bool,
         npm_umask: Umask,
     ) -> io::Result<()>;
+
+    /// Atomically replaces a hardlinked regular file `path` (`nlink > 1`) with a private writable
+    /// file (via `FICLONE` where supported, otherwise a byte copy) having npm's mode under
+    /// `contents_umask`, without modifying the shared Store Entry inode.
+    fn isolate_hardlinked_file(&self, path: &Path, contents_umask: Umask) -> io::Result<()> {
+        let _ = (path, contents_umask);
+        Ok(())
+    }
+
+    /// Returns `true` when `dir` (without following symlinks) carries the Store-hardlink
+    /// provenance marker written when Materialization hardlinked files from the Package Store.
+    fn has_hardlink_marker(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
+    /// Removes the Store-hardlink provenance marker from `dir` after its files are isolated.
+    fn clear_hardlink_marker(&self, dir: &Path) {
+        let _ = dir;
+    }
+
+    /// Returns `true` when hardlink Materialization is enabled (`NPM_REFLINK_HARDLINKS` is not
+    /// `"0"`).
+    fn hardlinks_enabled(&self) -> bool {
+        true
+    }
 
     /// Copies an extracted package `src` into the non-existent Ingestion staging path `dst`,
     /// never hardlinking, keeping every file's execute bits exactly so the Store Entry records
@@ -1078,6 +1114,11 @@ pub fn run_fast_path(
             IneligibleReason::ScriptPolicy { code, .. } => code,
             other => other.to_string(),
         };
+        if plan.command == InstallCommand::Install && code == ROOT_PREINSTALL_REASON {
+            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+            let _ =
+                isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true);
+        }
         return Ok(emit_fallback(&code, &timings).with_all_reasons(opts));
     }
 
@@ -1093,7 +1134,7 @@ pub fn run_fast_path(
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
         if up_to_date {
-            return Ok(build_noop_or_fallback(
+            let res = build_noop_or_fallback(
                 opts,
                 &plan,
                 &manifests,
@@ -1101,9 +1142,34 @@ pub fn run_fast_path(
                 npm_major,
                 &timings,
                 total_start,
-            ));
+            );
+            let need_isolate = !materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts
+                    && (root_has_project_scripts(&manifests.root, &opts.cwd)
+                        || !res.script_plan.is_empty()));
+            if res.status == FastPathStatus::Noop && need_isolate {
+                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+                isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true)?;
+            }
+            return Ok(res);
         }
         if has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots) {
+            // Before handing off to vanilla npm (which retains unchanged packages from an earlier
+            // `--ignore-scripts` install), break any Store Entry hardlinks when hardlinks are
+            // disabled or project lifecycle scripts will run so those scripts see private writable
+            // files.
+            if !materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &manifests))
+            {
+                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+                let _ = isolate_hardlinked_packages(
+                    &opts.cwd,
+                    &plan,
+                    store.as_ref(),
+                    materializer,
+                    true,
+                );
+            }
             return Ok(emit_fallback(EXISTING_TREE_REASON, &timings));
         }
     }
@@ -1230,6 +1296,7 @@ pub fn run_fast_path(
             &policy,
             npm_major,
             &required_nm_roots,
+            materializer,
             &timings,
             total_start,
         ) {
@@ -1306,6 +1373,16 @@ pub fn run_fast_path(
 
     // 6. Materialize packages in parallel, depth-by-depth so parent packages always exist before
     //    nested `node_modules` are created inside them (required by macOS APFS `clonefile`).
+    //    When a root or workspace lifecycle script will run (for example `patch-package` in root
+    //    `postinstall`), materialize every package with private inodes (`all_mutable = true`:
+    //    `FICLONE` on Linux Btrfs/XFS, copy on ext4) so in-place dependency patches neither fail
+    //    with `EACCES` nor modify a shared Store Entry during a privileged install.
+    let all_mutable = !plan.ignore_scripts
+        && (root_has_project_scripts(&manifests.root, &opts.cwd)
+            || resolved_scripts
+                .script_plan
+                .iter()
+                .any(|script| script.is_workspace));
     let t_mat = Instant::now();
     materialize_plan_nodes(
         &opts.cwd,
@@ -1313,6 +1390,7 @@ pub fn run_fast_path(
         &store,
         &staged_nm_roots,
         &resolved_scripts.extra_mutable_paths,
+        all_mutable,
         materializer,
     )?;
     timings.materialize = t_mat.elapsed();
@@ -1361,6 +1439,7 @@ pub fn run_fast_path(
             &policy,
             npm_major,
             &required_nm_roots,
+            materializer,
             &timings,
             total_start,
         ) {
@@ -2244,12 +2323,13 @@ fn revalidate_under_lock(
     policy: &Policy,
     npm_major: u32,
     required_nm_roots: &BTreeSet<String>,
+    materializer: &dyn PackageMaterializer,
     timings: &PhaseTimings,
     total_start: Instant,
 ) -> Option<FastPathResult> {
     let is_install = plan.command == InstallCommand::Install;
     if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
-        return Some(build_noop_or_fallback(
+        let res = build_noop_or_fallback(
             opts,
             plan,
             manifests,
@@ -2257,21 +2337,675 @@ fn revalidate_under_lock(
             npm_major,
             timings,
             total_start,
-        ));
+        );
+        let need_isolate = !materializer.hardlinks_enabled()
+            || (!plan.ignore_scripts
+                && (root_has_project_scripts(&manifests.root, &opts.cwd)
+                    || !res.script_plan.is_empty()));
+        if res.status == FastPathStatus::Noop && need_isolate {
+            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+            let _ =
+                isolate_hardlinked_packages(&opts.cwd, plan, store.as_ref(), materializer, false);
+        }
+        return Some(res);
     }
-    let reason =
-        if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots) {
-            EXISTING_TREE_REASON
-        } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
-            UNSAFE_COMMIT_REASON
-        } else {
-            return None;
-        };
+    let reason = if is_install
+        && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
+    {
+        if !materializer.hardlinks_enabled()
+            || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+        {
+            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+            let _ =
+                isolate_hardlinked_packages(&opts.cwd, plan, store.as_ref(), materializer, false);
+        }
+        EXISTING_TREE_REASON
+    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+        UNSAFE_COMMIT_REASON
+    } else {
+        return None;
+    };
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
     }
     Some(FastPathResult::fallback(reason, elapsed))
+}
+
+/// Returns `true` when the root manifest declares any lifecycle script that npm runs during
+/// `install` or `ci` (including `predependencies`, `dependencies`, `postdependencies`, and
+/// `binding.gyp`).
+fn root_has_project_scripts(root: &Manifest<'_>, cwd: &Path) -> bool {
+    root.has_install_lifecycle_script(cwd)
+        || ["predependencies", "dependencies", "postdependencies"]
+            .iter()
+            .any(|event| root.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
+}
+
+/// Returns `true` when the root manifest or any workspace manifest declares an install lifecycle
+/// script.
+fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
+    root_has_project_scripts(&manifests.root, cwd)
+        || manifests
+            .workspaces
+            .iter()
+            .any(|(rel, ws)| !ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+}
+
+/// Breaks any Store Entry hardlinks (`nlink > 1`) and restores writability on read-only
+/// Store-backed files (whose `nlink` may have dropped to `1` after `npm-reflink gc` evicted the
+/// Store Entry) inside installed dependency directories (both registry and Git packages) so
+/// project lifecycle scripts such as `patch-package` see private writable files even after an
+/// earlier `--ignore-scripts` install.
+///
+/// Never follows symlinks at any path component or inside packages (leaving linked checkouts
+/// untouched), never modifies any shared inode in place, and preserves intentionally read-only
+/// files in packages whose manifest is already writable. Only acquires the project lock (when
+/// `acquire_lock` is `true`) if at least one file actually needs isolation.
+fn isolate_hardlinked_packages(
+    cwd: &Path,
+    plan: &Plan,
+    store: Option<&Store>,
+    materializer: &dyn PackageMaterializer,
+    acquire_lock: bool,
+) -> Result<(), FastPathError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cwd, plan, store, materializer, acquire_lock);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    {
+        let contents_umask = materializer.umask().union(Umask::new(plan.npm_umask));
+        let owner_writable_under_umask = (contents_umask.file_mode(0) & 0o200) != 0;
+
+        let mut lockfile_digests: Option<LockfileDigests> = None;
+        let mut git_entries: Option<Vec<PathBuf>> = None;
+        let pkg_dirs: Vec<(&str, PathBuf, Option<PathBuf>, bool)> = plan
+            .nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+                )
+            })
+            .filter(|node| is_real_dir_under(cwd, &node.path))
+            .map(|node| {
+                let dir = cwd.join(&node.path);
+                let has_marker = materializer.has_hardlink_marker(&dir);
+                let store_dir = if has_marker {
+                    None
+                } else {
+                    store.and_then(|s| {
+                        let direct = match &node.kind {
+                            PlannedNodeKind::Package { integrity, .. } => {
+                                Integrity::parse(integrity).ok()
+                            }
+                            _ => None,
+                        };
+                        let integrity = direct.or_else(|| {
+                            lockfile_digests
+                                .get_or_insert_with(|| load_lockfile_digests(cwd))
+                                .integrities
+                                .get(&node.path)
+                                .copied()
+                        });
+                        let entry = integrity.map(|i| s.entry_path(&i));
+                        if !matches!(node.kind, PlannedNodeKind::Git { .. }) {
+                            return entry;
+                        }
+                        // A Git dependency's lockfile integrity (when recorded at all) need not
+                        // name the Store Entry the Git Memo resolved, so confirm the alias by
+                        // inode against the lockfile entry and every Git Memo entry.
+                        let memo = git_entries.get_or_insert_with(|| git_memo_entry_paths(s));
+                        let candidates: Vec<&Path> = entry
+                            .iter()
+                            .chain(memo.iter())
+                            .map(PathBuf::as_path)
+                            .collect();
+                        find_aliased_store_entry(&dir, &candidates).or(entry)
+                    })
+                };
+                (node.path.as_str(), dir, store_dir, has_marker)
+            })
+            .collect();
+
+        let needs_work = pkg_dirs.par_iter().any(|(_, dir, store_dir, has_marker)| {
+            dir_needs_isolation(
+                dir,
+                store_dir.as_deref(),
+                *has_marker,
+                owner_writable_under_umask,
+            )
+        });
+        if !needs_work {
+            return Ok(());
+        }
+
+        let _lock = if acquire_lock {
+            let root_nm = cwd.join("node_modules");
+            match materializer.acquire_project_lock(&root_nm) {
+                Ok(guard) => Some(guard),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => None,
+                Err(source) => {
+                    return Err(FastPathError::Io {
+                        operation: "acquire_project_lock",
+                        path: root_nm,
+                        source,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        pkg_dirs
+            .par_iter()
+            .try_for_each(|(rel, dir, store_dir, has_marker)| {
+                // Re-verify under lock that no component became a symlink since discovery.
+                if !is_real_dir_under(cwd, rel) {
+                    return Ok(());
+                }
+                isolate_hardlinked_files_in_dir(
+                    dir,
+                    store_dir.as_deref(),
+                    materializer,
+                    contents_umask,
+                    *has_marker,
+                    owner_writable_under_umask,
+                )?;
+                if *has_marker {
+                    materializer.clear_hardlink_marker(dir);
+                }
+                Ok(())
+            })
+    }
+}
+
+/// Returns `true` when every component of `rel` under `root` exists and is a real directory
+/// (never a symlink), preventing retained-tree walks from following linked checkouts.
+#[cfg(unix)]
+fn is_real_dir_under(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for component in rel.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return false;
+        }
+        cur.push(component);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `mode` matches a read-only Store Entry regular file
+/// (`0o444 | (exec_bits & 0o111)` with no special bits).
+#[cfg(unix)]
+fn is_store_readonly_file_mode(mode: u32) -> bool {
+    (mode & 0o666) == 0o444 && (mode & 0o7000) == 0
+}
+
+/// Isolates Store-backed read-only hardlinked files across existing `node_modules` trees under
+/// `cwd` (root `node_modules`, workspace `<ws>/node_modules`, nested `node_modules`, and
+/// `install-strategy=linked` `.store` entries) without requiring a Fast-Path [`Plan`].
+///
+/// Used by the Extract Hook worker before `Arborist#reify` and `@npmcli/run-script` on fallback
+/// installs (`npm install --install-strategy=nested`, `npm install <pkg>`, `npm update`, etc.)
+/// whenever project lifecycle scripts are enabled or `NPM_REFLINK_HARDLINKS=0` is set. Never
+/// follows symlinks and never modifies unrelated vanilla-installed files (user hardlinks — both
+/// writable and intentionally read-only — stay untouched; Store-provenance packages marked with
+/// `user.npm_reflink.hardlinked` or matching the Package Store Entry's `(st_dev, st_ino)` detach
+/// all live links including mode-changed ones).
+pub fn isolate_hardlinked_tree_in_cwd(
+    cwd: &Path,
+    store: &Store,
+    materializer: &dyn PackageMaterializer,
+    npm_umask: Umask,
+) -> Result<(), FastPathError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cwd, store, materializer, npm_umask);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    {
+        let contents_umask = materializer.umask().union(npm_umask);
+        let owner_writable_under_umask = (contents_umask.file_mode(0) & 0o200) != 0;
+
+        let mut nm_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        let root_nm = cwd.join("node_modules");
+        if fs::symlink_metadata(&root_nm).is_ok_and(|m| m.file_type().is_dir()) {
+            nm_roots.insert(root_nm.clone());
+        }
+        if let Ok(manifests) = ProjectManifests::load_from_dir(cwd) {
+            for ws_rel in manifests.workspaces.keys() {
+                let ws_nm_rel = format!("{ws_rel}/node_modules");
+                if is_real_dir_under(cwd, &ws_nm_rel) {
+                    nm_roots.insert(cwd.join(&ws_nm_rel));
+                }
+            }
+        }
+        if nm_roots.is_empty() {
+            return Ok(());
+        }
+
+        let mut raw_pkg_dirs: Vec<PathBuf> = Vec::new();
+        for nm_root in &nm_roots {
+            collect_real_package_dirs_in_nm(nm_root, &mut raw_pkg_dirs);
+        }
+        let mut lockfile_digests: Option<LockfileDigests> = None;
+        let mut git_entries: Option<Vec<PathBuf>> = None;
+        let pkg_dirs: Vec<(PathBuf, Option<PathBuf>, bool)> = raw_pkg_dirs
+            .into_iter()
+            .map(|dir| {
+                let has_marker = materializer.has_hardlink_marker(&dir);
+                let store_dir = if has_marker {
+                    None
+                } else {
+                    let digests =
+                        lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
+                    let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
+                    let lockfile_entry = rel
+                        .and_then(|rel| digests.integrities.get(rel))
+                        .map(|i| store.entry_path(i));
+                    let trusted_registry = rel.is_some_and(|rel| {
+                        !digests.git.contains(rel) && digests.actual.contains(rel)
+                    });
+                    match lockfile_entry {
+                        // A registry digest the hidden lockfile confirms names the Store Entry
+                        // directly.
+                        Some(entry) if trusted_registry => Some(entry),
+                        // A Git dependency's digest (the tarball npm packed), or one known only
+                        // from a possibly stale root lockfile, need not name the Store Entry the
+                        // package aliases, so keep it only on an inode match.
+                        Some(entry)
+                            if find_aliased_store_entry(&dir, &[entry.as_path()]).is_some() =>
+                        {
+                            Some(entry)
+                        }
+                        // No lockfile digest, or an unconfirmed digest naming another entry:
+                        // confirm the alias by inode against every Git Memo entry.
+                        lockfile_entry => {
+                            let memo =
+                                git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
+                            let candidates: Vec<&Path> =
+                                memo.iter().map(PathBuf::as_path).collect();
+                            find_aliased_store_entry(&dir, &candidates).or(lockfile_entry)
+                        }
+                    }
+                };
+                (dir, store_dir, has_marker)
+            })
+            .collect();
+
+        let needs_work = pkg_dirs.par_iter().any(|(dir, store_dir, has_marker)| {
+            dir_needs_isolation(
+                dir,
+                store_dir.as_deref(),
+                *has_marker,
+                owner_writable_under_umask,
+            )
+        });
+        if !needs_work {
+            return Ok(());
+        }
+
+        let _lock = match materializer.acquire_project_lock(&root_nm) {
+            Ok(guard) => Some(guard),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => None,
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "acquire_project_lock",
+                    path: root_nm,
+                    source,
+                });
+            }
+        };
+
+        pkg_dirs
+            .par_iter()
+            .try_for_each(|(dir, store_dir, has_marker)| {
+                let Some(rel) = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str()) else {
+                    return Ok(());
+                };
+                if !is_real_dir_under(cwd, rel) {
+                    return Ok(());
+                }
+                isolate_hardlinked_files_in_dir(
+                    dir,
+                    store_dir.as_deref(),
+                    materializer,
+                    contents_umask,
+                    *has_marker,
+                    owner_writable_under_umask,
+                )?;
+                if *has_marker {
+                    materializer.clear_hardlink_marker(dir);
+                }
+                Ok(())
+            })
+    }
+}
+
+/// Returns the read-only Store Entry paths of every Git Memo record in `store`.
+#[cfg(unix)]
+fn git_memo_entry_paths(store: &Store) -> Vec<PathBuf> {
+    GitMemo::new(store.root())
+        .recorded_integrities()
+        .iter()
+        .map(|integrity| store.entry_path(integrity))
+        .collect()
+}
+
+/// Returns the candidate Store Entry directory that shares an inode (`st_dev`, `st_ino`) with a
+/// live hardlinked (`nlink > 1`) regular file of the package at `dir`, if any.
+///
+/// Only files with a confirmed Store alias select an entry, so user-created hardlinks in
+/// vanilla-installed packages never match. Walks the whole package until a match (unrelated
+/// hardlinks never hide a later Store alias), never follows symlinks, and skips nested
+/// `node_modules`.
+#[cfg(unix)]
+fn find_aliased_store_entry(dir: &Path, candidates: &[&Path]) -> Option<PathBuf> {
+    if candidates.is_empty() {
+        return None;
+    }
+    find_aliased_store_entry_in(dir, Path::new(""), candidates)
+}
+
+#[cfg(unix)]
+fn find_aliased_store_entry_in(dir: &Path, rel: &Path, candidates: &[&Path]) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let child_rel = rel.join(&name);
+        let found = if meta.file_type().is_file() {
+            if meta.nlink() <= 1 {
+                continue;
+            }
+            candidates.iter().find_map(|candidate| {
+                let store_meta = fs::symlink_metadata(candidate.join(&child_rel)).ok()?;
+                (store_meta.file_type().is_file()
+                    && store_meta.dev() == meta.dev()
+                    && store_meta.ino() == meta.ino())
+                .then(|| candidate.to_path_buf())
+            })
+        } else if meta.file_type().is_dir() {
+            find_aliased_store_entry_in(&path, &child_rel, candidates)
+        } else {
+            None
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Per-package digests and Git sources from `node_modules/.package-lock.json` and
+/// `package-lock.json` (the first digest found wins).
+#[cfg(unix)]
+#[derive(Default)]
+struct LockfileDigests {
+    integrities: BTreeMap<String, Integrity>,
+    /// Package paths whose `resolved` is a Git URL.
+    git: BTreeSet<String>,
+    /// Package paths the hidden lockfile records, which describes the installed tree. The root
+    /// lockfile alone can be stale (for example, after `npm install --package-lock-only`).
+    actual: BTreeSet<String>,
+}
+
+#[cfg(unix)]
+fn load_lockfile_digests(cwd: &Path) -> LockfileDigests {
+    let mut out = LockfileDigests::default();
+    for rel in ["node_modules/.package-lock.json", "package-lock.json"] {
+        let Ok(bytes) = fs::read(cwd.join(rel)) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (pkg_path, pkg_val) in packages {
+            if pkg_path.is_empty() {
+                continue;
+            }
+            if rel == "node_modules/.package-lock.json" {
+                out.actual.insert(pkg_path.clone());
+            }
+            if !out.integrities.contains_key(pkg_path)
+                && let Some(raw) = pkg_val.get("integrity").and_then(serde_json::Value::as_str)
+                && let Ok(integrity) = Integrity::parse(raw)
+            {
+                out.integrities.insert(pkg_path.clone(), integrity);
+            }
+            if pkg_val
+                .get("resolved")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|r| r.starts_with("git+") || r.starts_with("git://"))
+            {
+                out.git.insert(pkg_path.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn collect_real_package_dirs_in_nm(nm_dir: &Path, out: &mut Vec<PathBuf>) {
+    if !fs::symlink_metadata(nm_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(nm_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        if name_str == ".store" {
+            if let Ok(store_entries) = fs::read_dir(&path) {
+                for store_entry in store_entries.flatten() {
+                    let entry_path = store_entry.path();
+                    if fs::symlink_metadata(&entry_path).is_ok_and(|m| m.file_type().is_dir()) {
+                        collect_real_package_dirs_in_nm(&entry_path.join("node_modules"), out);
+                    }
+                }
+            }
+            continue;
+        }
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if name_str.starts_with('@') {
+            if let Ok(scoped_entries) = fs::read_dir(&path) {
+                for scoped in scoped_entries.flatten() {
+                    let pkg_path = scoped.path();
+                    if fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.file_type().is_dir()) {
+                        out.push(pkg_path.clone());
+                        collect_real_package_dirs_in_nm(&pkg_path.join("node_modules"), out);
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(path.clone());
+        collect_real_package_dirs_in_nm(&path.join("node_modules"), out);
+    }
+}
+
+#[cfg(unix)]
+fn file_needs_isolation(
+    meta: &fs::Metadata,
+    store_file: Option<&Path>,
+    has_marker: bool,
+    owner_writable_under_umask: bool,
+) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if meta.nlink() > 1 {
+        if has_marker {
+            // Package root carries `user.npm_reflink.hardlinked`: detach every live hardlink
+            // (including mode-changed Store links and cross-checkout links whose Store Entry was
+            // later GC'd).
+            return true;
+        }
+        // Without a marker (for example, a `cp -lR` copy that stripped xattrs or a filesystem
+        // without user xattrs), verify exact `(st_dev, st_ino)` identity against the Store Entry.
+        // Unrelated user hardlinks (both writable and intentionally read-only) have a different
+        // inode and are preserved.
+        if let Some(store_path) = store_file
+            && let Ok(store_meta) = fs::symlink_metadata(store_path)
+            && store_meta.file_type().is_file()
+            && store_meta.dev() == meta.dev()
+            && store_meta.ino() == meta.ino()
+        {
+            return true;
+        }
+        return false;
+    }
+
+    has_marker
+        && owner_writable_under_umask
+        && is_store_readonly_file_mode(meta.permissions().mode())
+}
+
+#[cfg(unix)]
+fn dir_needs_isolation(
+    dir: &Path,
+    store_dir: Option<&Path>,
+    has_marker: bool,
+    owner_writable_under_umask: bool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let child_store = store_dir.map(|s| s.join(&name));
+        let ft = meta.file_type();
+        if ft.is_file() {
+            if file_needs_isolation(
+                &meta,
+                child_store.as_deref(),
+                has_marker,
+                owner_writable_under_umask,
+            ) {
+                return true;
+            }
+        } else if ft.is_dir()
+            && dir_needs_isolation(
+                &path,
+                child_store.as_deref(),
+                has_marker,
+                owner_writable_under_umask,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn isolate_hardlinked_files_in_dir(
+    dir: &Path,
+    store_dir: Option<&Path>,
+    materializer: &dyn PackageMaterializer,
+    contents_umask: Umask,
+    has_marker: bool,
+    owner_writable_under_umask: bool,
+) -> Result<(), FastPathError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(FastPathError::Io {
+                operation: "read_dir",
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| FastPathError::Io {
+            operation: "read_dir",
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        if name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "symlink_metadata",
+                    path,
+                    source,
+                });
+            }
+        };
+        let child_store = store_dir.map(|s| s.join(&name));
+        let ft = meta.file_type();
+        if ft.is_file() {
+            if file_needs_isolation(
+                &meta,
+                child_store.as_deref(),
+                has_marker,
+                owner_writable_under_umask,
+            ) {
+                materializer
+                    .isolate_hardlinked_file(&path, contents_umask)
+                    .map_err(|source| FastPathError::Io {
+                        operation: "isolate_hardlinked_file",
+                        path,
+                        source,
+                    })?;
+            }
+        } else if ft.is_dir() {
+            isolate_hardlinked_files_in_dir(
+                &path,
+                child_store.as_deref(),
+                materializer,
+                contents_umask,
+                has_marker,
+                owner_writable_under_umask,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` when root `node_modules` or any workspace `node_modules` already contains state
@@ -2439,20 +3173,24 @@ fn collect_sha1_aliases(
     aliases
 }
 
-fn open_store(opts: &FastPathOptions, copier: Arc<dyn TreeCopier>) -> Result<Store, FastPathError> {
-    let root = if let Some(dir) = &opts.store_dir {
-        dir.clone()
+fn resolve_store_root_for_opts(opts: &FastPathOptions) -> Result<PathBuf, FastPathError> {
+    if let Some(dir) = &opts.store_dir {
+        Ok(dir.clone())
     } else if let Some(env_dir) = opts
         .env
         .get(crate::store::STORE_DIR_ENV)
         .filter(|v| !v.is_empty())
     {
-        PathBuf::from(env_dir)
+        Ok(PathBuf::from(env_dir))
     } else if let Some(home) = &opts.home {
-        home.join(crate::store::DEFAULT_STORE_DIR_NAME)
+        Ok(home.join(crate::store::DEFAULT_STORE_DIR_NAME))
     } else {
-        crate::store::default_store_root()?
-    };
+        Ok(crate::store::default_store_root()?)
+    }
+}
+
+fn open_store(opts: &FastPathOptions, copier: Arc<dyn TreeCopier>) -> Result<Store, FastPathError> {
+    let root = resolve_store_root_for_opts(opts)?;
     Ok(Store::with_shared_copier(root, copier))
 }
 
@@ -2520,6 +3258,7 @@ fn materialize_plan_nodes(
     store: &Store,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     extra_mutable_paths: &BTreeSet<String>,
+    all_mutable: bool,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(), FastPathError> {
     // Resolve every unique integrity once. If any entry is read-only and this store publishes
@@ -2557,6 +3296,26 @@ fn materialize_plan_nodes(
         } else {
             BTreeMap::new()
         };
+
+    // Probe filesystem capabilities once upfront for each staged root before starting parallel
+    // Rayon workers, avoiding a thundering herd of per-package probes on a cold cache.
+    if let Some(sample_entry) = entries
+        .values()
+        .find(|entry| entry.path().join("package.json").is_file())
+        .or_else(|| entries.values().next())
+    {
+        let contents_mask = materializer.umask().union(Umask::new(plan.npm_umask));
+        let needs_clone = all_mutable
+            || contents_mask.hides_from_group_or_other()
+            || entries.values().any(|e| e.kind() == EntryKind::Writable)
+            || plan.nodes.iter().any(|n| {
+                matches!(n.kind, PlannedNodeKind::Package { .. })
+                    && (n.mutable || extra_mutable_paths.contains(&n.path))
+            });
+        for staged_root in staged_nm_roots.values() {
+            materializer.prepare_pair(sample_entry.path(), staged_root, needs_clone);
+        }
+    }
 
     let mut by_depth: BTreeMap<usize, Vec<&PlannedNode>> = BTreeMap::new();
     for node in &plan.nodes {
@@ -2622,7 +3381,8 @@ fn materialize_plan_nodes(
                         .get_or_init(|| store.migrate(entry).unwrap_or_else(|_| (*entry).clone())),
                     None => *entry,
                 };
-                let mutable = node.mutable || extra_mutable_paths.contains(&node.path);
+                let mutable =
+                    all_mutable || node.mutable || extra_mutable_paths.contains(&node.path);
                 materializer
                     .materialize_package(entry, dst, mutable, Umask::new(plan.npm_umask))
                     .map_err(|source| FastPathError::Materialize {
@@ -2916,5 +3676,434 @@ mod tests {
         // Real package directory -> existing tree.
         fs::create_dir(nm.join("left-pad")).unwrap();
         assert!(dir_has_existing_tree(&nm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly() {
+        use std::{
+            os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+            sync::Mutex,
+        };
+
+        struct CopyIsolator {
+            marked: Mutex<BTreeSet<PathBuf>>,
+        }
+
+        impl PackageMaterializer for CopyIsolator {
+            fn materialize_package(
+                &self,
+                _entry: &StoreEntry,
+                _dst: &Path,
+                _mutable: bool,
+                _npm_umask: Umask,
+            ) -> io::Result<()> {
+                unreachable!()
+            }
+            fn isolate_hardlinked_file(
+                &self,
+                path: &Path,
+                contents_umask: Umask,
+            ) -> io::Result<()> {
+                let meta = fs::symlink_metadata(path)?;
+                let bytes = fs::read(path)?;
+                let tmp = path.with_extension("iso-tmp");
+                fs::write(&tmp, bytes)?;
+                let mode = contents_umask.file_mode(meta.permissions().mode());
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+                fs::rename(&tmp, path)
+            }
+            fn has_hardlink_marker(&self, dir: &Path) -> bool {
+                self.marked.lock().unwrap().contains(dir)
+            }
+            fn clear_hardlink_marker(&self, dir: &Path) {
+                self.marked.lock().unwrap().remove(dir);
+            }
+            fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+                unreachable!()
+            }
+            fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+                Ok(Box::new(()))
+            }
+            fn stage_swap(
+                &self,
+                _staging: &Path,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+                _touch_after_preserve: Option<&str>,
+            ) -> io::Result<SwapHandle> {
+                unreachable!()
+            }
+            fn stage_remove(
+                &self,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+            ) -> io::Result<Option<SwapHandle>> {
+                unreachable!()
+            }
+            fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+                unreachable!()
+            }
+            fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+                unreachable!()
+            }
+            fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn umask(&self) -> Umask {
+                Umask::new(0o022)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().join("project");
+        let nm = cwd.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+
+        // 1. Store-evicted package (marked as Store-hardlinked, `nlink == 1` after `gc`,
+        //    `package.json` and `index.js` still `0444`).
+        let evicted = nm.join("evicted-pkg");
+        fs::create_dir(&evicted).unwrap();
+        fs::write(evicted.join("package.json"), r#"{"name":"evicted-pkg"}"#).unwrap();
+        fs::write(evicted.join("index.js"), "orig\n").unwrap();
+        fs::set_permissions(
+            evicted.join("package.json"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(evicted.join("index.js"), fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 2. Vanilla-installed package whose manifest and files were deliberately made `0444`
+        //    and `0400` (NOT marked as Store-hardlinked, `nlink == 1`).
+        let vanilla_ro = nm.join("vanilla-ro-pkg");
+        fs::create_dir(&vanilla_ro).unwrap();
+        fs::write(
+            vanilla_ro.join("package.json"),
+            r#"{"name":"vanilla-ro-pkg"}"#,
+        )
+        .unwrap();
+        fs::write(vanilla_ro.join("index.js"), "keep-444\n").unwrap();
+        fs::write(vanilla_ro.join("secret.key"), "keep-400\n").unwrap();
+        fs::set_permissions(
+            vanilla_ro.join("package.json"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            vanilla_ro.join("index.js"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            vanilla_ro.join("secret.key"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let vanilla_pkg_ino_before = fs::symlink_metadata(vanilla_ro.join("package.json"))
+            .unwrap()
+            .ino();
+        let vanilla_idx_ino_before = fs::symlink_metadata(vanilla_ro.join("index.js"))
+            .unwrap()
+            .ino();
+
+        // 3. Retained Git dependency with hardlinked read-only file (`nlink == 2`).
+        let git_witness = tmp.path().join("git-store-index.js");
+        fs::write(&git_witness, "git-orig\n").unwrap();
+        fs::set_permissions(&git_witness, fs::Permissions::from_mode(0o444)).unwrap();
+        let git_pkg = nm.join("git-pkg");
+        fs::create_dir(&git_pkg).unwrap();
+        fs::hard_link(&git_witness, git_pkg.join("index.js")).unwrap();
+
+        // 4. Symlinked package path pointing to a sibling checkout with a hardlinked file.
+        let sibling = tmp.path().join("sibling-checkout");
+        let sibling_witness = tmp.path().join("sibling-witness.js");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(&sibling_witness, "sibling\n").unwrap();
+        fs::set_permissions(&sibling_witness, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&sibling_witness, sibling.join("index.js")).unwrap();
+        let sibling_ino_before = fs::symlink_metadata(sibling.join("index.js"))
+            .unwrap()
+            .ino();
+        std::os::unix::fs::symlink(&sibling, nm.join("linked-pkg")).unwrap();
+
+        // 5. Unmarked `cp -lR`-style copy whose file shares `(st_dev, st_ino)` with a Store Entry
+        //    and had `chmod u+w` applied (mode `0644`, `nlink == 2`, no xattr marker).
+        let store_root = tmp.path().join("store");
+        let store = Store::new(&store_root);
+        let cp_integrity = Integrity::from_sha512_bytes([0xAB; 64]);
+        let store_entry_dir = store.entry_path(&cp_integrity);
+        fs::create_dir_all(&store_entry_dir).unwrap();
+        let store_pkg_json = store_entry_dir.join("package.json");
+        fs::write(&store_pkg_json, r#"{"name":"cp-lr-pkg"}"#).unwrap();
+        let cp_lr_pkg = nm.join("cp-lr-pkg");
+        fs::create_dir(&cp_lr_pkg).unwrap();
+        fs::hard_link(&store_pkg_json, cp_lr_pkg.join("package.json")).unwrap();
+        fs::set_permissions(
+            cp_lr_pkg.join("package.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let store_pkg_ino = fs::symlink_metadata(&store_pkg_json).unwrap().ino();
+
+        // 6. Unmarked vanilla package with an intentionally read-only (`0444`) hardlink alias
+        //    outside the Package Store (`nlink == 2`, inode != Store).
+        let vanilla_ro_alias = tmp.path().join("vanilla-ro-alias.json");
+        fs::hard_link(vanilla_ro.join("package.json"), &vanilla_ro_alias).unwrap();
+
+        // 7. Unmarked Git dependency with no integrity in the plan or either lockfile whose
+        //    read-only file aliases a Store Entry named only by a Git Memo record.
+        let git_memo_integrity = Integrity::from_sha512_bytes([0xCD; 64]);
+        crate::integrity_lookup::write_record(
+            &store_root.join(crate::store::STORE_VERSION_DIR).join("git"),
+            "memo-key",
+            &git_memo_integrity.to_sri(),
+        )
+        .unwrap();
+        let git_memo_entry = store.entry_path(&git_memo_integrity);
+        fs::create_dir_all(git_memo_entry.join("lib")).unwrap();
+        let git_memo_file = git_memo_entry.join("lib/index.js");
+        fs::write(&git_memo_file, "git-memo\n").unwrap();
+        fs::set_permissions(&git_memo_file, fs::Permissions::from_mode(0o444)).unwrap();
+        let unmarked_git = nm.join("unmarked-git-pkg");
+        fs::create_dir_all(unmarked_git.join("lib")).unwrap();
+        fs::hard_link(&git_memo_file, unmarked_git.join("lib/index.js")).unwrap();
+        let git_memo_ino = fs::symlink_metadata(&git_memo_file).unwrap().ino();
+
+        // 8. Unmarked Git dependency with an intentionally read-only user hardlink that aliases no
+        //    Store Entry.
+        let git_user_alias = tmp.path().join("git-user-alias.js");
+        fs::write(&git_user_alias, "user\n").unwrap();
+        fs::set_permissions(&git_user_alias, fs::Permissions::from_mode(0o444)).unwrap();
+        let user_git = nm.join("user-git-pkg");
+        fs::create_dir(&user_git).unwrap();
+        fs::hard_link(&git_user_alias, user_git.join("index.js")).unwrap();
+        let git_user_ino = fs::symlink_metadata(&git_user_alias).unwrap().ino();
+
+        let make_pkg = |path: &str, integrity: &str| PlannedNode {
+            path: path.to_owned(),
+            name: path.to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: integrity.to_owned(),
+                resolved: None,
+                derived: None,
+            },
+            mutable: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        };
+        let make_git = |path: &str| PlannedNode {
+            path: path.to_owned(),
+            name: path.to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Git {
+                resolved: "git+file:///repo#0123456789abcdef0123456789abcdef01234567".to_owned(),
+                integrity: None,
+                root_dependency: true,
+            },
+            mutable: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        };
+
+        let plan = Plan {
+            command: InstallCommand::Install,
+            lockfile_version: 3,
+            ignore_scripts: false,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            npm_umask: 0,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
+            omit: BTreeSet::new(),
+            platform: Platform::new("linux", "x64", None::<String>),
+            nodes: vec![
+                make_pkg("node_modules/evicted-pkg", "sha512-dummy"),
+                make_pkg("node_modules/vanilla-ro-pkg", "sha512-dummy"),
+                make_pkg("node_modules/linked-pkg", "sha512-dummy"),
+                make_pkg("node_modules/cp-lr-pkg", &cp_integrity.to_sri()),
+                make_git("node_modules/git-pkg"),
+                make_git("node_modules/unmarked-git-pkg"),
+                make_git("node_modules/user-git-pkg"),
+            ],
+        };
+
+        let isolator = CopyIsolator {
+            marked: Mutex::new(BTreeSet::from([evicted.clone(), git_pkg.clone()])),
+        };
+        isolate_hardlinked_packages(&cwd, &plan, Some(&store), &isolator, true).unwrap();
+
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        // 1. Store-marked evicted files restored to writable `0644`, and marker cleared.
+        assert_eq!(mode(&evicted.join("package.json")), 0o644);
+        assert_eq!(mode(&evicted.join("index.js")), 0o644);
+        assert!(!isolator.has_hardlink_marker(&evicted));
+        // 2 & 6. Vanilla-installed intentionally read-only package untouched (including its
+        //        external `0444` user hardlink alias).
+        let vanilla_pkg_meta = fs::symlink_metadata(vanilla_ro.join("package.json")).unwrap();
+        assert_eq!(vanilla_pkg_meta.ino(), vanilla_pkg_ino_before);
+        assert_eq!(vanilla_pkg_meta.nlink(), 2);
+        assert_eq!(
+            fs::symlink_metadata(&vanilla_ro_alias).unwrap().ino(),
+            vanilla_pkg_ino_before
+        );
+        assert_eq!(
+            fs::symlink_metadata(vanilla_ro.join("index.js"))
+                .unwrap()
+                .ino(),
+            vanilla_idx_ino_before
+        );
+        assert_eq!(mode(&vanilla_ro.join("package.json")), 0o444);
+        assert_eq!(mode(&vanilla_ro.join("index.js")), 0o444);
+        assert_eq!(mode(&vanilla_ro.join("secret.key")), 0o400);
+        // 3. Git dependency hardlink isolated without mutating witness.
+        assert_eq!(
+            fs::symlink_metadata(git_pkg.join("index.js"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+        assert_eq!(mode(&git_pkg.join("index.js")), 0o644);
+        assert_eq!(fs::symlink_metadata(&git_witness).unwrap().nlink(), 1);
+        assert_eq!(mode(&git_witness), 0o444);
+        // 4. Symlinked sibling checkout completely untouched (same inode, nlink=2, mode=0444).
+        let sibling_meta = fs::symlink_metadata(sibling.join("index.js")).unwrap();
+        assert_eq!(sibling_meta.ino(), sibling_ino_before);
+        assert_eq!(sibling_meta.nlink(), 2);
+        assert_eq!(sibling_meta.permissions().mode() & 0o777, 0o444);
+        // 5. Unmarked `cp -lR` + `chmod u+w` Store hardlink detached via `(st_dev, st_ino)`.
+        let cp_lr_meta = fs::symlink_metadata(cp_lr_pkg.join("package.json")).unwrap();
+        assert_eq!(cp_lr_meta.nlink(), 1);
+        assert_ne!(cp_lr_meta.ino(), store_pkg_ino);
+        assert_eq!(fs::symlink_metadata(&store_pkg_json).unwrap().nlink(), 1);
+        // 7. Unmarked Git Store alias found through the Git Memo and detached.
+        let unmarked_git_meta = fs::symlink_metadata(unmarked_git.join("lib/index.js")).unwrap();
+        assert_eq!(unmarked_git_meta.nlink(), 1);
+        assert_ne!(unmarked_git_meta.ino(), git_memo_ino);
+        assert_eq!(mode(&unmarked_git.join("lib/index.js")), 0o644);
+        assert_eq!(fs::read_to_string(&git_memo_file).unwrap(), "git-memo\n");
+        assert_eq!(mode(&git_memo_file), 0o444);
+        // 8. Unrelated read-only hardlink in an unmarked Git dependency preserved.
+        let user_git_meta = fs::symlink_metadata(user_git.join("index.js")).unwrap();
+        assert_eq!(user_git_meta.ino(), git_user_ino);
+        assert_eq!(user_git_meta.nlink(), 2);
+        assert_eq!(user_git_meta.permissions().mode() & 0o777, 0o444);
+
+        // The plan-free tree walk used by the Extract Hook fallback resolves the same Git Memo
+        // alias and preserves the user alias.
+        fs::remove_file(unmarked_git.join("lib/index.js")).unwrap();
+        fs::hard_link(&git_memo_file, unmarked_git.join("lib/index.js")).unwrap();
+
+        // 9. Unmarked Git dependency whose lockfile digest names another entry (such as the
+        //    packed-tarball digest npm records for hosted Git dependencies): the Git Memo is still
+        //    consulted.
+        let mismatch_git = nm.join("mismatch-git-pkg");
+        fs::create_dir_all(mismatch_git.join("lib")).unwrap();
+        fs::hard_link(&git_memo_file, mismatch_git.join("lib/index.js")).unwrap();
+        fs::write(
+            cwd.join("package-lock.json"),
+            serde_json::json!({
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/stale-root-pkg": {
+                        "resolved": "https://registry.npmjs.org/stale-root-pkg/-/stale-root-pkg-1.0.0.tgz",
+                        "integrity": Integrity::from_sha512_bytes([0xEF; 64]).to_sri(),
+                    },
+                    "node_modules/mismatch-git-pkg": {
+                        "resolved": "git+ssh://git@github.com/fixture/mismatch.git#0123456789abcdef0123456789abcdef01234567",
+                        "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 11. Unmarked Git dependency whose stale root lockfile (no hidden lockfile) records a
+        //     registry replacement: the registry digest is unconfirmed, so the Git Memo is still
+        //     consulted.
+        let stale_root = nm.join("stale-root-pkg");
+        fs::create_dir_all(stale_root.join("lib")).unwrap();
+        fs::hard_link(&git_memo_file, stale_root.join("lib/index.js")).unwrap();
+
+        // 10. More unrelated hardlinks than any probe limit before a live Store alias. The alias
+        //     takes the name `read_dir` returns last, so the walk reaches it only after every
+        //     unrelated link.
+        let many_links = nm.join("many-links-pkg");
+        fs::create_dir(&many_links).unwrap();
+        let unrelated_dir = tmp.path().join("unrelated-aliases");
+        fs::create_dir(&unrelated_dir).unwrap();
+        for n in 0..41 {
+            let alias = unrelated_dir.join(format!("u{n}.js"));
+            fs::write(&alias, format!("u{n}\n")).unwrap();
+            fs::hard_link(&alias, many_links.join(format!("a{n}.js"))).unwrap();
+        }
+        let last_name = fs::read_dir(&many_links)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .last()
+            .unwrap();
+        fs::remove_file(many_links.join(&last_name)).unwrap();
+        let late_store_file = git_memo_entry.join(&last_name);
+        fs::write(&late_store_file, "late\n").unwrap();
+        fs::set_permissions(&late_store_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&late_store_file, many_links.join(&last_name)).unwrap();
+        assert_eq!(
+            fs::read_dir(&many_links)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .last()
+                .as_ref(),
+            Some(&last_name),
+            "the Store alias must stay last in traversal order"
+        );
+        let late_store_ino = fs::symlink_metadata(&late_store_file).unwrap().ino();
+        let first_unrelated = if last_name == "a0.js" {
+            "a1.js"
+        } else {
+            "a0.js"
+        };
+        let unrelated_ino = fs::symlink_metadata(many_links.join(first_unrelated))
+            .unwrap()
+            .ino();
+        isolate_hardlinked_tree_in_cwd(&cwd, &store, &isolator, Umask::new(0)).unwrap();
+        let tree_meta = fs::symlink_metadata(unmarked_git.join("lib/index.js")).unwrap();
+        assert_eq!(tree_meta.nlink(), 1);
+        assert_ne!(tree_meta.ino(), git_memo_ino);
+        let user_git_meta = fs::symlink_metadata(user_git.join("index.js")).unwrap();
+        assert_eq!(user_git_meta.ino(), git_user_ino);
+        assert_eq!(user_git_meta.nlink(), 2);
+        // 9. Mismatched lockfile digest still detaches the Git Memo alias.
+        let mismatch_meta = fs::symlink_metadata(mismatch_git.join("lib/index.js")).unwrap();
+        assert_eq!(mismatch_meta.nlink(), 1);
+        assert_ne!(mismatch_meta.ino(), git_memo_ino);
+        // 11. A stale root-lockfile registry digest still detaches the Git Memo alias.
+        let stale_meta = fs::symlink_metadata(stale_root.join("lib/index.js")).unwrap();
+        assert_eq!(stale_meta.nlink(), 1);
+        assert_ne!(stale_meta.ino(), git_memo_ino);
+        // 10. The Store alias is found past every unrelated hardlink, which stay linked.
+        let many_meta = fs::symlink_metadata(many_links.join(&last_name)).unwrap();
+        assert_eq!(many_meta.nlink(), 1);
+        assert_ne!(many_meta.ino(), late_store_ino);
+        assert_eq!(fs::read_to_string(&late_store_file).unwrap(), "late\n");
+        let a0_meta = fs::symlink_metadata(many_links.join(first_unrelated)).unwrap();
+        assert_eq!(a0_meta.ino(), unrelated_ino);
+        assert_eq!(a0_meta.nlink(), 2);
+        assert_eq!(fs::read_to_string(&git_memo_file).unwrap(), "git-memo\n");
     }
 }
