@@ -149,20 +149,21 @@ The hook talks to one long-running `npm-reflink worker` process over stdio for t
 
 ### Built dependencies on npm's normal path
 
-When an install takes npm's normal path, for example with `install-strategy=nested`, with `npm update`, or with a lockfile the Fast-Path doesn't cover, the hook uses the same [built dependencies](#built-dependencies) cache. It computes the same keys, so a build that one path saves, the other path serves.
+When an install takes npm's normal path, for example with `install-strategy=nested` or `linked`, with `npm update`, or with a lockfile the Fast-Path doesn't cover, the hook uses the same [built dependencies](#built-dependencies) cache. It computes the same keys, so a build that one path saves, the other path serves.
 
 npm's Arborist runs the install scripts in its `rebuild` step, after it has extracted every package. The hook wraps that step:
 
 1. Before any script runs, the hook finds the candidates among the packages Arborist added or changed. It applies the rules in [Built dependencies](#built-dependencies) to Arborist's tree instead of the lockfile, and builds each key from the same inputs. Then it restores each candidate that has a built Store Entry, as the Fast-Path does. A package nested inside another one's `node_modules` is restored after the outer one.
-2. Arborist links bins and runs scripts as usual. For a restored package, the hook answers each `preinstall`, `install`, and `postinstall` call to npm's `@npmcli/run-script` without running the script. Arborist still links the package's bins.
+2. Arborist links bins and runs scripts as usual. For a restored package, the hook answers each `preinstall`, `install`, and `postinstall` call to npm's `@npmcli/run-script` without running the script. Arborist still links the package's bins, which makes each bin target executable. A script may have changed that mode after npm linked the bin, so once the dependency scripts are done, the hook puts back the mode each restored bin target had in its Store Entry.
 3. After every dependency script has succeeded, and before the first workspace or link script runs, the worker saves each candidate whose scripts all ran and succeeded. It skips a package that npm removed as a failed optional dependency, and a package whose dependency graph includes one.
 
 Some differences from the Fast-Path:
 
 - Only packages that Arborist installs in this run are candidates. A package that `npm install` keeps as it is runs no script, so the hook serves and saves nothing for it.
+- A kept package with install scripts may or may not have run them: an earlier `npm install --ignore-scripts` could have installed it. A candidate whose dependency graph reaches one gets no key, so npm runs its scripts against the kept package as it is.
 - The hook reads which packages run scripts from npm's own Script Policy code in Arborist (`rebuild.js` and `script-allowed.js`). If it doesn't recognize that code, it serves and saves nothing for that install.
 - A package needs a SHA-512 `integrity` in Arborist's tree. The Fast-Path looks up a missing one (see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512)); npm's normal path doesn't, so such a package isn't a candidate, and a dependency graph that reaches one gets no key. The same applies to Git dependencies, links, and packages patched by npm 12's `patchedDependencies`.
-- With `install-strategy=linked`, npm installs packages into `node_modules/.store`, and Arborist's tree doesn't record how a package's dependencies resolve there. The hook serves and saves nothing, and npm runs every script.
+- With `install-strategy=linked`, npm installs each package into `node_modules/.store` and links its dependencies next to it. The hook resolves a package's dependencies through those links, as Node does from the package's folder, and takes each store package's integrity from the tree npm resolved before it built the store. `install-strategy` is part of npm's config, so linked and hoisted installs never share a build. A store package with its own `node_modules`, which holds bundled dependencies, isn't in Arborist's tree, so a graph that reaches one gets no key.
 - The hook must wrap `@npmcli/run-script` before Arborist loads. If Arborist loaded first, the hook serves and saves nothing for that install.
 
 If a request to the worker fails, npm runs the scripts. To send one install to npm's normal path, set `NPM_REFLINK_FAST_PATH=0`.

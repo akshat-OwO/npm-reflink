@@ -1381,7 +1381,6 @@ function planExtractHookBuild(arb, nodes, ctx) {
     !node.isRoot &&
     !node.isWorkspace &&
     !node.inBundle &&
-    !node.isInStore &&
     !node.patched &&
     typeof node.path === 'string' &&
     typeof node.location === 'string';
@@ -1478,12 +1477,101 @@ function planExtractHookBuild(arb, nodes, ctx) {
     }
     return cur;
   };
-  const packageIntegrity = (node) =>
-    node.isLink || node.isInStore || node.patched || node.isProjectRoot || node.isWorkspace || isGit(node)
-      ? null
-      : pickSha512(node.integrity);
+  // `install-strategy=linked` store nodes carry no integrity: take it from the ideal tree's.
+  const linkedIntegrity = ctx.linkedIntegrity instanceof Map ? ctx.linkedIntegrity : new Map();
+  const packageIntegrity = (node) => {
+    if (node.isLink || node.patched || node.isProjectRoot || node.isRoot || node.isWorkspace || isGit(node)) {
+      return null;
+    }
+    if (node.isInStore) {
+      return typeof node.resolved === 'string' ? pickSha512(linkedIntegrity.get(node.resolved)) : null;
+    }
+    return pickSha512(node.integrity);
+  };
+
+  // What this `rebuild` builds (`#buildQueues`): `nodes`, plus the bundled dependencies of each
+  // one with `bundleDependencies`. Any other dependency was installed earlier and kept, so whether
+  // its install scripts ran (or `--ignore-scripts` skipped them) is unknown, and so is a build
+  // that reads what they built.
+  const building = new Set(nodes);
+  const isBuilt = (node) => {
+    if (building.has(node)) {
+      return true;
+    }
+    if (!node.inBundle || options.rebuildBundle === false) {
+      return false;
+    }
+    const bundler = bundlerOf(node);
+    const bd = bundler && bundler.package && bundler.package.bundleDependencies;
+    return Boolean(bundler && building.has(bundler) && bd && bd.length);
+  };
+  const unknownBuild = (node) =>
+    !isBuilt(node) &&
+    !node.isLink &&
+    !node.isWorkspace &&
+    !node.isProjectRoot &&
+    !node.isRoot &&
+    scriptEvents(node).length > 0;
+
+  // A linked store package bundling dependencies has them in its own `node_modules`, which the
+  // isolated tree doesn't show, so its graph isn't known.
+  const nestedMemo = new Map();
+  const storeBundles = (node) => {
+    if (!nestedMemo.has(node)) {
+      let has;
+      try {
+        has = nestedNodeModules(fs, path, node.path).length > 0;
+      } catch {
+        has = true;
+      }
+      nestedMemo.set(node, has);
+    }
+    return nestedMemo.get(node);
+  };
+
+  // Node's `require` lookup from `node`'s folder, over the locations of the linked tree: the
+  // isolated tree has no `parent` chain, only nodes and links keyed by location.
+  let byLocation = null;
+  const linkedResolve = (node, name) => {
+    if (!byLocation) {
+      byLocation = new Map();
+      const root = node.root;
+      for (const list of [root && root.inventory, root && root.children]) {
+        for (const n of list && typeof list.values === 'function' ? list.values() : []) {
+          if (n && typeof n.location === 'string') {
+            byLocation.set(n.location.split(/[\\/]+/).filter(Boolean).join('/'), n);
+          }
+        }
+      }
+    }
+    const parts = node.location.split(/[\\/]+/).filter(Boolean);
+    for (let i = parts.length; i >= 0; i -= 1) {
+      if (i > 0 && parts[i - 1] === 'node_modules') {
+        continue;
+      }
+      const found = byLocation.get([...parts.slice(0, i), 'node_modules', name].join('/'));
+      if (!found || !installed(found)) {
+        continue;
+      }
+      if (!found.isLink) {
+        return found;
+      }
+      const target = found.target;
+      if (!found.isStoreLink || !target || !target.isInStore) {
+        return undefined;
+      }
+      if (installed(target)) {
+        return target;
+      }
+    }
+    return null;
+  };
+
   const graph = {
     contentId(node) {
+      if (unknownBuild(node) || (node.isInStore && storeBundles(node))) {
+        return null;
+      }
       if (!node.inBundle) {
         return packageIntegrity(node);
       }
@@ -1503,6 +1591,9 @@ function planExtractHookBuild(arb, nodes, ctx) {
       );
     },
     resolve(node, name) {
+      if (node.isInStore) {
+        return linkedResolve(node, name);
+      }
       for (let cur = node; cur; cur = cur.parent || cur.fsParent) {
         const child = cur.children && cur.children.get(name);
         if (child && installed(child)) {
@@ -1547,9 +1638,10 @@ function planExtractHookBuild(arb, nodes, ctx) {
     }
     // A bin target its scripts create can't be linked the same way on a hit (see
     // `plan_build_candidates`).
-    const missingBin = binTargets(node.package).some((target) => {
+    const bins = binTargets(node.package).map((target) => path.resolve(node.path, target));
+    const missingBin = bins.some((target) => {
       try {
-        fs.statSync(path.resolve(node.path, target));
+        fs.statSync(target);
         return false;
       } catch {
         return true;
@@ -1597,6 +1689,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       nodeModules,
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
+      bins: options.binLinks === false ? [] : bins,
     });
   }
   return candidates.length > 0 ? candidates : null;
@@ -1608,12 +1701,46 @@ function planExtractHookBuild(arb, nodes, ctx) {
 // once, before the first workspace or link script and otherwise after `rebuild`, and saves a
 // candidate only when every script planned for it ran and succeeded (`ran`) and nothing in its
 // graph was trashed.
-function extractHookBuildSession({ path, candidates, worker, umask, trash, linkDirs }) {
+function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, linkDirs }) {
   const requests = buildCacheRequests(worker, umask);
   const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
   const hitDirs = new Set();
   const ran = new Map();
   let saved = null;
+  // npm's bin-link pass makes each bin target executable before `install` runs, so a script that
+  // later changed a bin's mode left a built entry with that mode. On a hit the pass runs after the
+  // restore, so put back the modes the hit restored.
+  const hitBinModes = new Map();
+  const binModes = (entry) => {
+    const modes = [];
+    for (const file of entry.bins || []) {
+      try {
+        const st = fs.lstatSync(file);
+        if (st.isFile()) {
+          modes.push([file, st.mode & 0o7777]);
+        }
+      } catch {
+        // Gone: nothing to put back.
+      }
+    }
+    return modes;
+  };
+  const restoreBinModes = () => {
+    for (const [dir, modes] of hitBinModes) {
+      for (const [file, mode] of modes) {
+        try {
+          const st = fs.lstatSync(file);
+          if (st.isFile() && (st.mode & 0o7777) !== mode) {
+            fs.chmodSync(file, mode);
+            debugLog(`build hit ${dir}: put back mode ${mode.toString(8)} of ${file}`);
+          }
+        } catch (err) {
+          debugLog(`build hit ${dir}: cannot put back the mode of ${file} (${err && err.message})`);
+        }
+      }
+    }
+    hitBinModes.clear();
+  };
   return {
     hitDirs,
     linkDirs,
@@ -1632,6 +1759,7 @@ function extractHookBuildSession({ path, candidates, worker, umask, trash, linkD
           .then((hit) => {
             if (hit) {
               hitDirs.add(entry.dir);
+              hitBinModes.set(entry.dir, binModes(entry));
             }
           });
         started.push([entry.dir, promise]);
@@ -1646,8 +1774,11 @@ function extractHookBuildSession({ path, candidates, worker, umask, trash, linkD
         ran.get(dir).add(event);
       }
     },
+    // Runs once dependency scripts are done: before the first workspace or link script, or after
+    // `rebuild`. npm has linked every dependency's bins by then.
     save() {
       if (!saved) {
+        restoreBinModes();
         saved = Promise.all(
           candidates
             .filter(
@@ -1992,6 +2123,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         return typeof normalizeBin === 'function' ? normalizeBin : null;
       },
       toolchain: () => keyToolchain(npmVersion),
+      linkedIntegrity,
     };
     const wrappedRebuild = async function npmReflinkRebuild(options = {}) {
       let session = null;
@@ -2022,6 +2154,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
               }
             }
             session = extractHookBuildSession({
+              fs,
               path,
               candidates,
               worker: ensureClient(opts),

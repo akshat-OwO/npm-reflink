@@ -1818,10 +1818,12 @@ const ctx = (gate = () => true) => ({
   fs, path, crypto, config: () => ({ cli: {} }), scriptGate: () => gate, normalizeBin: null,
   toolchain: () => ({ npmVersion: '0.0.0' }),
 });
-const plan = (nodes, { options = {}, trash = [], gate } = {}) => {
+// `kept`: locations an earlier install left in place, so this `rebuild` doesn't build them.
+const plan = (nodes, { options = {}, trash = [], gate, kept = [] } = {}) => {
   const arb = { options };
   arb[Symbol.for('trashList')] = new Set(trash.map((loc) => path.join(ROOT, loc)));
-  return planExtractHookBuild(arb, [...nodes.values()], ctx(gate)) || [];
+  const building = [...nodes.values()].filter((n) => !kept.includes(n.location));
+  return planExtractHookBuild(arb, building, ctx(gate)) || [];
 };
 const digest = (spec, loc = 'node_modules/p', opts) => {
   const found = plan(tree(spec), opts).find((c) => c.location === loc);
@@ -1851,6 +1853,17 @@ const out = {
     { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
     'node_modules/p',
     { gate: (node) => node.location !== 'node_modules/d' },
+  ),
+  keptPlainDep: digest(base, 'node_modules/p', { kept: ['node_modules/d', 'node_modules/e'] }),
+  keptBuiltDep: digest(
+    { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
+    'node_modules/p',
+    { kept: ['node_modules/d'] },
+  ),
+  keptDeniedDep: digest(
+    { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
+    'node_modules/p',
+    { kept: ['node_modules/d'], gate: (node) => node.location !== 'node_modules/d' },
   ),
   linkDep: digest({ ...base, 'node_modules/d': { isLink: true } }),
   gitDep: digest({ ...base, 'node_modules/d': { ...base['node_modules/d'], resolved: 'git+ssh://git@example.com/o/r.git#0123456789012345678901234567890123456789' } }),
@@ -1894,12 +1907,20 @@ process.stdout.write(JSON.stringify(out));
     assert_eq!(r["nested"], base);
     assert_eq!(r["inertPeer"], base);
     assert_eq!(r["depDenied"], base, "a dependency whose scripts npm skips");
+    assert_eq!(
+        r["keptPlainDep"], base,
+        "a kept dependency without install scripts"
+    );
     // A changed graph digests differently.
     for name in ["installedPeer", "depRuns"] {
         assert!(r[name].is_string() && r[name] != base, "{name}: {r}");
     }
     // No candidate.
+    // A kept dependency with install scripts: an earlier install may or may not have run them,
+    // whatever the Script Policy says now.
     for name in [
+        "keptBuiltDep",
+        "keptDeniedDep",
         "linkDep",
         "gitDep",
         "noIntegrity",
