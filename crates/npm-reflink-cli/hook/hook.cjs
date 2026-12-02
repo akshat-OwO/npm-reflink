@@ -8,6 +8,8 @@ const VALUE_TAKING_PRE_FLAGS = new Set(['--loglevel', '--omit', '--include']);
 const KNOWN_PRE_FLAGS = new Set([
   '--ignore-scripts',
   '--no-ignore-scripts',
+  '--rebuild-bundle',
+  '--no-rebuild-bundle',
   '--legacy-peer-deps',
   '--no-legacy-peer-deps',
   '--no-audit',
@@ -2296,6 +2298,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           const depStdio = foregroundScripts ? 'inherit' : 'pipe';
 
           const trashedLocations = new Set();
+          const trashedUncountedLocations = new Set();
           const trashedBins = new Set();
 
           // 8a. Serve dependencies whose built folder the Package Store has (see
@@ -2382,6 +2385,11 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
                   log.verbose('reify', 'failed optional dependency', path.resolve(where, loc));
                   trashedLocations.add(loc);
                 }
+                if (Array.isArray(item.optionalRemoveUncountedPaths)) {
+                  for (const loc of item.optionalRemoveUncountedPaths) {
+                    trashedUncountedLocations.add(loc);
+                  }
+                }
                 if (Array.isArray(item.optionalRemoveBins)) {
                   for (const binRel of item.optionalRemoveBins) {
                     trashedBins.add(binRel);
@@ -2432,7 +2440,13 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           let effectiveAdded = added;
           if (trashedLocations.size > 0) {
             pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins);
-            effectiveAdded = Math.max(0, effectiveAdded - trashedLocations.size);
+            let trashedCounted = 0;
+            for (const loc of trashedLocations) {
+              if (!trashedUncountedLocations.has(loc)) {
+                trashedCounted += 1;
+              }
+            }
+            effectiveAdded = Math.max(0, effectiveAdded - trashedCounted);
           } else if (scriptPlan.length > 0) {
             // Keep Hidden Lockfile mtime >= any package/workspace dir mutated by scripts so the
             // next `npm install` sees a fresh Hidden Lockfile (`shrinkwrap.js#L165-L167`).

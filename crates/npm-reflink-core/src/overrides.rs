@@ -457,6 +457,20 @@ fn check_overridden_edges<'a>(
                  not lock"
             )));
         };
+        // Mirrors `edge.js#L118-L120`: Arborist does not override bundled dependencies; they are
+        // validated against `rawSpec` instead of the overriding spec.
+        if entry.in_bundle {
+            let dep_spec = parse_dep_spec(raw_spec).ok_or_else(|| {
+                unsupported(format!(
+                    "`{from}` depends on bundled `{name}@{raw_spec}`, which is outside the \
+                     supported semver subset"
+                ))
+            })?;
+            if !dep_valid(target, entry, &dep_spec)? {
+                return Err(not_satisfied(from, name, target, entry, raw_spec));
+            }
+            continue;
+        }
         for &id in &applied {
             if let Some((spec, dep_spec)) = tree.applied_spec(Some(id), name)
                 && !dep_valid(target, entry, dep_spec)?

@@ -259,17 +259,29 @@ impl Policy {
             return Decision::Run;
         }
 
-        if pkg.in_bundle {
-            return Decision::Skip(SkipReason::Bundled);
-        }
-
-        // npm 10 (and earlier): run all dependency install scripts by default.
+        // npm 10 (and earlier): run all dependency install scripts by default (including bundled
+        // dependencies when `rebuild-bundle` is enabled).
         if self.npm_major < 11 {
             return Decision::Run;
         }
 
         if self.dangerously_allow_all_scripts {
             return Decision::Run;
+        }
+
+        if pkg.in_bundle {
+            // `script-allowed.js#L35`: `isScriptAllowed` returns `null` for `inBundle` nodes, and
+            // `unreviewed-scripts.js#L46` skips them (so they never trigger `--strict-allow-scripts`
+            // or unreviewed warnings).
+            // - npm 11 (`rebuild.js#L206-L208`): only explicit `false` blocks, so bundled scripts
+            //   run even when `allowScripts` is configured.
+            // - npm 12+ (`rebuild.js#L212-L220`): requires explicit `true` (unless bypassed by
+            //   `--dangerously-allow-all-scripts` above), so bundled scripts are skipped.
+            return if self.npm_major == 11 {
+                Decision::Run
+            } else {
+                Decision::Skip(SkipReason::Bundled)
+            };
         }
 
         let verdict = self.match_allow_scripts(pkg);
@@ -1051,5 +1063,57 @@ mod tests {
         }
         let p_ign = ScriptPolicy::resolve(12, &root, &cfg, &["--ignore-scripts"]);
         assert_eq!(p_ign.decide(&ws), Decision::Skip(SkipReason::IgnoreScripts));
+    }
+
+    #[test]
+    fn bundled_dependencies_follow_npm_10_11_12_script_policy() {
+        let cfg = default_config();
+        let bundled = ScriptPackage {
+            path: "node_modules/bundler-pkg/node_modules/inner-pkg",
+            name: "inner-pkg",
+            version: Some("1.0.0"),
+            resolved: None,
+            is_workspace: false,
+            in_bundle: true,
+            has_install_script: true,
+        };
+
+        // npm 10: runs bundled scripts unless `--ignore-scripts`.
+        let p10 = ScriptPolicy::resolve(10, &Manifest::default(), &cfg, &[]);
+        assert_eq!(p10.decide(&bundled), Decision::Run);
+        assert!(!p10.is_unreviewed(&bundled));
+
+        // npm 11: `isScriptAllowed` returns `null` for `inBundle`, and `rebuild.js` only blocks
+        // explicit `false`, so bundled scripts run even when `allowScripts` denies the package
+        // name or `--strict-allow-scripts` is enabled, and they are never reported as unreviewed.
+        let root_deny = manifest_with_allow_scripts(r#"{"inner-pkg": false}"#);
+        let p11_deny = ScriptPolicy::resolve(11, &root_deny, &cfg, &["--strict-allow-scripts"]);
+        assert_eq!(p11_deny.decide(&bundled), Decision::Run);
+        assert!(!p11_deny.is_unreviewed(&bundled));
+
+        // npm 12: `isScriptAllowed` returns `null`, and `rebuild.js` requires explicit `true`
+        // unless `--dangerously-allow-all-scripts` is passed; bundled deps are never unreviewed
+        // and never fail `--strict-allow-scripts`.
+        let root_allow = manifest_with_allow_scripts(r#"{"inner-pkg": true}"#);
+        let p12_allow = ScriptPolicy::resolve(12, &root_allow, &cfg, &["--strict-allow-scripts"]);
+        assert_eq!(
+            p12_allow.decide(&bundled),
+            Decision::Skip(SkipReason::Bundled)
+        );
+        assert!(!p12_allow.is_unreviewed(&bundled));
+
+        let p12_danger =
+            ScriptPolicy::resolve(12, &root_deny, &cfg, &["--dangerously-allow-all-scripts"]);
+        assert_eq!(p12_danger.decide(&bundled), Decision::Run);
+        assert!(!p12_danger.is_unreviewed(&bundled));
+
+        // `--ignore-scripts` always wins on every npm major.
+        for major in [10, 11, 12] {
+            let p_ign = ScriptPolicy::resolve(major, &root_allow, &cfg, &["--ignore-scripts"]);
+            assert_eq!(
+                p_ign.decide(&bundled),
+                Decision::Skip(SkipReason::IgnoreScripts)
+            );
+        }
     }
 }
