@@ -1937,9 +1937,15 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         input: input === undefined ? undefined : input,
         stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', debug ? 'inherit' : 'pipe'],
         timeout,
-        maxBuffer: 1024 * 1024,
+        // A prefetch answer lists every missing package, so a cold install of a large lockfile
+        // can exceed a few MiB.
+        maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
       });
+      // The binary ran but its answer overflowed: npm installs, with the Extract Hook.
+      if (res.error && res.error.code === 'ENOBUFS') {
+        return { error: 'fast-path answer too large (ENOBUFS)' };
+      }
       if (res.error) {
         return { spawnError: `spawn error (${res.error.code || res.error.message})` };
       }

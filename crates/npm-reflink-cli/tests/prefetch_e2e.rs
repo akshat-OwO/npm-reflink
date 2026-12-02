@@ -575,6 +575,66 @@ fn prefetch_opt_out_falls_back_on_cache_miss() {
     );
 }
 
+/// A Fast-Path answer larger than the hook's output buffer, such as a prefetch list for a huge
+/// lockfile, sends the install to npm with the Extract Hook, as any other Fast-Path error does.
+#[cfg(unix)]
+#[test]
+fn oversized_fast_path_answer_falls_back_with_the_extract_hook() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+
+    // Past the hook's 64 MiB limit on the `fast-path --prefetch` answer; every other call runs
+    // the real binary.
+    let wrapper = f.scratch.path().join("npm-reflink-oversized");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = fast-path ]; then for a in \"$@\"; do if [ \"$a\" = --prefetch ]; then \
+             head -c 70000000 /dev/zero | tr '\\0' ' '; exit 0; fi; done; fi\nexec '{}' \"$@\"\n",
+            bin_path().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let wrapper = wrapper.to_string_lossy().into_owned();
+    let out = run(
+        &mut f.hooked(
+            &project,
+            &cache,
+            &store,
+            CI,
+            &[("NPM_REFLINK_BIN", wrapper.as_str())],
+        ),
+        None,
+    );
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("ENOBUFS"), "{log}");
+    assert!(!log.contains("spawn error"), "{log}");
+    assert!(log.contains("extract hook: hits=2 misses=1"), "{log}");
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+}
+
 /// Prefetched packages run their install scripts as on a full Fast-Path Install, and an optional
 /// dependency whose script fails is removed, as npm does.
 #[test]
