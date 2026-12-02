@@ -91,6 +91,10 @@ pub const GIT_CACHE_DISABLED_REASON: &str = "git-cache-disabled";
 /// Reason string returned when the hook's key for a Git dependency is missing or malformed.
 pub const GIT_KEY_REASON: &str = "git-key";
 
+/// Reason string returned when a [`GitSession`] ends before the hook sent the keys the Fast-Path
+/// asked for: the hook closed it, or sent something that is not [`GitKeys`].
+pub const GIT_SESSION_REASON: &str = "git-session";
+
 /// Reason string returned when a bundler's unpacked Store Entry does not match the bundled
 /// dependencies recorded in `package-lock.json` (missing/extra bundled packages, metadata
 /// mismatch, bundled symlinks, or nested shrinkwraps).
@@ -350,12 +354,13 @@ pub enum FastPathStatus {
     Fallback,
     /// Every check passed, but the lockfile has Git dependencies whose Git Memo keys only the hook
     /// can build from npm's resolved config. [`FastPathResult::git_nodes`] lists them. Nothing was
-    /// changed; the hook runs the Fast-Path again with the keys ([`FastPathOptions::git`]).
+    /// changed; the hook sends the keys back through a [`GitSession`], or runs the Fast-Path
+    /// again with them ([`FastPathOptions::git`]).
     Git,
     /// Every check passed with the hook's keys, but a hosted Git dependency has records for one
     /// or both sources (the host's tarball, a clone). [`FastPathResult::git_probe`] lists them.
-    /// Nothing was changed; the hook learns which source pacote would use and runs the Fast-Path
-    /// again with it.
+    /// Nothing was changed; the hook learns which source pacote would use and sends it back
+    /// through a [`GitSession`], or runs the Fast-Path again with it.
     GitProbe,
     /// Every check passed, but some registry packages are in neither the Package Store nor
     /// `_cacache`, and the hook can fetch each one exactly as npm would
@@ -714,6 +719,34 @@ pub struct GitNodeKey {
     pub source: Option<GitSource>,
 }
 
+/// Why a [`GitSession`] produced no [`GitKeys`].
+#[derive(Debug, Error)]
+pub enum GitSessionError {
+    /// The hook closed the session (end of input) without answering.
+    #[error("the hook closed the session")]
+    Closed,
+    /// The hook's answer was not valid [`GitKeys`].
+    #[error("invalid keys: {0}")]
+    Invalid(String),
+    /// The answer could not be sent or read.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+}
+
+/// The hook's side of one Fast-Path run with Git dependencies (`fast-path --git-session`).
+///
+/// Without a session, a run that needs the hook's Git Memo keys, or the source of a hosted Git
+/// dependency, ends with [`FastPathStatus::Git`] or [`FastPathStatus::GitProbe`], and the hook runs
+/// the Fast-Path again, which parses the lockfile and evaluates every check again. With a session,
+/// [`run_fast_path_with_git_session`] hands that answer to [`GitSession::exchange`] instead and
+/// continues the same run with the keys it gets back, so the lockfile is parsed once.
+pub trait GitSession {
+    /// Sends `answer` (a [`FastPathStatus::Git`] or [`FastPathStatus::GitProbe`] result) to the
+    /// hook, and returns the keys it answers with: every Git dependency's key, and for an answer
+    /// to [`FastPathStatus::GitProbe`], the source of each hosted one listed.
+    fn exchange(&mut self, answer: &FastPathResult) -> Result<GitKeys, GitSessionError>;
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -999,7 +1032,7 @@ pub struct FastPathOptions {
     /// Emit per-phase timings to `stderr` (`NPM_REFLINK_DEBUG=1`).
     pub debug: bool,
     /// The hook's Git Memo keys for the plan's Git dependencies. `None` on the first run: a plan
-    /// with Git dependencies then ends in [`FastPathStatus::Git`].
+    /// with Git dependencies then ends in [`FastPathStatus::Git`], or asks a [`GitSession`].
     pub git: Option<GitKeys>,
     /// Park large displaced `node_modules` trees under `<store>/v2/trash/` and return them in
     /// [`FastPathResult::deferred_trash`] so the CLI can spawn a detached remover after locks
@@ -1075,6 +1108,30 @@ pub fn is_debug_enabled_in(env: &BTreeMap<String, String>) -> bool {
 pub fn run_fast_path(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
+) -> Result<FastPathResult, FastPathError> {
+    run_fast_path_inner(opts, materializer, None)
+}
+
+/// [`run_fast_path`], asking `session` for the Git Memo keys, and the sources of hosted Git
+/// dependencies, where a run without one would answer [`FastPathStatus::Git`] or
+/// [`FastPathStatus::GitProbe`]. [`FastPathOptions::git`] holds the keys to start with, if any.
+/// Never returns either status: the session's answer continues the run, and a session that ends
+/// without keys makes it fall back with [`GIT_SESSION_REASON`].
+///
+/// The Store Entries checked before an exchange stay locked against `gc` until the run ends, so
+/// a later round checks only the entries it adds.
+pub fn run_fast_path_with_git_session(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    session: &mut dyn GitSession,
+) -> Result<FastPathResult, FastPathError> {
+    run_fast_path_inner(opts, materializer, Some(session))
+}
+
+fn run_fast_path_inner(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    mut session: Option<&mut dyn GitSession>,
 ) -> Result<FastPathResult, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -1227,88 +1284,127 @@ pub fn run_fast_path(
 
     // 3b. Find each Git dependency's Store Entry through the Git Memo, under the hook's keys.
     let store = open_store(opts, materializer.tree_copier())?;
-    let t_git = Instant::now();
     let git_locations: BTreeSet<String> = plan
         .nodes
         .iter()
         .filter(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
         .map(|node| node.path.clone())
         .collect();
-    let git = resolve_git_nodes(opts, &mut plan, &store);
-    timings.git = t_git.elapsed();
-    if let GitResolution::Fallback(reason) = &git {
-        return Ok(emit_fallback(reason, &timings));
-    }
-
-    // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge. Before the
-    //    hook builds Git keys or probes a host, every Store Entry the install needs besides the
-    //    Git ones (and, before a probe, every Git one the records name, hosted or not) must be
-    //    present, so a miss falls back before that work.
-    let t_cacache = Instant::now();
-    let mut integrities = collect_unique_integrities(&plan)?;
-    if let GitResolution::NeedProbe { candidates, .. } = &git {
-        integrities.extend(candidates.iter().cloned());
-        integrities.sort();
-        integrities.dedup();
-    }
+    let mut git_keys = opts.git.clone();
+    // Set once the hook has answered a probe: the next keys must name every probed source.
+    let mut probed = false;
+    // Store Entries already confirmed present, under `store_guard`, by an earlier round.
+    let mut ensured: BTreeSet<Integrity> = BTreeSet::new();
     // Held until the last Store Entry read (and the LRU touch) so `gc` cannot evict an entry
-    // between its lookup and the reads that materialize it. A plan without Store Entries reads
-    // nothing, so it needs neither the lock nor a writable store.
-    let _store_guard = if integrities.is_empty() {
-        None
-    } else {
-        Some(store.read_guard()?)
-    };
-    if !integrities.is_empty() {
-        let bridge = open_cacache_bridge(store.clone(), opts, &config)?;
-        let aliases = collect_sha1_aliases(&plan, bridge.cacache_dir());
-        let report = bridge.ensure_all_with_aliases(&integrities, &aliases)?;
-        timings.cacache = t_cacache.elapsed();
-        if !report.is_complete() {
-            let requests = (opts.prefetch && matches!(git, GitResolution::NoGit))
-                .then(|| prefetch_requests(&plan, &report.missing))
-                .flatten();
-            if let Some(requests) = requests {
-                let elapsed = total_start.elapsed();
-                if opts.debug {
-                    timings.emit_debug(FastPathStatus::Prefetch, None, elapsed);
+    // between its lookup and the reads that materialize it, or between two rounds of a
+    // `GitSession`. A plan without Store Entries reads nothing, so it needs neither the lock nor a
+    // writable store.
+    let mut store_guard = None;
+    let mut bridge: Option<CacacheBridge> = None;
+    // Each round resolves the Git dependencies under the keys known so far (none at first),
+    // checks the Store Entries, and either continues to Materialization or asks the hook (through
+    // `session`, or by answering `git` / `git_probe`) for what it still needs.
+    let integrities = loop {
+        let t_git = Instant::now();
+        let git = resolve_git_nodes(opts, git_keys.as_ref(), &mut plan, &store);
+        timings.git += t_git.elapsed();
+        if let GitResolution::Fallback(reason) = &git {
+            return Ok(emit_fallback(reason, &timings));
+        }
+
+        // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
+        //    Before the hook builds Git keys or probes a host, every Store Entry the install needs
+        //    besides the Git ones (and, before a probe, every Git one the records name, hosted or
+        //    not) must be present, so a miss falls back before that work.
+        let t_cacache = Instant::now();
+        let mut integrities = collect_unique_integrities(&plan)?;
+        if let GitResolution::NeedProbe { candidates, .. } = &git {
+            integrities.extend(candidates.iter().cloned());
+            integrities.sort();
+            integrities.dedup();
+        }
+        let pending: Vec<Integrity> = integrities
+            .iter()
+            .filter(|integrity| !ensured.contains(*integrity))
+            .copied()
+            .collect();
+        if !pending.is_empty() {
+            if store_guard.is_none() {
+                store_guard = Some(store.read_guard()?);
+            }
+            let bridge = match &mut bridge {
+                Some(bridge) => bridge,
+                None => bridge.insert(open_cacache_bridge(store.clone(), opts, &config)?),
+            };
+            let aliases = collect_sha1_aliases(&plan, bridge.cacache_dir());
+            let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
+            timings.cacache += t_cacache.elapsed();
+            if !report.is_complete() {
+                let requests = (opts.prefetch && matches!(git, GitResolution::NoGit))
+                    .then(|| prefetch_requests(&plan, &report.missing))
+                    .flatten();
+                if let Some(requests) = requests {
+                    let elapsed = total_start.elapsed();
+                    if opts.debug {
+                        timings.emit_debug(FastPathStatus::Prefetch, None, elapsed);
+                    }
+                    let mut result = FastPathResult::fallback(String::new(), elapsed);
+                    result.status = FastPathStatus::Prefetch;
+                    result.reason = None;
+                    result.prefetch = requests;
+                    return Ok(result);
+                }
+                return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
+            }
+            ensured.extend(pending);
+        } else {
+            timings.cacache += t_cacache.elapsed();
+        }
+
+        let elapsed = total_start.elapsed();
+        let answer = match git {
+            GitResolution::NeedKeys(nodes) => {
+                let mut result = FastPathResult::fallback(String::new(), elapsed);
+                result.status = FastPathStatus::Git;
+                result.reason = None;
+                result.git_nodes = nodes;
+                result
+            }
+            GitResolution::NeedProbe { probes, .. } => {
+                if probed {
+                    // The keys sent after a probe left a probed dependency's source out.
+                    let location = probes.first().map_or("", |probe| probe.location.as_str());
+                    let reason = format!("{GIT_KEY_REASON}: `{location}` has no probed source");
+                    return Ok(emit_fallback(&reason, &timings));
                 }
                 let mut result = FastPathResult::fallback(String::new(), elapsed);
-                result.status = FastPathStatus::Prefetch;
+                result.status = FastPathStatus::GitProbe;
                 result.reason = None;
-                result.prefetch = requests;
-                return Ok(result);
+                result.git_probe = probes;
+                result
             }
-            return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
-        }
-    } else {
-        timings.cacache = t_cacache.elapsed();
-    }
-    match git {
-        GitResolution::NeedKeys(nodes) => {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::Git, None, elapsed);
+            GitResolution::NoGit | GitResolution::Resolved | GitResolution::Fallback(_) => {
+                break integrities;
             }
-            let mut result = FastPathResult::fallback(String::new(), elapsed);
-            result.status = FastPathStatus::Git;
-            result.reason = None;
-            result.git_nodes = nodes;
-            return Ok(result);
+        };
+        if opts.debug {
+            timings.emit_debug(answer.status, None, elapsed);
         }
-        GitResolution::NeedProbe { probes, .. } => {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(FastPathStatus::GitProbe, None, elapsed);
+        let Some(session) = session.as_deref_mut() else {
+            return Ok(answer);
+        };
+        probed |= answer.status == FastPathStatus::GitProbe;
+        match session.exchange(&answer) {
+            Ok(keys) => git_keys = Some(keys),
+            Err(err) => {
+                return Ok(emit_fallback(
+                    &format!("{GIT_SESSION_REASON}: {err}"),
+                    &timings,
+                ));
             }
-            let mut result = FastPathResult::fallback(String::new(), elapsed);
-            result.status = FastPathStatus::GitProbe;
-            result.reason = None;
-            result.git_probe = probes;
-            return Ok(result);
         }
-        GitResolution::NoGit | GitResolution::Resolved | GitResolution::Fallback(_) => {}
-    }
+    };
+    let _store_guard = store_guard;
 
     // 4b. Inspect unpacked Store Entries (for `hasInstallScript` and `binding.gyp`) and workspace
     //     manifests to resolve the rebuild.js-ordered script plan and npm 11+/12+ unreviewed
@@ -1697,7 +1793,8 @@ enum GitResolution {
 }
 
 /// Finds the Store Entry the Git Memo records for every Git dependency of `plan`, under the keys
-/// the hook built from npm's resolved config ([`FastPathOptions::git`]), and turns each Git node
+/// the hook built from npm's resolved config (`keys`: [`FastPathOptions::git`], or what a
+/// [`GitSession`] answered), and turns each Git node
 /// into a [`PlannedNodeKind::Package`] for it. The node keeps the lockfile's `resolved` and, like
 /// npm, no integrity ([`DerivedIntegrity`] with no lockfile value): npm writes the lockfile entry
 /// unchanged to the Hidden Lockfile and passes `null` to scripts as `npm_package_integrity`.
@@ -1707,7 +1804,12 @@ enum GitResolution {
 /// A non-hosted repository is only ever cloned, so its key's source is `clone`. For a hosted one
 /// the hook names the source once it has probed the host the way pacote does; until then every
 /// recorded source is a candidate.
-fn resolve_git_nodes(opts: &FastPathOptions, plan: &mut Plan, store: &Store) -> GitResolution {
+fn resolve_git_nodes(
+    opts: &FastPathOptions,
+    keys: Option<&GitKeys>,
+    plan: &mut Plan,
+    store: &Store,
+) -> GitResolution {
     let git_nodes: Vec<usize> = plan
         .nodes
         .iter()
@@ -1733,7 +1835,7 @@ fn resolve_git_nodes(opts: &FastPathOptions, plan: &mut Plan, store: &Store) -> 
             ));
         }
     };
-    let Some(keys) = &opts.git else {
+    let Some(keys) = keys else {
         return GitResolution::NeedKeys(
             git_nodes
                 .iter()
