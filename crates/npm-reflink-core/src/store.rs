@@ -646,6 +646,9 @@ pub struct Store {
     copier: Arc<dyn TreeCopier>,
     /// Whether Ingestion publishes writable Store Entries, asked of the copier once.
     writable_entries: Arc<OnceLock<bool>>,
+    /// The shared store lock while any [`crate::store_lock::StoreReadGuard`] from this store (or a
+    /// clone) is alive, so overlapping readers share one OS lock instead of each taking their own.
+    pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
 
 impl fmt::Debug for Store {
@@ -671,6 +674,7 @@ impl Store {
             root: root.into(),
             copier,
             writable_entries: Arc::default(),
+            held_read_lock: Arc::default(),
         }
     }
 

@@ -26,6 +26,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::{Arc, PoisonError},
 };
 
 use crate::store::{Store, StoreError};
@@ -37,7 +38,7 @@ pub const STORE_LOCK_FILE: &str = "store.lock";
 #[derive(Debug)]
 #[must_use = "the store lock is released as soon as the guard is dropped"]
 pub struct StoreReadGuard {
-    file: Option<File>,
+    file: Option<Arc<File>>,
 }
 
 impl StoreReadGuard {
@@ -77,7 +78,26 @@ impl Store {
     /// missing. Blocks only while garbage collection holds the exclusive lock, which it does just
     /// long enough to scan the store and rename expired entries out of the way. Never requires a
     /// writable store.
+    ///
+    /// Overlapping guards from one [`Store`] (and its clones) share a single OS lock, which is
+    /// released when the last of them drops, so a burst of concurrent readers locks once and an
+    /// idle process holds nothing.
     pub fn read_guard(&self) -> Result<StoreReadGuard, StoreError> {
+        let mut held = self
+            .held_read_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(file) = held.upgrade() {
+            return Ok(StoreReadGuard { file: Some(file) });
+        }
+        let guard = self.read_guard_uncached()?;
+        if let Some(file) = &guard.file {
+            *held = Arc::downgrade(file);
+        }
+        Ok(guard)
+    }
+
+    fn read_guard_uncached(&self) -> Result<StoreReadGuard, StoreError> {
         let path = self.lock_path();
         let lock_err = |source| StoreError::Lock {
             path: path.clone(),
@@ -103,7 +123,9 @@ impl Store {
             Err(source) => return Err(lock_err(source)),
         };
         match file.lock_shared() {
-            Ok(()) => Ok(StoreReadGuard { file: Some(file) }),
+            Ok(()) => Ok(StoreReadGuard {
+                file: Some(Arc::new(file)),
+            }),
             Err(err) if is_lock_unsupported(&err) => Ok(StoreReadGuard { file: None }),
             Err(source) => Err(lock_err(source)),
         }
@@ -237,6 +259,37 @@ mod tests {
         };
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
         drop(evict);
+    }
+
+    #[test]
+    fn overlapping_readers_share_one_lock_and_release_it_when_idle() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path().join("store"));
+        let clone = store.clone();
+
+        let first = store.read_guard().unwrap();
+        let second = clone.read_guard().unwrap();
+        let (Some(a), Some(b)) = (&first.file, &second.file) else {
+            panic!("expected both guards to hold the OS lock");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(a, b),
+            "overlapping readers reopened the lock"
+        );
+        drop(first);
+        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
+        drop(second);
+
+        // Idle: the shared lock is gone, so collection proceeds.
+        let EvictLock::Acquired(evict) = store.try_evict_guard().unwrap() else {
+            panic!("expected the exclusive lock once every reader dropped");
+        };
+        drop(evict);
+
+        // A later reader takes a fresh lock rather than reviving the released one.
+        let third = store.read_guard().unwrap();
+        assert!(third.is_locked());
+        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
     }
 
     #[test]
