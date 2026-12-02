@@ -15,8 +15,9 @@ use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
-        DeferredTrash, FastPathOptions, GitKeys, PublishedTree, SYNC_DELETE_ENV, all_reasons,
-        is_debug_enabled_in, rollback_publication, run_fast_path,
+        DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
+        PublishedTree, SYNC_DELETE_ENV, all_reasons, is_debug_enabled_in, rollback_publication,
+        run_fast_path, run_fast_path_with_git_session,
     },
     store::Store,
 };
@@ -189,8 +190,15 @@ struct FastPathArgs {
 
     /// Read the Git Memo keys of the lockfile's Git dependencies from `stdin` as JSON (passed by
     /// `hook.cjs` after a run answered `git`; see `GitKeys`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "git_session")]
     git_keys_stdin: bool,
+
+    /// Keep one run open while the hook builds Git Memo keys (passed by `hook.cjs` after a run
+    /// answered `git`): print each `git` or `git_probe` answer as one JSON line, then read the
+    /// hook's `GitKeys` as one JSON line from `stdin` and continue the same run with them, until
+    /// the final answer. Closing `stdin` instead ends the run as a fallback.
+    #[arg(long)]
+    git_session: bool,
 
     /// When some registry packages are in neither the Package Store nor `_cacache`, answer
     /// `prefetch` with them instead of falling back (passed by `hook.cjs`, which fetches them
@@ -474,7 +482,16 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
 
     let materializer = Materializer::new();
-    match run_fast_path(&opts, &materializer) {
+    let outcome = if args.git_session {
+        let mut session = StdioGitSession {
+            input: io::stdin().lock(),
+            output: io::stdout(),
+        };
+        run_fast_path_with_git_session(&opts, &materializer, &mut session)
+    } else {
+        run_fast_path(&opts, &materializer)
+    };
+    match outcome {
         Ok(result) => {
             if let Some(trash) = &result.deferred_trash {
                 spawn_or_reap_trash(trash);
@@ -494,6 +511,26 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             eprintln!("npm-reflink fast-path internal error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The `--git-session` protocol: each answer is one JSON line on `output`, and each reply one
+/// JSON line of [`GitKeys`] on `input`.
+struct StdioGitSession<R, W> {
+    input: R,
+    output: W,
+}
+
+impl<R: io::BufRead, W: io::Write> GitSession for StdioGitSession<R, W> {
+    fn exchange(&mut self, answer: &FastPathResult) -> Result<GitKeys, GitSessionError> {
+        let json = serde_json::to_string(answer).map_err(io::Error::other)?;
+        writeln!(self.output, "{json}")?;
+        self.output.flush()?;
+        let mut line = String::new();
+        if self.input.read_line(&mut line)? == 0 {
+            return Err(GitSessionError::Closed);
+        }
+        serde_json::from_str(&line).map_err(|err| GitSessionError::Invalid(err.to_string()))
     }
 }
 

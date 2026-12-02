@@ -499,11 +499,17 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     let before = f.prepare_runs();
     let out = f.hooked(&warm, OFFLINE, &[]);
     let log = stderr(&out);
-    assert!(log.contains("fast-path status=git "), "{log}");
     assert!(log.contains("hook git keys: 2 in "), "{log}");
     assert!(log.contains("hook git probes: 1 in "), "{log}");
-    assert!(log.contains("fast-path status=git-probe "), "{log}");
-    assert!(log.contains("fast-path status=done "), "{log}");
+    // Two runs: the first answers `git`; one session run answers `git` again, then
+    // `git_probe` and `done` with the keys and the probed source.
+    assert_eq!(count(&log, "fast-path status=git "), 2, "{log}");
+    assert_eq!(count(&log, "fast-path status=git-probe "), 1, "{log}");
+    assert_eq!(count(&log, "fast-path status=done "), 1, "{log}");
+    assert!(
+        log.contains("hook git session: 3 answers from one fast-path run"),
+        "{log}"
+    );
     assert!(!log.contains("hook extract hook installed"), "{log}");
     assert!(!log.contains("git disabled"), "{log}");
     assert_eq!(f.prepare_runs(), before, "{log}");
@@ -532,6 +538,34 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
         f.codeload_requests();
     }
 
+    // A session that lingers after its last answer: the hook waits for it to exit and keeps
+    // the Fast-Path result, instead of ending it and falling back over the published tree.
+    let wrapper = f.tmp.path().join("slow-exit-npm-reflink");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\"\nstatus=$?\n\
+             case \" $* \" in *\" --git-session \"*) sleep 1 ;; esac\nexit $status\n",
+            bin_path().display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+    let slow = f.project("slow-exit", true);
+    f.copy_lockfile(&vanilla, &slow);
+    let wrapper = wrapper.to_string_lossy();
+    let log = stderr(&f.hooked(&slow, OFFLINE, &[("NPM_REFLINK_BIN", &wrapper)]));
+    assert!(
+        log.contains("hook git session: 3 answers from one fast-path run"),
+        "{log}"
+    );
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert!(!log.contains("hook extract hook installed"), "{log}");
+    assert_project_matches(&vanilla, &slow);
+    f.codeload_requests();
+
     // `npm install` on the installed tree: nothing to do, and no key or probe needed.
     let mut install = hooked_npm_cmd(
         &warm,
@@ -552,6 +586,108 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     assert!(!log.contains("hook git keys"), "{log}");
     assert_eq!(f.codeload_requests(), 0, "{log}");
     assert_project_matches(&vanilla, &warm);
+}
+
+/// npm's summary line without its duration.
+#[cfg(test)]
+#[cfg(unix)]
+fn summary(out: &Output) -> Option<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.starts_with("added ") || line.starts_with("up to date"))
+        .and_then(|line| line.split(" in ").next())
+        .map(str::to_owned)
+}
+
+/// A warm install of a project whose only install script is a Git dependency's `postinstall`:
+/// the npm config the hook loaded for the Git keys also keys the build cache. When that script is
+/// a build hit and npm has nothing to report (no unreviewed-scripts report, no Git warning), npm
+/// itself never loads, and the result is what plain npm writes.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_dependency_build_hit_reuses_the_git_keys_config() {
+    if skip() || !common::active_npm_has_lifecycle_api() {
+        return;
+    }
+    let npm_major = npm_major_version().unwrap_or(0);
+    if npm_major >= 12 {
+        // npm 12 skips the unreviewed `postinstall` of a Git dependency, so nothing is built.
+        return;
+    }
+    let reports_unreviewed = detect_active_npm_runtime()
+        .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file());
+    let f = Fixture::new();
+    let full: serde_json::Value = serde_json::from_str(&f.package_json).unwrap();
+    let manifest = json!({
+        "name": "git-build",
+        "version": "1.0.0",
+        "dependencies": { "git-tool": full["dependencies"]["git-tool"] },
+    });
+    let project = |name: &str| {
+        let dir = f.project(name, true);
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+    let vanilla = project("vanilla");
+    f.vanilla(&vanilla, &["install"]);
+    fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
+    let vanilla_out = f.vanilla(&vanilla, &["ci"]);
+
+    // npm prepares the dependency, and the Extract Hook records it.
+    let seed = project("seed");
+    f.copy_lockfile(&vanilla, &seed);
+    f.hooked(&seed, PRIVATE, &[]);
+    wait_for_git_records(&f.store, 1);
+
+    // The Fast-Path: the `postinstall` misses, so npm loads and runs it, and it is saved.
+    let cold = project("cold");
+    f.copy_lockfile(&vanilla, &cold);
+    let out = f.hooked(&cold, OFFLINE, &[]);
+    let log = stderr(&out);
+    assert!(
+        log.contains("hook git session: 2 answers from one fast-path run"),
+        "{log}"
+    );
+    if !reports_unreviewed {
+        assert!(
+            log.contains("hook build cache: keyed on the npm config the Git keys came from"),
+            "{log}"
+        );
+        assert!(
+            log.contains("hook npm load: 1 of 1 scripts still run"),
+            "{log}"
+        );
+    }
+    assert!(
+        log.contains("hook build save saved node_modules/git-tool"),
+        "{log}"
+    );
+    assert_project_matches(&vanilla, &cold);
+    assert_eq!(summary(&out), summary(&vanilla_out));
+
+    // A build hit: without anything else for npm to print, npm never loads.
+    let warm = project("warm");
+    f.copy_lockfile(&vanilla, &warm);
+    let out = f.hooked(&warm, OFFLINE, &[]);
+    let log = stderr(&out);
+    assert!(
+        log.contains("hook build hit node_modules/git-tool"),
+        "{log}"
+    );
+    assert_eq!(
+        log.contains("hook npm load skipped: the build cache served every script"),
+        !reports_unreviewed,
+        "{log}"
+    );
+    assert_project_matches(&vanilla, &warm);
+    assert_eq!(summary(&out), summary(&vanilla_out));
+    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
+    assert_eq!(out.status.code(), Some(0));
 }
 
 /// Every way a Git dependency stays with npm: a missing Store Entry, the opt-out, a host that
@@ -998,6 +1134,218 @@ fn fast_path_asks_the_hook_for_git_keys() {
     let out = run(&["--git-keys-stdin", "--", "ci"], &[], Some("not json"));
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
+
+    // The two ways to pass keys exclude each other.
+    let out = run(
+        &["--git-keys-stdin", "--git-session", "--", "ci"],
+        &[],
+        None,
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+/// One `fast-path --git-session` run of the `git-dep` fixture (a hosted Git dependency whose Git
+/// Memo records the host's tarball): it answers on stdout one JSON line at a time and reads the
+/// hook's keys from stdin.
+#[cfg(test)]
+#[cfg(unix)]
+struct GitSessionRun {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+impl GitSessionRun {
+    fn start(mut cmd: Command) -> Self {
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            input,
+            output,
+        }
+    }
+
+    /// The next answer line, parsed.
+    fn answer(&mut self) -> serde_json::Value {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        let read = self.output.read_line(&mut line).unwrap();
+        assert!(read > 0, "the run ended without an answer");
+        serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line:?}"))
+    }
+
+    fn send(&mut self, line: &str) {
+        use std::io::Write as _;
+        let input = self.input.as_mut().unwrap();
+        input.write_all(line.as_bytes()).unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+    }
+
+    /// Closes stdin, then expects nothing more on stdout and a clean exit.
+    fn end(mut self) {
+        use std::io::Read as _;
+        drop(self.input.take());
+        let mut rest = String::new();
+        self.output.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "", "nothing follows the last answer");
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+/// `fast-path --git-session` keeps one run open while the hook builds keys and probes the host:
+/// `git`, then `git_probe`, then the install, with each round reading the keys from stdin. A hook
+/// that closes the session, sends something that isn't keys, or leaves out the probed source
+/// makes the run fall back, and nothing is published.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_session_continues_one_run_through_keys_and_probe() {
+    use npm_reflink_core::git_cache::{GitKey, GitKeyInputs, GitMemo};
+
+    let Some((node, npm_dir)) = detect_active_npm_runtime() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    copy_dir_recursive(&fixtures_dir().join("git-dep"), &project);
+    if npm_major_version().unwrap_or(0) >= 12 {
+        fs::write(project.join(".npmrc"), "allow-git=all\n").unwrap();
+    }
+    let store = tmp.path().join("store");
+    let cache = tmp.path().join("cache");
+    let location = "node_modules/my-git-pkg";
+    let resolved =
+        "git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567";
+
+    // What npm prepared from the host's tarball: in npm's cache, recorded in the Git Memo.
+    let (tgz, integrity) = build_tgz(&[(
+        "package.json",
+        br#"{"name":"my-git-pkg","version":"1.0.0"}"#,
+        0o644,
+    )]);
+    write_cacache_blob(&cache, &integrity, &tgz);
+    let key = json!({
+        "resolved": resolved,
+        "npmVersion": "11.0.0",
+        "nodeVersion": "v22.0.0",
+        "nodeAbi": "127",
+        "platform": "darwin",
+        "arch": "arm64",
+        "ignoreScripts": false,
+        "config": {
+            "default": {}, "builtin": {}, "global": {}, "user": {}, "env": {},
+            "rawEnv": {}, "cli": ["install"],
+        },
+    });
+    let mut recorded: GitKeyInputs = serde_json::from_value(key.clone()).unwrap();
+    recorded.source = Some(npm_reflink_core::git_cache::GitSource::Tarball);
+    let memo = GitMemo::new(&store);
+    let secret = memo.secret_or_create().unwrap();
+    memo.put(&GitKey::new(&recorded, &secret).unwrap(), &integrity)
+        .unwrap();
+    let keys = |source: Option<&str>| {
+        let mut node = json!({ "key": key, "hosted": true });
+        if let Some(source) = source {
+            node["source"] = json!(source);
+        }
+        json!({ "nodes": { location: node } }).to_string()
+    };
+    let start = || {
+        let mut cmd = fast_path_cli_cmd(
+            &project,
+            &store,
+            &cache,
+            tmp.path(),
+            Some((&node, &npm_dir)),
+            &["--git-session", "--", "ci"],
+            false,
+        );
+        cmd.env_remove("NPM_REFLINK_GIT_CACHE");
+        GitSessionRun::start(cmd)
+    };
+    let fallback_reason = |answer: &serde_json::Value| {
+        assert_eq!(answer["status"], "fallback", "{answer}");
+        answer["reason"].as_str().unwrap().to_owned()
+    };
+
+    // The hook closes the session instead of answering.
+    let mut run = start();
+    assert_eq!(run.answer()["status"], "git");
+    drop(run.input.take());
+    assert_eq!(
+        fallback_reason(&run.answer()),
+        "git-session: the hook closed the session"
+    );
+    run.end();
+
+    // The hook answers with something that isn't keys.
+    let mut run = start();
+    assert_eq!(run.answer()["status"], "git");
+    run.send("not json");
+    let reason = fallback_reason(&run.answer());
+    assert!(
+        reason.starts_with("git-session: invalid keys: "),
+        "{reason}"
+    );
+    run.end();
+
+    // The keys after the probe leave the probed source out.
+    let mut run = start();
+    assert_eq!(run.answer()["status"], "git");
+    run.send(&keys(None));
+    assert_eq!(run.answer()["status"], "git_probe");
+    run.send(&keys(None));
+    assert_eq!(
+        fallback_reason(&run.answer()),
+        format!("git-key: `{location}` has no probed source")
+    );
+    run.end();
+
+    // The probe found the clone, which has no record.
+    let mut run = start();
+    assert_eq!(run.answer()["status"], "git");
+    run.send(&keys(None));
+    assert_eq!(run.answer()["status"], "git_probe");
+    run.send(&keys(Some("clone")));
+    assert_eq!(
+        fallback_reason(&run.answer()),
+        format!("git-miss: no Git Memo record for `{location}`")
+    );
+    run.end();
+    assert!(!project.join("node_modules").exists());
+
+    // Keys, then the probed source: one run installs.
+    let mut run = start();
+    let git = run.answer();
+    assert_eq!(git["status"], "git", "{git}");
+    assert_eq!(git["gitNodes"][0]["location"], location, "{git}");
+    run.send(&keys(None));
+    let probe = run.answer();
+    assert_eq!(probe["status"], "git_probe", "{probe}");
+    assert_eq!(
+        probe["gitProbe"],
+        json!([{ "location": location, "sources": ["tarball"] }])
+    );
+    run.send(&keys(Some("tarball")));
+    let done = run.answer();
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["added"], 1, "{done}");
+    run.end();
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/my-git-pkg/package.json")).unwrap(),
+        r#"{"name":"my-git-pkg","version":"1.0.0"}"#
+    );
 }
 
 /// A script-free Git dependency materialized by a warm `npm ci --ignore-scripts` (hardlinked on
