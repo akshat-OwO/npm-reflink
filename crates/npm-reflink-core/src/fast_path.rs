@@ -2615,19 +2615,23 @@ pub fn isolate_hardlinked_tree_in_cwd(
                     let lockfile_entry = rel
                         .and_then(|rel| digests.integrities.get(rel))
                         .map(|i| store.entry_path(i));
-                    let is_git = rel.is_some_and(|rel| digests.git.contains(rel));
+                    let trusted_registry = rel.is_some_and(|rel| {
+                        !digests.git.contains(rel) && digests.actual.contains(rel)
+                    });
                     match lockfile_entry {
-                        // A registry digest names the Store Entry directly.
-                        Some(entry) if !is_git => Some(entry),
-                        // A Git dependency's digest (the tarball npm packed) need not name the
-                        // Store Entry the Git Memo resolved, so keep it only on an inode match.
+                        // A registry digest the hidden lockfile confirms names the Store Entry
+                        // directly.
+                        Some(entry) if trusted_registry => Some(entry),
+                        // A Git dependency's digest (the tarball npm packed), or one known only
+                        // from a possibly stale root lockfile, need not name the Store Entry the
+                        // package aliases, so keep it only on an inode match.
                         Some(entry)
                             if find_aliased_store_entry(&dir, &[entry.as_path()]).is_some() =>
                         {
                             Some(entry)
                         }
-                        // No lockfile digest, or a Git digest naming another entry: confirm the
-                        // alias by inode against every Git Memo entry.
+                        // No lockfile digest, or an unconfirmed digest naming another entry:
+                        // confirm the alias by inode against every Git Memo entry.
                         lockfile_entry => {
                             let memo =
                                 git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
@@ -2760,6 +2764,9 @@ struct LockfileDigests {
     integrities: BTreeMap<String, Integrity>,
     /// Package paths whose `resolved` is a Git URL.
     git: BTreeSet<String>,
+    /// Package paths the hidden lockfile records, which describes the installed tree. The root
+    /// lockfile alone can be stale (for example, after `npm install --package-lock-only`).
+    actual: BTreeSet<String>,
 }
 
 #[cfg(unix)]
@@ -2778,6 +2785,9 @@ fn load_lockfile_digests(cwd: &Path) -> LockfileDigests {
         for (pkg_path, pkg_val) in packages {
             if pkg_path.is_empty() {
                 continue;
+            }
+            if rel == "node_modules/.package-lock.json" {
+                out.actual.insert(pkg_path.clone());
             }
             if !out.integrities.contains_key(pkg_path)
                 && let Some(raw) = pkg_val.get("integrity").and_then(serde_json::Value::as_str)
@@ -4010,6 +4020,10 @@ mod tests {
             serde_json::json!({
                 "lockfileVersion": 3,
                 "packages": {
+                    "node_modules/stale-root-pkg": {
+                        "resolved": "https://registry.npmjs.org/stale-root-pkg/-/stale-root-pkg-1.0.0.tgz",
+                        "integrity": Integrity::from_sha512_bytes([0xEF; 64]).to_sri(),
+                    },
                     "node_modules/mismatch-git-pkg": {
                         "resolved": "git+ssh://git@github.com/fixture/mismatch.git#0123456789abcdef0123456789abcdef01234567",
                         "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
@@ -4019,6 +4033,13 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+
+        // 11. Unmarked Git dependency whose stale root lockfile (no hidden lockfile) records a
+        //     registry replacement: the registry digest is unconfirmed, so the Git Memo is still
+        //     consulted.
+        let stale_root = nm.join("stale-root-pkg");
+        fs::create_dir_all(stale_root.join("lib")).unwrap();
+        fs::hard_link(&git_memo_file, stale_root.join("lib/index.js")).unwrap();
 
         // 10. More unrelated hardlinks than any probe limit before a live Store alias. The alias
         //     takes the name `read_dir` returns last, so the walk reaches it only after every
@@ -4071,6 +4092,10 @@ mod tests {
         let mismatch_meta = fs::symlink_metadata(mismatch_git.join("lib/index.js")).unwrap();
         assert_eq!(mismatch_meta.nlink(), 1);
         assert_ne!(mismatch_meta.ino(), git_memo_ino);
+        // 11. A stale root-lockfile registry digest still detaches the Git Memo alias.
+        let stale_meta = fs::symlink_metadata(stale_root.join("lib/index.js")).unwrap();
+        assert_eq!(stale_meta.nlink(), 1);
+        assert_ne!(stale_meta.ino(), git_memo_ino);
         // 10. The Store alias is found past every unrelated hardlink, which stay linked.
         let many_meta = fs::symlink_metadata(many_links.join(&last_name)).unwrap();
         assert_eq!(many_meta.nlink(), 1);
