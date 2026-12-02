@@ -5993,18 +5993,38 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     let store_dir = TempDir::new().unwrap();
     let hook_path = write_isolated_hook(scratch.path());
     let npm_major = npm_major_version().unwrap_or(11);
-    let active_supports_semantic = detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
-        let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
-        if let Ok(edge_js) = fs::read_to_string(lib.join("edge.js")) {
-            if !edge_js.contains("doOverrideSetsConflict") {
-                return true;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveOverrideMode {
+        Semantic,
+        Structural,
+        Unsupported1163,
+    }
+    let active_mode = detect_active_npm_runtime()
+        .map(|(_, npm_dir)| {
+            let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+            if let Ok(edge_js) = fs::read_to_string(lib.join("edge.js")) {
+                if !edge_js.contains("doOverrideSetsConflict") {
+                    return ActiveOverrideMode::Semantic;
+                }
+                let Ok(override_set_js) = fs::read_to_string(lib.join("override-set.js")) else {
+                    return ActiveOverrideMode::Unsupported1163;
+                };
+                if !override_set_js.contains("haveConflictingRules") {
+                    return ActiveOverrideMode::Structural;
+                }
+                let guarded = edge_js.lines().any(|line| {
+                    line.split_once("doOverrideSetsConflict")
+                        .is_some_and(|(before, _)| before.contains("this.#to.overrides"))
+                });
+                return if guarded {
+                    ActiveOverrideMode::Semantic
+                } else {
+                    ActiveOverrideMode::Unsupported1163
+                };
             }
-            return fs::read_to_string(lib.join("override-set.js"))
-                .is_ok_and(|s| s.contains("haveConflictingRules"))
-                && edge_js.contains("this.#to.overrides");
-        }
-        true
-    });
+            ActiveOverrideMode::Semantic
+        })
+        .unwrap_or(ActiveOverrideMode::Semantic);
 
     // Pre-warm the npm cache with the four tarballs by integrity only (no packuments cached),
     // so `--offline` exposes any npm release that marks the shared edge `INVALID` and tries to
@@ -6141,34 +6161,47 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
             "hooked vs vanilla offline exit mismatch ({label})\nvanilla: {}\nhooked: {h_stderr}",
             String::from_utf8_lossy(&v_out.stderr)
         );
-        if active_supports_semantic {
-            assert!(
-                v_out.status.success(),
-                "vanilla ci --offline ({label}) failed: {}",
-                String::from_utf8_lossy(&v_out.stderr)
-            );
-            assert!(
-                h_stderr.contains("fast-path status=done"),
-                "expected Fast-Path done for {label}, got stderr: {h_stderr}"
-            );
-            assert_trees_match_npm(
-                &snapshot_tree(&vanilla.path().join("node_modules")),
-                &snapshot_tree(&hooked.path().join("node_modules")),
-                npm_major < 11,
-            );
-        } else {
-            assert!(
-                !v_out.status.success(),
-                "expected early npm 11 vanilla ci --offline ({label}) to fail"
-            );
-            assert!(
-                h_stderr.contains("fast-path status=fallback"),
-                "expected Fast-Path fallback on early npm 11 for {label}, got stderr: {h_stderr}"
-            );
-            assert!(
-                h_stderr.contains("unrelated overrides"),
-                "expected structural fallback reason for {label}, got stderr: {h_stderr}"
-            );
+        match active_mode {
+            ActiveOverrideMode::Semantic => {
+                assert!(
+                    v_out.status.success(),
+                    "vanilla ci --offline ({label}) failed: {}",
+                    String::from_utf8_lossy(&v_out.stderr)
+                );
+                assert!(
+                    h_stderr.contains("fast-path status=done"),
+                    "expected Fast-Path done for {label}, got stderr: {h_stderr}"
+                );
+                assert_trees_match_npm(
+                    &snapshot_tree(&vanilla.path().join("node_modules")),
+                    &snapshot_tree(&hooked.path().join("node_modules")),
+                    npm_major < 11,
+                );
+            }
+            ActiveOverrideMode::Structural => {
+                assert!(
+                    !v_out.status.success(),
+                    "expected early npm 11 vanilla ci --offline ({label}) to fail"
+                );
+                assert!(
+                    h_stderr.contains("fast-path status=fallback"),
+                    "expected Fast-Path fallback on early npm 11 for {label}, got stderr: {h_stderr}"
+                );
+                assert!(
+                    h_stderr.contains("unrelated overrides"),
+                    "expected structural fallback reason for {label}, got stderr: {h_stderr}"
+                );
+            }
+            ActiveOverrideMode::Unsupported1163 => {
+                assert!(
+                    h_stderr.contains("fast-path status=fallback"),
+                    "expected Fast-Path fallback on npm 11.6.3 for {label}, got stderr: {h_stderr}"
+                );
+                assert!(
+                    h_stderr.contains("npm 11.6.3"),
+                    "expected npm 11.6.3 fallback reason for {label}, got stderr: {h_stderr}"
+                );
+            }
         }
     }
 
@@ -6205,10 +6238,10 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     .output()
     .unwrap();
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-    let expected_reason = if active_supports_semantic {
-        "conflicting overrides"
-    } else {
-        "unrelated overrides"
+    let expected_reason = match active_mode {
+        ActiveOverrideMode::Semantic => "conflicting overrides",
+        ActiveOverrideMode::Structural => "unrelated overrides",
+        ActiveOverrideMode::Unsupported1163 => "npm 11.6.3",
     };
     assert!(
         h_stderr.contains(expected_reason),
@@ -6228,11 +6261,15 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         );
     }
 
-    // 3. Explicit npm 11.6.2 runtime regression: flat overrides on `pkg-a` and `pkg-b` sharing
-    //    `shared-pkg -> leaf-pkg` must fall back structurally when `--npm-dir` is npm 11.6.2,
-    //    while npm 11.6.4 takes the Fast-Path on the same cached offline fixture.
+    // 3. Explicit npm 11.6.2, 11.6.3, and 11.6.4 runtime regressions with faithful published
+    //    `edge.js` / `override-set.js` checks on the cached offline fixture:
+    //    - 11.6.2 falls back structurally on flat unrelated overrides (`unrelated overrides`)
+    //    - 11.6.3 (with the real unguarded `doOverrideSetsConflict(this.overrides, this.#to.overrides)`
+    //      call) falls back on both flat unrelated overrides and a single simple override
+    //    - 11.6.4 (with the `this.#to.overrides &&` guard before the call) takes the Fast-Path
     let (_v_unused, fp_proj) =
         write_pair(serde_json::json!({ "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }));
+    let (_v_simple_unused, fp_simple_proj) = write_pair(serde_json::json!({ "leaf-pkg": "1.0.0" }));
     let make_fake_npm = |ver: &str, edge_js: &str, override_set_js: &str| {
         let dir = TempDir::new().unwrap();
         let npm_dir = dir.path().join("lib/node_modules/npm");
@@ -6249,20 +6286,25 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     };
     let (_npm1162_dir, npm1162_npm) = make_fake_npm(
         "11.6.2",
-        "OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
         "static doOverrideSetsConflict (first, second) { return this.findSpecificOverrideSet(first, second) === undefined }",
+    );
+    let (_npm1163_dir, npm1163_npm) = make_fake_npm(
+        "11.6.3",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static haveConflictingRules (first, second) { return false }",
     );
     let (_npm1164_dir, npm1164_npm) = make_fake_npm(
         "11.6.4",
-        "this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "} else if (this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
         "static haveConflictingRules (first, second) { return false }",
     );
-    let run_fast_path_for_npm = |npm_dir: &Path| {
+    let run_fast_path_for_npm = |proj_dir: &Path, npm_dir: &Path| {
         let out = Command::new(bin_path())
             .args([
                 "fast-path",
                 "--cwd",
-                &fp_proj.path().to_string_lossy(),
+                &proj_dir.to_string_lossy(),
                 "--node",
                 &scratch.path().join("bin/node").to_string_lossy(),
                 "--npm-dir",
@@ -6291,7 +6333,7 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
     };
 
-    let res_1162 = run_fast_path_for_npm(&npm1162_npm);
+    let res_1162 = run_fast_path_for_npm(fp_proj.path(), &npm1162_npm);
     assert_eq!(res_1162["status"], "fallback", "{res_1162}");
     assert!(
         res_1162["reason"]
@@ -6301,6 +6343,26 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
         "expected structural fallback on npm 11.6.2, got {res_1162}"
     );
 
-    let res_1164 = run_fast_path_for_npm(&npm1164_npm);
+    let res_1163_flat = run_fast_path_for_npm(fp_proj.path(), &npm1163_npm);
+    assert_eq!(res_1163_flat["status"], "fallback", "{res_1163_flat}");
+    assert!(
+        res_1163_flat["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("npm 11.6.3"),
+        "expected npm 11.6.3 fallback on flat overrides, got {res_1163_flat}"
+    );
+
+    let res_1163_simple = run_fast_path_for_npm(fp_simple_proj.path(), &npm1163_npm);
+    assert_eq!(res_1163_simple["status"], "fallback", "{res_1163_simple}");
+    assert!(
+        res_1163_simple["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("npm 11.6.3"),
+        "expected npm 11.6.3 fallback even on a single override, got {res_1163_simple}"
+    );
+
+    let res_1164 = run_fast_path_for_npm(fp_proj.path(), &npm1164_npm);
     assert_eq!(res_1164["status"], "done", "{res_1164}");
 }

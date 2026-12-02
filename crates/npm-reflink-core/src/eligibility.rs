@@ -396,30 +396,44 @@ impl NpmRuntime {
             .filter(|&m| m > 0)
     }
 
-    /// Whether this npm accepts non-conflicting incomparable override contexts on shared packages
-    /// with dependencies.
+    /// Determines how the installed npm checks override context conflicts on shared packages with
+    /// dependencies.
     ///
-    /// npm 10 has no `doOverrideSetsConflict` check in `Edge#error`; npm 11.0.0–11.6.2 reject
-    /// every incomparable pair structurally; npm 11.6.3 added `haveConflictingRules` without
-    /// guarding `this.#to.overrides` in `Edge#error` (fixed in 11.6.4); npm 11.6.4+ and 12+ check
-    /// semantic conflicts via `haveConflictingRules`. Inspects Arborist's installed files when
-    /// present, falling back to npm's `package.json` version, and returns `false` when unknown.
-    pub(crate) fn supports_semantic_override_conflicts(&self) -> bool {
+    /// Inspects Arborist's installed `edge.js` and `override-set.js` when present, falling back
+    /// to npm's `package.json` version:
+    /// - npm 10 (`edge.js` has no `doOverrideSetsConflict`): [`OverrideConflictMode::Semantic`]
+    /// - npm 11.0.0–11.6.2 (`override-set.js` lacks `haveConflictingRules`):
+    ///   [`OverrideConflictMode::Structural`]
+    /// - npm 11.6.3 (`haveConflictingRules` is present, but `edge.js` calls
+    ///   `doOverrideSetsConflict` without guarding `this.#to.overrides` before the call):
+    ///   [`OverrideConflictMode::UnsupportedRuntime`]
+    /// - npm 11.6.4+ and npm 12+: [`OverrideConflictMode::Semantic`]
+    /// - Unknown runtime: [`OverrideConflictMode::Structural`]
+    pub(crate) fn override_conflict_mode(&self) -> crate::overrides::OverrideConflictMode {
+        use crate::overrides::OverrideConflictMode;
+
         let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
         if let Ok(edge_js) = fs::read_to_string(arborist_lib.join("edge.js")) {
             if !edge_js.contains("doOverrideSetsConflict") {
-                return true;
+                return OverrideConflictMode::Semantic;
             }
-            if let Ok(override_set_js) = fs::read_to_string(arborist_lib.join("override-set.js")) {
-                return override_set_js.contains("haveConflictingRules")
-                    && edge_js.contains("this.#to.overrides");
+            let Ok(override_set_js) = fs::read_to_string(arborist_lib.join("override-set.js"))
+            else {
+                return OverrideConflictMode::UnsupportedRuntime;
+            };
+            if !override_set_js.contains("haveConflictingRules") {
+                return OverrideConflictMode::Structural;
             }
-            return false;
+            if edge_guards_target_overrides(&edge_js) {
+                return OverrideConflictMode::Semantic;
+            }
+            return OverrideConflictMode::UnsupportedRuntime;
         }
         match self.npm_semver() {
-            Some((major, _, _)) if major <= 10 || major >= 12 => true,
-            Some((11, minor, patch)) => (minor, patch) >= (6, 4),
-            _ => false,
+            Some((major, _, _)) if major <= 10 || major >= 12 => OverrideConflictMode::Semantic,
+            Some((11, 6, 3)) => OverrideConflictMode::UnsupportedRuntime,
+            Some((11, minor, patch)) if (minor, patch) >= (6, 4) => OverrideConflictMode::Semantic,
+            _ => OverrideConflictMode::Structural,
         }
     }
 
@@ -458,6 +472,22 @@ impl NpmRuntime {
     }
 }
 
+/// Whether Arborist's `edge.js` guards `this.#to.overrides` in the condition before calling
+/// `OverrideSet.doOverrideSetsConflict`.
+///
+/// npm 11.6.3 writes:
+/// `this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)`
+/// where `this.#to.overrides` appears only as an argument, while npm 11.6.4+ checks
+/// `this.#to.overrides` before the call (`npm/cli#8760`).
+fn edge_guards_target_overrides(edge_js: &str) -> bool {
+    edge_js.lines().any(|line| {
+        let Some((before, _)) = line.split_once("doOverrideSetsConflict") else {
+            return false;
+        };
+        before.contains("this.#to.overrides")
+    })
+}
+
 /// Loaded npm configuration layers with npm's precedence:
 /// `CLI flags > npm_config_* env > project .npmrc > user .npmrc > global npmrc > builtin npmrc >
 /// defaults`.
@@ -475,9 +505,8 @@ pub struct NpmConfig {
     env: ConfigLayer,
     /// Major version of the npm whose config definitions apply, when known.
     npm_major: Option<u32>,
-    /// Whether the active npm accepts non-conflicting incomparable override contexts (npm 10,
-    /// npm 11.6.4+, and npm 12+; false on npm 11.0.0–11.6.3 and unknown runtimes loaded from disk).
-    semantic_override_conflicts: bool,
+    /// Override conflict mode for the active npm runtime.
+    override_conflict_mode: crate::overrides::OverrideConflictMode,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -502,7 +531,7 @@ impl NpmConfig {
             project: ConfigLayer::default(),
             env: ConfigLayer::default(),
             npm_major: None,
-            semantic_override_conflicts: true,
+            override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
         }
     }
 
@@ -555,7 +584,7 @@ impl NpmConfig {
             project,
             env: env_layer,
             npm_major: None,
-            semantic_override_conflicts: true,
+            override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
         }
     }
 
@@ -637,7 +666,7 @@ impl NpmConfig {
             project,
             env: env_layer,
             npm_major: runtime.npm_major(),
-            semantic_override_conflicts: runtime.supports_semantic_override_conflicts(),
+            override_conflict_mode: runtime.override_conflict_mode(),
         }
     }
 
@@ -2251,7 +2280,7 @@ fn evaluate_inner<S: ReasonSink>(
             &manifests.root,
             &workspace_paths,
             effective.legacy_peer_deps,
-            config.semantic_override_conflicts,
+            config.override_conflict_mode,
         ),
         || (),
     )?;

@@ -2375,8 +2375,8 @@ fn early_npm11_preserves_structural_override_fallback() {
         )
     };
 
-    // Unknown runtime and npm 11.0.0–11.6.3 preserve the structural fallback.
-    for ver in ["11.0.0", "11.6.2", "11.6.3"] {
+    // npm 11.0.0–11.6.2 preserve the structural fallback.
+    for ver in ["11.0.0", "11.6.2"] {
         let (_dir, rt) = npm_runtime_with_version(ver);
         let decision = eval(&rt);
         assert!(
@@ -2386,6 +2386,20 @@ fn early_npm11_preserves_structural_override_fallback() {
                     if detail.contains("unrelated overrides `pkg-a` and `pkg-b`")
             ),
             "expected structural fallback on npm {ver}, got {decision:?}"
+        );
+    }
+    // npm 11.6.3 falls back for any non-empty overrides (its `Edge#error` passes
+    // `this.#to.overrides` to `doOverrideSetsConflict` without guarding that it is defined).
+    {
+        let (_dir, rt) = npm_runtime_with_version("11.6.3");
+        let decision = eval(&rt);
+        assert!(
+            matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+                    if detail.contains("npm 11.6.3")
+            ),
+            "expected npm 11.6.3 fallback, got {decision:?}"
         );
     }
     assert!(
@@ -2418,33 +2432,58 @@ fn early_npm11_preserves_structural_override_fallback() {
 
     let (_d1, rt_structural) = make_arborist(
         "11.6.2",
-        "OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
         "static doOverrideSetsConflict (first, second) { return this.findSpecificOverrideSet(first, second) === undefined }",
     );
     assert!(matches!(
         eval(&rt_structural),
-        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { .. })
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("unrelated overrides `pkg-a` and `pkg-b`")
     ));
 
+    // Faithful published npm 11.6.3 `edge.js` line: `this.#to.overrides` appears as an argument
+    // to `doOverrideSetsConflict` without being guarded beforehand.
     let (_d2, rt_1163_bug) = make_arborist(
         "11.6.3",
-        "this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, null)",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
         "static haveConflictingRules (first, second) { return false }",
     );
     assert!(matches!(
         eval(&rt_1163_bug),
-        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { .. })
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
     ));
 
     let (_d3, rt_semantic) = make_arborist(
         "11.6.4",
-        "this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)",
+        "} else if (this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
         "static haveConflictingRules (first, second) { return false }",
     );
     assert!(eval(&rt_semantic).is_eligible());
 
     let (_d4, rt_npm10) = make_arborist("10.9.11", "if (!this.satisfiedBy(this.#to)) {}", "");
     assert!(eval(&rt_npm10).is_eligible());
+
+    // Even a single simple override (no incomparable contexts) falls back on npm 11.6.3 while
+    // staying eligible on npm 11.6.2 and npm 11.6.4.
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "overrides",
+        serde_json::json!({ "leaf-pkg": "1.0.0" }),
+    );
+    assert!(eval(&rt_structural).is_eligible());
+    assert!(matches!(
+        eval(&rt_1163_bug),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
+    ));
+    let (_d_1163_ver_only, rt_1163_ver_only) = npm_runtime_with_version("11.6.3");
+    assert!(matches!(
+        eval(&rt_1163_ver_only),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
+    ));
+    assert!(eval(&rt_semantic).is_eligible());
 }
 
 #[test]

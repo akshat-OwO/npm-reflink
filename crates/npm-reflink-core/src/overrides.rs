@@ -109,19 +109,30 @@ struct OverrideTree {
     group_of: Vec<Option<usize>>,
 }
 
+/// How the installed npm's Arborist checks override context conflicts on shared packages with
+/// dependencies (`Edge#error` / `OverrideSet.doOverrideSetsConflict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverrideConflictMode {
+    /// npm 10 (no `doOverrideSetsConflict`), npm 11.6.4+, and npm 12+: incomparable override
+    /// contexts are accepted when `haveConflictingRules` finds no incompatible ranges.
+    Semantic,
+    /// npm 11.0.0–11.6.2 (or an unknown runtime): any incomparable pair of override contexts on a
+    /// package with outgoing edges falls back to npm.
+    Structural,
+    /// npm 11.6.3: `Edge#error` passes `this.#to.overrides` to `doOverrideSetsConflict` without
+    /// guarding that it is defined (`npm/cli#8757`), so installs with root `overrides` can throw
+    /// `TypeError` on vanilla npm; fall back whenever non-empty root `overrides` are present.
+    UnsupportedRuntime,
+}
+
 /// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
 /// locked package with the overrides applied.
-///
-/// When `semantic_conflicts` is `true` (npm 10, npm 11.6.4+, and npm 12+), incomparable override
-/// contexts reaching a package with dependencies are accepted if their rulesets have no
-/// conflicting rules; when `false` (npm 11.0.0–11.6.3 or unknown runtime), any incomparable pair
-/// falls back to npm.
 pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root: &Manifest<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-    semantic_conflicts: bool,
+    conflict_mode: OverrideConflictMode,
 ) -> Result<(), IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
         return Ok(());
@@ -129,6 +140,14 @@ pub(crate) fn verify_root_overrides<'a>(
     let Some(tree) = OverrideTree::build(raw, root)? else {
         return Ok(());
     };
+    if conflict_mode == OverrideConflictMode::UnsupportedRuntime {
+        return Err(unsupported(
+            "installed npm's Arborist calls `doOverrideSetsConflict` without guarding \
+             `this.#to.overrides` (npm 11.6.3)"
+                .to_owned(),
+        ));
+    }
+    let semantic_conflicts = conflict_mode == OverrideConflictMode::Semantic;
 
     // An override naming a workspace replaces a `file:` workspace edge, which npm either rejects
     // (`EOVERRIDE` at the root) or resolves outside the locked tree.
@@ -1082,7 +1101,7 @@ mod tests {
         packages: &Value,
         overrides: &str,
         workspaces: &[&str],
-        semantic_conflicts: bool,
+        conflict_mode: OverrideConflictMode,
     ) -> Result<(), IneligibleReason> {
         let lock = json!({ "lockfileVersion": 3, "packages": packages }).to_string();
         let lock = Lockfile::parse(&lock).unwrap();
@@ -1098,13 +1117,7 @@ mod tests {
         );
         let manifest: Manifest<'_> = serde_json::from_str(&manifest_json).unwrap();
         let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
-        verify_root_overrides(
-            packages,
-            &manifest,
-            &workspace_paths,
-            false,
-            semantic_conflicts,
-        )
+        verify_root_overrides(packages, &manifest, &workspace_paths, false, conflict_mode)
     }
 
     /// Like [`verify_with`], with `overrides` as JSON text so its key order is kept.
@@ -1113,7 +1126,12 @@ mod tests {
         overrides: &str,
         workspaces: &[&str],
     ) -> Result<(), IneligibleReason> {
-        verify_raw_with_mode(packages, overrides, workspaces, true)
+        verify_raw_with_mode(
+            packages,
+            overrides,
+            workspaces,
+            OverrideConflictMode::Semantic,
+        )
     }
 
     fn verify(overrides: Value) -> Result<(), IneligibleReason> {
@@ -1304,7 +1322,12 @@ mod tests {
         // Early npm 11 (`11.0.0`–`11.6.2`) rejects every incomparable pair on a package with deps,
         // including flat non-conflicting overrides and distinct same-name sibling rules.
         assert_unsupported(
-            verify_raw_with_mode(&hoisted_tree(), r#"{ "a": "^1", "b": "^1" }"#, &[], false),
+            verify_raw_with_mode(
+                &hoisted_tree(),
+                r#"{ "a": "^1", "b": "^1" }"#,
+                &[],
+                OverrideConflictMode::Structural,
+            ),
             "unrelated overrides `a` and `b`",
         );
         assert_unsupported(
@@ -1312,13 +1335,38 @@ mod tests {
                 &two_glob_majors(),
                 r#"{ "glob@10": "10.4.5", "glob@11": "11.0.3" }"#,
                 &[],
-                false,
+                OverrideConflictMode::Structural,
             ),
             "unrelated overrides `glob@10` and `glob@11`",
         );
         // Nesting contexts still pass in structural mode.
         assert_eq!(
-            verify_raw_with_mode(&hoisted_tree(), r#"{ "a": { "c": "1.5.0" } }"#, &[], false),
+            verify_raw_with_mode(
+                &hoisted_tree(),
+                r#"{ "a": { "c": "1.5.0" } }"#,
+                &[],
+                OverrideConflictMode::Structural,
+            ),
+            Ok(())
+        );
+        // npm 11.6.3 (`UnsupportedRuntime`) falls back for any non-empty overrides, even without
+        // incomparable contexts, while still allowing an empty `{}` overrides object.
+        assert_unsupported(
+            verify_raw_with_mode(
+                &hoisted_tree(),
+                r#"{ "d": "1.0.0" }"#,
+                &[],
+                OverrideConflictMode::UnsupportedRuntime,
+            ),
+            "npm 11.6.3",
+        );
+        assert_eq!(
+            verify_raw_with_mode(
+                &hoisted_tree(),
+                r#"{}"#,
+                &[],
+                OverrideConflictMode::UnsupportedRuntime,
+            ),
             Ok(())
         );
     }
