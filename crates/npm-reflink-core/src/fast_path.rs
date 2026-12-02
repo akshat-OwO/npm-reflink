@@ -441,6 +441,11 @@ pub struct PlannedScript {
     /// fails (`reify.js#L836-L849`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_remove_paths: Vec<String>,
+    /// Subset of `optional_remove_paths` that did not contribute to the initial `added` count
+    /// (specifically `PlannedNodeKind::Bundled` nodes, which get `action = null` in `diff.js`), so
+    /// the hook subtracts only counted removals from `added N packages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_uncounted_paths: Vec<String>,
     /// For `optional: true` nodes, `.bin` symlink paths relative to `cwd` to delete on failure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_remove_bins: Vec<String>,
@@ -1925,6 +1930,135 @@ struct DiskBundledPkg {
     version: String,
     bins: BTreeMap<String, String>,
     has_install_script: bool,
+    meta: BTreeMap<&'static str, serde_json::Value>,
+}
+
+/// Manifest fields copied by Arborist's `Shrinkwrap.metaFromNode` (`shrinkwrap.js#L85-L106`) into
+/// `node_modules/.package-lock.json` (excluding `version`, `bin`, `hasInstallScript`, and
+/// `_integrity`/`_hasShrinkwrap`, which are checked separately).
+const BUNDLED_META_KEYS: &[&str] = &[
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "license",
+    "deprecated",
+    "workspaces",
+];
+
+fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64() != Some(0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(arr) => !arr.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// Normalizes manifest-derived `Shrinkwrap.metaFromNode` fields from either an unpacked
+/// `package.json` or a `package-lock.json` `packages[loc]` entry so any metadata drift falls back
+/// to npm instead of leaking stale lockfile metadata into `node_modules/.package-lock.json`.
+fn extract_shrinkwrap_pkg_meta(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<&'static str, serde_json::Value> {
+    let mut out = BTreeMap::new();
+
+    // Match `@npmcli/package-json` `normalize.js#L225-L237` (runs before `optionalDedupe`):
+    // accept `bundledDependencies` alias, expand `true` from `dependencies`, and normalize objects
+    // to keys. Compare sorted arrays so order differences do not cause false fallbacks.
+    let raw_bundle = obj
+        .get("bundleDependencies")
+        .or_else(|| obj.get("bundledDependencies"));
+    if let Some(bd) = raw_bundle {
+        let mut names: Vec<String> = match bd {
+            serde_json::Value::Bool(true) => obj
+                .get("dependencies")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            out.insert(
+                "bundleDependencies",
+                serde_json::Value::Array(
+                    names.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
+    }
+
+    // Match `@npmcli/package-json` `normalize.js#L244-L255` (`optionalDedupe`): remove keys that
+    // also appear in `optionalDependencies` from `dependencies`.
+    if let Some(serde_json::Value::Object(deps)) = obj.get("dependencies") {
+        let opt_deps = obj
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object);
+        let filtered: serde_json::Map<String, serde_json::Value> = deps
+            .iter()
+            .filter(|(k, _)| opt_deps.is_none_or(|opt| !opt.contains_key(k.as_str())))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !filtered.is_empty() {
+            out.insert("dependencies", serde_json::Value::Object(filtered));
+        }
+    }
+
+    for &key in BUNDLED_META_KEYS {
+        if key == "dependencies" || key == "bundleDependencies" {
+            continue;
+        }
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        let normalized = match key {
+            // `shrinkwrap.js#L119-L121`: object `license` stores only its `type`.
+            "license" => {
+                if let Some(lic_type) = val
+                    .as_object()
+                    .and_then(|m| m.get("type"))
+                    .filter(|v| is_truthy_meta_value(v))
+                {
+                    lic_type.clone()
+                } else {
+                    val.clone()
+                }
+            }
+            // `@npmcli/package-json` `normalize.js#L278-L283`: string `funding` becomes `{ url }`.
+            "funding" => {
+                if let Some(url) = val.as_str().filter(|s| !s.is_empty()) {
+                    let mut m = serde_json::Map::new();
+                    m.insert("url".to_owned(), serde_json::Value::String(url.to_owned()));
+                    serde_json::Value::Object(m)
+                } else {
+                    val.clone()
+                }
+            }
+            _ => val.clone(),
+        };
+        if is_truthy_meta_value(&normalized) {
+            out.insert(key, normalized);
+        }
+    }
+
+    out
 }
 
 /// Verifies every bundler's Store Entry against the bundled dependencies recorded in
@@ -1969,9 +2103,9 @@ fn verify_bundled_store_entries(
 
     // Parse the lockfile once only when bundlers are present, so regular installs pay no extra
     // parse cost.
-    let parsed_lockfile = if has_any_bundler {
-        match Lockfile::parse(lockfile_raw) {
-            Ok(lf) => Some(lf),
+    let parsed_lockfile_json: Option<serde_json::Value> = if has_any_bundler {
+        match serde_json::from_str(lockfile_raw) {
+            Ok(val) => Some(val),
             Err(err) => {
                 return Some(format!(
                     "{BUNDLED_MISMATCH_REASON}: failed to parse lockfile: {err}"
@@ -1981,7 +2115,10 @@ fn verify_bundled_store_entries(
     } else {
         None
     };
-    let lock_packages = parsed_lockfile.as_ref().and_then(|lf| lf.packages.as_ref());
+    let lock_packages_json = parsed_lockfile_json
+        .as_ref()
+        .and_then(|v| v.get("packages"))
+        .and_then(serde_json::Value::as_object);
 
     for node in &plan.nodes {
         if !matches!(node.kind, PlannedNodeKind::Package { .. }) {
@@ -2057,9 +2194,12 @@ fn verify_bundled_store_entries(
                     disk.version, child_node.version
                 ));
             }
-            let expected_pkg_name = lock_packages
+            let lock_entry_obj = lock_packages_json
                 .and_then(|pkgs| pkgs.get(child_loc))
-                .and_then(|e| e.name.as_deref())
+                .and_then(serde_json::Value::as_object);
+            let expected_pkg_name = lock_entry_obj
+                .and_then(|e| e.get("name"))
+                .and_then(serde_json::Value::as_str)
                 .unwrap_or(&child_node.name);
             if disk.name != expected_pkg_name {
                 return Some(format!(
@@ -2075,6 +2215,17 @@ fn verify_bundled_store_entries(
             if disk.has_install_script != child_node.mutable {
                 return Some(format!(
                     "{BUNDLED_MISMATCH_REASON}: bundled package `{child_loc}` hasInstallScript mismatch between Store Entry and lockfile"
+                ));
+            }
+            let Some(lock_entry_obj) = lock_entry_obj else {
+                return Some(format!(
+                    "{BUNDLED_MISMATCH_REASON}: bundled package `{child_loc}` missing from lockfile"
+                ));
+            };
+            let lock_meta = extract_shrinkwrap_pkg_meta(lock_entry_obj);
+            if disk.meta != lock_meta {
+                return Some(format!(
+                    "{BUNDLED_MISMATCH_REASON}: bundled package `{child_loc}` metadata mismatch between Store Entry and lockfile"
                 ));
             }
         }
@@ -2258,6 +2409,7 @@ fn inspect_bundled_pkg_dir(
             version: version.to_owned(),
             bins,
             has_install_script,
+            meta: extract_shrinkwrap_pkg_meta(obj),
         },
     );
 
@@ -2485,7 +2637,7 @@ fn resolve_plan_scripts(
 
     let planned_bins = plan_bin_links(plan)?;
     let (scripts, script_plan) =
-        assemble_rebuild_ordered_scripts(&mut dep_runs, &mut link_runs, &planned_bins);
+        assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
     unreviewed_scripts.sort_by(|a, b| {
         node_modules_depth(&a.location)
             .cmp(&node_modules_depth(&b.location))
@@ -2615,7 +2767,7 @@ fn build_noop_or_fallback(
     let mut empty_deps: Vec<NodeScriptInfo<'_>> = Vec::new();
     let planned_bins = plan_bin_links(plan).unwrap_or_default();
     let (scripts, script_plan) =
-        assemble_rebuild_ordered_scripts(&mut empty_deps, &mut link_runs, &planned_bins);
+        assemble_rebuild_ordered_scripts(plan, &mut empty_deps, &mut link_runs, &planned_bins);
     unreviewed_scripts.sort_by(|a, b| {
         node_modules_depth(&a.location)
             .cmp(&node_modules_depth(&b.location))
@@ -2663,6 +2815,7 @@ fn make_unreviewed_entry(
 /// 2. Workspace links sorted by `(depth, en_locale_cmp(path))`: `preinstall`, then `prepare`,
 ///    then `install`, then `postinstall` (`rebuild.js#L65-L74, L147-L164`).
 fn assemble_rebuild_ordered_scripts(
+    plan: &Plan,
     dep_runs: &mut [NodeScriptInfo<'_>],
     link_runs: &mut [NodeScriptInfo<'_>],
     planned_bins: &[PlannedBinLink],
@@ -2674,6 +2827,13 @@ fn assemble_rebuild_ordered_scripts(
     };
     dep_runs.sort_by(cmp_info);
     link_runs.sort_by(cmp_info);
+
+    let bundled_paths: BTreeSet<&str> = plan
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, PlannedNodeKind::Bundled { .. }))
+        .map(|n| n.path.as_str())
+        .collect();
 
     let mut bins_by_node: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for bin in planned_bins {
@@ -2711,24 +2871,30 @@ fn assemble_rebuild_ordered_scripts(
             } => (resolved.clone(), integrity.clone()),
             PlannedNodeKind::Link { .. } => (None, None),
         };
-        let (optional_remove_paths, optional_remove_bins) = if info.node.optional {
-            let paths = if info.node.optional_set.is_empty() {
-                vec![info.node.path.clone()]
-            } else {
-                info.node.optional_set.clone()
-            };
-            let mut bin_set: BTreeSet<String> = BTreeSet::new();
-            for p in &paths {
-                if let Some(links) = bins_by_node.get(p.as_str()) {
-                    for l in links {
-                        bin_set.insert((*l).to_owned());
+        let (optional_remove_paths, optional_remove_uncounted_paths, optional_remove_bins) =
+            if info.node.optional {
+                let paths = if info.node.optional_set.is_empty() {
+                    vec![info.node.path.clone()]
+                } else {
+                    info.node.optional_set.clone()
+                };
+                let uncounted: Vec<String> = paths
+                    .iter()
+                    .filter(|p| bundled_paths.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                let mut bin_set: BTreeSet<String> = BTreeSet::new();
+                for p in &paths {
+                    if let Some(links) = bins_by_node.get(p.as_str()) {
+                        for l in links {
+                            bin_set.insert((*l).to_owned());
+                        }
                     }
                 }
-            }
-            (paths, bin_set.into_iter().collect())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+                (paths, uncounted, bin_set.into_iter().collect())
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
         PlannedScript {
             location: info.node.path.clone(),
@@ -2743,6 +2909,7 @@ fn assemble_rebuild_ordered_scripts(
             peer: info.node.peer,
             dev_optional: info.node.dev_optional,
             optional_remove_paths,
+            optional_remove_uncounted_paths,
             optional_remove_bins,
         }
     };
@@ -4920,6 +5087,25 @@ mod tests {
         assert!(
             mismatch.starts_with(BUNDLED_MISMATCH_REASON),
             "unexpected mismatch reason: {mismatch}"
+        );
+
+        // Bundled dependency metadata drift (e.g., stale `dependencies` range in lockfile) falls
+        // back with `bundled-mismatch` rather than writing stale metadata into `.package-lock.json`.
+        let stale_meta_lockfile = lockfile_raw.replace(
+            r#""inBundle": true"#,
+            r#""inBundle": true, "dependencies": { "leaf": "^1.0.0" }"#,
+        );
+        let mut extra_mutable_3 = BTreeSet::new();
+        let meta_mismatch = verify_bundled_store_entries(
+            &make_plan("2.0.0"),
+            &stale_meta_lockfile,
+            &entry_by_path,
+            &mut extra_mutable_3,
+        )
+        .expect("expected metadata mismatch fallback");
+        assert!(
+            meta_mismatch.starts_with(BUNDLED_MISMATCH_REASON),
+            "unexpected metadata mismatch reason: {meta_mismatch}"
         );
     }
 }

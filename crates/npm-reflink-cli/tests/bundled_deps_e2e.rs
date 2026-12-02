@@ -956,4 +956,297 @@ fn bundled_deps_fall_back_on_store_mismatch_and_nested_shrinkwrap() {
         sw_err.contains("bundled-mismatch") && sw_err.contains("npm-shrinkwrap.json"),
         "expected bundled-mismatch fallback for nested shrinkwrap:\n{sw_err}"
     );
+
+    // Case 3: Bundled child dependency range in `package-lock.json` drifts from the unpacked
+    // tarball manifest (`1.0.0` -> `^1.0.0`). Fast-Path must fall back with `bundled-mismatch` so
+    // `node_modules/.package-lock.json` records the unpacked manifest's range like vanilla npm.
+    let drift_registry = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        let drift_manifest = json!({
+            "name": "drift-bundler",
+            "version": "1.0.0",
+            "license": "MIT",
+            "dependencies": { "inner-drift": "1.0.0" },
+            "bundleDependencies": ["inner-drift"],
+        });
+        let drift_bytes = serde_json::to_vec_pretty(&drift_manifest).unwrap();
+        let inner_bytes = serde_json::to_vec_pretty(&json!({
+            "name": "inner-drift",
+            "version": "1.0.0",
+            "dependencies": { "leaf-drift": "1.0.0" },
+        }))
+        .unwrap();
+        let leaf_bytes = serde_json::to_vec_pretty(&json!({
+            "name": "leaf-drift",
+            "version": "1.0.0",
+        }))
+        .unwrap();
+        let (drift_tgz, drift_int) = build_tgz(&[
+            ("package.json", &drift_bytes, 0o644),
+            ("node_modules/inner-drift/package.json", &inner_bytes, 0o644),
+            (
+                "node_modules/inner-drift/node_modules/leaf-drift/package.json",
+                &leaf_bytes,
+                0o644,
+            ),
+        ]);
+        let drift_path = "/drift-bundler/-/drift-bundler-1.0.0.tgz";
+        let mut drift_meta = drift_manifest;
+        drift_meta["dist"] = json!({
+            "tarball": format!("{base}{drift_path}"),
+            "integrity": drift_int.to_sri(),
+        });
+        routes.insert(drift_path.to_owned(), drift_tgz);
+        routes.insert(
+            "/drift-bundler".to_owned(),
+            serde_json::to_vec(&json!({
+                "name": "drift-bundler",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": drift_meta },
+            }))
+            .unwrap(),
+        );
+        routes
+    });
+    let p_drift_seed = make_project(
+        &work.path().join("p-drift-seed"),
+        &drift_registry,
+        &json!({
+            "name": "drift-case",
+            "version": "1.0.0",
+            "dependencies": { "drift-bundler": "1.0.0" },
+        }),
+    );
+    let seed_drift = isolated_npm_cmd(&p_drift_seed, &scratch, &cache)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("seed drift-bundler", &seed_drift);
+    let mut drift_lock: Value =
+        serde_json::from_str(&fs::read_to_string(p_drift_seed.join("package-lock.json")).unwrap())
+            .unwrap();
+    drift_lock["packages"]["node_modules/drift-bundler/node_modules/inner-drift"]["dependencies"]
+        ["leaf-drift"] = json!("^1.0.0");
+    let drift_lock_str = serde_json::to_string_pretty(&drift_lock).unwrap();
+
+    let p_drift_v = make_project(
+        &work.path().join("p-drift-v"),
+        &drift_registry,
+        &json!({
+            "name": "drift-case",
+            "version": "1.0.0",
+            "dependencies": { "drift-bundler": "1.0.0" },
+        }),
+    );
+    fs::write(p_drift_v.join("package-lock.json"), &drift_lock_str).unwrap();
+    let p_drift_h = make_project(
+        &work.path().join("p-drift-h"),
+        &drift_registry,
+        &json!({
+            "name": "drift-case",
+            "version": "1.0.0",
+            "dependencies": { "drift-bundler": "1.0.0" },
+        }),
+    );
+    fs::write(p_drift_h.join("package-lock.json"), &drift_lock_str).unwrap();
+
+    let drift_v_out = isolated_npm_cmd(&p_drift_v, &scratch, &cache)
+        .args(["ci", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("vanilla ci on drifted bundled metadata", &drift_v_out);
+    let drift_h_out = hooked_npm_cmd(&p_drift_h, &scratch, &cache, &store, &hook, true)
+        .args(["ci", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("hooked ci on drifted bundled metadata", &drift_h_out);
+    let drift_err = stderr(&drift_h_out);
+    assert!(
+        drift_err.contains("bundled-mismatch"),
+        "expected bundled-mismatch fallback on bundled metadata drift:\n{drift_err}"
+    );
+    assert_project_matches(&p_drift_v, &p_drift_h);
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn optional_bundled_script_failure_matches_vanilla_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let work = TempDir::new().unwrap();
+    let scratch = work.path().join("scratch");
+    let home = work.path().join("home");
+    let store = work.path().join("store");
+    let vanilla_cache = work.path().join("v-cache");
+    let hooked_cache = work.path().join("h-cache");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let hook = write_isolated_hook(&home);
+
+    let registry = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        for name in ["req-a", "req-b", "req-c"] {
+            let manifest = json!({ "name": name, "version": "1.0.0", "license": "MIT" });
+            let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            let (tgz, integrity) = build_tgz(&[
+                ("package.json", &bytes, 0o644),
+                ("index.js", b"module.exports = true;\n", 0o644),
+            ]);
+            let tgz_path = format!("/{name}/-/{name}-1.0.0.tgz");
+            let mut meta = manifest;
+            meta["dist"] = json!({
+                "tarball": format!("{base}{tgz_path}"),
+                "integrity": integrity.to_sri(),
+            });
+            routes.insert(tgz_path, tgz);
+            routes.insert(
+                format!("/{name}"),
+                serde_json::to_vec(&json!({
+                    "name": name,
+                    "dist-tags": { "latest": "1.0.0" },
+                    "versions": { "1.0.0": meta },
+                }))
+                .unwrap(),
+            );
+        }
+
+        // Optional bundler carrying TWO bundled children: `bad-child` (failing `postinstall`) and
+        // `good-child` (healthy sibling with a bin). When `bad-child`'s `postinstall` fails, npm
+        // prunes the entire optional bundler and both bundled children, while `added N packages`
+        // only subtracts the 1 counted bundler (leaving `added 3 packages` for req-a/b/c).
+        let opt_manifest = json!({
+            "name": "opt-bundler",
+            "version": "1.0.0",
+            "license": "MIT",
+            "dependencies": {
+                "bad-child": "1.0.0",
+                "good-child": "1.0.0",
+            },
+            "bundleDependencies": ["bad-child", "good-child"],
+        });
+        let opt_bytes = serde_json::to_vec_pretty(&opt_manifest).unwrap();
+        let bad_bytes = serde_json::to_vec_pretty(&json!({
+            "name": "bad-child",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "node -e \"process.exit(1)\"",
+            },
+        }))
+        .unwrap();
+        let good_bytes = serde_json::to_vec_pretty(&json!({
+            "name": "good-child",
+            "version": "1.0.0",
+            "bin": { "good-child-bin": "bin/cli.js" },
+        }))
+        .unwrap();
+        let (opt_tgz, opt_int) = build_tgz(&[
+            ("package.json", &opt_bytes, 0o644),
+            ("node_modules/bad-child/package.json", &bad_bytes, 0o644),
+            ("node_modules/good-child/package.json", &good_bytes, 0o644),
+            (
+                "node_modules/good-child/bin/cli.js",
+                b"#!/usr/bin/env node\nconsole.log('good');\n",
+                0o755,
+            ),
+        ]);
+        let opt_path = "/opt-bundler/-/opt-bundler-1.0.0.tgz";
+        let mut opt_meta = opt_manifest;
+        opt_meta["dist"] = json!({
+            "tarball": format!("{base}{opt_path}"),
+            "integrity": opt_int.to_sri(),
+        });
+        routes.insert(opt_path.to_owned(), opt_tgz);
+        routes.insert(
+            "/opt-bundler".to_owned(),
+            serde_json::to_vec(&json!({
+                "name": "opt-bundler",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": opt_meta },
+            }))
+            .unwrap(),
+        );
+        routes
+    });
+
+    let pkg_json = json!({
+        "name": "opt-bundle-app",
+        "version": "1.0.0",
+        "dependencies": {
+            "req-a": "1.0.0",
+            "req-b": "1.0.0",
+            "req-c": "1.0.0",
+        },
+        "optionalDependencies": {
+            "opt-bundler": "1.0.0",
+        },
+    });
+
+    let seed = make_project(&work.path().join("seed"), &registry, &pkg_json);
+    let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("seed optional bundler", &seed_out);
+    let lock_raw = fs::read_to_string(seed.join("package-lock.json")).unwrap();
+
+    let v_proj = make_project(&work.path().join("v-opt"), &registry, &pkg_json);
+    fs::write(v_proj.join("package-lock.json"), &lock_raw).unwrap();
+    let h_proj = make_project(&work.path().join("h-opt"), &registry, &pkg_json);
+    fs::write(h_proj.join("package-lock.json"), &lock_raw).unwrap();
+
+    // On npm 12+, bundled scripts are skipped unless `--dangerously-allow-all-scripts` is passed.
+    let mut extra_args: Vec<&str> = Vec::new();
+    if npm_major >= 12 {
+        extra_args.push("--dangerously-allow-all-scripts");
+    }
+
+    let v_out = isolated_npm_cmd(&v_proj, &scratch, &vanilla_cache)
+        .arg("ci")
+        .args(&extra_args)
+        .output()
+        .unwrap();
+    assert_success("vanilla ci with failing optional bundled script", &v_out);
+
+    let h_out = hooked_npm_cmd(&h_proj, &scratch, &hooked_cache, &store, &hook, true)
+        .arg("ci")
+        .args(&extra_args)
+        .output()
+        .unwrap();
+    assert_success("hooked ci with failing optional bundled script", &h_out);
+    let h_err = stderr(&h_out);
+    assert!(
+        h_err.contains("fast-path status=done"),
+        "expected Fast-Path done on optional bundled script failure:\n{h_err}"
+    );
+
+    assert_project_matches(&v_proj, &h_proj);
+    assert!(
+        !h_proj.join("node_modules/opt-bundler").exists(),
+        "failed optional bundler must be pruned"
+    );
+    assert!(
+        !h_proj.join("node_modules/.bin/good-child-bin").exists(),
+        "sibling bundled bin inside pruned optional bundler must be removed"
+    );
+
+    let added_prefix = |out: &std::process::Output| -> String {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added "))
+            .unwrap_or_default()
+            .split(" in ")
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        added_prefix(&h_out),
+        added_prefix(&v_out),
+        "optional bundled script failure must not undercount `added N packages`"
+    );
+    assert_eq!(added_prefix(&h_out), "added 3 packages");
 }

@@ -2508,8 +2508,11 @@ fn evaluate_inner<S: ReasonSink>(
                         .is_some_and(|e| !should_omit(e, &effective.omit))
                 })
                 .collect();
-        if let Some(children) = bundled_children_of.get(loc_str) {
-            set.extend(children.iter().copied());
+        let snapshot: Vec<&str> = set.iter().copied().collect();
+        for p in snapshot {
+            if let Some(children) = bundled_children_of.get(p) {
+                set.extend(children.iter().copied());
+            }
         }
         set.into_iter().map(str::to_owned).collect()
     };

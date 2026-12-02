@@ -1215,6 +1215,7 @@ mod tests {
             peer: false,
             dev_optional: false,
             optional_remove_paths: Vec::new(),
+            optional_remove_uncounted_paths: Vec::new(),
             optional_remove_bins: Vec::new(),
         }
     }
