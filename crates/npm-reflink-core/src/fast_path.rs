@@ -2608,7 +2608,8 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 let store_dir = if has_marker {
                     None
                 } else {
-                    dir.strip_prefix(cwd)
+                    let lockfile_entry = dir
+                        .strip_prefix(cwd)
                         .ok()
                         .and_then(|p| p.to_str())
                         .and_then(|rel| {
@@ -2616,16 +2617,25 @@ pub fn isolate_hardlinked_tree_in_cwd(
                                 .get_or_insert_with(|| load_lockfile_integrities(cwd))
                                 .get(rel)
                                 .map(|i| store.entry_path(i))
-                        })
-                        .or_else(|| {
-                            // No lockfile integrity (for example, a Git dependency): confirm the
-                            // alias by inode against every Git Memo entry.
+                        });
+                    match lockfile_entry {
+                        // The lockfile digest names the Store Entry the package aliases.
+                        Some(entry)
+                            if find_aliased_store_entry(&dir, &[entry.as_path()]).is_some() =>
+                        {
+                            Some(entry)
+                        }
+                        // No lockfile digest, or one (such as a Git dependency's packed-tarball
+                        // digest) that names another entry: confirm the alias by inode against
+                        // every Git Memo entry.
+                        lockfile_entry => {
                             let memo =
                                 git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
                             let candidates: Vec<&Path> =
                                 memo.iter().map(PathBuf::as_path).collect();
-                            find_aliased_store_entry(&dir, &candidates)
-                        })
+                            find_aliased_store_entry(&dir, &candidates).or(lockfile_entry)
+                        }
+                    }
                 };
                 (dir, store_dir, has_marker)
             })
@@ -2690,46 +2700,26 @@ fn git_memo_entry_paths(store: &Store) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Upper bound on live hardlinked files [`find_aliased_store_entry`] tries per package before
-/// concluding the package does not alias any candidate Store Entry.
-#[cfg(unix)]
-const ALIAS_PROBE_LIMIT: usize = 16;
-
 /// Returns the candidate Store Entry directory that shares an inode (`st_dev`, `st_ino`) with a
 /// live hardlinked (`nlink > 1`) regular file of the package at `dir`, if any.
 ///
 /// Only files with a confirmed Store alias select an entry, so user-created hardlinks in
-/// vanilla-installed packages never match. Never follows symlinks and skips nested
+/// vanilla-installed packages never match. Walks the whole package until a match (unrelated
+/// hardlinks never hide a later Store alias), never follows symlinks, and skips nested
 /// `node_modules`.
 #[cfg(unix)]
 fn find_aliased_store_entry(dir: &Path, candidates: &[&Path]) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-
     if candidates.is_empty() {
         return None;
     }
-    let mut linked: Vec<(PathBuf, u64, u64)> = Vec::new();
-    collect_linked_files(dir, Path::new(""), &mut linked);
-    linked.iter().find_map(|(rel, dev, ino)| {
-        candidates.iter().find_map(|entry| {
-            let meta = fs::symlink_metadata(entry.join(rel)).ok()?;
-            (meta.file_type().is_file() && meta.dev() == *dev && meta.ino() == *ino)
-                .then(|| entry.to_path_buf())
-        })
-    })
+    find_aliased_store_entry_in(dir, Path::new(""), candidates)
 }
 
 #[cfg(unix)]
-fn collect_linked_files(dir: &Path, rel: &Path, out: &mut Vec<(PathBuf, u64, u64)>) {
+fn find_aliased_store_entry_in(dir: &Path, rel: &Path, candidates: &[&Path]) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= ALIAS_PROBE_LIMIT {
-            return;
-        }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         if name == "node_modules" {
             continue;
@@ -2739,14 +2729,27 @@ fn collect_linked_files(dir: &Path, rel: &Path, out: &mut Vec<(PathBuf, u64, u64
             continue;
         };
         let child_rel = rel.join(&name);
-        if meta.file_type().is_file() {
-            if meta.nlink() > 1 {
-                out.push((child_rel, meta.dev(), meta.ino()));
+        let found = if meta.file_type().is_file() {
+            if meta.nlink() <= 1 {
+                continue;
             }
+            candidates.iter().find_map(|candidate| {
+                let store_meta = fs::symlink_metadata(candidate.join(&child_rel)).ok()?;
+                (store_meta.file_type().is_file()
+                    && store_meta.dev() == meta.dev()
+                    && store_meta.ino() == meta.ino())
+                .then(|| candidate.to_path_buf())
+            })
         } else if meta.file_type().is_dir() {
-            collect_linked_files(&path, &child_rel, out);
+            find_aliased_store_entry_in(&path, &child_rel, candidates)
+        } else {
+            None
+        };
+        if found.is_some() {
+            return found;
         }
     }
+    None
 }
 
 #[cfg(unix)]
@@ -3977,6 +3980,41 @@ mod tests {
         // alias and preserves the user alias.
         fs::remove_file(unmarked_git.join("lib/index.js")).unwrap();
         fs::hard_link(&git_memo_file, unmarked_git.join("lib/index.js")).unwrap();
+
+        // 9. Unmarked Git dependency whose lockfile digest names another entry (such as the
+        //    packed-tarball digest npm records for hosted Git dependencies): the Git Memo is still
+        //    consulted.
+        let mismatch_git = nm.join("mismatch-git-pkg");
+        fs::create_dir_all(mismatch_git.join("lib")).unwrap();
+        fs::hard_link(&git_memo_file, mismatch_git.join("lib/index.js")).unwrap();
+        fs::write(
+            cwd.join("package-lock.json"),
+            serde_json::json!({
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/mismatch-git-pkg": {
+                        "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 10. More unrelated hardlinks than any probe limit before a live Store alias.
+        let many_links = nm.join("many-links-pkg");
+        fs::create_dir_all(many_links.join("lib")).unwrap();
+        let unrelated_dir = tmp.path().join("unrelated-aliases");
+        fs::create_dir(&unrelated_dir).unwrap();
+        for n in 0..40 {
+            let alias = unrelated_dir.join(format!("u{n}.js"));
+            fs::write(&alias, format!("u{n}\n")).unwrap();
+            fs::hard_link(&alias, many_links.join(format!("a{n}.js"))).unwrap();
+        }
+        fs::hard_link(&git_memo_file, many_links.join("lib/index.js")).unwrap();
+        let unrelated_ino = fs::symlink_metadata(unrelated_dir.join("u0.js"))
+            .unwrap()
+            .ino();
         isolate_hardlinked_tree_in_cwd(&cwd, &store, &isolator, Umask::new(0)).unwrap();
         let tree_meta = fs::symlink_metadata(unmarked_git.join("lib/index.js")).unwrap();
         assert_eq!(tree_meta.nlink(), 1);
@@ -3984,5 +4022,17 @@ mod tests {
         let user_git_meta = fs::symlink_metadata(user_git.join("index.js")).unwrap();
         assert_eq!(user_git_meta.ino(), git_user_ino);
         assert_eq!(user_git_meta.nlink(), 2);
+        // 9. Mismatched lockfile digest still detaches the Git Memo alias.
+        let mismatch_meta = fs::symlink_metadata(mismatch_git.join("lib/index.js")).unwrap();
+        assert_eq!(mismatch_meta.nlink(), 1);
+        assert_ne!(mismatch_meta.ino(), git_memo_ino);
+        // 10. The Store alias is found past every unrelated hardlink, which stay linked.
+        let many_meta = fs::symlink_metadata(many_links.join("lib/index.js")).unwrap();
+        assert_eq!(many_meta.nlink(), 1);
+        assert_ne!(many_meta.ino(), git_memo_ino);
+        let a0_meta = fs::symlink_metadata(many_links.join("a0.js")).unwrap();
+        assert_eq!(a0_meta.ino(), unrelated_ino);
+        assert_eq!(a0_meta.nlink(), 2);
+        assert_eq!(fs::read_to_string(&git_memo_file).unwrap(), "git-memo\n");
     }
 }
