@@ -2420,7 +2420,7 @@ fn isolate_hardlinked_packages(
         let contents_umask = materializer.umask().union(Umask::new(plan.npm_umask));
         let owner_writable_under_umask = (contents_umask.file_mode(0) & 0o200) != 0;
 
-        let mut lockfile_integrities: Option<BTreeMap<String, Integrity>> = None;
+        let mut lockfile_digests: Option<LockfileDigests> = None;
         let mut git_entries: Option<Vec<PathBuf>> = None;
         let pkg_dirs: Vec<(&str, PathBuf, Option<PathBuf>, bool)> = plan
             .nodes
@@ -2446,8 +2446,9 @@ fn isolate_hardlinked_packages(
                             _ => None,
                         };
                         let integrity = direct.or_else(|| {
-                            lockfile_integrities
-                                .get_or_insert_with(|| load_lockfile_integrities(cwd))
+                            lockfile_digests
+                                .get_or_insert_with(|| load_lockfile_digests(cwd))
+                                .integrities
                                 .get(&node.path)
                                 .copied()
                         });
@@ -2599,7 +2600,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
         for nm_root in &nm_roots {
             collect_real_package_dirs_in_nm(nm_root, &mut raw_pkg_dirs);
         }
-        let mut lockfile_integrities: Option<BTreeMap<String, Integrity>> = None;
+        let mut lockfile_digests: Option<LockfileDigests> = None;
         let mut git_entries: Option<Vec<PathBuf>> = None;
         let pkg_dirs: Vec<(PathBuf, Option<PathBuf>, bool)> = raw_pkg_dirs
             .into_iter()
@@ -2608,26 +2609,25 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 let store_dir = if has_marker {
                     None
                 } else {
-                    let lockfile_entry = dir
-                        .strip_prefix(cwd)
-                        .ok()
-                        .and_then(|p| p.to_str())
-                        .and_then(|rel| {
-                            lockfile_integrities
-                                .get_or_insert_with(|| load_lockfile_integrities(cwd))
-                                .get(rel)
-                                .map(|i| store.entry_path(i))
-                        });
+                    let digests =
+                        lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
+                    let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
+                    let lockfile_entry = rel
+                        .and_then(|rel| digests.integrities.get(rel))
+                        .map(|i| store.entry_path(i));
+                    let is_git = rel.is_some_and(|rel| digests.git.contains(rel));
                     match lockfile_entry {
-                        // The lockfile digest names the Store Entry the package aliases.
+                        // A registry digest names the Store Entry directly.
+                        Some(entry) if !is_git => Some(entry),
+                        // A Git dependency's digest (the tarball npm packed) need not name the
+                        // Store Entry the Git Memo resolved, so keep it only on an inode match.
                         Some(entry)
                             if find_aliased_store_entry(&dir, &[entry.as_path()]).is_some() =>
                         {
                             Some(entry)
                         }
-                        // No lockfile digest, or one (such as a Git dependency's packed-tarball
-                        // digest) that names another entry: confirm the alias by inode against
-                        // every Git Memo entry.
+                        // No lockfile digest, or a Git digest naming another entry: confirm the
+                        // alias by inode against every Git Memo entry.
                         lockfile_entry => {
                             let memo =
                                 git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
@@ -2752,9 +2752,19 @@ fn find_aliased_store_entry_in(dir: &Path, rel: &Path, candidates: &[&Path]) -> 
     None
 }
 
+/// Per-package digests and Git sources from `node_modules/.package-lock.json` and
+/// `package-lock.json` (the first digest found wins).
 #[cfg(unix)]
-fn load_lockfile_integrities(cwd: &Path) -> BTreeMap<String, Integrity> {
-    let mut out = BTreeMap::new();
+#[derive(Default)]
+struct LockfileDigests {
+    integrities: BTreeMap<String, Integrity>,
+    /// Package paths whose `resolved` is a Git URL.
+    git: BTreeSet<String>,
+}
+
+#[cfg(unix)]
+fn load_lockfile_digests(cwd: &Path) -> LockfileDigests {
+    let mut out = LockfileDigests::default();
     for rel in ["node_modules/.package-lock.json", "package-lock.json"] {
         let Ok(bytes) = fs::read(cwd.join(rel)) else {
             continue;
@@ -2766,13 +2776,21 @@ fn load_lockfile_integrities(cwd: &Path) -> BTreeMap<String, Integrity> {
             continue;
         };
         for (pkg_path, pkg_val) in packages {
-            if pkg_path.is_empty() || out.contains_key(pkg_path) {
+            if pkg_path.is_empty() {
                 continue;
             }
-            if let Some(raw) = pkg_val.get("integrity").and_then(serde_json::Value::as_str)
+            if !out.integrities.contains_key(pkg_path)
+                && let Some(raw) = pkg_val.get("integrity").and_then(serde_json::Value::as_str)
                 && let Ok(integrity) = Integrity::parse(raw)
             {
-                out.insert(pkg_path.clone(), integrity);
+                out.integrities.insert(pkg_path.clone(), integrity);
+            }
+            if pkg_val
+                .get("resolved")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|r| r.starts_with("git+") || r.starts_with("git://"))
+            {
+                out.git.insert(pkg_path.clone());
             }
         }
     }
@@ -3993,6 +4011,7 @@ mod tests {
                 "lockfileVersion": 3,
                 "packages": {
                     "node_modules/mismatch-git-pkg": {
+                        "resolved": "git+ssh://git@github.com/fixture/mismatch.git#0123456789abcdef0123456789abcdef01234567",
                         "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
                     },
                 },
@@ -4001,18 +4020,44 @@ mod tests {
         )
         .unwrap();
 
-        // 10. More unrelated hardlinks than any probe limit before a live Store alias.
+        // 10. More unrelated hardlinks than any probe limit before a live Store alias. The alias
+        //     takes the name `read_dir` returns last, so the walk reaches it only after every
+        //     unrelated link.
         let many_links = nm.join("many-links-pkg");
-        fs::create_dir_all(many_links.join("lib")).unwrap();
+        fs::create_dir(&many_links).unwrap();
         let unrelated_dir = tmp.path().join("unrelated-aliases");
         fs::create_dir(&unrelated_dir).unwrap();
-        for n in 0..40 {
+        for n in 0..41 {
             let alias = unrelated_dir.join(format!("u{n}.js"));
             fs::write(&alias, format!("u{n}\n")).unwrap();
             fs::hard_link(&alias, many_links.join(format!("a{n}.js"))).unwrap();
         }
-        fs::hard_link(&git_memo_file, many_links.join("lib/index.js")).unwrap();
-        let unrelated_ino = fs::symlink_metadata(unrelated_dir.join("u0.js"))
+        let last_name = fs::read_dir(&many_links)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .last()
+            .unwrap();
+        fs::remove_file(many_links.join(&last_name)).unwrap();
+        let late_store_file = git_memo_entry.join(&last_name);
+        fs::write(&late_store_file, "late\n").unwrap();
+        fs::set_permissions(&late_store_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&late_store_file, many_links.join(&last_name)).unwrap();
+        assert_eq!(
+            fs::read_dir(&many_links)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .last()
+                .as_ref(),
+            Some(&last_name),
+            "the Store alias must stay last in traversal order"
+        );
+        let late_store_ino = fs::symlink_metadata(&late_store_file).unwrap().ino();
+        let first_unrelated = if last_name == "a0.js" {
+            "a1.js"
+        } else {
+            "a0.js"
+        };
+        let unrelated_ino = fs::symlink_metadata(many_links.join(first_unrelated))
             .unwrap()
             .ino();
         isolate_hardlinked_tree_in_cwd(&cwd, &store, &isolator, Umask::new(0)).unwrap();
@@ -4027,10 +4072,11 @@ mod tests {
         assert_eq!(mismatch_meta.nlink(), 1);
         assert_ne!(mismatch_meta.ino(), git_memo_ino);
         // 10. The Store alias is found past every unrelated hardlink, which stay linked.
-        let many_meta = fs::symlink_metadata(many_links.join("lib/index.js")).unwrap();
+        let many_meta = fs::symlink_metadata(many_links.join(&last_name)).unwrap();
         assert_eq!(many_meta.nlink(), 1);
-        assert_ne!(many_meta.ino(), git_memo_ino);
-        let a0_meta = fs::symlink_metadata(many_links.join("a0.js")).unwrap();
+        assert_ne!(many_meta.ino(), late_store_ino);
+        assert_eq!(fs::read_to_string(&late_store_file).unwrap(), "late\n");
+        let a0_meta = fs::symlink_metadata(many_links.join(first_unrelated)).unwrap();
         assert_eq!(a0_meta.ino(), unrelated_ino);
         assert_eq!(a0_meta.nlink(), 2);
         assert_eq!(fs::read_to_string(&git_memo_file).unwrap(), "git-memo\n");
