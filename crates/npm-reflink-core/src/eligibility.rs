@@ -978,6 +978,20 @@ pub struct Plan {
     /// Every node to materialize or symlink, deterministically ordered by `(depth, path)` so
     /// parent packages always precede nested `node_modules`.
     pub nodes: Vec<PlannedNode>,
+    /// The registry nodes whose tarball the hook may fetch for a partial Fast-Path Install, keyed
+    /// by lockfile location (see [`PrefetchSpec`]). Never serialized.
+    #[serde(skip)]
+    pub prefetch: BTreeMap<String, PrefetchSpec>,
+}
+
+/// How npm's Arborist fetches a registry node's tarball (`reify.js` `#extractOrLink`), for a node
+/// whose fetch the hook can repeat exactly: the lockfile has its SHA-512 `integrity` and a
+/// `resolved` URL that `#registryResolved` leaves as it is, so the extract spec is
+/// `<folder name>@<resolved>` with the lockfile's `resolved` and `integrity` as options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrefetchSpec {
+    /// npm 11 and 12 also pass `allowRemote: 'all'`, because `#isRegistryResolvedTarball` holds.
+    pub allow_remote_all: bool,
 }
 
 fn default_loglevel() -> String {
@@ -2238,6 +2252,7 @@ fn evaluate_inner<S: ReasonSink>(
 
     // 9. Validate every materialized entry and assemble the deterministic Plan.
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
+    let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -2432,6 +2447,7 @@ fn evaluate_inner<S: ReasonSink>(
         // Without `resolved`, npm extracts `<name>@<version>` from the registry for the package's
         // scope (`workspaces/arborist/lib/arborist/reify.js` `#extractOrLink`) and leaves the
         // lockfile and the Hidden Lockfile without it.
+        let mut registry_fetch = None;
         let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
             Some(resolved) => {
                 match validate_registry_resolved(
@@ -2441,7 +2457,10 @@ fn evaluate_inner<S: ReasonSink>(
                     &effective,
                     graph.incoming_specs.get(loc_str),
                 ) {
-                    Ok(()) => Ok(Some(resolved)),
+                    Ok(fetch) => {
+                        registry_fetch = Some(fetch);
+                        Ok(Some(resolved))
+                    }
                     Err(reason) => {
                         sink.report(reason)?;
                         Err(())
@@ -2564,6 +2583,24 @@ fn evaluate_inner<S: ReasonSink>(
             Vec::new()
         };
 
+        // Arborist picks the registry for `#isRegistryResolvedTarball` by the folder name, and
+        // `validate_registry_resolved` by the package name, so an alias whose two names map to
+        // different registries is left to npm.
+        if let Some(fetch) = registry_fetch
+            && fetch.spec_is_resolved
+            && derived.is_none()
+            && resolved.is_some()
+            && configured_registry(pkg_name, &effective)
+                == configured_registry(&folder_name, &effective)
+        {
+            prefetch.insert(
+                loc_str.to_owned(),
+                PrefetchSpec {
+                    allow_remote_all: fetch.allow_remote_all,
+                },
+            );
+        }
+
         nodes.push(PlannedNode {
             path: loc_str.to_owned(),
             name: folder_name,
@@ -2603,6 +2640,7 @@ fn evaluate_inner<S: ReasonSink>(
         omit: effective.omit,
         platform: platform.clone(),
         nodes,
+        prefetch,
     })
 }
 
@@ -5281,13 +5319,15 @@ fn check_platform_list(value: &str, list: &StringOrList<'_>) -> bool {
 /// URL), mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
 /// (`#isRegistryResolvedTarball`) and `workspaces/arborist/lib/node.js#L590-L600`
 /// (`isRegistryDependency`).
+///
+/// Returns how Arborist fetches the entry, for [`PrefetchSpec`].
 fn validate_registry_resolved(
     loc: &str,
     pkg_name: &str,
     resolved: &str,
     effective: &EffectiveConfig,
     incoming_specs: Option<&Vec<&str>>,
-) -> Result<(), IneligibleReason> {
+) -> Result<RegistryFetch, IneligibleReason> {
     check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
 
     // Must be an `http://` or `https://` URL (rejects `git+...`, `git://`, `file:...`, etc.).
@@ -5365,7 +5405,31 @@ fn validate_registry_resolved(
         });
     }
 
-    Ok(())
+    // npm 10's `#registryResolved` differs from npm 11 and 12's (see `npm_tarball_fetch_url`).
+    let arborist_url = if effective.npm_major == Some(10) {
+        arborist_registry_resolved_npm10(
+            &resolved_url,
+            &effective.registry,
+            &effective.replace_registry_host,
+        )
+    } else {
+        effective_url
+    };
+    Ok(RegistryFetch {
+        spec_is_resolved: arborist_url.is_some_and(|url| url == resolved_url),
+        allow_remote_all: effective.npm_major.is_some_and(|major| major >= 11)
+            && has_incoming_edges
+            && matches_effective_configured,
+    })
+}
+
+/// How Arborist fetches a registry entry with `resolved` (`reify.js` `#extractOrLink`).
+#[derive(Debug, Clone, Copy)]
+struct RegistryFetch {
+    /// `#registryResolved` leaves the URL as it is (the rewrite, if any, is the identity).
+    spec_is_resolved: bool,
+    /// `#isRegistryResolvedTarball` holds on npm 11 or 12, which then passes `allowRemote: 'all'`.
+    allow_remote_all: bool,
 }
 
 /// Whether a lockfile `resolved` names a Git repository: npm records every Git dependency as

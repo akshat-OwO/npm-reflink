@@ -3852,3 +3852,133 @@ fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
         "override on active peer edge should fail without legacy-peer-deps"
     );
 }
+
+/// `Plan::prefetch` holds exactly the registry nodes whose fetch the hook can repeat as Arborist's
+/// `#extractOrLink` makes it: a SHA-512 `integrity` and a `resolved` that `#registryResolved`
+/// leaves as it is. npm 11 and 12 pass `allowRemote: 'all'` for a registry tarball with an
+/// incoming registry edge; npm 10 has no such option.
+#[test]
+fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
+    use npm_reflink_core::eligibility::PrefetchSpec;
+
+    const SHA: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(
+            r#"{ "name": "app", "version": "1.0.0",
+                 "dependencies": { "foo": "1.0.0", "alias": "npm:bar@1.0.0" } }"#,
+        )
+        .unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let lock_json = |foo_resolved: &str, bar_resolved: &str| {
+        serde_json::json!({
+                "name": "app",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": { "name": "app", "version": "1.0.0",
+                          "dependencies": { "foo": "1.0.0", "alias": "npm:bar@1.0.0" } },
+                    "node_modules/foo": {
+                        "version": "1.0.0",
+                        "resolved": foo_resolved,
+                        "integrity": SHA
+                    },
+                    "node_modules/alias": {
+                        "name": "bar",
+                        "version": "1.0.0",
+                        "resolved": bar_resolved,
+                        "integrity": SHA
+                    }
+                }
+        })
+        .to_string()
+    };
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let plan_for = |lock: &Lockfile<'_>, project_rc: Option<&str>, major: u32| {
+        let config =
+            NpmConfig::from_sources(None, None, project_rc, &BTreeMap::new(), platform.clone())
+                .with_npm_major(Some(major));
+        match Eligibility::evaluate("ci", &[], &config, lock, &manifests) {
+            Eligibility::Eligible(plan) => plan.prefetch,
+            Eligibility::Ineligible(reason) => panic!("npm {major}: {reason}"),
+        }
+    };
+    let spec = |allow_remote_all| PrefetchSpec { allow_remote_all };
+    let public_raw = lock_json(
+        "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+        "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
+    );
+    let public = Lockfile::parse(&public_raw).unwrap();
+
+    // npm 10: both nodes, no `allowRemote`.
+    let prefetch = plan_for(&public, None, 10);
+    assert_eq!(prefetch.get("node_modules/foo"), Some(&spec(false)));
+    assert_eq!(prefetch.get("node_modules/alias"), Some(&spec(false)));
+
+    // npm 11 and 12: both with `allowRemote: 'all'`.
+    for major in [11, 12] {
+        let prefetch = plan_for(&public, None, major);
+        assert_eq!(
+            prefetch.get("node_modules/foo"),
+            Some(&spec(true)),
+            "{major}"
+        );
+        assert_eq!(
+            prefetch.get("node_modules/alias"),
+            Some(&spec(true)),
+            "{major}"
+        );
+    }
+
+    // Arborist picks the alias's registry by its folder name. Both names here are unscoped, so
+    // they map to the same registry and the alias is prefetched; with `@corp:registry`, a folder
+    // `@corp/alias` for the package `bar` maps elsewhere and is left to npm.
+    let prefetch = plan_for(&public, Some("allow-remote=root"), 11);
+    assert_eq!(prefetch.get("node_modules/alias"), Some(&spec(true)));
+    let scoped_alias_raw = public_raw
+        .replace("\"alias\"", "\"@corp/alias\"")
+        .replace("node_modules/alias", "node_modules/@corp/alias");
+    let scoped_alias = Lockfile::parse(&scoped_alias_raw).unwrap();
+    let scoped_manifests = ProjectManifests {
+        root: npm_reflink_core::lockfile::Manifest::parse(
+            r#"{ "name": "app", "version": "1.0.0",
+                 "dependencies": { "foo": "1.0.0", "@corp/alias": "npm:bar@1.0.0" } }"#,
+        )
+        .unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let config = NpmConfig::from_sources(
+        None,
+        None,
+        Some("@corp:registry=https://npm.corp.example/\nallow-remote=all"),
+        &BTreeMap::new(),
+        platform.clone(),
+    )
+    .with_npm_major(Some(12));
+    match Eligibility::evaluate("ci", &[], &config, &scoped_alias, &scoped_manifests) {
+        Eligibility::Eligible(plan) => {
+            assert_eq!(plan.prefetch.get("node_modules/foo"), Some(&spec(true)));
+            assert_eq!(plan.prefetch.get("node_modules/@corp/alias"), None);
+        }
+        Eligibility::Ineligible(reason) => panic!("{reason}"),
+    }
+
+    // A mirror that `replace-registry-host` rewrites to: Arborist fetches another URL than
+    // `resolved`, so neither node is prefetched.
+    let mirror_rc = "registry=https://mirror.example/npm/\nreplace-registry-host=always";
+    for major in [10, 11, 12] {
+        assert!(
+            plan_for(&public, Some(mirror_rc), major).is_empty(),
+            "{major}"
+        );
+    }
+
+    // `resolved` already on the configured mirror: no rewrite, so both are prefetched.
+    let on_mirror_raw = lock_json(
+        "https://mirror.example/npm/foo/-/foo-1.0.0.tgz",
+        "https://mirror.example/npm/bar/-/bar-1.0.0.tgz",
+    );
+    let on_mirror = Lockfile::parse(&on_mirror_raw).unwrap();
+    let prefetch = plan_for(&on_mirror, Some("registry=https://mirror.example/npm/"), 11);
+    assert_eq!(prefetch.len(), 2);
+}

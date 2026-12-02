@@ -101,6 +101,79 @@ fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
         stderr.contains("[npm-reflink] fast-path status=fallback"),
         "expected debug phase timings on stderr, got: {stderr}"
     );
+
+    // 4. The same with `--prefetch` (the hook's first run) -> `prefetch`, listing every registry
+    //    package once, with nothing written to the project or the store.
+    let project = fixtures_dir().join("workspace-monorepo");
+    let out = run_fast_path_cli(
+        &project,
+        store.path(),
+        cache.path(),
+        scratch.path(),
+        fake_rt,
+        &[
+            "--command",
+            "ci",
+            "--os",
+            "darwin",
+            "--cpu",
+            "arm64",
+            "--prefetch",
+        ],
+        true,
+    );
+    assert!(out.status.success());
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "prefetch", "{json}");
+    assert!(json["reason"].is_null());
+    let requests = json["prefetch"].as_array().unwrap();
+    assert!(!requests.is_empty());
+    let mut integrities: Vec<&str> = requests
+        .iter()
+        .map(|r| r["integrity"].as_str().unwrap())
+        .collect();
+    let count = integrities.len();
+    integrities.sort_unstable();
+    integrities.dedup();
+    assert_eq!(
+        integrities.len(),
+        count,
+        "one request per integrity: {json}"
+    );
+    for request in requests {
+        assert!(
+            request["integrity"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha512-")
+        );
+        assert!(
+            request["resolved"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://")
+        );
+        assert!(
+            request["location"]
+                .as_str()
+                .unwrap()
+                .contains("node_modules/")
+        );
+        assert!(!request["name"].as_str().unwrap().is_empty());
+    }
+    assert!(!project.join("node_modules").exists());
+    assert!(
+        !store.path().join("v2/entries").exists()
+            || fs::read_dir(store.path().join("v2/entries"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[npm-reflink] fast-path status=prefetch"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1811,6 +1884,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
 
     // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
@@ -2156,6 +2230,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
 
     for _round in 0..4 {
@@ -2535,6 +2610,7 @@ fn install_revalidates_tree_published_while_staging() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
 
     let generated = project.path().join("node_modules/builder-dep/generated.js");
@@ -2755,6 +2831,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
     let materializer = GcDuringMaterialize {
         inner: Materializer::new(),
@@ -2857,6 +2934,7 @@ fn dependency_free_install_needs_no_writable_store() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
 
     let set_mode = |mode| {
@@ -2979,6 +3057,7 @@ fn bench_typescript_fast_path() {
         debug: false,
         git: None,
         defer_delete: false,
+        prefetch: false,
     };
     let materializer = Materializer::new();
     let mut noop_lib_ms = Vec::new();
@@ -3164,6 +3243,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
         debug: false,
         git: None,
         defer_delete: true,
+        prefetch: false,
     };
     let lib_res = run_fast_path(&opts, &Materializer::new()).unwrap();
     assert_eq!(lib_res.status, FastPathStatus::Done);

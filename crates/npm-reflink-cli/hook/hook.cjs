@@ -687,16 +687,17 @@ function gitFetchFacts(pacote, fetcher, baseEnv, canTellSource) {
   return { cacheable: pinned && !prepareSkipped && !sourceUnknown, hosted, tarballUrl };
 }
 
-// Loads npm's configuration for the Fast-Path's Git keys before npm itself starts, with npm's
-// own `@npmcli/config` built the way `lib/npm.js` builds it, so the keys are the ones the Extract
-// Hook builds from the `Config` npm loads. `Config#load` ends with `setEnvs`, which exports npm's
+// Loads npm's configuration for the Fast-Path's Git keys and prefetch before npm itself starts,
+// with npm's own `@npmcli/config` built the way `lib/npm.js` builds it, so the keys are the ones
+// the Extract Hook builds from the `Config` npm loads, and a prefetch fetches with the options
+// Arborist would pass to pacote. `Config#load` ends with `setEnvs`, which exports npm's
 // config into `env`; it gets a copy of `process.env` here, so this process's environment is left
 // for npm's own load. The two variables npm sets after loading its config and before Arborist
 // extracts anything are added to the copy: `COLOR` (`Npm#load`) and `npm_command` (`Npm#exec`).
 // Returns what a key needs: the loaded config with npm's parser (`captured`), that environment,
 // the options Arborist passes to `pacote.extract` (`npm.flatOptions` and Arborist's defaults),
 // and npm's pacote. Throws when any of it isn't where npm 10 to 12 keep it.
-async function loadGitKeyContext({ fs, path, npmDir, npmVersion, command }) {
+async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   const configMain = require.resolve('@npmcli/config', { paths: [npmDir] });
   const Config = require(configMain);
   const defs = require(require.resolve('@npmcli/config/lib/definitions', { paths: [npmDir] }));
@@ -2010,7 +2011,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
       const keysStart = Date.now();
       let ctx;
       try {
-        ctx = await loadGitKeyContext({ fs, path, npmDir, npmVersion, command: parsed.command });
+        ctx = await loadNpmContext({ fs, path, npmDir, npmVersion, command: parsed.command });
       } catch (err) {
         return { fallback: `git-key: npm config unavailable (${err && err.message})` };
       }
@@ -2099,24 +2100,90 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
       return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
     };
 
+    // Partial Fast-Path Install: some registry packages are in neither the Package Store nor
+    // `_cacache`. Fetch only those through npm's own pacote and config, as Arborist's
+    // `#extractOrLink` would: the spec `<folder name>@<resolved>`, the lockfile's `resolved` and
+    // `integrity`, and on npm 11 and 12 `allowRemote: 'all'` for a registry tarball. pacote writes
+    // each tarball to `_cacache`, and the worker ingests it into the Package Store at once while
+    // the other downloads continue, as pnpm overlaps fetching and unpacking. The Fast-Path then
+    // runs again without `--prefetch`. Resolves to `{ result, warnings }` or `{ fallback }`.
+    // Nothing in `node_modules` has changed until then.
+    const prefetchFastPath = async (first) => {
+      const requests = Array.isArray(first.prefetch) ? first.prefetch : [];
+      if (requests.length === 0) {
+        return { fallback: 'status=prefetch without packages' };
+      }
+      const prefetchStart = Date.now();
+      let ctx;
+      try {
+        ctx = await loadNpmContext({ fs, path, npmDir, npmVersion, command: parsed.command });
+      } catch (err) {
+        return { fallback: `prefetch: npm config unavailable (${err && err.message})` };
+      }
+      const worker = createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
+      });
+      // `ingest` reads the tarball pacote just cached, so it never reads this folder.
+      const noSource = path.join(require('node:os').tmpdir(), 'npm-reflink-prefetch');
+      const drain = (stream) =>
+        new Promise((resolve, reject) => {
+          stream.on('end', resolve).on('error', reject);
+          stream.resume();
+        });
+      const fetchAndIngest = async (req) => {
+        await ctx.pacote.tarball.stream(`${req.name}@${req.resolved}`, drain, {
+          ...ctx.opts,
+          resolved: req.resolved,
+          integrity: req.integrity,
+          ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+          // A failure sends the install to npm, which fetches with its own retries.
+          retry: { ...ctx.opts.retry, retries: 0 },
+        });
+        const res = await worker.request({
+          op: 'ingest',
+          integrity: req.integrity,
+          src: noSource,
+          umask: ctx.opts.umask,
+        });
+        if (!res || !res.ok || (res.ingested !== 'cacache' && res.ingested !== 'present')) {
+          throw new Error(
+            `ingest ${req.location}: ${res ? res.error || res.ingested : 'worker unavailable'}`,
+          );
+        }
+      };
+      // Wait for every fetch, so none still runs beside npm after a fallback.
+      const outcomes = await Promise.allSettled(requests.map(fetchAndIngest));
+      debugLog(`prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms`);
+      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+      if (failed) {
+        const err = failed.reason;
+        return { fallback: `prefetch failed (${err && (err.code || err.message)})` };
+      }
+      const res = runFastPath([]);
+      if (!res.result) {
+        return { fallback: res.error || res.spawnError };
+      }
+      const { status } = res.result;
+      if (status === 'done' || status === 'noop') {
+        return { result: res.result, warnings: [] };
+      }
+      reportReasons(res.result);
+      return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
+    };
+
     const Module = require('node:module');
     const origLoad = Module._load;
 
-    const first = runFastPath([]);
-    if (first.spawnError) {
-      debugLog(`fallback: ${first.spawnError}`);
-      return;
-    }
-    if (first.error) {
-      fallBackToNpm(first.error);
-      return;
-    }
-    const result = first.result;
-    if (result.status === 'git') {
-      // Loading npm's config is asynchronous, so take over npm's main module and decide there.
-      // Until then nothing has changed: a fallback loads npm's main module as Node would have.
+    // Loading npm's config is asynchronous, so a `git` or `prefetch` answer takes over npm's main
+    // module and decides there. Until then nothing has changed: a fallback loads npm's main module
+    // as Node would have.
+    const deferToMain = (task) => {
       let deferred = false;
-      Module._load = function npmReflinkGitMain(request, parent, isMain) {
+      Module._load = function npmReflinkDeferredMain(request, parent, isMain) {
         if (!isMain || deferred) {
           return origLoad.apply(this, arguments);
         }
@@ -2125,8 +2192,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         const self = this;
         const args = arguments;
         const runNpm = () => origLoad.apply(self, args);
-        gitFastPath(result)
-          .catch((err) => ({ fallback: `git fast-path failed (${err && err.message})` }))
+        task()
+          .catch((err) => ({ fallback: `fast-path failed (${err && err.message})` }))
           .then((outcome) => {
             if (outcome.result) {
               startFinish(outcome.result, runNpm, outcome.warnings);
@@ -2137,6 +2204,25 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           });
         return {};
       };
+    };
+
+    // `NPM_REFLINK_PREFETCH=0` keeps a cache miss a fallback to npm.
+    const first = runFastPath(process.env.NPM_REFLINK_PREFETCH === '0' ? [] : ['--prefetch']);
+    if (first.spawnError) {
+      debugLog(`fallback: ${first.spawnError}`);
+      return;
+    }
+    if (first.error) {
+      fallBackToNpm(first.error);
+      return;
+    }
+    const result = first.result;
+    if (result.status === 'git') {
+      deferToMain(() => gitFastPath(result));
+      return;
+    }
+    if (result.status === 'prefetch') {
+      deferToMain(() => prefetchFastPath(result));
       return;
     }
     if (result.status !== 'done' && result.status !== 'noop') {

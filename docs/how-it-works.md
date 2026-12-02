@@ -12,7 +12,7 @@ If the hook or the binary fails, the install falls back to plain npm.
 
 Before npm's Arborist loads, the hook asks the `npm-reflink` binary two things. Is `package-lock.json` (lockfile version 2 or 3) in sync with `package.json`? Is every package in it a registry package with a known SHA-512 integrity, or a Git dependency the Package Store has npm's prepared build of? An entry without an `integrity`, or with only a `sha1-` one, can still qualify; see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512). For Git dependencies, see [Git dependencies on the Fast-Path](#git-dependencies-on-the-fast-path).
 
-If both answers are yes and every package is already in the Package Store, the binary writes the whole `node_modules` tree, the `.bin` links, and npm's Hidden Lockfile (`node_modules/.package-lock.json`). It then swaps the new tree into place in one step. When an existing `node_modules` with at least 16 packages is replaced, the binary moves the old tree into `<store>/v2/trash/` in one rename and spawns a detached process to delete it after `npm` returns; `npm-reflink gc` sweeps any leftovers if that process is killed. Small trees, cross-filesystem stores, and installs with `NPM_REFLINK_SYNC_DELETE=1` delete synchronously instead. The hook runs the lifecycle scripts npm would run, using npm's own lifecycle code, and prints npm's usual summary line.
+If both answers are yes and every package is already in the Package Store (or in npm's cache, from which the binary adds it to the store), the binary writes the whole `node_modules` tree, the `.bin` links, and npm's Hidden Lockfile (`node_modules/.package-lock.json`). It then swaps the new tree into place in one step. When an existing `node_modules` with at least 16 packages is replaced, the binary moves the old tree into `<store>/v2/trash/` in one rename and spawns a detached process to delete it after `npm` returns; `npm-reflink gc` sweeps any leftovers if that process is killed. Small trees, cross-filesystem stores, and installs with `NPM_REFLINK_SYNC_DELETE=1` delete synchronously instead. The hook runs the lifecycle scripts npm would run, using npm's own lifecycle code, and prints npm's usual summary line.
 
 Which dependency scripts run follows the Script Policy of the npm version in use. npm 10 runs every install script unless `ignore-scripts` is set. It doesn't know the npm 11 keys `allow-scripts`, `strict-allow-scripts`, `dangerously-allow-all-scripts`, `allow-scripts-pending`, and `allow-scripts-pin`, so on npm 10 the Fast-Path Install ignores them in `.npmrc`, `npm_config_*` variables, and flags after the npm command, as npm 10 does. Given before the command, as in `npm --allow-scripts=esbuild ci`, such a flag still sends the install to npm's normal path. npm 11 and 12 apply `allowScripts` and these keys.
 
@@ -30,6 +30,26 @@ Anything the check doesn't cover sends the install to npm's normal path, with th
 - npm 12 manifest extensions
 
 Run with `NPM_REFLINK_DEBUG=1` to see the reason. A real install stops at the first reason it finds. To list every reason, run `npm-reflink plan --all-reasons` (see [Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
+
+### Packages missing from the Package Store and npm's cache
+
+When some registry packages are in neither the Package Store nor npm's cache, for example after a lockfile change adds or bumps a few packages, or on the first install on a machine, the Fast-Path still does the install. It changes nothing on disk until those packages are in the store:
+
+1. The binary answers the hook with the missing packages.
+2. The hook loads npm's config with npm's own `@npmcli/config`, as npm builds it, and fetches only those tarballs with npm's own pacote, the way Arborist would fetch them: the spec `<folder name>@<resolved>`, the lockfile's `resolved` and `integrity`, and on npm 11 and 12 `allowRemote: 'all'` for a registry tarball. pacote checks the integrity and writes each tarball to npm's cache, as it does in a normal install. Registry, proxy, certificate, and auth settings all come from npm's config.
+3. As soon as a tarball is in npm's cache, the worker adds it to the Package Store, while the other downloads continue. pnpm overlaps fetching and unpacking the same way. Waiting for every download before unpacking would make a first install slower than npm's.
+4. The binary runs again and does the install as described above. If a package is still missing, it falls back to npm.
+
+If a fetch fails, for example with a 404, an integrity error, or no network, the hook waits for the other fetches to end, then sends the install to npm's normal path before `node_modules` changes, and npm reports the error as it would without npm-reflink. The hook's fetch doesn't apply npm's `fetch-retries`; npm's own install retries. A failed fetch therefore costs one extra request, or two after an integrity error, which pacote retries once by itself.
+
+A package is fetched only when the hook can repeat exactly the request npm would make. Otherwise a missing package sends the install to npm, as before:
+
+- an entry whose SHA-512 was found locally (see [Lockfile entries without a SHA-512](#lockfile-entries-without-a-sha-512)), or without `resolved`
+- a `resolved` URL that `replace-registry-host` rewrites to another registry
+- an alias whose folder name and package name map to different registries
+- a project with Git dependencies
+
+`npm install` over an existing `node_modules` that doesn't match the lockfile goes to npm's normal path before the Package Store is checked, so it never fetches this way. To keep a missing package a fallback to npm, set `NPM_REFLINK_PREFETCH=0`.
 
 ### Lockfile entries without a SHA-512
 
