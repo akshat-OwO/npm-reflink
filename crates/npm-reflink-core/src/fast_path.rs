@@ -1257,7 +1257,9 @@ pub fn run_fast_path(
     // Resolve every unique integrity's Store Entry once; the script plan, Materialization and the
     // LRU touch all reuse this map instead of re-statting each entry.
     let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
-    for integrity in collect_unique_integrities(&plan)? {
+    // `integrities` is exactly the plan's unique integrities here: Git probe candidates are only
+    // added on the `NeedProbe` path, which returned above.
+    for integrity in integrities {
         let entry = store
             .lookup(&integrity)
             .ok_or_else(|| FastPathError::MissingStoreEntry {
