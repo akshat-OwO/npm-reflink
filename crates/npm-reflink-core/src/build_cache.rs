@@ -280,6 +280,12 @@ pub fn plan_build_candidates(
         let Some(node) = nodes.get(location) else {
             continue;
         };
+        // Bundlers unpack bundled `node_modules/` directly inside their package folder, so
+        // stripping `node_modules` during built-entry ingestion could lose script mutations made
+        // inside bundled children.
+        if node.has_bundle_dependencies {
+            continue;
+        }
         let PlannedNodeKind::Package {
             integrity,
             resolved,
@@ -333,8 +339,17 @@ fn subtree_digest(
     let mut next = 0;
     while let Some(&path) = order.get(next) {
         next += 1;
-        let PlannedNodeKind::Package { integrity, .. } = &nodes.get(path)?.kind else {
-            return None;
+        let content_id: Value = match &nodes.get(path)?.kind {
+            PlannedNodeKind::Package { integrity, .. } => Value::String(integrity.clone()),
+            PlannedNodeKind::Bundled { bundler, .. } => {
+                let PlannedNodeKind::Package { integrity, .. } = &nodes.get(bundler.as_str())?.kind
+                else {
+                    return None;
+                };
+                let rel = path.strip_prefix(bundler.as_str())?.strip_prefix('/')?;
+                json!(["bundled", integrity, rel])
+            }
+            PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => return None,
         };
         let pkg = packages.get(path)?;
         let names: BTreeSet<&str> = pkg
@@ -349,7 +364,10 @@ fn subtree_digest(
             let target = match resolve_dependency(path, name, nodes) {
                 None => Value::Null,
                 Some(target) => {
-                    if !matches!(nodes.get(target)?.kind, PlannedNodeKind::Package { .. }) {
+                    if !matches!(
+                        nodes.get(target)?.kind,
+                        PlannedNodeKind::Package { .. } | PlannedNodeKind::Bundled { .. }
+                    ) {
                         return None;
                     }
                     let number = *index.entry(target).or_insert_with(|| {
@@ -361,7 +379,7 @@ fn subtree_digest(
             };
             edges.push(json!([name, target]));
         }
-        listed.push(json!([integrity, runs.contains(path), edges]));
+        listed.push(json!([content_id, runs.contains(path), edges]));
     }
     let bytes = serde_json::to_vec(&listed).ok()?;
     Some(hex_lower(&Sha256::digest(&bytes)))
@@ -1121,6 +1139,8 @@ mod tests {
                 derived: None,
             },
             mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
             optional: false,
             dev: false,
             peer: false,
@@ -1144,6 +1164,7 @@ mod tests {
             command: InstallCommand::Ci,
             lockfile_version: 3,
             ignore_scripts: false,
+            rebuild_bundle: true,
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
@@ -1476,5 +1497,72 @@ mod tests {
         assert!(check_built_folder(&pkg, &expected, umask).is_err());
         fs::remove_file(pkg.join("build/dangling")).unwrap();
         assert_eq!(check_built_folder(&pkg, &expected, umask), Ok(()));
+    }
+
+    #[test]
+    fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bundled_subtrees()
+    {
+        let mut bundler = node("node_modules/bundler", sri(1));
+        bundler.has_bundle_dependencies = true;
+        let bundled = PlannedNode {
+            path: "node_modules/bundler/node_modules/inner".to_owned(),
+            name: "inner".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Bundled {
+                bundler: "node_modules/bundler".to_owned(),
+                resolved: None,
+                integrity: None,
+            },
+            mutable: true,
+            in_bundle: true,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        };
+        let consumer = node("node_modules/consumer", sri(2));
+        let p1 = plan(vec![bundler.clone(), bundled.clone(), consumer.clone()]);
+        let pkgs = packages(&[
+            ("node_modules/bundler", &["inner"], &[]),
+            ("node_modules/bundler/node_modules/inner", &[], &[]),
+            ("node_modules/consumer", &["bundler"], &[]),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let scripts = vec![
+            script("node_modules/bundler"),
+            script("node_modules/bundler/node_modules/inner"),
+            script("node_modules/consumer"),
+        ];
+        let c1 = plan_build_candidates(&p1, &pkgs, &scripts, &[], root.path());
+        // Neither the bundler nor its bundled child is a build candidate; the non-bundled consumer
+        // that depends on the bundler still is.
+        assert_eq!(
+            c1.iter().map(|c| c.location.as_str()).collect::<Vec<_>>(),
+            ["node_modules/consumer"]
+        );
+
+        // Changing whether the bundled child's scripts run changes the consumer's subtree digest.
+        let scripts_no_inner = vec![
+            script("node_modules/bundler"),
+            script("node_modules/consumer"),
+        ];
+        let c2 = plan_build_candidates(&p1, &pkgs, &scripts_no_inner, &[], root.path());
+        assert_eq!(c2.len(), 1);
+        assert_ne!(c1[0].key.subtree, c2[0].key.subtree);
+
+        // Changing the bundler's tarball integrity also changes the consumer's subtree digest.
+        let mut bundler_v2 = bundler;
+        bundler_v2.kind = PlannedNodeKind::Package {
+            integrity: sri(9),
+            resolved: None,
+            derived: None,
+        };
+        let p2 = plan(vec![bundler_v2, bundled, consumer]);
+        let c3 = plan_build_candidates(&p2, &pkgs, &scripts, &[], root.path());
+        assert_eq!(c3.len(), 1);
+        assert_ne!(c1[0].key.subtree, c3[0].key.subtree);
     }
 }

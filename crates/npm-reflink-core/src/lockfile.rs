@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -215,7 +215,7 @@ pub struct LockfilePackage<'a> {
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
-    /// Bundled dependencies declaration.
+    /// Bundled dependencies declaration (`bundleDependencies` / `bundledDependencies`).
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,
 
@@ -273,11 +273,17 @@ impl<'a> LockfilePackage<'a> {
 
     /// Returns `true` when this package declares non-empty `bundleDependencies`.
     pub fn has_bundle_dependencies(&self) -> bool {
-        match &self.bundle_dependencies {
-            Some(BundleDependencies::Flag(flag)) => *flag,
-            Some(BundleDependencies::List(list)) => !list.is_empty(),
-            None => false,
-        }
+        self.bundle_dependencies
+            .as_ref()
+            .is_some_and(|bd| bd.is_non_empty(&self.dependencies))
+    }
+
+    /// Returns the normalized set of bundled dependency names declared on this lockfile entry.
+    pub fn normalized_bundle_dependencies(&self) -> BTreeSet<String> {
+        self.bundle_dependencies
+            .as_ref()
+            .map(|bd| bd.normalized_names(&self.dependencies))
+            .unwrap_or_default()
     }
 }
 
@@ -604,6 +610,42 @@ pub enum BundleDependencies<'a> {
     List(Vec<Cow<'a, str>>),
 }
 
+impl<'a> BundleDependencies<'a> {
+    /// Converts borrowed strings into `'static` owned strings.
+    pub fn into_owned(self) -> BundleDependencies<'static> {
+        match self {
+            Self::Flag(flag) => BundleDependencies::Flag(flag),
+            Self::List(list) => BundleDependencies::List(
+                list.into_iter()
+                    .map(|c| Cow::Owned(c.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Returns `true` when this declaration bundles at least one dependency (mirroring
+    /// `@npmcli/package-json` normalization where `true` expands to `Object.keys(dependencies)`).
+    pub fn is_non_empty(&self, deps: &BTreeMap<Cow<'_, str>, Cow<'_, str>>) -> bool {
+        match self {
+            Self::Flag(flag) => *flag && !deps.is_empty(),
+            Self::List(list) => !list.is_empty(),
+        }
+    }
+
+    /// Returns the normalized set of bundled dependency names (mirroring `@npmcli/package-json`
+    /// where `bundleDependencies: true` expands to `Object.keys(dependencies)`).
+    pub fn normalized_names(
+        &self,
+        deps: &BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    ) -> BTreeSet<String> {
+        match self {
+            Self::Flag(true) => deps.keys().map(|k| k.as_ref().to_owned()).collect(),
+            Self::Flag(false) => BTreeSet::new(),
+            Self::List(list) => list.iter().map(|s| s.as_ref().to_owned()).collect(),
+        }
+    }
+}
+
 impl<'de: 'a, 'a> Deserialize<'de> for BundleDependencies<'a> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -818,6 +860,10 @@ pub struct Manifest<'a> {
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
+    /// Bundled dependencies declaration (`bundleDependencies` / `bundledDependencies`).
+    #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
+    pub bundle_dependencies: Option<BundleDependencies<'a>>,
+
     /// Root `overrides`, which eligibility verifies against the locked tree (npm reads them from
     /// the root manifest alone). Key order decides which of several matching rules applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -917,12 +963,28 @@ impl<'a> Manifest<'a> {
                 .into_iter()
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
+            bundle_dependencies: self.bundle_dependencies.map(BundleDependencies::into_owned),
             overrides: self.overrides,
             package_extensions: self.package_extensions,
             scripts: own_cow_map(self.scripts),
             gypfile: self.gypfile,
             allow_scripts: self.allow_scripts,
         }
+    }
+
+    /// Returns `true` when this manifest declares non-empty `bundleDependencies`.
+    pub fn has_bundle_dependencies(&self) -> bool {
+        self.bundle_dependencies
+            .as_ref()
+            .is_some_and(|bd| bd.is_non_empty(&self.dependencies))
+    }
+
+    /// Returns the normalized set of bundled dependency names declared on this manifest.
+    pub fn normalized_bundle_dependencies(&self) -> BTreeSet<String> {
+        self.bundle_dependencies
+            .as_ref()
+            .map(|bd| bd.normalized_names(&self.dependencies))
+            .unwrap_or_default()
     }
 
     /// Returns `true` when this manifest defines a non-empty `preinstall` script.

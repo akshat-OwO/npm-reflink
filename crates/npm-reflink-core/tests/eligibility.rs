@@ -4199,3 +4199,262 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
     let prefetch = plan_for(&on_mirror, Some("registry=https://mirror.example/npm/"), 11);
     assert_eq!(prefetch.len(), 2);
 }
+
+#[test]
+fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
+    use npm_reflink_core::lockfile::Manifest;
+
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let sha = npm_reflink_core::store::Integrity::from_sha512_bytes([0x55; 64]).to_sri();
+    let sha2 = npm_reflink_core::store::Integrity::from_sha512_bytes([0x66; 64]).to_sri();
+    let sha3 = npm_reflink_core::store::Integrity::from_sha512_bytes([0x77; 64]).to_sri();
+
+    // Registry bundler with:
+    // - bundled child WITHOUT `integrity` or `resolved`
+    // - scoped bundled child WITH `integrity` and `resolved`
+    // - deeply nested transitive bundled grandchild
+    // - non-bundled nested dependency alongside bundled children
+    // - Git bundler with a bundled child
+    let lock_json = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "bundler-reg": "1.0.0",
+                    "bundler-git": "git+https://example.test/org/bundler-git.git#0123456789abcdef0123456789abcdef01234567",
+                    "normal-dep": "2.0.0"
+                }
+            },
+            "node_modules/bundler-reg": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/bundler-reg/-/bundler-reg-1.0.0.tgz",
+                "integrity": sha,
+                "bundleDependencies": ["inner-a", "@demo/inner-b"],
+                "dependencies": {
+                    "inner-a": "1.0.0",
+                    "@demo/inner-b": "1.0.0",
+                    "normal-dep": "1.0.0"
+                }
+            },
+            "node_modules/bundler-reg/node_modules/inner-a": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "hasInstallScript": true,
+                "bin": { "inner-a": "cli.js" },
+                "dependencies": { "deep-leaf": "1.0.0" }
+            },
+            "node_modules/bundler-reg/node_modules/inner-a/node_modules/deep-leaf": {
+                "version": "1.0.0",
+                "inBundle": true
+            },
+            "node_modules/bundler-reg/node_modules/@demo/inner-b": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/@demo/inner-b/-/inner-b-1.0.0.tgz",
+                "integrity": sha3,
+                "inBundle": true
+            },
+            "node_modules/bundler-reg/node_modules/normal-dep": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/normal-dep/-/normal-dep-1.0.0.tgz",
+                "integrity": sha2
+            },
+            "node_modules/bundler-git": {
+                "version": "1.0.0",
+                "resolved": "git+https://example.test/org/bundler-git.git#0123456789abcdef0123456789abcdef01234567",
+                "bundleDependencies": ["git-inner"],
+                "dependencies": { "git-inner": "1.0.0" }
+            },
+            "node_modules/bundler-git/node_modules/git-inner": {
+                "version": "1.0.0",
+                "inBundle": true
+            },
+            "node_modules/normal-dep": {
+                "version": "2.0.0",
+                "resolved": "https://registry.npmjs.org/normal-dep/-/normal-dep-2.0.0.tgz",
+                "integrity": sha3
+            }
+        }
+    })
+    .to_string();
+    let lockfile = Lockfile::parse(&lock_json).unwrap();
+    let manifests = ProjectManifests {
+        root: Manifest::parse(
+            r#"{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "bundler-reg": "1.0.0",
+                    "bundler-git": "git+https://example.test/org/bundler-git.git#0123456789abcdef0123456789abcdef01234567",
+                    "normal-dep": "2.0.0"
+                },
+                "overrides": {
+                    "inner-a": "9.9.9"
+                }
+            }"#,
+        )
+        .unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let config = NpmConfig::new(platform.clone()).with_npm_major(Some(11));
+
+    let plan = match Eligibility::evaluate("ci", &[], &config, &lockfile, &manifests) {
+        Eligibility::Eligible(plan) => plan,
+        Eligibility::Ineligible(reason) => panic!("expected eligible, got: {reason}"),
+    };
+    assert!(plan.rebuild_bundle);
+
+    let by_path: BTreeMap<&str, _> = plan.nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+    assert!(by_path["node_modules/bundler-reg"].has_bundle_dependencies);
+    assert!(!by_path["node_modules/bundler-reg"].in_bundle);
+    assert!(by_path["node_modules/bundler-git"].has_bundle_dependencies);
+    assert!(matches!(
+        &by_path["node_modules/bundler-reg/node_modules/inner-a"].kind,
+        PlannedNodeKind::Bundled {
+            bundler,
+            resolved: None,
+            integrity: None,
+        } if bundler == "node_modules/bundler-reg"
+    ));
+    assert!(by_path["node_modules/bundler-reg/node_modules/inner-a"].in_bundle);
+    assert!(matches!(
+        &by_path["node_modules/bundler-reg/node_modules/inner-a/node_modules/deep-leaf"].kind,
+        PlannedNodeKind::Bundled { bundler, .. } if bundler == "node_modules/bundler-reg"
+    ));
+    assert!(matches!(
+        &by_path["node_modules/bundler-reg/node_modules/@demo/inner-b"].kind,
+        PlannedNodeKind::Bundled {
+            bundler,
+            resolved: Some(_),
+            integrity: Some(_),
+        } if bundler == "node_modules/bundler-reg"
+    ));
+    assert!(matches!(
+        &by_path["node_modules/bundler-reg/node_modules/normal-dep"].kind,
+        PlannedNodeKind::Package { .. }
+    ));
+    assert!(!by_path["node_modules/bundler-reg/node_modules/normal-dep"].in_bundle);
+    assert!(matches!(
+        &by_path["node_modules/bundler-git/node_modules/git-inner"].kind,
+        PlannedNodeKind::Bundled { bundler, .. } if bundler == "node_modules/bundler-git"
+    ));
+    // Bundled children are never prefetched independently.
+    assert!(
+        !plan
+            .prefetch
+            .contains_key("node_modules/bundler-reg/node_modules/inner-a")
+    );
+    assert!(
+        !plan
+            .prefetch
+            .contains_key("node_modules/bundler-reg/node_modules/@demo/inner-b")
+    );
+    assert!(plan.prefetch.contains_key("node_modules/bundler-reg"));
+    assert!(
+        plan.prefetch
+            .contains_key("node_modules/bundler-reg/node_modules/normal-dep")
+    );
+
+    // `--no-rebuild-bundle`, `.npmrc`, and `npm_config_rebuild_bundle` all set `rebuild_bundle: false`.
+    let plan_no_rb = match Eligibility::evaluate(
+        "ci",
+        &["--no-rebuild-bundle"],
+        &config,
+        &lockfile,
+        &manifests,
+    ) {
+        Eligibility::Eligible(plan) => plan,
+        Eligibility::Ineligible(reason) => {
+            panic!("expected eligible with --no-rebuild-bundle: {reason}")
+        }
+    };
+    assert!(!plan_no_rb.rebuild_bundle);
+
+    let rc_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("rebuild-bundle=false\n"),
+        &BTreeMap::new(),
+        platform.clone(),
+    )
+    .with_npm_major(Some(11));
+    let plan_rc = match Eligibility::evaluate("ci", &[], &rc_cfg, &lockfile, &manifests) {
+        Eligibility::Eligible(plan) => plan,
+        Eligibility::Ineligible(reason) => {
+            panic!("expected eligible with .npmrc rebuild-bundle: {reason}")
+        }
+    };
+    assert!(!plan_rc.rebuild_bundle);
+
+    let mut env = BTreeMap::new();
+    env.insert("npm_config_rebuild_bundle".to_owned(), "false".to_owned());
+    let env_cfg =
+        NpmConfig::from_sources(None, None, None, &env, platform.clone()).with_npm_major(Some(11));
+    let plan_env = match Eligibility::evaluate("ci", &[], &env_cfg, &lockfile, &manifests) {
+        Eligibility::Eligible(plan) => plan,
+        Eligibility::Ineligible(reason) => {
+            panic!("expected eligible with env rebuild-bundle: {reason}")
+        }
+    };
+    assert!(!plan_env.rebuild_bundle);
+
+    // `plan --all-reasons` on an orphan `inBundle: true` entry without `integrity` reports ONLY
+    // `BundledDependency` and NEVER a false-positive `MissingIntegrity`.
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"orphan-app","version":"1.0.0","dependencies":{"orphan-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("package-lock.json"),
+        serde_json::json!({
+            "name": "orphan-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "name": "orphan-app",
+                    "version": "1.0.0",
+                    "dependencies": { "orphan-pkg": "1.0.0" }
+                },
+                "node_modules/orphan-pkg": {
+                    "version": "1.0.0",
+                    "inBundle": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fake_npm = TempDir::new().unwrap();
+    fs::write(
+        fake_npm.path().join("package.json"),
+        r#"{"name":"npm","version":"11.20.0"}"#,
+    )
+    .unwrap();
+    let runtime = NpmRuntime {
+        node_exec_path: fake_npm.path().join("bin/node"),
+        npm_dir: fake_npm.path().to_path_buf(),
+    };
+    let (reasons, _) = evaluate_dir_all_reasons(
+        dir.path(),
+        None,
+        &["ci".to_owned()],
+        platform,
+        &BTreeMap::new(),
+        None,
+        Some(&runtime),
+    );
+    assert_eq!(reasons.len(), 1, "unexpected reasons: {reasons:?}");
+    assert!(
+        matches!(
+            &reasons[0],
+            IneligibleReason::BundledDependency { path, .. } if path == "node_modules/orphan-pkg"
+        ),
+        "expected BundledDependency, got: {reasons:?}"
+    );
+}

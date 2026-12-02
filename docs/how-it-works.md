@@ -20,12 +20,14 @@ Root `overrides` in `package.json` are checked against the locked tree, because 
 
 `legacy-peer-deps=true` (via `.npmrc`, `npm_config_legacy_peer_deps`, or `--legacy-peer-deps`) is eligible when omitting `peerDependencies` edges neither prunes any locked package nor changes any `dev`, `optional`, `devOptional`, or `peer` flag recorded in `package-lock.json`. Lockfiles that were generated without `legacy-peer-deps` and carry peer-only entries or flags that depend on peer edges fall back to npm so `node_modules`, the Hidden Lockfile, and `package-lock.json` stay identical.
 
+Bundled dependencies (`bundleDependencies` / `bundledDependencies` and `inBundle: true` entries, inside either registry tarballs or cached Git dependencies) are eligible on the Fast-Path. Bundled children are validated against their enclosing bundler's Store Entry rather than fetched independently from the registry, and the enclosing bundler is materialized with private files on hardlink stores so bundled `.bin` links, bundled lifecycle scripts, and non-bundled nested dependencies placed alongside them never mutate a shared Store Entry. Bundled `.bin` links and lifecycle scripts follow `rebuild-bundle` (`--no-rebuild-bundle` skips both, as in npm), `ignore-scripts`, and the active npm version's Script Policy (running on npm 10 and npm 11, and skipped on npm 12+ unless `--dangerously-allow-all-scripts` is set, never reported as unreviewed). If a bundler's Store Entry does not match the bundled tree in `package-lock.json`, contains a nested `npm-shrinkwrap.json` or symlink, or uses workspace `bundleDependencies`, the install falls back to npm.
+
 Anything the check doesn't cover sends the install to npm's normal path, with the Extract Hook, before `node_modules` changes. Some examples:
 
 - unsupported flags or config
 - package names on the command line, as in `npm install lodash`
 - `install-strategy=linked`
-- bundled dependencies
+- nested shrinkwraps (`npm-shrinkwrap.json` inside a dependency)
 - root `overrides` the check can't verify
 - npm 12 manifest extensions
 

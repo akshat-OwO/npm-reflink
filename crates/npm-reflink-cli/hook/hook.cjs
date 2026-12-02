@@ -8,6 +8,8 @@ const VALUE_TAKING_PRE_FLAGS = new Set(['--loglevel', '--omit', '--include']);
 const KNOWN_PRE_FLAGS = new Set([
   '--ignore-scripts',
   '--no-ignore-scripts',
+  '--rebuild-bundle',
+  '--no-rebuild-bundle',
   '--legacy-peer-deps',
   '--no-legacy-peer-deps',
   '--no-audit',

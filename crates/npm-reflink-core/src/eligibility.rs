@@ -308,6 +308,7 @@ struct ConfigLayer {
     cpu: Option<ConfigValue<Option<String>>>,
     libc: Option<ConfigValue<Option<String>>>,
     ignore_scripts: Option<ConfigValue<bool>>,
+    rebuild_bundle: Option<ConfigValue<bool>>,
     foreground_scripts: Option<ConfigValue<bool>>,
     install_links: Option<ConfigValue<bool>>,
     legacy_peer_deps: Option<ConfigValue<bool>>,
@@ -1029,6 +1030,11 @@ pub struct Plan {
     pub lockfile_version: u32,
     /// Effective `ignore-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
     pub ignore_scripts: bool,
+    /// Effective `rebuild-bundle` setting after merging CLI, env, `.npmrc`, and defaults (default
+    /// `true`; `--no-rebuild-bundle` skips `.bin` linking and lifecycle scripts for bundled
+    /// dependencies, matching `rebuild.js#L178`).
+    #[serde(default = "default_true")]
+    pub rebuild_bundle: bool,
     /// Effective `foreground-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
     #[serde(default)]
     pub foreground_scripts: bool,
@@ -1077,6 +1083,10 @@ fn default_loglevel() -> String {
     "notice".to_owned()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// A single package directory or workspace symlink to place during Fast-Path Install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedNode {
@@ -1093,6 +1103,14 @@ pub struct PlannedNode {
     pub kind: PlannedNodeKind,
     /// Whether this node requires a mutable copy (mirrors `hasInstallScript`).
     pub mutable: bool,
+    /// `true` when this package has `inBundle: true` in the lockfile (either bundled inside a
+    /// dependency tarball or listed under the root project's `bundleDependencies`).
+    #[serde(default)]
+    pub in_bundle: bool,
+    /// `true` when this node is a bundler whose Store Entry contains bundled `node_modules/`
+    /// entries (`bundleDependencies` or bundled descendants in the lockfile).
+    #[serde(default)]
+    pub has_bundle_dependencies: bool,
     /// `true` when reachable only through `optionalDependencies` / optional peers.
     #[serde(default)]
     pub optional: bool,
@@ -1150,6 +1168,19 @@ pub enum PlannedNodeKind {
         /// Whether a dependency edge of the project root or a workspace reaches this entry, which
         /// is when npm's `allow-git=root` lets pacote fetch it (`reify.js` `_isRoot`).
         root_dependency: bool,
+    },
+    /// A package bundled inside an enclosing dependency bundler's tarball (`inBundle: true`,
+    /// `inDepBundle`). Materialized automatically as part of the enclosing bundler's Store Entry
+    /// rather than fetched or unpacked independently.
+    Bundled {
+        /// Lockfile path of the enclosing dependency bundler (e.g. `"node_modules/bundler-pkg"`).
+        bundler: String,
+        /// Lockfile `resolved`, if recorded (kept for Hidden Lockfile / `npm_package_resolved`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved: Option<String>,
+        /// Lockfile `integrity`, if recorded (kept for Hidden Lockfile / `npm_package_integrity`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrity: Option<String>,
     },
 }
 
@@ -1257,6 +1288,8 @@ pub enum IneligibleReason {
     },
     BundledDependency {
         path: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     NestedShrinkwrap {
         path: String,
@@ -1403,8 +1436,12 @@ impl fmt::Display for IneligibleReason {
             Self::WorkspaceOutOfSync { detail } => {
                 write!(f, "workspaces are out of sync with lockfile: {detail}")
             }
-            Self::BundledDependency { path } => {
-                write!(f, "bundled dependency at `{path}` is not eligible in v1")
+            Self::BundledDependency { path, detail } => {
+                if detail.is_empty() {
+                    write!(f, "unsupported bundled dependency at `{path}`")
+                } else {
+                    write!(f, "unsupported bundled dependency at `{path}`: {detail}")
+                }
             }
             Self::NestedShrinkwrap { path } => {
                 write!(f, "nested shrinkwrap at `{path}` is not eligible in v1")
@@ -1468,7 +1505,7 @@ impl IneligibleReason {
     pub fn lockfile_path(&self) -> Option<&str> {
         match self {
             Self::InvalidLocation { path, .. }
-            | Self::BundledDependency { path }
+            | Self::BundledDependency { path, .. }
             | Self::NestedShrinkwrap { path }
             | Self::ExtraneousPackage { path }
             | Self::NonWorkspaceLink { path, .. }
@@ -1492,7 +1529,13 @@ impl IneligibleReason {
     fn path_free_summary(&self) -> Option<String> {
         Some(match self {
             Self::InvalidLocation { detail, .. } => format!("invalid lockfile path: {detail}"),
-            Self::BundledDependency { .. } => "bundled dependency (not eligible in v1)".to_owned(),
+            Self::BundledDependency { detail, .. } => {
+                if detail.is_empty() {
+                    "unsupported bundled dependency".to_owned()
+                } else {
+                    format!("unsupported bundled dependency: {detail}")
+                }
+            }
             Self::NestedShrinkwrap { .. } => "nested shrinkwrap (not eligible in v1)".to_owned(),
             Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
             Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
@@ -2159,6 +2202,8 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
         name,
         "--ignore-scripts"
             | "--no-ignore-scripts"
+            | "--rebuild-bundle"
+            | "--no-rebuild-bundle"
             | "--legacy-peer-deps"
             | "--no-legacy-peer-deps"
             | "--no-audit"
@@ -2331,6 +2376,144 @@ fn evaluate_inner<S: ReasonSink>(
     }
 
     // 9. Validate every materialized entry and assemble the deterministic Plan.
+    // First, check workspace `bundleDependencies` (workspaces are directory links, not tarballs)
+    // and map every `inBundle: true` entry to its enclosing bundler so bundled descendants of a
+    // dependency tarball skip registry/integrity validation and never emit false-positive
+    // `MissingIntegrity` reasons.
+    for ws_rel in &workspace_paths {
+        let ws_has_bundle = packages
+            .get(ws_rel.as_str())
+            .is_some_and(LockfilePackage::has_bundle_dependencies)
+            || manifests
+                .workspaces
+                .get(ws_rel)
+                .is_some_and(Manifest::has_bundle_dependencies);
+        if ws_has_bundle {
+            sink.report(IneligibleReason::BundledDependency {
+                path: ws_rel.clone(),
+                detail: "workspace `bundleDependencies` is not eligible".to_owned(),
+            })?;
+        }
+    }
+
+    let mut dep_bundler_of: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut bundled_children_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unsupported_bundled: BTreeMap<&str, String> = BTreeMap::new();
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if loc_str.is_empty() || workspace_paths.contains(loc_str) || !entry.in_bundle {
+            continue;
+        }
+        if entry.extraneous || inert.contains(loc_str) || should_omit(entry, &effective.omit) {
+            continue;
+        }
+        if entry.link {
+            unsupported_bundled.insert(loc_str, "bundled symlink is not eligible".to_owned());
+            continue;
+        }
+        match resolve_enclosing_bundler(loc_str, packages, &workspace_paths) {
+            EnclosingBundler::Dependency {
+                bundler,
+                direct_child,
+            } => {
+                let Some(bundler_entry) = packages.get(bundler) else {
+                    unsupported_bundled.insert(
+                        loc_str,
+                        format!("enclosing bundler `{bundler}` is missing from lockfile"),
+                    );
+                    continue;
+                };
+                if !is_inside_node_modules(bundler) {
+                    unsupported_bundled.insert(
+                        loc_str,
+                        format!("enclosing bundler `{bundler}` is outside `node_modules`"),
+                    );
+                    continue;
+                }
+                if bundler_entry.extraneous
+                    || inert.contains(bundler)
+                    || should_omit(bundler_entry, &effective.omit)
+                {
+                    unsupported_bundled.insert(
+                        loc_str,
+                        format!("enclosing bundler `{bundler}` is omitted or inert"),
+                    );
+                    continue;
+                }
+                // Mirrors `load-virtual.js#L252`: either the bundler declares `bundleDependencies`
+                // in the lockfile, or it has an outgoing edge to `direct_child` (causing
+                // `#assignBundles` to synthesize `bundleDependencies`).
+                let direct_name = name_from_folder(direct_child).unwrap_or_default();
+                let bundler_tracks_bundle = bundler_entry.has_bundle_dependencies()
+                    || edge_specs(bundler_entry, false, effective.legacy_peer_deps)
+                        .contains_key(direct_name.as_str());
+                if !bundler_tracks_bundle {
+                    unsupported_bundled.insert(
+                        loc_str,
+                        format!(
+                            "enclosing bundler `{bundler}` neither declares `bundleDependencies` \
+                             nor depends on `{direct_name}`"
+                        ),
+                    );
+                    continue;
+                }
+                dep_bundler_of.insert(loc_str, bundler);
+                bundled_children_of
+                    .entry(bundler)
+                    .or_default()
+                    .push(loc_str);
+            }
+            EnclosingBundler::Root => {
+                if !root_lock.has_bundle_dependencies() {
+                    unsupported_bundled.insert(
+                        loc_str,
+                        "entry is marked `inBundle` without an enclosing bundler".to_owned(),
+                    );
+                }
+            }
+            EnclosingBundler::RootBundledBundler(bundler) => {
+                unsupported_bundled.insert(
+                    loc_str,
+                    format!(
+                        "nested bundler `{bundler}` inside root `bundleDependencies` is not eligible"
+                    ),
+                );
+            }
+            EnclosingBundler::Workspace(ws) => {
+                unsupported_bundled
+                    .insert(loc_str, format!("workspace bundler `{ws}` is not eligible"));
+            }
+            EnclosingBundler::Link(link) => {
+                unsupported_bundled.insert(
+                    loc_str,
+                    format!("enclosing bundler `{link}` is a link, not a tarball"),
+                );
+            }
+            EnclosingBundler::Missing(parent) => {
+                unsupported_bundled.insert(
+                    loc_str,
+                    format!("enclosing ancestor `{parent}` is missing from lockfile"),
+                );
+            }
+        }
+    }
+
+    let collect_optional_set = |loc_str: &str| -> Vec<String> {
+        let mut set: BTreeSet<&str> =
+            compute_optional_set(loc_str, &graph, &inert, &workspace_paths)
+                .into_iter()
+                .filter(|p| {
+                    packages
+                        .get(*p)
+                        .is_some_and(|e| !should_omit(e, &effective.omit))
+                })
+                .collect();
+        if let Some(children) = bundled_children_of.get(loc_str) {
+            set.extend(children.iter().copied());
+        }
+        set.into_iter().map(str::to_owned).collect()
+    };
+
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
     for (loc, entry) in packages {
@@ -2356,6 +2539,13 @@ fn evaluate_inner<S: ReasonSink>(
         }
 
         if entry.link {
+            if let Some(detail) = unsupported_bundled.get(loc_str) {
+                sink.report(IneligibleReason::BundledDependency {
+                    path: loc_str.to_owned(),
+                    detail: detail.clone(),
+                })?;
+                continue;
+            }
             // Step 5 already reported a link without a target.
             let Some(target_raw) = entry.resolved.as_deref() else {
                 sink.report(IneligibleReason::MissingLinkTarget {
@@ -2408,6 +2598,8 @@ fn evaluate_inner<S: ReasonSink>(
                     link_target: target,
                 },
                 mutable: false,
+                in_bundle: false,
+                has_bundle_dependencies: false,
                 optional: entry.optional,
                 dev: entry.dev,
                 peer: entry.peer,
@@ -2427,17 +2619,11 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Bundled deps and nested shrinkwraps require tarball inspection during reify
-        // (`workspaces/arborist/lib/arborist/reify.js#L657-L685, L1046-L1142`).
+        // Nested shrinkwraps require tarball inspection during reify
+        // (`workspaces/arborist/lib/arborist/reify.js#L657-L685`).
         // When collecting every reason, the checks below keep going so one entry reports each
         // of its blockers; `blocked` keeps such an entry out of the plan.
         let mut blocked = false;
-        if entry.in_bundle || entry.has_bundle_dependencies() {
-            sink.report(IneligibleReason::BundledDependency {
-                path: loc_str.to_owned(),
-            })?;
-            blocked = true;
-        }
         if entry.has_shrinkwrap {
             sink.report(IneligibleReason::NestedShrinkwrap {
                 path: loc_str.to_owned(),
@@ -2460,6 +2646,73 @@ fn evaluate_inner<S: ReasonSink>(
 
         let folder_name = name_from_folder(loc_str).unwrap_or_default();
         let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
+
+        // Bundled dependency unpacked from an enclosing dependency bundler's tarball
+        // (`inDepBundle`): never fetched from the registry, so skip `resolved` and `integrity`
+        // validation completely and plan as `PlannedNodeKind::Bundled`.
+        if let Some(&bundler_loc) = dep_bundler_of.get(loc_str) {
+            if blocked {
+                if entry.has_install_script {
+                    sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                        path: loc_str.to_owned(),
+                        name: folder_name,
+                        version: entry.version.as_deref().map(str::to_owned),
+                        resolved: entry.resolved.as_deref().map(str::to_owned),
+                        in_bundle: true,
+                    });
+                }
+                continue;
+            }
+            let bins = entry.normalized_bins(Some(&folder_name));
+            let optional_set = if entry.optional {
+                collect_optional_set(loc_str)
+            } else {
+                Vec::new()
+            };
+            nodes.push(PlannedNode {
+                path: loc_str.to_owned(),
+                name: folder_name,
+                version: entry.version.as_deref().map(str::to_owned),
+                kind: PlannedNodeKind::Bundled {
+                    bundler: bundler_loc.to_owned(),
+                    resolved: entry.resolved.as_deref().map(str::to_owned),
+                    integrity: entry.integrity.as_deref().map(str::to_owned),
+                },
+                mutable: entry.has_install_script,
+                in_bundle: true,
+                has_bundle_dependencies: entry.has_bundle_dependencies(),
+                optional: entry.optional,
+                dev: entry.dev,
+                peer: entry.peer,
+                dev_optional: entry.dev_optional,
+                optional_set,
+                bins,
+            });
+            continue;
+        }
+
+        // Unsupported `inBundle: true` entry (e.g. orphan `inBundle`, workspace bundler, or
+        // omitted enclosing bundler): report `BundledDependency` and stop BEFORE registry/integrity
+        // checks so `plan --all-reasons` never emits a false-positive `MissingIntegrity`.
+        if let Some(detail) = unsupported_bundled.get(loc_str) {
+            sink.report(IneligibleReason::BundledDependency {
+                path: loc_str.to_owned(),
+                detail: detail.clone(),
+            })?;
+            if entry.has_install_script {
+                sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                    path: loc_str.to_owned(),
+                    name: folder_name,
+                    version: entry.version.as_deref().map(str::to_owned),
+                    resolved: entry.resolved.as_deref().map(str::to_owned),
+                    in_bundle: true,
+                });
+            }
+            continue;
+        }
+
+        let has_bundle_dependencies =
+            entry.has_bundle_dependencies() || bundled_children_of.contains_key(loc_str);
 
         // A Git dependency: planned as a `Git` node, whose Store Entry the Fast-Path finds through
         // the Git Memo once the hook has supplied its key.
@@ -2491,15 +2744,7 @@ fn evaluate_inner<S: ReasonSink>(
                 continue;
             }
             let optional_set = if entry.optional {
-                compute_optional_set(loc_str, &graph, &inert, &workspace_paths)
-                    .into_iter()
-                    .filter(|p| {
-                        packages
-                            .get(*p)
-                            .is_some_and(|e| !should_omit(e, &effective.omit))
-                    })
-                    .map(str::to_owned)
-                    .collect()
+                collect_optional_set(loc_str)
             } else {
                 Vec::new()
             };
@@ -2514,6 +2759,8 @@ fn evaluate_inner<S: ReasonSink>(
                     root_dependency,
                 },
                 mutable: entry.has_install_script,
+                in_bundle: entry.in_bundle,
+                has_bundle_dependencies,
                 optional: entry.optional,
                 dev: entry.dev,
                 peer: entry.peer,
@@ -2650,15 +2897,7 @@ fn evaluate_inner<S: ReasonSink>(
 
         let bins = entry.normalized_bins(Some(&folder_name));
         let optional_set = if entry.optional {
-            compute_optional_set(loc_str, &graph, &inert, &workspace_paths)
-                .into_iter()
-                .filter(|p| {
-                    packages
-                        .get(*p)
-                        .is_some_and(|e| !should_omit(e, &effective.omit))
-                })
-                .map(str::to_owned)
-                .collect()
+            collect_optional_set(loc_str)
         } else {
             Vec::new()
         };
@@ -2691,6 +2930,8 @@ fn evaluate_inner<S: ReasonSink>(
                 derived,
             },
             mutable: entry.has_install_script,
+            in_bundle: entry.in_bundle,
+            has_bundle_dependencies,
             optional: entry.optional,
             dev: entry.dev,
             peer: entry.peer,
@@ -2711,6 +2952,7 @@ fn evaluate_inner<S: ReasonSink>(
         command: cmd,
         lockfile_version,
         ignore_scripts: effective.ignore_scripts,
+        rebuild_bundle: effective.rebuild_bundle,
         foreground_scripts: effective.foreground_scripts,
         strict_allow_scripts: effective.strict_allow_scripts,
         dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
@@ -2877,6 +3119,14 @@ fn apply_cli_flag<'a>(
         "--no-ignore-scripts" => {
             reject_eq_val(flag, eq_val)?;
             state.layer.ignore_scripts = Some(ConfigValue::Valid(false));
+        }
+        "--rebuild-bundle" => {
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.rebuild_bundle = Some(ConfigValue::Valid(val));
+        }
+        "--no-rebuild-bundle" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.rebuild_bundle = Some(ConfigValue::Valid(false));
         }
         "--legacy-peer-deps" => {
             if matches!(eq_val, Some("")) {
@@ -3083,6 +3333,7 @@ struct EffectiveConfig {
     cpu: Option<String>,
     libc: Option<String>,
     ignore_scripts: bool,
+    rebuild_bundle: bool,
     legacy_peer_deps: bool,
     foreground_scripts: bool,
     strict_allow_scripts: bool,
@@ -3329,6 +3580,14 @@ fn flatten_config_in<S: ReasonSink>(
         false,
     )?;
 
+    let rebuild_bundle = resolve_bool_in(
+        sink,
+        &layers,
+        "rebuild-bundle",
+        |l| l.rebuild_bundle.as_ref(),
+        true,
+    )?;
+
     let foreground_scripts = resolve_bool_in(
         sink,
         &layers,
@@ -3486,6 +3745,7 @@ fn flatten_config_in<S: ReasonSink>(
         cpu,
         libc,
         ignore_scripts,
+        rebuild_bundle,
         legacy_peer_deps,
         foreground_scripts,
         strict_allow_scripts,
@@ -4053,6 +4313,9 @@ fn apply_config_entry(
         "ignore-scripts" => {
             layer.ignore_scripts = Some(parse_bool_value(&value, env));
         }
+        "rebuild-bundle" => {
+            layer.rebuild_bundle = Some(parse_bool_value(&value, env));
+        }
         "foreground-scripts" => {
             layer.foreground_scripts = Some(parse_bool_value(&value, env));
         }
@@ -4573,6 +4836,7 @@ fn check_manifests_in_sync<'a>(
         &root_lock.peer_dependencies,
         &root_lock.peer_dependencies_meta,
     )?;
+    compare_bundle_deps("", &manifests.root, root_lock)?;
 
     // 4. Every workspace manifest must match its lockfile entry AND have its workspace link.
     let mut workspace_paths = BTreeSet::new();
@@ -4634,6 +4898,7 @@ fn check_manifests_in_sync<'a>(
             &ws_lock.peer_dependencies,
             &ws_lock.peer_dependencies_meta,
         )?;
+        compare_bundle_deps(ws_rel_path, ws_manifest, ws_lock)?;
 
         workspace_paths.insert(ws_rel_path.clone());
     }
@@ -4871,6 +5136,83 @@ fn compare_dep_section(
         }
     }
     Ok(())
+}
+
+fn compare_bundle_deps(
+    path: &str,
+    manifest: &Manifest<'_>,
+    lock_entry: &LockfilePackage<'_>,
+) -> Result<(), IneligibleReason> {
+    let m_bd = manifest.normalized_bundle_dependencies();
+    let l_bd = lock_entry.normalized_bundle_dependencies();
+    if m_bd != l_bd {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: path.to_owned(),
+            detail: format!(
+                "bundleDependencies mismatch: package.json has {m_bd:?}, lockfile has {l_bd:?}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Enclosing bundler of an `inBundle: true` lockfile entry, mirroring `Node#getBundler`
+/// (`workspaces/arborist/lib/node.js#L517-L563`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnclosingBundler<'a> {
+    /// Bundled inside a dependency package's tarball (`inDepBundle === true`), along with the
+    /// direct child of `bundler` on the ancestor chain of the entry.
+    Dependency {
+        bundler: &'a str,
+        direct_child: &'a str,
+    },
+    /// Bundled by the root project (`inDepBundle === false`).
+    Root,
+    /// Bundled inside a dependency that is itself bundled by the root project.
+    RootBundledBundler(&'a str),
+    /// Bundled by a workspace directory.
+    Workspace(&'a str),
+    /// Enclosing ancestor is a symlink rather than a tarball.
+    Link(&'a str),
+    /// Enclosing ancestor is missing from the lockfile `packages` map.
+    Missing(&'a str),
+}
+
+fn resolve_enclosing_bundler<'a>(
+    loc: &'a str,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+) -> EnclosingBundler<'a> {
+    let mut child = loc;
+    let mut cur = parent_resolve_dir(loc);
+    let mut nested_bundler: Option<&'a str> = None;
+    while !cur.is_empty() {
+        if workspace_paths.contains(cur) {
+            return EnclosingBundler::Workspace(cur);
+        }
+        let Some((key, entry)) = packages.get_key_value(cur) else {
+            return EnclosingBundler::Missing(cur);
+        };
+        if entry.link {
+            return EnclosingBundler::Link(key.as_ref());
+        }
+        if entry.in_bundle {
+            if entry.has_bundle_dependencies() {
+                nested_bundler = Some(key.as_ref());
+            }
+            child = key.as_ref();
+            cur = parent_resolve_dir(cur);
+            continue;
+        }
+        return EnclosingBundler::Dependency {
+            bundler: key.as_ref(),
+            direct_child: child,
+        };
+    }
+    if let Some(bundler) = nested_bundler {
+        return EnclosingBundler::RootBundledBundler(bundler);
+    }
+    EnclosingBundler::Root
 }
 
 // ============================================================================

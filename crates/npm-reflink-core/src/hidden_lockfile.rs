@@ -109,7 +109,9 @@ pub fn format_hidden_lockfile(
                 packages.insert(node.path.clone(), Value::Object(link_obj));
                 workspace_targets.insert(link_target.clone(), node.bins.clone());
             }
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {
+            PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. } => {
                 let entry = source_packages.get(&node.path).ok_or_else(|| {
                     HiddenLockfileError::MissingSourceEntry {
                         key: node.path.clone(),
@@ -242,7 +244,7 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
                 resolved,
                 derived,
             } => {
-                if entry.link {
+                if entry.link || entry.in_bundle != node.in_bundle {
                     return false;
                 }
                 if entry.version.as_deref() != node.version.as_deref() {
@@ -272,8 +274,24 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
                 ..
             } => {
                 if entry.link
+                    || entry.in_bundle != node.in_bundle
                     || entry.version.as_deref() != node.version.as_deref()
                     || entry.resolved.as_deref() != Some(resolved.as_str())
+                    || entry.integrity.as_deref() != integrity.as_deref()
+                    || entry.normalized_bins(Some(&node.name)) != node.bins
+                {
+                    return false;
+                }
+            }
+            PlannedNodeKind::Bundled {
+                resolved,
+                integrity,
+                ..
+            } => {
+                if entry.link
+                    || !entry.in_bundle
+                    || entry.version.as_deref() != node.version.as_deref()
+                    || entry.resolved.as_deref() != resolved.as_deref()
                     || entry.integrity.as_deref() != integrity.as_deref()
                     || entry.normalized_bins(Some(&node.name)) != node.bins
                 {
@@ -330,7 +348,9 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
             return false;
         };
         let expected = match &node.kind {
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => ExpectedEntry::Dir,
+            PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. } => ExpectedEntry::Dir,
             PlannedNodeKind::Link { link_target } => {
                 let parent = node.path.rsplit_once('/').map_or("", |(p, _)| p);
                 ExpectedEntry::Symlink(relative_posix_path(parent, link_target))
@@ -372,7 +392,9 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
     for node in &plan.nodes {
         if matches!(
             node.kind,
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+            PlannedNodeKind::Package { .. }
+                | PlannedNodeKind::Git { .. }
+                | PlannedNodeKind::Bundled { .. }
         ) {
             let pkg_abs = cwd.join(&node.path);
             let nested_nm_rel = format!("{}/node_modules", node.path);
