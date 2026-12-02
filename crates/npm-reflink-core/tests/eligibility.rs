@@ -2486,6 +2486,169 @@ fn early_npm11_preserves_structural_override_fallback() {
     assert!(eval(&rt_semantic).is_eligible());
 }
 
+/// Verifies version-qualified `name@range` overrides that replace a dependency with a different
+/// major version:
+/// - npm 11 and 12 (`getEdgeRule` matches `edge.rawSpec`) accept them in any lockfile key order.
+/// - npm 10 (`getEdgeRule` matches `edge.spec`) accepts them when `#resolveNodes` reloads the edge
+///   an even number of times (e.g. parent before nested child, or `a` before hoisted `c`) and
+///   rejects them when the reload count is odd (e.g. `z` after hoisted `c`, or `a`, `c`, `a/nm/c`).
+#[test]
+fn version_qualified_major_overrides_match_real_npm_and_runtime_detection() {
+    let sri_a = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let sri_b = "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==";
+    let sri_c = "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA==";
+
+    // Raw JSON strings to preserve exact `packages` key order.
+    let cases = [
+        (
+            "nested-even",
+            r#"{
+                "name": "ov-nested-even",
+                "version": "1.0.0",
+                "dependencies": { "pkg-target": "^7.0.0", "pkg-parent": "^5.0.0" },
+                "overrides": { "pkg-target@10": "14.0.2", "pkg-target@11": "14.0.2" }
+            }"#,
+            format!(
+                r#"{{
+                "name": "ov-nested-even",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "ov-nested-even", "version": "1.0.0", "dependencies": {{ "pkg-target": "^7.0.0", "pkg-parent": "^5.0.0" }} }},
+                    "node_modules/pkg-target": {{ "version": "7.2.3", "resolved": "https://registry.npmjs.org/pkg-target/-/pkg-target-7.2.3.tgz", "integrity": "{sri_a}" }},
+                    "node_modules/pkg-parent": {{ "version": "5.0.10", "resolved": "https://registry.npmjs.org/pkg-parent/-/pkg-parent-5.0.10.tgz", "integrity": "{sri_b}", "dependencies": {{ "pkg-target": "^10.3.7" }} }},
+                    "node_modules/pkg-parent/node_modules/pkg-target": {{ "version": "14.0.2", "resolved": "https://registry.npmjs.org/pkg-target/-/pkg-target-14.0.2.tgz", "integrity": "{sri_c}" }}
+                }}
+            }}"#
+            ),
+            true,
+            true,
+        ),
+        (
+            "hoisted-z-after-c-odd",
+            r#"{
+                "name": "ov-hoisted-odd",
+                "version": "1.0.0",
+                "dependencies": { "pkg-z": "^1.0.0" },
+                "overrides": { "pkg-c@^1": "2.0.0" }
+            }"#,
+            format!(
+                r#"{{
+                "name": "ov-hoisted-odd",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "ov-hoisted-odd", "version": "1.0.0", "dependencies": {{ "pkg-z": "^1.0.0" }} }},
+                    "node_modules/pkg-c": {{ "version": "2.0.0", "resolved": "https://registry.npmjs.org/pkg-c/-/pkg-c-2.0.0.tgz", "integrity": "{sri_a}" }},
+                    "node_modules/pkg-z": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-z/-/pkg-z-1.0.0.tgz", "integrity": "{sri_b}", "dependencies": {{ "pkg-c": "^1.0.0" }} }}
+                }}
+            }}"#
+            ),
+            false,
+            true,
+        ),
+        (
+            "nested-a-c-anmc-odd",
+            r#"{
+                "name": "ov-nested-odd",
+                "version": "1.0.0",
+                "dependencies": { "pkg-a": "^1.0.0", "pkg-c": "^0.5.0" },
+                "overrides": { "pkg-c@^1": "2.0.0" }
+            }"#,
+            format!(
+                r#"{{
+                "name": "ov-nested-odd",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "ov-nested-odd", "version": "1.0.0", "dependencies": {{ "pkg-a": "^1.0.0", "pkg-c": "^0.5.0" }} }},
+                    "node_modules/pkg-a": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.0.0.tgz", "integrity": "{sri_a}", "dependencies": {{ "pkg-c": "^1.0.0" }} }},
+                    "node_modules/pkg-c": {{ "version": "0.5.0", "resolved": "https://registry.npmjs.org/pkg-c/-/pkg-c-0.5.0.tgz", "integrity": "{sri_b}" }},
+                    "node_modules/pkg-a/node_modules/pkg-c": {{ "version": "2.0.0", "resolved": "https://registry.npmjs.org/pkg-c/-/pkg-c-2.0.0.tgz", "integrity": "{sri_c}" }}
+                }}
+            }}"#
+            ),
+            false,
+            true,
+        ),
+    ];
+
+    let make_arborist = |ver: &str, edge_js: &str, override_set_js: &str| {
+        let (dir, rt) = npm_runtime_with_version(ver);
+        let lib = rt.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("edge.js"), edge_js).unwrap();
+        fs::write(lib.join("override-set.js"), override_set_js).unwrap();
+        (dir, rt)
+    };
+    let (_d10, rt10) = make_arborist(
+        "10.9.9",
+        "if (!this.satisfiedBy(this.#to)) {}",
+        "getEdgeRule (edge) { let spec = npa(`${edge.name}@${edge.spec}`) }\ngetNodeRule (node) {}",
+    );
+    let (_d11, rt11) = make_arborist(
+        "11.21.1",
+        "} else if (this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "getEdgeRule (edge) { let spec = npa(`${edge.name}@${edge.rawSpec || edge.spec}`) }\ngetNodeRule (node) {}\nstatic haveConflictingRules (first, second) { return false }",
+    );
+    let (_d10_ver, rt10_ver) = npm_runtime_with_version("10.9.9");
+    let (_d12_ver, rt12_ver) = npm_runtime_with_version("12.2.0");
+
+    let npm = npm_available();
+    let npm_ver = npm_version_on_path();
+    let npm_major = npm_ver
+        .as_deref()
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .unwrap_or(11);
+    let host = Platform::detect_best_effort();
+
+    for (label, pkg, lock, expect_npm10, expect_npm11) in cases {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("package.json"), pkg).unwrap();
+        fs::write(tmp.path().join("package-lock.json"), &lock).unwrap();
+
+        for (name, rt, expected) in [
+            ("npm 10 arborist", &rt10, expect_npm10),
+            ("npm 10 version-only", &rt10_ver, expect_npm10),
+            ("unknown runtime", &no_npm_runtime(), expect_npm10),
+            ("npm 11 arborist", &rt11, expect_npm11),
+            ("npm 12 version-only", &rt12_ver, expect_npm11),
+        ] {
+            let decision = evaluate_dir(
+                tmp.path(),
+                &["ci".to_owned()],
+                host.clone(),
+                &empty_env(),
+                None,
+                Some(rt),
+            );
+            assert_eq!(
+                decision.is_eligible(),
+                expected,
+                "{label} on {name}: expected eligible={expected}, got {decision:?}"
+            );
+        }
+
+        if npm && npm_ver.as_deref() != Some("11.6.3") {
+            let out = run_real_npm_ci_dry_run(tmp.path(), &["--json", "--loglevel=verbose"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected_real = if npm_major >= 11 {
+                expect_npm11
+            } else {
+                expect_npm10
+            };
+            assert_eq!(
+                out.status.success(),
+                expected_real,
+                "{label}: real npm {npm_major} disagreed (expected success={expected_real}): {stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn unsupported_workspace_glob_syntax_falls_back() {
     for pattern in [

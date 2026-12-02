@@ -46,25 +46,72 @@ pub enum LockfileError {
 ///
 /// Only the v2/v3 `packages` map and top-level metadata are deserialized; the legacy v1/v2
 /// `dependencies` tree is skipped to keep parsing fast on large lockfiles.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(bound(deserialize = "'de: 'a"))]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(bound(deserialize = "'de: 'a"), from = "LockfileWire<'a>")]
 pub struct Lockfile<'a> {
     /// Optional top-level project name.
-    #[serde(default, deserialize_with = "borrowed::opt_cow")]
     pub name: Option<Cow<'a, str>>,
 
     /// Optional top-level project version.
-    #[serde(default, deserialize_with = "borrowed::opt_cow")]
     pub version: Option<Cow<'a, str>>,
 
     /// Lockfile format version (`1`, `2`, or `3`).
-    #[serde(default, rename = "lockfileVersion")]
+    #[serde(rename = "lockfileVersion")]
     pub lockfile_version: Option<u32>,
 
     /// Flat map from POSIX relative path (e.g. `""`, `"node_modules/foo"`, `"packages/a"`) to
     /// package metadata, stored in deterministic `BTreeMap` order.
-    #[serde(default, deserialize_with = "borrowed::opt_cow_keyed_map")]
     pub packages: Option<BTreeMap<Cow<'a, str>, LockfilePackage<'a>>>,
+
+    /// Keys of `packages` in JavaScript `Object.entries` iteration order (array indices first,
+    /// then first-seen JSON source order), matching Arborist's `loadVirtual` `#resolveNodes`.
+    #[serde(skip)]
+    pub(crate) package_order: Vec<Cow<'a, str>>,
+}
+
+impl PartialEq for Lockfile<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.version == other.version
+            && self.lockfile_version == other.lockfile_version
+            && self.packages == other.packages
+    }
+}
+
+impl Eq for Lockfile<'_> {}
+
+type OrderedCowMap<'a, V> = (BTreeMap<Cow<'a, str>, V>, Vec<Cow<'a, str>>);
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct LockfileWire<'a> {
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    name: Option<Cow<'a, str>>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    version: Option<Cow<'a, str>>,
+
+    #[serde(default, rename = "lockfileVersion")]
+    lockfile_version: Option<u32>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_ordered_cow_keyed_map")]
+    packages: Option<OrderedCowMap<'a, LockfilePackage<'a>>>,
+}
+
+impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
+    fn from(wire: LockfileWire<'a>) -> Self {
+        let (packages, package_order) = match wire.packages {
+            Some((packages, order)) => (Some(packages), order),
+            None => (None, Vec::new()),
+        };
+        Self {
+            name: wire.name,
+            version: wire.version,
+            lockfile_version: wire.lockfile_version,
+            packages,
+            package_order,
+        }
+    }
 }
 
 impl<'a> Lockfile<'a> {
@@ -1822,17 +1869,62 @@ mod borrowed {
         deserializer.deserialize_map(CowKeyedMapVisitor(std::marker::PhantomData))
     }
 
-    pub(super) fn opt_cow_keyed_map<'de: 'a, 'a, D, V>(
+    pub(super) fn opt_ordered_cow_keyed_map<'de: 'a, 'a, D, V>(
         deserializer: D,
-    ) -> Result<Option<BTreeMap<Cow<'a, str>, V>>, D::Error>
+    ) -> Result<Option<super::OrderedCowMap<'a, V>>, D::Error>
     where
         D: Deserializer<'de>,
         V: Deserialize<'de>,
     {
-        struct OptVisitor<'a, V>(std::marker::PhantomData<(&'a (), V)>);
+        struct OrderedMapVisitor<'a, V>(std::marker::PhantomData<(&'a (), V)>);
 
-        impl<'de: 'a, 'a, V: Deserialize<'de>> Visitor<'de> for OptVisitor<'a, V> {
-            type Value = Option<BTreeMap<Cow<'a, str>, V>>;
+        impl<'de: 'a, 'a, V: Deserialize<'de>> Visitor<'de> for OrderedMapVisitor<'a, V> {
+            type Value = super::OrderedCowMap<'a, V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with string keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                use std::collections::btree_map::Entry;
+                let mut out = BTreeMap::new();
+                let mut order = Vec::new();
+                let mut has_array_index = false;
+                while let Some((k, v)) = map.next_entry::<BorrowedCow<'a>, V>()? {
+                    match out.entry(k.0) {
+                        Entry::Vacant(slot) => {
+                            let key = slot.key().clone();
+                            if super::is_array_index(key.as_ref()) {
+                                has_array_index = true;
+                            }
+                            order.push(key);
+                            slot.insert(v);
+                        }
+                        Entry::Occupied(mut slot) => {
+                            slot.insert(v);
+                        }
+                    }
+                }
+                if has_array_index {
+                    order.sort_by_key(|k| {
+                        if super::is_array_index(k.as_ref()) {
+                            (0, k.parse::<u64>().unwrap_or_default())
+                        } else {
+                            (1, 0)
+                        }
+                    });
+                }
+                Ok((out, order))
+            }
+        }
+
+        struct OptOrderedVisitor<'a, V>(std::marker::PhantomData<(&'a (), V)>);
+
+        impl<'de: 'a, 'a, V: Deserialize<'de>> Visitor<'de> for OptOrderedVisitor<'a, V> {
+            type Value = Option<super::OrderedCowMap<'a, V>>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an optional map with string keys")
@@ -1850,11 +1942,13 @@ mod borrowed {
             where
                 D: Deserializer<'de>,
             {
-                cow_keyed_map(deserializer).map(Some)
+                deserializer
+                    .deserialize_map(OrderedMapVisitor(std::marker::PhantomData))
+                    .map(Some)
             }
         }
 
-        deserializer.deserialize_option(OptVisitor(std::marker::PhantomData))
+        deserializer.deserialize_option(OptOrderedVisitor(std::marker::PhantomData))
     }
 }
 

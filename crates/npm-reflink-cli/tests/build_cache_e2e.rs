@@ -1603,6 +1603,217 @@ fn fast_path_and_npm_path_share_builds() {
     env.parity(&vanilla, dir);
 }
 
+/// `load-virtual.js` initializes `node.devOptional = !!(sw.devOptional || sw.dev || sw.optional)`,
+/// while `rebuild.js` sets `npm_package_dev_optional = boolEnv(devOptional && !dev && !optional)`
+/// and `shrinkwrap.js` omits `devOptional` from `package-lock.json` when `dev || optional` holds.
+/// Both the Extract Hook fallback path and the Fast-Path must normalize `devOptional` identically
+/// so `devDependencies`, `optionalDependencies`, and true `devOptional` packages share builds
+/// across paths in both directions (including across different worktrees and with root scripts).
+#[test]
+fn fast_path_and_npm_path_share_dev_and_optional_builds() {
+    let test = "fast_path_and_npm_path_share_dev_and_optional_builds";
+    if skip(test) {
+        return;
+    }
+    let dev_pkg = simple_pkg("fixture-dev-build", "postinstall");
+    let opt_pkg = simple_pkg("fixture-opt-build", "postinstall");
+    let dev_opt_leaf = simple_pkg("fixture-dev-opt-leaf", "postinstall");
+    // True `devOptional` is the overlap of separate `dev` and `optional` trees (`dev: false,
+    // optional: false, devOptional: true`).
+    let dev_parent = pkg(
+        "fixture-dev-parent",
+        "1.0.0",
+        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
+        &[],
+        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
+    );
+    let opt_parent = pkg(
+        "fixture-opt-parent",
+        "1.0.0",
+        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
+        &[],
+        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
+    );
+    let all = [&dev_pkg, &opt_pkg, &dev_opt_leaf, &dev_parent, &opt_parent];
+    let env = Env::new(&all);
+
+    let write_dev_opt_project = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n", env.server.url("")),
+        )
+        .unwrap();
+        let manifest = json!({
+            "name": "dev-opt-build-cache-fixture",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node -e \"\"" },
+            "devDependencies": {
+                "fixture-dev-build": "^1.0.0",
+                "fixture-dev-parent": "^1.0.0"
+            },
+            "optionalDependencies": {
+                "fixture-opt-build": "^1.0.0",
+                "fixture-opt-parent": "^1.0.0"
+            },
+            "allowScripts": {
+                "fixture-dev-build": true,
+                "fixture-opt-build": true,
+                "fixture-dev-opt-leaf": true
+            }
+        });
+        let mut dev_entry = env.lock_entry(&dev_pkg);
+        dev_entry["dev"] = json!(true);
+        let mut opt_entry = env.lock_entry(&opt_pkg);
+        opt_entry["optional"] = json!(true);
+        let mut dev_parent_entry = env.lock_entry(&dev_parent);
+        dev_parent_entry["dev"] = json!(true);
+        let mut opt_parent_entry = env.lock_entry(&opt_parent);
+        opt_parent_entry["optional"] = json!(true);
+        let mut leaf_entry = env.lock_entry(&dev_opt_leaf);
+        leaf_entry["devOptional"] = json!(true);
+        let lock = json!({
+            "name": "dev-opt-build-cache-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dev-opt-build-cache-fixture",
+                    "version": "1.0.0",
+                    "devDependencies": {
+                        "fixture-dev-build": "^1.0.0",
+                        "fixture-dev-parent": "^1.0.0"
+                    },
+                    "optionalDependencies": {
+                        "fixture-opt-build": "^1.0.0",
+                        "fixture-opt-parent": "^1.0.0"
+                    }
+                },
+                "node_modules/fixture-dev-build": dev_entry,
+                "node_modules/fixture-dev-opt-leaf": leaf_entry,
+                "node_modules/fixture-dev-parent": dev_parent_entry,
+                "node_modules/fixture-opt-build": opt_entry,
+                "node_modules/fixture-opt-parent": opt_parent_entry
+            }
+        });
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Baseline with vanilla npm.
+    let vanilla_dir = TempDir::new().unwrap();
+    write_dev_opt_project(vanilla_dir.path());
+    let out = env.vanilla(vanilla_dir.path());
+    assert_ok(&out, "vanilla npm ci");
+    let vanilla = snapshot_tree(&vanilla_dir.path().join("node_modules"));
+    let vanilla_lock = hidden_lockfile(vanilla_dir.path());
+    assert_eq!(env.log_lines().len(), 3);
+
+    // 1. Cold Extract Hook fallback saves all 3 builds in worktree 1.
+    let wt1 = TempDir::new().unwrap();
+    write_dev_opt_project(wt1.path());
+    let out = env.npm_path(wt1.path());
+    assert_ok(&out, "cold npm-path install");
+    assert_npm_path(&out, "cold npm-path install");
+    let err = stderr(&out);
+    for pkg in [
+        "fixture-dev-build",
+        "fixture-opt-build",
+        "fixture-dev-opt-leaf",
+    ] {
+        assert!(
+            err.contains(&format!("build save saved node_modules/{pkg}\n")),
+            "{test}: {pkg} must be saved on npm path:\n{err}"
+        );
+    }
+    assert_eq!(env.built_entries(), 3, "{err}");
+    assert_eq!(env.log_lines().len(), 6);
+    env.parity(&vanilla, wt1.path());
+    assert_eq!(hidden_lockfile(wt1.path()), vanilla_lock);
+
+    // 2. First warm Fast-Path install in a fresh worktree 2 hits all 3 builds saved on npm's path!
+    let wt2 = TempDir::new().unwrap();
+    write_dev_opt_project(wt2.path());
+    let out = env.hooked(wt2.path());
+    assert_ok(&out, "warm Fast-Path install after npm-path cold");
+    assert_fast_path(&out, "warm Fast-Path install after npm-path cold");
+    let err = stderr(&out);
+    for pkg in [
+        "fixture-dev-build",
+        "fixture-opt-build",
+        "fixture-dev-opt-leaf",
+    ] {
+        assert!(
+            err.contains(&format!("build hit node_modules/{pkg}\n")),
+            "{test}: {pkg} must hit on Fast-Path after npm-path save:\n{err}"
+        );
+    }
+    assert_eq!(env.built_entries(), 3, "no duplicate keys saved:\n{err}");
+    assert_eq!(
+        env.log_lines().len(),
+        6,
+        "hits must not rerun install scripts"
+    );
+    env.parity(&vanilla, wt2.path());
+    assert_eq!(hidden_lockfile(wt2.path()), vanilla_lock);
+
+    // 3. Reverse direction: fresh store seeded on Fast-Path, then served on npm's path.
+    let env2 = Env::new(&all);
+    let write_dev_opt_project2 = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n", env2.server.url("")),
+        )
+        .unwrap();
+        fs::copy(wt1.path().join("package.json"), dir.join("package.json")).unwrap();
+        let raw_lock = fs::read_to_string(wt1.path().join("package-lock.json")).unwrap();
+        let rewritten = raw_lock.replace(&env.server.url(""), &env2.server.url(""));
+        fs::write(dir.join("package-lock.json"), rewritten).unwrap();
+    };
+    let wt3 = TempDir::new().unwrap();
+    write_dev_opt_project2(wt3.path());
+    let out = env2.hooked(wt3.path());
+    assert_ok(&out, "Fast-Path seed");
+    assert_fast_path(&out, "Fast-Path seed");
+    assert_eq!(env2.built_entries(), 3, "{}", stderr(&out));
+    assert_eq!(env2.log_lines().len(), 3);
+
+    let wt4 = TempDir::new().unwrap();
+    write_dev_opt_project2(wt4.path());
+    let out = env2.npm_path(wt4.path());
+    assert_ok(&out, "npm-path serve after Fast-Path seed");
+    assert_npm_path(&out, "npm-path serve after Fast-Path seed");
+    let err = stderr(&out);
+    for pkg in [
+        "fixture-dev-build",
+        "fixture-opt-build",
+        "fixture-dev-opt-leaf",
+    ] {
+        assert!(
+            err.contains(&format!("build hit node_modules/{pkg}\n")),
+            "{test}: {pkg} must hit on npm-path after Fast-Path save:\n{err}"
+        );
+    }
+    assert_eq!(env2.built_entries(), 3, "no duplicate keys saved:\n{err}");
+    assert_eq!(
+        env2.log_lines().len(),
+        3,
+        "hits must not rerun install scripts"
+    );
+    env2.parity(&vanilla, wt4.path());
+    assert_eq!(hidden_lockfile(wt4.path()), hidden_lockfile(wt3.path()));
+}
+
 /// npm's summary line without its duration.
 #[cfg(test)]
 fn summary(out: &Output) -> Option<String> {

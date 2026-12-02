@@ -1759,7 +1759,10 @@ function planExtractHookBuild(arb, nodes, ctx) {
         optional: Boolean(node.optional),
         dev: Boolean(node.dev),
         peer: Boolean(node.peer),
-        devOptional: Boolean(node.devOptional),
+        // `load-virtual.js` sets `node.devOptional = !!(sw.devOptional || sw.dev || sw.optional)`,
+        // while `rebuild.js` exports `npm_package_dev_optional: boolEnv(devOptional && !dev && !optional)`
+        // and `shrinkwrap.js` omits `devOptional` from the lockfile when `dev || optional` holds.
+        devOptional: Boolean(node.devOptional && !node.dev && !node.optional),
         subtree: sub.digest,
         config,
       },
