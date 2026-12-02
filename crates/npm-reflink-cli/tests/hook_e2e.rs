@@ -5893,3 +5893,476 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
         );
     }
 }
+
+#[test]
+fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let (pkg_a_tgz, pkg_a_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"pkg-a","version":"1.0.0","dependencies":{"shared-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'pkg-a@1.0.0';\n", 0o644),
+    ]);
+    let (pkg_b_tgz, pkg_b_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"pkg-b","version":"1.0.0","dependencies":{"shared-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'pkg-b@1.0.0';\n", 0o644),
+    ]);
+    let (shared_tgz, shared_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"shared-pkg","version":"1.0.0","dependencies":{"leaf-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'shared-pkg@1.0.0';\n", 0o644),
+    ]);
+    let (leaf_tgz, leaf_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf-pkg@1.0.0';\n", 0o644),
+    ]);
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        for (name, ver, tgz, int, deps) in [
+            (
+                "pkg-a",
+                "1.0.0",
+                &pkg_a_tgz,
+                &pkg_a_int,
+                serde_json::json!({"shared-pkg": "^1.0.0"}),
+            ),
+            (
+                "pkg-b",
+                "1.0.0",
+                &pkg_b_tgz,
+                &pkg_b_int,
+                serde_json::json!({"shared-pkg": "^1.0.0"}),
+            ),
+            (
+                "shared-pkg",
+                "1.0.0",
+                &shared_tgz,
+                &shared_int,
+                serde_json::json!({"leaf-pkg": "^1.0.0"}),
+            ),
+            (
+                "leaf-pkg",
+                "1.0.0",
+                &leaf_tgz,
+                &leaf_int,
+                serde_json::json!({}),
+            ),
+        ] {
+            let tgz_path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(tgz_path.clone(), tgz.clone());
+            let mut v = serde_json::json!({
+                "name": name,
+                "version": ver,
+                "dist": {
+                    "tarball": format!("{base}{tgz_path}"),
+                    "integrity": int.to_sri(),
+                }
+            });
+            if !deps.as_object().unwrap().is_empty() {
+                v["dependencies"] = deps;
+            }
+            let pack = serde_json::json!({
+                "name": name,
+                "versions": { ver: v },
+                "dist-tags": { "latest": ver },
+            });
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm_major = npm_major_version().unwrap_or(11);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveOverrideMode {
+        Semantic,
+        Structural,
+        Unsupported1163,
+    }
+    let active_mode = detect_active_npm_runtime()
+        .map(|(_, npm_dir)| {
+            let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+            if let Ok(edge_js) = fs::read_to_string(lib.join("edge.js")) {
+                if !edge_js.contains("doOverrideSetsConflict") {
+                    return ActiveOverrideMode::Semantic;
+                }
+                let Ok(override_set_js) = fs::read_to_string(lib.join("override-set.js")) else {
+                    return ActiveOverrideMode::Unsupported1163;
+                };
+                if !override_set_js.contains("haveConflictingRules") {
+                    return ActiveOverrideMode::Structural;
+                }
+                let guarded = edge_js.lines().any(|line| {
+                    line.split_once("doOverrideSetsConflict")
+                        .is_some_and(|(before, _)| before.contains("this.#to.overrides"))
+                });
+                return if guarded {
+                    ActiveOverrideMode::Semantic
+                } else {
+                    ActiveOverrideMode::Unsupported1163
+                };
+            }
+            ActiveOverrideMode::Semantic
+        })
+        .unwrap_or(ActiveOverrideMode::Semantic);
+
+    // Pre-warm the npm cache with the four tarballs by integrity only (no packuments cached),
+    // so `--offline` exposes any npm release that marks the shared edge `INVALID` and tries to
+    // re-resolve `shared-pkg` from the registry (e.g. npm 11.6.2 failing with `ENOTCACHED`).
+    for (int, tgz) in [
+        (&pkg_a_int, &pkg_a_tgz),
+        (&pkg_b_int, &pkg_b_tgz),
+        (&shared_int, &shared_tgz),
+        (&leaf_int, &leaf_tgz),
+    ] {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let make_lock = || {
+        serde_json::json!({
+            "name": "unrelated-overrides-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "unrelated-overrides-fixture",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "pkg-a": "^1.0.0",
+                        "pkg-b": "^1.0.0"
+                    }
+                },
+                "node_modules/pkg-a": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/pkg-a/-/pkg-a-1.0.0.tgz"),
+                    "integrity": pkg_a_int.to_sri(),
+                    "dependencies": { "shared-pkg": "^1.0.0" }
+                },
+                "node_modules/pkg-b": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/pkg-b/-/pkg-b-1.0.0.tgz"),
+                    "integrity": pkg_b_int.to_sri(),
+                    "dependencies": { "shared-pkg": "^1.0.0" }
+                },
+                "node_modules/shared-pkg": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/shared-pkg/-/shared-pkg-1.0.0.tgz"),
+                    "integrity": shared_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^1.0.0" }
+                },
+                "node_modules/leaf-pkg": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/leaf-pkg/-/leaf-pkg-1.0.0.tgz"),
+                    "integrity": leaf_int.to_sri()
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let write_pair = |overrides: serde_json::Value| -> (TempDir, TempDir) {
+        let vanilla = TempDir::new().unwrap();
+        let hooked = TempDir::new().unwrap();
+        let pkg = serde_json::json!({
+            "name": "unrelated-overrides-fixture",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "^1.0.0",
+                "pkg-b": "^1.0.0"
+            },
+            "overrides": overrides
+        })
+        .to_string();
+        let lock = make_lock();
+        for dir in [vanilla.path(), hooked.path()] {
+            fs::write(dir.join("package.json"), &pkg).unwrap();
+            fs::write(dir.join("package-lock.json"), &lock).unwrap();
+            fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        }
+        (vanilla, hooked)
+    };
+
+    // 1. Non-conflicting flat and nested overrides tested with `--offline` and uncached
+    //    packuments: take the Fast-Path on npm 10, 11.6.4+, and 12+, and preserve the structural
+    //    fallback on early npm 11 (`11.0.0`–`11.6.3`) where vanilla `npm ci --offline` fails.
+    for (label, overrides) in [
+        (
+            "flat unrelated overrides",
+            serde_json::json!({ "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }),
+        ),
+        (
+            "nested disjoint overrides",
+            serde_json::json!({
+                "pkg-a": { "leaf-pkg": "^1.0.0" },
+                "pkg-b": { "other-pkg": "2.0.0" }
+            }),
+        ),
+        (
+            "nested compatible same-key overrides",
+            serde_json::json!({
+                "pkg-a": { "leaf-pkg": "^1.0.0" },
+                "pkg-b": { "leaf-pkg": "1.0.0" }
+            }),
+        ),
+    ] {
+        let (vanilla, hooked) = write_pair(overrides);
+        let v_out = isolated_npm_cmd(vanilla.path(), scratch.path(), cache.path())
+            .args([
+                "ci",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            hooked.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+        let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+        assert_eq!(
+            h_out.status.success(),
+            v_out.status.success(),
+            "hooked vs vanilla offline exit mismatch ({label})\nvanilla: {}\nhooked: {h_stderr}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        match active_mode {
+            ActiveOverrideMode::Semantic => {
+                assert!(
+                    v_out.status.success(),
+                    "vanilla ci --offline ({label}) failed: {}",
+                    String::from_utf8_lossy(&v_out.stderr)
+                );
+                assert!(
+                    h_stderr.contains("fast-path status=done"),
+                    "expected Fast-Path done for {label}, got stderr: {h_stderr}"
+                );
+                assert_trees_match_npm(
+                    &snapshot_tree(&vanilla.path().join("node_modules")),
+                    &snapshot_tree(&hooked.path().join("node_modules")),
+                    npm_major < 11,
+                );
+            }
+            ActiveOverrideMode::Structural => {
+                assert!(
+                    !v_out.status.success(),
+                    "expected early npm 11 vanilla ci --offline ({label}) to fail"
+                );
+                assert!(
+                    h_stderr.contains("fast-path status=fallback"),
+                    "expected Fast-Path fallback on early npm 11 for {label}, got stderr: {h_stderr}"
+                );
+                assert!(
+                    h_stderr.contains("unrelated overrides"),
+                    "expected structural fallback reason for {label}, got stderr: {h_stderr}"
+                );
+            }
+            ActiveOverrideMode::Unsupported1163 => {
+                assert!(
+                    h_stderr.contains("fast-path status=fallback"),
+                    "expected Fast-Path fallback on npm 11.6.3 for {label}, got stderr: {h_stderr}"
+                );
+                assert!(
+                    h_stderr.contains("npm 11.6.3"),
+                    "expected npm 11.6.3 fallback reason for {label}, got stderr: {h_stderr}"
+                );
+            }
+        }
+    }
+
+    // 2. Conflicting unrelated nested overrides fall back to npm and match vanilla `npm ci`.
+    let (vanilla_c, hooked_c) = write_pair(serde_json::json!({
+        "pkg-a": { "other-pkg": "1.0.0" },
+        "pkg-b": { "other-pkg": "2.0.0" }
+    }));
+    let v_out = isolated_npm_cmd(vanilla_c.path(), scratch.path(), cache.path())
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    let h_out = hooked_npm_cmd(
+        hooked_c.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    let expected_reason = match active_mode {
+        ActiveOverrideMode::Semantic => "conflicting overrides",
+        ActiveOverrideMode::Structural => "unrelated overrides",
+        ActiveOverrideMode::Unsupported1163 => "npm 11.6.3",
+    };
+    assert!(
+        h_stderr.contains(expected_reason),
+        "expected `{expected_reason}` fallback in debug stderr, got: {h_stderr}"
+    );
+    assert_eq!(
+        h_out.status.success(),
+        v_out.status.success(),
+        "hooked vs vanilla exit status mismatch on conflicting overrides\nvanilla: {}\nhooked: {h_stderr}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    if v_out.status.success() {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla_c.path().join("node_modules")),
+            &snapshot_tree(&hooked_c.path().join("node_modules")),
+            npm_major < 11,
+        );
+    }
+
+    // 3. Explicit npm 11.6.2, 11.6.3, and 11.6.4 runtime regressions with faithful published
+    //    `edge.js` / `override-set.js` checks on the cached offline fixture:
+    //    - 11.6.2 falls back structurally on flat unrelated overrides (`unrelated overrides`)
+    //    - 11.6.3 (with the real unguarded `doOverrideSetsConflict(this.overrides, this.#to.overrides)`
+    //      call) falls back on both flat unrelated overrides and a single simple override
+    //    - 11.6.4 (with the `this.#to.overrides &&` guard before the call) takes the Fast-Path
+    let (_v_unused, fp_proj) =
+        write_pair(serde_json::json!({ "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }));
+    let (_v_simple_unused, fp_simple_proj) = write_pair(serde_json::json!({ "leaf-pkg": "1.0.0" }));
+    let make_fake_npm = |ver: &str, edge_js: &str, override_set_js: &str| {
+        let dir = TempDir::new().unwrap();
+        let npm_dir = dir.path().join("lib/node_modules/npm");
+        let lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            npm_dir.join("package.json"),
+            serde_json::json!({ "name": "npm", "version": ver }).to_string(),
+        )
+        .unwrap();
+        fs::write(lib.join("edge.js"), edge_js).unwrap();
+        fs::write(lib.join("override-set.js"), override_set_js).unwrap();
+        (dir, npm_dir)
+    };
+    let (_npm1162_dir, npm1162_npm) = make_fake_npm(
+        "11.6.2",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static doOverrideSetsConflict (first, second) { return this.findSpecificOverrideSet(first, second) === undefined }",
+    );
+    let (_npm1163_dir, npm1163_npm) = make_fake_npm(
+        "11.6.3",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static haveConflictingRules (first, second) { return false }",
+    );
+    let (_npm1164_dir, npm1164_npm) = make_fake_npm(
+        "11.6.4",
+        "} else if (this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static haveConflictingRules (first, second) { return false }",
+    );
+    let run_fast_path_for_npm = |proj_dir: &Path, npm_dir: &Path| {
+        let out = Command::new(bin_path())
+            .args([
+                "fast-path",
+                "--cwd",
+                &proj_dir.to_string_lossy(),
+                "--node",
+                &scratch.path().join("bin/node").to_string_lossy(),
+                "--npm-dir",
+                &npm_dir.to_string_lossy(),
+                "--",
+                "ci",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .env("NPM_REFLINK_DIR", store_dir.path())
+            .env("npm_config_cache", cache.path())
+            .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+            .env(
+                "npm_config_globalconfig",
+                scratch.path().join("empty-global.npmrc"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fast-path command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    let res_1162 = run_fast_path_for_npm(fp_proj.path(), &npm1162_npm);
+    assert_eq!(res_1162["status"], "fallback", "{res_1162}");
+    assert!(
+        res_1162["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrelated overrides"),
+        "expected structural fallback on npm 11.6.2, got {res_1162}"
+    );
+
+    let res_1163_flat = run_fast_path_for_npm(fp_proj.path(), &npm1163_npm);
+    assert_eq!(res_1163_flat["status"], "fallback", "{res_1163_flat}");
+    assert!(
+        res_1163_flat["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("npm 11.6.3"),
+        "expected npm 11.6.3 fallback on flat overrides, got {res_1163_flat}"
+    );
+
+    let res_1163_simple = run_fast_path_for_npm(fp_simple_proj.path(), &npm1163_npm);
+    assert_eq!(res_1163_simple["status"], "fallback", "{res_1163_simple}");
+    assert!(
+        res_1163_simple["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("npm 11.6.3"),
+        "expected npm 11.6.3 fallback even on a single override, got {res_1163_simple}"
+    );
+
+    let res_1164 = run_fast_path_for_npm(fp_proj.path(), &npm1164_npm);
+    assert_eq!(res_1164["status"], "done", "{res_1164}");
+}

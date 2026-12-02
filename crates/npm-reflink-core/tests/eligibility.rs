@@ -2153,6 +2153,7 @@ fn real_npm_parity_root_overrides() {
         Eligible,
         NotSatisfied(&'static str),
         Conflict(&'static str),
+        Unsupported(&'static str),
     }
     // Raw JSON, because key order decides which same-name rule applies.
     let cases = [
@@ -2163,6 +2164,28 @@ fn real_npm_parity_root_overrides() {
         (
             r#"{ "mocha": { "supports-color": "^8.1.1 || ^7.1.0" } }"#,
             Expect::Eligible,
+        ),
+        // Two unrelated flat overrides whose subtrees share hoisted packages with dependencies
+        // (`debug`, `minimatch`, `find-up`).
+        (
+            r#"{ "eslint": "$eslint", "mocha": "$mocha" }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with disjoint rules sharing hoisted `debug -> ms`.
+        (
+            r#"{ "eslint": { "unused-a": "1.0.0" }, "mocha": { "unused-b": "2.0.0" } }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with compatible ranges on the same rule key (`ms`).
+        (
+            r#"{ "eslint": { "ms": "^2.1.3" }, "mocha": { "ms": "^2.0.0" } }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with genuinely conflicting ranges for the same key fall
+        // back (`npm 11+` rejects the lockfile via `Edge#error`; `npm 10` accepts it).
+        (
+            r#"{ "eslint": { "unused-x": "1.0.0" }, "mocha": { "unused-x": "2.0.0" } }"#,
+            Expect::Unsupported("conflicting overrides"),
         ),
         // Same-name selectors for the hoisted `glob@10.5.0` and `mocha`'s nested `glob@8.1.0`.
         (
@@ -2203,6 +2226,12 @@ fn real_npm_parity_root_overrides() {
         ),
     ];
     let npm = npm_available();
+    let npm_ver = npm_version_on_path();
+    let npm_major = npm_ver
+        .as_deref()
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .unwrap_or(11);
+    let (_rt_tmp, runtime) = npm_runtime_with_version(npm_ver.as_deref().unwrap_or("11.20.0"));
     let host = Platform::detect_best_effort();
     for (overrides, expect) in cases {
         let tmp = typescript_copy();
@@ -2213,7 +2242,7 @@ fn real_npm_parity_root_overrides() {
             host.clone(),
             &empty_env(),
             None,
-            Some(&no_npm_runtime()),
+            Some(&runtime),
         );
         match (&expect, &decision) {
             (Expect::Eligible, Eligibility::Eligible(_)) => {}
@@ -2225,6 +2254,10 @@ fn real_npm_parity_root_overrides() {
                 Expect::Conflict(expected),
                 Eligibility::Ineligible(IneligibleReason::OverrideConflict { name, .. }),
             ) if name == expected => {}
+            (
+                Expect::Unsupported(needle),
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail }),
+            ) if detail.contains(needle) => {}
             _ => panic!("unexpected decision for {overrides}: {decision:?}"),
         }
         if !npm {
@@ -2264,9 +2297,193 @@ fn real_npm_parity_root_overrides() {
                 !out.status.success() && stderr.contains("conflicts with direct dependency"),
                 "expected real npm ci to raise EOVERRIDE for {overrides}: {stderr}"
             ),
+            (Expect::Unsupported(_), _) if npm_major >= 11 => assert!(
+                !out.status.success()
+                    && (stderr.contains("in sync") || stderr.contains("ENOTCACHED")),
+                "expected real npm {npm_major} ci to reject conflicting {overrides}: {stderr}"
+            ),
+            (Expect::Unsupported(_), _) => {}
             (Expect::Eligible, _) => unreachable!(),
         }
     }
+}
+
+#[test]
+fn early_npm11_preserves_structural_override_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let pkg = serde_json::json!({
+        "name": "unrelated-flat",
+        "version": "1.0.0",
+        "dependencies": { "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" },
+        "overrides": { "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }
+    });
+    let lock = serde_json::json!({
+        "name": "unrelated-flat",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "unrelated-flat",
+                "version": "1.0.0",
+                "dependencies": { "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }
+            },
+            "node_modules/pkg-a": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "dependencies": { "shared-pkg": "^1.0.0" }
+            },
+            "node_modules/pkg-b": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/pkg-b/-/pkg-b-1.0.0.tgz",
+                "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==",
+                "dependencies": { "shared-pkg": "^1.0.0" }
+            },
+            "node_modules/shared-pkg": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/shared-pkg/-/shared-pkg-1.0.0.tgz",
+                "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA==",
+                "dependencies": { "leaf-pkg": "^1.0.0" }
+            },
+            "node_modules/leaf-pkg": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/leaf-pkg/-/leaf-pkg-1.0.0.tgz",
+                "integrity": "sha512-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=="
+            }
+        }
+    });
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&pkg).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let eval = |runtime: &NpmRuntime| {
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(runtime),
+        )
+    };
+
+    // npm 11.0.0–11.6.2 preserve the structural fallback.
+    for ver in ["11.0.0", "11.6.2"] {
+        let (_dir, rt) = npm_runtime_with_version(ver);
+        let decision = eval(&rt);
+        assert!(
+            matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+                    if detail.contains("unrelated overrides `pkg-a` and `pkg-b`")
+            ),
+            "expected structural fallback on npm {ver}, got {decision:?}"
+        );
+    }
+    // npm 11.6.3 falls back for any non-empty overrides (its `Edge#error` passes
+    // `this.#to.overrides` to `doOverrideSetsConflict` without guarding that it is defined).
+    {
+        let (_dir, rt) = npm_runtime_with_version("11.6.3");
+        let decision = eval(&rt);
+        assert!(
+            matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+                    if detail.contains("npm 11.6.3")
+            ),
+            "expected npm 11.6.3 fallback, got {decision:?}"
+        );
+    }
+    assert!(
+        matches!(
+            eval(&no_npm_runtime()),
+            Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { .. })
+        ),
+        "unknown runtime should stay conservative"
+    );
+
+    // npm 10, npm 11.6.4+, and npm 12+ accept non-conflicting unrelated override contexts.
+    for ver in ["10.9.3", "10.9.11", "11.6.4", "11.21.3", "12.2.3"] {
+        let (_dir, rt) = npm_runtime_with_version(ver);
+        let decision = eval(&rt);
+        assert!(
+            decision.is_eligible(),
+            "expected Eligible on npm {ver}, got {decision:?}"
+        );
+    }
+
+    // Installed Arborist files take precedence over package.json version when present.
+    let make_arborist = |ver: &str, edge_js: &str, override_set_js: &str| {
+        let (dir, rt) = npm_runtime_with_version(ver);
+        let lib = rt.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("edge.js"), edge_js).unwrap();
+        fs::write(lib.join("override-set.js"), override_set_js).unwrap();
+        (dir, rt)
+    };
+
+    let (_d1, rt_structural) = make_arborist(
+        "11.6.2",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static doOverrideSetsConflict (first, second) { return this.findSpecificOverrideSet(first, second) === undefined }",
+    );
+    assert!(matches!(
+        eval(&rt_structural),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("unrelated overrides `pkg-a` and `pkg-b`")
+    ));
+
+    // Faithful published npm 11.6.3 `edge.js` line: `this.#to.overrides` appears as an argument
+    // to `doOverrideSetsConflict` without being guarded beforehand.
+    let (_d2, rt_1163_bug) = make_arborist(
+        "11.6.3",
+        "} else if (this.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static haveConflictingRules (first, second) { return false }",
+    );
+    assert!(matches!(
+        eval(&rt_1163_bug),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
+    ));
+
+    let (_d3, rt_semantic) = make_arborist(
+        "11.6.4",
+        "} else if (this.overrides && this.#to.overrides && this.#to.edgesOut.size && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "static haveConflictingRules (first, second) { return false }",
+    );
+    assert!(eval(&rt_semantic).is_eligible());
+
+    let (_d4, rt_npm10) = make_arborist("10.9.11", "if (!this.satisfiedBy(this.#to)) {}", "");
+    assert!(eval(&rt_npm10).is_eligible());
+
+    // Even a single simple override (no incomparable contexts) falls back on npm 11.6.3 while
+    // staying eligible on npm 11.6.2 and npm 11.6.4.
+    set_manifest_field(
+        &tmp.path().join("package.json"),
+        "overrides",
+        serde_json::json!({ "leaf-pkg": "1.0.0" }),
+    );
+    assert!(eval(&rt_structural).is_eligible());
+    assert!(matches!(
+        eval(&rt_1163_bug),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
+    ));
+    let (_d_1163_ver_only, rt_1163_ver_only) = npm_runtime_with_version("11.6.3");
+    assert!(matches!(
+        eval(&rt_1163_ver_only),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail })
+            if detail.contains("npm 11.6.3")
+    ));
+    assert!(eval(&rt_semantic).is_eligible());
 }
 
 #[test]
