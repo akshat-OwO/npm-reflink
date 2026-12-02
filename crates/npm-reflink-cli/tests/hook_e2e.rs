@@ -5893,3 +5893,276 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
         );
     }
 }
+
+#[test]
+fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let (pkg_a_tgz, pkg_a_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"pkg-a","version":"1.0.0","dependencies":{"shared-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'pkg-a@1.0.0';\n", 0o644),
+    ]);
+    let (pkg_b_tgz, pkg_b_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"pkg-b","version":"1.0.0","dependencies":{"shared-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'pkg-b@1.0.0';\n", 0o644),
+    ]);
+    let (shared_tgz, shared_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"shared-pkg","version":"1.0.0","dependencies":{"leaf-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'shared-pkg@1.0.0';\n", 0o644),
+    ]);
+    let (leaf_tgz, leaf_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf-pkg@1.0.0';\n", 0o644),
+    ]);
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        for (name, ver, tgz, int, deps) in [
+            (
+                "pkg-a",
+                "1.0.0",
+                &pkg_a_tgz,
+                &pkg_a_int,
+                serde_json::json!({"shared-pkg": "^1.0.0"}),
+            ),
+            (
+                "pkg-b",
+                "1.0.0",
+                &pkg_b_tgz,
+                &pkg_b_int,
+                serde_json::json!({"shared-pkg": "^1.0.0"}),
+            ),
+            (
+                "shared-pkg",
+                "1.0.0",
+                &shared_tgz,
+                &shared_int,
+                serde_json::json!({"leaf-pkg": "^1.0.0"}),
+            ),
+            (
+                "leaf-pkg",
+                "1.0.0",
+                &leaf_tgz,
+                &leaf_int,
+                serde_json::json!({}),
+            ),
+        ] {
+            let tgz_path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(tgz_path.clone(), tgz.clone());
+            let mut v = serde_json::json!({
+                "name": name,
+                "version": ver,
+                "dist": {
+                    "tarball": format!("{base}{tgz_path}"),
+                    "integrity": int.to_sri(),
+                }
+            });
+            if !deps.as_object().unwrap().is_empty() {
+                v["dependencies"] = deps;
+            }
+            let pack = serde_json::json!({
+                "name": name,
+                "versions": { ver: v },
+                "dist-tags": { "latest": ver },
+            });
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm_major = npm_major_version().unwrap_or(11);
+
+    // Pre-warm the npm cache so Fast-Path can materialize without fetching.
+    for (int, tgz) in [
+        (&pkg_a_int, &pkg_a_tgz),
+        (&pkg_b_int, &pkg_b_tgz),
+        (&shared_int, &shared_tgz),
+        (&leaf_int, &leaf_tgz),
+    ] {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let make_lock = || {
+        serde_json::json!({
+            "name": "unrelated-overrides-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "unrelated-overrides-fixture",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "pkg-a": "^1.0.0",
+                        "pkg-b": "^1.0.0"
+                    }
+                },
+                "node_modules/pkg-a": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/pkg-a/-/pkg-a-1.0.0.tgz"),
+                    "integrity": pkg_a_int.to_sri(),
+                    "dependencies": { "shared-pkg": "^1.0.0" }
+                },
+                "node_modules/pkg-b": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/pkg-b/-/pkg-b-1.0.0.tgz"),
+                    "integrity": pkg_b_int.to_sri(),
+                    "dependencies": { "shared-pkg": "^1.0.0" }
+                },
+                "node_modules/shared-pkg": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/shared-pkg/-/shared-pkg-1.0.0.tgz"),
+                    "integrity": shared_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^1.0.0" }
+                },
+                "node_modules/leaf-pkg": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/leaf-pkg/-/leaf-pkg-1.0.0.tgz"),
+                    "integrity": leaf_int.to_sri()
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let write_pair = |overrides: serde_json::Value| -> (TempDir, TempDir) {
+        let vanilla = TempDir::new().unwrap();
+        let hooked = TempDir::new().unwrap();
+        let pkg = serde_json::json!({
+            "name": "unrelated-overrides-fixture",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "^1.0.0",
+                "pkg-b": "^1.0.0"
+            },
+            "overrides": overrides
+        })
+        .to_string();
+        let lock = make_lock();
+        for dir in [vanilla.path(), hooked.path()] {
+            fs::write(dir.join("package.json"), &pkg).unwrap();
+            fs::write(dir.join("package-lock.json"), &lock).unwrap();
+            fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        }
+        (vanilla, hooked)
+    };
+
+    // 1. Non-conflicting flat and nested overrides take the Fast-Path and match vanilla `npm ci`.
+    for (label, overrides) in [
+        (
+            "flat unrelated overrides",
+            serde_json::json!({ "pkg-a": "^1.0.0", "pkg-b": "^1.0.0" }),
+        ),
+        (
+            "nested disjoint overrides",
+            serde_json::json!({
+                "pkg-a": { "leaf-pkg": "^1.0.0" },
+                "pkg-b": { "other-pkg": "2.0.0" }
+            }),
+        ),
+        (
+            "nested compatible same-key overrides",
+            serde_json::json!({
+                "pkg-a": { "leaf-pkg": "^1.0.0" },
+                "pkg-b": { "leaf-pkg": "1.0.0" }
+            }),
+        ),
+    ] {
+        let (vanilla, hooked) = write_pair(overrides);
+        let v_out = isolated_npm_cmd(vanilla.path(), scratch.path(), cache.path())
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(
+            v_out.status.success(),
+            "vanilla ci ({label}) failed: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        let h_out = hooked_npm_cmd(
+            hooked.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            h_out.status.success(),
+            "hooked ci ({label}) failed: {h_stderr}"
+        );
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path done for {label}, got stderr: {h_stderr}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.path().join("node_modules")),
+            &snapshot_tree(&hooked.path().join("node_modules")),
+            npm_major < 11,
+        );
+    }
+
+    // 2. Conflicting unrelated nested overrides fall back to npm and match vanilla `npm ci`.
+    let (vanilla_c, hooked_c) = write_pair(serde_json::json!({
+        "pkg-a": { "other-pkg": "1.0.0" },
+        "pkg-b": { "other-pkg": "2.0.0" }
+    }));
+    let v_out = isolated_npm_cmd(vanilla_c.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_out = hooked_npm_cmd(
+        hooked_c.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    assert!(
+        h_stderr.contains("conflicting overrides"),
+        "expected conflicting overrides fallback in debug stderr, got: {h_stderr}"
+    );
+    assert_eq!(
+        h_out.status.success(),
+        v_out.status.success(),
+        "hooked vs vanilla exit status mismatch on conflicting overrides\nvanilla: {}\nhooked: {h_stderr}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    if v_out.status.success() {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla_c.path().join("node_modules")),
+            &snapshot_tree(&hooked_c.path().join("node_modules")),
+            npm_major < 11,
+        );
+    }
+}

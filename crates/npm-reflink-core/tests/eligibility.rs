@@ -2153,6 +2153,7 @@ fn real_npm_parity_root_overrides() {
         Eligible,
         NotSatisfied(&'static str),
         Conflict(&'static str),
+        Unsupported(&'static str),
     }
     // Raw JSON, because key order decides which same-name rule applies.
     let cases = [
@@ -2163,6 +2164,28 @@ fn real_npm_parity_root_overrides() {
         (
             r#"{ "mocha": { "supports-color": "^8.1.1 || ^7.1.0" } }"#,
             Expect::Eligible,
+        ),
+        // Two unrelated flat overrides whose subtrees share hoisted packages with dependencies
+        // (`debug`, `minimatch`, `find-up`).
+        (
+            r#"{ "eslint": "$eslint", "mocha": "$mocha" }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with disjoint rules sharing hoisted `debug -> ms`.
+        (
+            r#"{ "eslint": { "unused-a": "1.0.0" }, "mocha": { "unused-b": "2.0.0" } }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with compatible ranges on the same rule key (`ms`).
+        (
+            r#"{ "eslint": { "ms": "^2.1.3" }, "mocha": { "ms": "^2.0.0" } }"#,
+            Expect::Eligible,
+        ),
+        // Two unrelated nested overrides with genuinely conflicting ranges for the same key fall
+        // back (`npm 11+` rejects the lockfile via `Edge#error`; `npm 10` accepts it).
+        (
+            r#"{ "eslint": { "unused-x": "1.0.0" }, "mocha": { "unused-x": "2.0.0" } }"#,
+            Expect::Unsupported("conflicting overrides"),
         ),
         // Same-name selectors for the hoisted `glob@10.5.0` and `mocha`'s nested `glob@8.1.0`.
         (
@@ -2203,6 +2226,9 @@ fn real_npm_parity_root_overrides() {
         ),
     ];
     let npm = npm_available();
+    let npm_major = npm_version_on_path()
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .unwrap_or(11);
     let host = Platform::detect_best_effort();
     for (overrides, expect) in cases {
         let tmp = typescript_copy();
@@ -2225,6 +2251,10 @@ fn real_npm_parity_root_overrides() {
                 Expect::Conflict(expected),
                 Eligibility::Ineligible(IneligibleReason::OverrideConflict { name, .. }),
             ) if name == expected => {}
+            (
+                Expect::Unsupported(needle),
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { detail }),
+            ) if detail.contains(needle) => {}
             _ => panic!("unexpected decision for {overrides}: {decision:?}"),
         }
         if !npm {
@@ -2264,6 +2294,12 @@ fn real_npm_parity_root_overrides() {
                 !out.status.success() && stderr.contains("conflicts with direct dependency"),
                 "expected real npm ci to raise EOVERRIDE for {overrides}: {stderr}"
             ),
+            (Expect::Unsupported(_), _) if npm_major >= 11 => assert!(
+                !out.status.success()
+                    && (stderr.contains("in sync") || stderr.contains("ENOTCACHED")),
+                "expected real npm {npm_major} ci to reject conflicting {overrides}: {stderr}"
+            ),
+            (Expect::Unsupported(_), _) => {}
             (Expect::Eligible, _) => unreachable!(),
         }
     }
