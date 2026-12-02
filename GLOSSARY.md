@@ -41,7 +41,7 @@ The record in the Package Store (`<store>/v2/git`) of which Store Entry holds wh
 _Avoid_: git cache, prepared cache, git index
 
 **Built Store Entry**:
-A Store Entry holding a dependency's package folder after its install scripts ran, named by a key of the package's integrity, its resolved dependency graph, the npm, Node, and platform it was built with, and npm's resolved config, so a later Fast-Path Install can skip those scripts.
+A Store Entry holding a dependency's package folder after its install scripts ran, named by a key of the package's integrity, its resolved dependency graph, the npm, Node, and platform it was built with, and npm's resolved config, so a later install, on the Fast-Path or on npm's normal path, can skip those scripts.
 _Avoid_: side-effects cache, build cache entry, prebuilt package
 
 **Store Lock**:

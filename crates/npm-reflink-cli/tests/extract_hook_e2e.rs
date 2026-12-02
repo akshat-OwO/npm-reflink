@@ -134,20 +134,70 @@ fn fixture_packages() -> Vec<FixturePkg> {
 }
 
 /// Serves packuments and tarballs for [`fixture_packages`], so npm resolves new packages itself.
+/// The manifest, tarball, and integrity the fixture registry serves for `pkg`.
+#[cfg(test)]
+fn fixture_tarball(pkg: &FixturePkg) -> (Value, Vec<u8>, npm_reflink_core::store::Integrity) {
+    let mut manifest = pkg.manifest.clone();
+    manifest["name"] = json!(pkg.name);
+    manifest["version"] = json!(pkg.version);
+    manifest["license"] = json!("MIT");
+    let package_json = serde_json::to_vec_pretty(&manifest).unwrap();
+    let mut files: Vec<(&str, &[u8], u32)> = vec![("package.json", &package_json, 0o644)];
+    files.extend(pkg.files.iter().copied());
+    let (tgz, integrity) = build_tgz(&files);
+    (manifest, tgz, integrity)
+}
+
+/// Whether the Store Entry `entry`, named by the hex digest `hex`, is a Built Store Entry: its
+/// `package.json` names a fixture registry package whose tarball has another digest.
+#[cfg(test)]
+fn is_built_entry(entry: &Path, hex: &str) -> bool {
+    let Some(pkg) = fs::read(entry.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    fixture_packages().iter().any(|fixture| {
+        pkg["name"] == fixture.name
+            && pkg["version"] == fixture.version
+            && fixture_tarball(fixture).2.hex() != hex
+    })
+}
+
+/// The Store Entries of `store` as `(hex name, path)`.
+#[cfg(test)]
+fn store_entries(store: &Path) -> Vec<(String, PathBuf)> {
+    let mut entries = Vec::new();
+    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
+            continue;
+        };
+        for shard in shards {
+            let shard = shard.unwrap();
+            let prefix = shard.file_name().to_string_lossy().into_owned();
+            if prefix.starts_with('.') {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).unwrap() {
+                let entry = entry.unwrap();
+                let rest = entry.file_name().to_string_lossy().into_owned();
+                if !rest.starts_with('.') {
+                    entries.push((format!("{prefix}{rest}"), entry.path()));
+                }
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 fn start_packument_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let mut routes = BTreeMap::new();
         let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
         for pkg in fixture_packages() {
-            let mut manifest = pkg.manifest.clone();
-            manifest["name"] = json!(pkg.name);
-            manifest["version"] = json!(pkg.version);
-            manifest["license"] = json!("MIT");
-            let package_json = serde_json::to_vec_pretty(&manifest).unwrap();
-            let mut files: Vec<(&str, &[u8], u32)> = vec![("package.json", &package_json, 0o644)];
-            files.extend(pkg.files.iter().copied());
-            let (tgz, integrity) = build_tgz(&files);
+            let (mut manifest, tgz, integrity) = fixture_tarball(&pkg);
 
             let basename = pkg.name.rsplit('/').next().unwrap();
             let tarball_path = format!("/{}/-/{basename}-{}.tgz", pkg.name, pkg.version);
@@ -286,27 +336,24 @@ impl Harness {
         out
     }
 
+    /// Store Entries other than Built Store Entries, each counted once.
     fn store_entry_count(&self) -> usize {
-        let mut seen = std::collections::BTreeSet::new();
-        for dir_rel in ["v2/entries", "v2/writable-entries"] {
-            let Ok(shards) = fs::read_dir(self.store.join(dir_rel)) else {
-                continue;
-            };
-            for shard in shards {
-                let shard = shard.unwrap();
-                let prefix = shard.file_name().to_string_lossy().into_owned();
-                if prefix.starts_with('.') {
-                    continue;
-                }
-                for entry in fs::read_dir(shard.path()).unwrap() {
-                    let rest = entry.unwrap().file_name().to_string_lossy().into_owned();
-                    if !rest.starts_with('.') {
-                        seen.insert(format!("{prefix}{rest}"));
-                    }
-                }
-            }
-        }
-        seen.len()
+        store_entries(&self.store)
+            .into_iter()
+            .filter(|(hex, path)| !is_built_entry(path, hex))
+            .map(|(hex, _)| hex)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// Built Store Entries, each counted once.
+    fn built_entry_count(&self) -> usize {
+        store_entries(&self.store)
+            .into_iter()
+            .filter(|(hex, path)| is_built_entry(path, hex))
+            .map(|(hex, _)| hex)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
 }
 
@@ -351,7 +398,7 @@ fn assert_project_matches(vanilla: &Path, actual: &Path) {
 }
 
 /// Asserts Store Entries keep their published modes and stay pristine: no lifecycle script
-/// output was ingested.
+/// output was ingested. Built Store Entries hold what scripts built, so only their modes count.
 #[cfg(test)]
 fn assert_store_pristine(store: &Path) {
     fn walk(dir: &Path) {
@@ -398,12 +445,15 @@ fn assert_store_pristine(store: &Path) {
             {
                 continue;
             }
-            for entry in fs::read_dir(shard_path).unwrap() {
+            let prefix = shard_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            for entry in fs::read_dir(&shard_path).unwrap() {
                 let path = entry.unwrap().path();
-                if path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                {
+                let rest = path.file_name().unwrap().to_string_lossy().into_owned();
+                if rest.starts_with('.') || is_built_entry(&path, &format!("{prefix}{rest}")) {
                     continue;
                 }
                 walk(&path);
@@ -441,11 +491,22 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
     assert_eq!(count(&log, "hook extract miss (not-cached)"), 7, "{log}");
     assert_eq!(count(&log, "hook ingest cacache"), 7, "{log}");
     assert_eq!(h.store_entry_count(), 7);
+    // The build cache works on npm's path too: it saves what `fresh-scripted`'s script built,
+    // when npm runs it. npm 12 doesn't: the project's `allowScripts` doesn't list it.
+    let builds = npm_major_version().is_some_and(|major| major < 12);
+    assert_eq!(
+        log.contains("hook build save saved node_modules/fresh-scripted\n"),
+        builds,
+        "{log}"
+    );
+    assert_eq!(h.built_entry_count(), usize::from(builds));
 
     // A second project with an empty npm cache is served entirely from the Package Store.
     let out = h.hooked(&second, INSTALL_ARGS);
     let log = stderr(&out);
     assert_eq!(count(&log, "hook extract hit (store"), 7, "{log}");
+    // Its npm cache is another directory, and npm's config is part of a build's key.
+    assert!(!log.contains("hook build hit"), "{log}");
     assert_eq!(count(&log, "hook extract miss"), 0, "{log}");
     assert!(
         log.contains("hook extract hook: hits=7 misses=0 bypassed=0"),
@@ -1705,6 +1766,177 @@ process.stdout.write(JSON.stringify({ values, same, refused }));
     for (name, refused) in report["refused"].as_object().unwrap() {
         assert_eq!(refused, true, "{name} was encoded");
     }
+}
+
+/// On npm's path the hook plans the build cache from Arborist's tree. It must pick the same
+/// candidates and compute the same dependency graph digest as `plan_build_candidates` does from
+/// the lockfile, so both paths share built Store Entries: the base graph here digests to the value
+/// `build_cache.rs`'s `subtree_digest_follows_the_resolved_graph` pins.
+#[test]
+fn hook_build_plan_matches_the_fast_path_digest() {
+    if !assert_npm_available() {
+        return;
+    }
+    const SCRIPT: &str = r#"
+const { planExtractHookBuild } = require(process.argv[1]);
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const ROOT = path.join(require('node:os').tmpdir(), 'npm-reflink-no-such-project');
+const sri = (n) => 'sha512-' + Buffer.alloc(64, n).toString('base64');
+// A tree of Arborist-like nodes from `{ location: spec }`.
+function tree(spec) {
+  const root = { isRoot: true, isProjectRoot: true, path: ROOT, location: '', children: new Map(), package: {} };
+  root.root = root;
+  const nodes = new Map([['', root]]);
+  for (const loc of Object.keys(spec).sort((a, b) => a.length - b.length)) {
+    const s = spec[loc];
+    const parent = nodes.get(loc.replace(/\/?node_modules\/(@[^/]+\/)?[^/]+$/, ''));
+    const name = loc.slice(loc.lastIndexOf('node_modules/') + 'node_modules/'.length);
+    const deps = (names) => Object.fromEntries((names || []).map((n) => [n, '*']));
+    const node = {
+      name, location: loc, path: path.join(ROOT, loc), parent, root, children: new Map(),
+      integrity: s.integrity, resolved: s.resolved, inBundle: Boolean(s.inBundle),
+      isLink: Boolean(s.isLink), inert: Boolean(s.inert), optional: false, dev: false,
+      peer: false, devOptional: false,
+      package: {
+        name, dependencies: deps(s.deps), peerDependencies: deps(s.peers),
+        scripts: s.scripts || {}, bundleDependencies: s.bundleDependencies, bin: s.bin,
+      },
+      get hasInstallScript() {
+        const sc = this.package.scripts;
+        return Boolean(sc.preinstall || sc.install || sc.postinstall);
+      },
+    };
+    parent.children.set(name, node);
+    nodes.set(loc, node);
+  }
+  return nodes;
+}
+const run = { install: 'node build.js' };
+const ctx = (gate = () => true) => ({
+  fs, path, crypto, config: () => ({ cli: {} }), scriptGate: () => gate, normalizeBin: null,
+  toolchain: () => ({ npmVersion: '0.0.0' }),
+});
+// `kept`: locations an earlier install left in place, so this `rebuild` doesn't build them.
+const plan = (nodes, { options = {}, trash = [], gate, kept = [] } = {}) => {
+  const arb = { options };
+  arb[Symbol.for('trashList')] = new Set(trash.map((loc) => path.join(ROOT, loc)));
+  const building = [...nodes.values()].filter((n) => !kept.includes(n.location));
+  return planExtractHookBuild(arb, building, ctx(gate)) || [];
+};
+const digest = (spec, loc = 'node_modules/p', opts) => {
+  const found = plan(tree(spec), opts).find((c) => c.location === loc);
+  return found ? found.key.subtree : null;
+};
+const base = {
+  'node_modules/p': { integrity: sri(1), deps: ['d'], peers: ['missing-peer'], scripts: run },
+  'node_modules/d': { integrity: sri(2), deps: ['e'] },
+  'node_modules/e': { integrity: sri(3) },
+};
+const [candidate] = plan(tree(base));
+const out = {
+  base: digest(base),
+  key: candidate && candidate.key,
+  events: candidate && candidate.events,
+  candidates: plan(tree(base)).map((c) => c.location),
+  nested: digest({
+    'node_modules/x': { integrity: sri(9) },
+    'node_modules/x/node_modules/p': base['node_modules/p'],
+    'node_modules/x/node_modules/d': base['node_modules/d'],
+    'node_modules/e': base['node_modules/e'],
+  }, 'node_modules/x/node_modules/p'),
+  inertPeer: digest({ ...base, 'node_modules/missing-peer': { integrity: sri(5), inert: true } }),
+  installedPeer: digest({ ...base, 'node_modules/missing-peer': { integrity: sri(5) } }),
+  depRuns: digest({ ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } }),
+  depDenied: digest(
+    { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
+    'node_modules/p',
+    { gate: (node) => node.location !== 'node_modules/d' },
+  ),
+  keptPlainDep: digest(base, 'node_modules/p', { kept: ['node_modules/d', 'node_modules/e'] }),
+  keptBuiltDep: digest(
+    { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
+    'node_modules/p',
+    { kept: ['node_modules/d'] },
+  ),
+  keptDeniedDep: digest(
+    { ...base, 'node_modules/d': { ...base['node_modules/d'], scripts: run } },
+    'node_modules/p',
+    { kept: ['node_modules/d'], gate: (node) => node.location !== 'node_modules/d' },
+  ),
+  linkDep: digest({ ...base, 'node_modules/d': { isLink: true } }),
+  gitDep: digest({ ...base, 'node_modules/d': { ...base['node_modules/d'], resolved: 'git+ssh://git@example.com/o/r.git#0123456789012345678901234567890123456789' } }),
+  noIntegrity: digest({ ...base, 'node_modules/e': {} }),
+  trashed: digest(base, 'node_modules/p', { trash: ['node_modules/p'] }),
+  denied: digest(base, 'node_modules/p', { gate: () => false }),
+  ignoreScripts: digest(base, 'node_modules/p', { options: { ignoreScripts: true } }),
+  missingBin: digest({ ...base, 'node_modules/p': { ...base['node_modules/p'], bin: { p: 'cli.js' } } }),
+  noScripts: plan(tree({ 'node_modules/e': { integrity: sri(3) } })).length,
+  bundled: plan(tree({
+    'node_modules/p': { integrity: sri(1), deps: ['b'], scripts: run },
+    'node_modules/b': { integrity: sri(7), deps: ['c'], bundleDependencies: ['c'], scripts: run },
+    'node_modules/b/node_modules/c': { inBundle: true, scripts: run },
+  })).map((c) => c.location),
+};
+process.stdout.write(JSON.stringify(out));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = std::process::Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NPM_REFLINK_DEBUG")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let base = "bd45670e45bf859d877a1899c1bc509098daaeaf2d1382adddc0ce81bf834004";
+    assert_eq!(r["base"], base, "{r}");
+    assert_eq!(r["candidates"], json!(["node_modules/p"]));
+    assert_eq!(r["events"], json!(["install"]));
+    let sri1 = format!("sha512-{}", "AQEB".repeat(21) + "AQ==");
+    assert_eq!(r["key"]["integrity"], sri1.as_str());
+    assert_eq!(r["key"]["lockfileIntegrity"], sri1.as_str());
+    assert_eq!(r["key"]["npmVersion"], "0.0.0");
+    assert_eq!(r["key"]["config"], json!({ "cli": {} }));
+    // The same graph placed elsewhere, or with a package npm doesn't install, digests the same.
+    assert_eq!(r["nested"], base);
+    assert_eq!(r["inertPeer"], base);
+    assert_eq!(r["depDenied"], base, "a dependency whose scripts npm skips");
+    assert_eq!(
+        r["keptPlainDep"], base,
+        "a kept dependency without install scripts"
+    );
+    // A changed graph digests differently.
+    for name in ["installedPeer", "depRuns"] {
+        assert!(r[name].is_string() && r[name] != base, "{name}: {r}");
+    }
+    // No candidate.
+    // A kept dependency with install scripts: an earlier install may or may not have run them,
+    // whatever the Script Policy says now.
+    for name in [
+        "keptBuiltDep",
+        "keptDeniedDep",
+        "linkDep",
+        "gitDep",
+        "noIntegrity",
+        "trashed",
+        "denied",
+        "ignoreScripts",
+        "missingBin",
+    ] {
+        assert!(r[name].is_null(), "{name}: {r}");
+    }
+    assert_eq!(r["noScripts"], 0);
+    assert_eq!(
+        r["bundled"],
+        json!(["node_modules/p"]),
+        "a bundler and its bundled children are never candidates"
+    );
 }
 
 /// A preload that changes npm's loaded user config after the fact: `FAKE_CONFIG_VALUE=map` puts
