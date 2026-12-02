@@ -369,39 +369,10 @@ fresh_copy() {
   cp -R "${FIXTURES_DIR}/${fixture}" "$dest"
 }
 
-run_fixture() {
-  local fixture="$1"
-  local ev="${EVIDENCE_DIR}/${fixture}"
-  local base="${PROJECTS}/${fixture}"
-  mkdir -p "$ev"
-  log "Fixture ${fixture}"
-
-  # Vanilla reference. Fills the shared isolated npm cache for the hooked runs.
-  fresh_copy "$fixture" "${base}/vanilla"
-  run_npm vanilla "${base}/vanilla" "${ev}/vanilla-ci" ci --no-audit --no-fund || { record "$fixture" ci vanilla failed; return; }
-  record "$fixture" ci vanilla -
-  snapshot "${base}/vanilla" "${ev}/vanilla-ci"
-
-  # Hooked `npm ci` with an empty Package Store (Cacache Bridge ingestion).
-  fresh_copy "$fixture" "${base}/hook-cold"
-  if run_npm hook "${base}/hook-cold" "${ev}/hook-ci-cold-store" ci --no-audit --no-fund; then
-    snapshot "${base}/hook-cold" "${ev}/hook-ci-cold-store"
-    compare "$fixture" ci-cold-store "${ev}/vanilla-ci" "${ev}/hook-ci-cold-store"
-    record "$fixture" ci-cold-store hook "$LAST_PARITY"
-  else
-    record "$fixture" ci-cold-store hook failed
-  fi
-
-  # Hooked `npm ci` on a fresh copy with the store already filled.
-  fresh_copy "$fixture" "${base}/hook-warm"
-  if run_npm hook "${base}/hook-warm" "${ev}/hook-ci-warm-store" ci --no-audit --no-fund; then
-    snapshot "${base}/hook-warm" "${ev}/hook-ci-warm-store"
-    compare "$fixture" ci-warm-store "${ev}/vanilla-ci" "${ev}/hook-ci-warm-store"
-    record "$fixture" ci-warm-store hook "$LAST_PARITY"
-  else
-    record "$fixture" ci-warm-store hook failed
-    return
-  fi
+# Cache-miss steps. They run last because evicting a Store Entry would detach it from the
+# hook-warm tree that install-noop and add reuse.
+run_cache_miss_steps() {
+  local fixture="$1" base="$2" ev="$3"
 
   # Hooked `npm ci` with one package in neither the Package Store nor the npm cache.
   local evicted
@@ -439,6 +410,41 @@ run_fixture() {
     mv "${ISO_CACHE}.warm" "$ISO_CACHE"
     mv "${ISO_STORE}.warm" "$ISO_STORE"
   fi
+}
+
+run_fixture() {
+  local fixture="$1"
+  local ev="${EVIDENCE_DIR}/${fixture}"
+  local base="${PROJECTS}/${fixture}"
+  mkdir -p "$ev"
+  log "Fixture ${fixture}"
+
+  # Vanilla reference. Fills the shared isolated npm cache for the hooked runs.
+  fresh_copy "$fixture" "${base}/vanilla"
+  run_npm vanilla "${base}/vanilla" "${ev}/vanilla-ci" ci --no-audit --no-fund || { record "$fixture" ci vanilla failed; return; }
+  record "$fixture" ci vanilla -
+  snapshot "${base}/vanilla" "${ev}/vanilla-ci"
+
+  # Hooked `npm ci` with an empty Package Store (Cacache Bridge ingestion).
+  fresh_copy "$fixture" "${base}/hook-cold"
+  if run_npm hook "${base}/hook-cold" "${ev}/hook-ci-cold-store" ci --no-audit --no-fund; then
+    snapshot "${base}/hook-cold" "${ev}/hook-ci-cold-store"
+    compare "$fixture" ci-cold-store "${ev}/vanilla-ci" "${ev}/hook-ci-cold-store"
+    record "$fixture" ci-cold-store hook "$LAST_PARITY"
+  else
+    record "$fixture" ci-cold-store hook failed
+  fi
+
+  # Hooked `npm ci` on a fresh copy with the store already filled.
+  fresh_copy "$fixture" "${base}/hook-warm"
+  if run_npm hook "${base}/hook-warm" "${ev}/hook-ci-warm-store" ci --no-audit --no-fund; then
+    snapshot "${base}/hook-warm" "${ev}/hook-ci-warm-store"
+    compare "$fixture" ci-warm-store "${ev}/vanilla-ci" "${ev}/hook-ci-warm-store"
+    record "$fixture" ci-warm-store hook "$LAST_PARITY"
+  else
+    record "$fixture" ci-warm-store hook failed
+    return
+  fi
 
   # `npm install` on already-installed trees.
   run_npm vanilla "${base}/vanilla" "${ev}/vanilla-install-noop" install --no-audit --no-fund || { record "$fixture" install-noop vanilla failed; return; }
@@ -474,6 +480,7 @@ run_fixture() {
       record "$fixture" add-fresh hook failed
     fi
   fi
+  run_cache_miss_steps "$fixture" "$base" "$ev"
 }
 
 LAST_PARITY="-"

@@ -19,24 +19,23 @@ if (!lockPath || !storeDir || !cacheDir) {
   process.exit(2);
 }
 
-// Store Entries can be read-only, so give the owner write permission before removing one.
+// Store Entries can be read-only. Unlinking needs write permission on the directories only; file
+// modes stay untouched because a project tree can hardlink the same inodes.
 function removeTree(target) {
   if (!fs.existsSync(target)) {
     return;
   }
-  const makeWritable = (p) => {
+  const makeDirsWritable = (p) => {
     const st = fs.lstatSync(p);
-    if (st.isSymbolicLink()) {
+    if (!st.isDirectory()) {
       return;
     }
-    fs.chmodSync(p, (st.mode & 0o7777) | 0o200);
-    if (st.isDirectory()) {
-      for (const name of fs.readdirSync(p)) {
-        makeWritable(path.join(p, name));
-      }
+    fs.chmodSync(p, (st.mode & 0o7777) | 0o700);
+    for (const name of fs.readdirSync(p)) {
+      makeDirsWritable(path.join(p, name));
     }
   };
-  makeWritable(target);
+  makeDirsWritable(target);
   fs.rmSync(target, { recursive: true, force: true });
 }
 
