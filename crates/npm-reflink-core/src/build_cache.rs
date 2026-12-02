@@ -1153,6 +1153,7 @@ mod tests {
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
+            prefetch: BTreeMap::new(),
         }
     }
 

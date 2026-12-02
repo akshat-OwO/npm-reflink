@@ -17,6 +17,7 @@ readonly SCRIPT_DIR REPO_ROOT
 readonly FIXTURES_DIR="${SCRIPT_DIR}/fixtures"
 readonly MANIFEST="${SCRIPT_DIR}/tree-manifest.cjs"
 readonly COMPARE="${SCRIPT_DIR}/compare-trees.cjs"
+readonly EVICT="${SCRIPT_DIR}/evict-package.cjs"
 readonly ALL_FIXTURES="hoisted workspaces scripts nested linked missing-integrity"
 # Package added by the `add` steps to exercise the Extract Hook (`npm install <pkg>`).
 readonly ADD_SPEC="is-odd@3.0.1"
@@ -47,6 +48,11 @@ npm and Materialization both apply; CI runs every cell under umask 022 and 0002.
 Steps per fixture (each hooked step is compared with the matching vanilla tree):
   ci-cold-store   npm ci with a warm npm cache and an empty Package Store.
   ci-warm-store   npm ci on a fresh copy with the Package Store already filled.
+  ci-partial      npm ci on a fresh copy after one package was removed from both the Package
+                  Store and the npm cache (partial Fast-Path: the hook fetches only that one).
+  ci-cold         npm ci on a fresh copy with an empty npm cache and Package Store (the hook
+                  fetches every package). Skipped for missing-integrity, whose entries need
+                  a SHA-512 from a local source.
   install-noop    npm install on the installed trees (no changes expected).
   add             npm install ${ADD_SPEC} (hoisted only; Extract Hook).
   add-fresh       npm install ${ADD_SPEC} on a fresh copy (hoisted only).
@@ -238,9 +244,10 @@ run_npm() {
 # that fall back must be served by the Extract Hook. A hook that never reached the binary (for
 # example a spawn error) prints no `fast-path status` line and fails.
 check_path() {
-  local fixture="$1" step="$2" file="$3" status reason hits
+  local fixture="$1" step="$2" file="$3" status last reason hits
   local want_status want_reason="" want_hits=0
   status="$(sed -n 's/.*fast-path status=\([a-z_]*\).*/\1/p' "$file" | head -n 1)"
+  last="$(sed -n 's/.*fast-path status=\([a-z_]*\).*/\1/p' "$file" | tail -n 1)"
   reason="$(sed -n 's/.*fast-path status=fallback reason="\([^"]*\)".*/\1/p' "$file" | head -n 1)"
   hits="$(sed -n 's/.*extract hook: hits=\([0-9]*\).*/\1/p' "$file" | tail -n 1)"
   case "$step" in
@@ -261,11 +268,19 @@ check_path() {
       else
         want_status="done"
       fi
-      if [ "$want_status" = fallback ] && [ "$step" != install-noop ]; then
+      # With an empty Package Store, a fallback has nothing to serve.
+      if [ "$want_status" = fallback ] && [ "$step" != install-noop ] && [ "$step" != ci-cold ]; then
         want_hits=1
       fi
       ;;
   esac
+  # A partial or empty cache takes the partial Fast-Path: `prefetch`, then `done`.
+  if [ "$want_status" = "done" ] && { [ "$step" = ci-partial ] || [ "$step" = ci-cold ]; }; then
+    if [ "$status" != prefetch ] || [ "$last" != "done" ]; then
+      printf 'expected fast-path=prefetch then done, got %s then %s' "${status:-none}" "${last:-none}"
+    fi
+    return
+  fi
   if [ "$status" != "$want_status" ]; then
     printf 'expected fast-path=%s, got %s' "$want_status" "${status:-none}"
     return
@@ -354,6 +369,49 @@ fresh_copy() {
   cp -R "${FIXTURES_DIR}/${fixture}" "$dest"
 }
 
+# Cache-miss steps. They run last because evicting a Store Entry would detach it from the
+# hook-warm tree that install-noop and add reuse.
+run_cache_miss_steps() {
+  local fixture="$1" base="$2" ev="$3"
+
+  # Hooked `npm ci` with one package in neither the Package Store nor the npm cache.
+  local evicted
+  if evicted="$(node "$EVICT" "${FIXTURES_DIR}/${fixture}/package-lock.json" "$ISO_STORE" "$ISO_CACHE")"; then
+    log "${fixture}/ci-partial: removed ${evicted} from the Package Store and the npm cache"
+    fresh_copy "$fixture" "${base}/hook-partial"
+    if run_npm hook "${base}/hook-partial" "${ev}/hook-ci-partial" ci --no-audit --no-fund; then
+      snapshot "${base}/hook-partial" "${ev}/hook-ci-partial"
+      compare "$fixture" ci-partial "${ev}/vanilla-ci" "${ev}/hook-ci-partial"
+      record "$fixture" ci-partial hook "$LAST_PARITY"
+    else
+      record "$fixture" ci-partial hook failed
+    fi
+  else
+    log "FAIL: ${fixture}/ci-partial: no package to remove"
+    FAILURES=$((FAILURES + 1))
+    record "$fixture" ci-partial hook failed
+  fi
+
+  # Hooked `npm ci` with an empty npm cache and Package Store. The warm ones are put back after.
+  if [ "$fixture" != missing-integrity ]; then
+    mv "$ISO_CACHE" "${ISO_CACHE}.warm"
+    mv "$ISO_STORE" "${ISO_STORE}.warm"
+    mkdir -p "$ISO_CACHE" "$ISO_STORE"
+    fresh_copy "$fixture" "${base}/hook-cold-cache"
+    if run_npm hook "${base}/hook-cold-cache" "${ev}/hook-ci-cold" ci --no-audit --no-fund; then
+      snapshot "${base}/hook-cold-cache" "${ev}/hook-ci-cold"
+      compare "$fixture" ci-cold "${ev}/vanilla-ci" "${ev}/hook-ci-cold"
+      record "$fixture" ci-cold hook "$LAST_PARITY"
+    else
+      record "$fixture" ci-cold hook failed
+    fi
+    chmod -R u+w "$ISO_CACHE" "$ISO_STORE"
+    rm -rf "$ISO_CACHE" "$ISO_STORE"
+    mv "${ISO_CACHE}.warm" "$ISO_CACHE"
+    mv "${ISO_STORE}.warm" "$ISO_STORE"
+  fi
+}
+
 run_fixture() {
   local fixture="$1"
   local ev="${EVIDENCE_DIR}/${fixture}"
@@ -422,6 +480,7 @@ run_fixture() {
       record "$fixture" add-fresh hook failed
     fi
   fi
+  run_cache_miss_steps "$fixture" "$base" "$ev"
 }
 
 LAST_PARITY="-"

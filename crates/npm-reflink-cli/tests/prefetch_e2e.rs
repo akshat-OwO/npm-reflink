@@ -1,0 +1,703 @@
+//! Partial Fast-Path Install: when some registry packages are in neither the Package Store nor
+//! `_cacache`, the hook fetches only those through npm's pacote, the worker ingests each one, and
+//! the Fast-Path finishes the install. Every scenario runs real npm against a local registry and
+//! compares the result with plain `npm ci`.
+
+#[cfg(test)]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{Arc, Mutex},
+};
+
+use common::*;
+use npm_reflink_core::store::Integrity;
+use tempfile::TempDir;
+
+/// A registry package of a fixture.
+#[cfg(test)]
+struct Pkg {
+    name: String,
+    tgz: Vec<u8>,
+    integrity: Integrity,
+    dependencies: BTreeMap<String, String>,
+    optional: bool,
+    install_script: bool,
+    bin: Option<(String, String)>,
+}
+
+#[cfg(test)]
+impl Pkg {
+    fn new(name: &str, files: &[(&str, &[u8], u32)]) -> Self {
+        let (tgz, integrity) = build_tgz(files);
+        Self {
+            name: name.to_owned(),
+            tgz,
+            integrity,
+            dependencies: BTreeMap::new(),
+            optional: false,
+            install_script: false,
+            bin: None,
+        }
+    }
+
+    fn plain(name: &str) -> Self {
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0","license":"MIT"}}"#);
+        let index = format!("module.exports = '{name}';\n");
+        Self::new(
+            name,
+            &[
+                ("package.json", manifest.as_bytes(), 0o644),
+                ("index.js", index.as_bytes(), 0o644),
+            ],
+        )
+    }
+
+    fn tarball_path(&self) -> String {
+        let base = self.name.rsplit('/').next().unwrap_or(&self.name);
+        format!("/{}/-/{base}-1.0.0.tgz", self.name)
+    }
+}
+
+/// `alpha-pkg` (depends on `beta-pkg`), `beta-pkg`, and `@demo/tool` with a bin.
+#[cfg(test)]
+fn basic_packages() -> Vec<Pkg> {
+    let mut alpha = Pkg::new(
+        "alpha-pkg",
+        &[
+            (
+                "package.json",
+                br#"{"name":"alpha-pkg","version":"1.0.0","license":"MIT","dependencies":{"beta-pkg":"^1.0.0"}}"#,
+                0o644,
+            ),
+            ("index.js", b"module.exports = 'alpha';\n", 0o644),
+        ],
+    );
+    alpha
+        .dependencies
+        .insert("beta-pkg".to_owned(), "^1.0.0".to_owned());
+    let mut tool = Pkg::new(
+        "@demo/tool",
+        &[
+            (
+                "package.json",
+                br#"{"name":"@demo/tool","version":"1.0.0","license":"MIT","bin":{"demo-tool":"bin/cli.js"}}"#,
+                0o644,
+            ),
+            (
+                "bin/cli.js",
+                b"#!/usr/bin/env node\nconsole.log('demo-tool');\n",
+                0o755,
+            ),
+        ],
+    );
+    tool.bin = Some(("demo-tool".to_owned(), "bin/cli.js".to_owned()));
+    vec![alpha, Pkg::plain("beta-pkg"), tool]
+}
+
+/// What the local registry serves for a tarball path.
+#[cfg(test)]
+#[derive(Clone)]
+enum Serve {
+    Tarball,
+    NotFound,
+    Corrupt,
+}
+
+#[cfg(test)]
+struct Fixture {
+    scratch: TempDir,
+    packages: Vec<Pkg>,
+    /// The root `package.json`'s `allowScripts`, which npm 11 and 12 read (npm 10 runs every
+    /// script).
+    allow_scripts: Option<serde_json::Value>,
+    registry: LocalTarballRegistry,
+    requests: Arc<Mutex<Vec<String>>>,
+    hook: PathBuf,
+}
+
+#[cfg(test)]
+impl Fixture {
+    fn new(packages: Vec<Pkg>, overrides: &[(&str, Serve)]) -> Self {
+        let scratch = TempDir::new().unwrap();
+        let hook = write_isolated_hook(&scratch.path().join("home"));
+        let mut routes: BTreeMap<String, (Serve, Vec<u8>)> = packages
+            .iter()
+            .map(|p| (p.tarball_path(), (Serve::Tarball, p.tgz.clone())))
+            .collect();
+        for (name, serve) in overrides {
+            let pkg = packages.iter().find(|p| p.name == *name).unwrap();
+            routes.get_mut(&pkg.tarball_path()).unwrap().0 = serve.clone();
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let registry = LocalTarballRegistry::serve(move |_| {
+            move |path: &str, _head: &str| {
+                seen.lock().unwrap().push(path.to_owned());
+                match routes.get(path)? {
+                    (Serve::Tarball, body) => Some(body.clone()),
+                    (Serve::NotFound, _) => None,
+                    (Serve::Corrupt, body) => {
+                        let mut corrupt = body.clone();
+                        corrupt.reverse();
+                        Some(corrupt)
+                    }
+                }
+                .map(|body| RegistryReply {
+                    headers: Vec::new(),
+                    body,
+                })
+            }
+        });
+        Self {
+            scratch,
+            packages,
+            allow_scripts: None,
+            registry,
+            requests,
+            hook,
+        }
+    }
+
+    fn pkg(&self, name: &str) -> &Pkg {
+        self.packages.iter().find(|p| p.name == name).unwrap()
+    }
+
+    /// A project depending on every top-level package (those no other package depends on).
+    fn project(&self, label: &str) -> PathBuf {
+        let dir = self.scratch.path().join("projects").join(label);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n", self.registry.url("")),
+        )
+        .unwrap();
+        let nested: Vec<&str> = self
+            .packages
+            .iter()
+            .flat_map(|p| p.dependencies.keys().map(String::as_str))
+            .collect();
+        let mut deps = serde_json::Map::new();
+        let mut optional_deps = serde_json::Map::new();
+        for p in self
+            .packages
+            .iter()
+            .filter(|p| !nested.contains(&p.name.as_str()))
+        {
+            let target = if p.optional {
+                &mut optional_deps
+            } else {
+                &mut deps
+            };
+            target.insert(p.name.clone(), "^1.0.0".into());
+        }
+        let mut root = serde_json::json!({ "name": "prefetch-fixture", "version": "1.0.0" });
+        let mut lock_root = root.clone();
+        if let Some(allow) = &self.allow_scripts {
+            root["allowScripts"] = allow.clone();
+        }
+        for (key, map) in [
+            ("dependencies", &deps),
+            ("optionalDependencies", &optional_deps),
+        ] {
+            if !map.is_empty() {
+                root[key] = map.clone().into();
+                lock_root[key] = map.clone().into();
+            }
+        }
+        let mut packages = serde_json::Map::new();
+        packages.insert(String::new(), lock_root);
+        for p in &self.packages {
+            let mut entry = serde_json::json!({
+                "version": "1.0.0",
+                "resolved": self.registry.url(&p.tarball_path()),
+                "integrity": p.integrity.to_sri(),
+                "license": "MIT",
+            });
+            if !p.dependencies.is_empty() {
+                entry["dependencies"] = serde_json::to_value(&p.dependencies).unwrap();
+            }
+            if p.optional {
+                entry["optional"] = true.into();
+            }
+            if p.install_script {
+                entry["hasInstallScript"] = true.into();
+            }
+            if let Some((name, target)) = &p.bin {
+                entry["bin"] = serde_json::json!({ name: target });
+            }
+            packages.insert(format!("node_modules/{}", p.name), entry);
+        }
+        let lock = serde_json::json!({
+            "name": "prefetch-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages,
+        });
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&root).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn dir(&self, label: &str) -> PathBuf {
+        let dir = self.scratch.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Puts the named packages' tarballs into `cache`'s `_cacache`.
+    fn seed_cache(&self, cache: &Path, names: &[&str]) {
+        for name in names {
+            let p = self.pkg(name);
+            write_cacache_blob(cache, &p.integrity, &p.tgz);
+        }
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+
+    fn npm(&self, project: &Path, cache: &Path, args: &[&str]) -> Command {
+        let mut cmd = isolated_npm_cmd(project, self.scratch.path(), cache);
+        cmd.args(args);
+        cmd
+    }
+
+    fn hooked(
+        &self,
+        project: &Path,
+        cache: &Path,
+        store: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Command {
+        let mut cmd = hooked_npm_cmd(project, self.scratch.path(), cache, store, &self.hook, true);
+        cmd.env_remove("NPM_REFLINK_PREFETCH").args(args);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd
+    }
+}
+
+#[cfg(test)]
+fn run(cmd: &mut Command, umask: Option<&str>) -> Output {
+    match umask {
+        Some(umask) => under_umask(cmd, umask).output().unwrap(),
+        None => cmd.output().unwrap(),
+    }
+}
+
+#[cfg(test)]
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[cfg(test)]
+fn assert_ok(out: &Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what} failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(out)
+    );
+}
+
+/// The Store Entries in `store`, read-only and writable.
+#[cfg(test)]
+fn store_entry_count(store: &Path) -> usize {
+    ["v2/entries", "v2/writable-entries"]
+        .iter()
+        .filter_map(|dir| fs::read_dir(store.join(dir)).ok())
+        .flatten()
+        .map(|shard| shard.unwrap().path())
+        .filter(|shard| {
+            !shard
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with('.')
+        })
+        .flat_map(|shard| fs::read_dir(shard).unwrap())
+        .filter(|entry| {
+            !entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        })
+        .count()
+}
+
+#[cfg(test)]
+fn tarball_requests(requests: &[String]) -> Vec<String> {
+    let mut tarballs: Vec<String> = requests
+        .iter()
+        .filter(|path| path.ends_with(".tgz"))
+        .cloned()
+        .collect();
+    tarballs.sort();
+    tarballs
+}
+
+const CI: &[&str] = &["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+
+/// A partial cache fetches only the missing package, finishes on the Fast-Path, and gives the
+/// tree plain `npm ci` gives, under umask `022` and `0002`. A later install in a fresh project is
+/// a plain Fast-Path Install with no request.
+#[test]
+fn partial_cache_prefetches_only_missing_packages() {
+    if !assert_npm_available() {
+        return;
+    }
+    for umask in ["022", "0002"] {
+        let f = Fixture::new(basic_packages(), &[]);
+        let vanilla = f.project("vanilla");
+        let vanilla_cache = f.dir("vanilla-cache");
+        assert_ok(
+            &run(&mut f.npm(&vanilla, &vanilla_cache, CI), Some(umask)),
+            "vanilla npm ci",
+        );
+        let vanilla_tree = snapshot_tree(&vanilla.join("node_modules"));
+        f.take_requests();
+
+        let cache = f.dir("cache");
+        let store = f.dir("store");
+        f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+        let project = f.project("hooked");
+        let out = run(
+            &mut f.hooked(&project, &cache, &store, CI, &[]),
+            Some(umask),
+        );
+        assert_ok(&out, "hooked npm ci");
+        let log = stderr(&out);
+        assert!(log.contains("fast-path status=prefetch"), "{log}");
+        assert!(log.contains("hook prefetch: 1 packages in "), "{log}");
+        assert!(log.contains("fast-path status=done"), "{log}");
+        assert!(!log.contains("hook fallback"), "{log}");
+        assert!(
+            !log.contains("extract hook:"),
+            "npm's install never ran: {log}"
+        );
+        assert_eq!(
+            tarball_requests(&f.take_requests()),
+            vec![f.pkg("beta-pkg").tarball_path()],
+            "only the missing package is fetched, once"
+        );
+        assert_trees_match_npm(
+            &vanilla_tree,
+            &snapshot_tree(&project.join("node_modules")),
+            true,
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("package-lock.json")).unwrap(),
+            fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
+        );
+
+        let again = f.project("again");
+        let out = run(&mut f.hooked(&again, &cache, &store, CI, &[]), Some(umask));
+        assert_ok(&out, "second hooked npm ci");
+        let log = stderr(&out);
+        assert!(log.contains("fast-path status=done"), "{log}");
+        assert!(!log.contains("status=prefetch"), "{log}");
+        assert!(tarball_requests(&f.take_requests()).is_empty());
+    }
+}
+
+/// With empty caches every package is prefetched, once each, and the tree matches `npm ci`.
+#[test]
+fn cold_install_prefetches_every_package() {
+    if !assert_npm_available() {
+        return;
+    }
+    let mut packages = basic_packages();
+    packages.extend((0..24).map(|i| Pkg::plain(&format!("leaf-{i:02}"))));
+    let f = Fixture::new(packages, &[]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    let expected_requests = tarball_requests(&f.take_requests());
+    assert_eq!(expected_requests.len(), f.packages.len());
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(
+        log.contains(&format!("hook prefetch: {} packages in ", f.packages.len())),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_store_entries_published(&store);
+    assert_eq!(store_entry_count(&store), f.packages.len());
+}
+
+/// A fetch that fails (a 404, or a tarball whose integrity doesn't match) sends the install to
+/// npm before `node_modules` changes, and npm fails the way it fails without the hook. The
+/// prefetch doesn't apply npm's `fetch-retries`: it makes one request, and pacote's own second
+/// try after an integrity error.
+#[test]
+fn failed_prefetch_falls_back_to_npm_with_its_error() {
+    if !assert_npm_available() {
+        return;
+    }
+    // Short retry back-off for both npm runs, so npm's own retries don't take minutes.
+    let fast_retries: &[(&str, &str)] = &[
+        ("npm_config_fetch_retry_mintimeout", "10"),
+        ("npm_config_fetch_retry_maxtimeout", "100"),
+    ];
+    for (serve, code, prefetch_requests) in [
+        (Serve::NotFound, "E404", Some(1)),
+        (Serve::Corrupt, "EINTEGRITY", None),
+    ] {
+        let f = Fixture::new(basic_packages(), &[("beta-pkg", serve)]);
+        let vanilla = f.project("vanilla");
+        let vanilla_cache = f.dir("vanilla-cache");
+        f.seed_cache(&vanilla_cache, &["alpha-pkg", "@demo/tool"]);
+        let v = run(
+            f.npm(&vanilla, &vanilla_cache, CI)
+                .envs(fast_retries.iter().copied()),
+            None,
+        );
+        assert!(
+            !v.status.success(),
+            "vanilla npm ci should fail with {code}"
+        );
+        assert!(stderr(&v).contains(code), "{}", stderr(&v));
+        let vanilla_requests = tarball_requests(&f.take_requests());
+
+        let project = f.project("hooked");
+        let cache = f.dir("cache");
+        let store = f.dir("store");
+        f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+        let h = run(
+            &mut f.hooked(&project, &cache, &store, CI, fast_retries),
+            None,
+        );
+        let log = stderr(&h);
+        assert_eq!(h.status.code(), v.status.code(), "{log}");
+        assert!(log.contains("fast-path status=prefetch"), "{log}");
+        assert!(
+            log.contains(&format!("hook fallback: prefetch failed ({code})")),
+            "{log}"
+        );
+        assert!(log.contains(code), "{log}");
+        // Only the missing package is requested. After a 404 the prefetch adds exactly one
+        // request. After an integrity error npm's own number of tries varies between runs, so
+        // that case only checks the prefetch ran.
+        let hooked_requests = tarball_requests(&f.take_requests());
+        let beta = f.pkg("beta-pkg").tarball_path();
+        assert!(
+            hooked_requests.iter().all(|path| *path == beta),
+            "{hooked_requests:?}"
+        );
+        assert!(
+            vanilla_requests.iter().all(|path| *path == beta),
+            "{vanilla_requests:?}"
+        );
+        match prefetch_requests {
+            Some(n) => assert_eq!(
+                hooked_requests.len(),
+                vanilla_requests.len() + n,
+                "{code}: requests with the hook vs without"
+            ),
+            None => assert!(hooked_requests.len() > 1, "{hooked_requests:?}"),
+        }
+        assert_eq!(
+            project.join("node_modules").exists(),
+            vanilla.join("node_modules").exists()
+        );
+    }
+}
+
+/// `NPM_REFLINK_PREFETCH=0` keeps a cache miss a fallback to npm with the Extract Hook.
+#[test]
+fn prefetch_opt_out_falls_back_on_cache_miss() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let out = run(
+        &mut f.hooked(
+            &project,
+            &cache,
+            &store,
+            CI,
+            &[("NPM_REFLINK_PREFETCH", "0")],
+        ),
+        None,
+    );
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("reason=\"cache-miss\""), "{log}");
+    assert!(!log.contains("status=prefetch"), "{log}");
+    assert!(log.contains("extract hook: hits=2 misses=1"), "{log}");
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+}
+
+/// A Fast-Path answer larger than the hook's output buffer, such as a prefetch list for a huge
+/// lockfile, sends the install to npm with the Extract Hook, as any other Fast-Path error does.
+#[cfg(unix)]
+#[test]
+fn oversized_fast_path_answer_falls_back_with_the_extract_hook() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+
+    // Past the hook's 64 MiB limit on the `fast-path --prefetch` answer; every other call runs
+    // the real binary.
+    let wrapper = f.scratch.path().join("npm-reflink-oversized");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = fast-path ]; then for a in \"$@\"; do if [ \"$a\" = --prefetch ]; then \
+             head -c 70000000 /dev/zero | tr '\\0' ' '; exit 0; fi; done; fi\nexec '{}' \"$@\"\n",
+            bin_path().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let wrapper = wrapper.to_string_lossy().into_owned();
+    let out = run(
+        &mut f.hooked(
+            &project,
+            &cache,
+            &store,
+            CI,
+            &[("NPM_REFLINK_BIN", wrapper.as_str())],
+        ),
+        None,
+    );
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("ENOBUFS"), "{log}");
+    assert!(!log.contains("spawn error"), "{log}");
+    assert!(log.contains("extract hook: hits=2 misses=1"), "{log}");
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+}
+
+/// Prefetched packages run their install scripts as on a full Fast-Path Install, and an optional
+/// dependency whose script fails is removed, as npm does.
+#[test]
+fn prefetched_packages_run_scripts_and_roll_back_failed_optionals() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let mut built = Pkg::new(
+        "built-pkg",
+        &[
+            (
+                "package.json",
+                br#"{"name":"built-pkg","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('built.txt','ok')\""}}"#,
+                0o644,
+            ),
+            ("index.js", b"module.exports = 'built';\n", 0o644),
+        ],
+    );
+    built.install_script = true;
+    let mut broken = Pkg::new(
+        "opt-broken",
+        &[
+            (
+                "package.json",
+                br#"{"name":"opt-broken","version":"1.0.0","license":"MIT","scripts":{"install":"node -e \"process.exit(1)\""}}"#,
+                0o644,
+            ),
+            ("index.js", b"module.exports = 'broken';\n", 0o644),
+        ],
+    );
+    broken.install_script = true;
+    broken.optional = true;
+    let mut packages = basic_packages();
+    packages.extend([built, broken]);
+    let mut f = Fixture::new(packages, &[]);
+    f.allow_scripts = Some(serde_json::json!({ "built-pkg": true, "opt-broken": true }));
+    let args: &[&str] = &["ci", "--no-audit", "--no-fund"];
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, args), None),
+        "vanilla npm ci",
+    );
+    let vanilla_tree = snapshot_tree(&vanilla.join("node_modules"));
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let out = run(&mut f.hooked(&project, &cache, &store, args, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("hook prefetch: 3 packages in "), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_trees_match_npm(
+        &vanilla_tree,
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/built-pkg/built.txt")).unwrap(),
+        "ok"
+    );
+    assert!(!project.join("node_modules/opt-broken").exists());
+}

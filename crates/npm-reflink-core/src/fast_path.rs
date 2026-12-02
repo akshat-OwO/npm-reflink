@@ -352,6 +352,30 @@ pub enum FastPathStatus {
     /// Nothing was changed; the hook learns which source pacote would use and runs the Fast-Path
     /// again with it.
     GitProbe,
+    /// Every check passed, but some registry packages are in neither the Package Store nor
+    /// `_cacache`, and the hook can fetch each one exactly as npm would
+    /// ([`FastPathOptions::prefetch`]). [`FastPathResult::prefetch`] lists them. Nothing was
+    /// changed; the hook fetches them with npm's pacote, has the worker ingest each one, and runs
+    /// the Fast-Path again.
+    Prefetch,
+}
+
+/// A registry package a partial Fast-Path Install needs that is in neither the Package Store nor
+/// `_cacache`, as Arborist would fetch it: the spec `<name>@<resolved>`, with `resolved` and
+/// `integrity` as pacote options (see [`PrefetchSpec`](crate::eligibility::PrefetchSpec)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefetchRequest {
+    /// The lockfile location of the first node with this integrity.
+    pub location: String,
+    /// The folder name Arborist builds the spec from.
+    pub name: String,
+    pub resolved: String,
+    /// The lockfile's SHA-512 `integrity`.
+    pub integrity: String,
+    /// npm 11 and 12 pass `allowRemote: 'all'` for this tarball.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_remote_all: bool,
 }
 
 /// Lifecycle event phase matching `@npmcli/arborist/lib/arborist/rebuild.js#L147-L164`.
@@ -628,6 +652,9 @@ pub struct FastPathResult {
     /// learn, each with the sources that have a record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_probe: Vec<GitProbeRequest>,
+    /// With [`FastPathStatus::Prefetch`], the registry packages the hook must fetch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefetch: Vec<PrefetchRequest>,
     /// Displaced `node_modules` trees parked in `<store>/v2/trash/` for detached removal by the
     /// CLI after locks drop. Not serialized to `hook.cjs`.
     #[serde(skip)]
@@ -709,6 +736,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            prefetch: Vec::new(),
             deferred_trash: None,
         }
     }
@@ -739,6 +767,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            prefetch: Vec::new(),
             deferred_trash: None,
         }
     }
@@ -763,6 +792,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            prefetch: Vec::new(),
             deferred_trash: None,
         }
     }
@@ -965,6 +995,10 @@ pub struct FastPathOptions {
     /// [`FastPathResult::deferred_trash`] so the CLI can spawn a detached remover after locks
     /// drop, instead of deleting them synchronously.
     pub defer_delete: bool,
+    /// Answer [`FastPathStatus::Prefetch`] instead of falling back with `cache-miss` when every
+    /// missing Store Entry is a registry package the hook can fetch as npm would. The hook sets it
+    /// on its first run only, so the run after a prefetch falls back on any remaining miss.
+    pub prefetch: bool,
 }
 
 impl FastPathOptions {
@@ -998,6 +1032,7 @@ impl PhaseTimings {
             FastPathStatus::Fallback => "fallback",
             FastPathStatus::Git => "git",
             FastPathStatus::GitProbe => "git-probe",
+            FastPathStatus::Prefetch => "prefetch",
         };
         let reason_part = reason.map_or_else(String::new, |r| format!(" reason={r:?}"));
         eprintln!(
@@ -1220,6 +1255,20 @@ pub fn run_fast_path(
         let report = bridge.ensure_all_with_aliases(&integrities, &aliases)?;
         timings.cacache = t_cacache.elapsed();
         if !report.is_complete() {
+            let requests = (opts.prefetch && matches!(git, GitResolution::NoGit))
+                .then(|| prefetch_requests(&plan, &report.missing))
+                .flatten();
+            if let Some(requests) = requests {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(FastPathStatus::Prefetch, None, elapsed);
+                }
+                let mut result = FastPathResult::fallback(String::new(), elapsed);
+                result.status = FastPathStatus::Prefetch;
+                result.reason = None;
+                result.prefetch = requests;
+                return Ok(result);
+            }
             return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
         }
     } else {
@@ -3156,6 +3205,38 @@ fn touch_file_now(path: &Path) -> Result<(), FastPathError> {
         })
 }
 
+/// The fetches that make the Package Store complete for `plan`: for each `missing` integrity, the
+/// first node in plan order with that integrity whose fetch the hook can repeat exactly
+/// ([`Plan::prefetch`]). `None` when any missing integrity has no such node, for example an entry
+/// whose SHA-512 was found locally, or a `resolved` that `replace-registry-host` rewrites.
+fn prefetch_requests(plan: &Plan, missing: &[Integrity]) -> Option<Vec<PrefetchRequest>> {
+    let mut wanted: BTreeSet<String> = missing.iter().map(Integrity::to_sri).collect();
+    let mut requests = Vec::with_capacity(wanted.len());
+    for node in &plan.nodes {
+        let PlannedNodeKind::Package {
+            integrity,
+            resolved: Some(resolved),
+            derived: None,
+        } = &node.kind
+        else {
+            continue;
+        };
+        let Some(spec) = plan.prefetch.get(&node.path) else {
+            continue;
+        };
+        if wanted.remove(integrity) {
+            requests.push(PrefetchRequest {
+                location: node.path.clone(),
+                name: node.name.clone(),
+                resolved: resolved.clone(),
+                integrity: integrity.clone(),
+                allow_remote_all: spec.allow_remote_all,
+            });
+        }
+    }
+    wanted.is_empty().then_some(requests)
+}
+
 fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, FastPathError> {
     let mut set: BTreeSet<Integrity> = BTreeSet::new();
     for node in &plan.nodes {
@@ -3588,6 +3669,137 @@ impl Drop for PublishTransaction<'_> {
 mod tests {
     use super::*;
 
+    /// One request per missing integrity, from the first node in plan order that the eligibility
+    /// check marked fetchable; `None` when a missing integrity has no such node.
+    #[test]
+    fn prefetch_requests_cover_every_missing_integrity_or_none() {
+        use crate::eligibility::PrefetchSpec;
+
+        let a = Integrity::from_sha512_bytes([0xA1; 64]);
+        let b = Integrity::from_sha512_bytes([0xB2; 64]);
+        let node = |path: &str, integrity: &Integrity, resolved: Option<&str>, derived: bool| {
+            PlannedNode {
+                path: path.to_owned(),
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind: PlannedNodeKind::Package {
+                    integrity: integrity.to_sri(),
+                    resolved: resolved.map(str::to_owned),
+                    derived: derived.then_some(DerivedIntegrity {
+                        lockfile: None,
+                        sha1: None,
+                    }),
+                },
+                mutable: false,
+                optional: false,
+                dev: false,
+                peer: false,
+                dev_optional: false,
+                optional_set: Vec::new(),
+                bins: BTreeMap::new(),
+            }
+        };
+        let plan_with = |nodes: Vec<PlannedNode>, fetchable: &[(&str, bool)]| Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            ignore_scripts: true,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
+            npm_umask: 0,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes,
+            prefetch: fetchable
+                .iter()
+                .map(|(path, all)| {
+                    (
+                        (*path).to_owned(),
+                        PrefetchSpec {
+                            allow_remote_all: *all,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+        let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
+
+        // Two nodes share `a`: one request, from the first. `b` has its own.
+        let plan = plan_with(
+            vec![
+                node("node_modules/a", &a, Some(url_a), false),
+                node("node_modules/b", &b, Some(url_b), false),
+                node("node_modules/b/node_modules/a", &a, Some(url_a), false),
+            ],
+            &[
+                ("node_modules/a", true),
+                ("node_modules/b", false),
+                ("node_modules/b/node_modules/a", true),
+            ],
+        );
+        let requests = prefetch_requests(&plan, &[a, b]).unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                PrefetchRequest {
+                    location: "node_modules/a".to_owned(),
+                    name: "a".to_owned(),
+                    resolved: url_a.to_owned(),
+                    integrity: a.to_sri(),
+                    allow_remote_all: true,
+                },
+                PrefetchRequest {
+                    location: "node_modules/b".to_owned(),
+                    name: "b".to_owned(),
+                    resolved: url_b.to_owned(),
+                    integrity: b.to_sri(),
+                    allow_remote_all: false,
+                },
+            ]
+        );
+        // Only `b` missing: only `b` fetched.
+        assert_eq!(prefetch_requests(&plan, &[b]).unwrap().len(), 1);
+
+        // The first node with `a` isn't fetchable, a later one is: that one is used.
+        let plan = plan_with(
+            vec![
+                node("node_modules/a", &a, Some(url_a), false),
+                node("node_modules/b/node_modules/a", &a, Some(url_a), false),
+            ],
+            &[("node_modules/b/node_modules/a", false)],
+        );
+        assert_eq!(
+            prefetch_requests(&plan, &[a]).unwrap()[0].location,
+            "node_modules/b/node_modules/a"
+        );
+
+        // Not fetchable: absent from `Plan::prefetch`, a SHA-512 found locally, or no `resolved`.
+        let plan = plan_with(vec![node("node_modules/a", &a, Some(url_a), false)], &[]);
+        assert_eq!(prefetch_requests(&plan, &[a]), None);
+        let plan = plan_with(
+            vec![node("node_modules/a", &a, Some(url_a), true)],
+            &[("node_modules/a", false)],
+        );
+        assert_eq!(prefetch_requests(&plan, &[a]), None);
+        let plan = plan_with(
+            vec![node("node_modules/a", &a, None, false)],
+            &[("node_modules/a", false)],
+        );
+        assert_eq!(prefetch_requests(&plan, &[a]), None);
+        // One missing integrity without a fetchable node spoils the whole list.
+        let plan = plan_with(
+            vec![
+                node("node_modules/a", &a, Some(url_a), false),
+                node("node_modules/b", &b, Some(url_b), true),
+            ],
+            &[("node_modules/a", false), ("node_modules/b", false)],
+        );
+        assert_eq!(prefetch_requests(&plan, &[a, b]), None);
+    }
+
     #[test]
     fn script_plan_needs_rollback_only_for_required_scripts() {
         let script = |optional: bool| -> PlannedScript {
@@ -3647,6 +3859,7 @@ mod tests {
                 pkg("node_modules-tools/pkg-b/node_modules/left-pad/node_modules/deep"),
                 pkg("packages/pkg-c/node_modules/foo"),
             ],
+            prefetch: BTreeMap::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -3951,6 +4164,7 @@ mod tests {
                 make_git("node_modules/unmarked-git-pkg"),
                 make_git("node_modules/user-git-pkg"),
             ],
+            prefetch: BTreeMap::new(),
         };
 
         let isolator = CopyIsolator {

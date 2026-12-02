@@ -192,6 +192,12 @@ struct FastPathArgs {
     #[arg(long)]
     git_keys_stdin: bool,
 
+    /// When some registry packages are in neither the Package Store nor `_cacache`, answer
+    /// `prefetch` with them instead of falling back (passed by `hook.cjs`, which fetches them
+    /// with npm's pacote and runs the Fast-Path again without this flag).
+    #[arg(long)]
+    prefetch: bool,
+
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -390,6 +396,7 @@ fn run_plan_all_reasons(
         git: None,
         debug: false,
         defer_delete: false,
+        prefetch: false,
     };
     let reasons = all_reasons(&opts);
     let status = if reasons.is_empty() {
@@ -463,6 +470,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         debug,
         git,
         defer_delete,
+        prefetch: args.prefetch,
     };
 
     let materializer = Materializer::new();
