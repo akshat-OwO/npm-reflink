@@ -1319,6 +1319,11 @@ run_benchmark_suite() {
         if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ]; } \
           && [ -n "$(hooked_npm_command "$tool")" ]; then
           report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
+          # The probe is untimed, so a miss here only warns. Checking it now
+          # keeps it from being charged to the next row's timing.
+          if ! check_mirror_misses "${repo}/${scenario}/${tool} (path probe)"; then
+            echo "  WARNING: the path probe missed the mirror; its log may not match the timed runs." >&2
+          fi
         fi
 
         remove_worktree "$repo" "$work_dir" "$wt_dir"
