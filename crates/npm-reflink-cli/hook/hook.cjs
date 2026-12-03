@@ -1383,6 +1383,35 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     pending.clear();
   }
 
+  // A signal stopped npm's reify and npm exits now (`interruptReifyAtOnce`): the worker stops, and
+  // the staging directories of its pending extracts go, without waiting for it to close. Returns
+  // the worker's pid and those directories' parents, or `null` without a worker.
+  client.abandon = () => {
+    client.dead = true;
+    if (child && child.pid && !exited) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+    // The worker may finish a clone after the kill: `undoInterruptedReify` sweeps these again.
+    const stagingDirs = new Set();
+    for (const [id, entry] of pending) {
+      if ((entry.msg.op === 'extract' || entry.msg.op === 'git-extract') && child && child.pid) {
+        stagingDirs.add(path.dirname(entry.msg.dest));
+        fs.rmSync(
+          path.join(
+            path.dirname(entry.msg.dest),
+            `.npm-reflink-x-${child.pid}-${id}-${path.basename(entry.msg.dest)}`,
+          ),
+          { recursive: true, force: true },
+        );
+      }
+    }
+    return child && child.pid ? { pid: child.pid, stagingDirs: [...stagingDirs] } : null;
+  };
+
   function markDead(reason) {
     if (!client.dead) {
       client.dead = true;
@@ -2317,6 +2346,142 @@ function patchCreateIsolatedTree(npmDir, index) {
 // no lifecycle script has touched it yet. Git dependencies pinned to a full commit are served from
 // the Store Entry the Git Memo records for their key (`gitExtract`). Everything else goes straight
 // to the original function.
+// Run detached by `undoInterruptedReify` as `node -e <this> <trash> <worker pid> <dir>...`: once
+// the killed worker is surely gone, deletes the trash (and `node_modules`, if that leaves it empty)
+// and the worker's staging directories.
+const INTERRUPT_CLEANER = `setTimeout(() => {
+  const fs = require('fs');
+  const path = require('path');
+  const [trash, pid, ...dirs] = process.argv.slice(1);
+  fs.rmSync(trash, { recursive: true, force: true });
+  try { fs.rmdirSync(path.dirname(trash)); } catch {}
+  for (const dir of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch {}
+    for (const name of names) {
+      if (name.startsWith('.npm-reflink-x-' + pid + '-')) {
+        fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      }
+    }
+  }
+}, 500);`;
+
+// Arborist's `retire-path.js`: where reify moves a node it changes or removes aside to, so a
+// rollback can move it back.
+function arboristRetirePath(crypto, path, from) {
+  const hash = crypto
+    .createHash('sha1')
+    .update(from)
+    .digest('base64')
+    .replace(/[^a-zA-Z0-9]+/g, '')
+    .slice(0, 8);
+  return path.resolve(path.dirname(from), `.${path.basename(from)}-${hash}`);
+}
+
+// Undoes an Arborist reify that a signal stopped before its build step, synchronously: what
+// Arborist's own rollback does once in-flight extracts finish (`[_rollbackCreateSparseTree]`,
+// `[_rollbackRetireShallowNodes]`), without waiting for them. The packages it added or changed
+// move into `node_modules/.npm-reflink-interrupted-<pid>` (a dot directory, which npm never
+// reads as a package), which a detached process deletes; the nodes it retired move back. Run only
+// once `[_retireShallowNodes]` finished, so every retired path is this reify's. `worker` is what
+// `client.abandon()` returned: the detached process also deletes the staging directories the
+// killed worker may still have written. Returns whether it ran.
+function undoInterruptedReify(fs, path, arb, worker) {
+  const crypto = require('node:crypto');
+  const root = typeof arb.path === 'string' ? path.resolve(arb.path) : null;
+  const diff = arb.diff;
+  if (!root || !diff || !Array.isArray(diff.children)) {
+    return false;
+  }
+  // Only paths under one of the project's `node_modules`: never a workspace or the project.
+  const inTree = (p) => {
+    const rel = typeof p === 'string' ? path.relative(root, p) : '';
+    return (
+      rel !== '' &&
+      !rel.startsWith('..') &&
+      !path.isAbsolute(rel) &&
+      rel.split(path.sep).includes('node_modules')
+    );
+  };
+  const exists = (p) => {
+    try {
+      fs.lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const trash = path.join(root, 'node_modules', `.npm-reflink-interrupted-${process.pid}`);
+  let parked = 0;
+  const park = (p) => {
+    if (!inTree(p) || !exists(p)) {
+      return;
+    }
+    try {
+      fs.mkdirSync(trash, { recursive: true });
+      fs.renameSync(p, path.join(trash, String(parked)));
+      parked += 1;
+    } catch {
+      fs.rmSync(p, { recursive: true, force: true });
+    }
+  };
+  const added = [];
+  const walk = (d) => {
+    for (const child of d.children || []) {
+      if ((child.action === 'ADD' || child.action === 'CHANGE') && child.ideal) {
+        added.push(child.ideal.path);
+      } else {
+        walk(child);
+      }
+    }
+  };
+  walk(diff);
+  for (const p of added) {
+    park(p);
+    // Arborist's rollback removes the directories its sparse tree created, such as a scope's.
+    for (let dir = path.dirname(p); inTree(dir); dir = path.dirname(dir)) {
+      try {
+        fs.rmdirSync(dir);
+      } catch {
+        break;
+      }
+    }
+  }
+  for (const child of diff.children) {
+    if ((child.action !== 'CHANGE' && child.action !== 'REMOVE') || !child.actual) {
+      continue;
+    }
+    for (const from of [child.actual.path, ...(child.actual.binPaths || [])]) {
+      const retired = inTree(from) ? arboristRetirePath(crypto, path, from) : null;
+      if (!retired || !exists(retired)) {
+        continue;
+      }
+      park(from);
+      try {
+        fs.renameSync(retired, from);
+      } catch (err) {
+        debugLog(`interrupt: cannot restore ${from}: ${err && err.message}`);
+      }
+    }
+  }
+  const stagingDirs = worker ? worker.stagingDirs.filter(inTree) : [];
+  if (parked > 0 || stagingDirs.length > 0) {
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    try {
+      const { spawn } = require('node:child_process');
+      spawn(
+        process.execPath,
+        ['-e', INTERRUPT_CLEANER, trash, String(worker ? worker.pid : 0), ...stagingDirs],
+        { detached: true, stdio: 'ignore', env, windowsHide: true },
+      ).unref();
+    } catch {
+      fs.rmSync(trash, { recursive: true, force: true });
+    }
+  }
+  return true;
+}
+
 // Returns the hook's hit and miss counts, or nothing when npm's pacote can't be hooked.
 function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = new Map()) {
   let pacote;
@@ -2396,6 +2561,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
   // `@npmcli/run-script` as it loads, so only a wrapper in place before then sees its calls.
   let arboristLib = null;
   let rebuildUnloaded = false;
+  // Set once a signal stops Arborist's reify (`interruptReifyAtOnce`): no script starts after it.
+  let reifyInterrupted = null;
   try {
     arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
     rebuildUnloaded = !require.cache[path.join(arboristLib, 'arborist', 'rebuild.js')];
@@ -2478,6 +2645,9 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           // A workspace or link script may change a dependency's folder: save before it runs.
           await build.save().catch((err) => debugLog(`build save failed: ${err && err.message}`));
         }
+        if (reifyInterrupted) {
+          throw reifyInterrupted;
+        }
         const result = await originalRunScript.call(this, options);
         if (buildEvent) {
           build.ran(dir, options.event);
@@ -2528,6 +2698,85 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     };
     wrappedReify.npmReflinkReifyHook = true;
     proto.reify = wrappedReify;
+  })();
+
+  // Ctrl-C on npm's path. Arborist rolls back on a signal only once the step running finishes,
+  // which on a cold install means every tarball downloading. Until the build step, npm-reflink
+  // undoes the reify itself at once (`undoInterruptedReify`) and ends npm by the same signal;
+  // during the build step, no further script starts and Arborist's rollback runs as usual.
+  // Signals reach `process.emit` only while something listens, as Arborist does during reify.
+  (function interruptReifyAtOnce() {
+    let Arborist;
+    try {
+      Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    } catch {
+      return;
+    }
+    const proto = Arborist && Arborist.prototype;
+    const steps = [
+      // Renames only: Arborist finishes it and rolls it back itself, quickly.
+      ['retireShallowNodes', false],
+      ['createSparseTree', true],
+      ['unpackNewModules', true],
+      ['moveBackRetiredUnchanged', false],
+      ['build', false],
+      ['rollbackRetireShallowNodes', null],
+      ['rollbackCreateSparseTree', null],
+      ['rollbackMoveBackRetiredUnchanged', null],
+      ['removeTrash', null],
+    ].map(([name, undoable]) => [Symbol.for(name), undoable]);
+    if (!proto || steps.some(([sym]) => typeof proto[sym] !== 'function')) {
+      debugLog('interrupt: unsupported Arborist reify steps');
+      return;
+    }
+    // The reify running and whether npm-reflink can still undo it; `null` outside the steps
+    // and once Arborist rolls back or cleans up itself.
+    let active = null;
+    for (const [sym, undoable] of steps) {
+      const original = proto[sym];
+      proto[sym] = function npmReflinkReifyStep(...args) {
+        active = undoable === null || this.options.global ? null : { arb: this, undoable };
+        return original.apply(this, args);
+      };
+    }
+    const originalReify = proto.reify;
+    proto.reify = function npmReflinkInterruptibleReify(...args) {
+      return Promise.resolve(originalReify.apply(this, args)).finally(() => {
+        active = null;
+      });
+    };
+    Object.assign(proto.reify, { npmReflinkReifyHook: true });
+
+    const originalEmit = process.emit;
+    process.emit = function npmReflinkInterruptReify(event, ...args) {
+      if (active && Object.hasOwn(INTERRUPT_SIGNALS, event)) {
+        const { arb, undoable } = active;
+        active = null;
+        reifyInterrupted = Object.assign(new Error('process terminated'), { signal: event });
+        let undone = false;
+        if (undoable) {
+          try {
+            const worker = client ? client.abandon() : null;
+            undone = undoInterruptedReify(fs, path, arb, worker);
+          } catch (err) {
+            debugLog(`interrupt: undo failed: ${err && err.message}`);
+          }
+        }
+        debugLog(`interrupted by ${event}: ${undone ? 'reify undone' : "Arborist's rollback runs"}`);
+        if (undone) {
+          for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+            process.removeAllListeners(signal);
+          }
+          try {
+            process.kill(process.pid, event);
+          } catch {
+            process.exit(INTERRUPT_SIGNALS[event]);
+          }
+          return true;
+        }
+      }
+      return originalEmit.call(this, event, ...args);
+    };
   })();
 
   // Build cache on npm's path: wrap `Arborist.prototype.rebuild`, which `reify.js` `[_build]`

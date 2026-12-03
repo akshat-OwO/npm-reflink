@@ -4295,6 +4295,235 @@ fn hook_ctrl_c_during_dependency_script_rolls_back() {
     assert!(hidden.is_file(), "{second_stderr}");
 }
 
+/// Ctrl-C while npm's own reify downloads must not wait for the downloads to finish: the hook
+/// undoes the reify at once, leaving the tree as it was, and the next install completes it.
+#[test]
+#[cfg(unix)]
+fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
+    use std::{
+        os::unix::process::{CommandExt, ExitStatusExt},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let pkg = |name: &str, version: &str| {
+        build_tgz(&[
+            (
+                "package.json",
+                format!(r#"{{"name":"{name}","version":"{version}","license":"MIT"}}"#).as_bytes(),
+                0o644,
+            ),
+            ("index.js", b"module.exports = 1;\n", 0o644),
+        ])
+    };
+    // `keep` stays, `changer` goes from 1.0.0 to 2.0.0, `gone` is removed, `added` is new.
+    let old = [("keep", "1.0.0"), ("changer", "1.0.0"), ("gone", "1.0.0")];
+    let new = [("keep", "1.0.0"), ("changer", "2.0.0"), ("added", "1.0.0")];
+    let mut tarballs = BTreeMap::new();
+    for (name, version) in old.iter().chain(new.iter()) {
+        let route = format!("/{name}/-/{name}-{version}.tgz");
+        tarballs.entry(route).or_insert_with(|| pkg(name, version));
+    }
+    // Only the old tree's tarballs are cached: the new ones come from the registry, which holds
+    // them back until `release`.
+    for (name, version) in old {
+        let (tgz, int) = &tarballs[&format!("/{name}/-/{name}-{version}.tgz")];
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+    let requested = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let reg = {
+        let routes: BTreeMap<String, Vec<u8>> = tarballs
+            .iter()
+            .map(|(route, (tgz, _))| (route.clone(), tgz.clone()))
+            .collect();
+        let held: Vec<String> = ["/changer/-/changer-2.0.0.tgz", "/added/-/added-1.0.0.tgz"]
+            .map(str::to_owned)
+            .to_vec();
+        let (requested, release) = (Arc::clone(&requested), Arc::clone(&release));
+        LocalTarballRegistry::serve(move |_| {
+            move |path: &str, _head: &str| {
+                if held.iter().any(|h| h == path) {
+                    requested.store(true, Ordering::SeqCst);
+                    let end = Instant::now() + Duration::from_secs(60);
+                    while !release.load(Ordering::SeqCst) && Instant::now() < end {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                routes.get(path).map(|body| RegistryReply {
+                    headers: Vec::new(),
+                    body: body.clone(),
+                })
+            }
+        })
+    };
+
+    let dir = proj.path();
+    let write_project = |deps: &[(&str, &str)]| {
+        let ranges: serde_json::Map<String, serde_json::Value> = deps
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), format!("^{version}").into()))
+            .collect();
+        let mut packages = serde_json::Map::new();
+        packages.insert(
+            String::new(),
+            serde_json::json!({ "name": "reify-ctrl-c", "version": "1.0.0", "dependencies": ranges }),
+        );
+        for (name, version) in deps {
+            let route = format!("/{name}/-/{name}-{version}.tgz");
+            packages.insert(
+                format!("node_modules/{name}"),
+                serde_json::json!({
+                    "version": version,
+                    "resolved": reg.url(&route),
+                    "integrity": tarballs[&route].1.to_sri(),
+                    "license": "MIT"
+                }),
+            );
+        }
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "reify-ctrl-c",
+                "version": "1.0.0",
+                "dependencies": ranges
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "reify-ctrl-c",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": packages
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+    let npm = || {
+        let mut c = hooked_npm_cmd(
+            dir,
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        );
+        c.args(["--no-audit", "--no-fund"]);
+        c
+    };
+    let nm = dir.join("node_modules");
+    let version_of = |name: &str| {
+        fs::read_to_string(nm.join(name).join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|pkg| pkg["version"].as_str().map(str::to_owned))
+    };
+
+    // 1. The old tree.
+    write_project(&old);
+    let base = npm().arg("ci").output().unwrap();
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    assert_eq!(version_of("changer").as_deref(), Some("1.0.0"));
+
+    // 2. `npm install` of the new tree falls back to npm (`existing-tree`), which retires
+    //    `changer` and `gone` and then waits on the registry. Interrupt it there, the way a
+    //    terminal does: SIGINT to the whole foreground process group.
+    write_project(&new);
+    let mut first = npm();
+    first
+        .arg("install")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let first = first.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !requested.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "npm never requested the new tarballs"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let killed = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", first.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let interrupted_at = Instant::now();
+    let first = first.wait_with_output().unwrap();
+    let stopped_after = interrupted_at.elapsed();
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        stopped_after < Duration::from_secs(2),
+        "the install took {stopped_after:?} to stop: {first_stderr}"
+    );
+    assert!(
+        first.status.signal() == Some(2) || first.status.code() == Some(130),
+        "expected an exit by SIGINT, got {:?}: {first_stderr}",
+        first.status
+    );
+    assert!(
+        first_stderr.contains("fallback: status=fallback reason=existing-tree")
+            && first_stderr.contains("interrupted by SIGINT: reify undone"),
+        "{first_stderr}"
+    );
+
+    // The old tree is back, and the detached cleanup leaves nothing else in `node_modules`.
+    assert_eq!(version_of("changer").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("gone").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("keep").as_deref(), Some("1.0.0"));
+    assert!(!nm.join("added").exists(), "{first_stderr}");
+    let leftovers = || {
+        fs::read_dir(&nm)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.') && name != ".package-lock.json" && name != ".bin")
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !leftovers().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        leftovers().is_empty(),
+        "left in node_modules: {:?}",
+        leftovers()
+    );
+
+    // 3. The next install completes the new tree.
+    release.store(true, Ordering::SeqCst);
+    let second = npm().arg("install").output().unwrap();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{second_stderr}");
+    assert_eq!(version_of("changer").as_deref(), Some("2.0.0"));
+    assert_eq!(version_of("added").as_deref(), Some("1.0.0"));
+    assert!(!nm.join("gone").exists(), "{second_stderr}");
+}
+
 /// Quotes `arg` for a POSIX shell the way `hook.cjs` `shellQuote` does.
 #[cfg(unix)]
 fn sh_quote(arg: &str) -> String {
