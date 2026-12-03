@@ -1039,52 +1039,57 @@ fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Ch
     argv.push(program);
     argv.extend(args);
 
+    // The helper keeps its own handle on the terminal: macOS discards output nobody has read yet
+    // once the last process holding the terminal exits, which would drop the lines npm prints
+    // just before it exits on a signal.
     let py_script = r#"
-import errno, os, pty, select, sys
+import fcntl, os, select, sys, termios
 
 trigger = sys.argv[1]
 argv = sys.argv[2:]
-pid, fd = pty.fork()
+fd, slave = os.openpty()
+pid = os.fork()
 if pid == 0:
+    os.close(fd)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    for target in (0, 1, 2):
+        os.dup2(slave, target)
+    if slave > 2:
+        os.close(slave)
     os.execvp(argv[0], argv)
 
 chunks = []
 sent = False
+
+def read_ready(timeout):
+    try:
+        r, _, _ = select.select([fd], [], [], timeout)
+    except InterruptedError:
+        return True
+    if fd not in r:
+        return False
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        return False
+    if data:
+        chunks.append(data)
+    return bool(data)
+
 while True:
     if trigger != "-" and not sent and os.path.exists(trigger):
         os.write(fd, b"\x03")
         sent = True
-    try:
-        r, _, _ = select.select([fd], [], [], 0.02)
-    except InterruptedError:
+    if read_ready(0.02):
         continue
-    if fd in r:
-        try:
-            data = os.read(fd, 4096)
-        except OSError as e:
-            if e.errno == errno.EIO:
-                break
-            raise
-        if not data:
-            break
-        chunks.append(data)
-    else:
-        done_pid, status = os.waitpid(pid, os.WNOHANG)
-        if done_pid == pid:
-            while True:
-                try:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
-                    chunks.append(data)
-                except OSError:
-                    break
-            os.close(fd)
-            sys.stdout.buffer.write(b"".join(chunks))
-            sys.stdout.buffer.flush()
-            sys.exit(os.waitstatus_to_exitcode(status))
+    done_pid, status = os.waitpid(pid, os.WNOHANG)
+    if done_pid == pid:
+        while read_ready(0.05):
+            pass
+        break
 
-_, status = os.waitpid(pid, 0)
+os.close(slave)
 os.close(fd)
 sys.stdout.buffer.write(b"".join(chunks))
 sys.stdout.buffer.flush()
