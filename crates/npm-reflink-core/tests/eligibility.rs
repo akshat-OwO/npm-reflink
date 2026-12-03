@@ -1438,6 +1438,46 @@ fn npm_umask_config_reaches_the_plan_or_falls_back() {
     }
 }
 
+/// npm's `color` (`[Boolean, 'always']`) reaches the plan for the install UI. It never makes an
+/// install fall back: a value nopt would drop leaves the default.
+#[test]
+fn npm_color_config_reaches_the_plan() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    let plan_color = |project_rc: Option<&str>, env: &[(&str, &str)]| {
+        let env: BTreeMap<String, String> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let cfg = NpmConfig::from_sources(None, None, project_rc, &env, platform.clone());
+        match Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests) {
+            Eligibility::Eligible(plan) => plan.color,
+            other => panic!("{project_rc:?} {env:?} must stay eligible: {other:?}"),
+        }
+    };
+
+    assert!(plan_color(None, &[]));
+    for (rc, expected) in [
+        ("color=false\n", false),
+        ("color=true\n", true),
+        ("color=always\n", true),
+        ("color=bogus\n", true),
+    ] {
+        assert_eq!(plan_color(Some(rc), &[]), expected, "`{rc}`");
+    }
+    // `npm_config_color` beats the project `.npmrc`.
+    assert!(!plan_color(
+        Some("color=always\n"),
+        &[("npm_config_color", "false")]
+    ));
+    assert!(plan_color(
+        Some("color=false\n"),
+        &[("npm_config_color", "always")]
+    ));
+}
+
 // ============================================================================
 // Platform Filtering, Optional Sets, Omit (`devOptional`), Non-Registry, Manifest Sync
 // ============================================================================

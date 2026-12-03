@@ -333,6 +333,8 @@ struct ConfigLayer {
     allow_directory: Option<ConfigValue<AllowSourceMode>>,
     allow_file: Option<ConfigValue<AllowSourceMode>>,
     json: Option<ConfigValue<bool>>,
+    /// `color` (`[Boolean, 'always']`): `false` turns color off.
+    color: Option<ConfigValue<bool>>,
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
@@ -1084,6 +1086,9 @@ pub struct Plan {
     /// defaults.
     #[serde(default)]
     pub dangerously_allow_all_scripts: bool,
+    /// Effective npm `color` after merging env, `.npmrc`, and defaults: `false` turns color off.
+    #[serde(default = "default_true")]
+    pub color: bool,
     /// Effective npm `loglevel` after merging CLI, env, `.npmrc`, and defaults.
     #[serde(default = "default_loglevel")]
     pub loglevel: String,
@@ -3002,6 +3007,7 @@ fn evaluate_inner<S: ReasonSink>(
         foreground_scripts: effective.foreground_scripts,
         strict_allow_scripts: effective.strict_allow_scripts,
         dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
+        color: effective.color,
         loglevel: effective.loglevel,
         script_shell: effective.script_shell,
         npm_umask: effective.npm_umask.bits(),
@@ -3384,6 +3390,7 @@ struct EffectiveConfig {
     foreground_scripts: bool,
     strict_allow_scripts: bool,
     dangerously_allow_all_scripts: bool,
+    color: bool,
     loglevel: String,
     script_shell: Option<String>,
     npm_umask: Umask,
@@ -3683,6 +3690,7 @@ fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
+    let color = resolve_value_in(sink, &layers, "color", |l| l.color.as_ref(), true)?;
     let loglevel = resolve_value_in(
         sink,
         &layers,
@@ -3796,6 +3804,7 @@ fn flatten_config_in<S: ReasonSink>(
         foreground_scripts,
         strict_allow_scripts,
         dangerously_allow_all_scripts,
+        color,
         loglevel,
         script_shell,
         npm_umask,
@@ -4464,6 +4473,12 @@ fn apply_config_entry(
         "json" => {
             layer.json = Some(parse_bool_value(&value, env));
         }
+        // nopt drops a value that is neither a boolean nor `always`, leaving the default.
+        "color" => {
+            if let Some(color) = parse_color_value(&value) {
+                layer.color = Some(ConfigValue::Valid(color));
+            }
+        }
         "loglevel" => {
             layer.loglevel = Some(parse_enum_value(
                 &value,
@@ -4569,6 +4584,20 @@ fn parse_replace_registry_host_value(
             raw: ini_value_display(other),
             reason: "expected `npmjs`, `never`, `always`, a hostname, or a URL".to_owned(),
         },
+    }
+}
+
+/// npm's `color` (`definitions.js`: `[Boolean, 'always']`): whether output may be colored.
+/// `None` for a value nopt would drop.
+fn parse_color_value(val: &IniValue) -> Option<bool> {
+    match val {
+        IniValue::Bool(b) => Some(*b),
+        IniValue::String(s) => match s.trim() {
+            "" | "true" | "always" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
