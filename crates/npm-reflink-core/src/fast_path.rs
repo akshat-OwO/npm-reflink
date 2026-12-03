@@ -463,6 +463,54 @@ pub struct ScriptEventCommand {
     pub cmd: String,
 }
 
+/// A package npm's reify warns about as it installs it (`reify.js` `#reifyNode`):
+/// `npm warn deprecated <id>: <message>`, where `id` is `<name>@<version>` and the message is the
+/// lockfile entry's `deprecated` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deprecation {
+    pub id: String,
+    pub message: String,
+}
+
+/// The deprecation warnings npm would print reifying `plan`, in plan order (npm prints them as
+/// extractions finish, so its order varies). npm warns for every node it extracts. A Fast-Path
+/// Install writes the whole tree (an `npm install` over an existing one falls back with
+/// [`EXISTING_TREE_REASON`]), so that is every node: but not bundled nodes, which arrive inside
+/// their bundler's tarball, or links, which aren't extracted.
+pub fn plan_deprecations(plan: &Plan, lockfile_raw: &str) -> Vec<Deprecation> {
+    let Ok(lock) = serde_json::from_str::<serde_json::Value>(lockfile_raw) else {
+        return Vec::new();
+    };
+    let Some(packages) = lock.get("packages").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    plan.nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+            ) && !node.in_bundle
+        })
+        .filter_map(|node| {
+            let message = packages
+                .get(&node.path)?
+                .get("deprecated")?
+                .as_str()
+                .filter(|m| !m.is_empty())?;
+            // `@npmcli/package-json` sets `_id` only when the package has a name and a version.
+            let id = match &node.version {
+                Some(version) => format!("{}@{version}", node.name),
+                None => "undefined".to_owned(),
+            };
+            Some(Deprecation {
+                id,
+                message: message.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// Dependency with install scripts not covered by `allowScripts` (blocked on npm 12+, advisory on
 /// npm 11.20+; mirrors `lib/utils/reify-output.js#L236-L272`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +679,10 @@ fn default_color() -> bool {
     true
 }
 
+fn default_result_loglevel() -> String {
+    "notice".to_owned()
+}
+
 /// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -644,6 +696,10 @@ pub struct FastPathResult {
     pub script_plan: Vec<PlannedScript>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreviewed_scripts: Vec<UnreviewedScript>,
+    /// The deprecation warnings npm would have printed installing this tree (see
+    /// [`plan_deprecations`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecations: Vec<Deprecation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
     /// Dependencies in [`FastPathResult::script_plan`] whose built folder the hook may serve from,
@@ -655,6 +711,9 @@ pub struct FastPathResult {
     pub foreground_scripts: bool,
     pub silent: bool,
     pub quiet: bool,
+    /// npm's effective `loglevel`: the hook prints warnings only at `warn` and above.
+    #[serde(default = "default_result_loglevel")]
+    pub loglevel: String,
     /// npm's `color` config allows color (the hook still checks for a TTY and `NO_COLOR`).
     #[serde(default = "default_color")]
     pub color: bool,
@@ -775,11 +834,13 @@ impl FastPathResult {
             scripts,
             script_plan,
             unreviewed_scripts,
+            deprecations: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
+            loglevel: plan.loglevel.clone(),
             color: plan.color,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
@@ -807,11 +868,13 @@ impl FastPathResult {
             scripts,
             script_plan,
             unreviewed_scripts,
+            deprecations: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
+            loglevel: plan.loglevel.clone(),
             color: plan.color,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
@@ -833,12 +896,14 @@ impl FastPathResult {
             scripts: Vec::new(),
             script_plan: Vec::new(),
             unreviewed_scripts: Vec::new(),
+            deprecations: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
             ignore_scripts: false,
             foreground_scripts: false,
             silent: false,
             quiet: false,
+            loglevel: default_result_loglevel(),
             color: true,
             script_shell: None,
             reasons: Vec::new(),
@@ -1778,6 +1843,7 @@ fn run_fast_path_inner(
         resolved_scripts.unreviewed_scripts,
     );
     result.published_trees = published_trees;
+    result.deprecations = plan_deprecations(&plan, &lockfile_raw);
     result.build_candidates = build_candidates;
     result.deferred_trash = deferred_trash;
     Ok(result)

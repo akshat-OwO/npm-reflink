@@ -184,7 +184,35 @@ const UI_RGB = {
   P: '170;55;123',
   G: '216;165;27',
   green: '78;201;122',
+  yellow: '229;192;74',
 };
+
+// Whether npm shows warnings at this `loglevel` (`display.js` `LEVEL_OPTIONS`: `warn` and up).
+function showsWarnings(loglevel) {
+  return loglevel !== 'silent' && loglevel !== 'error';
+}
+
+// The `deprecations` a Fast-Path result lists, as `{ id, message }`.
+function resultDeprecations(result) {
+  return Array.isArray(result.deprecations)
+    ? result.deprecations.filter(
+        (d) => d && typeof d.id === 'string' && typeof d.message === 'string',
+      )
+    : [];
+}
+
+// Writes `npm warn deprecated <id>: <message>` to stderr the way npm's display does, for when
+// npm hasn't loaded: `npm` bold, `warn` yellow, `deprecated` bright blue, when stderr is a TTY
+// and color is on.
+function writeDeprecations(deprecations, color) {
+  const paint = color && process.stderr.isTTY && !process.env.NO_COLOR;
+  const prefix = paint
+    ? '\x1b[1mnpm\x1b[22m \x1b[33mwarn\x1b[39m \x1b[94mdeprecated\x1b[39m'
+    : 'npm warn deprecated';
+  for (const { id, message } of deprecations) {
+    process.stderr.write(`${prefix} ${id}: ${message}\n`);
+  }
+}
 
 // Whether to show the install UI, and how. `null` keeps npm's own summary line. `color` is npm's
 // `color` config: the UI is colored only on a TTY, and never under `NO_COLOR`.
@@ -241,7 +269,10 @@ function installUiData(fs, path, where) {
 
 // The UI's lines. `added` is 0 when the tree was already up to date (`noop`); `total` is then the
 // number of packages checked. `downloaded` counts the tarballs fetched before Materialization.
-function renderInstallUi(mode, { added, total, elapsedMs, npmVersion, deps, downloaded }) {
+function renderInstallUi(
+  mode,
+  { added, total, elapsedMs, npmVersion, deps, downloaded, deprecations = [] },
+) {
   const paint = (rgb, s) => (mode.color ? `\x1b[38;2;${rgb}m${s}\x1b[39m` : s);
   const bold = (s) => (mode.color ? `\x1b[1m${s}\x1b[22m` : s);
   const dim = (s) => (mode.color ? `\x1b[2m${s}\x1b[22m` : s);
@@ -286,6 +317,12 @@ function renderInstallUi(mode, { added, total, elapsedMs, npmVersion, deps, down
       ? `Checked ${plural(total)} ${dim('(no changes)')} ${time}`
       : `${paint(UI_RGB.green, plural(added))} installed ${time} ${dim(`· ${fromStore} from store · ${downloaded} downloaded`)}`,
   );
+  if (deprecations.length > 0) {
+    lines.push('');
+    for (const { id, message } of deprecations) {
+      lines.push(`${paint(UI_RGB.yellow, 'warn:')} deprecated ${id}: ${message}`);
+    }
+  }
   return lines;
 }
 
@@ -3391,11 +3428,18 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
 
     // npm's summary line, or the install UI on a TTY (see `renderInstallUi`). `silentNow` and
     // `colorNow` are npm's own once it has loaded; `write` is npm's output channel then.
+    // Deprecations print only when npm would show warnings. Off a TTY, `warnedByNpm` says npm's
+    // log already printed them; otherwise they go to stderr ahead of the summary, as from reify.
+    const deprecations = showsWarnings(result.loglevel || 'notice') ? resultDeprecations(result) : [];
     const writeSummary = (where, count, options = {}) => {
-      const { silentNow = silent, colorNow = result.color !== false } = options;
+      const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
+        options;
       const write = options.write || ((line) => process.stdout.write(`${line}\n`));
       const mode = installUiMode({ silent: silentNow, color: colorNow });
       if (!mode) {
+        if (!warnedByNpm) {
+          writeDeprecations(deprecations, colorNow);
+        }
         if (!silentNow) {
           write(formatSummaryLine(count, startedAt));
         }
@@ -3409,6 +3453,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         npmVersion,
         deps,
         downloaded: Math.min(downloaded, count),
+        deprecations: mode.minimal ? [] : deprecations,
       });
       process.stdout.write(`${lines.join('\n')}\n`);
     };
@@ -3531,6 +3576,17 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           // What pacote would have logged extracting the Git dependencies, through npm's log.
           for (const message of gitWarnings) {
             log.warn(message);
+          }
+          // What reify would have logged extracting deprecated packages, through npm's log, unless
+          // the install UI shows them.
+          const npmColor = typeof npm.color === 'boolean' ? npm.color : result.color !== false;
+          const uiShowsWarnings = Boolean(
+            installUiMode({ silent: Boolean(npm.silent), color: npmColor }),
+          );
+          if (!uiShowsWarnings) {
+            for (const { id, message } of resultDeprecations(result)) {
+              log.warn('deprecated', `${id}: ${message}`);
+            }
           }
           const where = npm.prefix || cwd;
           rollbackWhere = where;
@@ -3731,7 +3787,8 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           //     scripts warning.
           writeSummary(where, effectiveAdded, {
             silentNow: Boolean(npm.silent),
-            colorNow: typeof npm.color === 'boolean' ? npm.color : result.color !== false,
+            colorNow: npmColor,
+            warnedByNpm: true,
             write: (line) => output.standard(line),
           });
           if (!npm.silent) {
