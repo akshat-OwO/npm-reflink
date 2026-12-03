@@ -214,6 +214,46 @@ function writeDeprecations(deprecations, color) {
   }
 }
 
+// A one-line download count on stderr while a cold Fast-Path prefetches tarballs, on a TTY and
+// unless npm is silent or prints JSON. `done()` clears it before anything else prints.
+function prefetchProgress(result, total) {
+  const json = process.env.npm_config_json === 'true' || process.argv.includes('--json');
+  if (
+    !process.stderr.isTTY ||
+    !process.stdout ||
+    !process.stdout.isTTY ||
+    result.loglevel === 'silent' ||
+    result.silent ||
+    json
+  ) {
+    return { tick() {}, done() {} };
+  }
+  const color = result.color !== false && !process.env.NO_COLOR;
+  const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+  let frame = 0;
+  let fetched = 0;
+  const render = () => {
+    const spin = color ? `\x1b[38;2;${UI_RGB.P}m${frames[frame]}\x1b[39m` : frames[frame];
+    const count = `${fetched}/${total}`;
+    process.stderr.write(
+      `\r\x1b[2K${spin} npm-reflink: downloading ${color ? `\x1b[1m${count}\x1b[22m` : count} packages`,
+    );
+    frame = (frame + 1) % frames.length;
+  };
+  render();
+  const timer = setInterval(render, 80);
+  timer.unref();
+  return {
+    tick() {
+      fetched += 1;
+    },
+    done() {
+      clearInterval(timer);
+      process.stderr.write('\r\x1b[2K');
+    },
+  };
+}
+
 // Whether to show the install UI, and how. `null` keeps npm's own summary line. `color` is npm's
 // `color` config: the UI is colored only on a TTY, and never under `NO_COLOR`.
 function installUiMode({ silent, color }) {
@@ -3807,9 +3847,12 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
             `ingest ${req.location}: ${res ? res.error || res.ingested : 'worker unavailable'}`,
           );
         }
+        progress.tick();
       };
       // Wait for every fetch, so none still runs beside npm after a fallback.
+      const progress = prefetchProgress(first, requests.length);
       const outcomes = await Promise.allSettled(requests.map(fetchAndIngest));
+      progress.done();
       debugLog(`prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms`);
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
       if (failed) {

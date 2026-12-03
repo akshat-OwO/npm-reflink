@@ -1427,6 +1427,10 @@ fn run_fast_path_inner(
                     result.status = FastPathStatus::Prefetch;
                     result.reason = None;
                     result.prefetch = requests;
+                    // The hook shows download progress only where npm would show output.
+                    result.silent = plan.loglevel == "silent";
+                    result.loglevel = plan.loglevel.clone();
+                    result.color = plan.color;
                     return Ok(result);
                 }
                 return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
