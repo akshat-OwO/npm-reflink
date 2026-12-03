@@ -4344,7 +4344,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -4395,10 +4395,9 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         let (tgz, int) = &tarballs[&route(name, version)];
         write_cacache_blob(cache.path(), int, tgz);
     }
-    let requested = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let holding = Arc::new(AtomicUsize::new(0));
-    let reg = {
+    // A registry that holds the new tarballs until `release`, and sets `requested` when npm asks
+    // for one.
+    let held_registry = |requested: &Arc<AtomicBool>, release: &Arc<AtomicBool>| {
         let routes: BTreeMap<String, Vec<u8>> = tarballs
             .iter()
             .map(|(route, (tgz, _))| (route.clone(), tgz.clone()))
@@ -4410,21 +4409,15 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         ]
         .map(str::to_owned)
         .to_vec();
-        let (requested, release, holding) = (
-            Arc::clone(&requested),
-            Arc::clone(&release),
-            Arc::clone(&holding),
-        );
+        let (requested, release) = (Arc::clone(requested), Arc::clone(release));
         LocalTarballRegistry::serve(move |_| {
             move |path: &str, _head: &str| {
                 if held.iter().any(|h| h == path) {
-                    holding.fetch_add(1, Ordering::SeqCst);
                     requested.store(true, Ordering::SeqCst);
                     let end = Instant::now() + Duration::from_secs(60);
                     while !release.load(Ordering::SeqCst) && Instant::now() < end {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    holding.fetch_sub(1, Ordering::SeqCst);
                 }
                 routes.get(path).map(|body| RegistryReply {
                     headers: Vec::new(),
@@ -4435,7 +4428,12 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     };
 
     let dir = proj.path();
-    let write_project = |deps: &[(&str, &str)]| {
+    let requested = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let reg = held_registry(&requested, &release);
+
+    let write_project = |reg: &LocalTarballRegistry, deps: &[(&str, &str)]| {
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
         let ranges: serde_json::Map<String, serde_json::Value> = deps
             .iter()
             .map(|(name, version)| ((*name).to_owned(), format!("^{version}").into()))
@@ -4480,7 +4478,6 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         )
         .unwrap();
     };
-    fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
     let npm = || {
         let mut c = hooked_npm_cmd(
             dir,
@@ -4502,7 +4499,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     };
 
     // 1. The old tree.
-    write_project(&old);
+    write_project(&reg, &old);
     let base = npm().arg("ci").output().unwrap();
     assert!(
         base.status.success(),
@@ -4514,7 +4511,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     // 2. `npm install` of the new tree falls back to npm (`existing-tree`), which retires
     //    `changer` and `gone`, moves the `@scope` link out of the way of `@scope/extra`, and then
     //    waits on the registry. Press Ctrl-C there, on a terminal.
-    write_project(&new);
+    write_project(&reg, &new);
     let scope_target = TempDir::new().unwrap();
     std::os::unix::fs::symlink(scope_target.path(), nm.join("@scope")).unwrap();
     let trigger = scratch.path().join("press-ctrl-c");
@@ -4587,14 +4584,13 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
 
     // 3. `npm ci` on npm's path empties `node_modules` before Arborist runs, so after Ctrl-C the
     //    line says so instead of claiming the old tree survived. `--no-color` drops the red mark.
-    //    First let go of the requests step 2 left held, so they don't queue the new ones.
+    //    It gets a registry of its own, so a request left over from step 2 can't press Ctrl-C
+    //    early or queue its downloads.
     release.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while holding.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    release.store(false, Ordering::SeqCst);
-    requested.store(false, Ordering::SeqCst);
+    let ci_requested = Arc::new(AtomicBool::new(false));
+    let ci_release = Arc::new(AtomicBool::new(false));
+    let ci_reg = held_registry(&ci_requested, &ci_release);
+    write_project(&ci_reg, &new);
     let ci_trigger = scratch.path().join("press-ctrl-c-ci");
     let mut ci = npm();
     ci.env("NPM_REFLINK_FAST_PATH", "0")
@@ -4603,7 +4599,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !requested.load(Ordering::SeqCst) {
+    while !ci_requested.load(Ordering::SeqCst) {
         assert!(
             Instant::now() < deadline,
             "npm ci never requested the new tarballs"
@@ -4639,7 +4635,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     assert_eq!(version_of("changer"), None, "{ci_out}");
 
     // 4. The next install completes the new tree.
-    release.store(true, Ordering::SeqCst);
+    ci_release.store(true, Ordering::SeqCst);
     let second = npm().arg("install").output().unwrap();
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     assert!(second.status.success(), "{second_stderr}");
