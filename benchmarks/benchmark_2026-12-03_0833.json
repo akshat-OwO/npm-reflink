@@ -1,0 +1,19 @@
+{
+  "title": "Installing into a fresh git worktree of microsoft/TypeScript",
+  "subtitle": "395 packages, warm cache or store, scripts/bench.sh on 2026-12-03. Lower is better.",
+  "footnote": "hyperfine means of 5 runs (1 warmup). Disk is the df block delta for one new worktree. Linux runs are in a Lima VM on an Apple M5.",
+  "filesystems": [
+    { "name": "macOS APFS",
+      "time": { "npm-reflink": 0.125, "npm-reflink-install": 0.122, "npm": 0.839, "pnpm": 0.245, "bun": 0.155 },
+      "disk": { "npm-reflink": 3.4, "npm-reflink-install": 3.4, "npm": 158.9, "pnpm": 5.1, "bun": 3.4 } },
+    { "name": "Linux Btrfs",
+      "time": { "npm-reflink": 0.076, "npm-reflink-install": 0.075, "npm": 1.012, "pnpm": 0.207, "bun": 0.065 },
+      "disk": { "npm-reflink": 3.9, "npm-reflink-install": 4.1, "npm": 179.0, "pnpm": 6.4, "bun": 3.7 } },
+    { "name": "Linux XFS (reflink=1)",
+      "time": { "npm-reflink": 0.033, "npm-reflink-install": 0.032, "npm": 1.082, "pnpm": 0.071, "bun": 0.028 },
+      "disk": { "npm-reflink": 1.6, "npm-reflink-install": 1.7, "npm": 185.3, "pnpm": 2.9, "bun": 1.4 } },
+    { "name": "Linux ext4",
+      "time": { "npm-reflink": 0.040, "npm-reflink-install": 0.036, "npm": 1.101, "pnpm": 0.079, "bun": 0.027 },
+      "disk": { "npm-reflink": 5.3, "npm-reflink-install": 5.3, "npm": 184.6, "pnpm": 9.7, "bun": 5.0 } }
+  ]
+}
