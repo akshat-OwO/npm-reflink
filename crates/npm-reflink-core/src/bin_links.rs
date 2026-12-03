@@ -564,6 +564,7 @@ mod tests {
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
+            color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,

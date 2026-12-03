@@ -627,6 +627,10 @@ pub fn rollback_publication(
     })
 }
 
+fn default_color() -> bool {
+    true
+}
+
 /// Single JSON object printed on `stdout` by `npm-reflink fast-path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -651,6 +655,9 @@ pub struct FastPathResult {
     pub foreground_scripts: bool,
     pub silent: bool,
     pub quiet: bool,
+    /// npm's `color` config allows color (the hook still checks for a TTY and `NO_COLOR`).
+    #[serde(default = "default_color")]
+    pub color: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
     /// Under `NPM_REFLINK_DEBUG=1`, every reason an eligibility or Script Policy fallback found,
@@ -773,6 +780,7 @@ impl FastPathResult {
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
+            color: plan.color,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
@@ -804,6 +812,7 @@ impl FastPathResult {
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
+            color: plan.color,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
@@ -830,6 +839,7 @@ impl FastPathResult {
             foreground_scripts: false,
             silent: false,
             quiet: false,
+            color: true,
             script_shell: None,
             reasons: Vec::new(),
             reason_count: 0,
@@ -4430,6 +4440,7 @@ mod tests {
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
+            color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,
@@ -4574,6 +4585,7 @@ mod tests {
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
+            color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,
@@ -4883,6 +4895,7 @@ mod tests {
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
             npm_umask: 0,
+            color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
             omit: BTreeSet::new(),
@@ -5110,6 +5123,7 @@ mod tests {
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
+            color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0o022,

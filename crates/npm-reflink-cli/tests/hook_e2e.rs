@@ -1209,11 +1209,12 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
         assert_eq!(parsed["added"], 3);
     }
 
-    // 4. Interactive TTY adds ` (npm-reflink)` suffix, while `--quiet` / `--silent` /
-    //    `--loglevel=silent` / `--json` omit it even on a TTY.
+    // 4. On a TTY, npm-reflink's install UI replaces npm's summary line: the full form by
+    //    default and with `--quiet` (npm still prints its summary then), one line with
+    //    `--silent` / `--loglevel=silent`, and no color under `NO_COLOR`.
     #[cfg(unix)]
     {
-        let tty_normal_cmd = {
+        let tty_cmd = |extra: &[&str], no_color: bool| {
             let mut c = hooked_npm_cmd(
                 proj.path(),
                 scratch.path(),
@@ -1222,61 +1223,86 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 &hook_path,
                 false,
             );
-            c.args(["ci", "--no-audit", "--no-fund"]);
+            c.args(["ci", "--no-audit", "--no-fund"]).args(extra);
+            if no_color {
+                c.env("NO_COLOR", "1");
+            }
             c
         };
-        if let Some(tty_out) = run_in_pty(&tty_normal_cmd) {
+        let strip_ansi = |text: &str| {
+            let mut out = String::new();
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                    for next in chars.by_ref() {
+                        if next.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else if ch != '\r' {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+        if let Some(tty_out) = run_in_pty(&tty_cmd(&[], false)) {
             assert!(tty_out.status.success());
-            let text = String::from_utf8_lossy(&tty_out.stdout);
+            let raw = String::from_utf8_lossy(&tty_out.stdout);
+            let text = strip_ansi(&raw);
+            for expected in [
+                "⣤⣶⣿⣿⣶⣆",
+                "npm-reflink v",
+                " · fast path",
+                "3 packages installed [",
+                "· 3 from store · 0 downloaded",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "TTY UI lacks {expected:?}: {text:?}"
+                );
+            }
             assert!(
-                text.contains("added 3 packages in ") && text.contains(" (npm-reflink)"),
-                "expected TTY summary with (npm-reflink) suffix, got: {text:?}"
+                text.lines().any(|l| l.starts_with("+ ") && l.contains('@')),
+                "TTY UI lists direct dependencies: {text:?}"
+            );
+            assert!(
+                !text.contains("added 3 packages"),
+                "the UI replaces npm's summary line: {text:?}"
+            );
+            assert!(
+                raw.contains("\u{1b}[38;2;170;55;123m"),
+                "the mark is plum: {raw:?}"
             );
 
-            let tty_quiet_cmd = {
-                let mut c = hooked_npm_cmd(
-                    proj.path(),
-                    scratch.path(),
-                    cache.path(),
-                    store.path(),
-                    &hook_path,
-                    false,
-                );
-                c.args(["ci", "--no-audit", "--no-fund", "--quiet"]);
-                c
-            };
-            let tty_quiet = run_in_pty(&tty_quiet_cmd).unwrap();
-            assert!(tty_quiet.status.success());
-            let quiet_text = String::from_utf8_lossy(&tty_quiet.stdout);
+            let quiet = run_in_pty(&tty_cmd(&["--quiet"], false)).unwrap();
+            assert!(quiet.status.success());
+            let quiet_text = strip_ansi(&String::from_utf8_lossy(&quiet.stdout));
             assert!(
-                quiet_text.contains("added 3 packages in "),
-                "expected summary on TTY --quiet, got: {quiet_text:?}"
+                quiet_text.contains("npm-reflink v") && quiet_text.contains("3 packages installed"),
+                "TTY --quiet keeps the full UI: {quiet_text:?}"
             );
+
+            let no_color = run_in_pty(&tty_cmd(&[], true)).unwrap();
+            assert!(no_color.status.success());
+            let no_color_raw = String::from_utf8_lossy(&no_color.stdout);
             assert!(
-                !quiet_text.contains("(npm-reflink)"),
-                "TTY --quiet must omit (npm-reflink) suffix, got: {quiet_text:?}"
+                no_color_raw.contains("npm-reflink v") && !no_color_raw.contains("\u{1b}["),
+                "NO_COLOR turns color off: {no_color_raw:?}"
             );
 
             for silent_flag in ["--silent", "--loglevel=silent"] {
-                let tty_silent_cmd = {
-                    let mut c = hooked_npm_cmd(
-                        proj.path(),
-                        scratch.path(),
-                        cache.path(),
-                        store.path(),
-                        &hook_path,
-                        false,
-                    );
-                    c.args(["ci", "--no-audit", "--no-fund", silent_flag]);
-                    c
-                };
-                let tty_silent = run_in_pty(&tty_silent_cmd).unwrap();
+                let tty_silent = run_in_pty(&tty_cmd(&[silent_flag], false)).unwrap();
                 assert!(tty_silent.status.success());
-                let silent_text = String::from_utf8_lossy(&tty_silent.stdout);
-                assert_eq!(
-                    silent_text.trim(),
-                    "",
-                    "TTY {silent_flag} must be silent, got: {silent_text:?}"
+                let silent_text = strip_ansi(&String::from_utf8_lossy(&tty_silent.stdout));
+                let lines: Vec<&str> = silent_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                assert_eq!(lines.len(), 1, "TTY {silent_flag}: {silent_text:?}");
+                assert!(
+                    lines[0].starts_with("npm-reflink: 3 packages installed ["),
+                    "TTY {silent_flag} shows the one-line form: {silent_text:?}"
                 );
             }
         }

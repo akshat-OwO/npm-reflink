@@ -165,18 +165,128 @@ function resolveBinary(fs, path) {
   return 'npm-reflink';
 }
 
-function formatSummaryLine(added, startedAt, quiet) {
-  const elapsedMs = Math.max(0, Date.now() - startedAt);
-  const dur = formatDuration(elapsedMs);
-  let line =
-    added === 0
-      ? `\nup to date in ${dur}`
-      : `\nadded ${added} package${added === 1 ? '' : 's'} in ${dur}`;
-  const isInteractiveTty = Boolean(process.stdout && process.stdout.isTTY);
-  if (isInteractiveTty && !quiet) {
-    line += ' (npm-reflink)';
+// npm's own summary line, printed off a TTY (on a TTY, the install UI replaces it).
+function formatSummaryLine(added, startedAt) {
+  const dur = formatDuration(Math.max(0, Date.now() - startedAt));
+  return added === 0
+    ? `\nup to date in ${dur}`
+    : `\nadded ${added} package${added === 1 ? '' : 's'} in ${dur}`;
+}
+
+// npm-reflink's install UI (#45, style B): shown in place of npm's summary line when stdout is a
+// TTY. Off a TTY, output stays npm's own (`formatSummaryLine`).
+//
+// The mark is `assets/icon.svg` rasterized to 24x16 braille dots (a dot is set where the icon
+// covers at least 30% of it), each cell colored plum or gold by what covers most of its dots.
+const UI_MARK_ROWS = ['   ⣤⣶⣿⣿⣶⣆', ' ⢀⣴⣿⣝⣿⣿⣿⣷⣦⡀', ' ⠈⠋⠉⠙⣾⣿⠟⠉⠛⠃', '     ⢸⠇'];
+const UI_MARK_COLORS = ['   PPPPPP', ' PPPPPPGGGG', ' PPPPPGGGGG', '     PG'];
+const UI_RGB = {
+  P: '170;55;123',
+  G: '216;165;27',
+  green: '78;201;122',
+};
+
+// Whether to show the install UI, and how. `null` keeps npm's own summary line. `color` is npm's
+// `color` config: the UI is colored only on a TTY, and never under `NO_COLOR`.
+function installUiMode({ silent, color }) {
+  if (!process.stdout || !process.stdout.isTTY) {
+    return null;
   }
-  return line;
+  const noColor = Boolean(process.env.NO_COLOR);
+  return { minimal: Boolean(silent), color: Boolean(color) && !noColor };
+}
+
+// What the UI lists from the lockfile: `deps`, the packages the project depends on directly that
+// this install put in `node_modules`, as `[name, version]` sorted by name; and `total`, the
+// number of packages the lockfile installs (links excluded).
+function installUiData(fs, path, where) {
+  let pkg;
+  let lock;
+  try {
+    pkg = JSON.parse(fs.readFileSync(path.join(where, 'package.json'), 'utf8'));
+    lock = JSON.parse(fs.readFileSync(path.join(where, 'package-lock.json'), 'utf8'));
+  } catch {
+    return { deps: [], total: 0 };
+  }
+  const packages = (lock && lock.packages) || {};
+  let total = 0;
+  for (const [loc, entry] of Object.entries(packages)) {
+    if (loc.includes('node_modules/') && entry && !entry.link) {
+      total += 1;
+    }
+  }
+  const names = new Set();
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const deps = pkg && pkg[field];
+    if (deps && typeof deps === 'object') {
+      for (const name of Object.keys(deps)) {
+        names.add(name);
+      }
+    }
+  }
+  const out = [];
+  for (const name of [...names].sort()) {
+    const entry = packages[`node_modules/${name}`];
+    if (!entry || typeof entry.version !== 'string') {
+      continue;
+    }
+    // Omitted (`--omit=dev`) or trashed optional dependencies weren't installed.
+    if (!fs.existsSync(path.join(where, 'node_modules', name))) {
+      continue;
+    }
+    out.push([name, entry.version]);
+  }
+  return { deps: out, total };
+}
+
+// The UI's lines. `added` is 0 when the tree was already up to date (`noop`); `total` is then the
+// number of packages checked. `downloaded` counts the tarballs fetched before Materialization.
+function renderInstallUi(mode, { added, total, elapsedMs, npmVersion, deps, downloaded }) {
+  const paint = (rgb, s) => (mode.color ? `\x1b[38;2;${rgb}m${s}\x1b[39m` : s);
+  const bold = (s) => (mode.color ? `\x1b[1m${s}\x1b[22m` : s);
+  const dim = (s) => (mode.color ? `\x1b[2m${s}\x1b[22m` : s);
+  const time = dim(`[${formatDuration(elapsedMs)}]`);
+  const plural = (n) => `${n} package${n === 1 ? '' : 's'}`;
+  const upToDate = added === 0;
+  if (mode.minimal) {
+    return [
+      upToDate
+        ? `npm-reflink: up to date ${time}`
+        : `npm-reflink: ${plural(added)} installed ${time}`,
+    ];
+  }
+  const fromStore = Math.max(0, added - downloaded);
+  const text = [
+    bold(`npm-reflink v${HOOK_VERSION}`),
+    dim(`npm ${npmVersion} · fast path`),
+    dim(
+      upToDate
+        ? `${plural(total)} · up to date`
+        : `${plural(added)} · ${fromStore} from store`,
+    ),
+  ];
+  const lines = UI_MARK_ROWS.map((row, i) => {
+    let mark = '';
+    for (let c = 0; c < row.length; c++) {
+      const k = UI_MARK_COLORS[i][c];
+      mark += k && k !== ' ' ? paint(UI_RGB[k], row[c]) : row[c];
+    }
+    const label = i >= 1 && i <= 3 ? text[i - 1] : '';
+    return label ? `${mark}${' '.repeat(13 - row.length)}${label}` : mark;
+  });
+  if (!upToDate && deps.length > 0) {
+    lines.push('');
+    for (const [name, version] of deps) {
+      lines.push(`${paint(UI_RGB.green, '+')} ${name}${dim(`@${version}`)}`);
+    }
+  }
+  lines.push('');
+  lines.push(
+    upToDate
+      ? `Checked ${plural(total)} ${dim('(no changes)')} ${time}`
+      : `${paint(UI_RGB.green, plural(added))} installed ${time} ${dim(`· ${fromStore} from store · ${downloaded} downloaded`)}`,
+  );
+  return lines;
 }
 
 function hasRootLifecycleScripts(fs, path, cwd, events) {
@@ -3194,7 +3304,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
       }
       const { status } = res.result;
       if (status === 'done' || status === 'noop') {
-        return { result: res.result, warnings: [] };
+        return { result: res.result, warnings: [], downloaded: requests.length };
       }
       reportReasons(res.result);
       return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
@@ -3221,7 +3331,13 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           .catch((err) => ({ fallback: `fast-path failed (${err && err.message})` }))
           .then((outcome) => {
             if (outcome.result) {
-              startFinish(outcome.result, runNpm, outcome.warnings, outcome.npmConfig);
+              startFinish(
+                outcome.result,
+                runNpm,
+                outcome.warnings,
+                outcome.npmConfig,
+                outcome.downloaded || 0,
+              );
               return;
             }
             fallBackToNpm(outcome.fallback);
@@ -3259,20 +3375,43 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     // Steps 8 onward, once the Fast-Path is done: `runNpm` loads npm's main module, for when the
     // published tree still needs npm to run its scripts. `npmConfig` is the config `gitFastPath`
     // loaded (see `loadNpmConfig`), if it ran.
-    function startFinish(result, runNpm, gitWarnings = [], npmConfig = null) {
+    function startFinish(result, runNpm, gitWarnings = [], npmConfig = null, downloaded = 0) {
     const scriptPlan = Array.isArray(result.scriptPlan) ? result.scriptPlan : [];
     const unreviewedScripts = Array.isArray(result.unreviewedScripts)
       ? result.unreviewedScripts
       : [];
     const ignoreScripts = Boolean(result.ignoreScripts);
     const silent = Boolean(result.silent);
-    const quiet = Boolean(result.quiet);
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
     const publishedTrees =
       result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
     // Armed from here until the dependency and workspace scripts are done (see
     // `armInterruptRollback`). `rollbackWhere` becomes npm's prefix once npm loads.
     let rollbackWhere = cwd;
+
+    // npm's summary line, or the install UI on a TTY (see `renderInstallUi`). `silentNow` and
+    // `colorNow` are npm's own once it has loaded; `write` is npm's output channel then.
+    const writeSummary = (where, count, options = {}) => {
+      const { silentNow = silent, colorNow = result.color !== false } = options;
+      const write = options.write || ((line) => process.stdout.write(`${line}\n`));
+      const mode = installUiMode({ silent: silentNow, color: colorNow });
+      if (!mode) {
+        if (!silentNow) {
+          write(formatSummaryLine(count, startedAt));
+        }
+        return;
+      }
+      const { deps, total } = installUiData(fs, path, where);
+      const lines = renderInstallUi(mode, {
+        added: count,
+        total,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        npmVersion,
+        deps,
+        downloaded: Math.min(downloaded, count),
+      });
+      process.stdout.write(`${lines.join('\n')}\n`);
+    };
     const disarmInterrupt =
       scriptPlan.length > 0 && publishedTrees.length > 0
         ? armInterruptRollback(() =>
@@ -3364,9 +3503,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
       } catch {
         // Best-effort refresh.
       }
-      if (!silent) {
-        process.stdout.write(`${formatSummaryLine(added, startedAt, quiet)}\n`);
-      }
+      writeSummary(buildCache.where, added);
       process.exitCode = 0;
     };
 
@@ -3590,12 +3727,14 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
             }
           }
 
-          // 8c. Emit summary line and npm 11.20+/12+ unreviewed/blocked scripts warning.
+          // 8c. Emit the summary (or the install UI) and npm 11.20+/12+ unreviewed/blocked
+          //     scripts warning.
+          writeSummary(where, effectiveAdded, {
+            silentNow: Boolean(npm.silent),
+            colorNow: typeof npm.color === 'boolean' ? npm.color : result.color !== false,
+            write: (line) => output.standard(line),
+          });
           if (!npm.silent) {
-            const loglevel = npm.config.get('loglevel');
-            const isQuiet = loglevel === 'warn' || loglevel === 'error';
-            output.standard(formatSummaryLine(effectiveAdded, startedAt, isQuiet));
-
             const remainingUnreviewed = reportableUnreviewed.filter(
               (entry) => !trashedLocations.has(entry.location),
             );
@@ -3619,9 +3758,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         return;
       }
 
-      if (!silent) {
-        process.stdout.write(`${formatSummaryLine(added, startedAt, quiet)}\n`);
-      }
+      writeSummary(cwd, added);
 
       process.exitCode = 0;
     };
