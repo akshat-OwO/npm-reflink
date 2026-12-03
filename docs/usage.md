@@ -19,8 +19,14 @@ Open a new shell after `enable`. It edits `~/.zshrc` (or `$ZDOTDIR/.zshrc`), `~/
 | Command | What it does |
 | --- | --- |
 | `npm-reflink status` | Shows Package Store usage and whether the hook is active in this shell. |
-| `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support between the store and the current directory, and npm. Prints a fix for each problem it finds. |
+| `npm-reflink doctor [--benchmark [--runs 3]] [--json]` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support between the store and the current directory, and npm. Prints a fix for each problem it finds. `--benchmark` also times `npm ci` on the current project with and without npm-reflink. See [Benchmarking your project](#benchmarking-your-project). `--json` prints the results as JSON. |
 | `npm-reflink gc [--older-than 30d] [--dry-run]` | Deletes Store Entries that weren't used recently. If an install is using the store, `gc` deletes nothing and reports that the store is busy. See [How `gc` measures last use](#how-gc-measures-last-use). |
+
+### Benchmarking your project
+
+`npm-reflink doctor --benchmark` measures what npm-reflink saves on your machine, like `pnpm doctor --benchmark`. Run it in a project directory with a `package.json` and a `package-lock.json` (lockfile version 2 or later). It copies those files and `.npmrc` into a scratch directory inside the project (`.npm-reflink-benchmark-<pid>`), then runs `npm ci --ignore-scripts --no-audit --no-fund` there with npm-reflink off and on, alternating the order. Before the timed runs, it installs once each way to warm the npm cache and the Package Store, so it times warm installs of a fresh checkout. It reports the median of `--runs` installs each way (default 3, at most 50) and whether npm-reflink took the Fast-Path Install. It deletes the scratch directory when it finishes, and your project's `node_modules` isn't touched.
+
+It skips projects that use workspaces or `file:` and `link:` dependencies, because their copy would not install the same tree.
 
 ### How `gc` measures last use
 

@@ -1,0 +1,225 @@
+#!/usr/bin/env node
+// Local npm registry mirror for scripts/bench.sh, with an emulated network link.
+//
+//   node scripts/bench-registry.mjs --dir <mirror dir> --port <port> --mode record|replay
+//     [--upstream https://registry.npmjs.org] [--rtt-ms 50] [--bandwidth-mbit 200]
+//
+// `record` forwards each request to the upstream registry, stores the response under --dir, and
+// serves it. `replay` serves only stored responses, so timed runs never touch the internet and
+// every run sees the same packuments. A request replay can't answer gets a 404 and a line in
+// <dir>/misses.log, which bench.sh checks after each scenario. Every request goes to
+// <dir>/access.log.
+//
+// Packuments are stored per Accept kind (npm 11 asks for full documents, pnpm and bun for
+// abbreviated ones), gzip-compressed as the registry sends them. Tarball URLs inside packuments
+// are rewritten to this server. If-None-Match gets a 304 when the stored ETag matches.
+//
+// The link emulation, after pnpm's benchmark registry: every response waits one round trip before
+// its first byte, the first response on a new connection waits one more (the TCP handshake), and
+// all response bodies share one token bucket, so opening more connections buys no extra
+// bandwidth. Plain HTTP on loopback has no TLS handshake, which a real
+// registry adds.
+//
+// Prints `ready <port>` on stdout once listening. Stops on SIGINT or SIGTERM.
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, existsSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
+
+function parseArgs(argv) {
+  const out = {
+    dir: '',
+    port: 0,
+    mode: 'replay',
+    upstream: 'https://registry.npmjs.org',
+    rttMs: 0,
+    bandwidthMbit: 0,
+  };
+  for (let i = 0; i < argv.length; i += 2) {
+    const [flag, value] = [argv[i], argv[i + 1]];
+    if (value === undefined) throw new Error(`missing value for ${flag}`);
+    switch (flag) {
+      case '--dir': out.dir = value; break;
+      case '--port': out.port = Number(value); break;
+      case '--mode': out.mode = value; break;
+      case '--upstream': out.upstream = value.replace(/\/+$/, ''); break;
+      case '--rtt-ms': out.rttMs = Number(value); break;
+      case '--bandwidth-mbit': out.bandwidthMbit = Number(value); break;
+      default: throw new Error(`unknown option ${flag}`);
+    }
+  }
+  if (!out.dir) throw new Error('--dir is required');
+  if (!(out.port > 0)) throw new Error('--port is required: stored packuments name its origin');
+  if (out.mode !== 'record' && out.mode !== 'replay') throw new Error('--mode is record or replay');
+  return out;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const entriesDir = join(opts.dir, 'entries');
+mkdirSync(entriesDir, { recursive: true });
+// Stored packuments point their tarball URLs at the origin they were recorded on, so a mirror
+// only replays on that port.
+const origin = `http://127.0.0.1:${opts.port}`;
+const originFile = join(opts.dir, 'origin');
+if (existsSync(originFile)) {
+  const recorded = readFileSync(originFile, 'utf8').trim();
+  if (recorded !== origin) {
+    throw new Error(`mirror in ${opts.dir} was recorded for ${recorded}, not ${origin}`);
+  }
+} else {
+  writeFileSync(originFile, `${origin}\n`);
+}
+const missLog = join(opts.dir, 'misses.log');
+// Every request, so a run that bypassed the mirror shows up as missing lines.
+const accessLog = join(opts.dir, 'access.log');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// One token bucket for every response body: bytes leave at most at --bandwidth-mbit in total.
+const bytesPerMs = opts.bandwidthMbit > 0 ? (opts.bandwidthMbit * 1e6) / 8 / 1000 : 0;
+let bucketFreeAt = 0;
+function reserve(bytes) {
+  const now = performance.now();
+  const start = Math.max(now, bucketFreeAt);
+  bucketFreeAt = start + bytes / bytesPerMs;
+  return bucketFreeAt - now;
+}
+
+async function sendThrottled(res, body) {
+  const chunk = 16 * 1024;
+  for (let off = 0; off < body.length; off += chunk) {
+    const part = body.subarray(off, off + chunk);
+    if (bytesPerMs > 0) {
+      const wait = reserve(part.length);
+      if (wait > 1) await sleep(wait);
+    }
+    if (!res.write(part)) await new Promise((resolve) => res.once('drain', resolve));
+  }
+  res.end();
+}
+
+// Abbreviated ("corgi") and full packuments are different documents at the same URL.
+function acceptKind(req, path) {
+  if (path.includes('/-/')) return 'tarball';
+  const accept = req.headers.accept || '';
+  return accept.includes('application/vnd.npm.install-v1+json') ? 'corgi' : 'full';
+}
+
+function entryPath(kind, path) {
+  const key = createHash('sha256').update(`${kind}\n${path}`).digest('hex');
+  return join(entriesDir, key.slice(0, 2), key);
+}
+
+function load(file) {
+  if (!existsSync(`${file}.json`)) return null;
+  const meta = JSON.parse(readFileSync(`${file}.json`, 'utf8'));
+  return { meta, body: readFileSync(file) };
+}
+
+function store(file, meta, body) {
+  mkdirSync(join(file, '..'), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  writeFileSync(tmp, body);
+  renameSync(tmp, file);
+  writeFileSync(`${tmp}.json`, JSON.stringify(meta));
+  renameSync(`${tmp}.json`, `${file}.json`);
+}
+
+const KEEP_HEADERS = ['content-type', 'cache-control', 'etag', 'last-modified'];
+const inflight = new Map();
+const seenSockets = new WeakSet();
+
+async function record(kind, path, file) {
+  const headers = { 'accept-encoding': 'gzip', 'user-agent': 'npm-reflink-bench-registry' };
+  if (kind === 'corgi') {
+    headers.accept = 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*';
+  } else if (kind === 'full') {
+    headers.accept = 'application/json';
+  }
+  const res = await fetch(`${opts.upstream}${path}`, { headers, redirect: 'follow' });
+  const raw = Buffer.from(await res.arrayBuffer());
+  // fetch decodes gzip, so `raw` is the plain body.
+  const meta = { status: res.status, headers: {} };
+  for (const h of KEEP_HEADERS) {
+    const v = res.headers.get(h);
+    if (v) meta.headers[h] = v;
+  }
+  let body = raw;
+  if (kind !== 'tarball' && res.status === 200) {
+    // Point tarball URLs at this mirror. Clients replace the host of `resolved` URLs in
+    // lockfiles themselves (npm's `replace-registry-host`), but packuments are used as served.
+    body = Buffer.from(raw.toString('utf8').split(`${opts.upstream}/`).join(`${origin}/`));
+  }
+  if (kind !== 'tarball') {
+    body = gzipSync(body);
+    meta.headers['content-encoding'] = 'gzip';
+  }
+  if (res.status === 200 || res.status === 404) store(file, meta, body);
+  return { meta, body };
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    // Scoped names arrive as `@scope%2fname` or `@scope/name`; store both under one key.
+    const path = decodeURIComponent(url.pathname).replace(/^\/(@[^/]+)\//, '/$1%2f');
+    const kind = acceptKind(req, path);
+    appendFileSync(accessLog, `${req.method} ${kind} ${path}\n`);
+    const file = entryPath(kind, path);
+    if (opts.rttMs > 0) {
+      // One round trip for the request, and one more for the handshake on a new connection.
+      const fresh = !seenSockets.has(req.socket);
+      seenSockets.add(req.socket);
+      await sleep(fresh ? 2 * opts.rttMs : opts.rttMs);
+    }
+
+    let entry = load(file);
+    if (!entry && opts.mode === 'record') {
+      const key = `${kind}\n${path}`;
+      if (!inflight.has(key)) {
+        inflight.set(key, record(kind, path, file).finally(() => inflight.delete(key)));
+      }
+      entry = await inflight.get(key);
+    }
+    if (!entry) {
+      appendFileSync(missLog, `${req.method} ${kind} ${path}\n`);
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not in bench mirror"}');
+      return;
+    }
+
+    const { meta, body } = entry;
+    const etag = meta.headers.etag;
+    if (etag && req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { etag, 'cache-control': meta.headers['cache-control'] || '' });
+      res.end();
+      return;
+    }
+    let out = body;
+    const headers = { ...meta.headers };
+    if (headers['content-encoding'] === 'gzip' && !/\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      out = gunzipSync(body);
+      delete headers['content-encoding'];
+    }
+    headers['content-length'] = String(out.length);
+    res.writeHead(meta.status, headers);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    await sendThrottled(res, out);
+  } catch (err) {
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
+    res.end(String(err && err.message));
+  }
+});
+
+server.keepAliveTimeout = 60_000;
+
+server.listen(opts.port, '127.0.0.1', () => {
+  process.stdout.write(`ready ${server.address().port}\n`);
+});
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => server.close(() => process.exit(0)));
+}

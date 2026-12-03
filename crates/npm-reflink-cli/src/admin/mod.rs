@@ -4,6 +4,7 @@
 //! that snapshot, so tests can run each command against a temporary `HOME`.
 
 mod atomic;
+mod benchmark;
 mod doctor;
 mod gc;
 mod node_options;
@@ -64,7 +65,20 @@ pub struct GcArgs {
 
 /// Arguments for `npm-reflink doctor`.
 #[derive(Debug, Args)]
-pub struct DoctorArgs {}
+pub struct DoctorArgs {
+    /// Also time `npm ci` with and without npm-reflink in a copy of this project, using this
+    /// machine's npm cache and Package Store. Runs with `--ignore-scripts`.
+    #[arg(long)]
+    benchmark: bool,
+
+    /// Timed runs of each install for `--benchmark`, after one warm-up of each.
+    #[arg(long, default_value_t = 3, requires = "benchmark", value_parser = clap::value_parser!(u32).range(1..=50))]
+    runs: u32,
+
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
+}
 
 /// Runs `npm-reflink enable`.
 pub fn run_enable(args: EnableArgs) -> ExitCode {
@@ -105,7 +119,7 @@ pub fn run_gc(args: GcArgs) -> ExitCode {
 }
 
 /// Runs `npm-reflink doctor`.
-pub fn run_doctor(_args: DoctorArgs) -> ExitCode {
+pub fn run_doctor(args: DoctorArgs) -> ExitCode {
     report(AdminEnv::from_process().map(|env| {
         let exe = current_exe();
         let checks = doctor::checks(&doctor::DoctorInputs {
@@ -114,8 +128,32 @@ pub fn run_doctor(_args: DoctorArgs) -> ExitCode {
             bin_path: exe.as_deref(),
             probe: &npm_reflink_fs::probe,
         });
-        print!("{}", doctor::render(&checks));
-        if checks.iter().any(|c| c.level == doctor::Level::Fail) {
+        let bench = args.benchmark.then(|| {
+            benchmark::run(&env, args.runs, &mut |line| {
+                eprintln!("npm-reflink doctor --benchmark: {line}");
+            })
+        });
+        if args.json {
+            let mut out = serde_json::json!({ "checks": doctor::to_json(&checks) });
+            if let Some(bench) = &bench {
+                out["benchmark"] = benchmark::to_json(bench, args.runs);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+            );
+        } else {
+            let mut text = doctor::render(&checks);
+            if let Some(bench) = &bench {
+                // Above the summary line, with the checks.
+                let summary_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
+                text.insert_str(summary_at, &benchmark::render(&env, bench, args.runs));
+            }
+            print!("{text}");
+        }
+        if checks.iter().any(|c| c.level == doctor::Level::Fail)
+            || bench.as_ref().is_some_and(benchmark::Benchmark::failed)
+        {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS

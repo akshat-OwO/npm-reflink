@@ -125,6 +125,25 @@ pub fn render(checks: &[Check]) -> String {
     out
 }
 
+/// The checks as JSON, for `doctor --json`.
+pub fn to_json(checks: &[Check]) -> serde_json::Value {
+    checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "level": match check.level {
+                    Level::Ok => "ok",
+                    Level::Warn => "warn",
+                    Level::Fail => "fail",
+                },
+                "label": check.label,
+                "detail": check.detail,
+                "help": check.help,
+            })
+        })
+        .collect()
+}
+
 fn version_check(inputs: &DoctorInputs<'_>) -> Check {
     let env = inputs.env;
     let hook = env.hook_path();
