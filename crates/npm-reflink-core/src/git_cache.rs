@@ -47,7 +47,7 @@ const SECRET_LEN: usize = 32;
 
 /// Version of the rendered key. Bump it when the key's fields or their meaning change, so old
 /// records are never read under the new meaning.
-const KEY_VERSION: u32 = 5;
+const KEY_VERSION: u32 = 6;
 
 static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,11 +55,11 @@ static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// npm's precedence order.
 const CONFIG_LAYERS: [&str; 5] = ["default", "builtin", "global", "user", "env"];
 
-/// The config keys (any case, `-` or `_`) left out of every layer of [`CONFIG_LAYERS`]. Every
-/// other key stays in, even a location or an output setting: npm exports a set value to the
-/// `prepare` script, which may read it, and an extra miss is cheaper than a wrong hit.
+/// The config keys (any case, `-` or `_`) left out of every layer of [`CONFIG_LAYERS`], beside
+/// [`OUTPUT_ONLY_CONFIG`]. Every other key stays in, even a location: npm exports a set value to
+/// the `prepare` script, which may read it, and an extra miss is cheaper than a wrong hit.
 ///
-/// The one exception is a deliberate trade-off, not a proof that the key can't matter:
+/// `local-prefix` is a deliberate trade-off, not a proof that the key can't matter:
 /// `local-prefix` only says where the consuming project lives, so keying on it would make every
 /// new worktree miss and defeat sharing prepared builds across worktrees (pnpm doesn't key on the
 /// consumer's location either). The inner `npm install` takes its own local prefix from the clone
@@ -74,6 +74,29 @@ const EXCLUDED_CONFIG: &[&str] = &["local-prefix"];
 /// Variable names are case-sensitive, so another spelling, such as a user's own
 /// `NPM_CONFIG_LOCAL_PREFIX`, reaches the `prepare` script separately and stays in the key.
 const EXCLUDED_RAW_ENV: &[&str] = &["npm_config_local_prefix"];
+
+/// npm-defined config keys that change only npm's own output or its interactive commands, never
+/// what an install script builds. They are left out of every layer, and out of `rawEnv` under any
+/// variable name npm's `Config#loadEnv` reads as them, so a wrapper's `npm_config_update_notifier`,
+/// a `--foreground-scripts` run, or a terminal that changes npm's `progress`, `color`, `unicode`,
+/// `editor`, or `shell` defaults shares a key with a plain run. A script can still read their
+/// `npm_config_*` variables; one whose output depends on them keeps its first result. Keys a
+/// script or a build tool reads for its work (`nodedir`, `python`, registries, a package's own
+/// mirror settings) stay in. See `docs/adr/0005-config-in-git-and-build-keys.md`.
+pub(crate) const OUTPUT_ONLY_CONFIG: &[&str] = &[
+    "audit",
+    "color",
+    "editor",
+    "foreground-scripts",
+    "fund",
+    "loglevel",
+    "package",
+    "progress",
+    "shell",
+    "timing",
+    "unicode",
+    "update-notifier",
+];
 
 /// Errors from building a [`GitKey`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -259,6 +282,13 @@ impl GitKeyInputs {
 }
 
 impl PreparedGitKey {
+    /// A short keyed digest of the configuration alone, for `NPM_REFLINK_DEBUG` logs: two lookups
+    /// with different hints keyed on different config. It uses its own label, so it never equals
+    /// a digest in a stored key.
+    pub fn config_hint(&self, secret: &KeySecret) -> String {
+        config_hint(secret, &self.config)
+    }
+
     /// The key under the store's `secret`. The configuration enters only as an HMAC-SHA256
     /// digest of its canonical JSON (object keys sorted), so the rendered key never holds a
     /// config value, an environment variable, or a token.
@@ -286,9 +316,15 @@ pub(crate) enum CliLayer {
 }
 
 /// The parts of the hook's `config` a key holds: every one of `layers` without
-/// [`EXCLUDED_CONFIG`], the raw variables without [`EXCLUDED_RAW_ENV`], and `cli` as `cli_layer`
-/// says. `None` when any of them is missing or malformed. `serde_json` maps are sorted, so the
-/// JSON is canonical.
+/// [`EXCLUDED_CONFIG`] and [`OUTPUT_ONLY_CONFIG`], the raw variables without [`EXCLUDED_RAW_ENV`]
+/// and the variables npm reads as [`OUTPUT_ONLY_CONFIG`], and `cli` as `cli_layer` says. `None`
+/// when any of them is missing or malformed. `serde_json` maps are sorted, so the JSON is
+/// canonical.
+///
+/// The `env` layer is left out when [`env_layer_follows_raw_env`] holds: npm parsed it from the
+/// same variables `rawEnv` holds verbatim, so it adds nothing a script could see. That keeps a
+/// nested `npm ci`, whose parent npm already exported `cache`, `prefix`, and the like into its
+/// environment, on the same key as the same `npm ci` run directly.
 pub(crate) fn effective_config(
     config: Option<&Value>,
     layers: &[&str],
@@ -297,30 +333,39 @@ pub(crate) fn effective_config(
     let Some(Value::Object(given)) = config else {
         return None;
     };
-    let mut kept = serde_json::Map::new();
-    for &name in layers {
-        let Some(Value::Object(layer)) = given.get(name) else {
-            return None;
-        };
-        let layer = layer
-            .iter()
-            .filter(|(key, _)| {
-                let normalized = key.to_ascii_lowercase().replace('_', "-");
-                !EXCLUDED_CONFIG.contains(&normalized.as_str())
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        kept.insert(name.to_owned(), Value::Object(layer));
-    }
     let Some(Value::Object(raw_env)) = given.get("rawEnv") else {
         return None;
     };
     if raw_env.values().any(|value| !value.is_string()) {
         return None;
     }
+    let skip_env_layer = env_layer_follows_raw_env(raw_env);
+    let mut kept = serde_json::Map::new();
+    for &name in layers {
+        let Some(Value::Object(layer)) = given.get(name) else {
+            return None;
+        };
+        if name == "env" && skip_env_layer {
+            continue;
+        }
+        let layer = layer
+            .iter()
+            .filter(|(key, _)| {
+                let normalized = key.to_ascii_lowercase().replace('_', "-");
+                !EXCLUDED_CONFIG.contains(&normalized.as_str())
+                    && !OUTPUT_ONLY_CONFIG.contains(&normalized.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        kept.insert(name.to_owned(), Value::Object(layer));
+    }
     let raw_env = raw_env
         .iter()
-        .filter(|(name, _)| !EXCLUDED_RAW_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            !EXCLUDED_RAW_ENV.contains(&name.as_str())
+                && !env_config_key(name)
+                    .is_some_and(|key| OUTPUT_ONLY_CONFIG.contains(&key.as_str()))
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     kept.insert("rawEnv".to_owned(), Value::Object(raw_env));
@@ -331,6 +376,57 @@ pub(crate) fn effective_config(
         kept.insert("cli".to_owned(), cli.clone());
     }
     Some(Value::Object(kept))
+}
+
+/// The config key npm's `Config#loadEnv` reads a variable as: the name after a case-insensitive
+/// `npm_config_` prefix, lowercased with every `_` but a leading one turned into `-`, or as is
+/// when it starts with `//`. `None` for any other variable.
+fn env_config_key(name: &str) -> Option<String> {
+    let prefix = name.get(..11)?;
+    if !prefix.eq_ignore_ascii_case("npm_config_") {
+        return None;
+    }
+    let rest = &name[11..];
+    if rest.starts_with("//") {
+        return Some(rest.to_owned());
+    }
+    Some(
+        rest.char_indices()
+            .map(|(i, c)| {
+                if c == '_' && i > 0 {
+                    '-'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether npm's `env` layer is a function of `raw_env` alone, so a key that holds `raw_env`
+/// needs no `env` layer. npm builds that layer from the non-empty `npm_config_*` variables, with
+/// `${VAR}` replaced and parsed by type. Without a `${` in any of them, nothing outside `raw_env`
+/// enters it. When two variables name the same key, the one npm reads last wins, and that order
+/// isn't in `raw_env`, so a collision keeps the layer too.
+fn env_layer_follows_raw_env(raw_env: &serde_json::Map<String, Value>) -> bool {
+    let mut keys = BTreeSet::new();
+    for (name, value) in raw_env {
+        let Some(value) = value.as_str() else {
+            return false;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        if value.contains("${") {
+            return false;
+        }
+        if let Some(key) = env_config_key(name)
+            && !keys.insert(key)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The canonical identity of one Git dependency prepared by one toolchain.
@@ -404,6 +500,14 @@ pub fn normalize_git_resolved(resolved: &str) -> Result<String, GitKeyError> {
         None => rest.to_owned(),
     };
     Ok(format!("{scheme}://{rest}#{fragment}"))
+}
+
+/// The first 12 hex digits of a keyed digest of `config` under its own label; see
+/// [`PreparedGitKey::config_hint`].
+pub(crate) fn config_hint(secret: &KeySecret, config: &Value) -> String {
+    let mut hint = json_digest(secret, b"config-hint", config);
+    hint.truncate(12);
+    hint
 }
 
 /// Keyed digest of `value` as JSON, labeled so equal JSON in two fields digests differently.
@@ -675,7 +779,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                r#"{{"abi":"127","arch":"arm64","config":"{config}","ignoreScripts":false,"libc":null,"node":"22","nodeEnv":null,"npm":"11.6.2","platform":"darwin","resolved":"git+ssh://git@github.com/o/r.git#{SHA}","source":"clone","v":5}}"#
+                r#"{{"abi":"127","arch":"arm64","config":"{config}","ignoreScripts":false,"libc":null,"node":"22","nodeEnv":null,"npm":"11.6.2","platform":"darwin","resolved":"git+ssh://git@github.com/o/r.git#{SHA}","source":"clone","v":6}}"#
             )
         );
         assert_eq!(config.len(), 64);
@@ -716,8 +820,8 @@ mod tests {
             ("default cache", |c| {
                 c["default"]["cache"] = json!(["string", "/elsewhere"])
             }),
-            ("default progress", |c| {
-                c["default"]["progress"] = json!(["boolean", false])
+            ("default nodedir", |c| {
+                c["default"]["nodedir"] = json!(["string", "/opt/node"])
             }),
             ("builtin", |c| {
                 c["builtin"]["save-exact"] = json!(["boolean", true])
@@ -752,17 +856,30 @@ mod tests {
             ("user nested empty", |c| {
                 c["user"]["section"] = json!(["object", {}])
             }),
-            ("env", |c| {
-                c["env"]["legacy-peer-deps"] = json!(["boolean", false])
+            ("env from replacement", |c| {
+                c["rawEnv"]["npm_config_registry"] = json!("${REG}");
+                c["env"]["registry"] = json!(["string", "https://a.example/"]);
             }),
-            ("env loglevel", |c| {
-                c["env"]["loglevel"] = json!(["string", "silly"])
+            ("env from other replacement", |c| {
+                c["rawEnv"]["npm_config_registry"] = json!("${REG}");
+                c["env"]["registry"] = json!(["string", "https://b.example/"]);
+            }),
+            ("env from colliding names", |c| {
+                c["rawEnv"]["NPM_CONFIG_LEGACY_PEER_DEPS"] = json!("false");
+                c["env"]["legacy-peer-deps"] = json!(["boolean", false]);
+            }),
+            ("env from other colliding names", |c| {
+                c["rawEnv"]["NPM_CONFIG_LEGACY_PEER_DEPS"] = json!("false");
+                c["env"]["legacy-peer-deps"] = json!(["boolean", true]);
             }),
             ("raw env value", |c| {
                 c["rawEnv"]["npm_config_legacy_peer_deps"] = json!("1")
             }),
             ("raw env empty", |c| {
-                c["rawEnv"]["npm_config_progress"] = json!("")
+                c["rawEnv"]["npm_config_nodedir"] = json!("")
+            }),
+            ("raw env custom", |c| {
+                c["rawEnv"]["npm_config_fixture_binary_host"] = json!("https://mirror.example/")
             }),
             ("cli", |c| c["cli"][1] = json!("--no-force")),
             ("cli cache", |c| c["cli"][2] = json!("--cache=/elsewhere")),
@@ -822,6 +939,101 @@ mod tests {
             assert_ne!(first, base, "{spelling}");
             assert_ne!(first, second, "{spelling}");
         }
+    }
+
+    #[test]
+    fn output_settings_and_a_parent_npm_exports_share_a_key() {
+        let base = key(&inputs());
+        for edit in [
+            (|c: &mut Value| c["default"]["progress"] = json!(["boolean", false]))
+                as fn(&mut Value),
+            |c| {
+                c["default"]["shell"] = json!(["string", "/bin/zsh"]);
+                c["default"]["editor"] = json!(["string", "code --wait"]);
+                c["default"]["color"] = json!(["boolean", false]);
+                c["default"]["unicode"] = json!(["boolean", false]);
+            },
+            |c| c["user"]["LogLevel"] = json!(["string", "silent"]),
+            |c| c["global"]["update_notifier"] = json!(["boolean", false]),
+            // Every spelling npm reads as an output-only key, empty or not.
+            |c| {
+                for name in [
+                    "npm_config_update_notifier",
+                    "NPM_CONFIG_LOGLEVEL",
+                    "npm_config_Foreground_Scripts",
+                    "npm_config_package",
+                    "npm_config_audit",
+                    "npm_config_fund",
+                    "npm_config_timing",
+                ] {
+                    c["rawEnv"][name] = json!("");
+                }
+                c["rawEnv"]["npm_config_progress"] = json!("true");
+            },
+            // The `env` layer follows from `rawEnv` alone, so a layer npm parsed differently
+            // (here, a parent npm's exports read back) adds nothing a script sees.
+            |c| {
+                c["env"]["cache"] = json!(["string", "/home/u/.npm"]);
+                c["env"]["legacy-peer-deps"] = json!(["boolean", false]);
+            },
+            |c| {
+                c["env"] = json!({});
+            },
+        ] {
+            assert_eq!(with_config(edit), base);
+        }
+        // A key that isn't output-only still counts in every layer and in `rawEnv`.
+        assert_ne!(
+            with_config(|c| c["rawEnv"]["npm_config_registry"] = json!("https://r.example/")),
+            base
+        );
+        assert_ne!(
+            with_config(|c| c["user"]["python"] = json!(["string", "/usr/bin/python3"])),
+            base
+        );
+    }
+
+    #[test]
+    fn env_config_keys_follow_npm_load_env() {
+        assert_eq!(
+            env_config_key("npm_config_update_notifier").as_deref(),
+            Some("update-notifier")
+        );
+        assert_eq!(
+            env_config_key("NPM_CONFIG_LOGLEVEL").as_deref(),
+            Some("loglevel")
+        );
+        assert_eq!(env_config_key("npm_config__auth").as_deref(), Some("_auth"));
+        assert_eq!(
+            env_config_key("npm_config_//host/:_authToken").as_deref(),
+            Some("//host/:_authToken")
+        );
+        assert_eq!(env_config_key("npm_confi"), None);
+        assert_eq!(env_config_key("NODE_OPTIONS"), None);
+        assert_eq!(env_config_key("npm_config_é"), Some("é".to_owned()));
+    }
+
+    #[test]
+    fn config_hint_tracks_the_config_and_hides_it() {
+        let prepare = |edit: fn(&mut Value)| {
+            let mut changed = inputs();
+            edit(changed.config.as_mut().unwrap());
+            changed.prepare().unwrap().config_hint(&secret())
+        };
+        let base = prepare(|_| {});
+        assert_eq!(base.len(), 12);
+        assert_eq!(
+            prepare(|c| c["rawEnv"]["npm_config_loglevel"] = json!("silly")),
+            base
+        );
+        assert_ne!(
+            prepare(|c| c["rawEnv"]["npm_config_registry"] = json!("https://r/")),
+            base
+        );
+        let mut tarball = inputs();
+        tarball.source = Some(GitSource::Tarball);
+        assert_eq!(tarball.prepare().unwrap().config_hint(&secret()), base);
+        assert!(!key(&inputs()).contains(&base));
     }
 
     #[test]

@@ -36,8 +36,8 @@ use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::{FsIdentity, PackageMaterializer, PlannedScript, fs_identity},
     git_cache::{
-        CliLayer, GitKeyError, GitMemo, KeySecret, Toolchain, effective_config, hex_lower,
-        json_digest,
+        CliLayer, GitKeyError, GitMemo, KeySecret, Toolchain, config_hint, effective_config,
+        hex_lower, json_digest,
     },
     lockfile::LockfilePackage,
     store::{EntryKind, Integrity, Store, StoreError, lexical_target_within_root},
@@ -46,7 +46,7 @@ use crate::{
 
 /// Version of the rendered key. Bump it when the key's fields or their meaning change, so old
 /// built entries are never served under the new meaning.
-const BUILD_KEY_VERSION: u32 = 1;
+const BUILD_KEY_VERSION: u32 = 2;
 
 /// Domain separator for the SHA-512 that names a built Store Entry, so the name never equals a
 /// tarball's SHA-512 by construction.
@@ -225,6 +225,12 @@ impl BuildKeyInputs {
 }
 
 impl PreparedBuildKey {
+    /// A short keyed digest of the configuration alone, for `NPM_REFLINK_DEBUG` logs; see
+    /// [`crate::git_cache::PreparedGitKey::config_hint`].
+    pub fn config_hint(&self, secret: &KeySecret) -> String {
+        config_hint(secret, &self.private["config"])
+    }
+
     /// The one-line canonical key under the store's `secret`. The configuration and `resolved`
     /// enter only as an HMAC-SHA256 digest, so the key never holds a config value, an environment
     /// variable, or a token.
@@ -962,7 +968,7 @@ mod tests {
         for (name, edit) in [
             (
                 "default",
-                (|c: &mut Value| c["default"]["progress"] = json!(["boolean", false]))
+                (|c: &mut Value| c["default"]["registry"] = json!(["string", "https://r.example/"]))
                     as fn(&mut Value),
             ),
             ("builtin", |c| {
@@ -1001,13 +1007,22 @@ mod tests {
             ("project nodedir", |c| {
                 c["project"]["nodedir"] = json!(["string", "/opt/node"])
             }),
-            ("env", |c| c["env"]["loglevel"] = json!(["string", "silly"])),
-            ("cli", |c| c["cli"]["audit"] = json!(["boolean", true])),
+            ("env from replacement", |c| {
+                c["rawEnv"]["npm_config_registry"] = json!("${REG}");
+                c["env"]["registry"] = json!(["string", "https://a.example/"]);
+            }),
+            ("env from other replacement", |c| {
+                c["rawEnv"]["npm_config_registry"] = json!("${REG}");
+                c["env"]["registry"] = json!(["string", "https://b.example/"]);
+            }),
+            ("cli", |c| {
+                c["cli"]["nodedir"] = json!(["string", "/opt/node"])
+            }),
             ("cli added", |c| {
-                c["cli"]["foreground-scripts"] = json!(["boolean", true])
+                c["cli"]["omit"] = json!(["array", [["string", "dev"]]])
             }),
             ("raw env value", |c| {
-                c["rawEnv"]["npm_config_audit"] = json!("false")
+                c["rawEnv"]["npm_config_legacy_peer_deps"] = json!("false")
             }),
             ("raw env added", |c| {
                 c["rawEnv"]["npm_config_python"] = json!("/usr/bin/python3")
@@ -1058,6 +1073,40 @@ mod tests {
             let second = with_config(|c| c["rawEnv"][spelling] = json!("/work/tree-b"));
             assert_ne!(first, base, "{spelling}");
             assert_ne!(first, second, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn output_settings_and_a_parent_npm_exports_share_a_key() {
+        let base = id(&inputs());
+        for edit in [
+            // `--foreground-scripts`, `--loglevel`, `--no-fund`, and a wrapper's variables.
+            (|c: &mut Value| {
+                c["cli"]["foreground-scripts"] = json!(["boolean", true]);
+                c["cli"]["loglevel"] = json!(["string", "silly"]);
+                c["cli"]["fund"] = json!(["boolean", false]);
+                c["rawEnv"]["npm_config_foreground_scripts"] = json!("true");
+                c["rawEnv"]["npm_config_loglevel"] = json!("silly");
+                c["rawEnv"]["npm_config_fund"] = json!("");
+                c["rawEnv"]["npm_config_update_notifier"] = json!("false");
+                c["rawEnv"]["npm_config_package"] = json!("");
+            }) as fn(&mut Value),
+            // A terminal and a pipe, or another `SHELL` and `LANG`.
+            |c| {
+                c["default"]["progress"] = json!(["boolean", false]);
+                c["default"]["shell"] = json!(["string", "/bin/zsh"]);
+                c["default"]["unicode"] = json!(["boolean", false]);
+            },
+            |c| c["rawEnv"]["npm_config_audit"] = json!("false"),
+            // A nested `npm ci`: the parent npm exported its config, so npm reads it into the
+            // `env` layer, while the variables scripts get are the same.
+            |c| {
+                c["env"]["node-gyp"] =
+                    json!(["string", "/npm/node_modules/node-gyp/bin/node-gyp.js"]);
+                c["env"]["legacy-peer-deps"] = json!(["boolean", true]);
+            },
+        ] {
+            assert_eq!(with_config(edit), base);
         }
     }
 

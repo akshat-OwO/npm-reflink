@@ -1926,7 +1926,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     );
 
     // `timing` asks npm to write its timing file as it finishes, so npm still loads when every
-    // build hits. It is config, so the first install with it misses and saves.
+    // build hits. It changes only npm's output, so it isn't in the key: both builds still hit.
     let timing_files = || {
         fs::read_dir(env.cache.path().join("_logs"))
             .map(|dir| {
@@ -1940,14 +1940,6 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     };
     let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
     fs::write(dir.join(".npmrc"), format!("{npmrc}timing=true\n")).unwrap();
-    let out = env.hooked(dir);
-    assert_ok(&out, "hooked npm ci with timing=true");
-    assert!(
-        stderr(&out).contains("hook npm load: 2 of 2 scripts still run (timing)"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(env.log_lines().len(), 6);
     let before = timing_files();
     let out = env.hooked(dir);
     fs::write(dir.join(".npmrc"), &npmrc).unwrap();
@@ -1963,7 +1955,8 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         "{err}"
     );
     assert_eq!(timing_files(), before + 1, "{err}");
-    assert_eq!(env.log_lines().len(), 6, "a hit runs no script");
+    assert_eq!(env.log_lines().len(), 4, "a hit runs no script");
+    assert_eq!(env.built_entries(), 2);
     env.parity(&vanilla, dir);
     assert_eq!(summary(&out), vanilla_summary);
     assert_eq!(out.status.code(), Some(0));
@@ -1989,7 +1982,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         "{}",
         stderr(&out)
     );
-    assert_eq!(env.log_lines().len(), 6);
+    assert_eq!(env.log_lines().len(), 4);
 
     // npm 11.20+ and 12 report unreviewed scripts through npm's own log, so npm loads.
     if npm_reports_unreviewed_scripts() {

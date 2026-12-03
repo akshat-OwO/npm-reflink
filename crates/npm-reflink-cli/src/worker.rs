@@ -57,6 +57,11 @@
 //! without a built entry, and `build-ingest` checks `src` before it creates the store's key
 //! secret, so a skipped request writes nothing either.
 //!
+//! With `NPM_REFLINK_DEBUG` set, a successful `git-*` or `build-*` response also carries
+//! `"config":"<12 hex>"`, a keyed digest of the configuration its key holds, once the store has a
+//! key secret. Two installs that miss each other's records with different `config` values keyed
+//! on different npm config.
+//!
 //! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
 //! to `0` when absent.
 //! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
@@ -211,7 +216,13 @@ fn handle_line(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         handle_request(service, &request, &id, notify)
     }));
-    let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    if debug
+        && response["ok"] == true
+        && let Some(hint) = config_hint(service, &request)
+    {
+        response["config"] = Value::String(hint);
+    }
     if debug {
         eprintln!(
             "[npm-reflink] worker {} {} -> {} in {:.2}ms",
@@ -226,6 +237,34 @@ fn handle_line(
         );
     }
     response
+}
+
+/// For a Git memo or build cache request, the short digest of the configuration its key holds
+/// (see [`PreparedGitKey::config_hint`]), so `NPM_REFLINK_DEBUG` shows when two installs keyed on
+/// different config. `None` for other requests, an invalid key, or a store with no key secret yet,
+/// which has no records to miss anyway.
+fn config_hint(service: &ExtractService<Materializer>, request: &Value) -> Option<String> {
+    enum Prepared {
+        Git(PreparedGitKey),
+        Build(PreparedBuildKey),
+    }
+    let prepared = match request.get("op").and_then(Value::as_str)? {
+        "git-lookup" | "git-extract" | "git-ingest" => {
+            let mut inputs = parse_git_inputs(request).ok()?;
+            // The source isn't part of the configuration, and a lookup leaves it out.
+            inputs.source.get_or_insert(GitSource::Clone);
+            Prepared::Git(prepare_git_key(&inputs).ok()?)
+        }
+        "build-extract" | "build-ingest" => Prepared::Build(parse_build_key(request).ok()?),
+        _ => return None,
+    };
+    let secret = GitMemo::new(service.bridge().store().root())
+        .secret()
+        .ok()??;
+    Some(match prepared {
+        Prepared::Git(key) => key.config_hint(&secret),
+        Prepared::Build(key) => key.config_hint(&secret),
+    })
 }
 
 fn handle_request(
