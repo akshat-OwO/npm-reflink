@@ -2905,16 +2905,29 @@ function installExtractHook(
         debugLog(
           `interrupted by ${event}: ${undone === null ? "Arborist's rollback runs" : `reify undone${undone ? '' : ' (incomplete)'}`}`,
         );
+        // `npm ci` empties node_modules before Arborist runs, so undoing the reify (or Arborist's
+        // rollback) leaves it empty, not as it was.
+        const ci = process.env.npm_command === 'ci';
         writeInterrupted(
           startedAt,
-          undone === null
-            ? 'npm is rolling node_modules back'
-            : undone
-              ? 'node_modules left as it was before this install'
-              : 'node_modules may be incomplete; run npm install again',
+          undone === false
+            ? `node_modules may be incomplete; run npm ${ci ? 'ci' : 'install'} again`
+            : ci
+              ? 'npm ci had emptied node_modules; run npm ci again'
+              : undone
+                ? 'node_modules left as it was before this install'
+                : 'npm is rolling node_modules back',
           {
-            color: process.env.npm_config_color !== 'false',
-            silent: process.env.npm_config_loglevel === 'silent',
+            // npm's flat options: `logColor` follows `color` for stderr; npm exports a false
+            // `color` to the environment as an empty string.
+            color:
+              typeof arb.options.logColor === 'boolean'
+                ? arb.options.logColor
+                : !['', 'false'].includes(process.env.npm_config_color),
+            silent:
+              typeof arb.options.silent === 'boolean'
+                ? arb.options.silent
+                : process.env.npm_config_loglevel === 'silent',
           },
         );
         if (undone !== null) {

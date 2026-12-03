@@ -4336,14 +4336,15 @@ fn hook_ctrl_c_during_dependency_script_rolls_back() {
 }
 
 /// Ctrl-C while npm's own reify downloads must not wait for the downloads to finish: the hook
-/// undoes the reify at once, leaving the tree as it was, and the next install completes it.
+/// undoes the reify at once, leaving the tree as it was, and the next install completes it. An
+/// interrupted `npm ci` reports that npm had already emptied the tree.
 #[test]
 #[cfg(unix)]
 fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -4396,6 +4397,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     }
     let requested = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    let holding = Arc::new(AtomicUsize::new(0));
     let reg = {
         let routes: BTreeMap<String, Vec<u8>> = tarballs
             .iter()
@@ -4408,15 +4410,21 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         ]
         .map(str::to_owned)
         .to_vec();
-        let (requested, release) = (Arc::clone(&requested), Arc::clone(&release));
+        let (requested, release, holding) = (
+            Arc::clone(&requested),
+            Arc::clone(&release),
+            Arc::clone(&holding),
+        );
         LocalTarballRegistry::serve(move |_| {
             move |path: &str, _head: &str| {
                 if held.iter().any(|h| h == path) {
+                    holding.fetch_add(1, Ordering::SeqCst);
                     requested.store(true, Ordering::SeqCst);
                     let end = Instant::now() + Duration::from_secs(60);
                     while !release.load(Ordering::SeqCst) && Instant::now() < end {
                         thread::sleep(Duration::from_millis(10));
                     }
+                    holding.fetch_sub(1, Ordering::SeqCst);
                 }
                 routes.get(path).map(|body| RegistryReply {
                     headers: Vec::new(),
@@ -4577,7 +4585,60 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         leftovers()
     );
 
-    // 3. The next install completes the new tree.
+    // 3. `npm ci` on npm's path empties `node_modules` before Arborist runs, so after Ctrl-C the
+    //    line says so instead of claiming the old tree survived. `--no-color` drops the red mark.
+    //    First let go of the requests step 2 left held, so they don't queue the new ones.
+    release.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while holding.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    release.store(false, Ordering::SeqCst);
+    requested.store(false, Ordering::SeqCst);
+    let ci_trigger = scratch.path().join("press-ctrl-c-ci");
+    let mut ci = npm();
+    ci.env("NPM_REFLINK_FAST_PATH", "0")
+        .args(["ci", "--no-color"]);
+    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger)) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !requested.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "npm ci never requested the new tarballs"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&ci_trigger, "").unwrap();
+    let ci_at = Instant::now();
+    let ci = ci.wait_with_output().unwrap();
+    let ci_stopped_after = ci_at.elapsed();
+    let ci_out = String::from_utf8_lossy(&ci.stdout);
+    assert!(
+        ci_stopped_after < Duration::from_secs(2),
+        "npm ci took {ci_stopped_after:?} to stop: {ci_out}"
+    );
+    assert!(
+        matches!(ci.status.code(), Some(254 | 130)),
+        "expected an exit by SIGINT, got {:?}: {ci_out}",
+        ci.status
+    );
+    for line in [
+        "interrupted by SIGINT: reify undone",
+        "\u{1b}[2K✗ interrupted after ",
+        " · npm ci had emptied node_modules; run npm ci again",
+    ] {
+        assert!(ci_out.contains(line), "lacks {line:?}: {ci_out}");
+    }
+    assert!(
+        !ci_out.contains("\u{1b}[38;5;167m"),
+        "red under --no-color: {ci_out}"
+    );
+    assert_eq!(version_of("keep"), None, "{ci_out}");
+    assert_eq!(version_of("changer"), None, "{ci_out}");
+
+    // 4. The next install completes the new tree.
     release.store(true, Ordering::SeqCst);
     let second = npm().arg("install").output().unwrap();
     let second_stderr = String::from_utf8_lossy(&second.stderr);
