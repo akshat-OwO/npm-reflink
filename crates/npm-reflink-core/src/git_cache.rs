@@ -55,9 +55,9 @@ static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// npm's precedence order.
 const CONFIG_LAYERS: [&str; 5] = ["default", "builtin", "global", "user", "env"];
 
-/// The config keys (any case, `-` or `_`) left out of every layer of [`CONFIG_LAYERS`], beside
-/// [`OUTPUT_ONLY_CONFIG`]. Every other key stays in, even a location: npm exports a set value to
-/// the `prepare` script, which may read it, and an extra miss is cheaper than a wrong hit.
+/// The config keys (any case, `-` or `_`) left out of every layer of [`CONFIG_LAYERS`]. Every
+/// other key stays in, even a location or an output setting: npm exports a set value to the
+/// `prepare` script, which may read it, and an extra miss is cheaper than a wrong hit.
 ///
 /// `local-prefix` is a deliberate trade-off, not a proof that the key can't matter:
 /// `local-prefix` only says where the consuming project lives, so keying on it would make every
@@ -75,28 +75,16 @@ const EXCLUDED_CONFIG: &[&str] = &["local-prefix"];
 /// `NPM_CONFIG_LOCAL_PREFIX`, reaches the `prepare` script separately and stays in the key.
 const EXCLUDED_RAW_ENV: &[&str] = &["npm_config_local_prefix"];
 
-/// npm-defined config keys that change only npm's own output or its interactive commands, never
-/// what an install script builds. They are left out of every layer, and out of `rawEnv` under any
-/// variable name npm's `Config#loadEnv` reads as them, so a wrapper's `npm_config_update_notifier`,
-/// a `--foreground-scripts` run, or a terminal that changes npm's `progress`, `color`, `unicode`,
-/// `editor`, or `shell` defaults shares a key with a plain run. A script can still read their
-/// `npm_config_*` variables; one whose output depends on them keeps its first result. Keys a
-/// script or a build tool reads for its work (`nodedir`, `python`, registries, a package's own
-/// mirror settings) stay in. See `docs/adr/0005-config-in-git-and-build-keys.md`.
-pub(crate) const OUTPUT_ONLY_CONFIG: &[&str] = &[
-    "audit",
-    "color",
-    "editor",
-    "foreground-scripts",
-    "fund",
-    "loglevel",
-    "package",
-    "progress",
-    "shell",
-    "timing",
-    "unicode",
-    "update-notifier",
-];
+/// npm-defined config keys left out of the `default` layer only. npm derives these defaults from
+/// the terminal and the shell (`progress` from whether stdout and stderr are TTYs, `unicode` from
+/// `LANG` and the like, `shell` from `SHELL`), so a key that held them would differ between a
+/// terminal and a pipe for the same install. No script can see a default of theirs: npm uses them
+/// only for its own output and interactive commands, and exports a key as `npm_config_*` only
+/// when its value differs from the default, so any value a script could read is in `rawEnv` or a
+/// higher layer, which stay in the key. Keys whose default does reach scripts some other way stay
+/// in too: `color` (npm sets `COLOR`), `editor` (npm sets `EDITOR`), and `foreground-scripts`
+/// (it decides whether scripts get npm's stdio). See `docs/adr/0005-config-in-git-and-build-keys.md`.
+const UNSEEN_DEFAULTS: &[&str] = &["progress", "shell", "unicode"];
 
 /// Errors from building a [`GitKey`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -316,13 +304,15 @@ pub(crate) enum CliLayer {
 }
 
 /// The parts of the hook's `config` a key holds: every one of `layers` without
-/// [`EXCLUDED_CONFIG`] and [`OUTPUT_ONLY_CONFIG`], the raw variables without [`EXCLUDED_RAW_ENV`]
-/// and the variables npm reads as [`OUTPUT_ONLY_CONFIG`], and `cli` as `cli_layer` says. `None`
+/// [`EXCLUDED_CONFIG`], and the `default` layer without [`UNSEEN_DEFAULTS`] either; the raw
+/// variables without [`EXCLUDED_RAW_ENV`]; and `cli` as `cli_layer` says. `None`
 /// when any of them is missing or malformed. `serde_json` maps are sorted, so the JSON is
 /// canonical.
 ///
 /// The `env` layer is left out when [`env_layer_follows_raw_env`] holds: npm parsed it from the
-/// same variables `rawEnv` holds verbatim, so it adds nothing a script could see. That keeps a
+/// same variables `rawEnv` holds verbatim. Any value of it npm ends up using is either in `rawEnv`
+/// as it is or hidden by a higher layer that `set-envs` then exports into `rawEnv`, so it adds
+/// nothing a script or npm could act on. That keeps a
 /// nested `npm ci`, whose parent npm already exported `cache`, `prefix`, and the like into its
 /// environment, on the same key as the same `npm ci` run directly.
 pub(crate) fn effective_config(
@@ -353,7 +343,7 @@ pub(crate) fn effective_config(
             .filter(|(key, _)| {
                 let normalized = key.to_ascii_lowercase().replace('_', "-");
                 !EXCLUDED_CONFIG.contains(&normalized.as_str())
-                    && !OUTPUT_ONLY_CONFIG.contains(&normalized.as_str())
+                    && !(name == "default" && UNSEEN_DEFAULTS.contains(&normalized.as_str()))
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
@@ -361,11 +351,7 @@ pub(crate) fn effective_config(
     }
     let raw_env = raw_env
         .iter()
-        .filter(|(name, _)| {
-            !EXCLUDED_RAW_ENV.contains(&name.as_str())
-                && !env_config_key(name)
-                    .is_some_and(|key| OUTPUT_ONLY_CONFIG.contains(&key.as_str()))
-        })
+        .filter(|(name, _)| !EXCLUDED_RAW_ENV.contains(&name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     kept.insert("rawEnv".to_owned(), Value::Object(raw_env));
@@ -942,33 +928,15 @@ mod tests {
     }
 
     #[test]
-    fn output_settings_and_a_parent_npm_exports_share_a_key() {
+    fn terminal_defaults_and_a_parent_npm_exports_share_a_key() {
         let base = key(&inputs());
         for edit in [
+            // A pipe instead of a terminal, another `SHELL`, another `LANG`.
             (|c: &mut Value| c["default"]["progress"] = json!(["boolean", false]))
                 as fn(&mut Value),
             |c| {
                 c["default"]["shell"] = json!(["string", "/bin/zsh"]);
-                c["default"]["editor"] = json!(["string", "code --wait"]);
-                c["default"]["color"] = json!(["boolean", false]);
                 c["default"]["unicode"] = json!(["boolean", false]);
-            },
-            |c| c["user"]["LogLevel"] = json!(["string", "silent"]),
-            |c| c["global"]["update_notifier"] = json!(["boolean", false]),
-            // Every spelling npm reads as an output-only key, empty or not.
-            |c| {
-                for name in [
-                    "npm_config_update_notifier",
-                    "NPM_CONFIG_LOGLEVEL",
-                    "npm_config_Foreground_Scripts",
-                    "npm_config_package",
-                    "npm_config_audit",
-                    "npm_config_fund",
-                    "npm_config_timing",
-                ] {
-                    c["rawEnv"][name] = json!("");
-                }
-                c["rawEnv"]["npm_config_progress"] = json!("true");
             },
             // The `env` layer follows from `rawEnv` alone, so a layer npm parsed differently
             // (here, a parent npm's exports read back) adds nothing a script sees.
@@ -982,22 +950,62 @@ mod tests {
         ] {
             assert_eq!(with_config(edit), base);
         }
-        // A key that isn't output-only still counts in every layer and in `rawEnv`.
-        assert_ne!(
-            with_config(|c| c["rawEnv"]["npm_config_registry"] = json!("https://r.example/")),
-            base
-        );
-        assert_ne!(
-            with_config(|c| c["user"]["python"] = json!(["string", "/usr/bin/python3"])),
-            base
-        );
+    }
+
+    #[test]
+    fn whatever_a_script_can_see_changes_the_key() {
+        let base = key(&inputs());
+        let mut seen = BTreeMap::new();
+        seen.insert(base, "base");
+        for (name, edit) in [
+            // A set value outranks the default and npm exports it.
+            (
+                "user progress",
+                (|c: &mut Value| c["user"]["progress"] = json!(["boolean", true]))
+                    as fn(&mut Value),
+            ),
+            ("global unicode", |c| {
+                c["global"]["unicode"] = json!(["boolean", false])
+            }),
+            // npm sets `COLOR` and `EDITOR` from these defaults.
+            ("default color", |c| {
+                c["default"]["color"] = json!(["boolean", false])
+            }),
+            ("default editor", |c| {
+                c["default"]["editor"] = json!(["string", "code --wait"])
+            }),
+            // It hands scripts npm's stdio.
+            ("default foreground-scripts", |c| {
+                c["default"]["foreground-scripts"] = json!(["boolean", true])
+            }),
+            // Every `npm_config_*` variable reaches the script as is.
+            ("wrapper variable", |c| {
+                c["rawEnv"]["npm_config_update_notifier"] = json!("false")
+            }),
+            ("empty variable", |c| {
+                c["rawEnv"]["npm_config_package"] = json!("")
+            }),
+            ("loglevel variable", |c| {
+                c["rawEnv"]["NPM_CONFIG_LOGLEVEL"] = json!("silent")
+            }),
+            ("registry variable", |c| {
+                c["rawEnv"]["npm_config_registry"] = json!("https://r.example/")
+            }),
+            ("user python", |c| {
+                c["user"]["python"] = json!(["string", "/usr/bin/python3"])
+            }),
+        ] {
+            if let Some(previous) = seen.insert(with_config(edit), name) {
+                panic!("{name} keys like {previous}");
+            }
+        }
     }
 
     #[test]
     fn env_config_keys_follow_npm_load_env() {
         assert_eq!(
-            env_config_key("npm_config_update_notifier").as_deref(),
-            Some("update-notifier")
+            env_config_key("npm_config_legacy_peer_deps").as_deref(),
+            Some("legacy-peer-deps")
         );
         assert_eq!(
             env_config_key("NPM_CONFIG_LOGLEVEL").as_deref(),
@@ -1023,7 +1031,7 @@ mod tests {
         let base = prepare(|_| {});
         assert_eq!(base.len(), 12);
         assert_eq!(
-            prepare(|c| c["rawEnv"]["npm_config_loglevel"] = json!("silly")),
+            prepare(|c| c["default"]["progress"] = json!(["boolean", false])),
             base
         );
         assert_ne!(

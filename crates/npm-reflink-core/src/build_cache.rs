@@ -1077,27 +1077,15 @@ mod tests {
     }
 
     #[test]
-    fn output_settings_and_a_parent_npm_exports_share_a_key() {
+    fn terminal_defaults_and_a_parent_npm_exports_share_a_key() {
         let base = id(&inputs());
         for edit in [
-            // `--foreground-scripts`, `--loglevel`, `--no-fund`, and a wrapper's variables.
+            // A pipe instead of a terminal, another `SHELL`, another `LANG`.
             (|c: &mut Value| {
-                c["cli"]["foreground-scripts"] = json!(["boolean", true]);
-                c["cli"]["loglevel"] = json!(["string", "silly"]);
-                c["cli"]["fund"] = json!(["boolean", false]);
-                c["rawEnv"]["npm_config_foreground_scripts"] = json!("true");
-                c["rawEnv"]["npm_config_loglevel"] = json!("silly");
-                c["rawEnv"]["npm_config_fund"] = json!("");
-                c["rawEnv"]["npm_config_update_notifier"] = json!("false");
-                c["rawEnv"]["npm_config_package"] = json!("");
-            }) as fn(&mut Value),
-            // A terminal and a pipe, or another `SHELL` and `LANG`.
-            |c| {
                 c["default"]["progress"] = json!(["boolean", false]);
                 c["default"]["shell"] = json!(["string", "/bin/zsh"]);
                 c["default"]["unicode"] = json!(["boolean", false]);
-            },
-            |c| c["rawEnv"]["npm_config_audit"] = json!("false"),
+            }) as fn(&mut Value),
             // A nested `npm ci`: the parent npm exported its config, so npm reads it into the
             // `env` layer, while the variables scripts get are the same.
             |c| {
@@ -1107,6 +1095,17 @@ mod tests {
             },
         ] {
             assert_eq!(with_config(edit), base);
+        }
+        // Scripts see these, so they still count: `--foreground-scripts` hands scripts npm's
+        // stdio, and every `npm_config_*` variable reaches them as is.
+        for edit in [
+            (|c: &mut Value| c["cli"]["foreground-scripts"] = json!(["boolean", true]))
+                as fn(&mut Value),
+            |c| c["rawEnv"]["npm_config_update_notifier"] = json!("false"),
+            |c| c["rawEnv"]["npm_config_audit"] = json!("false"),
+            |c| c["default"]["color"] = json!(["boolean", false]),
+        ] {
+            assert_ne!(with_config(edit), base);
         }
     }
 
