@@ -125,14 +125,25 @@ pub(crate) enum OverrideConflictMode {
     UnsupportedRuntime,
 }
 
+/// Runtime override behavior detected from the installed npm's Arborist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverrideRuntime {
+    pub conflict_mode: OverrideConflictMode,
+    /// `true` on npm 11 and 12 (`OverrideSet#getEdgeRule` matches `edge.rawSpec || edge.spec`),
+    /// `false` on npm 10 and unknown runtimes (`getEdgeRule` matches the already overridden
+    /// `edge.spec`).
+    pub matches_raw_spec: bool,
+}
+
 /// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
 /// locked package with the overrides applied.
 pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    package_order: &[Cow<'a, str>],
     root: &Manifest<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-    conflict_mode: OverrideConflictMode,
+    runtime: OverrideRuntime,
 ) -> Result<(), IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
         return Ok(());
@@ -140,14 +151,14 @@ pub(crate) fn verify_root_overrides<'a>(
     let Some(tree) = OverrideTree::build(raw, root)? else {
         return Ok(());
     };
-    if conflict_mode == OverrideConflictMode::UnsupportedRuntime {
+    if runtime.conflict_mode == OverrideConflictMode::UnsupportedRuntime {
         return Err(unsupported(
             "installed npm's Arborist calls `doOverrideSetsConflict` without guarding \
              `this.#to.overrides` (npm 11.6.3)"
                 .to_owned(),
         ));
     }
-    let semantic_conflicts = conflict_mode == OverrideConflictMode::Semantic;
+    let semantic_conflicts = runtime.conflict_mode == OverrideConflictMode::Semantic;
 
     // An override naming a workspace replaces a `file:` workspace edge, which npm either rejects
     // (`EOVERRIDE` at the root) or resolves outside the locked tree.
@@ -176,6 +187,7 @@ pub(crate) fn verify_root_overrides<'a>(
         workspace_paths,
         legacy_peer_deps,
         semantic_conflicts,
+        runtime.matches_raw_spec,
     )?;
     check_context_chains(
         &tree,
@@ -186,7 +198,15 @@ pub(crate) fn verify_root_overrides<'a>(
         legacy_peer_deps,
         semantic_conflicts,
     )?;
-    check_overridden_edges(&tree, packages, &edges)
+    check_overridden_edges(
+        &tree,
+        packages,
+        package_order,
+        workspace_paths,
+        &edges,
+        legacy_peer_deps,
+        runtime.matches_raw_spec,
+    )
 }
 
 /// Mirrors `Node#assertRootOverrides` (`workspaces/arborist/lib/node.js#L1390-L1402`): an
@@ -257,6 +277,7 @@ fn propagate_contexts<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     semantic_conflicts: bool,
+    matches_raw_spec: bool,
 ) -> Result<PropagatedContexts<'a>, IneligibleReason> {
     let mut contexts: BTreeMap<&'a str, BTreeSet<Context>> = BTreeMap::new();
     let mut lca_sets: BTreeMap<&'a str, Vec<SetId>> = BTreeMap::new();
@@ -333,7 +354,9 @@ fn propagate_contexts<'a>(
         let is_top = loc.is_empty() || workspace_paths.contains(loc);
         for (name, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
             let edge_ctx = tree.edge_rule(ctx, name, raw_spec)?;
-            tree.check_rematch(ctx, name, raw_spec, edge_ctx)?;
+            if !matches_raw_spec {
+                tree.check_rematch(ctx, name, raw_spec, edge_ctx)?;
+            }
             edges
                 .entry((loc, name))
                 .or_insert_with(|| (raw_spec, BTreeSet::new()))
@@ -429,14 +452,20 @@ fn check_context_chains(
 /// re-resolves an invalid edge (`build-ideal-tree.js#L1296-L1303`), and `npm ci` then rejects the
 /// lockfile (`lib/utils/validate-lockfile.js`).
 ///
-/// The locked target must satisfy the overriding spec, which is what npm 10 requires. When the
-/// override might not apply (another candidate context, or a `name@range` rule, which npm 10
-/// stops applying once the spec changes), the target must satisfy the edge's own spec as well.
+/// The locked target must satisfy every applied overriding spec. When an override might not apply
+/// (another candidate context applies no override, or on npm 10 a `name@range` rule stops matching
+/// after its `loadVirtual` reloads), the target must satisfy the edge's own `rawSpec` as well.
 fn check_overridden_edges<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    package_order: &'a [Cow<'a, str>],
+    workspace_paths: &BTreeSet<String>,
     edges: &EdgeContexts<'a>,
+    legacy_peer_deps: bool,
+    matches_raw_spec: bool,
 ) -> Result<(), IneligibleReason> {
+    let mut order_index: Option<BTreeMap<&'a str, usize>> = None;
+    let mut name_tainted: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     for (&(from, name), (raw_spec, edge_contexts)) in edges {
         let applied: Vec<SetId> = edge_contexts
             .iter()
@@ -478,11 +507,30 @@ fn check_overridden_edges<'a>(
                 return Err(not_satisfied(from, name, target, entry, spec));
             }
         }
-        let may_not_apply = edge_contexts
+        let unoverridden_context = edge_contexts
             .iter()
-            .any(|&ctx| tree.applied_spec(ctx, name).is_none())
-            || applied.iter().any(|&id| tree.sets[id].key_range.is_some());
-        if may_not_apply {
+            .any(|&ctx| tree.applied_spec(ctx, name).is_none());
+        let npm10_may_drop = !matches_raw_spec
+            && !unoverridden_context
+            && applied
+                .iter()
+                .any(|&id| !is_idempotent_under_npm10(tree, id))
+            && !npm10_toggle_ends_applied(
+                tree,
+                packages,
+                package_order,
+                &mut order_index,
+                &mut name_tainted,
+                workspace_paths,
+                legacy_peer_deps,
+                from,
+                name,
+                raw_spec,
+                target,
+                entry,
+                &applied,
+            );
+        if unoverridden_context || npm10_may_drop {
             let dep_spec = parse_dep_spec(raw_spec).ok_or_else(|| {
                 unsupported(format!(
                     "`{from}` depends on `{name}@{raw_spec}`, which is outside the supported \
@@ -495,6 +543,289 @@ fn check_overridden_edges<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether `id` stays matched across npm 10's `Edge#reload()` calls (where `getEdgeRule` matches
+/// the already overridden `edge.spec` instead of `edge.rawSpec`).
+///
+/// Unqualified rules (`key_range.is_none()`) always stay matched. For a `name@range` rule, if its
+/// replacement spec still intersects `key_range` (and `check_rematch` already ensured no earlier
+/// sibling takes that spec), every reload selects `id` again.
+fn is_idempotent_under_npm10(tree: &OverrideTree, id: SetId) -> bool {
+    let set = &tree.sets[id];
+    let Some(key_range) = &set.key_range else {
+        return true;
+    };
+    let Some((_, dep_spec)) = &set.spec else {
+        return false;
+    };
+    let override_range = match dep_spec {
+        DepSpec::Range(range)
+        | DepSpec::Alias {
+            range: Some(range), ..
+        } => range.clone(),
+        DepSpec::Star | DepSpec::Alias { range: None, .. } => Range::any(),
+    };
+    override_range.intersects(key_range)
+}
+
+/// Returns all locked package locations that could hold an `OverrideSet` naming `name` at any
+/// point during `loadVirtual`:
+/// - directly, as a non-root package whose folder name or manifest `name` equals `name`;
+/// - via physical inheritance (`parent.overrides.getNodeRule(child)`) down `node_modules/` paths;
+/// - via incoming dependency edges (`addEdgeIn`) and links, including every hoisted ancestor
+///   `<anc>/node_modules/<dep>` that an edge can temporarily resolve to before a nested copy
+///   loads and shadows it.
+fn tainted_by_name_override<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    legacy_peer_deps: bool,
+    name: &str,
+) -> BTreeSet<&'a str> {
+    let mut tainted: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+
+    for (loc, pkg) in packages {
+        if loc.is_empty() {
+            continue;
+        }
+        let folder_matches = name_from_folder(loc.as_ref()).as_deref() == Some(name);
+        let pkg_name_matches = pkg.name.as_deref() == Some(name);
+        if (folder_matches || pkg_name_matches) && tainted.insert(loc.as_ref()) {
+            queue.push_back(loc.as_ref());
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        if u.is_empty() {
+            continue;
+        }
+        // Physical descendants inherit `parent.overrides` through `getNodeRule`.
+        let prefix = format!("{u}/node_modules/");
+        for (k, _) in packages.range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !k.starts_with(prefix.as_str()) {
+                break;
+            }
+            if tainted.insert(k.as_ref()) {
+                queue.push_back(k.as_ref());
+            }
+        }
+        // Outgoing dependency edges (and links) propagate `edge.overrides` through `addEdgeIn`.
+        let Some(pkg) = packages.get(u) else {
+            continue;
+        };
+        if pkg.link {
+            if let Some(resolved) = pkg.resolved.as_deref()
+                && let Some((target_key, _)) = packages.get_key_value(resolved)
+                && tainted.insert(target_key.as_ref())
+            {
+                queue.push_back(target_key.as_ref());
+            }
+            continue;
+        }
+        // Follow every `<anc>/node_modules/<dep_name>` along `u`'s resolution chain (not just the
+        // deepest final target), because during `loadVirtual` an edge can resolve to a hoisted
+        // target and pass its override context before a nested target loads and shadows it.
+        for (dep_name, _) in edge_specs(pkg, true, legacy_peer_deps) {
+            let mut cur = u;
+            loop {
+                let candidate = if cur.is_empty() {
+                    format!("node_modules/{dep_name}")
+                } else {
+                    format!("{cur}/node_modules/{dep_name}")
+                };
+                if let Some((target_key, _)) = packages.get_key_value(candidate.as_str())
+                    && tainted.insert(target_key.as_ref())
+                {
+                    queue.push_back(target_key.as_ref());
+                }
+                if cur.is_empty() {
+                    break;
+                }
+                cur = match cur.rsplit_once("/node_modules/") {
+                    Some((parent, _)) => parent,
+                    None => "",
+                };
+            }
+        }
+    }
+
+    tainted
+}
+
+/// Whether a non-idempotent top-level `name@range` override (such as `"glob@10": "14.0.2"`) is
+/// guaranteed to end `loadVirtual` (`#resolveNodes`) in the applied state on effective-spec
+/// runtimes (npm 10 and npm 11.0–11.1).
+///
+/// In those runtimes, `new Edge` calls `addEdgeOut` (applying `id`) and immediately calls
+/// `reload(true)` (#1, dropping `id` back to `rawSpec` when `from.overrides.name != name`). Each
+/// subsequent non-link `<ancestor>/node_modules/<name>` loaded after `from` that strictly shadows
+/// the previously resolved target triggers `_reloadNamedEdges` -> `reload(true)`, toggling
+/// applied/dropped once more. An even reload count ends with `id` applied, provided `from` can
+/// never inherit a same-name rule (from a physical ancestor via `getNodeRule` or an incoming edge
+/// via `addEdgeIn`, including temporary hoisted targets before nested copies load).
+#[allow(clippy::too_many_arguments)]
+fn npm10_toggle_ends_applied<'a>(
+    tree: &OverrideTree,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    package_order: &'a [Cow<'a, str>],
+    order_index: &mut Option<BTreeMap<&'a str, usize>>,
+    name_tainted: &mut BTreeMap<&'a str, BTreeSet<&'a str>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    from: &str,
+    name: &'a str,
+    raw_spec: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    applied: &[SetId],
+) -> bool {
+    if applied.len() != 1 {
+        return false;
+    }
+    let id = applied[0];
+    if tree.sets[id].parent != Some(ROOT) {
+        return false;
+    }
+    // Every rule for `name` must be a childless top-level rule under `ROOT`, so any non-`name`
+    // `OverrideSet` in `tree` evaluates `rules_named(_, name)` identically to `ROOT` and falls
+    // back to `edge.rawSpec` on a miss.
+    if name_from_folder(from).as_deref() == Some(name)
+        || tree.sets.iter().enumerate().any(|(sid, s)| {
+            sid != ROOT && s.name == name && (s.parent != Some(ROOT) || !s.children.is_empty())
+        })
+        || tree.edge_rule(Some(ROOT), name, raw_spec).ok() != Some(Some(id))
+    {
+        return false;
+    }
+    if from.is_empty()
+        || workspace_paths.contains(from)
+        || !from.starts_with("node_modules/")
+        || !target.starts_with("node_modules/")
+        || target_entry.link
+        || package_order.is_empty()
+    {
+        return false;
+    }
+    // `#resolveLinks` runs after `#resolveNodes` and calls `_reloadNamedEdges(link.name)`.
+    if packages
+        .iter()
+        .any(|(loc, pkg)| pkg.link && name_from_folder(loc.as_ref()).as_deref() == Some(name))
+    {
+        return false;
+    }
+
+    let order = order_index.get_or_insert_with(|| {
+        package_order
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (key.as_ref(), idx))
+            .collect()
+    });
+
+    // Collect `from`'s ancestor chain from root `""` down to `from` and verify every ancestor is
+    // a non-link `node_modules/` package appearing in strict top-down order so `from` attaches
+    // directly with its final parent and `overrides` when constructed.
+    let mut chain = Vec::new();
+    let mut cur = from;
+    loop {
+        chain.push(cur);
+        if cur.is_empty() {
+            break;
+        }
+        if !cur.starts_with("node_modules/") {
+            return false;
+        }
+        cur = match cur.rsplit_once("/node_modules/") {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+    chain.reverse();
+
+    // Ensure `from` and its physical ancestors cannot hold a same-name override rule at any point
+    // during `loadVirtual` (which would cause `getEdgeRule` on a miss to return that rule instead
+    // of reverting to `rawSpec`).
+    let tainted = name_tainted
+        .entry(name)
+        .or_insert_with(|| tainted_by_name_override(packages, legacy_peer_deps, name));
+    if chain.iter().any(|&anc| tainted.contains(anc)) {
+        return false;
+    }
+
+    let mut prev_idx: Option<usize> = None;
+    for &anc in &chain {
+        let Some(pkg) = packages.get(anc) else {
+            return false;
+        };
+        if pkg.link {
+            return false;
+        }
+        let Some(&idx) = order.get(anc) else {
+            return false;
+        };
+        if prev_idx.is_some_and(|prev| idx <= prev) {
+            return false;
+        }
+        prev_idx = Some(idx);
+    }
+    let Some(&from_idx) = order.get(from) else {
+        return false;
+    };
+
+    // Inspect every `<anc>/node_modules/<name>` candidate along `chain`.
+    let mut current_len = 0usize;
+    let mut after_from: Vec<(usize, usize)> = Vec::new(); // (order_idx, loc_len)
+    let mut saw_target = false;
+    for &anc in &chain {
+        let Some(&anc_idx) = order.get(anc) else {
+            return false;
+        };
+        let candidate = if anc.is_empty() {
+            format!("node_modules/{name}")
+        } else {
+            format!("{anc}/node_modules/{name}")
+        };
+        let Some((key, pkg)) = packages.get_key_value(candidate.as_str()) else {
+            continue;
+        };
+        if pkg.link {
+            return false;
+        }
+        let Some(&cand_idx) = order.get(key.as_ref()) else {
+            return false;
+        };
+        // If any candidate loaded before its parent, reparenting (`node.js#L686-L728`) skips
+        // `_reloadNamedEdges`; fall back conservatively.
+        if cand_idx <= anc_idx {
+            return false;
+        }
+        if key.as_ref() == target {
+            saw_target = true;
+        }
+        if cand_idx < from_idx {
+            current_len = current_len.max(key.len());
+        } else if cand_idx > from_idx {
+            after_from.push((cand_idx, key.len()));
+        } else {
+            return false;
+        }
+    }
+    if !saw_target {
+        return false;
+    }
+
+    after_from.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut reloads = 1usize; // `new Edge` -> `this.reload(true)`
+    for (_, loc_len) in after_from {
+        if loc_len > current_len {
+            reloads += 1;
+            current_len = loc_len;
+        }
+    }
+    current_len == target.len() && reloads.is_multiple_of(2)
 }
 
 /// Mirrors `depValid` (`workspaces/arborist/lib/dep-valid.js`) for registry specs. An alias must
@@ -1111,13 +1442,13 @@ mod tests {
         verify_raw(packages, &overrides.to_string(), workspaces)
     }
 
-    fn verify_raw_with_mode(
-        packages: &Value,
+    fn verify_raw_with_runtime(
+        packages_json: &str,
         overrides: &str,
         workspaces: &[&str],
-        conflict_mode: OverrideConflictMode,
+        runtime: OverrideRuntime,
     ) -> Result<(), IneligibleReason> {
-        let lock = json!({ "lockfileVersion": 3, "packages": packages }).to_string();
+        let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {packages_json} }}"#);
         let lock = Lockfile::parse(&lock).unwrap();
         let packages = lock.packages.as_ref().unwrap();
         let deps = json!({
@@ -1131,7 +1462,31 @@ mod tests {
         );
         let manifest: Manifest<'_> = serde_json::from_str(&manifest_json).unwrap();
         let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
-        verify_root_overrides(packages, &manifest, &workspace_paths, false, conflict_mode)
+        verify_root_overrides(
+            packages,
+            &lock.package_order,
+            &manifest,
+            &workspace_paths,
+            false,
+            runtime,
+        )
+    }
+
+    fn verify_raw_with_mode(
+        packages: &Value,
+        overrides: &str,
+        workspaces: &[&str],
+        conflict_mode: OverrideConflictMode,
+    ) -> Result<(), IneligibleReason> {
+        verify_raw_with_runtime(
+            &packages.to_string(),
+            overrides,
+            workspaces,
+            OverrideRuntime {
+                conflict_mode,
+                matches_raw_spec: false,
+            },
+        )
     }
 
     /// Like [`verify_with`], with `overrides` as JSON text so its key order is kept.
@@ -1178,13 +1533,41 @@ mod tests {
         // `c@^2` does not intersect the `^1` edges, so it never applies.
         assert_eq!(verify(json!({ "c@^2": "3.0.0" })), Ok(()));
         assert_eq!(verify(json!({ "c@^1": "1.5.0" })), Ok(()));
-        // A `name@range` rule may not apply in npm 10, so the edge's own spec must hold too.
+        // In `hoisted_tree()`, `a` and `b` precede `c`, so npm 10 reloads their edges to `c` twice
+        // (even) and ends with `c@^1` -> `2.0.0` applied; when `z` follows `c`, npm 10 reloads
+        // `z`'s edge once (odd) and drops `c@^1`, while npm 11/12 (`matches_raw_spec`) keep it.
         let mut tree = hoisted_tree();
         tree["node_modules/c"]["version"] = json!("2.0.0");
         assert_eq!(verify_with(&tree, json!({ "c": "2.0.0" }), &[]), Ok(()));
+        assert_eq!(verify_with(&tree, json!({ "c@^1": "2.0.0" }), &[]), Ok(()));
+        let z_after_c = r#"{
+            "": { "dependencies": { "z": "^1" } },
+            "node_modules/c": { "version": "2.0.0" },
+            "node_modules/z": { "version": "1.0.0", "dependencies": { "c": "^1" } }
+        }"#;
         assert_eq!(
-            not_satisfied_at(verify_with(&tree, json!({ "c@^1": "2.0.0" }), &[])),
-            ("node_modules/a".to_owned(), "c@^1".to_owned())
+            not_satisfied_at(verify_raw_with_runtime(
+                z_after_c,
+                r#"{ "c@^1": "2.0.0" }"#,
+                &[],
+                OverrideRuntime {
+                    conflict_mode: OverrideConflictMode::Semantic,
+                    matches_raw_spec: false,
+                },
+            )),
+            ("node_modules/z".to_owned(), "c@^1".to_owned())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(
+                z_after_c,
+                r#"{ "c@^1": "2.0.0" }"#,
+                &[],
+                OverrideRuntime {
+                    conflict_mode: OverrideConflictMode::Semantic,
+                    matches_raw_spec: true,
+                },
+            ),
+            Ok(())
         );
         // `*` values leave the spec alone.
         assert_eq!(verify(json!({ "c": "*", "d": "" })), Ok(()));
@@ -1669,6 +2052,283 @@ mod tests {
         assert_unsupported(
             verify_raw(&tree, r#"{ "c@^2": "2.1.0", "c@^1": "2.0.0" }"#, &[]),
             "npm 10 matches `c@2.0.0`, the value of override `c@^1`, to override `c@^2`",
+        );
+        // On npm 11 and 12 (`matches_raw_spec = true`), `getEdgeRule` matches `edge.rawSpec`
+        // (`^1`), so `c@^1` never rematches `c@^2`.
+        assert_eq!(
+            verify_raw_with_runtime(
+                &tree.to_string(),
+                r#"{ "c@^2": "2.1.0", "c@^1": "2.0.0" }"#,
+                &[],
+                OverrideRuntime {
+                    conflict_mode: OverrideConflictMode::Semantic,
+                    matches_raw_spec: true,
+                },
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn name_range_major_bump_tracks_npm_10_reload_parity_and_npm_11_raw_spec() {
+        let npm10 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: false,
+        };
+        let npm11 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: true,
+        };
+
+        // Nested child after parent (`glob`, `rimraf`, `rimraf/nm/glob`): 2 reloads (even) on npm 10.
+        let nested_even = r#"{
+            "": { "dependencies": { "glob": "^7", "rimraf": "^5", "workbox": "^7" } },
+            "node_modules/glob": { "version": "7.2.3" },
+            "node_modules/rimraf": { "version": "5.0.10", "dependencies": { "glob": "^10.3.7" } },
+            "node_modules/rimraf/node_modules/glob": { "version": "14.0.2" },
+            "node_modules/workbox": { "version": "7.0.0", "dependencies": { "glob": "^11.0.1" } },
+            "node_modules/workbox/node_modules/glob": { "version": "14.0.2" }
+        }"#;
+        let glob_overrides = r#"{ "glob@10": "14.0.2", "glob@11": "14.0.2" }"#;
+        assert_eq!(
+            verify_raw_with_runtime(nested_even, glob_overrides, &[], npm10),
+            Ok(())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(nested_even, glob_overrides, &[], npm11),
+            Ok(())
+        );
+
+        // `a`, `c(0.5)`, `a/nm/c(2.0)`: 3 reloads (odd) on npm 10 -> rejected on npm 10, accepted on npm 11+.
+        let nested_odd = r#"{
+            "": { "dependencies": { "a": "^1", "c": "^0.5" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
+            "node_modules/c": { "version": "0.5.0" },
+            "node_modules/a/node_modules/c": { "version": "2.0.0" }
+        }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                nested_odd,
+                r#"{ "c@^1": "2.0.0" }"#,
+                &[],
+                npm10
+            )),
+            ("node_modules/a".to_owned(), "c@^1".to_owned())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(nested_odd, r#"{ "c@^1": "2.0.0" }"#, &[], npm11),
+            Ok(())
+        );
+
+        // `a`, `a/nm/c(2.0)`, `c(0.5)`: 2 reloads (even) -> accepted on npm 10 and npm 11+.
+        let nested_after_child = r#"{
+            "": { "dependencies": { "a": "^1", "c": "^0.5" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
+            "node_modules/a/node_modules/c": { "version": "2.0.0" },
+            "node_modules/c": { "version": "0.5.0" }
+        }"#;
+        assert_eq!(
+            verify_raw_with_runtime(nested_after_child, r#"{ "c@^1": "2.0.0" }"#, &[], npm10),
+            Ok(())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(nested_after_child, r#"{ "c@^1": "2.0.0" }"#, &[], npm11),
+            Ok(())
+        );
+
+        // Idempotent `name@range` (`c@^1` -> `1.5.0`) never toggles even when `z` follows `c`.
+        let idempotent_z = r#"{
+            "": { "dependencies": { "z": "^1" } },
+            "node_modules/c": { "version": "1.5.0" },
+            "node_modules/z": { "version": "1.0.0", "dependencies": { "c": "^1.0.0" } }
+        }"#;
+        assert_eq!(
+            verify_raw_with_runtime(idempotent_z, r#"{ "c@^1": "1.5.0" }"#, &[], npm10),
+            Ok(())
+        );
+
+        // Nested `name@range` override (`a > c@^1: 2.0.0`) stays conservative on npm 10, passes on npm 11+.
+        let nested_rule_tree = r#"{
+            "": { "dependencies": { "a": "^1" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
+            "node_modules/a/node_modules/c": { "version": "2.0.0" }
+        }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                nested_rule_tree,
+                r#"{ "a": { "c@^1": "2.0.0" } }"#,
+                &[],
+                npm10
+            )),
+            ("node_modules/a".to_owned(), "c@^1".to_owned())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(
+                nested_rule_tree,
+                r#"{ "a": { "c@^1": "2.0.0" } }"#,
+                &[],
+                npm11
+            ),
+            Ok(())
+        );
+
+        // Out-of-order parent/child in JSON stays conservative on npm 10, passes on npm 11+.
+        let child_before_parent = r#"{
+            "": { "dependencies": { "a": "^1" } },
+            "node_modules/a/node_modules/c": { "version": "2.0.0" },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } }
+        }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                child_before_parent,
+                r#"{ "c@^1": "2.0.0" }"#,
+                &[],
+                npm10
+            )),
+            ("node_modules/a".to_owned(), "c@^1".to_owned())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(child_before_parent, r#"{ "c@^1": "2.0.0" }"#, &[], npm11),
+            Ok(())
+        );
+
+        let npm11_0 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Structural,
+            matches_raw_spec: false,
+        };
+
+        // Inherited same-name override from a physical ancestor (`pkg-c` -> `pkg-c/nm/pkg-a` ->
+        // `pkg-c@^0.5`): `pkg-a` inherits `pkg-c@^1` via `getNodeRule`, so on effective-spec
+        // runtimes reload #1 falls through to `pkg-c@^1` (`2.0.0`) instead of reverting to `^0.5`.
+        let inherited_ancestor = r#"{
+            "": { "dependencies": { "pkg-z": "^1.0.0" } },
+            "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
+            "node_modules/pkg-c/node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^0.5.0" } },
+            "node_modules/pkg-c/node_modules/pkg-a/node_modules/pkg-c": { "version": "3.0.0" },
+            "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
+        }"#;
+        let two_c_rules = r#"{ "pkg-c@^1": "2.0.0", "pkg-c@^0.5": "3.0.0" }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                inherited_ancestor,
+                two_c_rules,
+                &[],
+                npm10
+            )),
+            (
+                "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
+                "pkg-c@^0.5.0".to_owned()
+            )
+        );
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                inherited_ancestor,
+                two_c_rules,
+                &[],
+                npm11_0
+            )),
+            (
+                "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
+                "pkg-c@^0.5.0".to_owned()
+            )
+        );
+        assert_eq!(
+            verify_raw_with_runtime(inherited_ancestor, two_c_rules, &[], npm11),
+            Ok(())
+        );
+
+        // Same-name rule propagated via dependency edge (`pkg-c` -> `pkg-x`, physical child
+        // `pkg-x/nm/pkg-a` -> `pkg-c@^0.5`) also breaks the toggle on effective-spec runtimes.
+        let inherited_via_dep = r#"{
+            "": { "dependencies": { "pkg-z": "^1.0.0" } },
+            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
+            "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-x": "^1.0.0" } },
+            "node_modules/pkg-x/node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^0.5.0" } },
+            "node_modules/pkg-x/node_modules/pkg-a/node_modules/pkg-c": { "version": "3.0.0" },
+            "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
+        }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                inherited_via_dep,
+                two_c_rules,
+                &[],
+                npm10
+            )),
+            (
+                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
+                "pkg-c@^0.5.0".to_owned()
+            )
+        );
+        assert_eq!(
+            verify_raw_with_runtime(inherited_via_dep, two_c_rules, &[], npm11),
+            Ok(())
+        );
+
+        // Temporary hoisted target during `loadVirtual`: `pkg-c` depends on `pkg-x@^2`, whose
+        // final target is nested `pkg-c/nm/pkg-x`, but before that nested copy loads `pkg-c`
+        // transiently passes its `pkg-c@^1` context to hoisted `pkg-x`, which `pkg-x/nm/pkg-a`
+        // inherits. Must fall back on effective-spec runtimes and pass on raw-spec runtimes.
+        let temporary_hoisted_target = r#"{
+            "": { "dependencies": { "pkg-y": "^1.0.0", "pkg-z": "^1.0.0" } },
+            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
+            "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-x": "^2.0.0" } },
+            "node_modules/pkg-c/node_modules/pkg-x": { "version": "2.0.0" },
+            "node_modules/pkg-x/node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^0.5.0" } },
+            "node_modules/pkg-x/node_modules/pkg-a/node_modules/pkg-c": { "version": "3.0.0" },
+            "node_modules/pkg-y": { "version": "1.0.0", "dependencies": { "pkg-x": "^1.0.0" } },
+            "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
+        }"#;
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                temporary_hoisted_target,
+                two_c_rules,
+                &[],
+                npm10
+            )),
+            (
+                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
+                "pkg-c@^0.5.0".to_owned()
+            )
+        );
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                temporary_hoisted_target,
+                two_c_rules,
+                &[],
+                npm11_0
+            )),
+            (
+                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
+                "pkg-c@^0.5.0".to_owned()
+            )
+        );
+        assert_eq!(
+            verify_raw_with_runtime(temporary_hoisted_target, two_c_rules, &[], npm11),
+            Ok(())
+        );
+
+        // An unrelated override reaching `from` (`pkg-other -> pkg-a`) does not carry a `pkg-c`
+        // rule, and npm 10 / npm 11.0–11.1 `addEdgeIn` do not recalculate outgoing edges, so it
+        // stays eligible across all runtimes.
+        let unrelated_taint = r#"{
+            "": { "dependencies": { "pkg-wrap": "^1.0.0" } },
+            "node_modules/pkg-wrap": { "version": "1.0.0", "dependencies": { "pkg-other": "^1.0.0" } },
+            "node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^1.0.0" } },
+            "node_modules/pkg-a/node_modules/pkg-c": { "version": "2.0.0" },
+            "node_modules/pkg-other": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } }
+        }"#;
+        let unrelated_rules = r#"{ "pkg-c@^1": "2.0.0", "pkg-other": "1.0.0" }"#;
+        assert_eq!(
+            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm10),
+            Ok(())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm11_0),
+            Ok(())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm11),
+            Ok(())
         );
     }
 

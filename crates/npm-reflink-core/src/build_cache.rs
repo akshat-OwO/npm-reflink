@@ -209,7 +209,11 @@ impl BuildKeyInputs {
         fields.insert("optional", self.package.optional.into());
         fields.insert("dev", self.package.dev.into());
         fields.insert("peer", self.package.peer.into());
-        fields.insert("devOptional", self.package.dev_optional.into());
+        // Mirrors `rebuild.js`'s `npm_package_dev_optional: boolEnv(devOptional && !dev && !optional)`.
+        fields.insert(
+            "devOptional",
+            (self.package.dev_optional && !self.package.dev && !self.package.optional).into(),
+        );
         // `resolved` can carry credentials, so it enters the key only through the keyed digest.
         let private = json!({
             "config": config,
@@ -321,7 +325,7 @@ pub fn plan_build_candidates(
                 optional: node.optional,
                 dev: node.dev,
                 peer: node.peer,
-                dev_optional: node.dev_optional,
+                dev_optional: node.dev_optional && !node.dev && !node.optional,
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),
@@ -1592,5 +1596,75 @@ mod tests {
         let c3 = plan_build_candidates(&p2, &pkgs, &scripts, &[], root.path());
         assert_eq!(c3.len(), 1);
         assert_ne!(c1[0].key.subtree, c3[0].key.subtree);
+    }
+
+    #[test]
+    fn dev_optional_is_normalized_when_dev_or_optional_is_set() {
+        let secret = secret();
+        let render = |edit: &dyn Fn(&mut BuildKeyInputs)| {
+            let mut input = inputs();
+            edit(&mut input);
+            input.prepare().unwrap().render(&secret)
+        };
+
+        // `devOptional` set alongside `dev` or `optional` renders identically to `devOptional: false`,
+        // matching `rebuild.js`'s `npm_package_dev_optional: boolEnv(devOptional && !dev && !optional)`.
+        assert_eq!(
+            render(&|i| {
+                i.package.dev = true;
+                i.package.dev_optional = true;
+            }),
+            render(&|i| {
+                i.package.dev = true;
+                i.package.dev_optional = false;
+            }),
+        );
+        assert_eq!(
+            render(&|i| {
+                i.package.optional = true;
+                i.package.dev_optional = true;
+            }),
+            render(&|i| {
+                i.package.optional = true;
+                i.package.dev_optional = false;
+            }),
+        );
+        // True `devOptional` (neither `dev` nor `optional`) remains distinct.
+        assert_ne!(render(&|i| i.package.dev_optional = true), render(&|_| {}),);
+
+        // `plan_build_candidates` also clears `dev_optional` when `dev` or `optional` is set.
+        let mut dev_node = node("node_modules/dev-pkg", sri(1));
+        dev_node.dev = true;
+        dev_node.dev_optional = true;
+        let mut opt_node = node("node_modules/opt-pkg", sri(2));
+        opt_node.optional = true;
+        opt_node.dev_optional = true;
+        let mut both_node = node("node_modules/dev-opt-pkg", sri(3));
+        both_node.dev_optional = true;
+
+        let p = plan(vec![dev_node, opt_node, both_node]);
+        let pkgs = packages(&[
+            ("node_modules/dev-pkg", &[], &[]),
+            ("node_modules/opt-pkg", &[], &[]),
+            ("node_modules/dev-opt-pkg", &[], &[]),
+        ]);
+        let scripts = vec![
+            script("node_modules/dev-pkg"),
+            script("node_modules/opt-pkg"),
+            script("node_modules/dev-opt-pkg"),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let candidates = plan_build_candidates(&p, &pkgs, &scripts, &[], root.path());
+        let by_loc: BTreeMap<&str, &BuildCandidate> = candidates
+            .iter()
+            .map(|c| (c.location.as_str(), c))
+            .collect();
+        assert_eq!(by_loc.len(), 3);
+        let c_dev = by_loc["node_modules/dev-pkg"];
+        assert!(!c_dev.key.dev_optional && c_dev.key.dev);
+        let c_both = by_loc["node_modules/dev-opt-pkg"];
+        assert!(c_both.key.dev_optional && !c_both.key.dev && !c_both.key.optional);
+        let c_opt = by_loc["node_modules/opt-pkg"];
+        assert!(!c_opt.key.dev_optional && c_opt.key.optional);
     }
 }
