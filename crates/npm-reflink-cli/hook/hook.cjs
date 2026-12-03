@@ -346,6 +346,44 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
   }
 }
 
+// Signals that end an install, with the exit status a shell reports for each (128 + number).
+const INTERRUPT_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+
+// Rolls the published trees back if the install is interrupted while dependency scripts run,
+// as npm's reify does, so the next install runs those scripts again instead of trusting a tree
+// whose builds never finished. With dependency scripts on pipes (npm's default), nothing else
+// listens for SIGINT, so without this Node dies on Ctrl-C and leaves a fresh Hidden Lockfile.
+// Returns `disarm`, which the caller calls once the scripts are done or failed.
+function armInterruptRollback(rollback) {
+  const listeners = new Map();
+  const disarm = () => {
+    for (const [signal, listener] of listeners) {
+      process.removeListener(signal, listener);
+    }
+    listeners.clear();
+  };
+  for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+    const listener = () => {
+      disarm();
+      debugLog(`interrupted by ${signal}: rolling back the published tree`);
+      rollback();
+      // Die by the same signal, as npm does after its rollback. With `foreground-scripts`,
+      // run-script also listens: it forwards the signal to the script and re-raises it once the
+      // script exits, so leave the exit to it.
+      if (process.listenerCount(signal) === 0) {
+        try {
+          process.kill(process.pid, signal);
+        } catch {
+          process.exit(INTERRUPT_SIGNALS[signal]);
+        }
+      }
+    };
+    listeners.set(signal, listener);
+    process.on(signal, listener);
+  }
+  return disarm;
+}
+
 // Picks the single SHA-512 digest from an SRI string (`sha512-... sha1-...`). Returns `null` when
 // there is none or more than one distinct SHA-512 digest.
 function pickSha512(integrity) {
@@ -3232,6 +3270,15 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
     const publishedTrees =
       result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
+    // Armed from here until the dependency and workspace scripts are done (see
+    // `armInterruptRollback`). `rollbackWhere` becomes npm's prefix once npm loads.
+    let rollbackWhere = cwd;
+    const disarmInterrupt =
+      scriptPlan.length > 0 && publishedTrees.length > 0
+        ? armInterruptRollback(() =>
+            rollbackPublishedTrees(spawnSync, bin, rollbackWhere, publishedTrees, parsed.command),
+          )
+        : () => {};
 
     debugLog(
       `dispatch version=${HOOK_VERSION} status=${result.status} added=${added} scripts=${scriptPlan.length} unreviewed=${unreviewedScripts.length} npmMajor=${npmMajor}`,
@@ -3307,6 +3354,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
 
     // Every script was a build hit: what npm would do after them, without npm.
     const finishServed = (buildCache) => {
+      disarmInterrupt();
       buildCache.report();
       // Keep the Hidden Lockfile's mtime >= every restored package directory's, as after scripts.
       const hiddenLockPath = path.join(buildCache.where, 'node_modules', '.package-lock.json');
@@ -3348,6 +3396,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
             log.warn(message);
           }
           const where = npm.prefix || cwd;
+          rollbackWhere = where;
           const effectiveScriptShell = npm.config.get('script-shell') || undefined;
           const foregroundScripts = Boolean(npm.config.get('foreground-scripts'));
           const depStdio = foregroundScripts ? 'inherit' : 'pipe';
@@ -3462,6 +3511,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
                 }
                 continue;
               }
+              disarmInterrupt();
               rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
               throw scriptErr;
             }
@@ -3498,6 +3548,9 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
           if (!buildSaved) {
             await buildCache.save(trashedLocations);
           }
+          // Every dependency and workspace script finished: the tree is complete. npm doesn't
+          // roll back for root scripts either.
+          disarmInterrupt();
           if (buildCache) {
             buildCache.report();
           }
@@ -3549,6 +3602,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
             emitUnreviewedScriptsWarning(log, npmMajor, remainingUnreviewed);
           }
         } catch (e) {
+          disarmInterrupt();
           err = e;
           debugLog(`lifecycle script failed: ${err && err.message}`);
           if (!handledByNpmLoad && npm.loaded) {
@@ -3573,6 +3627,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     };
 
       const onFinishError = (err) => {
+        disarmInterrupt();
         debugLog(`lifecycle script failed: ${err && err.message}`);
         const code = err && typeof err.code === 'number' && err.code > 0 ? err.code : 1;
         process.exitCode = code;
@@ -3583,8 +3638,10 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         try {
           api = loadNpmLifecycleApi(path, npmDir);
         } catch (err) {
-          // The tree is already published; let npm run normally so scripts still run.
+          // The tree is already published; let npm run normally so scripts still run. npm's
+          // reify handles interrupts from here.
           debugLog(`fallback: npm lifecycle API failed to load (${err && err.message})`);
+          disarmInterrupt();
           runNpm();
           return;
         }

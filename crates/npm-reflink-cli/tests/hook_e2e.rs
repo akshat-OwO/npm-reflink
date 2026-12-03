@@ -3801,6 +3801,173 @@ fn hook_failed_build_rollback_spares_overlapping_install() {
     );
 }
 
+/// Ctrl-C while a Fast-Path Install runs a required dependency script must roll the published
+/// tree back, as npm's reify does: the install ends at once, and the next install runs the
+/// script again instead of trusting a Hidden Lockfile whose builds never finished.
+#[test]
+#[cfg(unix)]
+fn hook_ctrl_c_during_dependency_script_rolls_back() {
+    use std::{
+        os::unix::process::{CommandExt, ExitStatusExt},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    if !assert_npm_available() {
+        return;
+    }
+    if skip_without_npm_lifecycle_api("hook_ctrl_c_during_dependency_script_rolls_back") {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let gate = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // The script records that it started, then waits for `release`, up to a minute.
+    let (tgz, int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"slow-build","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node build.js"}}"#,
+            0o644,
+        ),
+        (
+            "build.js",
+            b"const fs = require('node:fs');\nconst path = require('node:path');\nconst dir = process.env.NPM_REFLINK_TEST_GATE;\nfs.appendFileSync(path.join(dir, 'started'), 'x');\nconst end = Date.now() + 60000;\nwhile (!fs.existsSync(path.join(dir, 'release')) && Date.now() < end) {\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);\n}\n",
+            0o644,
+        ),
+    ]);
+    write_cacache_blob(cache.path(), &int, &tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/slow-build/-/slow-build-1.0.0.tgz".to_owned(), tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let dir = proj.path();
+    fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "ctrl-c-fixture",
+            "version": "1.0.0",
+            "dependencies": { "slow-build": "^1.0.0" },
+            "allowScripts": { "slow-build": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "ctrl-c-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ctrl-c-fixture",
+                    "version": "1.0.0",
+                    "dependencies": { "slow-build": "^1.0.0" }
+                },
+                "node_modules/slow-build": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/slow-build/-/slow-build-1.0.0.tgz"),
+                    "integrity": int.to_sri(),
+                    "hasInstallScript": true,
+                    "license": "MIT"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let started = gate.path().join("started");
+    let hidden = dir.join("node_modules/.package-lock.json");
+
+    // 1. Interrupt the install while the script runs, the way a terminal does: SIGINT to the
+    //    whole foreground process group. The Build Cache is off so the script always runs.
+    let mut first = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    );
+    first
+        .env("NPM_REFLINK_TEST_GATE", gate.path())
+        .env("NPM_REFLINK_BUILD_CACHE", "0")
+        .args(["ci", "--no-audit", "--no-fund"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let first = first.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the install never reached its script"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        hidden.is_file(),
+        "the Fast-Path published before the script"
+    );
+    let killed = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", first.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let interrupted_at = Instant::now();
+    let first = first.wait_with_output().unwrap();
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        interrupted_at.elapsed() < Duration::from_secs(5),
+        "the install took {:?} to stop: {first_stderr}",
+        interrupted_at.elapsed()
+    );
+    assert!(
+        first.status.signal() == Some(2) || first.status.code() == Some(130),
+        "expected an exit by SIGINT, got {:?}: {first_stderr}",
+        first.status
+    );
+    assert!(
+        first_stderr.contains("interrupted by SIGINT: rolling back the published tree"),
+        "{first_stderr}"
+    );
+    assert!(
+        !hidden.exists(),
+        "an interrupted build must not leave a Hidden Lockfile: {first_stderr}"
+    );
+
+    // 2. The next install runs the script again rather than reporting `up to date`.
+    fs::remove_file(&started).unwrap();
+    fs::write(gate.path().join("release"), "").unwrap();
+    let second = hooked_npm_cmd(
+        dir,
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .env("NPM_REFLINK_TEST_GATE", gate.path())
+    .env("NPM_REFLINK_BUILD_CACHE", "0")
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{second_stderr}");
+    assert!(
+        started.exists(),
+        "the next install must run the interrupted script again: {second_stderr}"
+    );
+    assert!(hidden.is_file(), "{second_stderr}");
+}
+
 /// Quotes `arg` for a POSIX shell the way `hook.cjs` `shellQuote` does.
 #[cfg(unix)]
 fn sh_quote(arg: &str) -> String {
