@@ -248,6 +248,9 @@ pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchma
         return Benchmark::Failed { detail };
     }
     announce("npm ci + npm-reflink (warm-up)");
+    if let Err(detail) = installer.reset() {
+        return Benchmark::Failed { detail };
+    }
     let path = match installer.install(Mode::Hooked, true) {
         Ok(stderr) => hook_path_from_debug(&stderr),
         Err(detail) => return Benchmark::Failed { detail },
@@ -263,6 +266,10 @@ pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchma
         };
         for mode in order {
             announce(mode.label());
+            // Outside the timer, so neither mode pays for deleting the other's tree.
+            if let Err(detail) = installer.reset() {
+                return Benchmark::Failed { detail };
+            }
             let start = Instant::now();
             if let Err(detail) = installer.install(mode, false) {
                 return Benchmark::Failed { detail };
@@ -310,14 +317,18 @@ struct Installer<'a> {
 }
 
 impl Installer<'_> {
-    /// Runs one `npm ci` from a project without `node_modules`. Returns npm's stderr, or what
-    /// went wrong.
-    fn install(&self, mode: Mode, debug: bool) -> Result<String, String> {
+    /// Deletes the previous install's `node_modules`.
+    fn reset(&self) -> Result<(), String> {
         match fs::remove_dir_all(self.dir.join("node_modules")) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("could not delete node_modules: {err}")),
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("could not delete node_modules: {err}")),
         }
+    }
+
+    /// Runs one `npm ci`. Call [`Installer::reset`] first so it starts without `node_modules`.
+    /// Returns npm's stderr, or what went wrong.
+    fn install(&self, mode: Mode, debug: bool) -> Result<String, String> {
         let mut cmd = Command::new(self.npm);
         cmd.args(NPM_ARGS)
             .current_dir(self.dir)

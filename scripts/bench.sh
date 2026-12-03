@@ -623,8 +623,11 @@ tool_install_cmd() {
         "$wt_dir" "$npm_registry" "$cache_dir"
       ;;
     pnpm)
-      printf 'cd %q && npm_config_manage_package_manager_versions=false npm_config_cache=%q pnpm install %s --ignore-scripts --store-dir %q%s' \
-        "$wt_dir" "${cache_dir}/cache" "$frozen" "${cache_dir}/store" "$pnpm_registry"
+      # --cache-dir holds pnpm's packument cache and lockfile verification state,
+      # which otherwise live in the user's cache directory and outlast a cold reset.
+      printf 'cd %q && npm_config_manage_package_manager_versions=false npm_config_cache=%q pnpm install %s --ignore-scripts --store-dir %q --cache-dir %q%s' \
+        "$wt_dir" "${cache_dir}/cache" "$frozen" "${cache_dir}/store" "${cache_dir}/cache" \
+        "$pnpm_registry"
       ;;
     bun)
       printf 'cd %q && HOME=%q %sBUN_INSTALL_CACHE_DIR=%q bun install --ignore-scripts' \
@@ -991,9 +994,11 @@ record_mirror() {
   fi
 }
 
-# Prints a warning when a timed run asked the mirror for something it never
-# recorded (the request got a 404, so the install likely failed or fell back).
+# Fails, listing the requests, when a timed run asked the mirror for something
+# it never recorded. The request got a 404, and npm skips a missing optional
+# package and exits 0, so the run may have done less work than the others.
 MIRROR_MISSES_SEEN=0
+MIRROR_REJECTED=()
 check_mirror_misses() {
   local label="$1"
   [ -n "$NPM_REFLINK_BENCH_MIRROR" ] || return 0
@@ -1001,9 +1006,10 @@ check_mirror_misses() {
   [ -f "$log" ] || return 0
   count="$(wc -l <"$log" | tr -d ' ')"
   if [ "$count" -gt "$MIRROR_MISSES_SEEN" ]; then
-    echo "  WARNING: ${label}: $((count - MIRROR_MISSES_SEEN)) requests missed the mirror (${log}):" >&2
+    echo "  ERROR: ${label}: $((count - MIRROR_MISSES_SEEN)) requests missed the mirror (${log}):" >&2
     tail -n "+$((MIRROR_MISSES_SEEN + 1))" "$log" | head -5 | sed 's/^/       /' >&2
     MIRROR_MISSES_SEEN="$count"
+    return 1
   fi
 }
 
@@ -1296,7 +1302,13 @@ run_benchmark_suite() {
         fi
 
         hyperfine "${hf_args[@]}" "$install_cmd"
-        check_mirror_misses "${repo}/${scenario}/${tool}"
+        if ! check_mirror_misses "${repo}/${scenario}/${tool}"; then
+          echo "  -> Rejecting ${tool} (${scenario}): it installed without the missed packages." >&2
+          mv "$json_out" "${json_out%.json}.rejected.json"
+          MIRROR_REJECTED+=("${repo}/${scenario}/${tool}")
+          remove_worktree "$repo" "$work_dir" "$wt_dir"
+          continue
+        fi
 
         local stats
         stats="$(parse_hyperfine_json "$json_out")"
@@ -1338,6 +1350,13 @@ run_benchmark_suite() {
   done
 
   stop_mirror
+  if [ "${#MIRROR_REJECTED[@]}" -gt 0 ]; then
+    echo "" >&2
+    echo "ERROR: these timings were rejected because the run missed the mirror:" >&2
+    printf '  %s\n' "${MIRROR_REJECTED[@]}" >&2
+    echo "Delete ${MIRROR_DIR} to record the registry again." >&2
+    exit 1
+  fi
   write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" finish
   echo ""
   echo "Run metadata: ${results_dir}/run-meta.json"
