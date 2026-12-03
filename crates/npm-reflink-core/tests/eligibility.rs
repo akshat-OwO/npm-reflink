@@ -2634,6 +2634,36 @@ fn version_qualified_major_overrides_match_real_npm_and_runtime_detection() {
             true,
             false,
         ),
+        (
+            "temporary-hoisted-target",
+            r#"{
+                "name": "ov-temp-target",
+                "version": "1.0.0",
+                "dependencies": { "pkg-y": "^1.0.0", "pkg-z": "^1.0.0" },
+                "overrides": { "pkg-c@^1": "2.0.0", "pkg-c@^0.5": "3.0.0" }
+            }"#,
+            format!(
+                r#"{{
+                "name": "ov-temp-target",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "ov-temp-target", "version": "1.0.0", "dependencies": {{ "pkg-y": "^1.0.0", "pkg-z": "^1.0.0" }} }},
+                    "node_modules/pkg-x": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-x/-/pkg-x-1.0.0.tgz", "integrity": "{sri_a}", "dependencies": {{ "pkg-a": "^1.0.0" }} }},
+                    "node_modules/pkg-c": {{ "version": "2.0.0", "resolved": "https://registry.npmjs.org/pkg-c/-/pkg-c-2.0.0.tgz", "integrity": "{sri_b}", "dependencies": {{ "pkg-x": "^2.0.0" }} }},
+                    "node_modules/pkg-c/node_modules/pkg-x": {{ "version": "2.0.0", "resolved": "https://registry.npmjs.org/pkg-x/-/pkg-x-2.0.0.tgz", "integrity": "{sri_c}" }},
+                    "node_modules/pkg-x/node_modules/pkg-a": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.0.0.tgz", "integrity": "{sri_a}", "dependencies": {{ "pkg-c": "^0.5.0" }} }},
+                    "node_modules/pkg-x/node_modules/pkg-a/node_modules/pkg-c": {{ "version": "3.0.0", "resolved": "https://registry.npmjs.org/pkg-c/-/pkg-c-3.0.0.tgz", "integrity": "{sri_b}" }},
+                    "node_modules/pkg-y": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-y/-/pkg-y-1.0.0.tgz", "integrity": "{sri_c}", "dependencies": {{ "pkg-x": "^1.0.0" }} }},
+                    "node_modules/pkg-z": {{ "version": "1.0.0", "resolved": "https://registry.npmjs.org/pkg-z/-/pkg-z-1.0.0.tgz", "integrity": "{sri_a}", "dependencies": {{ "pkg-c": "^2.0.0" }} }}
+                }}
+            }}"#
+            ),
+            false,
+            true,
+            false,
+        ),
     ];
 
     let make_arborist = |ver: &str, edge_js: &str, override_set_js: &str| {
@@ -2651,7 +2681,7 @@ fn version_qualified_major_overrides_match_real_npm_and_runtime_detection() {
     );
     let (_d11_1, rt11_1) = make_arborist(
         "11.1.0",
-        "} else if (this.overrides && OverrideSet.doOverrideSetsConflict(this.overrides, this.#to.overrides)) {",
+        "if (!this.satisfiedBy(this.#to)) {}",
         "getEdgeRule (edge) { let spec = npa(`${edge.name}@${edge.spec}`) }\ngetNodeRule (node) {}",
     );
     let (_d11, rt11) = make_arborist(
