@@ -178,13 +178,17 @@ function formatSummaryLine(added, startedAt) {
 //
 // The mark is `assets/icon.svg` rasterized to 24x16 braille dots (a dot is set where the icon
 // covers at least 30% of it), each cell colored plum or gold by what covers most of its dots.
+//
+// Colors are 256-color SGR codes: npm's formatter (`lib/utils/format.js` `STRIP_C01`) escapes any
+// SGR longer than `38;5;255`, which a 24-bit color is, and some terminals lack 24-bit color.
 const UI_MARK_ROWS = ['   ⣤⣶⣿⣿⣶⣆', ' ⢀⣴⣿⣝⣿⣿⣿⣷⣦⡀', ' ⠈⠋⠉⠙⣾⣿⠟⠉⠛⠃', '     ⢸⠇'];
 const UI_MARK_COLORS = ['   PPPPPP', ' PPPPPPGGGG', ' PPPPPGGGGG', '     PG'];
-const UI_RGB = {
-  P: '170;55;123',
-  G: '216;165;27',
-  green: '78;201;122',
-  yellow: '229;192;74',
+const UI_SGR = {
+  P: '38;5;132',
+  G: '38;5;178',
+  green: '38;5;78',
+  yellow: '38;5;179',
+  red: '38;5;167',
 };
 
 // Whether npm shows warnings at this `loglevel` (`display.js` `LEVEL_OPTIONS`: `warn` and up).
@@ -192,13 +196,76 @@ function showsWarnings(loglevel) {
   return loglevel !== 'silent' && loglevel !== 'error';
 }
 
-// The `deprecations` a Fast-Path result lists, as `{ id, message }`.
-function resultDeprecations(result) {
+// npm's `lib/utils/format.js` `STRIP_C01`: C0 and C1 control characters other than tab and
+// newlines print as `^X`, except an ESC that starts an SGR of up to 8 characters.
+function stripControl(text) {
+  // eslint-disable-next-line no-control-regex
+  const control = /[\x00-\x08\x0c\x0e-\x1f\x7f-\x9f]/;
+  if (!control.test(text)) {
+    return text;
+  }
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const code = char.charCodeAt(0);
+    if (!control.test(char)) {
+      out += char;
+    } else if (code === 27 && /^\[[0-9;]{0,8}m/.test(text.slice(i + 1, i + 11))) {
+      out += char;
+    } else {
+      out += `^${String.fromCharCode(code <= 31 ? code + 64 : code - 64)}`;
+    }
+  }
+  return out;
+}
+
+// Cleans registry-supplied text (a deprecation message) before npm-reflink prints it itself, as
+// this npm's formatter would: control characters escaped, and, where `lib/utils/format.js`
+// redacts (npm 11 and later), credentials redacted with npm's own `@npmcli/redact`.
+function npmTextCleaner(npmDir) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  let redact = (text) => text;
+  try {
+    const format = fs.readFileSync(path.join(npmDir, 'lib', 'utils', 'format.js'), 'utf8');
+    const mod = format.includes('redactLog')
+      ? require(require.resolve('@npmcli/redact', { paths: [npmDir] }))
+      : null;
+    if (mod && typeof mod.redactLog === 'function') {
+      redact = mod.redactLog;
+    }
+  } catch {
+    // Then npm couldn't redact either.
+  }
+  return (text) => {
+    const cleaned = redact(stripControl(String(text)));
+    return typeof cleaned === 'string' ? cleaned : String(text);
+  };
+}
+
+// The `deprecations` a Fast-Path result lists, as `{ id, message }` cleaned by `clean`.
+function resultDeprecations(result, clean = (text) => text) {
   return Array.isArray(result.deprecations)
-    ? result.deprecations.filter(
-        (d) => d && typeof d.id === 'string' && typeof d.message === 'string',
-      )
+    ? result.deprecations
+        .filter((d) => d && typeof d.id === 'string' && typeof d.message === 'string')
+        .map((d) => ({ id: clean(d.id), message: clean(d.message) }))
     : [];
+}
+
+// Style B's line for an interrupted install, on stderr when it is a TTY:
+// `✗ interrupted after 3.2s · <state>`, where `state` says what `node_modules` holds now. It
+// clears a progress line first.
+function writeInterrupted(startedAt, state, { color = true, silent = false } = {}) {
+  if (silent || !process.stderr.isTTY) {
+    return;
+  }
+  const mark = color && !process.env.NO_COLOR ? `\x1b[${UI_SGR.red}m✗\x1b[39m` : '✗';
+  const elapsed = formatDuration(Math.max(0, Date.now() - startedAt));
+  try {
+    process.stderr.write(`\r\x1b[2K${mark} interrupted after ${elapsed} · ${state}\n`);
+  } catch {
+    // The terminal is gone.
+  }
 }
 
 // Writes `npm warn deprecated <id>: <message>` to stderr the way npm's display does, for when
@@ -216,7 +283,7 @@ function writeDeprecations(deprecations, color) {
 
 // A one-line download count on stderr while a cold Fast-Path prefetches tarballs, on a TTY and
 // unless npm is silent or prints JSON. `done()` clears it before anything else prints.
-function prefetchProgress(result, total) {
+function prefetchProgress(result, total, npmProgress) {
   const json = process.env.npm_config_json === 'true' || process.argv.includes('--json');
   if (
     !process.stderr.isTTY ||
@@ -224,6 +291,7 @@ function prefetchProgress(result, total) {
     !process.stdout.isTTY ||
     result.loglevel === 'silent' ||
     result.silent ||
+    npmProgress === false ||
     json
   ) {
     return { tick() {}, done() {} };
@@ -233,7 +301,7 @@ function prefetchProgress(result, total) {
   let frame = 0;
   let fetched = 0;
   const render = () => {
-    const spin = color ? `\x1b[38;2;${UI_RGB.P}m${frames[frame]}\x1b[39m` : frames[frame];
+    const spin = color ? `\x1b[${UI_SGR.P}m${frames[frame]}\x1b[39m` : frames[frame];
     const count = `${fetched}/${total}`;
     process.stderr.write(
       `\r\x1b[2K${spin} npm-reflink: downloading ${color ? `\x1b[1m${count}\x1b[22m` : count} packages`,
@@ -328,7 +396,7 @@ function renderInstallUi(
     deprecations = [],
   },
 ) {
-  const paint = (rgb, s) => (mode.color ? `\x1b[38;2;${rgb}m${s}\x1b[39m` : s);
+  const paint = (sgr, s) => (mode.color ? `\x1b[${sgr}m${s}\x1b[39m` : s);
   const bold = (s) => (mode.color ? `\x1b[1m${s}\x1b[22m` : s);
   const dim = (s) => (mode.color ? `\x1b[2m${s}\x1b[22m` : s);
   const time = dim(`[${formatDuration(elapsedMs)}]`);
@@ -359,21 +427,21 @@ function renderInstallUi(
     let mark = '';
     for (let c = 0; c < row.length; c++) {
       const k = UI_MARK_COLORS[i][c];
-      mark += k && k !== ' ' ? paint(UI_RGB[k], row[c]) : row[c];
+      mark += k && k !== ' ' ? paint(UI_SGR[k], row[c]) : row[c];
     }
     const label = i >= 1 && i <= 3 ? text[i - 1] : '';
     return label ? `${mark}${' '.repeat(13 - row.length)}${label}` : mark;
   });
   if (note) {
     lines.push('');
-    lines.push(`${paint(UI_RGB.yellow, '↳')} ${note}`);
+    lines.push(`${paint(UI_SGR.yellow, '↳')} ${note}`);
   }
   if (!upToDate && deps.length > 0) {
     lines.push('');
-    const signColor = { '+': UI_RGB.green, '~': UI_RGB.yellow, '-': UI_RGB.P };
+    const signColor = { '+': UI_SGR.green, '~': UI_SGR.yellow, '-': UI_SGR.P };
     for (const [name, version, sign = '+'] of deps) {
       const at = version ? dim(`@${version}`) : '';
-      lines.push(`${paint(signColor[sign] || UI_RGB.green, sign)} ${name}${at}`);
+      lines.push(`${paint(signColor[sign] || UI_SGR.green, sign)} ${name}${at}`);
     }
   }
   lines.push('');
@@ -383,12 +451,12 @@ function renderInstallUi(
     const [[count, verb], ...rest] = changes;
     const extra = [...rest.map(([n, v]) => `${n} ${v}`), ...(sources || [])];
     const tail = extra.length > 0 ? ` ${dim(`· ${extra.join(' · ')}`)}` : '';
-    lines.push(`${paint(UI_RGB.green, plural(count))} ${verb} ${time}${tail}`);
+    lines.push(`${paint(UI_SGR.green, plural(count))} ${verb} ${time}${tail}`);
   }
   if (deprecations.length > 0) {
     lines.push('');
     for (const { id, message } of deprecations) {
-      lines.push(`${paint(UI_RGB.yellow, 'warn:')} deprecated ${id}: ${message}`);
+      lines.push(`${paint(UI_SGR.yellow, 'warn:')} deprecated ${id}: ${message}`);
     }
   }
   return lines;
@@ -526,7 +594,11 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
   process.once('exit', () => {
     if (holding && held.length > 0) {
       holding = false;
-      writeDeprecations(held.map(parseDeprecation), process.env.npm_config_color !== 'false');
+      const clean = npmTextCleaner(npmDir);
+      writeDeprecations(
+        held.map(parseDeprecation).map(({ id, message }) => ({ id: clean(id), message: clean(message) })),
+        process.env.npm_config_color !== 'false',
+      );
     }
   });
 
@@ -734,9 +806,10 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
 // reify rollback leaves behind, so a retry runs the scripts again instead of seeing a fresh Hidden
 // Lockfile and reporting a no-op. Rust takes the project lock and rolls back only trees whose
 // identity still matches this run's publication, so an overlapping install is never deleted.
+// Returns whether the publication was rolled back.
 function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) {
   if (publishedTrees.length === 0) {
-    return;
+    return false;
   }
   try {
     const res = spawnSync(bin, ['rollback-publication', '--cwd', where, '--command', command], {
@@ -750,11 +823,14 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
       debugLog(
         `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}): ${res.stderr || ''}`,
       );
-      return;
+      return false;
     }
     debugLog(`rollback: ${(res.stdout || '').trim()}`);
+    const outcome = JSON.parse((res.stdout || '').trim() || '{}');
+    return Boolean(outcome && outcome.rolledBack);
   } catch (err) {
     debugLog(`rollback: failed: ${err && err.message}`);
+    return false;
   }
 }
 
@@ -766,7 +842,7 @@ const INTERRUPT_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 // whose builds never finished. With dependency scripts on pipes (npm's default), nothing else
 // listens for SIGINT, so without this Node dies on Ctrl-C and leaves a fresh Hidden Lockfile.
 // Returns `disarm`, which the caller calls once the scripts are done or failed.
-function armInterruptRollback(rollback) {
+function armInterruptRollback(rollback, report = () => {}) {
   const listeners = new Map();
   const disarm = () => {
     for (const [signal, listener] of listeners) {
@@ -778,7 +854,7 @@ function armInterruptRollback(rollback) {
     const listener = () => {
       disarm();
       debugLog(`interrupted by ${signal}: rolling back the published tree`);
-      rollback();
+      report(rollback());
       // Die by the same signal, as npm does after its rollback. With `foreground-scripts`,
       // run-script also listens: it forwards the signal to the script and re-raises it once the
       // script exits, so leave the exit to it.
@@ -2406,32 +2482,20 @@ const INTERRUPT_CLEANER = `setTimeout(() => {
   }
 }, 500);`;
 
-// Arborist's `retire-path.js`: where reify moves a node it changes or removes aside to, so a
-// rollback can move it back.
-function arboristRetirePath(crypto, path, from) {
-  const hash = crypto
-    .createHash('sha1')
-    .update(from)
-    .digest('base64')
-    .replace(/[^a-zA-Z0-9]+/g, '')
-    .slice(0, 8);
-  return path.resolve(path.dirname(from), `.${path.basename(from)}-${hash}`);
-}
-
 // Undoes an Arborist reify that a signal stopped before its build step, synchronously: what
 // Arborist's own rollback does once in-flight extracts finish (`[_rollbackCreateSparseTree]`,
 // `[_rollbackRetireShallowNodes]`), without waiting for them. The packages it added or changed
 // move into `node_modules/.npm-reflink-interrupted-<pid>` (a dot directory, which npm never
-// reads as a package), which a detached process deletes; the nodes it retired move back. Run only
-// once `[_retireShallowNodes]` finished, so every retired path is this reify's. `worker` is what
-// `client.abandon()` returned: the detached process also deletes the staging directories the
-// killed worker may still have written. Returns whether it ran.
-function undoInterruptedReify(fs, path, arb, worker) {
-  const crypto = require('node:crypto');
+// reads as a package), which a detached process deletes. Then every move Arborist made aside
+// (`moves`, `[from, to]` as `[_renamePath]` got them: retired nodes and bins, and paths its sparse
+// tree moved out of the way) goes back, latest first. `worker` is what `client.abandon()`
+// returned: the detached process also deletes the staging directories the killed worker may still
+// have written. Returns `null` when it can't run, else whether everything went back.
+function undoInterruptedReify(fs, path, arb, moves, worker) {
   const root = typeof arb.path === 'string' ? path.resolve(arb.path) : null;
   const diff = arb.diff;
   if (!root || !diff || !Array.isArray(diff.children)) {
-    return false;
+    return null;
   }
   // Only paths under one of the project's `node_modules`: never a workspace or the project.
   const inTree = (p) => {
@@ -2487,21 +2551,22 @@ function undoInterruptedReify(fs, path, arb, worker) {
       }
     }
   }
-  for (const child of diff.children) {
-    if ((child.action !== 'CHANGE' && child.action !== 'REMOVE') || !child.actual) {
+  let restored = true;
+  for (const [from, to] of [...moves].reverse()) {
+    if (!inTree(from) || !inTree(to) || !exists(to)) {
       continue;
     }
-    for (const from of [child.actual.path, ...(child.actual.binPaths || [])]) {
-      const retired = inTree(from) ? arboristRetirePath(crypto, path, from) : null;
-      if (!retired || !exists(retired)) {
-        continue;
-      }
+    // A directory the sparse tree made where a link or file was; `park` keeps what's left in it.
+    try {
+      fs.rmdirSync(from);
+    } catch {
       park(from);
-      try {
-        fs.renameSync(retired, from);
-      } catch (err) {
-        debugLog(`interrupt: cannot restore ${from}: ${err && err.message}`);
-      }
+    }
+    try {
+      fs.renameSync(to, from);
+    } catch (err) {
+      restored = false;
+      debugLog(`interrupt: cannot restore ${from}: ${err && err.message}`);
     }
   }
   const stagingDirs = worker ? worker.stagingDirs.filter(inTree) : [];
@@ -2519,11 +2584,19 @@ function undoInterruptedReify(fs, path, arb, worker) {
       fs.rmSync(trash, { recursive: true, force: true });
     }
   }
-  return true;
+  return restored;
 }
 
 // Returns the hook's hit and miss counts, or nothing when npm's pacote can't be hooked.
-function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = new Map()) {
+function installExtractHook(
+  fs,
+  path,
+  npmDir,
+  bin,
+  npmVersion,
+  probedSources = new Map(),
+  startedAt = Date.now(),
+) {
   let pacote;
   let getFetcher;
   let pacotePath;
@@ -2772,10 +2845,37 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     // The reify running and whether npm-reflink can still undo it; `null` outside the steps
     // and once Arborist rolls back or cleans up itself.
     let active = null;
+    // The moves Arborist makes aside from the retire step until its build step, `from` -> `to`.
+    const renamePath = Symbol.for('renamePath');
+    let moves = new Map();
+    let recording = false;
+    if (typeof proto[renamePath] === 'function') {
+      const originalRename = proto[renamePath];
+      proto[renamePath] = function npmReflinkRenamePath(from, to, ...rest) {
+        if (recording && typeof from === 'string' && typeof to === 'string' && !moves.has(from)) {
+          moves.set(from, to);
+        }
+        return originalRename.call(this, from, to, ...rest);
+      };
+    } else {
+      // Without the moves, only Arborist can undo its reify.
+      for (const step of steps) {
+        if (step[1]) {
+          step[1] = false;
+        }
+      }
+    }
+    const retireStep = Symbol.for('retireShallowNodes');
     for (const [sym, undoable] of steps) {
       const original = proto[sym];
       proto[sym] = function npmReflinkReifyStep(...args) {
         active = undoable === null || this.options.global ? null : { arb: this, undoable };
+        if (sym === retireStep) {
+          moves = new Map();
+        }
+        // Moves until the build step are Arborist's own setup; later ones (moving retired nodes'
+        // unchanged children back) belong to its rollback.
+        recording = Boolean(active) && (sym === retireStep || undoable === true);
         return original.apply(this, args);
       };
     }
@@ -2793,17 +2893,31 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         const { arb, undoable } = active;
         active = null;
         reifyInterrupted = Object.assign(new Error('process terminated'), { signal: event });
-        let undone = false;
+        let undone = null;
         if (undoable) {
           try {
             const worker = client ? client.abandon() : null;
-            undone = undoInterruptedReify(fs, path, arb, worker);
+            undone = undoInterruptedReify(fs, path, arb, moves, worker);
           } catch (err) {
             debugLog(`interrupt: undo failed: ${err && err.message}`);
           }
         }
-        debugLog(`interrupted by ${event}: ${undone ? 'reify undone' : "Arborist's rollback runs"}`);
-        if (undone) {
+        debugLog(
+          `interrupted by ${event}: ${undone === null ? "Arborist's rollback runs" : `reify undone${undone ? '' : ' (incomplete)'}`}`,
+        );
+        writeInterrupted(
+          startedAt,
+          undone === null
+            ? 'npm is rolling node_modules back'
+            : undone
+              ? 'node_modules left as it was before this install'
+              : 'node_modules may be incomplete; run npm install again',
+          {
+            color: process.env.npm_config_color !== 'false',
+            silent: process.env.npm_config_loglevel === 'silent',
+          },
+        );
+        if (undone !== null) {
           for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
             process.removeAllListeners(signal);
           }
@@ -3388,7 +3502,15 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     const bin = resolveBinary(fs, path);
     // npm installs from here, with the Extract Hook and npm-reflink's install UI.
     const installWithNpm = (note, probedSources) => {
-      const stats = installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources);
+      const stats = installExtractHook(
+        fs,
+        path,
+        npmDir,
+        bin,
+        npmVersion,
+        probedSources,
+        startedAt,
+      );
       installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
     };
     if (parsed.extractOnly) {
@@ -3850,8 +3972,35 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         progress.tick();
       };
       // Wait for every fetch, so none still runs beside npm after a fallback.
-      const progress = prefetchProgress(first, requests.length);
+      const progress = prefetchProgress(first, requests.length, ctx.opts.progress);
+      // Nothing is published yet: a signal clears the progress line, says so, and ends npm by it.
+      const onSignal = new Map();
+      const stopListening = () => {
+        for (const [signal, listener] of onSignal) {
+          process.removeListener(signal, listener);
+        }
+      };
+      for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+        const listener = () => {
+          stopListening();
+          progress.done();
+          writeInterrupted(startedAt, 'node_modules unchanged', {
+            color: first.color !== false,
+            silent: Boolean(first.silent),
+          });
+          if (process.listenerCount(signal) === 0) {
+            try {
+              process.kill(process.pid, signal);
+            } catch {
+              process.exit(INTERRUPT_SIGNALS[signal]);
+            }
+          }
+        };
+        onSignal.set(signal, listener);
+        process.on(signal, listener);
+      }
       const outcomes = await Promise.allSettled(requests.map(fetchAndIngest));
+      stopListening();
       progress.done();
       debugLog(`prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms`);
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
@@ -3954,7 +4103,9 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     // `colorNow` are npm's own once it has loaded; `write` is npm's output channel then.
     // Deprecations print only when npm would show warnings. Off a TTY, `warnedByNpm` says npm's
     // log already printed them; otherwise they go to stderr ahead of the summary, as from reify.
-    const deprecations = showsWarnings(result.loglevel || 'notice') ? resultDeprecations(result) : [];
+    const deprecations = showsWarnings(result.loglevel || 'notice')
+      ? resultDeprecations(result, npmTextCleaner(npmDir))
+      : [];
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
         options;
@@ -3986,8 +4137,17 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     };
     const disarmInterrupt =
       scriptPlan.length > 0 && publishedTrees.length > 0
-        ? armInterruptRollback(() =>
-            rollbackPublishedTrees(spawnSync, bin, rollbackWhere, publishedTrees, parsed.command),
+        ? armInterruptRollback(
+            () =>
+              rollbackPublishedTrees(spawnSync, bin, rollbackWhere, publishedTrees, parsed.command),
+            (rolledBack) =>
+              writeInterrupted(
+                startedAt,
+                rolledBack
+                  ? 'node_modules rolled back'
+                  : 'node_modules may be incomplete; run npm install again',
+                { color: result.color !== false, silent },
+              ),
           )
         : () => {};
 

@@ -1014,6 +1014,15 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
 
 #[cfg(unix)]
 fn run_in_pty(cmd: &Command) -> Option<Output> {
+    spawn_in_pty(cmd, None)?.wait_with_output().ok()
+}
+
+/// Starts `cmd` on a pseudo-terminal, as [`run_in_pty`] does. With `ctrl_c`, once that file
+/// exists the terminal gets a `^C`, which sends SIGINT to the foreground process group, as
+/// pressing Ctrl-C does. The child exits with npm's code, or `-signal` encoded the way Python's
+/// `sys.exit` does (`254` for SIGINT).
+#[cfg(unix)]
+fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Child> {
     if Command::new("python3")
         .arg("--version")
         .output()
@@ -1033,15 +1042,20 @@ fn run_in_pty(cmd: &Command) -> Option<Output> {
     let py_script = r#"
 import errno, os, pty, select, sys
 
-argv = sys.argv[1:]
+trigger = sys.argv[1]
+argv = sys.argv[2:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(argv[0], argv)
 
 chunks = []
+sent = False
 while True:
+    if trigger != "-" and not sent and os.path.exists(trigger):
+        os.write(fd, b"\x03")
+        sent = True
     try:
-        r, _, _ = select.select([fd], [], [], 0.2)
+        r, _, _ = select.select([fd], [], [], 0.02)
     except InterruptedError:
         continue
     if fd in r:
@@ -1078,7 +1092,12 @@ sys.exit(os.waitstatus_to_exitcode(status))
 "#;
 
     let mut py = Command::new("python3");
-    py.arg("-c").arg(py_script).args(&argv);
+    py.arg("-c")
+        .arg(py_script)
+        .arg(ctrl_c.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
+        .args(&argv)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some(dir) = cmd.get_current_dir() {
         py.current_dir(dir);
     }
@@ -1092,7 +1111,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
             }
         }
     }
-    py.output().ok()
+    py.spawn().ok()
 }
 
 #[test]
@@ -1270,7 +1289,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 "the UI replaces npm's summary line: {text:?}"
             );
             assert!(
-                raw.contains("\u{1b}[38;2;170;55;123m"),
+                raw.contains("\u{1b}[38;5;132m"),
                 "the mark is plum: {raw:?}"
             );
 
@@ -3860,7 +3879,11 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
         (
             "old-nested",
             pkg("old-nested", ""),
-            Some("old-nested is no longer maintained"),
+            // npm escapes control characters (and, from npm 11, redacts credentials) in what
+            // it prints; the hook must print the same.
+            Some(
+                "old-nested is no longer maintained, see https://user:secret@example.com/x \u{1b}[2J",
+            ),
         ),
         ("fine", pkg("fine", ""), None),
         (
@@ -3964,13 +3987,25 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
         );
         let expected = deprecated_lines(&vanilla.stderr);
         assert_eq!(
-            expected,
-            [
-                "npm warn deprecated old-api@1.0.0: Use new-api instead",
-                "npm warn deprecated old-nested@1.0.0: old-nested is no longer maintained",
-            ],
-            "vanilla npm (scripts: {with_scripts})"
+            expected.len(),
+            2,
+            "vanilla npm (scripts: {with_scripts}): {expected:?}"
         );
+        assert_eq!(
+            expected[0],
+            "npm warn deprecated old-api@1.0.0: Use new-api instead"
+        );
+        assert!(
+            expected[1].starts_with("npm warn deprecated old-nested@1.0.0: old-nested is no longer maintained, see https://user:")
+                && expected[1].ends_with(" ^[[2J"),
+            "vanilla npm escapes the control sequence: {:?}",
+            expected[1]
+        );
+        // The same warnings as the install UI lists them.
+        let ui_lines: Vec<String> = expected
+            .iter()
+            .map(|line| line.replacen("npm warn deprecated ", "warn: deprecated ", 1))
+            .collect();
 
         let store = TempDir::new().unwrap();
         let hooked_dir = project(with_scripts);
@@ -4031,12 +4066,13 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             if let Some(out) = run_in_pty(&tty) {
                 assert!(out.status.success());
                 let text = String::from_utf8_lossy(&out.stdout);
-                for line in [
-                    "warn: deprecated old-api@1.0.0: Use new-api instead",
-                    "warn: deprecated old-nested@1.0.0: old-nested is no longer maintained",
-                ] {
-                    assert!(text.contains(line), "TTY UI lacks {line:?}: {text:?}");
+                for line in &ui_lines {
+                    assert!(
+                        text.contains(line.as_str()),
+                        "TTY UI lacks {line:?}: {text:?}"
+                    );
                 }
+                assert!(!text.contains("\u{1b}[2J"), "{text:?}");
                 assert!(
                     !text.contains("npm warn deprecated"),
                     "the UI replaces npm's warning lines: {text:?}"
@@ -4094,10 +4130,14 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
                 "+ fine@1.0.0",
                 "+ old-api@1.0.0",
                 "3 packages installed [",
-                "warn: deprecated old-api@1.0.0: Use new-api instead",
-                "warn: deprecated old-nested@1.0.0: old-nested is no longer maintained",
             ] {
                 assert!(text.contains(line), "npm-path UI lacks {line:?}: {text:?}");
+            }
+            for line in &ui_lines {
+                assert!(
+                    text.contains(line.as_str()),
+                    "npm-path UI lacks {line:?}: {text:?}"
+                );
             }
             assert!(
                 !text.contains("npm warn deprecated") && !text.contains("added 3 packages"),
@@ -4301,7 +4341,6 @@ fn hook_ctrl_c_during_dependency_script_rolls_back() {
 #[cfg(unix)]
 fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     use std::{
-        os::unix::process::{CommandExt, ExitStatusExt},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -4330,18 +4369,29 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
             ("index.js", b"module.exports = 1;\n", 0o644),
         ])
     };
-    // `keep` stays, `changer` goes from 1.0.0 to 2.0.0, `gone` is removed, `added` is new.
+    // `keep` stays, `changer` goes from 1.0.0 to 2.0.0, `gone` is removed, `added` and
+    // `@scope/extra` are new.
     let old = [("keep", "1.0.0"), ("changer", "1.0.0"), ("gone", "1.0.0")];
-    let new = [("keep", "1.0.0"), ("changer", "2.0.0"), ("added", "1.0.0")];
+    let new = [
+        ("keep", "1.0.0"),
+        ("changer", "2.0.0"),
+        ("added", "1.0.0"),
+        ("@scope/extra", "1.0.0"),
+    ];
+    let route = |name: &str, version: &str| {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        format!("/{name}/-/{base}-{version}.tgz")
+    };
     let mut tarballs = BTreeMap::new();
     for (name, version) in old.iter().chain(new.iter()) {
-        let route = format!("/{name}/-/{name}-{version}.tgz");
-        tarballs.entry(route).or_insert_with(|| pkg(name, version));
+        tarballs
+            .entry(route(name, version))
+            .or_insert_with(|| pkg(name, version));
     }
     // Only the old tree's tarballs are cached: the new ones come from the registry, which holds
     // them back until `release`.
     for (name, version) in old {
-        let (tgz, int) = &tarballs[&format!("/{name}/-/{name}-{version}.tgz")];
+        let (tgz, int) = &tarballs[&route(name, version)];
         write_cacache_blob(cache.path(), int, tgz);
     }
     let requested = Arc::new(AtomicBool::new(false));
@@ -4351,9 +4401,13 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
             .iter()
             .map(|(route, (tgz, _))| (route.clone(), tgz.clone()))
             .collect();
-        let held: Vec<String> = ["/changer/-/changer-2.0.0.tgz", "/added/-/added-1.0.0.tgz"]
-            .map(str::to_owned)
-            .to_vec();
+        let held: Vec<String> = [
+            "/changer/-/changer-2.0.0.tgz",
+            "/added/-/added-1.0.0.tgz",
+            "/@scope/extra/-/extra-1.0.0.tgz",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let (requested, release) = (Arc::clone(&requested), Arc::clone(&release));
         LocalTarballRegistry::serve(move |_| {
             move |path: &str, _head: &str| {
@@ -4384,7 +4438,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
             serde_json::json!({ "name": "reify-ctrl-c", "version": "1.0.0", "dependencies": ranges }),
         );
         for (name, version) in deps {
-            let route = format!("/{name}/-/{name}-{version}.tgz");
+            let route = route(name, version);
             packages.insert(
                 format!("node_modules/{name}"),
                 serde_json::json!({
@@ -4450,16 +4504,17 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     assert_eq!(version_of("changer").as_deref(), Some("1.0.0"));
 
     // 2. `npm install` of the new tree falls back to npm (`existing-tree`), which retires
-    //    `changer` and `gone` and then waits on the registry. Interrupt it there, the way a
-    //    terminal does: SIGINT to the whole foreground process group.
+    //    `changer` and `gone`, moves the `@scope` link out of the way of `@scope/extra`, and then
+    //    waits on the registry. Press Ctrl-C there, on a terminal.
     write_project(&new);
+    let scope_target = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(scope_target.path(), nm.join("@scope")).unwrap();
+    let trigger = scratch.path().join("press-ctrl-c");
     let mut first = npm();
-    first
-        .arg("install")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0);
-    let first = first.spawn().unwrap();
+    first.arg("install");
+    let Some(first) = spawn_in_pty(&first, Some(&trigger)) else {
+        return;
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     while !requested.load(Ordering::SeqCst) {
         assert!(
@@ -4468,35 +4523,43 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let killed = Command::new("kill")
-        .args(["-INT", "--", &format!("-{}", first.id())])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    fs::write(&trigger, "").unwrap();
     let interrupted_at = Instant::now();
     let first = first.wait_with_output().unwrap();
     let stopped_after = interrupted_at.elapsed();
-    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    let first_out = String::from_utf8_lossy(&first.stdout);
     assert!(
         stopped_after < Duration::from_secs(2),
-        "the install took {stopped_after:?} to stop: {first_stderr}"
+        "the install took {stopped_after:?} to stop: {first_out}"
     );
+    // `254` is how the pty helper reports an exit by SIGINT.
     assert!(
-        first.status.signal() == Some(2) || first.status.code() == Some(130),
-        "expected an exit by SIGINT, got {:?}: {first_stderr}",
+        matches!(first.status.code(), Some(254 | 130)),
+        "expected an exit by SIGINT, got {:?}: {first_out}",
         first.status
     );
-    assert!(
-        first_stderr.contains("fallback: status=fallback reason=existing-tree")
-            && first_stderr.contains("interrupted by SIGINT: reify undone"),
-        "{first_stderr}"
-    );
+    for line in [
+        "fallback: status=fallback reason=existing-tree",
+        "interrupted by SIGINT: reify undone",
+        " interrupted after ",
+        " · node_modules left as it was before this install",
+    ] {
+        assert!(first_out.contains(line), "lacks {line:?}: {first_out}");
+    }
+    let first_stderr = first_out;
 
     // The old tree is back, and the detached cleanup leaves nothing else in `node_modules`.
     assert_eq!(version_of("changer").as_deref(), Some("1.0.0"));
     assert_eq!(version_of("gone").as_deref(), Some("1.0.0"));
     assert_eq!(version_of("keep").as_deref(), Some("1.0.0"));
     assert!(!nm.join("added").exists(), "{first_stderr}");
+    assert!(
+        fs::symlink_metadata(nm.join("@scope"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the `@scope` link Arborist moved aside is back: {first_stderr}"
+    );
     let leftovers = || {
         fs::read_dir(&nm)
             .unwrap()
@@ -4521,6 +4584,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     assert!(second.status.success(), "{second_stderr}");
     assert_eq!(version_of("changer").as_deref(), Some("2.0.0"));
     assert_eq!(version_of("added").as_deref(), Some("1.0.0"));
+    assert_eq!(version_of("@scope/extra").as_deref(), Some("1.0.0"));
     assert!(!nm.join("gone").exists(), "{second_stderr}");
 }
 
