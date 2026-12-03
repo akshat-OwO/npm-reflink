@@ -42,30 +42,51 @@ scripts/sandbox.sh down
 
 | Repo key | Upstream repository | Pinned commit | Lockfile packages | Fast-Path status |
 | --- | --- | --- | ---: | --- |
+| `t3` | `oven-sh/bun`, directory `bench/install` | `1f134a132c3bd62135ca14b5f4e2ed1697615332` | 241 (generated) | Eligible |
 | `typescript` | `microsoft/TypeScript` | `050880ce59e30b356b686bd3144efe24f875ebc8` (`v6.0.3`) | 395 | Eligible (root `overrides` `"typescript@*": "$typescript"` verified against the locked tree) |
 | `gutenberg` | `WordPress/gutenberg` | `b57a0d1f92ff5e7de75be1d371f0870da903b3a2` | 3,413 | Ineligible (`install-strategy = "linked"` in `.npmrc`) |
 | `vscode` | `microsoft/vscode` | `661626d0e72f97806550790a98fb87116c9db825` (`1.148.0`) | 1,471 (generated) | Eligible (`legacy-peer-deps=true` verified against the locked tree) |
 
 VS Code moved to pnpm in `1.146.0` and ships no `package-lock.json`. For `vscode`, the harness removes `pnpm-lock.yaml`, `pnpm-workspace.yaml` and `.pnpmfile.mjs` from each worktree. It generates a `package-lock.json` once per scratch directory with `npm install --package-lock-only` and gives every tool that lockfile, so all six install the same tree of the root `package.json`. That tree is npm's resolution on the day the lockfile was generated, not VS Code's pnpm tree, and pnpm-only settings (overrides, patches, `packageExtensions`) do not apply. The tree has peer conflicts that VS Code's pnpm settings ignore, so each worktree gets an `.npmrc` with `legacy-peer-deps=true`, the setting VS Code's own `.npmrc` carried until `1.145.0`.
 
+`t3` is the create-t3-app project that [bun.sh](https://bun.sh/) benchmarks installs with, so its numbers compare with bun's own. It is a directory inside the `oven-sh/bun` repository, so the harness downloads its six files at the pinned commit and commits them into a local repository with a fixed author and date. It ships only `bun.lock`, so the harness generates a `package-lock.json` for it the same way it does for `vscode`, and bun migrates that lockfile like the other repos.
+
 ### Methodology
 
 - **Scratch directory:** All shallow clones, temporary `git worktree` checkouts, isolated tool caches/stores, and `hyperfine` JSON outputs live outside the repository under `--work-dir` (default: `/tmp/npm-reflink-bench`, or `NPM_REFLINK_BENCH_DIR`; `/mnt/<fs>/npm-reflink-bench` when run via `--lima`). Relative `--work-dir` paths are resolved against the current directory. `bench.sh` writes a `.npm-reflink-bench` marker into the scratch directory, refuses to use an existing non-empty directory without it, and `--clean` only deletes a directory that has it. Run `scripts/bench.sh --clean` (or `scripts/bench.sh --lima --clean`) to remove the scratch directory.
 - **Same-filesystem stores:** Each tool's cache or store (`npm_config_cache`, `pnpm --store-dir`, `BUN_INSTALL_CACHE_DIR`) is placed inside `--work-dir` on the same mount as the worktrees so copy-on-write clones and hardlinks exercise the filesystem under test without polluting the user's home caches.
-- **Scenarios:**
-  - `cold`: Empty tool cache/store + fresh `git worktree add --detach`, then install.
-  - `warm-worktree`: Pre-warmed cache/store + fresh `git worktree add --detach` prepared before each timed run, then install.
-  - `repeat`: Pre-installed worktree with existing `node_modules` left in place, then re-run install.
+- **Scenarios:** each one is a state of the cache or store, the lockfile, and `node_modules`, after pnpm's and bun's benchmarks.
+
+  | Scenario | Cache or store | Lockfile | `node_modules` | Real-world case |
+  | --- | --- | --- | --- | --- |
+  | `cold` | empty | yes | no | CI without a cache |
+  | `cold-nolock` | empty | no | no | a new project, or CI without a cache or lockfile |
+  | `warm-worktree` | warm | yes | no | a fresh clone or worktree on a developer machine |
+  | `warm-nolock` | warm | no | no | adding dependencies, or deleting the lockfile to update everything |
+  | `repeat` | warm | yes | yes | running install again when nothing changed |
+  | `update` | warm | out of date | yes | adding dependencies to an installed project |
+
+  Each timed run gets a fresh `git worktree add --detach`. The -nolock scenarios delete `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `bun.lock`, `bun.lockb` and `yarn.lock` from it first, and `npm ci` refuses to run without a lockfile, so `npm-ci` and `npm-reflink` skip them. They keep their own cache per tool (`caches/<repo>/<tool>-nolock`), and `warm-nolock` warms it with one install without a lockfile, so the cache holds the packuments a resolving install reads. npm's registry responses allow 300 seconds of caching, so a `warm-nolock` run starts with packuments npm may have to revalidate, as on a developer machine.
+
+  `update` follows pnpm's "updated dependencies" case. Before each timed run, the harness installs a fresh worktree with its lockfile, then adds eight standalone packages at exact versions (`UPDATE_DEPENDENCIES` in `bench.sh`) to `package.json`. pnpm's own list pins React 15 and Babel 6, whose peer dependencies conflict with these repos. The timed install must resolve them, update the lockfile, and add them to the existing `node_modules`. `npm ci` fails when `package.json` and the lockfile disagree, so `npm-ci` and `npm-reflink` skip it. For `npm-reflink-install` the Fast-Path Install falls back, because the lockfile is out of date, and npm installs with the Extract Hook. The path log shows that.
 - **Tools:**
   - `npm-ci`: `npm ci --ignore-scripts --no-audit --no-fund`
   - `npm-install`: `npm install --ignore-scripts --no-audit --no-fund`
-  - `pnpm`: `pnpm install --frozen-lockfile --ignore-scripts --store-dir <dir>` using a `pnpm-lock.yaml` generated once via `pnpm import` (disposable `pnpm` worktrees strip `packageManager` / `devEngines.packageManager` from `package.json` so `pnpm` does not reject repos pinned to `npm`).
+  - `pnpm`: `pnpm install --frozen-lockfile --ignore-scripts --store-dir <dir>` using a `pnpm-lock.yaml` generated once via `pnpm import` (disposable `pnpm` worktrees strip `packageManager` / `devEngines.packageManager` from `package.json` so `pnpm` does not reject repos pinned to `npm`). The -nolock scenarios pass `--no-frozen-lockfile`.
   - `bun`: `bun install --ignore-scripts` starting from `package-lock.json` (`bun` migrates `package-lock.json` on fresh worktrees).
   - `npm-reflink`: `npm ci --ignore-scripts --no-audit --no-fund` with `NODE_OPTIONS=--require <hook>`. The binary is `--npm-reflink-bin`, `$NPM_REFLINK_BENCH_BIN`, or the release build in `${CARGO_TARGET_DIR:-target}/release/npm-reflink` (build it with `cargo build --release -p npm-reflink-cli`; inside the Lima VM, build it there). The harness writes the hook with `npm-reflink hook path` under a scratch `HOME`, and puts the Package Store (`NPM_REFLINK_DIR`) and npm cache in the tool's cache directory, so the real `~/.npm-reflink` is never touched. Before the `warm-worktree` timings it installs one worktree with `NPM_REFLINK_DEBUG=1` and prints whether the hook took the Fast-Path Install or fell back, to `results/<repo>-<scenario>-<tool>-path.log`. After the `repeat` timings it does the same in the timed worktree, so the probe adds no untimed install before the first sample.
   - `npm-reflink-install`: `npm install --ignore-scripts --no-audit --no-fund` with the hook, set up like `npm-reflink`, with its own Package Store and npm cache. It gets the same debug runs as `npm-reflink`. In `repeat` the Fast-Path Install compares `node_modules` against the Hidden Lockfile and exits without changing it when the two match. Its debug line then reads `fast-path status=noop`. Only then does the row measure a no-op: when the repo is ineligible for the Fast-Path Install (today `gutenberg`, with `install-strategy=linked`), the row measures npm's own `npm install` with the Extract Hook. Check the `repeat` path log before comparing.
 - **Why there are two npm-reflink tools:** `npm ci` deletes and rebuilds `node_modules` on every run, so in `repeat` the `npm-reflink` row measures a full rebuild. `pnpm install` and `bun install` exit early when `node_modules` is already current. `npm-reflink-install` is the matching no-op for npm-reflink, so compare `repeat` against that row when its path log shows `fast-path status=noop`. In `cold` and `warm-worktree`, both npm-reflink tools start without `node_modules` and do the same work.
 - **Worktree normalization:** Every worktree has `packageManager`, `volta` and `devEngines.packageManager` removed from `package.json`, and `.nvmrc` and `.node-version` deleted, so toolchain shims (corepack, vp, volta) run the Node and npm under test. `bench.sh` exits if `npm --version` differs inside a worktree.
 - **Clean environment:** `bench.sh` unsets `NODE_OPTIONS` and the `NPM_REFLINK*` variables at startup, so the npm, pnpm and bun baselines never load a hook from a shell set up by `npm-reflink enable`, and npm-reflink runs load only the scratch hook (its path quoted inside `NODE_OPTIONS`, so a `--work-dir` with spaces works).
+- **Config isolation:** No run reads the user's configuration. npm and pnpm get empty user and global npmrc files (`npm_config_userconfig`, `npm_config_globalconfig`), pnpm reads its global rc from an empty `XDG_CONFIG_HOME`, and bun runs with an empty `HOME`, because it reads `~/.npmrc` and `~/.bunfig.toml` and has no setting to move them. If bun does not start with an empty `HOME` (a toolchain shim may need it), `bench.sh` warns and keeps the real one. npm's update check is off (`npm_config_update_notifier=false`), so it never queries the registry during a run. All of this lives under `<work-dir>/isolation`.
+- **Registry (`--registry live|mirror`):** `live`, the default, installs from `registry.npmjs.org`, so `cold` and the -nolock scenarios include whatever the network does during the run. `mirror` replays a local copy of every registry response instead, over an emulated link, after [pnpm's benchmark registry](https://github.com/pnpm/benchmarks):
+  1. Lockfiles are still generated from the live registry.
+  2. `scripts/bench-registry.mjs` records, once per scratch directory, every response the selected tools fetch: one cold install per tool family (npm, pnpm, bun) with the lockfile, and one without it when a -nolock scenario runs. npm-reflink fetches through npm's pacote, so the npm installs cover it. Markers in `<work-dir>/registry/recorded` keep later runs from recording again, so every run replays the same packuments. Delete `<work-dir>/registry` to record afresh.
+  3. The timed runs install from the mirror on `127.0.0.1:<--registry-port>` (default 48731). Every new connection waits one round trip before its first request, every response waits one round trip before its first byte (`--rtt-ms`, default 50), and all responses share one bandwidth cap (`--bandwidth-mbit`, default 200), so a tool gains nothing by opening more connections. The mirror speaks plain HTTP, so there is no TLS handshake.
+  4. The harness rewrites each worktree's `package-lock.json` so its tarball URLs point at the mirror, as a team that installs through a registry mirror commits them. Otherwise npm would rewrite each URL itself (`replace-registry-host`), which sends npm-reflink's Fast-Path to npm, and bun would fetch from `registry.npmjs.org`. npm gets the mirror as `npm_config_registry`, pnpm as `--registry`, and bun as `BUN_CONFIG_REGISTRY`.
+  5. A request the mirror never recorded gets a 404 and a line in `<work-dir>/registry/misses.log`, and `bench.sh` prints a warning after the run that made it. Every request is logged in `access.log`.
+- **Statistics and metadata:** the summary table reports hyperfine's mean, standard deviation, median, minimum and maximum, and the peak resident memory of the largest process (hyperfine 2 and later; `n/a` before). `results/run-meta.json` records the start and finish time, the host (OS, CPU, cores, memory, filesystem), the version of every tool, the npm-reflink commit and whether its tree had changes, the registry mode and link settings, and the load average at the start and the end.
 - **Read-only store cleanup:** Store Entries can be read-only (everywhere except macOS APFS), so the `cold` reset and `--clean` restore owner write permission before deleting.
 - **Disk usage per worktree (`du` vs `df` delta):** For each tool with a warm cache/store on the target mount, the harness creates a fresh worktree, runs `sync` (plus `btrfs filesystem sync` on Btrfs), records `df -Pk` used blocks, installs `node_modules`, syncs again, and compares `du -sk node_modules` (logical tree size) against the actual `df -Pk` allocated block delta. Copy-on-write clones (`clonefile`, `FICLONE`) and hardlinks report the full logical size in `du`, while the `df` delta captures the actual new blocks allocated per worktree.
 
@@ -75,8 +96,16 @@ VS Code moved to pnpm in `1.146.0` and ships no `package-lock.json`. For `vscode
 # Quick host pass (typescript only; cold=1, warm-worktree=2, repeat=2, warmup=0)
 scripts/bench.sh --quick
 
-# Full host pass (typescript + gutenberg + vscode; cold=3, warm-worktree=5, repeat=5, warmup=1)
+# Full host pass (t3 + typescript + gutenberg + vscode, all six scenarios;
+# cold=3, warm=5, repeat=5, warmup=1)
 scripts/bench.sh
+
+# Replay a recorded registry over a 50 ms, 200 Mbit/s link instead of the live registry
+scripts/bench.sh --registry mirror
+scripts/bench.sh --registry mirror --rtt-ms 100 --bandwidth-mbit 50
+
+# Only the scenarios without a lockfile
+scripts/bench.sh --repo t3 --scenario cold-nolock
 
 # Run inside the running npm-reflink-dev Lima VM across /mnt/btrfs, /mnt/xfs, /mnt/ext4
 scripts/bench.sh --lima --quick
@@ -101,7 +130,7 @@ Results live in [`benchmarks/`](../benchmarks/), one set of files per run, named
 
 To add a run:
 
-1. Copy the latest `.md` and `.json`, rename them for the new run, and fill in the new numbers.
+1. Copy the latest `.md` and `.json`, rename them for the new run, and fill in the new numbers. Say in the `.md` whether the run used the live registry or the mirror and with which link settings; `results/run-meta.json` in the scratch directory has them, with the tool versions.
 2. Run `node scripts/bench-chart.mjs benchmarks/benchmark_<YYYY-MM-DD>_<HHMM>.json` to write the `.svg`.
 3. Point the image and the link in the README's Benchmarks section at the new files.
 

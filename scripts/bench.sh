@@ -27,11 +27,40 @@ readonly GUTENBERG_COMMIT="b57a0d1f92ff5e7de75be1d371f0870da903b3a2"
 # so the harness generates one (see ensure_npm_lockfile).
 readonly VSCODE_REPO_URL="https://github.com/microsoft/vscode.git"
 readonly VSCODE_COMMIT="661626d0e72f97806550790a98fb87116c9db825"
+# Bun's install benchmark fixture (a create-t3-app project), so results compare
+# with bun.sh. It ships only package.json and bun.lock, so the harness downloads
+# the files below at this commit into a local repository and generates a
+# package-lock.json (see ensure_fixture_repo and ensure_npm_lockfile).
+readonly T3_REPO_URL="https://github.com/oven-sh/bun.git"
+readonly T3_COMMIT="1f134a132c3bd62135ca14b5f4e2ed1697615332"
+readonly T3_FIXTURE_DIR="bench/install"
+readonly T3_FIXTURE_FILES=(package.json next.config.js next-env.d.ts .eslintrc.js .gitignore README.md)
+
+# Dependencies the `update` scenario adds to package.json on top of an installed
+# tree, after pnpm's `updatedDependencies` scenario. pnpm's own list pins React
+# 15 and Babel 6, whose peer dependencies conflict with these repos, so this is
+# a set of standalone packages at exact versions instead; axios brings
+# transitive ranges to resolve.
+readonly UPDATE_DEPENDENCIES='{"lodash":"4.17.21","date-fns":"4.1.0","uuid":"11.1.0","chalk":"5.4.1","commander":"13.1.0","yaml":"2.7.1","axios":"1.8.4","dayjs":"1.11.13"}'
+
+# The local registry mirror (scripts/bench-registry.mjs). Recorded packuments
+# name the mirror's origin, so it always listens on the same port.
+readonly DEFAULT_MIRROR_PORT=48731
+readonly DEFAULT_RTT_MS=50
+readonly DEFAULT_BANDWIDTH_MBIT=200
+readonly UPSTREAM_REGISTRY="https://registry.npmjs.org/"
+# Set while the mirror serves timed runs: its origin (`http://127.0.0.1:<port>`).
+# Exported, so hyperfine's `_prepare` subprocesses rewrite lockfiles too.
+NPM_REFLINK_BENCH_MIRROR="${NPM_REFLINK_BENCH_MIRROR:-}"
+MIRROR_PID=""
+MIRROR_DIR=""
 
 # The npm-reflink binary under test, and the hook it writes into the scratch
 # directory. Set in main and run_benchmark_suite.
 NPM_REFLINK_BENCH_BIN="${NPM_REFLINK_BENCH_BIN:-}"
-NPM_REFLINK_HOOK=""
+# Exported as NPM_REFLINK_BENCH_HOOK for `_prepare`, which installs hooked tools
+# in the update scenario.
+NPM_REFLINK_HOOK="${NPM_REFLINK_BENCH_HOOK:-}"
 
 # A shell set up by `npm-reflink enable` preloads the user's hook through
 # NODE_OPTIONS, and every timed command inherits this environment. Clear it so
@@ -39,6 +68,12 @@ NPM_REFLINK_HOOK=""
 # the hook set below. Other NODE_OPTIONS flags go too, so every tool starts
 # Node the same way.
 unset NODE_OPTIONS NPM_REFLINK NPM_REFLINK_BIN NPM_REFLINK_DEBUG NPM_REFLINK_DIR
+# `_prepare` runs in a hyperfine subprocess and needs the mirror origin the
+# parent exported; every other entry point starts without one.
+if [ "${1:-}" != "_prepare" ]; then
+  NPM_REFLINK_BENCH_MIRROR=""
+  NPM_REFLINK_HOOK=""
+fi
 
 usage() {
   cat <<EOF
@@ -48,19 +83,38 @@ Options:
   --quick                 Fast pass: defaults to the 'typescript' repo with
                           reduced hyperfine runs (cold: 1, warm-worktree: 2,
                           repeat: 2; warmup: 0). Target: < 10 minutes.
-  --repo <name>           Repo to benchmark: typescript, gutenberg, vscode,
-                          or all (default: all; typescript when --quick is set).
-  --scenario <name>       Scenario: cold, warm-worktree, repeat, or all
-                          (default: all).
+  --repo <name>           Repo to benchmark: t3, typescript, gutenberg,
+                          vscode, or all (default: all; typescript when
+                          --quick is set).
+  --scenario <name>       Scenario: cold, cold-nolock, warm-worktree,
+                          warm-nolock, repeat, update, or all (default:
+                          all). The -nolock scenarios delete every lockfile
+                          first, and update adds dependencies to an
+                          installed project's package.json, so npm-ci and
+                          npm-reflink (npm ci) skip all three.
   --tool <name>           Tool: npm-ci, npm-install, pnpm, bun, npm-reflink
                           (npm ci with the hook), npm-reflink-install
                           (npm install with the hook), or all (default: all).
+  --registry <mode>       live: install from registry.npmjs.org (default).
+                          mirror: record every response once into a local
+                          mirror (scripts/bench-registry.mjs), then replay it
+                          over an emulated link for the timed runs.
+  --rtt-ms <n>            With --registry mirror: round-trip time per
+                          request and per new connection (default:
+                          ${DEFAULT_RTT_MS}; 0 turns it off).
+  --bandwidth-mbit <n>    With --registry mirror: bandwidth shared by all
+                          connections (default: ${DEFAULT_BANDWIDTH_MBIT}; 0
+                          turns it off).
+  --registry-port <n>     With --registry mirror: port the mirror listens on
+                          (default: ${DEFAULT_MIRROR_PORT}).
   --work-dir <dir>        Scratch directory outside the repo for clones,
                           worktrees, and isolated caches
                           (default: ${DEFAULT_WORK_DIR}).
-  --runs <n>              Override hyperfine --runs for warm-worktree & repeat.
-  --cold-runs <n>         Override hyperfine --runs for cold scenario.
-  --warmup <n>            Override hyperfine --warmup for warm-worktree & repeat.
+  --runs <n>              Override hyperfine --runs for warm-worktree,
+                          warm-nolock, repeat and update.
+  --cold-runs <n>         Override hyperfine --runs for cold and cold-nolock.
+  --warmup <n>            Override hyperfine --warmup for warm-worktree,
+                          warm-nolock, repeat and update.
   --npm-reflink-bin <path>
                           npm-reflink binary to benchmark (default:
                           \$NPM_REFLINK_BENCH_BIN, else the release build in
@@ -82,6 +136,7 @@ repo_url() {
     typescript) echo "$TS_REPO_URL" ;;
     gutenberg)  echo "$GUTENBERG_REPO_URL" ;;
     vscode)     echo "$VSCODE_REPO_URL" ;;
+    t3)         echo "$T3_REPO_URL" ;;
     *)
       echo "ERROR: unknown repo '$1'" >&2
       exit 1
@@ -94,6 +149,7 @@ repo_commit() {
     typescript) echo "$TS_COMMIT" ;;
     gutenberg)  echo "$GUTENBERG_COMMIT" ;;
     vscode)     echo "$VSCODE_COMMIT" ;;
+    t3)         echo "$T3_COMMIT" ;;
     *)
       echo "ERROR: unknown repo '$1'" >&2
       exit 1
@@ -169,11 +225,54 @@ format_mib() {
   awk -v k="$kib" 'BEGIN { printf "%.1f", k / 1024.0 }'
 }
 
+# Repos that are a directory inside a larger upstream repository. The harness
+# builds a one-commit local repository from that directory's files instead of
+# cloning the whole upstream.
+repo_is_fixture() {
+  [ "$1" = "t3" ]
+}
+
+# Downloads the fixture files at the pinned upstream commit into a fresh local
+# repository and commits them with a fixed author and date, so the commit is
+# the same on every machine. `.git/bench-source` records the upstream commit.
+ensure_fixture_repo() {
+  local repo="$1"
+  local work_dir="$2"
+  local repo_dir="${work_dir}/repos/${repo}"
+  local sha marker
+  sha="$(repo_commit "$repo")"
+  marker="${repo_dir}/.git/bench-source"
+  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$sha" ]; then
+    git -C "$repo_dir" worktree prune
+    return 0
+  fi
+  rm -rf "$repo_dir"
+  echo "==> Fetching the ${repo} fixture (oven-sh/bun ${T3_FIXTURE_DIR} @ ${sha:0:12}) into ${repo_dir}"
+  mkdir -p "$repo_dir"
+  git -C "$repo_dir" init -q
+  local f
+  for f in "${T3_FIXTURE_FILES[@]}"; do
+    curl -fsSL --retry 3 -o "${repo_dir}/${f}" \
+      "https://raw.githubusercontent.com/oven-sh/bun/${sha}/${T3_FIXTURE_DIR}/${f}"
+  done
+  git -C "$repo_dir" add -A
+  GIT_AUTHOR_NAME=bench GIT_AUTHOR_EMAIL=bench@localhost GIT_AUTHOR_DATE=2000-01-01T00:00:00Z \
+    GIT_COMMITTER_NAME=bench GIT_COMMITTER_EMAIL=bench@localhost \
+    GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
+    git -C "$repo_dir" -c commit.gpgsign=false commit -q -m "oven-sh/bun ${T3_FIXTURE_DIR} @ ${sha}"
+  git -C "$repo_dir" checkout -q --detach
+  printf '%s\n' "$sha" >"$marker"
+}
+
 ensure_repo_clone() {
   local repo="$1"
   local work_dir="$2"
   local repo_dir="${work_dir}/repos/${repo}"
   local url sha
+  if repo_is_fixture "$repo"; then
+    ensure_fixture_repo "$repo" "$work_dir"
+    return 0
+  fi
   url="$(repo_url "$repo")"
   sha="$(repo_commit "$repo")"
 
@@ -201,7 +300,8 @@ reset_worktree() {
   local wt_dir="$3"
   local repo_dir="${work_dir}/repos/${repo}"
   local sha
-  sha="$(repo_commit "$repo")"
+  # The checked-out pinned commit (ensure_repo_clone), or the fixture's commit.
+  sha="$(git -C "$repo_dir" rev-parse HEAD)"
 
   if [ -e "$wt_dir" ]; then
     git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || remove_tree "$wt_dir"
@@ -215,29 +315,121 @@ reset_worktree() {
   # Node version pins make the same shims switch Node, and with it npm.
   rm -f "${wt_dir}/.nvmrc" "${wt_dir}/.node-version"
   apply_generated_npm_lockfile "$repo" "$work_dir" "$wt_dir"
+  rewrite_lockfile_for_mirror "$wt_dir"
+}
+
+# With --registry mirror, points the lockfile's registry.npmjs.org tarball URLs
+# at the mirror, as a team that installs through a registry mirror commits
+# them. Leaving them alone would make npm rewrite each URL itself
+# (`replace-registry-host`), which sends npm-reflink's Fast-Path to npm, and
+# bun would fetch them from registry.npmjs.org. pnpm-lock.yaml holds no
+# tarball URLs for the default registry, so pnpm follows `--registry`.
+rewrite_lockfile_for_mirror() {
+  local wt_dir="$1"
+  local lock="${wt_dir}/package-lock.json"
+  [ -n "$NPM_REFLINK_BENCH_MIRROR" ] && [ -f "$lock" ] || return 0
+  node -e '
+    const fs = require("fs");
+    const [file, from, to] = process.argv.slice(1);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").split(from).join(to));
+  ' "$lock" "$UPSTREAM_REGISTRY" "${NPM_REFLINK_BENCH_MIRROR}/"
+}
+
+# Deletes every lockfile in a worktree, for the -nolock scenarios.
+strip_lockfiles() {
+  local wt_dir="$1"
+  rm -f "${wt_dir}/package-lock.json" "${wt_dir}/npm-shrinkwrap.json" "${wt_dir}/pnpm-lock.yaml" \
+    "${wt_dir}/bun.lock" "${wt_dir}/bun.lockb" "${wt_dir}/yarn.lock"
+}
+
+# Scenarios that start without a lockfile.
+scenario_is_nolock() {
+  case "$1" in
+    cold-nolock | warm-nolock) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Scenarios that start from an empty cache or store.
+scenario_is_cold() {
+  case "$1" in
+    cold | cold-nolock) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Adds UPDATE_DEPENDENCIES to a worktree's package.json.
+add_update_dependencies() {
+  local wt_dir="$1"
+  node -e '
+    const fs = require("fs");
+    const [file, extra] = process.argv.slice(1);
+    const p = JSON.parse(fs.readFileSync(file, "utf8"));
+    p.dependencies = { ...p.dependencies, ...JSON.parse(extra) };
+    fs.writeFileSync(file, JSON.stringify(p, null, 2) + "\n");
+  ' "${wt_dir}/package.json" "$UPDATE_DEPENDENCIES"
+}
+
+# How a scenario's install treats the lockfile: `lock` installs it as is,
+# `nolock` starts without one, and `update` starts from one that no longer
+# matches package.json.
+scenario_lock_mode() {
+  case "$1" in
+    cold-nolock | warm-nolock) echo "nolock" ;;
+    update) echo "update" ;;
+    *) echo "lock" ;;
+  esac
+}
+
+# `npm ci` refuses to run without a lockfile, or with one that does not match
+# package.json.
+tool_needs_lockfile() {
+  case "$1" in
+    npm-ci | npm-reflink) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A tool's cache or store for a scenario. The -nolock scenarios keep their own,
+# so their packuments never warm the lockfile scenarios' caches.
+scenario_cache_dir() {
+  local repo="$1"
+  local scenario="$2"
+  local tool="$3"
+  local work_dir="$4"
+  if scenario_is_nolock "$scenario"; then
+    echo "${work_dir}/caches/${repo}/${tool}-nolock"
+  else
+    echo "${work_dir}/caches/${repo}/${tool}"
+  fi
 }
 
 # Repos without a package-lock.json of their own, for which the harness
 # generates one.
 repo_generates_npm_lockfile() {
-  [ "$1" = "vscode" ]
+  case "$1" in
+    vscode | t3) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
-# For a repo without a package-lock.json, removes its pnpm files and copies in
-# the generated lockfile (once ensure_npm_lockfile made it), so every tool
-# installs the root package.json's tree from the same lockfile: npm and
+# For a repo without a package-lock.json, removes its pnpm and bun files and
+# copies in the generated lockfile (once ensure_npm_lockfile made it), so every
+# tool installs the root package.json's tree from the same lockfile: npm and
 # npm-reflink directly, pnpm via `pnpm import`, and bun by migrating it.
-# The tree has peer conflicts that the repo's pnpm settings ignore, so npm
-# needs `legacy-peer-deps=true`, the setting VS Code's own `.npmrc` carried
-# until it moved to pnpm.
+# VS Code's tree has peer conflicts that its pnpm settings ignore, so npm needs
+# `legacy-peer-deps=true`, the setting VS Code's own `.npmrc` carried until it
+# moved to pnpm.
 apply_generated_npm_lockfile() {
   local repo="$1"
   local work_dir="$2"
   local wt_dir="$3"
   repo_generates_npm_lockfile "$repo" || return 0
   rm -f "${wt_dir}/pnpm-lock.yaml" "${wt_dir}/pnpm-workspace.yaml" "${wt_dir}/.pnpmfile.mjs" \
-    "${wt_dir}/.pnpmfile.cjs"
-  printf 'legacy-peer-deps=true\n' >"${wt_dir}/.npmrc"
+    "${wt_dir}/.pnpmfile.cjs" "${wt_dir}/bun.lock" "${wt_dir}/bun.lockb"
+  if [ "$repo" = "vscode" ]; then
+    printf 'legacy-peer-deps=true\n' >"${wt_dir}/.npmrc"
+  fi
   local lock="${work_dir}/npm-locks/${repo}/package-lock.json"
   if [ -f "$lock" ]; then
     cp "$lock" "${wt_dir}/package-lock.json"
@@ -339,11 +531,31 @@ strip_package_manager_field() {
   fi
 }
 
+# Writes pnpm-workspace.yaml from package.json's `workspaces` field when the
+# worktree has none. `pnpm install` does this itself, but `pnpm import` does
+# not, and its lockfile then has no importer for any workspace package.
+write_pnpm_workspace() {
+  local wt_dir="$1"
+  [ -f "${wt_dir}/pnpm-workspace.yaml" ] && return 0
+  # shellcheck disable=SC2016 # JavaScript template literals, not shell.
+  node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const p = JSON.parse(fs.readFileSync(path.join(process.argv[1], "package.json"), "utf8"));
+    const ws = Array.isArray(p.workspaces) ? p.workspaces : (p.workspaces && p.workspaces.packages) || [];
+    if (ws.length > 0) {
+      const lines = ws.map((w) => `  - ${JSON.stringify(w)}`).join("\n");
+      fs.writeFileSync(path.join(process.argv[1], "pnpm-workspace.yaml"), `packages:\n${lines}\n`);
+    }
+  ' "$wt_dir"
+}
+
 prepare_pnpm_worktree() {
   local repo="$1"
   local work_dir="$2"
   local wt_dir="$3"
   strip_package_manager_field "${wt_dir}/package.json"
+  write_pnpm_workspace "$wt_dir"
   cp "${work_dir}/pnpm-locks/${repo}/pnpm-lock.yaml" "${wt_dir}/pnpm-lock.yaml"
 }
 
@@ -360,6 +572,7 @@ ensure_pnpm_lockfile() {
   echo "==> Generating pnpm-lock.yaml for ${repo} via 'pnpm import'"
   reset_worktree "$repo" "$work_dir" "$import_wt"
   strip_package_manager_field "${import_wt}/package.json"
+  write_pnpm_workspace "$import_wt"
   (
     cd "$import_wt"
     npm_config_manage_package_manager_versions=false pnpm import >/dev/null
@@ -378,31 +591,49 @@ hooked_npm_command() {
   esac
 }
 
+# The shell command that installs with a tool in a worktree, as hyperfine runs
+# it. `lock` is a scenario_lock_mode; unless it is `lock`, pnpm may write its
+# lockfile (`--no-frozen-lockfile`). With --registry mirror, npm and pnpm get the mirror
+# as their registry and bun gets it through BUN_CONFIG_REGISTRY. bun runs with
+# the isolated HOME (see isolate_tool_config).
 tool_install_cmd() {
   local tool="$1"
   local wt_dir="$2"
   local cache_dir="$3"
+  local lock="${4:-lock}"
+
+  local npm_registry="" pnpm_registry="" bun_registry=""
+  if [ -n "$NPM_REFLINK_BENCH_MIRROR" ]; then
+    npm_registry="$(printf 'npm_config_registry=%q ' "${NPM_REFLINK_BENCH_MIRROR}/")"
+    pnpm_registry="$(printf ' --registry %q' "${NPM_REFLINK_BENCH_MIRROR}/")"
+    bun_registry="$(printf 'BUN_CONFIG_REGISTRY=%q ' "${NPM_REFLINK_BENCH_MIRROR}/")"
+  fi
+  local frozen="--frozen-lockfile"
+  if [ "$lock" != "lock" ]; then
+    frozen="--no-frozen-lockfile"
+  fi
 
   case "$tool" in
     npm-ci)
-      printf 'cd %q && npm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "$cache_dir"
+      printf 'cd %q && %snpm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "$npm_registry" "$cache_dir"
       ;;
     npm-install)
-      printf 'cd %q && npm_config_cache=%q npm install --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "$cache_dir"
+      printf 'cd %q && %snpm_config_cache=%q npm install --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "$npm_registry" "$cache_dir"
       ;;
     pnpm)
-      printf 'cd %q && npm_config_manage_package_manager_versions=false npm_config_cache=%q pnpm install --frozen-lockfile --ignore-scripts --store-dir %q' \
-        "$wt_dir" "${cache_dir}/cache" "${cache_dir}/store"
+      printf 'cd %q && npm_config_manage_package_manager_versions=false npm_config_cache=%q pnpm install %s --ignore-scripts --store-dir %q%s' \
+        "$wt_dir" "${cache_dir}/cache" "$frozen" "${cache_dir}/store" "$pnpm_registry"
       ;;
     bun)
-      printf 'cd %q && BUN_INSTALL_CACHE_DIR=%q bun install --ignore-scripts' \
-        "$wt_dir" "$cache_dir"
+      printf 'cd %q && HOME=%q %sBUN_INSTALL_CACHE_DIR=%q bun install --ignore-scripts' \
+        "$wt_dir" "${BENCH_TOOL_HOME:-$HOME}" "$bun_registry" "$cache_dir"
       ;;
     npm-reflink | npm-reflink-install)
-      printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q npm_config_cache=%q npm %s --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "${cache_dir}/npm" "$(hooked_npm_command "$tool")"
+      printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q %snpm_config_cache=%q npm %s --ignore-scripts --no-audit --no-fund' \
+        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "$npm_registry" "${cache_dir}/npm" \
+        "$(hooked_npm_command "$tool")"
       ;;
     *)
       echo "ERROR: unknown tool '$tool'" >&2
@@ -411,37 +642,33 @@ tool_install_cmd() {
   esac
 }
 
+# Runs tool_install_cmd once, untimed, with the shell hyperfine uses.
 run_tool_install() {
   local tool="$1"
   local wt_dir="$2"
   local cache_dir="$3"
+  local lock="${4:-lock}"
 
   assert_same_npm "$tool" "$wt_dir"
   mkdir -p "$cache_dir"
-  case "$tool" in
-    npm-ci)
-      (cd "$wt_dir" && npm_config_cache="$cache_dir" npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
-      ;;
-    npm-install)
-      (cd "$wt_dir" && npm_config_cache="$cache_dir" npm install --ignore-scripts --no-audit --no-fund >/dev/null)
-      ;;
-    pnpm)
-      (cd "$wt_dir" && npm_config_manage_package_manager_versions=false npm_config_cache="${cache_dir}/cache" \
-        pnpm install --frozen-lockfile --ignore-scripts --store-dir "${cache_dir}/store" >/dev/null)
-      ;;
-    bun)
-      (cd "$wt_dir" && BUN_INSTALL_CACHE_DIR="$cache_dir" bun install --ignore-scripts >/dev/null)
-      ;;
-    npm-reflink | npm-reflink-install)
-      (cd "$wt_dir" && NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
-        npm_config_cache="${cache_dir}/npm" npm "$(hooked_npm_command "$tool")" \
-        --ignore-scripts --no-audit --no-fund >/dev/null)
-      ;;
-    *)
-      echo "ERROR: unknown tool '$tool'" >&2
-      exit 1
-      ;;
-  esac
+  /bin/sh -c "$(tool_install_cmd "$tool" "$wt_dir" "$cache_dir" "$lock") >/dev/null"
+}
+
+# Puts a fresh worktree in the state a scenario starts from: pnpm gets its
+# lockfile, and the -nolock scenarios lose every lockfile.
+prepare_scenario_worktree() {
+  local repo="$1"
+  local scenario="$2"
+  local tool="$3"
+  local work_dir="$4"
+  local wt_dir="$5"
+  reset_worktree "$repo" "$work_dir" "$wt_dir"
+  assert_same_npm "$tool" "$wt_dir"
+  if scenario_is_nolock "$scenario"; then
+    strip_lockfiles "$wt_dir"
+  elif [ "$tool" = "pnpm" ]; then
+    prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
+  fi
 }
 
 # Internal helper invoked by hyperfine --prepare.
@@ -452,28 +679,28 @@ internal_prepare() {
   local work_dir="$4"
 
   local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
-  local cache_dir="${work_dir}/caches/${repo}/${tool}"
+  local cache_dir
+  cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$tool" "$work_dir")"
 
   case "$scenario" in
-    cold)
+    cold | cold-nolock)
       remove_tree "$cache_dir"
       mkdir -p "$cache_dir"
-      reset_worktree "$repo" "$work_dir" "$wt_dir"
-      assert_same_npm "$tool" "$wt_dir"
-      if [ "$tool" = "pnpm" ]; then
-        prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
-      fi
+      prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$wt_dir"
       ;;
-    warm-worktree)
+    warm-worktree | warm-nolock)
       mkdir -p "$cache_dir"
-      reset_worktree "$repo" "$work_dir" "$wt_dir"
-      assert_same_npm "$tool" "$wt_dir"
-      if [ "$tool" = "pnpm" ]; then
-        prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
-      fi
+      prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$wt_dir"
       ;;
     repeat)
       # Keep existing node_modules in place for repeat install timing.
+      ;;
+    update)
+      # An installed project, then new dependencies in package.json.
+      mkdir -p "$cache_dir"
+      prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$wt_dir"
+      run_tool_install "$tool" "$wt_dir" "$cache_dir" lock
+      add_update_dependencies "$wt_dir"
       ;;
     *)
       echo "ERROR: unknown scenario '${scenario}'" >&2
@@ -482,19 +709,25 @@ internal_prepare() {
   esac
 }
 
+# Fills a tool's cache for a scenario with one untimed install. For
+# warm-nolock that install runs without a lockfile too, so the cache holds the
+# packuments a resolving install reads, not only tarballs.
 warm_cache_for_tool() {
   local repo="$1"
   local tool="$2"
   local work_dir="$3"
-  local cache_dir="${work_dir}/caches/${repo}/${tool}"
+  local scenario="${4:-warm-worktree}"
+  local cache_dir
+  cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$tool" "$work_dir")"
   local warm_wt="${work_dir}/worktrees/${repo}/warm-seed-${tool}"
-
-  echo "  -> Warming ${tool} cache for ${repo}..."
-  reset_worktree "$repo" "$work_dir" "$warm_wt"
-  if [ "$tool" = "pnpm" ]; then
-    prepare_pnpm_worktree "$repo" "$work_dir" "$warm_wt"
+  local lock="lock"
+  if scenario_is_nolock "$scenario"; then
+    lock="nolock"
   fi
-  run_tool_install "$tool" "$warm_wt" "$cache_dir"
+
+  echo "  -> Warming ${tool} cache for ${repo} (${scenario})..."
+  prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$warm_wt"
+  run_tool_install "$tool" "$warm_wt" "$cache_dir" "$lock"
   remove_worktree "$repo" "$work_dir" "$warm_wt"
 }
 
@@ -515,6 +748,8 @@ ensure_npm_reflink_hook() {
   local hook_home="${work_dir}/npm-reflink-hook/home"
   mkdir -p "$hook_home"
   NPM_REFLINK_HOOK="$(HOME="$hook_home" "$NPM_REFLINK_BENCH_BIN" hook path)"
+  NPM_REFLINK_BENCH_HOOK="$NPM_REFLINK_HOOK"
+  export NPM_REFLINK_BENCH_HOOK
   if [ ! -f "$NPM_REFLINK_HOOK" ]; then
     echo "ERROR: '${NPM_REFLINK_BENCH_BIN} hook path' did not write a hook." >&2
     exit 1
@@ -531,21 +766,24 @@ report_npm_reflink_path() {
   local scenario="$2"
   local tool="$3"
   local work_dir="$4"
-  local cache_dir="${work_dir}/caches/${repo}/${tool}"
+  local cache_dir
+  cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$tool" "$work_dir")"
   local log="${work_dir}/results/${repo}-${scenario}-${tool}-path.log"
   local run_wt
   if [ "$scenario" = "repeat" ]; then
     run_wt="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
+  elif [ "$scenario" = "update" ]; then
+    # The state each timed run starts from: installed, then new dependencies.
+    run_wt="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
+    internal_prepare "$repo" "$scenario" "$tool" "$work_dir"
   else
     run_wt="${work_dir}/worktrees/${repo}/probe-${tool}"
     reset_worktree "$repo" "$work_dir" "$run_wt"
   fi
   mkdir -p "$(dirname "$log")"
-  (cd "$run_wt" && NPM_REFLINK_DEBUG=1 \
-    NODE_OPTIONS="$(hook_node_options)" NPM_REFLINK_DIR="${cache_dir}/store" \
-    npm_config_cache="${cache_dir}/npm" npm "$(hooked_npm_command "$tool")" \
-    --ignore-scripts --no-audit --no-fund >/dev/null 2>"$log")
-  if [ "$scenario" != "repeat" ]; then
+  NPM_REFLINK_DEBUG=1 /bin/sh -c \
+    "$(tool_install_cmd "$tool" "$run_wt" "$cache_dir") >/dev/null 2>$(printf '%q' "$log")"
+  if [ "$scenario" != "repeat" ] && [ "$scenario" != "update" ]; then
     remove_worktree "$repo" "$work_dir" "$run_wt"
   fi
   echo "  -> ${tool} path (${scenario}, ${log}):"
@@ -603,7 +841,11 @@ parse_hyperfine_json() {
     const stddev = s.stddev != null ? s.stddev.toFixed(3) : "n/a";
     const min = s.min.toFixed(3);
     const max = s.max.toFixed(3);
-    console.log([mean, stddev, min, max].join("\t"));
+    const median = s.median != null ? s.median.toFixed(3) : "n/a";
+    // hyperfine 2 records the peak resident set of the largest process it waited for.
+    const mem = r.summary && r.summary.memory_peak_resident;
+    const rss = mem && mem.unit === "byte" ? (mem.max / 1048576).toFixed(0) : "n/a";
+    console.log([mean, stddev, min, max, median, rss].join("\t"));
   ' "$json_file"
 }
 
@@ -625,6 +867,204 @@ claim_work_dir() {
   touch "${dir}/${WORK_DIR_MARKER}"
 }
 
+# Keeps the user's npm, pnpm and bun configuration out of every run: npm and
+# pnpm read an empty user and global npmrc, pnpm reads its global rc from an
+# empty XDG_CONFIG_HOME, and bun runs with an empty HOME (tool_install_cmd),
+# because it reads ~/.npmrc and ~/.bunfig.toml and has no setting to move them.
+# npm's update check stays off, so it never queries the registry mid-run.
+isolate_tool_config() {
+  local work_dir="$1"
+  local dir="${work_dir}/isolation"
+  mkdir -p "${dir}/xdg" "${dir}/home"
+  # Two files: npm refuses to load one file as both user and global config.
+  : >"${dir}/user-npmrc"
+  : >"${dir}/global-npmrc"
+  npm_config_userconfig="${dir}/user-npmrc"
+  npm_config_globalconfig="${dir}/global-npmrc"
+  npm_config_update_notifier=false
+  XDG_CONFIG_HOME="${dir}/xdg"
+  BENCH_TOOL_HOME="${dir}/home"
+  export npm_config_userconfig npm_config_globalconfig npm_config_update_notifier XDG_CONFIG_HOME \
+    BENCH_TOOL_HOME
+  if command -v bun >/dev/null 2>&1 && ! HOME="$BENCH_TOOL_HOME" bun --version >/dev/null 2>&1; then
+    echo "WARNING: bun does not start with an empty HOME (a shim may need it); bun reads ~/.npmrc." >&2
+    BENCH_TOOL_HOME="$HOME"
+  fi
+}
+
+# Starts scripts/bench-registry.mjs in the background and waits until it
+# listens. `mode` is `record` or `replay`.
+start_mirror() {
+  local mode="$1"
+  local rtt_ms="$2"
+  local bandwidth_mbit="$3"
+  local log="${MIRROR_DIR}/server-${mode}.log"
+  node "${SCRIPT_DIR}/bench-registry.mjs" --dir "$MIRROR_DIR" --port "$MIRROR_PORT" \
+    --mode "$mode" --rtt-ms "$rtt_ms" --bandwidth-mbit "$bandwidth_mbit" >"$log" 2>&1 &
+  MIRROR_PID=$!
+  local _
+  for _ in $(seq 1 100); do
+    if grep -q '^ready ' "$log" 2>/dev/null; then
+      return 0
+    fi
+    if ! kill -0 "$MIRROR_PID" 2>/dev/null; then
+      MIRROR_PID=""
+      echo "ERROR: the registry mirror exited (${log}):" >&2
+      sed 's/^/       /' "$log" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+  echo "ERROR: the registry mirror did not start within 10 s (${log})." >&2
+  exit 1
+}
+
+stop_mirror() {
+  [ -n "$MIRROR_PID" ] || return 0
+  kill "$MIRROR_PID" 2>/dev/null || true
+  wait "$MIRROR_PID" 2>/dev/null || true
+  MIRROR_PID=""
+}
+
+# Records into the mirror every response the selected tools fetch for a repo:
+# one cold install per tool family (npm, pnpm, bun) with the lockfile, one
+# without it when a -nolock scenario runs, and one that adds the update
+# scenario's dependencies when it runs. npm-reflink fetches through npm's
+# pacote, so the npm installs cover it. A marker per repo, family and mode
+# keeps later runs in the same scratch directory from recording again, so they
+# replay the same packuments. Delete <work-dir>/registry to record afresh.
+record_mirror() {
+  local repo="$1"
+  local work_dir="$2"
+  local with_nolock="$3"
+  local with_update="$4"
+  shift 4
+  local families=() t
+  for t in "$@"; do
+    case "$t" in
+      npm-ci | npm-install | npm-reflink | npm-reflink-install) families+=("npm") ;;
+      pnpm | bun) families+=("$t") ;;
+    esac
+  done
+  local modes=("lock")
+  if [ "$with_nolock" = "1" ]; then
+    modes+=("nolock")
+  fi
+  if [ "$with_update" = "1" ]; then
+    modes+=("update")
+  fi
+
+  local started=0 family mode tool marker
+  local wt="${work_dir}/worktrees/${repo}/mirror-record"
+  local tmp_cache="${MIRROR_DIR}/record-cache"
+  mkdir -p "${MIRROR_DIR}/recorded"
+  for family in $(printf '%s\n' "${families[@]}" | sort -u); do
+    for mode in "${modes[@]}"; do
+      marker="${MIRROR_DIR}/recorded/${repo}-${family}-${mode}"
+      [ -f "$marker" ] && continue
+      if [ "$started" = "0" ]; then
+        echo "  -> Recording registry responses for ${repo} into ${MIRROR_DIR}..."
+        start_mirror record 0 0
+        started=1
+      fi
+      tool="$family"
+      if [ "$family" = "npm" ]; then
+        if [ "$mode" = "lock" ]; then tool="npm-ci"; else tool="npm-install"; fi
+      fi
+      local scenario="cold"
+      if [ "$mode" = "nolock" ]; then scenario="cold-nolock"; fi
+      echo "     ${tool} (${mode})"
+      remove_tree "$tmp_cache"
+      prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$wt"
+      if [ "$mode" = "update" ]; then
+        run_tool_install "$tool" "$wt" "$tmp_cache" lock
+        add_update_dependencies "$wt"
+      fi
+      run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
+      remove_worktree "$repo" "$work_dir" "$wt"
+      touch "$marker"
+    done
+  done
+  remove_tree "$tmp_cache"
+  if [ "$started" = "1" ]; then
+    stop_mirror
+  fi
+}
+
+# Prints a warning when a timed run asked the mirror for something it never
+# recorded (the request got a 404, so the install likely failed or fell back).
+MIRROR_MISSES_SEEN=0
+check_mirror_misses() {
+  local label="$1"
+  [ -n "$NPM_REFLINK_BENCH_MIRROR" ] || return 0
+  local log="${MIRROR_DIR}/misses.log" count
+  [ -f "$log" ] || return 0
+  count="$(wc -l <"$log" | tr -d ' ')"
+  if [ "$count" -gt "$MIRROR_MISSES_SEEN" ]; then
+    echo "  WARNING: ${label}: $((count - MIRROR_MISSES_SEEN)) requests missed the mirror (${log}):" >&2
+    tail -n "+$((MIRROR_MISSES_SEEN + 1))" "$log" | head -5 | sed 's/^/       /' >&2
+    MIRROR_MISSES_SEEN="$count"
+  fi
+}
+
+# Writes results/run-meta.json: when and where the run happened and with what,
+# so a results file can be compared with another one later.
+write_run_meta() {
+  local results_dir="$1"
+  local fs_type="$2"
+  local registry_mode="$3"
+  local rtt_ms="$4"
+  local bandwidth_mbit="$5"
+  local phase="$6"
+  local commit dirty=false
+  commit="$(git -C "${SCRIPT_DIR}/.." rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [ -n "$(git -C "${SCRIPT_DIR}/.." status --porcelain 2>/dev/null || true)" ]; then
+    dirty=true
+  fi
+  local reflink_version="n/a"
+  if [ -n "$NPM_REFLINK_HOOK" ]; then
+    reflink_version="$("$NPM_REFLINK_BENCH_BIN" --version 2>/dev/null || echo n/a)"
+  fi
+  # shellcheck disable=SC2016 # The single-quoted program is JavaScript, not shell.
+  node -e '
+    const fs = require("fs");
+    const os = require("os");
+    const [file, phase, fsType, registry, rtt, bw, commit, dirty, ...versions] = process.argv.slice(1);
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+    const now = new Date().toISOString();
+    const load = os.loadavg().map((n) => Number(n.toFixed(2)));
+    if (phase === "start") {
+      const [node, npm, pnpm, bun, hyperfine, reflink] = versions;
+      meta = {
+        started: now,
+        host: {
+          os: `${os.type()} ${os.release()}`,
+          arch: os.arch(),
+          cpu: (os.cpus()[0] || {}).model || "unknown",
+          cores: os.cpus().length,
+          memoryGiB: Number((os.totalmem() / 2 ** 30).toFixed(1)),
+          filesystem: fsType,
+        },
+        versions: { node, npm, pnpm, bun, hyperfine, npmReflink: reflink },
+        npmReflinkCommit: commit,
+        npmReflinkTreeDirty: dirty === "true",
+        registry: registry === "mirror"
+          ? { mode: "mirror", rttMs: Number(rtt), bandwidthMbit: Number(bw) }
+          : { mode: "live" },
+        loadAverageStart: load,
+      };
+    } else {
+      meta.finished = now;
+      meta.loadAverageEnd = load;
+    }
+    fs.writeFileSync(file, JSON.stringify(meta, null, 2) + "\n");
+  ' "${results_dir}/run-meta.json" "$phase" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" \
+    "$commit" "$dirty" "$(node --version)" "$(npm --version 2>/dev/null || echo n/a)" \
+    "$(pnpm --version 2>/dev/null || echo n/a)" "$(bun --version 2>/dev/null || echo n/a)" \
+    "$(hyperfine --version | awk '{print $2}')" "$reflink_version"
+}
+
 run_benchmark_suite() {
   local work_dir="$1"
   local quick="$2"
@@ -634,12 +1074,22 @@ run_benchmark_suite() {
   local warm_runs="$6"
   local cold_runs="$7"
   local warmup_runs="$8"
+  local registry_mode="$9"
+  local rtt_ms="${10}"
+  local bandwidth_mbit="${11}"
 
   require_cmd git
   require_cmd hyperfine
   require_cmd node
 
   claim_work_dir "$work_dir"
+  isolate_tool_config "$work_dir"
+  if [ "$registry_mode" = "mirror" ]; then
+    MIRROR_DIR="${work_dir}/registry"
+    mkdir -p "$MIRROR_DIR"
+    trap stop_mirror EXIT
+    trap 'exit 130' INT TERM
+  fi
 
   local fs_type
   fs_type="$(fs_type_for_path "$work_dir")"
@@ -650,14 +1100,14 @@ run_benchmark_suite() {
       if [ "$quick" = "1" ]; then
         repos=("typescript")
       else
-        repos=("typescript" "gutenberg" "vscode")
+        repos=("t3" "typescript" "gutenberg" "vscode")
       fi
       ;;
-    typescript|gutenberg|vscode)
+    t3|typescript|gutenberg|vscode)
       repos=("$repo_filter")
       ;;
     *)
-      echo "ERROR: invalid --repo '${repo_filter}' (expected typescript, gutenberg, vscode, or all)" >&2
+      echo "ERROR: invalid --repo '${repo_filter}' (expected t3, typescript, gutenberg, vscode, or all)" >&2
       exit 1
       ;;
   esac
@@ -665,13 +1115,13 @@ run_benchmark_suite() {
   local scenarios=()
   case "$scenario_filter" in
     all)
-      scenarios=("cold" "warm-worktree" "repeat")
+      scenarios=("cold" "cold-nolock" "warm-worktree" "warm-nolock" "repeat" "update")
       ;;
-    cold|warm-worktree|repeat)
+    cold|cold-nolock|warm-worktree|warm-nolock|repeat|update)
       scenarios=("$scenario_filter")
       ;;
     *)
-      echo "ERROR: invalid --scenario '${scenario_filter}' (expected cold, warm-worktree, repeat, or all)" >&2
+      echo "ERROR: invalid --scenario '${scenario_filter}' (expected cold, cold-nolock, warm-worktree, warm-nolock, repeat, update, or all)" >&2
       exit 1
       ;;
   esac
@@ -723,6 +1173,11 @@ run_benchmark_suite() {
   echo "  Scenarios: ${scenarios[*]}"
   echo "  Tools:     ${tools_display}"
   echo "  Runs:      cold=${cold_runs}, warm/repeat=${warm_runs} (warmup=${warmup_runs})"
+  if [ "$registry_mode" = "mirror" ]; then
+    echo "  Registry:  local mirror on 127.0.0.1:${MIRROR_PORT} (${MIRROR_DIR}), rtt=${rtt_ms} ms, bandwidth=${bandwidth_mbit} Mbit/s"
+  else
+    echo "  Registry:  live (${UPSTREAM_REGISTRY})"
+  fi
   echo "  Versions:  node=$(node --version) npm=$(npm --version 2>/dev/null || echo n/a) pnpm=$(pnpm --version 2>/dev/null || echo n/a) bun=$(bun --version 2>/dev/null || echo n/a) hyperfine=$(hyperfine --version | awk '{print $2}')"
   if [ -n "$NPM_REFLINK_HOOK" ]; then
     echo "  npm-reflink: $("$NPM_REFLINK_BENCH_BIN" --version) (${NPM_REFLINK_BENCH_BIN}), hook ${NPM_REFLINK_HOOK}"
@@ -735,6 +1190,13 @@ run_benchmark_suite() {
 
   local results_dir="${work_dir}/results"
   mkdir -p "$results_dir"
+  write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" start
+
+  local with_nolock=0 with_update=0 sc
+  for sc in "${scenarios[@]}"; do
+    if scenario_is_nolock "$sc"; then with_nolock=1; fi
+    if [ "$sc" = "update" ]; then with_update=1; fi
+  done
 
   local repo scenario tool
   for repo in "${repos[@]}"; do
@@ -747,6 +1209,18 @@ run_benchmark_suite() {
       fi
     done
 
+    # Lockfiles above come from the live registry. Timed runs then install
+    # through the mirror, recorded once per scratch directory.
+    if [ "$registry_mode" = "mirror" ]; then
+      stop_mirror
+      NPM_REFLINK_BENCH_MIRROR="http://127.0.0.1:${MIRROR_PORT}"
+      export NPM_REFLINK_BENCH_MIRROR
+      record_mirror "$repo" "$work_dir" "$with_nolock" "$with_update" "${tools[@]}"
+      start_mirror replay "$rtt_ms" "$bandwidth_mbit"
+      MIRROR_MISSES_SEEN="$(wc -l <"${MIRROR_DIR}/misses.log" 2>/dev/null | tr -d ' ' || echo 0)"
+      MIRROR_MISSES_SEEN="${MIRROR_MISSES_SEEN:-0}"
+    fi
+
     local timing_tsv="${results_dir}/${repo}-timings.tsv"
     local disk_tsv="${results_dir}/${repo}-disk.tsv"
     : > "$timing_tsv"
@@ -756,8 +1230,9 @@ run_benchmark_suite() {
       echo ""
       echo "==> [${repo}] Scenario: ${scenario} (fs: ${fs_type})"
 
-      local runs_n warmup_n
-      if [ "$scenario" = "cold" ]; then
+      local runs_n warmup_n lock
+      lock="$(scenario_lock_mode "$scenario")"
+      if scenario_is_cold "$scenario"; then
         runs_n="$cold_runs"
         warmup_n=0
       else
@@ -767,10 +1242,21 @@ run_benchmark_suite() {
 
       for tool in "${tools[@]}"; do
         local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
-        local cache_dir="${work_dir}/caches/${repo}/${tool}"
+        local cache_dir
+        cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$tool" "$work_dir")"
         local json_out="${results_dir}/${repo}-${scenario}-${tool}.json"
 
+        if [ "$lock" != "lock" ] && tool_needs_lockfile "$tool"; then
+          echo "  -> Skipping ${tool} (${scenario}): npm ci needs a lockfile that matches package.json."
+          continue
+        fi
+
         case "$scenario" in
+          warm-nolock | update)
+            if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
+              warm_cache_for_tool "$repo" "$tool" "$work_dir" "$scenario"
+            fi
+            ;;
           warm-worktree)
             if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
               warm_cache_for_tool "$repo" "$tool" "$work_dir"
@@ -794,7 +1280,7 @@ run_benchmark_suite() {
 
         local prep_cmd install_cmd
         prep_cmd="$(printf '%q _prepare %q %q %q %q' "$SCRIPT_PATH" "$repo" "$scenario" "$tool" "$work_dir")"
-        install_cmd="$(tool_install_cmd "$tool" "$wt_dir" "$cache_dir")"
+        install_cmd="$(tool_install_cmd "$tool" "$wt_dir" "$cache_dir" "$lock")"
 
         echo "  -> Benchmarking ${tool} (${scenario}, runs=${runs_n}, warmup=${warmup_n})..."
         local hf_args=(
@@ -810,13 +1296,16 @@ run_benchmark_suite() {
         fi
 
         hyperfine "${hf_args[@]}" "$install_cmd"
+        check_mirror_misses "${repo}/${scenario}/${tool}"
 
         local stats
         stats="$(parse_hyperfine_json "$json_out")"
         printf '%s\t%s\t%s\n' "$scenario" "$tool" "$stats" >> "$timing_tsv"
 
-        # Probe repeat after the timed runs, so hooked tools get no extra untimed pass.
-        if [ "$scenario" = "repeat" ] && [ -n "$(hooked_npm_command "$tool")" ]; then
+        # Probe repeat and update after the timed runs, so hooked tools get no extra
+        # untimed pass before the first sample.
+        if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ]; } \
+          && [ -n "$(hooked_npm_command "$tool")" ]; then
           report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
         fi
 
@@ -833,10 +1322,11 @@ run_benchmark_suite() {
     echo ""
     echo "### Summary: ${repo} (${fs_type}, $(uname -s) $(uname -m))"
     echo ""
-    echo "| Scenario | Tool | Mean (s) | Stddev (s) | Min (s) | Max (s) |"
-    echo "| --- | --- | ---: | ---: | ---: | ---: |"
-    while IFS=$'\t' read -r sc tl mean sd min max; do
-      printf '| %s | %s | %s | %s | %s | %s |\n' "$sc" "$tl" "$mean" "$sd" "$min" "$max"
+    echo "| Scenario | Tool | Mean (s) | Stddev (s) | Median (s) | Min (s) | Max (s) | Peak RSS (MiB) |"
+    echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    while IFS=$'\t' read -r sc tl mean sd min max median rss; do
+      printf '| %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+        "$sc" "$tl" "$mean" "$sd" "$median" "$min" "$max" "$rss"
     done < "$timing_tsv"
 
     echo ""
@@ -846,6 +1336,11 @@ run_benchmark_suite() {
       printf '| %s | %s | %s |\n' "$tl" "$du_mib" "$df_mib"
     done < "$disk_tsv"
   done
+
+  stop_mirror
+  write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" finish
+  echo ""
+  echo "Run metadata: ${results_dir}/run-meta.json"
 }
 
 run_in_lima() {
@@ -899,6 +1394,10 @@ main() {
   local warm_runs=""
   local cold_runs=""
   local warmup_runs=""
+  local registry_mode="live"
+  local rtt_ms="$DEFAULT_RTT_MS"
+  local bandwidth_mbit="$DEFAULT_BANDWIDTH_MBIT"
+  MIRROR_PORT="$DEFAULT_MIRROR_PORT"
   local forward_args=()
 
   while [ "$#" -gt 0 ]; do
@@ -942,6 +1441,26 @@ main() {
         forward_args+=("$1" "$warmup_runs")
         shift 2
         ;;
+      --registry)
+        registry_mode="${2:-}"
+        forward_args+=("$1" "$registry_mode")
+        shift 2
+        ;;
+      --rtt-ms)
+        rtt_ms="${2:-}"
+        forward_args+=("$1" "$rtt_ms")
+        shift 2
+        ;;
+      --bandwidth-mbit)
+        bandwidth_mbit="${2:-}"
+        forward_args+=("$1" "$bandwidth_mbit")
+        shift 2
+        ;;
+      --registry-port)
+        MIRROR_PORT="${2:-}"
+        forward_args+=("$1" "$MIRROR_PORT")
+        shift 2
+        ;;
       --npm-reflink-bin)
         NPM_REFLINK_BENCH_BIN="${2:-}"
         shift 2
@@ -965,6 +1484,23 @@ main() {
       *)
         echo "ERROR: unknown option '$1'" >&2
         usage >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  case "$registry_mode" in
+    live | mirror) ;;
+    *)
+      echo "ERROR: invalid --registry '${registry_mode}' (expected live or mirror)" >&2
+      exit 1
+      ;;
+  esac
+  local n
+  for n in "$rtt_ms" "$bandwidth_mbit" "$MIRROR_PORT"; do
+    case "$n" in
+      '' | *[!0-9]*)
+        echo "ERROR: --rtt-ms, --bandwidth-mbit and --registry-port take whole numbers (got '${n}')" >&2
         exit 1
         ;;
     esac
@@ -1042,7 +1578,10 @@ main() {
     "$tool_filter" \
     "$warm_runs" \
     "$cold_runs" \
-    "$warmup_runs"
+    "$warmup_runs" \
+    "$registry_mode" \
+    "$rtt_ms" \
+    "$bandwidth_mbit"
 }
 
 main "$@"
