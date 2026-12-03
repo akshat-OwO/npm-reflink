@@ -31,7 +31,7 @@ Anything the check doesn't cover sends the install to npm's normal path, with th
 - root `overrides` the check can't verify
 - npm 12 manifest extensions
 
-Run with `NPM_REFLINK_DEBUG=1` to see the reason. A real install stops at the first reason it finds. To list every reason, run `npm-reflink plan --all-reasons` (see [Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
+On a terminal, npm-reflink's install summary stays in place of npm's on this path too, and on `npm update` and with `NPM_REFLINK_FAST_PATH=0`. It names npm as the installer, gives the reason for the fallback, and counts the packages the Extract Hook served from the Package Store. npm's audit and funding lines still follow it. Run with `NPM_REFLINK_DEBUG=1` to see the full reason. A real install stops at the first reason it finds. To list every reason, run `npm-reflink plan --all-reasons` (see [Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
 
 ### Packages missing from the Package Store and npm's cache
 

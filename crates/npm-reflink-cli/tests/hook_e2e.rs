@@ -4043,6 +4043,88 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
                 );
             }
         }
+
+        // On npm's path, npm prints its own warnings and summary off a TTY...
+        if with_scripts {
+            continue;
+        }
+        let npm_path = |dir: &Path| {
+            let mut c = hooked_npm_cmd(
+                dir,
+                scratch.path(),
+                cache.path(),
+                store.path(),
+                &hook_path,
+                false,
+            );
+            c.env("NO_COLOR", "1").args(["--no-audit", "--no-fund"]);
+            c
+        };
+        let piped_dir = project(false);
+        let piped = npm_path(piped_dir.path())
+            .env("NPM_REFLINK_FAST_PATH", "0")
+            .arg("ci")
+            .output()
+            .unwrap();
+        assert!(piped.status.success());
+        assert_eq!(deprecated_lines(&piped.stderr), expected);
+        let piped_out = String::from_utf8_lossy(&piped.stdout);
+        assert!(
+            piped_out.contains("added 3 packages"),
+            "npm's summary off a TTY: {piped_out:?}"
+        );
+
+        // ...and on a TTY the install UI replaces them, saying why npm installed.
+        #[cfg(unix)]
+        {
+            let tty_dir = project(false);
+            let mut ci = npm_path(tty_dir.path());
+            ci.env("NPM_REFLINK_FAST_PATH", "0").arg("ci");
+            let mut install = npm_path(tty_dir.path());
+            install.arg("install");
+            let Some(out) = run_in_pty(&ci) else {
+                continue;
+            };
+            assert!(out.status.success());
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in [
+                "npm-reflink v",
+                " · via npm",
+                "↳ fast path off (NPM_REFLINK_FAST_PATH=0)",
+                "+ fine@1.0.0",
+                "+ old-api@1.0.0",
+                "3 packages installed [",
+                "warn: deprecated old-api@1.0.0: Use new-api instead",
+                "warn: deprecated old-nested@1.0.0: old-nested is no longer maintained",
+            ] {
+                assert!(text.contains(line), "npm-path UI lacks {line:?}: {text:?}");
+            }
+            assert!(
+                !text.contains("npm warn deprecated") && !text.contains("added 3 packages"),
+                "the UI replaces npm's warnings and summary: {text:?}"
+            );
+            assert!(
+                !text.contains("+ old-nested"),
+                "only direct dependencies are listed: {text:?}"
+            );
+
+            // A Fast-Path that falls back says so: here `npm install` over a changed tree.
+            fs::remove_dir_all(tty_dir.path().join("node_modules/fine")).unwrap();
+            let out = run_in_pty(&install).expect("pty");
+            assert!(out.status.success());
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in [
+                "↳ fell back to npm: node_modules exists and needs changes",
+                "+ fine@1.0.0",
+                "1 package installed [",
+            ] {
+                assert!(text.contains(line), "fallback UI lacks {line:?}: {text:?}");
+            }
+            assert!(
+                !text.contains("+ old-api"),
+                "unchanged dependencies aren't listed: {text:?}"
+            );
+        }
     }
 }
 

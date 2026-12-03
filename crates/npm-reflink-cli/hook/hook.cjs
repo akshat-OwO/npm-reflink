@@ -268,33 +268,52 @@ function installUiData(fs, path, where) {
 }
 
 // The UI's lines. `added` is 0 when the tree was already up to date (`noop`); `total` is then the
-// number of packages checked. `downloaded` counts the tarballs fetched before Materialization.
+// number of packages checked. `via` names who installed (`fast path`, or `npm` when npm reified);
+// `note` says why npm did. `sources` are the counts after the summary (`3 from store`, ...), the
+// first of which the header repeats. `deps` lists `[name, version, sign]` (`+` added, `~`
+// changed, `-` removed).
 function renderInstallUi(
   mode,
-  { added, total, elapsedMs, npmVersion, deps, downloaded, deprecations = [] },
+  {
+    added,
+    removed = 0,
+    changed = 0,
+    total,
+    elapsedMs,
+    npmVersion,
+    via = 'fast path',
+    note = null,
+    deps,
+    sources = null,
+    deprecations = [],
+  },
 ) {
   const paint = (rgb, s) => (mode.color ? `\x1b[38;2;${rgb}m${s}\x1b[39m` : s);
   const bold = (s) => (mode.color ? `\x1b[1m${s}\x1b[22m` : s);
   const dim = (s) => (mode.color ? `\x1b[2m${s}\x1b[22m` : s);
   const time = dim(`[${formatDuration(elapsedMs)}]`);
   const plural = (n) => `${n} package${n === 1 ? '' : 's'}`;
-  const upToDate = added === 0;
+  const upToDate = added === 0 && removed === 0 && changed === 0;
+  // What changed, biggest news first: `[count, verb]`.
+  const changes = [
+    [added, 'installed'],
+    [removed, 'removed'],
+    [changed, 'changed'],
+  ].filter(([n]) => n > 0);
   if (mode.minimal) {
+    const viaNpm = via === 'npm' ? ' (via npm)' : '';
     return [
       upToDate
-        ? `npm-reflink: up to date ${time}`
-        : `npm-reflink: ${plural(added)} installed ${time}`,
+        ? `npm-reflink: up to date ${time}${viaNpm}`
+        : `npm-reflink: ${plural(changes[0][0])} ${changes[0][1]} ${time}${viaNpm}`,
     ];
   }
-  const fromStore = Math.max(0, added - downloaded);
+  const counted = upToDate ? total : added || total;
+  const headline = upToDate ? 'up to date' : sources && sources.length > 0 ? sources[0] : '';
   const text = [
     bold(`npm-reflink v${HOOK_VERSION}`),
-    dim(`npm ${npmVersion} · fast path`),
-    dim(
-      upToDate
-        ? `${plural(total)} · up to date`
-        : `${plural(added)} · ${fromStore} from store`,
-    ),
+    dim(`npm ${npmVersion} · ${via === 'npm' ? 'via npm' : via}`),
+    dim(headline ? `${plural(counted)} · ${headline}` : plural(counted)),
   ];
   const lines = UI_MARK_ROWS.map((row, i) => {
     let mark = '';
@@ -305,18 +324,27 @@ function renderInstallUi(
     const label = i >= 1 && i <= 3 ? text[i - 1] : '';
     return label ? `${mark}${' '.repeat(13 - row.length)}${label}` : mark;
   });
+  if (note) {
+    lines.push('');
+    lines.push(`${paint(UI_RGB.yellow, '↳')} ${note}`);
+  }
   if (!upToDate && deps.length > 0) {
     lines.push('');
-    for (const [name, version] of deps) {
-      lines.push(`${paint(UI_RGB.green, '+')} ${name}${dim(`@${version}`)}`);
+    const signColor = { '+': UI_RGB.green, '~': UI_RGB.yellow, '-': UI_RGB.P };
+    for (const [name, version, sign = '+'] of deps) {
+      const at = version ? dim(`@${version}`) : '';
+      lines.push(`${paint(signColor[sign] || UI_RGB.green, sign)} ${name}${at}`);
     }
   }
   lines.push('');
-  lines.push(
-    upToDate
-      ? `Checked ${plural(total)} ${dim('(no changes)')} ${time}`
-      : `${paint(UI_RGB.green, plural(added))} installed ${time} ${dim(`· ${fromStore} from store · ${downloaded} downloaded`)}`,
-  );
+  if (upToDate) {
+    lines.push(`Checked ${plural(total)} ${dim('(no changes)')} ${time}`);
+  } else {
+    const [[count, verb], ...rest] = changes;
+    const extra = [...rest.map(([n, v]) => `${n} ${v}`), ...(sources || [])];
+    const tail = extra.length > 0 ? ` ${dim(`· ${extra.join(' · ')}`)}` : '';
+    lines.push(`${paint(UI_RGB.green, plural(count))} ${verb} ${time}${tail}`);
+  }
   if (deprecations.length > 0) {
     lines.push('');
     for (const { id, message } of deprecations) {
@@ -324,6 +352,203 @@ function renderInstallUi(
     }
   }
   return lines;
+}
+
+// Why npm installs instead of the Fast-Path, as the UI says it. `fallback` is what `fallBackToNpm`
+// logs: `status=<status> reason=<reason>` from the binary, or the hook's own `<code>: <detail>`.
+// Unknown reasons (an ineligible config, say) are shown as they are.
+const FALLBACK_REASONS = {
+  'existing-tree': 'node_modules exists and needs changes',
+  'cache-miss': "packages are missing from the store and npm's cache",
+  'root-preinstall': 'the project has a preinstall script',
+  'root-lifecycle-script': "the project's install scripts need npm",
+  'lifecycle-api-unavailable': "this npm can't run dependency scripts for npm-reflink",
+  'no-rollback-identity': "dependency scripts can't be rolled back on this platform",
+  'unsafe-commit': "node_modules can't be replaced atomically here",
+  'strict-allow-scripts': 'strict-allow-scripts is on',
+  'git-miss': 'a Git dependency is not in the store yet',
+  'git-cache-disabled': 'NPM_REFLINK_GIT_CACHE=0',
+  'git-key': "a Git dependency's cache key is unknown",
+  'bundled-mismatch': "bundled dependencies don't match the lockfile",
+  'workspace-allow-scripts': 'a workspace sets allowScripts',
+};
+function fallbackNote(fallback) {
+  const status = /^status=\S+ reason=([\s\S]*)$/.exec(fallback);
+  const reason = (status ? status[1] : fallback).trim();
+  const code = /^([a-z-]+)(?::|$)/.exec(reason);
+  const known = code && Object.hasOwn(FALLBACK_REASONS, code[1]) ? FALLBACK_REASONS[code[1]] : null;
+  // `IneligibleReason::MissingLockfile`, which names the whole path.
+  const noLockfile = /^missing lockfile at /.test(reason) ? 'no package-lock.json yet' : null;
+  return `fell back to npm: ${known || noLockfile || reason}`;
+}
+
+// `log.warn('deprecated', '<id>: <message>')`, the way npm's reify reports a deprecated package.
+function parseDeprecation(args) {
+  const text = args.map(String).join(' ');
+  const at = text.indexOf(': ');
+  return at === -1 ? { id: text, message: '' } : { id: text.slice(0, at), message: text.slice(at + 2) };
+}
+
+// What npm's reify did, for the UI, counted the way npm's `reify-output.js` counts it; `deps` are
+// the project's direct dependencies it added (`+`) or changed (`~`).
+function npmPathUiData(arb) {
+  const { diff, actualTree } = arb;
+  let added = 0;
+  let removed = 0;
+  let changed = 0;
+  const deps = new Map();
+  const visit = (d) => {
+    if (d.action === 'REMOVE') {
+      removed += 1;
+    } else if (d.action === 'ADD' || d.action === 'CHANGE') {
+      const node = d.ideal;
+      if (d.action === 'CHANGE') {
+        changed += 1;
+      } else if (actualTree.inventory.has(node) || (node.isInStore && !node.isLink)) {
+        added += 1;
+      }
+      const target = node.isLink ? node.target : node;
+      if (
+        node.location === `node_modules/${node.name}` &&
+        actualTree.edgesOut.has(node.name) &&
+        target &&
+        target.location.includes('node_modules/') &&
+        target.package
+      ) {
+        deps.set(node.name, [node.name, target.package.version, d.action === 'ADD' ? '+' : '~']);
+      }
+    }
+    for (const child of d.children || []) {
+      visit(child);
+    }
+  };
+  if (diff) {
+    visit(diff);
+  }
+  let total = 0;
+  for (const node of actualTree.inventory.values()) {
+    if (node !== actualTree && !node.isLink && node.location.includes('node_modules/')) {
+      total += 1;
+    }
+  }
+  const sorted = [...deps.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return { added, removed, changed, total, deps: sorted };
+}
+
+// The install UI on npm's path (a fallback, `npm update`, `NPM_REFLINK_FAST_PATH=0`), on a TTY.
+// npm still reifies and prints its audit, funding, and script lines; npm-reflink wraps npm's
+// `lib/utils/reify-output.js` (`reifyOutput(npm, arb, extras)` on npm 10 to 12) to print the UI
+// in place of its `added N packages` line, and holds npm's `deprecated` warnings back for the UI
+// to list (or prints them as npm would, when the UI isn't shown). `stats` are the Extract Hook's
+// counts; `note` says why npm installs.
+function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt }) {
+  if (!process.stdout || !process.stdout.isTTY) {
+    return;
+  }
+  const file = path.join(npmDir, 'lib', 'utils', 'reify-output.js');
+  if (require.cache[file] || !fs.existsSync(file)) {
+    return;
+  }
+  const Module = require('node:module');
+  const originalEmit = process.emit;
+  const SUMMARY = /^\n(up to date|added |removed |changed |audited )/;
+  const held = [];
+  let holding = true;
+  let hideSummary = false;
+  // npm sets `npm_config_*` for its non-default config when it loads, before it reifies.
+  const npmShowsWarnings = () =>
+    process.env.npm_config_json !== 'true' &&
+    showsWarnings(process.env.npm_config_loglevel || 'notice');
+  process.emit = function npmReflinkInstallUi(event, ...args) {
+    if (
+      holding &&
+      event === 'log' &&
+      args[0] === 'warn' &&
+      args[1] === 'deprecated' &&
+      npmShowsWarnings()
+    ) {
+      held.push(args.slice(2));
+      return true;
+    }
+    if (
+      hideSummary &&
+      event === 'output' &&
+      args[0] === 'standard' &&
+      typeof args[1] === 'string' &&
+      SUMMARY.test(args[1])
+    ) {
+      hideSummary = false;
+      return true;
+    }
+    return originalEmit.call(this, event, ...args);
+  };
+  // npm failed before its summary: its warnings still print.
+  process.once('exit', () => {
+    if (holding && held.length > 0) {
+      holding = false;
+      writeDeprecations(held.map(parseDeprecation), process.env.npm_config_color !== 'false');
+    }
+  });
+
+  let original = null;
+  const stub = new Module(file, null);
+  const loadOriginal = () => {
+    if (!original) {
+      delete require.cache[file];
+      try {
+        original = require(file);
+      } finally {
+        require.cache[file] = stub;
+      }
+    }
+    return original;
+  };
+  stub.exports = function reifyOutput(npm, arb, ...rest) {
+    const real = loadOriginal();
+    let lines = null;
+    try {
+      const color = typeof npm.color === 'boolean' ? npm.color : true;
+      const mode = installUiMode({ silent: Boolean(npm.silent), color });
+      const isInstall = ['install', 'ci', 'update'].includes(npm.command);
+      if (mode && isInstall && !npm.flatOptions.json && !npm.global && !npm.config.get('dry-run')) {
+        const data = npmPathUiData(arb);
+        const hits = stats ? stats.hit + stats.gitHit : 0;
+        const misses = stats ? stats.miss + stats.gitMiss : 0;
+        lines = renderInstallUi(mode, {
+          ...data,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          npmVersion,
+          via: 'npm',
+          note,
+          sources: hits + misses > 0 ? [`${hits} from store`, `${misses} extracted by npm`] : null,
+          deprecations: mode.minimal ? [] : held.map(parseDeprecation),
+        });
+      }
+    } catch (err) {
+      debugLog(`install UI unavailable: ${err && err.message}`);
+      lines = null;
+    }
+    holding = false;
+    if (!lines) {
+      for (const args of held.splice(0)) {
+        originalEmit.call(process, 'log', 'warn', 'deprecated', ...args);
+      }
+      return real.call(this, npm, arb, ...rest);
+    }
+    held.length = 0;
+    originalEmit.call(process, 'output', 'standard', lines.join('\n'));
+    hideSummary = true;
+    try {
+      return real.call(this, npm, arb, ...rest);
+    } finally {
+      hideSummary = false;
+    }
+  };
+  stub.filename = file;
+  stub.paths = Module._nodeModulePaths(path.dirname(file));
+  stub.loaded = true;
+  require.cache[file] = stub;
+  debugLog('install UI armed for npm');
 }
 
 function hasRootLifecycleScripts(fs, path, cwd, events) {
@@ -2092,6 +2317,7 @@ function patchCreateIsolatedTree(npmDir, index) {
 // no lifecycle script has touched it yet. Git dependencies pinned to a full commit are served from
 // the Store Entry the Git Memo records for their key (`gitExtract`). Everything else goes straight
 // to the original function.
+// Returns the hook's hit and miss counts, or nothing when npm's pacote can't be hooked.
 function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = new Map()) {
   let pacote;
   let getFetcher;
@@ -2780,6 +3006,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     );
   });
   debugLog('extract hook installed');
+  return stats;
 }
 
 (function npmReflinkHook() {
@@ -2870,14 +3097,19 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
 
     const bin = resolveBinary(fs, path);
+    // npm installs from here, with the Extract Hook and npm-reflink's install UI.
+    const installWithNpm = (note, probedSources) => {
+      const stats = installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources);
+      installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
+    };
     if (parsed.extractOnly) {
-      installExtractHook(fs, path, npmDir, bin, npmVersion);
+      installWithNpm(null);
       return;
     }
     // `NPM_REFLINK_FAST_PATH=0`: npm installs, with the Extract Hook only.
     if (process.env.NPM_REFLINK_FAST_PATH === '0') {
       debugLog('fallback: NPM_REFLINK_FAST_PATH=0');
-      installExtractHook(fs, path, npmDir, bin, npmVersion);
+      installWithNpm('fast path off (NPM_REFLINK_FAST_PATH=0)');
       return;
     }
 
@@ -2972,7 +3204,7 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
     const fallBackToNpm = (reason) => {
       debugLog(`fallback: ${reason}`);
-      installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources);
+      installWithNpm(fallbackNote(reason), probedSources);
     };
 
     // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
@@ -3452,7 +3684,10 @@ function installExtractHook(fs, path, npmDir, bin, npmVersion, probedSources = n
         elapsedMs: Math.max(0, Date.now() - startedAt),
         npmVersion,
         deps,
-        downloaded: Math.min(downloaded, count),
+        sources: [
+          `${count - Math.min(downloaded, count)} from store`,
+          `${Math.min(downloaded, count)} downloaded`,
+        ],
         deprecations: mode.minimal ? [] : deprecations,
       });
       process.stdout.write(`${lines.join('\n')}\n`);
