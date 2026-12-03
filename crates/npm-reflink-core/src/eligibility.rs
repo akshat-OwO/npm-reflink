@@ -439,11 +439,11 @@ impl NpmRuntime {
     }
 
     /// Whether the installed npm's `OverrideSet#getEdgeRule` matches version-qualified override
-    /// selectors (`name@range`) against `edge.rawSpec` (npm 11 and 12) rather than the already
-    /// overridden `edge.spec` (npm 10).
+    /// selectors (`name@range`) against `edge.rawSpec` (npm 11.2+ and 12+) rather than the already
+    /// overridden `edge.spec` (npm 10 and npm 11.0–11.1).
     ///
     /// Inspects Arborist's installed `override-set.js` when present, falling back to npm's
-    /// `package.json` major version (`>= 11`). Returns `false` for unknown runtimes.
+    /// `package.json` semver (`>= 11.2.0`). Returns `false` for unknown runtimes.
     pub(crate) fn override_matches_raw_spec(&self) -> bool {
         let override_set_path = self
             .npm_dir
@@ -451,7 +451,10 @@ impl NpmRuntime {
         if let Ok(override_set_js) = fs::read_to_string(override_set_path) {
             return override_set_matches_raw_spec(&override_set_js);
         }
-        self.npm_major().is_some_and(|major| major >= 11)
+        matches!(
+            self.npm_semver(),
+            Some((major, minor, _)) if major >= 12 || (major == 11 && minor >= 2)
+        )
     }
 
     /// Whether this npm may read manifest extensions (root `packageExtensions` and
@@ -506,7 +509,8 @@ fn edge_guards_target_overrides(edge_js: &str) -> bool {
 }
 
 /// Whether Arborist's `override-set.js` `getEdgeRule` matches version-qualified selectors against
-/// `edge.rawSpec` (npm 11 and 12) instead of the already overridden `edge.spec` (npm 10).
+/// `edge.rawSpec` (npm 11.2+ and 12+) instead of the already overridden `edge.spec` (npm 10 and
+/// npm 11.0–11.1).
 fn override_set_matches_raw_spec(override_set_js: &str) -> bool {
     let Some(start) = override_set_js.find("getEdgeRule") else {
         return false;
@@ -576,7 +580,9 @@ impl NpmConfig {
     /// (`None` when unknown). [`NpmConfig::load`] sets it from the npm runtime.
     pub fn with_npm_major(mut self, npm_major: Option<u32>) -> Self {
         self.npm_major = npm_major;
-        self.override_matches_raw_spec = npm_major.is_some_and(|major| major >= 11);
+        // npm 11.0–11.1 match `edge.spec` rather than `edge.rawSpec`, so a major-only `11` stays
+        // conservative (`false`). Only npm 12+ is unambiguously raw-spec from the major alone.
+        self.override_matches_raw_spec = npm_major.is_some_and(|major| major >= 12);
         self
     }
 
