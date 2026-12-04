@@ -1981,7 +1981,13 @@ fn evaluate_dir_in<S: ReasonSink>(
     };
 
     let (command, args) = match explicit_command {
-        Some(cmd) => (cmd.to_owned(), CommandArgs::plain(raw_npm_argv.to_vec())),
+        Some(cmd) => (
+            cmd.to_owned(),
+            CommandArgs {
+                args: raw_npm_argv.to_vec(),
+                ..CommandArgs::default()
+            },
+        ),
         None => match split_npm_argv_in(sink, raw_npm_argv, || {
             runtime.and_then(NpmRuntime::npm_major)
         }) {
@@ -2063,7 +2069,8 @@ fn evaluate_dir_in<S: ReasonSink>(
     let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
     let mut cli = CliArgv {
         args: &argv_refs,
-        nopt_from: args.nopt_from,
+        command_at: args.command_at,
+        nopt: args.nopt,
         normalized: None,
     };
     let mut lookup = dirs.lookup(cwd, env, home, &config);
@@ -2139,24 +2146,17 @@ pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), Inel
     split_npm_argv_in(&mut FirstReason, raw_argv, || None).map(|(cmd, args)| (cmd, args.args))
 }
 
-/// The arguments after the npm command, for [`parse_cli_flags_in`].
+/// The arguments for [`parse_cli_flags_in`]: the allowlisted flags from before the npm command,
+/// then the arguments after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CommandArgs {
     args: Vec<String>,
-    /// Set when [`split_npm_argv_in`] read the arguments before the command with `nopt`:
-    /// `args[..n]` are the allowlisted flags from before the command, each joined to its value,
-    /// and `args[n..]` are the arguments npm reads after the command, which are read with `nopt`
-    /// too.
-    nopt_from: Option<usize>,
-}
-
-impl CommandArgs {
-    fn plain(args: Vec<String>) -> Self {
-        Self {
-            args,
-            nopt_from: None,
-        }
-    }
+    /// How many of `args` came before the command.
+    command_at: usize,
+    /// Set when [`split_npm_argv_in`] read the arguments before the command with `nopt`: the
+    /// flags before the command are each joined to their value, and the arguments after it are
+    /// read with `nopt` too.
+    nopt: bool,
 }
 
 /// [`split_npm_argv`] with a reason sink. When the sink keeps going past an unsupported
@@ -2178,6 +2178,7 @@ fn split_npm_argv_in<S: ReasonSink>(
 ) -> Result<(String, CommandArgs), IneligibleReason> {
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::with_capacity(raw_argv.len());
+    let mut command_at = 0usize;
     let mut idx = 0usize;
 
     while idx < raw_argv.len() {
@@ -2217,6 +2218,7 @@ fn split_npm_argv_in<S: ReasonSink>(
             }
         } else {
             command = Some(arg.clone());
+            command_at = rest.len();
             idx += 1;
         }
     }
@@ -2225,7 +2227,14 @@ fn split_npm_argv_in<S: ReasonSink>(
         return Err(IneligibleReason::MissingCommand);
     };
 
-    Ok((cmd, CommandArgs::plain(rest)))
+    Ok((
+        cmd,
+        CommandArgs {
+            args: rest,
+            command_at,
+            nopt: false,
+        },
+    ))
 }
 
 /// Reads `raw_rest`, which starts with the unsupported flag `first` that a collecting sink kept
@@ -2250,25 +2259,27 @@ fn recover_npm_command<S: ReasonSink>(
                 let Some(cmd) = positionals.next() else {
                     return Err(first);
                 };
-                let nopt_from = Some(rest.len());
+                let command_at = rest.len();
                 rest.push("--".to_owned());
                 rest.extend(positionals);
                 return Ok((
                     cmd,
                     CommandArgs {
                         args: rest,
-                        nopt_from,
+                        command_at,
+                        nopt: true,
                     },
                 ));
             }
             Some(nopt::Item::Positional(token)) => {
-                let nopt_from = Some(rest.len());
+                let command_at = rest.len();
                 rest.extend(scanner.into_rest());
                 return Ok((
                     token.text,
                     CommandArgs {
                         args: rest,
-                        nopt_from,
+                        command_at,
+                        nopt: true,
                     },
                 ));
             }
@@ -3122,8 +3133,10 @@ fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
 /// The arguments after the npm command, as [`parse_cli_flags_in`] reads them.
 struct CliArgv<'a> {
     args: &'a [&'a str],
-    /// See [`CommandArgs::nopt_from`].
-    nopt_from: Option<usize>,
+    /// See [`CommandArgs::command_at`].
+    command_at: usize,
+    /// See [`CommandArgs::nopt`].
+    nopt: bool,
     /// Set by [`parse_cli_flags_in`] when it read `args` with `nopt`: the flags npm ends up with,
     /// for [`crate::policy::ScriptPolicy::resolve`].
     normalized: Option<Vec<String>>,
@@ -3133,7 +3146,8 @@ impl<'a> CliArgv<'a> {
     fn plain(args: &'a [&'a str]) -> Self {
         Self {
             args,
-            nopt_from: None,
+            command_at: 0,
+            nopt: false,
             normalized: None,
         }
     }
@@ -3153,12 +3167,15 @@ struct CliFlagState {
 /// (npm 10, see [`defines_script_policy_keys`]), the Script Policy flags are accepted and ignored
 /// the way npm 10 reads them.
 ///
-/// A real install stops at the first unsupported flag. When the sink keeps going past one, the
-/// arguments are read again from the start the way npm's `nopt` reads them, with the config keys
-/// and shorthands of npm `npm_major` (see [`read_cli_flags_nopt`]), so a flag's value is not
-/// reported as a positional argument. When the arguments before the command were already read
-/// with `nopt` (`cli.nopt_from`), the ones after it are read with `nopt` from the start. Either
-/// way `cli.normalized` gets the flags npm ends up with.
+/// A real install stops at the first unsupported flag. When the sink keeps going past one after
+/// the command, the arguments after the command are read again the way npm's `nopt` reads them,
+/// with the config keys and shorthands of npm `npm_major` (see [`read_cli_flags_nopt`]), so a
+/// flag's value is not reported as a positional argument. The first reason the allowlist found
+/// after the command stays, as first-reason mode reports it, and `nopt` reports the rest. When
+/// the arguments before the command were already read with `nopt` (`cli.nopt`), the ones after
+/// it are read with `nopt` from the start. Either way `cli.normalized` gets the flags npm ends up
+/// with. The flags before the command are never read again, so `nopt` never takes an argument
+/// after the command as the value of one before it.
 fn parse_cli_flags_in<S: ReasonSink>(
     sink: &mut S,
     cli: &mut CliArgv<'_>,
@@ -3166,29 +3183,41 @@ fn parse_cli_flags_in<S: ReasonSink>(
     npm_major: Option<u32>,
 ) -> Result<ConfigLayer, IneligibleReason> {
     let argv = cli.args;
-    let (head, tail) = argv.split_at(cli.nopt_from.map_or(argv.len(), |n| n.min(argv.len())));
+    let (head, tail) = argv.split_at(cli.command_at.min(argv.len()));
     let mut state = CliFlagState::default();
-    let switch = cli.nopt_from.is_none();
-    let hit_unsupported = read_cli_flags_allowlist(sink, &mut state, head, policy_keys, switch)?;
-    if !switch {
+    let mut deferring = Deferring {
+        sink,
+        reported: false,
+        held: Vec::new(),
+    };
+    read_cli_flags_allowlist(&mut deferring, &mut state, head, policy_keys, false)?;
+    deferring.flush()?;
+    let rescan = if cli.nopt {
+        true
+    } else if read_cli_flags_allowlist(&mut deferring, &mut state, tail, policy_keys, true)? {
+        // Read the flags before the command again for their values; their reasons are reported.
+        state = CliFlagState::default();
+        read_cli_flags_allowlist(
+            &mut AllReasons::default(),
+            &mut state,
+            head,
+            policy_keys,
+            false,
+        )?;
+        deferring.held.clear();
+        true
+    } else {
+        deferring.flush()?;
+        false
+    };
+    let sink = deferring.sink;
+    if rescan {
         let mut normalized: Vec<String> = head.iter().map(|a| (*a).to_owned()).collect();
         read_cli_flags_nopt(
             sink,
             &mut state,
             &mut normalized,
             tail,
-            policy_keys,
-            npm_major,
-        )?;
-        cli.normalized = Some(normalized);
-    } else if hit_unsupported {
-        state = CliFlagState::default();
-        let mut normalized = Vec::new();
-        read_cli_flags_nopt(
-            sink,
-            &mut state,
-            &mut normalized,
-            argv,
             policy_keys,
             npm_major,
         )?;
@@ -3214,6 +3243,35 @@ fn parse_cli_flags_in<S: ReasonSink>(
     }
 
     Ok(layer)
+}
+
+/// Passes the first reason to `sink` and holds the rest, so [`parse_cli_flags_in`] can drop the
+/// ones a `nopt` rescan reads differently. Only a collecting sink gets past the first reason.
+struct Deferring<'s, S> {
+    sink: &'s mut S,
+    reported: bool,
+    held: Vec<IneligibleReason>,
+}
+
+impl<S: ReasonSink> Deferring<'_, S> {
+    fn flush(&mut self) -> Result<(), IneligibleReason> {
+        for reason in std::mem::take(&mut self.held) {
+            self.sink.report(reason)?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: ReasonSink> ReasonSink for Deferring<'_, S> {
+    fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
+        if self.reported {
+            self.held.push(reason);
+            Ok(())
+        } else {
+            self.reported = true;
+            self.sink.report(reason)
+        }
+    }
 }
 
 /// Reads `argv` with the allowlist, collecting positional arguments in `state`. With `switch`,
@@ -7600,7 +7658,8 @@ mod tests {
             let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
             let mut cli = CliArgv {
                 args: &refs,
-                nopt_from: rest.nopt_from,
+                command_at: rest.command_at,
+                nopt: rest.nopt,
                 normalized: None,
             };
             parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
@@ -7878,10 +7937,73 @@ mod tests {
             let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
             let mut cli = CliArgv {
                 args: &refs,
-                nopt_from: rest.nopt_from,
+                command_at: rest.command_at,
+                nopt: rest.nopt,
                 normalized: None,
             };
             parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
+            assert_eq!(all.reasons, want, "{args:?}");
+            assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
+        }
+    }
+
+    /// An unsupported flag after the command rescans only the arguments after it, so `nopt` never
+    /// takes one of them as the value of a flag before the command.
+    #[test]
+    fn parse_cli_flags_rescan_keeps_the_command_boundary() {
+        for (args, want, normalized) in [
+            (
+                &["--no-audit", "ci", "false", "--cache", "/y"][..],
+                vec![unsupported("--cache"), positional(&["false"])],
+                &["--no-audit"][..],
+            ),
+            (
+                &["--no-ignore-scripts", "ci", "false", "--cache", "/y"],
+                vec![unsupported("--cache"), positional(&["false"])],
+                &["--no-ignore-scripts"],
+            ),
+            (
+                &["--loglevel", "warn", "ci", "--cache", "/y", "--offline"],
+                vec![unsupported("--cache")],
+                &["--loglevel", "warn", "--offline"],
+            ),
+            // The allowlist's first reason stays, as first-reason mode reports it; `nopt` reports
+            // the rest, so `--cache` after `--` is only a positional argument.
+            (
+                &["ci", "--loglevel", "--", "--cache", "/y"],
+                vec![
+                    invalid("--loglevel", "--"),
+                    invalid("--loglevel", ""),
+                    positional(&["--cache", "/y"]),
+                ],
+                &["--loglevel"],
+            ),
+        ] {
+            let mut all = AllReasons::default();
+            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
+            assert_eq!(cmd, "ci", "{args:?}");
+            assert!(!rest.nopt, "{args:?}");
+            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
+            let first = parse_cli_flags_in(
+                &mut FirstReason,
+                &mut CliArgv {
+                    args: &refs,
+                    command_at: rest.command_at,
+                    nopt: false,
+                    normalized: None,
+                },
+                true,
+                Some(11),
+            )
+            .err();
+            let mut cli = CliArgv {
+                args: &refs,
+                command_at: rest.command_at,
+                nopt: false,
+                normalized: None,
+            };
+            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
+            assert_eq!(first.as_ref(), want.first(), "{args:?}");
             assert_eq!(all.reasons, want, "{args:?}");
             assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
         }

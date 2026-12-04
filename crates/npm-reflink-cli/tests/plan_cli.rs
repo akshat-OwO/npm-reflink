@@ -632,6 +632,33 @@ fn all_reasons_reads_flags_after_the_command_like_npm_after_an_unsupported_flag(
         );
     }
 
+    // `false` comes after the command, so it is a positional argument, not the value of
+    // `--no-audit`.
+    let all: serde_json::Value = serde_json::from_slice(
+        &run_isolated_in(
+            &["plan", "--all-reasons", "--json"],
+            proj.path(),
+            &["--no-audit", "ci", "false", "--cache", "/y"],
+            false,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        reason_summary(&all),
+        vec![
+            summary_row("unsupported_flag", "--cache", ""),
+            summary_row("positional_arguments", "", ""),
+            missing_integrity.clone()
+        ],
+        "{all}"
+    );
+    assert_eq!(
+        all["reasons"][1]["args"],
+        serde_json::json!(["false"]),
+        "{all}"
+    );
+
     // `---` ends npm's options, so `--global` is a positional argument.
     let all: serde_json::Value = serde_json::from_slice(
         &run_isolated_in(
