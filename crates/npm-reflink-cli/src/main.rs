@@ -1,5 +1,8 @@
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod admin;
 mod hook;
+mod stdio;
 mod worker;
 
 use std::{
@@ -22,6 +25,7 @@ use npm_reflink_core::{
     store::Store,
 };
 use npm_reflink_fs::Materializer;
+use stdio::{errln, print_out};
 
 /// Rust-powered global Package Store for npm.
 #[derive(Debug, Parser)]
@@ -260,7 +264,7 @@ fn run_reap_trash_cmd(args: ReapTrashArgs) -> ExitCode {
     let mut failed = false;
     for entry in &args.entries {
         if let Err(err) = store.remove_trash_entry(entry) {
-            eprintln!(
+            errln!(
                 "npm-reflink reap-trash: failed to remove `{}`: {err}",
                 entry.to_string_lossy()
             );
@@ -279,30 +283,27 @@ fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> ExitCode {
         "ci" | "clean-install" => InstallCommand::Ci,
         "install" | "i" | "add" => InstallCommand::Install,
         other => {
-            eprintln!("npm-reflink rollback-publication: unsupported command `{other}`");
+            errln!("npm-reflink rollback-publication: unsupported command `{other}`");
             return ExitCode::FAILURE;
         }
     };
     let trees: Vec<PublishedTree> = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(trees) => trees,
         Err(err) => {
-            eprintln!("npm-reflink rollback-publication: invalid published trees JSON: {err}");
+            errln!("npm-reflink rollback-publication: invalid published trees JSON: {err}");
             return ExitCode::FAILURE;
         }
     };
     match rollback_publication(&args.cwd, command, &trees, &Materializer::new()) {
         Ok(outcome) => match serde_json::to_string(&outcome) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
+            Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
             Err(err) => {
-                eprintln!("failed to serialize rollback outcome: {err}");
+                errln!("failed to serialize rollback outcome: {err}");
                 ExitCode::FAILURE
             }
         },
         Err(err) => {
-            eprintln!("npm-reflink rollback-publication internal error: {err}");
+            errln!("npm-reflink rollback-publication internal error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -312,19 +313,16 @@ fn run_hook_cmd(args: HookArgs) -> ExitCode {
     match args.command {
         HookCommand::Path => {
             let Some(home) = home_dir_from_env().map(PathBuf::from) else {
-                eprintln!("npm-reflink hook path: could not determine home directory");
+                errln!("npm-reflink hook path: could not determine home directory");
                 return ExitCode::FAILURE;
             };
             let current_exe = std::env::current_exe()
                 .ok()
                 .map(|p| fs::canonicalize(&p).unwrap_or(p));
             match hook::ensure_hook_file(&home, current_exe.as_deref()) {
-                Ok(path) => {
-                    println!("{}", path.display());
-                    ExitCode::SUCCESS
-                }
+                Ok(path) => print_out(&format!("{}\n", path.display()), ExitCode::SUCCESS),
                 Err(err) => {
-                    eprintln!("npm-reflink hook path: {err}");
+                    errln!("npm-reflink hook path: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -391,12 +389,9 @@ fn run_plan(args: PlanArgs) -> ExitCode {
     );
 
     match serde_json::to_string_pretty(&decision) {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
-        }
+        Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
         Err(err) => {
-            eprintln!("failed to serialize plan decision: {err}");
+            errln!("failed to serialize plan decision: {err}");
             ExitCode::FAILURE
         }
     }
@@ -435,44 +430,41 @@ fn run_plan_all_reasons(
     if json {
         let out = serde_json::json!({ "status": status, "reasons": reasons });
         return match serde_json::to_string_pretty(&out) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
+            Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
             Err(err) => {
-                eprintln!("failed to serialize plan reasons: {err}");
+                errln!("failed to serialize plan reasons: {err}");
                 ExitCode::FAILURE
             }
         };
     }
 
     if reasons.is_empty() {
-        println!(
+        return print_out(
             "Eligible for the Fast-Path Install. The Package Store and the existing \
-             `node_modules` are not checked."
+             `node_modules` are not checked.\n",
+            ExitCode::SUCCESS,
         );
-        return ExitCode::SUCCESS;
     }
     let count = reasons.len();
     let noun = if count == 1 { "reason" } else { "reasons" };
-    println!("Not eligible for the Fast-Path Install ({count} {noun}):");
+    let mut text = format!("Not eligible for the Fast-Path Install ({count} {noun}):\n");
     for group in group_reasons(&reasons) {
-        println!("  - {group}");
+        text.push_str(&format!("  - {group}\n"));
     }
-    ExitCode::SUCCESS
+    print_out(&text, ExitCode::SUCCESS)
 }
 
 fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     let git = if args.git_keys_stdin {
         let mut raw = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut raw) {
-            eprintln!("npm-reflink fast-path: cannot read Git keys: {err}");
+            errln!("npm-reflink fast-path: cannot read Git keys: {err}");
             return ExitCode::FAILURE;
         }
         match serde_json::from_str::<GitKeys>(&raw) {
             Ok(keys) => Some(keys),
             Err(err) => {
-                eprintln!("npm-reflink fast-path: invalid Git keys: {err}");
+                errln!("npm-reflink fast-path: invalid Git keys: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -516,18 +508,15 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 spawn_or_reap_trash(trash);
             }
             match serde_json::to_string(&result) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
+                Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
                 Err(err) => {
-                    eprintln!("failed to serialize fast-path result: {err}");
+                    errln!("failed to serialize fast-path result: {err}");
                     ExitCode::FAILURE
                 }
             }
         }
         Err(err) => {
-            eprintln!("npm-reflink fast-path internal error: {err}");
+            errln!("npm-reflink fast-path internal error: {err}");
             ExitCode::FAILURE
         }
     }

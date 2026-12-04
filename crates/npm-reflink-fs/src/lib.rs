@@ -21,6 +21,7 @@
 //! umask, so [`Materializer::materialize_entry`] skips the `chmod` walk when both masks equal it.
 //! A raw directory passed to [`Materializer::materialize`] is always walked.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![deny(unsafe_code)]
 
 pub mod swap;
@@ -1364,9 +1365,13 @@ impl Materializer {
         };
 
         if is_first_for_pair && is_debug_enabled() {
-            eprintln!(
+            use std::io::Write as _;
+            // A debug line must never panic, so a closed stderr is ignored.
+            let _ = writeln!(
+                io::stderr().lock(),
                 "npm-reflink: copy-on-write fallback for devices ({}, {}): {reason}",
-                pair.src_dev, pair.dst_dev
+                pair.src_dev,
+                pair.dst_dev
             );
         }
     }

@@ -1143,6 +1143,13 @@ struct PhaseTimings {
     touch: Duration,
 }
 
+/// Writes one `NPM_REFLINK_DEBUG` line to stderr. Unlike `eprintln!`, a closed stderr is
+/// ignored instead of panicking.
+fn debug_log(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(io::stderr().lock(), "{args}");
+}
+
 impl PhaseTimings {
     fn emit_debug(&self, status: FastPathStatus, reason: Option<&str>, total: Duration) {
         let status_str = match status {
@@ -1154,7 +1161,7 @@ impl PhaseTimings {
             FastPathStatus::Prefetch => "prefetch",
         };
         let reason_part = reason.map_or_else(String::new, |r| format!(" reason={r:?}"));
-        eprintln!(
+        debug_log(format_args!(
             "[npm-reflink] fast-path status={status_str}{reason_part} plan={:.2}ms noop_check={:.2}ms git={:.2}ms cacache={:.2}ms materialize={:.2}ms bin_links={:.2}ms hidden_lockfile={:.2}ms swap={:.2}ms touch={:.2}ms total={:.2}ms",
             ms(self.plan),
             ms(self.noop_check),
@@ -1166,7 +1173,7 @@ impl PhaseTimings {
             ms(self.swap),
             ms(self.touch),
             ms(total),
-        );
+        ));
     }
 }
 
@@ -1227,7 +1234,7 @@ fn run_fast_path_inner(
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     if opts.debug && lookup.total() > 0 {
-        eprintln!(
+        debug_log(format_args!(
             "[npm-reflink] integrity lookup: memo={} packument={} tarball={} sha1={} miss={} \
              time={:.2}ms",
             lookup.memo,
@@ -1236,7 +1243,7 @@ fn run_fast_path_inner(
             lookup.sha1,
             lookup.miss,
             ms(lookup.elapsed),
-        );
+        ));
     }
 
     let mut plan = match evaluated.decision {
@@ -2211,11 +2218,11 @@ fn synthesize_omitted_bundles_into_plan(
         }
     }
     if opts.debug {
-        eprintln!(
+        debug_log(format_args!(
             "[npm-reflink] bundled packages missing from the lockfile: added {} from Store \
              Entries",
             bundled.len()
-        );
+        ));
     }
     plan.nodes.extend(bundled);
     plan.nodes.sort_by(|a, b| {
