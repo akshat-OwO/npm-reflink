@@ -127,6 +127,9 @@ pub enum IngestOutcome {
     /// Nothing was stored, because `_cacache` has no tarball with that integrity
     /// ([`ExtractService::ingest_cached`] only).
     NotCached,
+    /// The Store Entry was unpacked from the tarball as it downloaded
+    /// ([`ExtractService::ingest_stream`] only).
+    Streamed,
 }
 
 impl IngestOutcome {
@@ -139,6 +142,7 @@ impl IngestOutcome {
             Self::SkippedNestedNodeModules => "skipped-nested-node-modules",
             Self::SkippedMaskedModes => "skipped-masked-modes",
             Self::NotCached => "not-cached",
+            Self::Streamed => "streamed",
         }
     }
 }
@@ -328,6 +332,28 @@ impl<M: PackageMaterializer> ExtractService<M> {
             Err(err) => Err(ExtractError::Io {
                 action: "bridge",
                 path: self.bridge.content_path(integrity),
+                source: io::Error::other(err.to_string()),
+            }),
+        }
+    }
+
+    /// Adds the package identified by `integrity` to the Package Store from the tarball `reader`
+    /// yields while it downloads, so unpacking overlaps the download. The Store Entry is published
+    /// only when the tarball's SHA-512 matches `integrity`; `source` names the reader in errors.
+    pub fn ingest_stream<R: io::Read>(
+        &self,
+        integrity: &Integrity,
+        reader: R,
+        source: &Path,
+    ) -> Result<IngestOutcome, ExtractError> {
+        let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
+        match self.bridge.ensure_stream(integrity, reader, source) {
+            Ok(BridgeOutcome::Hit(_)) => Ok(IngestOutcome::Present),
+            Ok(BridgeOutcome::Bridged(_)) => Ok(IngestOutcome::Streamed),
+            Ok(BridgeOutcome::Missing) => Ok(IngestOutcome::NotCached),
+            Err(err) => Err(ExtractError::Io {
+                action: "stream",
+                path: source.to_path_buf(),
                 source: io::Error::other(err.to_string()),
             }),
         }

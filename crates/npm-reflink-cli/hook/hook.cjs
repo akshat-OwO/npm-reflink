@@ -624,7 +624,8 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
       const isInstall = ['install', 'ci', 'update'].includes(npm.command);
       if (mode && isInstall && !npm.flatOptions.json && !npm.global && !npm.config.get('dry-run')) {
         const data = npmPathUiData(arb);
-        const hits = stats ? stats.hit + stats.gitHit : 0;
+        const prefetched = stats ? stats.prefetched : 0;
+        const hits = stats ? stats.hit + stats.gitHit - prefetched : 0;
         const misses = stats ? stats.miss + stats.gitMiss : 0;
         lines = renderInstallUi(mode, {
           ...data,
@@ -632,7 +633,14 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
           npmVersion,
           via: 'npm',
           note,
-          sources: hits + misses > 0 ? [`${hits} from store`, `${misses} extracted by npm`] : null,
+          sources:
+            hits + prefetched + misses > 0
+              ? [
+                  `${hits} from store`,
+                  ...(prefetched > 0 ? [`${prefetched} downloaded`] : []),
+                  `${misses} extracted by npm`,
+                ]
+              : null,
           deprecations: mode.minimal ? [] : held.map(parseDeprecation),
         });
       }
@@ -1696,6 +1704,105 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   return client;
 }
 
+// A tarball that grows past this size while downloading is unpacked into the Package Store as it
+// arrives (`npm-reflink ingest-stream`), as npm extracts a download, instead of after it. Smaller
+// ones aren't worth a process: the worker ingests them from `_cacache` once downloaded.
+const STREAM_INGEST_BYTES = 1024 * 1024;
+
+// The SHA-512s whose download failed in the Fast-Path Prefetch of this run. After that fallback,
+// Resolution Prefetch leaves them to npm, which fetches each with its own retries, so the registry
+// sees no extra request.
+const fastPathFailed = new Set();
+
+// Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
+// and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
+// how it got there (`streamed`, `cacache` or `present`); rejects when the download fails, or when
+// neither the stream nor `_cacache` yields the Store Entry.
+async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integrity }) {
+  // The `ingest-stream` run of the latest attempt (pacote calls the handler again on a retry).
+  let streaming = null;
+  const handler = (stream) =>
+    new Promise((resolve, reject) => {
+      let buffered = [];
+      let size = 0;
+      let child = null;
+      const start = () => {
+        let out = '';
+        try {
+          child = spawn(bin, ['ingest-stream', '--integrity', integrity], {
+            stdio: ['pipe', 'pipe', 'ignore'],
+            windowsHide: true,
+          });
+        } catch {
+          child = null;
+          streaming = null;
+          return;
+        }
+        // A worker that died early: the bytes go nowhere, and `_cacache` serves instead.
+        child.stdin.on('error', () => {});
+        streaming = new Promise((done) => {
+          child.stdout.setEncoding('utf8');
+          child.stdout.on('data', (chunk) => {
+            out += chunk;
+          });
+          child.on('error', () => done(null));
+          child.on('close', () => {
+            try {
+              done(JSON.parse(out.trim()));
+            } catch {
+              done(null);
+            }
+          });
+        });
+        for (const chunk of buffered) {
+          child.stdin.write(chunk);
+        }
+        buffered = null;
+      };
+      stream.on('data', (chunk) => {
+        if (child) {
+          if (!child.stdin.write(chunk)) {
+            stream.pause();
+            child.stdin.once('drain', () => stream.resume());
+          }
+          return;
+        }
+        if (!buffered) {
+          return;
+        }
+        buffered.push(chunk);
+        size += chunk.length;
+        if (size > STREAM_INGEST_BYTES) {
+          start();
+        }
+      });
+      stream.on('end', () => {
+        if (child) {
+          child.stdin.end();
+        }
+        resolve();
+      });
+      stream.on('error', (err) => {
+        if (child) {
+          // A cut-off tarball never matches its SHA-512: `ingest-stream` publishes nothing.
+          child.stdin.destroy();
+        }
+        reject(err);
+      });
+    });
+  await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  const streamed = streaming ? await streaming : null;
+  if (streamed && streamed.ok && (streamed.ingested === 'streamed' || streamed.ingested === 'present')) {
+    return streamed.ingested;
+  }
+  // Only from `_cacache`: without the blob pacote just verified, nothing is published.
+  const res = await worker.request({ op: 'ingest-cached', integrity });
+  if (!res || !res.ok || (res.ingested !== 'cacache' && res.ingested !== 'present')) {
+    throw new Error(`ingest: ${res ? res.error || res.ingested : 'worker unavailable'}`);
+  }
+  return res.ingested;
+}
+
 // The config layers the build cache keys on, in npm's precedence order. Lifecycle scripts run in
 // this npm process, so every layer npm loaded counts, the project `.npmrc` and command line too.
 const BUILD_CONFIG_LAYERS = ['default', 'builtin', 'global', 'user', 'project', 'env', 'cli'];
@@ -2636,6 +2743,895 @@ function undoInterruptedReify(fs, path, arb, moves, worker) {
 }
 
 // Returns the hook's hit and miss counts, or nothing when npm's pacote can't be hooked.
+// Resolution Prefetch: while Arborist's `buildIdealTree` resolves, walk the graph it is about to
+// resolve breadth-first and fetch every packument at once through npm's own pacote and options,
+// instead of the few at a time Arborist asks for. Arborist reads the same parsed packuments from
+// memory (or awaits the request already in flight) through its `packumentCache`. The tarball of
+// each version the walk expects npm to install downloads behind the packuments and goes into the
+// Package Store, so reify's extractions are Store hits. A wrong guess costs a request, never
+// correctness: Arborist resolves exactly as it would, and nothing here fails the install.
+
+// Tarball downloads at once while packuments are still in flight: npm's agent opens 15 sockets per
+// registry by default (`maxsockets`), and packuments keep most. Once none are in flight, downloads
+// take every socket (`maxsockets`).
+const RESOLVE_TARBALLS_RESOLVING = 3;
+// Parsed packuments stay in memory for Arborist until the heap holds this share of its limit.
+const RESOLVE_HEAP_SHARE = 0.5;
+// Why the walk reached a version: without a dev edge, without an optional edge, and through no
+// package whose `os`/`cpu`/`libc` excludes this platform. Flags only grow as more paths reach it.
+const DEP_PROD = 1;
+const DEP_REQUIRED = 2;
+const DEP_INSTALLABLE = 4;
+const DEP_ALL = DEP_PROD | DEP_REQUIRED | DEP_INSTALLABLE;
+const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+
+// The switch that turns Resolution Prefetch off, or `null`.
+function resolutionPrefetchOff(env = process.env) {
+  if (env.NPM_REFLINK_PREFETCH === '0') {
+    return 'NPM_REFLINK_PREFETCH=0';
+  }
+  if (env.NPM_REFLINK_RESOLVE_PREFETCH === '0') {
+    return 'NPM_REFLINK_RESOLVE_PREFETCH=0';
+  }
+  return null;
+}
+
+// npm's own copies of the modules Arborist resolves with. Throws when one is missing.
+function loadResolutionDeps(path, npmDir, arboristLib) {
+  const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
+  const deps = {
+    npa: load('npm-package-arg'),
+    pickManifest: load('npm-pick-manifest'),
+    semver: load('semver'),
+    checkPlatform: load('npm-install-checks').checkPlatform,
+    mapWorkspaces: load('@npmcli/map-workspaces'),
+    releaseAge: null,
+  };
+  try {
+    // npm 11.10+: `min-release-age-exclude` (Arborist's `#releaseAgeBefore`).
+    deps.releaseAge = require(path.join(arboristLib, 'release-age-exclude.js'));
+  } catch {
+    // Older npm: `before` applies to every package.
+  }
+  if (typeof deps.npa !== 'function' || typeof deps.pickManifest !== 'function') {
+    throw new Error('unsupported npm-package-arg or npm-pick-manifest');
+  }
+  return deps;
+}
+
+// The root `overrides` the walk can apply without a tree: `name` or `name@range` keys whose value
+// is a spec (or an object's `.` spec), with `$name` taken from the root's own dependencies. Nested
+// overrides scope to a subtree, which the walk doesn't track; a miss only costs a request.
+function rootOverrides(npa, pkg) {
+  const out = new Map();
+  const overrides = pkg && typeof pkg.overrides === 'object' && pkg.overrides ? pkg.overrides : null;
+  if (!overrides) {
+    return out;
+  }
+  const rootSpec = (name) => {
+    for (const field of DEP_FIELDS) {
+      const value = pkg[field] && pkg[field][name];
+      if (typeof value === 'string') {
+        return value;
+      }
+    }
+    return null;
+  };
+  for (const [key, raw] of Object.entries(overrides)) {
+    let value =
+      typeof raw === 'string'
+        ? raw
+        : raw && typeof raw === 'object' && typeof raw['.'] === 'string'
+          ? raw['.']
+          : null;
+    if (value && value.startsWith('$')) {
+      value = rootSpec(value.slice(1));
+    }
+    let parsed;
+    try {
+      parsed = npa(key);
+    } catch {
+      continue;
+    }
+    if (!value || !parsed.name) {
+      continue;
+    }
+    const range =
+      (parsed.type === 'range' || parsed.type === 'version') && parsed.fetchSpec !== '*'
+        ? parsed.fetchSpec
+        : null;
+    if (!out.has(parsed.name)) {
+      out.set(parsed.name, []);
+    }
+    out.get(parsed.name).push({ range, value });
+  }
+  return out;
+}
+
+// The `packages` of the lockfile Arborist starts from, `npm-shrinkwrap.json`, `package-lock.json`,
+// or the Hidden Lockfile of an existing `node_modules`, as `{ packages, hidden }`. `null` without
+// one.
+async function readLockedPackages(fs, path, root) {
+  for (const file of ['npm-shrinkwrap.json', 'package-lock.json', 'node_modules/.package-lock.json']) {
+    const hidden = file.startsWith('node_modules/');
+    let text;
+    try {
+      text = await fs.promises.readFile(path.join(root, file), 'utf8');
+    } catch {
+      continue;
+    }
+    try {
+      const lock = JSON.parse(text);
+      if (lock && lock.packages && typeof lock.packages === 'object') {
+        return { packages: lock.packages, hidden };
+      }
+      if (lock && lock.dependencies && typeof lock.dependencies === 'object') {
+        const packages = {};
+        for (const [name, dep] of Object.entries(lock.dependencies)) {
+          if (dep && typeof dep.version === 'string') {
+            packages[`node_modules/${name}`] = { version: dep.version };
+          }
+        }
+        return { packages, hidden };
+      }
+    } catch {
+      // A lockfile Arborist can't read either: resolve as if there were none.
+    }
+    return null;
+  }
+  return null;
+}
+
+// The lockfile `packages` locations npm installs on this platform: those reached from the root
+// and its workspaces through dependency edges, resolved as Node resolves them, without passing
+// through a package whose `os`, `cpu` or `libc` excludes this platform. npm leaves such an optional
+// package out, with everything only it depends on (Arborist's inert optional set).
+function lockedInstallSet(packages, installable) {
+  const visited = new Set();
+  const reached = new Set();
+  const queue = [];
+  const reach = (location) => {
+    let at = location;
+    for (let hops = 0; hops < 8; hops += 1) {
+      const entry = packages[at];
+      if (!entry || typeof entry !== 'object' || visited.has(at)) {
+        return;
+      }
+      visited.add(at);
+      if (entry.link && typeof entry.resolved === 'string') {
+        at = entry.resolved;
+        continue;
+      }
+      if (at !== '' && !installable(entry)) {
+        return;
+      }
+      reached.add(at);
+      queue.push(at);
+      return;
+    }
+  };
+  // Where `name` resolves from the package at `from`: its own `node_modules`, then each enclosing
+  // one, as Node's lookup walks up.
+  const resolve = (from, name) => {
+    let base = from;
+    for (;;) {
+      const candidate = `${base ? `${base}/` : ''}node_modules/${name}`;
+      if (Object.hasOwn(packages, candidate)) {
+        return candidate;
+      }
+      if (!base) {
+        return null;
+      }
+      const up = base.lastIndexOf('/node_modules/');
+      base = up === -1 ? '' : base.slice(0, up);
+    }
+  };
+  reach('');
+  for (const location of Object.keys(packages)) {
+    if (location !== '' && !location.includes('node_modules/')) {
+      // A workspace folder: the root links it.
+      reach(location);
+    }
+  }
+  while (queue.length > 0) {
+    const from = queue.shift();
+    const entry = packages[from];
+    const names = new Set();
+    // The root and workspaces install their dev dependencies too.
+    const fields = from.includes('node_modules/')
+      ? ['dependencies', 'optionalDependencies', 'peerDependencies']
+      : DEP_FIELDS;
+    for (const field of fields) {
+      if (entry[field] && typeof entry[field] === 'object') {
+        for (const name of Object.keys(entry[field])) {
+          names.add(name);
+        }
+      }
+    }
+    for (const name of names) {
+      const to = resolve(from, name);
+      if (to) {
+        reach(to);
+      }
+    }
+  }
+  return reached;
+}
+
+// Starts a Resolution Prefetch for one `buildIdealTree(options)` call on `arb`. Returns `null` when
+// it does not apply, or `{ run(build) }`, which runs `build()` (the original `buildIdealTree`) with
+// Arborist reading packuments through the prefetch, and settles the prefetch once it returns.
+// `ctx.inflight` maps a SHA-512 to the download and Ingestion of its tarball, for the Extract Hook
+// to wait on; `ctx.prefetched` collects what this run downloaded into the Package Store.
+function startResolutionPrefetch(ctx, arb, options) {
+  const { fs, path, pacote, deps, stats } = ctx;
+  const opts = { ...(arb.options || {}), ...(options || {}) };
+  if (opts.offline) {
+    debugLog('resolution prefetch off: offline');
+    return null;
+  }
+  const root = typeof arb.path === 'string' ? arb.path : null;
+  if (!root) {
+    return null;
+  }
+  const inner = arb.options && arb.options.packumentCache ? arb.options.packumentCache : null;
+  const tarballs = !opts.dryRun && !opts.packageLockOnly;
+  const omit = new Set(Array.isArray(opts.omit) ? opts.omit : []);
+  const platform = { os: opts.os, cpu: opts.cpu, libc: opts.libc };
+  const legacyPeerDeps = Boolean(opts.legacyPeerDeps);
+  const idleTarballs =
+    Number.isInteger(opts.maxSockets) && opts.maxSockets > 0 ? opts.maxSockets : 15;
+  // `npm ci` empties `node_modules` after resolving, so nothing installed there is kept.
+  const ci = process.env.npm_command === 'ci';
+  const startedAt = Date.now();
+
+  const packumentAbort = new AbortController();
+  const baseOpts = { ...opts };
+  delete baseOpts.signal;
+  delete baseOpts.packumentCache;
+  delete baseOpts.add;
+  delete baseOpts.rm;
+  delete baseOpts.update;
+  const fetchOpts = { ...baseOpts, fullMetadata: true, packumentCache: null };
+  const local = {
+    packuments: 0,
+    fetched: 0,
+    failed: 0,
+    served: 0,
+    versions: 0,
+    dropped: 0,
+    adopted: 0,
+  };
+  const tally = {
+    streamed: 0,
+    queued: 0,
+    stored: 0,
+    downloaded: 0,
+    cancelled: 0,
+    failed: 0,
+  };
+
+  // `full:<packument URL>` (pacote's packument cache key) -> { spec, promise, value }.
+  const packuments = new Map();
+  const heapLimit = (() => {
+    try {
+      return require('node:v8').getHeapStatistics().heap_size_limit;
+    } catch {
+      return 0;
+    }
+  })();
+  let retaining = true;
+  let settled = false;
+  let packumentsInFlight = 0;
+
+  const keyFor = (fetcher) => `${fetcher.fullMetadata ? 'full' : 'corgi'}:${fetcher.packumentUrl}`;
+
+  // The packument for a registry `spec`, from this prefetch, or fetched once now.
+  function packumentFor(spec) {
+    let fetcher;
+    try {
+      fetcher = new pacote.RegistryFetcher(spec, { ...fetchOpts, signal: packumentAbort.signal });
+    } catch {
+      return Promise.resolve(null);
+    }
+    const key = keyFor(fetcher);
+    const known = packuments.get(key);
+    if (known) {
+      return known.value !== undefined ? Promise.resolve(known.value) : known.promise;
+    }
+    if (inner && typeof inner.has === 'function' && inner.has(key)) {
+      return Promise.resolve(inner.get(key)).catch(() => null);
+    }
+    return track(key, spec, fetcher.packument(), false).catch(() => null);
+  }
+
+  // Keeps the packument `request` resolves to for Arborist, under pacote's cache `key`. `adopted`
+  // is a request Arborist's own fetcher made, which the walk then waits on instead of repeating.
+  function track(key, spec, request, adopted) {
+    const entry = { spec, value: undefined, promise: null };
+    local.packuments += adopted ? 0 : 1;
+    local.adopted += adopted ? 1 : 0;
+    packumentsInFlight += 1;
+    entry.promise = request.then(
+      (packument) => {
+        packumentsInFlight -= 1;
+        local.fetched += adopted ? 0 : 1;
+        if (!retaining || settled || heapTooFull()) {
+          // Arborist reads it from `_cacache`, as without the prefetch.
+          retaining = false;
+          local.dropped += 1;
+          packuments.delete(key);
+        } else {
+          entry.value = packument;
+        }
+        pump();
+        return packument;
+      },
+      (err) => {
+        packumentsInFlight -= 1;
+        local.failed += adopted ? 0 : 1;
+        packuments.delete(key);
+        if (!settled && !adopted) {
+          debugLog(`resolution prefetch: packument ${spec.name}: ${err && (err.code || err.message)}`);
+        }
+        pump();
+        throw err;
+      },
+    );
+    // Arborist may never ask for it; a failure here is only the walk's.
+    entry.promise.catch(() => {});
+    packuments.set(key, entry);
+    return entry.promise;
+  }
+
+  function heapTooFull() {
+    if (!heapLimit) {
+      return false;
+    }
+    try {
+      return process.memoryUsage().heapUsed > heapLimit * RESOLVE_HEAP_SHARE;
+    } catch {
+      return false;
+    }
+  }
+
+  // What Arborist's pacote reads packuments through while it resolves: the prefetched packument,
+  // or the request already in flight. A prefetch request that failed is retried with Arborist's own
+  // fetcher, so npm sees the error (or the success) it would have without the prefetch.
+  const shared = {
+    has(key) {
+      return packuments.has(key) || Boolean(inner && inner.has(key));
+    },
+    get(key) {
+      const entry = packuments.get(key);
+      if (!entry) {
+        return inner ? inner.get(key) : undefined;
+      }
+      local.served += 1;
+      if (entry.value !== undefined) {
+        return entry.value;
+      }
+      return entry.promise.catch(() =>
+        new pacote.RegistryFetcher(entry.spec, { ...fetchOpts, packumentCache: inner }).packument(),
+      );
+    },
+    set(key, value, ...rest) {
+      return inner ? inner.set(key, value, ...rest) : undefined;
+    },
+    delete(key) {
+      packuments.delete(key);
+      return inner ? inner.delete(key) : false;
+    },
+    // Arborist's fetcher is about to request a packument the walk hasn't (see
+    // `patchArboristBuildIdealTree`): `fetch()` starts it, and the walk shares it.
+    npmReflinkShare(fetcher, fetch) {
+      const key = keyFor(fetcher);
+      if (settled || packuments.has(key) || (inner && inner.has(key))) {
+        return fetch();
+      }
+      return track(key, fetcher.spec, fetch(), true);
+    },
+  };
+
+  // The registry spec an edge fetches, unwrapping `npm:` aliases; `null` for git, file, directory
+  // and remote specs, which Arborist resolves without a packument.
+  function registrySpec(name, raw) {
+    let spec;
+    try {
+      spec = deps.npa.resolve(name, raw, root);
+    } catch {
+      return null;
+    }
+    if (spec.type === 'alias' && spec.subSpec) {
+      spec = spec.subSpec;
+    }
+    if (!spec.registry || !['version', 'range', 'tag'].includes(spec.type)) {
+      return null;
+    }
+    return spec;
+  }
+
+  function beforeFor(spec) {
+    const before = opts.before;
+    if (!before || !deps.releaseAge || !opts.minReleaseAgeExclude) {
+      return before;
+    }
+    try {
+      const { isReleaseAgeExcluded, trustedSpecName } = deps.releaseAge;
+      return isReleaseAgeExcluded(trustedSpecName(spec), opts.minReleaseAgeExclude) ? null : before;
+    } catch {
+      return before;
+    }
+  }
+
+  function pick(packument, spec) {
+    try {
+      return deps.pickManifest(packument, spec.fetchSpec, {
+        ...fetchOpts,
+        defaultTag: opts.defaultTag || 'latest',
+        before: beforeFor(spec),
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  // The lockfile this tree starts from, and the overrides and workspaces of the root.
+  let locked = null;
+  let overrides = new Map();
+  let workspaceNames = new Set();
+  const updateAll = opts.update === true || Boolean(opts.update && opts.update.all);
+  const updateNames = new Set(
+    Array.isArray(opts.update)
+      ? opts.update
+      : opts.update && Array.isArray(opts.update.names)
+        ? opts.update.names
+        : [],
+  );
+
+  // Whether the lockfile already has a version at `location` that Arborist keeps for this edge.
+  function lockedSatisfies(location, name, spec) {
+    if (!locked || updateAll || updateNames.has(name)) {
+      return false;
+    }
+    const prefix = location ? `${location}/` : '';
+    const entry = locked[`${prefix}node_modules/${name}`] || locked[`node_modules/${name}`];
+    if (!entry || entry.link || typeof entry.version !== 'string') {
+      return false;
+    }
+    if (spec.type === 'tag') {
+      return true;
+    }
+    try {
+      return deps.semver.satisfies(entry.version, spec.fetchSpec, true);
+    } catch {
+      return false;
+    }
+  }
+
+  // `name@version` -> { flags, mani, tarball }
+  const versions = new Map();
+
+  function overrideFor(name, mani) {
+    const list = overrides.get(name);
+    if (!list) {
+      return null;
+    }
+    for (const { range, value } of list) {
+      if (!range) {
+        return value;
+      }
+      if (mani && deps.semver.satisfies(mani.version, range, true)) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  async function resolveEdge(name, raw, flags, location) {
+    if (settled || typeof raw !== 'string' || workspaceNames.has(name)) {
+      return;
+    }
+    let spec = registrySpec(name, raw);
+    if (!spec || lockedSatisfies(location, name, spec)) {
+      return;
+    }
+    const direct = overrides.get(name);
+    if (direct && direct.some((o) => !o.range)) {
+      spec = registrySpec(name, overrideFor(name, null));
+      if (!spec) {
+        return;
+      }
+    }
+    let packument = await packumentFor(spec);
+    if (!packument || settled) {
+      return;
+    }
+    let mani = pick(packument, spec);
+    if (mani && direct) {
+      const value = overrideFor(name, mani);
+      const overridden = value ? registrySpec(name, value) : null;
+      if (overridden && overridden.raw !== spec.raw) {
+        spec = overridden;
+        packument = await packumentFor(spec);
+        if (!packument || settled) {
+          return;
+        }
+        mani = pick(packument, spec);
+      }
+    }
+    if (mani) {
+      visit(mani, flags);
+    }
+  }
+
+  function installable(mani) {
+    if (!mani.os && !mani.cpu && !mani.libc) {
+      return true;
+    }
+    try {
+      deps.checkPlatform(mani, false, platform);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function visit(mani, flags) {
+    const id = `${mani.name}@${mani.version}`;
+    let node = versions.get(id);
+    if (!installable(mani)) {
+      flags &= ~DEP_INSTALLABLE;
+    }
+    if (node) {
+      const merged = node.flags | flags;
+      if (merged === node.flags) {
+        return;
+      }
+      node.flags = merged;
+    } else {
+      node = { flags, mani, tarball: false };
+      versions.set(id, node);
+      local.versions += 1;
+    }
+    considerTarball(node);
+    walk(mani, node.flags, null, false);
+  }
+
+  // Follows a manifest's edges as Arborist would: optional dependencies win over dependencies,
+  // bundled ones come in the tarball, and peers install unless `legacy-peer-deps` or optional.
+  function walk(mani, flags, location, isRoot) {
+    const edges = new Map();
+    const add = (field, edgeFlags) => {
+      const map = mani[field];
+      if (!map || typeof map !== 'object') {
+        return;
+      }
+      for (const [name, raw] of Object.entries(map)) {
+        edges.set(name, [raw, edgeFlags]);
+      }
+    };
+    if (!legacyPeerDeps) {
+      const meta = mani.peerDependenciesMeta || {};
+      const peers = mani.peerDependencies;
+      if (peers && typeof peers === 'object') {
+        for (const [name, raw] of Object.entries(peers)) {
+          if (!(meta[name] && meta[name].optional)) {
+            edges.set(name, [raw, flags]);
+          }
+        }
+      }
+    }
+    if (isRoot) {
+      add('devDependencies', flags & ~DEP_PROD);
+    }
+    add('dependencies', flags);
+    add('optionalDependencies', flags & ~DEP_REQUIRED);
+    const bundled = mani.bundleDependencies || mani.bundledDependencies;
+    const bundledNames = isRoot
+      ? new Set()
+      : new Set(Array.isArray(bundled) ? bundled : bundled === true ? Object.keys(mani.dependencies || {}) : []);
+    for (const [name, [raw, edgeFlags]] of edges) {
+      if (!bundledNames.has(name)) {
+        resolveEdge(name, raw, edgeFlags, location).catch(() => {});
+      }
+    }
+  }
+
+  // Tarball downloads: queued as the walk picks versions, started by `pump` behind packuments.
+  const queue = [];
+  const running = new Map();
+
+  function considerTarball(node) {
+    if (!tarballs || settled || node.tarball) {
+      return;
+    }
+    const { flags, mani } = node;
+    if (
+      !(flags & DEP_INSTALLABLE) ||
+      (omit.has('dev') && !(flags & DEP_PROD)) ||
+      (omit.has('optional') && !(flags & DEP_REQUIRED))
+    ) {
+      return;
+    }
+    node.tarball = true;
+    queueTarball(
+      mani.name,
+      mani.dist && typeof mani.dist.tarball === 'string' ? mani.dist.tarball : null,
+      pickSha512(mani.dist && mani.dist.integrity),
+    );
+  }
+
+  const queuedIntegrity = new Set();
+  function queueTarball(name, resolved, integrity) {
+    if (!tarballs || settled || !integrity || !resolved || queuedIntegrity.has(integrity)) {
+      return;
+    }
+    if (ctx.inflight.has(integrity) || fastPathFailed.has(integrity)) {
+      return;
+    }
+    queuedIntegrity.add(integrity);
+    tally.queued += 1;
+    queue.push({ name, resolved, integrity });
+    pump();
+  }
+
+  // The tarballs the lockfile pins that npm will extract: every registry or remote entry with a
+  // SHA-512 that `omit` and this platform keep, unless the Hidden Lockfile (or, without one, the
+  // folder itself) shows `node_modules` already holds it. An entry npm replaces after all is a
+  // wrong guess, cancelled when `buildIdealTree` returns.
+  async function queueLockedTarballs(lock) {
+    if (!tarballs || updateAll || !lock || lock.hidden) {
+      return;
+    }
+    let installed = null;
+    let nodeModules = false;
+    if (!ci) {
+      try {
+        const text = await fs.promises.readFile(
+          path.join(root, 'node_modules', '.package-lock.json'),
+          'utf8',
+        );
+        const hidden = JSON.parse(text);
+        installed = hidden && typeof hidden.packages === 'object' ? hidden.packages : null;
+      } catch {
+        installed = null;
+      }
+      nodeModules = !installed && fs.existsSync(path.join(root, 'node_modules'));
+    }
+    const installs = lockedInstallSet(lock.packages, installable);
+    for (const [location, entry] of Object.entries(lock.packages)) {
+      if (settled) {
+        return;
+      }
+      const at = location.lastIndexOf('node_modules/');
+      if (at === -1 || !entry || typeof entry !== 'object' || entry.link || entry.inBundle) {
+        continue;
+      }
+      const name = location.slice(at + 'node_modules/'.length);
+      const integrity = pickSha512(entry.integrity);
+      if (
+        !integrity ||
+        typeof entry.resolved !== 'string' ||
+        !/^https?:\/\//.test(entry.resolved) ||
+        updateNames.has(name) ||
+        (omit.has('dev') && entry.dev) ||
+        (omit.has('optional') && entry.optional) ||
+        (omit.has('dev') && omit.has('optional') && entry.devOptional) ||
+        !installs.has(location)
+      ) {
+        continue;
+      }
+      if (installed && installed[location] && installed[location].integrity === entry.integrity) {
+        continue;
+      }
+      if (nodeModules && fs.existsSync(path.join(root, location, 'package.json'))) {
+        continue;
+      }
+      queueTarball(name, entry.resolved, integrity);
+    }
+  }
+
+  function pump() {
+    while (!settled && queue.length > 0) {
+      const limit = packumentsInFlight > 0 ? RESOLVE_TARBALLS_RESOLVING : idleTarballs;
+      if (running.size >= limit) {
+        return;
+      }
+      startTarball(queue.shift());
+    }
+  }
+
+  function startTarball(job) {
+    if (ctx.inflight.has(job.integrity)) {
+      return;
+    }
+    const abort = new AbortController();
+    const task = (async () => {
+      const worker = ctx.ensureClient(opts);
+      const found = await worker.request({ op: 'ingest-cached', integrity: job.integrity });
+      if (!found || !found.ok) {
+        throw new Error(found ? found.error : 'worker unavailable');
+      }
+      if (found.ingested === 'present' || found.ingested === 'cacache') {
+        tally.stored += 1;
+        return;
+      }
+      const how = await downloadIntoStore({
+        spawn: ctx.spawn,
+        bin: ctx.bin,
+        pacote,
+        worker,
+        spec: `${job.name}@${job.resolved}`,
+        opts: {
+          ...baseOpts,
+          resolved: job.resolved,
+          // As Arborist's reify extracts a registry tarball (npm 11 and 12 `allow-remote`).
+          allowRemote: 'all',
+          signal: abort.signal,
+        },
+        integrity: job.integrity,
+      });
+      tally.downloaded += 1;
+      tally.streamed += how === 'streamed' ? 1 : 0;
+      ctx.prefetched.add(job.integrity);
+    })();
+    const done = task
+      .catch((err) => {
+        if (abort.signal.aborted) {
+          tally.cancelled += 1;
+        } else {
+          tally.failed += 1;
+          debugLog(`resolution prefetch: tarball ${job.name}: ${err && (err.code || err.message)}`);
+        }
+      })
+      .finally(() => {
+        running.delete(job.integrity);
+        if (ctx.inflight.get(job.integrity) === done) {
+          ctx.inflight.delete(job.integrity);
+        }
+        pump();
+      });
+    running.set(job.integrity, abort);
+    ctx.inflight.set(job.integrity, done);
+  }
+
+  // Seeds: the root's and workspaces' edges the lockfile doesn't already satisfy, and the specs
+  // npm was asked to add. A global install has only those.
+  (async () => {
+    const rm = new Set(Array.isArray(opts.rm) ? opts.rm : []);
+    let pkg = null;
+    if (!opts.global) {
+      try {
+        pkg = JSON.parse(await fs.promises.readFile(path.join(root, 'package.json'), 'utf8'));
+      } catch {
+        pkg = null;
+      }
+    }
+    if (pkg && typeof pkg === 'object') {
+      overrides = rootOverrides(deps.npa, pkg);
+      const lock = await readLockedPackages(fs, path, root);
+      locked = lock ? lock.packages : null;
+      await queueLockedTarballs(lock);
+      let workspaces = new Map();
+      if (pkg.workspaces) {
+        try {
+          workspaces = await deps.mapWorkspaces({ cwd: root, pkg });
+        } catch {
+          workspaces = new Map();
+        }
+      }
+      workspaceNames = new Set(workspaces.keys());
+      if (settled) {
+        return;
+      }
+      const rootPkg = { ...pkg };
+      for (const field of DEP_FIELDS) {
+        if (rootPkg[field] && rm.size) {
+          rootPkg[field] = Object.fromEntries(
+            Object.entries(rootPkg[field]).filter(([name]) => !rm.has(name)),
+          );
+        }
+      }
+      walk(rootPkg, DEP_ALL, '', true);
+      for (const dir of workspaces.values()) {
+        let wsPkg;
+        try {
+          wsPkg = JSON.parse(await fs.promises.readFile(path.join(dir, 'package.json'), 'utf8'));
+        } catch {
+          continue;
+        }
+        const location = path.relative(root, dir).split(path.sep).join('/');
+        walk(wsPkg, DEP_ALL, location, true);
+      }
+    }
+    for (const raw of Array.isArray(opts.add) ? opts.add : []) {
+      let parsed;
+      try {
+        parsed = deps.npa(String(raw), root);
+      } catch {
+        continue;
+      }
+      if (parsed.name) {
+        resolveEdge(parsed.name, parsed.rawSpec || '*', DEP_ALL, '').catch(() => {});
+      }
+    }
+  })().catch((err) => debugLog(`resolution prefetch: seeding failed (${err && err.message})`));
+
+  // Once `buildIdealTree` returns `tree` (or `null` when it threw): no new request starts, a
+  // download npm's tree doesn't need is cancelled, and Arborist's packument cache is its own again.
+  function settle(tree) {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    packumentAbort.abort();
+    const needed = new Set();
+    if (tree && tree.inventory && typeof tree.inventory.values === 'function') {
+      for (const node of tree.inventory.values()) {
+        const sha512 = node && pickSha512(node.integrity);
+        if (sha512) {
+          needed.add(sha512);
+        }
+      }
+    }
+    let kept = 0;
+    let cancelled = 0;
+    for (const [integrity, abort] of running) {
+      if (needed.has(integrity)) {
+        kept += 1;
+      } else {
+        cancelled += 1;
+        abort.abort();
+      }
+    }
+    // What npm's tree needs and is still queued starts now, so reify's extractions wait on these
+    // downloads (npm's agent still opens at most `maxsockets` at once) instead of making their own.
+    const waiting = queue.splice(0).filter((job) => needed.has(job.integrity));
+    for (const job of waiting) {
+      startTarball(job);
+    }
+    packuments.clear();
+    stats.resolvePackuments += local.fetched;
+    stats.resolveVersions += local.versions;
+    debugLog(
+      `resolution prefetch: ${local.fetched}/${local.packuments} packuments (${local.failed} failed${local.dropped ? `, ${local.dropped} not kept in memory` : ''}${local.adopted ? `, ${local.adopted} joined from Arborist` : ''}), Arborist read ${local.served} from it, ${local.versions} versions walked, tarballs: ${tally.queued} queued, ${tally.stored} already stored, ${tally.downloaded} downloaded (${tally.streamed} streamed), ${kept} still downloading and ${waiting.length} starting for npm, ${cancelled} cancelled in ${Date.now() - startedAt}ms`,
+    );
+    process.once('exit', () => {
+      if (tally.queued) {
+        debugLog(
+          `resolution prefetch: tarballs finally ${tally.downloaded} downloaded (${tally.streamed} streamed), ${tally.cancelled} cancelled, ${tally.failed} failed`,
+        );
+      }
+    });
+  }
+
+  debugLog(`resolution prefetch: started${tarballs ? '' : ' (packuments only)'}`);
+  return {
+    async run(build) {
+      const target = arb.options;
+      target.packumentCache = shared;
+      let tree = null;
+      try {
+        tree = await build();
+        if (process.env.NPM_REFLINK_RESOLVE_PREFETCH_DRAIN === '1') {
+          // Benchmark mirror recording (`scripts/bench.sh`): finish the walk and every queued
+          // download, so the mirror records each request a replay could make.
+          while (packumentsInFlight > 0 || queue.length > 0 || running.size > 0) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        }
+        return tree;
+      } finally {
+        if (target.packumentCache === shared) {
+          target.packumentCache = inner;
+        }
+        settle(tree);
+      }
+    },
+  };
+}
+
 function installExtractHook(
   fs,
   path,
@@ -2682,7 +3678,15 @@ function installExtractHook(
     gitHit: 0,
     gitMiss: 0,
     gitProbe: 0,
+    // Store hits whose Store Entry Resolution Prefetch downloaded in this run.
+    prefetched: 0,
+    resolvePackuments: 0,
+    resolveVersions: 0,
   };
+  // Resolution Prefetch: the download and Ingestion of each tarball still running, by SHA-512, and
+  // the SHA-512s it put into the Package Store in this run.
+  const resolveInflight = new Map();
+  const resolvePrefetched = new Set();
   const gitCacheEnabled = process.env.NPM_REFLINK_GIT_CACHE !== '0';
   const clonedSpecs = new WeakSet();
   const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
@@ -2875,6 +3879,77 @@ function installExtractHook(
     };
     wrappedReify.npmReflinkReifyHook = true;
     proto.reify = wrappedReify;
+  })();
+
+  // Resolution Prefetch (see `startResolutionPrefetch`) around each `buildIdealTree`.
+  (function patchArboristBuildIdealTree() {
+    const off = resolutionPrefetchOff();
+    if (off) {
+      debugLog(`resolution prefetch off: ${off}`);
+      return;
+    }
+    if (!arboristLib) {
+      return;
+    }
+    let Arborist;
+    try {
+      Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    } catch {
+      return;
+    }
+    const proto = Arborist && Arborist.prototype;
+    const originalBuild = proto && proto.buildIdealTree;
+    if (typeof originalBuild !== 'function' || originalBuild.npmReflinkResolvePrefetch) {
+      return;
+    }
+    // A packument request Arborist's fetcher makes through a prefetch's cache joins the prefetch,
+    // so the walk never requests it a second time.
+    const fetcherProto = pacote.RegistryFetcher.prototype;
+    const originalPackument = fetcherProto.packument;
+    if (typeof originalPackument === 'function' && !originalPackument.npmReflinkShare) {
+      fetcherProto.packument = function npmReflinkPackument(...args) {
+        const cache = this.packumentCache;
+        if (cache && typeof cache.npmReflinkShare === 'function') {
+          return cache.npmReflinkShare(this, () => originalPackument.apply(this, args));
+        }
+        return originalPackument.apply(this, args);
+      };
+      fetcherProto.packument.npmReflinkShare = true;
+    }
+    let deps = null;
+    const wrappedBuild = function npmReflinkBuildIdealTree(options = {}) {
+      let session = null;
+      if (!this.idealTree) {
+        try {
+          deps = deps || loadResolutionDeps(path, npmDir, arboristLib);
+          session = startResolutionPrefetch(
+            {
+              fs,
+              path,
+              pacote,
+              deps,
+              stats,
+              ensureClient,
+              spawn,
+              bin,
+              inflight: resolveInflight,
+              prefetched: resolvePrefetched,
+            },
+            this,
+            options,
+          );
+        } catch (err) {
+          debugLog(`resolution prefetch off: ${err && err.message}`);
+          session = null;
+        }
+      }
+      if (!session) {
+        return originalBuild.call(this, options);
+      }
+      return session.run(() => originalBuild.call(this, options));
+    };
+    wrappedBuild.npmReflinkResolvePrefetch = true;
+    proto.buildIdealTree = wrappedBuild;
   })();
 
   // Ctrl-C on npm's path. Arborist rolls back on a signal only once the step running finishes,
@@ -3523,9 +4598,17 @@ function installExtractHook(
     const umask = opts.umask;
     return (async () => {
       const mutable = await needsMutableForProjectScripts(opts);
+      // Resolution Prefetch may still be downloading this tarball into the Package Store.
+      const prefetching = resolveInflight.get(integrity);
+      if (prefetching) {
+        await prefetching;
+      }
       const res = await client.request({ op: 'extract', integrity, dest, mutable, umask });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
+        if (resolvePrefetched.has(integrity)) {
+          stats.prefetched += 1;
+        }
         debugLog(`extract hit (${res.source}${res.mutable ? ', mutable' : ''}) ${dest}`);
         return {
           resolved: fetcher.resolved,
@@ -3553,7 +4636,7 @@ function installExtractHook(
   pacote.extract = extract;
   process.once('exit', () => {
     debugLog(
-      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.bridge ? ` bridged=${stats.bridge}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
+      `extract hook: hits=${stats.hit}${stats.prefetched ? ` (${stats.prefetched} prefetched)` : ''} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.bridge ? ` bridged=${stats.bridge}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
     );
   });
   debugLog('extract hook installed');
@@ -4096,26 +5179,33 @@ function installExtractHook(
         bin,
         cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
       });
-      const drain = (stream) =>
-        new Promise((resolve, reject) => {
-          stream.on('end', resolve).on('error', reject);
-          stream.resume();
-        });
+      let streamed = 0;
       const fetchAndIngest = async (req) => {
-        await ctx.pacote.tarball.stream(`${req.name}@${req.resolved}`, drain, {
-          ...ctx.opts,
-          resolved: req.resolved,
-          integrity: req.integrity,
-          ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
-          // A failure sends the install to npm, which fetches with its own retries.
-          retry: { ...ctx.opts.retry, retries: 0 },
-        });
-        // Only from `_cacache`: without the blob pacote just verified, nothing is published.
-        const res = await worker.request({ op: 'ingest-cached', integrity: req.integrity });
-        if (!res || !res.ok || (res.ingested !== 'cacache' && res.ingested !== 'present')) {
-          throw new Error(
-            `ingest ${req.location}: ${res ? res.error || res.ingested : 'worker unavailable'}`,
-          );
+        try {
+          const how = await downloadIntoStore({
+            spawn,
+            bin,
+            pacote: ctx.pacote,
+            worker,
+            spec: `${req.name}@${req.resolved}`,
+            opts: {
+              ...ctx.opts,
+              resolved: req.resolved,
+              ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+              // A failure sends the install to npm, which fetches with its own retries.
+              retry: { ...ctx.opts.retry, retries: 0 },
+            },
+            integrity: req.integrity,
+          });
+          streamed += how === 'streamed' ? 1 : 0;
+        } catch (err) {
+          fastPathFailed.add(req.integrity);
+          // A download error keeps its code for the fallback reason; an Ingestion one names the
+          // package.
+          if (err && err.code) {
+            throw err;
+          }
+          throw new Error(`${req.location}: ${err && err.message}`);
         }
         progress.tick();
       };
@@ -4150,7 +5240,9 @@ function installExtractHook(
       const outcomes = await Promise.allSettled(requests.map(fetchAndIngest));
       stopListening();
       progress.done();
-      debugLog(`prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms`);
+      debugLog(
+        `prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms (${streamed} streamed)`,
+      );
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
       if (failed) {
         const err = failed.reason;

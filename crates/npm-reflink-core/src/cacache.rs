@@ -9,11 +9,13 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use flate2::read::MultiGzDecoder;
@@ -616,6 +618,35 @@ impl CacacheBridge {
             .map(BridgeOutcome::Bridged)
     }
 
+    /// Adds the tarball read from `reader` to the Package Store as `integrity` while it is still
+    /// arriving, as npm extracts a download, unless that Store Entry is already there. The
+    /// tarball is hashed as it is unpacked, and the Store Entry is published only when its SHA-512
+    /// matches `integrity`. `source` names the reader in errors.
+    pub fn ensure_stream<R: Read>(
+        &self,
+        integrity: &Integrity,
+        reader: R,
+        source: &Path,
+    ) -> Result<BridgeOutcome, CacacheError> {
+        if let Some(entry) = self.store.lookup(integrity) {
+            return Ok(BridgeOutcome::Hit(entry));
+        }
+        let mut extract_err: Option<CacacheError> = None;
+        let res = self.store.ingest_with(integrity, |staging| {
+            match extract_archive_reader(reader, None, staging, *integrity, source) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    extract_err = Some(err);
+                    Err(io::Error::other("tarball extraction failed"))
+                }
+            }
+        });
+        if let Some(err) = extract_err {
+            return Err(err);
+        }
+        res.map(BridgeOutcome::Bridged).map_err(CacacheError::from)
+    }
+
     fn ingest_verified_bytes(
         &self,
         integrity: Integrity,
@@ -759,6 +790,8 @@ fn verify_digest_stream(
 struct HashingReader<R> {
     inner: R,
     hasher: Sha512,
+    /// Bytes read so far, for the decompression ratio guard of a stream of unknown length.
+    read: Rc<Cell<u64>>,
 }
 
 impl<R> HashingReader<R> {
@@ -766,6 +799,7 @@ impl<R> HashingReader<R> {
         Self {
             inner,
             hasher: Sha512::new(),
+            read: Rc::new(Cell::new(0)),
         }
     }
 
@@ -780,24 +814,37 @@ impl<R: Read> Read for HashingReader<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.hasher.update(&buf[..n]);
+            self.read.set(self.read.get().saturating_add(n as u64));
         }
         Ok(n)
     }
+}
+
+/// The compressed size a [`GuardedReader`] holds decompressed bytes against.
+enum CompressedLen {
+    /// The whole archive's size, known up front.
+    Known(u64),
+    /// The compressed bytes read so far, for an archive still arriving.
+    SoFar(Rc<Cell<u64>>),
 }
 
 /// Reader wrapper that counts decompressed bytes and enforces a decompression ratio guard.
 struct GuardedReader<R> {
     inner: R,
     bytes_read: u64,
-    compressed_len: u64,
+    compressed: CompressedLen,
 }
 
 impl<R> GuardedReader<R> {
     fn new(inner: R, compressed_len: u64) -> Self {
+        Self::with(inner, CompressedLen::Known(compressed_len))
+    }
+
+    const fn with(inner: R, compressed: CompressedLen) -> Self {
         Self {
             inner,
             bytes_read: 0,
-            compressed_len,
+            compressed,
         }
     }
 
@@ -814,15 +861,19 @@ impl<R: Read> Read for GuardedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.bytes_read = self.bytes_read.saturating_add(n as u64);
-        if self.compressed_len > 0
+        let compressed_len = match &self.compressed {
+            CompressedLen::Known(len) => *len,
+            CompressedLen::SoFar(read) => read.get(),
+        };
+        if compressed_len > 0
             && self.bytes_read > DECOMPRESSION_RATIO_FLOOR_BYTES
-            && self.bytes_read > self.compressed_len.saturating_mul(MAX_DECOMPRESSION_RATIO)
+            && self.bytes_read > compressed_len.saturating_mul(MAX_DECOMPRESSION_RATIO)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "decompression ratio limit exceeded ({} bytes from {} compressed bytes)",
-                    self.bytes_read, self.compressed_len
+                    "decompression ratio limit exceeded ({} bytes from {compressed_len} compressed bytes)",
+                    self.bytes_read
                 ),
             ));
         }
@@ -870,34 +921,63 @@ fn extract_archive_bytes(
 }
 
 fn extract_archive_stream(
-    mut file: fs::File,
+    file: fs::File,
     compressed_len: u64,
     staging: &Path,
     integrity: Integrity,
     blob_path: &Path,
 ) -> Result<(), CacacheError> {
+    extract_archive_reader(file, Some(compressed_len), staging, integrity, blob_path)
+}
+
+/// Unpacks the gzip (or plain) tarball read from `reader` into `staging`, hashing every byte, and
+/// fails unless its SHA-512 is `integrity`. `compressed_len` is the archive's size when known up
+/// front; otherwise the decompression ratio guard counts the bytes read so far.
+fn extract_archive_reader<R: Read>(
+    mut reader: R,
+    compressed_len: Option<u64>,
+    staging: &Path,
+    integrity: Integrity,
+    source: &Path,
+) -> Result<(), CacacheError> {
     let mut magic = [0u8; 2];
-    let magic_len = file
-        .read(&mut magic)
-        .map_err(|source| CacacheError::ReadContent {
-            integrity,
-            path: blob_path.to_path_buf(),
-            source,
-        })?;
-    if magic_len == 0 {
+    let mut got = 0;
+    while got < magic.len() {
+        match reader.read(magic.get_mut(got..).unwrap_or_default()) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                return Err(CacacheError::ReadContent {
+                    integrity,
+                    path: source.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
+    }
+    if got == 0 {
         return Err(CacacheError::InvalidArchive {
             integrity,
             message: "archive is empty".to_owned(),
             source: None,
         });
     }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|source| CacacheError::ReadContent {
-            integrity,
-            path: blob_path.to_path_buf(),
-            source,
-        })?;
+    let gzip = got == magic.len() && magic == GZIP_MAGIC;
+    // The magic bytes go back in front of the rest, so the SHA-512 covers the whole archive.
+    let head = magic.get(..got).unwrap_or_default().to_vec();
+    let whole = BufReader::with_capacity(64 * 1024, io::Cursor::new(head).chain(reader));
+    extract_archive_buffered(whole, gzip, compressed_len, staging, integrity, source)
+}
 
+fn extract_archive_buffered<R: Read>(
+    buffered: BufReader<R>,
+    gzip: bool,
+    compressed_len: Option<u64>,
+    staging: &Path,
+    integrity: Integrity,
+    source: &Path,
+) -> Result<(), CacacheError> {
     fs::create_dir(staging).map_err(|source| CacacheError::ExtractIo {
         integrity,
         entry_path: String::new(),
@@ -909,10 +989,15 @@ fn extract_archive_stream(
         source,
     })?;
 
-    let hashing = HashingReader::new(BufReader::with_capacity(64 * 1024, file));
-    let hashing = if magic_len == 2 && magic == GZIP_MAGIC {
+    let hashing = HashingReader::new(buffered);
+    let compressed = || match compressed_len {
+        Some(len) => CompressedLen::Known(len),
+        None => CompressedLen::SoFar(Rc::clone(&hashing.read)),
+    };
+    let guard = compressed();
+    let hashing = if gzip {
         let decoder = MultiGzDecoder::new(hashing);
-        let guarded = GuardedReader::new(decoder, compressed_len);
+        let guarded = GuardedReader::with(decoder, guard);
         let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
@@ -925,14 +1010,16 @@ fn extract_archive_stream(
         let decoder = remaining.into_inner();
         let mut hashing = decoder.into_inner();
         // Drain any remaining compressed bytes so the full-file SHA-512 covers EOF.
-        io::copy(&mut hashing, &mut io::sink()).map_err(|source| CacacheError::ReadContent {
-            integrity,
-            path: blob_path.to_path_buf(),
-            source,
+        io::copy(&mut hashing, &mut io::sink()).map_err(|source_err| {
+            CacacheError::ReadContent {
+                integrity,
+                path: source.to_path_buf(),
+                source: source_err,
+            }
         })?;
         hashing
     } else {
-        let guarded = GuardedReader::new(hashing, compressed_len);
+        let guarded = GuardedReader::with(hashing, guard);
         let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
@@ -950,7 +1037,7 @@ fn extract_archive_stream(
         return Err(CacacheError::IntegrityMismatch {
             expected: Box::new(integrity),
             actual: Box::new(actual),
-            path: blob_path.to_path_buf(),
+            path: source.to_path_buf(),
         });
     }
 
@@ -1915,6 +2002,128 @@ mod tests {
                 & 0o777;
             assert_eq!(a_mode, 0o555);
         }
+    }
+
+    /// Yields `inner` one byte per read, as a slow download arrives.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let (Some(first), Some(slot)) = (self.0.first(), buf.first_mut()) else {
+                return Ok(0);
+            };
+            *slot = *first;
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn ensure_stream_unpacks_as_bytes_arrive_and_matches_ensure() {
+        let streamed = TestEnv::new();
+        let cached = TestEnv::new();
+        let mut tar_buf = Vec::new();
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/package.json",
+            EntryType::Regular,
+            0o644,
+            None,
+            br#"{"name":"s","version":"1.0.0","bin":"cli.js"}"#,
+        );
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/cli.js",
+            EntryType::Regular,
+            0o755,
+            None,
+            b"#!/usr/bin/env node\n",
+        );
+        let tgz = finish_tar_gz(tar_buf);
+        let integrity = cached.put_blob(&tgz);
+
+        let outcome = streamed
+            .bridge
+            .ensure_stream(&integrity, Trickle(&tgz), Path::new("<test>"))
+            .unwrap();
+        assert!(matches!(outcome, BridgeOutcome::Bridged(_)));
+        assert!(matches!(
+            cached.bridge.ensure(&integrity).unwrap(),
+            BridgeOutcome::Bridged(_)
+        ));
+        let entry = |env: &TestEnv| env.store.lookup(&integrity).unwrap().path().to_path_buf();
+        assert_eq!(
+            snapshot_tree(&entry(&streamed)),
+            snapshot_tree(&entry(&cached))
+        );
+        // Already stored: nothing is read.
+        assert!(matches!(
+            streamed
+                .bridge
+                .ensure_stream(&integrity, Trickle(&[]), Path::new("<test>"))
+                .unwrap(),
+            BridgeOutcome::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn ensure_stream_publishes_nothing_for_a_tampered_or_truncated_stream() {
+        let env = TestEnv::new();
+        let mut tar_buf = Vec::new();
+        append_raw_tar_entry(
+            &mut tar_buf,
+            "package/index.js",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"legit",
+        );
+        let tgz = finish_tar_gz(tar_buf);
+        let digest: [u8; 64] = Sha512::digest(&tgz).into();
+        let integrity = Integrity::from_sha512_bytes(digest);
+
+        // A valid tarball, but not the one `integrity` names.
+        let mut other_buf = Vec::new();
+        append_raw_tar_entry(
+            &mut other_buf,
+            "package/index.js",
+            EntryType::Regular,
+            0o644,
+            None,
+            b"swapped",
+        );
+        let other = finish_tar_gz(other_buf);
+        let err = env
+            .bridge
+            .ensure_stream(&integrity, other.as_slice(), Path::new("<test>"))
+            .unwrap_err();
+        assert!(
+            matches!(err, CacacheError::IntegrityMismatch { .. }),
+            "{err}"
+        );
+        // A corrupt gzip stream.
+        let mut tampered = tgz.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(
+            env.bridge
+                .ensure_stream(&integrity, tampered.as_slice(), Path::new("<test>"))
+                .is_err()
+        );
+
+        let truncated = &tgz[..tgz.len() / 2];
+        assert!(
+            env.bridge
+                .ensure_stream(&integrity, truncated, Path::new("<test>"))
+                .is_err()
+        );
+        assert!(
+            env.bridge
+                .ensure_stream(&integrity, &[][..], Path::new("<test>"))
+                .is_err()
+        );
+        assert!(env.store.lookup(&integrity).is_none());
+        assert!(staging_leftovers(&env.store).is_empty());
     }
 
     #[test]
