@@ -5722,6 +5722,48 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
         .unwrap();
 
         let path_env = std::env::var_os("PATH").unwrap_or_default();
+        let clean_env = |cmd: &mut Command| {
+            cmd.arg("-i")
+                .arg(format!("PATH={}", path_env.to_string_lossy()))
+                .arg(format!("HOME={}", scratch.path().display()))
+                .arg("PEER_MODE=")
+                .arg(format!("npm_config_cache={}", empty_cache.path().display()))
+                .arg(format!(
+                    "npm_config_userconfig={}",
+                    scratch.path().join("empty.npmrc").display()
+                ))
+                .arg(format!(
+                    "npm_config_globalconfig={}",
+                    scratch.path().join("empty-global.npmrc").display()
+                ));
+        };
+        // npm lets the later of the two spellings win, so each case expects an outcome. A wrapper
+        // in front of npm, such as a version manager's shim, may rebuild the environment and lose
+        // that order. npm then sees another order than the test set, and only parity with plain
+        // npm is checked.
+        let order_kept = {
+            let mut cmd = Command::new("/usr/bin/env");
+            clean_env(&mut cmd);
+            let out = cmd
+                .args([
+                    "npm_config_legacy_peer_deps=true",
+                    "NPM_CONFIG_LEGACY_PEER_DEPS=false",
+                    "npm",
+                    "config",
+                    "get",
+                    "legacy-peer-deps",
+                ])
+                .current_dir(proj_c.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim() == "false"
+        };
+        if !order_kept {
+            eprintln!(
+                "real_npm_legacy_peer_deps_fast_path_and_fallback_parity: the `npm` on PATH \
+                 doesn't see the environment in the order it was set; checking parity only"
+            );
+        }
         for (label, first, second, expect_ok) in [
             (
                 "lowercase-then-uppercase-false",
@@ -5750,21 +5792,8 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
         ] {
             let run_env_order = |hooked: bool| {
                 let mut cmd = Command::new("/usr/bin/env");
-                cmd.arg("-i")
-                    .arg(format!("PATH={}", path_env.to_string_lossy()))
-                    .arg(format!("HOME={}", scratch.path().display()))
-                    .arg("PEER_MODE=")
-                    .arg(format!("npm_config_cache={}", empty_cache.path().display()))
-                    .arg(format!(
-                        "npm_config_userconfig={}",
-                        scratch.path().join("empty.npmrc").display()
-                    ))
-                    .arg(format!(
-                        "npm_config_globalconfig={}",
-                        scratch.path().join("empty-global.npmrc").display()
-                    ))
-                    .arg(first)
-                    .arg(second);
+                clean_env(&mut cmd);
+                cmd.arg(first).arg(second);
                 if hooked {
                     cmd.arg(format!(
                         "NODE_OPTIONS={}",
@@ -5790,12 +5819,14 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
             let v = run_env_order(false);
             let h = run_env_order(true);
             let h_stderr = String::from_utf8_lossy(&h.stderr);
-            assert_eq!(
-                v.status.success(),
-                expect_ok,
-                "vanilla ({label}) unexpected exit: {}",
-                String::from_utf8_lossy(&v.stderr)
-            );
+            if order_kept {
+                assert_eq!(
+                    v.status.success(),
+                    expect_ok,
+                    "vanilla ({label}) unexpected exit: {}",
+                    String::from_utf8_lossy(&v.stderr)
+                );
+            }
             assert_eq!(
                 h.status.success(),
                 v.status.success(),
