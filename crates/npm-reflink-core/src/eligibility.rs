@@ -3214,12 +3214,13 @@ fn parse_cli_flags_in<S: ReasonSink>(
     if rescan {
         let normalized: Vec<String> = head.iter().map(|a| (*a).to_owned()).collect();
         // The split gives `--loglevel`, `--omit` and `--include` the next argument before the
-        // command even when it is `--`, which ends npm's options, so every argument after the
-        // command is positional.
-        if head
-            .iter()
-            .any(|a| a.len() >= 2 && a.bytes().all(|b| b == b'-'))
-        {
+        // command even when it is `--`, and keeps a flag given `=--` whole. `nopt` reads either
+        // `--` as the end of npm's options, so every argument after the command is positional.
+        let ends_options = |a: &&str| {
+            let value = a.split_once('=').map_or(*a, |(_, v)| v);
+            value.len() >= 2 && value.bytes().all(|b| b == b'-')
+        };
+        if head.iter().any(ends_options) {
             state
                 .positionals
                 .extend(tail.iter().map(|a| (*a).to_owned()));
@@ -7997,6 +7998,25 @@ mod tests {
                     positional(&["--cache", "/y", "--strict-allow-scripts"]),
                 ],
                 &["--loglevel", "--"],
+            ),
+            (
+                &[
+                    "--loglevel=--",
+                    "ci",
+                    "--cache",
+                    "/y",
+                    "--strict-allow-scripts",
+                ],
+                vec![
+                    invalid("--loglevel", "--"),
+                    positional(&["--cache", "/y", "--strict-allow-scripts"]),
+                ],
+                &["--loglevel=--"],
+            ),
+            (
+                &["--no-audit=---", "ci", "--cache", "/y"],
+                vec![invalid("--no-audit", "---"), positional(&["--cache", "/y"])],
+                &["--no-audit=---"],
             ),
             // The allowlist's first reason stays, as first-reason mode reports it; `nopt` reports
             // the rest, so `--cache` after `--` is only a positional argument.
