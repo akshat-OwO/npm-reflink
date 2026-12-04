@@ -2041,10 +2041,18 @@ function nestedNodeModules(fs, path, dir) {
 // nodes `reify.js` `[_build]` passes, and `ctx` what the Extract Hook knows. Returns the build
 // candidates as `{ location, dir, key, nodeModules, events, graph }`, or `null` when there is
 // nothing to serve or save. Cheap when no dependency has an install script: one pass over `nodes`.
+// Installs whose builds the build cache never serves: scripts off, or nothing built locally.
+function buildCacheOff(arb) {
+  const options = (arb && arb.options) || {};
+  return Boolean(
+    options.ignoreScripts || options.global || options.dryRun || options.packageLockOnly,
+  );
+}
+
 function planExtractHookBuild(arb, nodes, ctx) {
   const { fs, path, crypto } = ctx;
   const options = (arb && arb.options) || {};
-  if (options.ignoreScripts || options.global || options.dryRun || options.packageLockOnly) {
+  if (buildCacheOff(arb)) {
     return null;
   }
   const first = [];
@@ -3069,7 +3077,11 @@ function installExtractHook(
           args = nodes === options.nodes ? options : { ...options, nodes };
           // A package extracted with only a SHA-1 gets its SHA-512 from the worker. Wait for those
           // only when some dependency has install scripts the plan may key on them.
-          if (pendingResolutions.size > 0 && nodes.some(mayRunBuildScripts)) {
+          if (
+            pendingResolutions.size > 0 &&
+            !buildCacheOff(this) &&
+            nodes.some(mayRunBuildScripts)
+          ) {
             const started = Date.now();
             const waiting = pendingResolutions.size;
             await settleAll(pendingResolutions);

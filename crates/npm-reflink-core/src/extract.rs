@@ -16,9 +16,9 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    cacache::{BridgeOutcome, CacacheBridge, CacacheError, sha1_content_path},
+    cacache::{BridgeOutcome, CacacheBridge, CacacheError},
     fast_path::PackageMaterializer,
-    integrity_lookup::{FoundIntegrity, Sha1Digest, read_sha1_tarball},
+    integrity_lookup::{FoundIntegrity, Sha1Digest, read_sha1_tarball, read_sha512_tarball},
     store::{EntryKind, Integrity, StoreEntry, StoreError},
     umask::Umask,
 };
@@ -355,14 +355,28 @@ impl<M: PackageMaterializer> ExtractService<M> {
             source: io::Error::other(err.to_string()),
         };
         let (found, outcome) = match (sha512, sha1) {
+            // A reported SHA-1 counts only once the cached bytes hash to it.
             (Some(sha512), sha1) => {
-                let found = FoundIntegrity { sha512, sha1 };
-                let alias = sha1.map(|sha1| sha1_content_path(self.bridge.cacache_dir(), &sha1.0));
-                let outcome = self
-                    .bridge
-                    .ensure_with_alias(&sha512, alias.as_deref())
-                    .map_err(|err| bridge_err(self.bridge.content_path(&sha512), err))?;
-                (found, outcome)
+                let cached = sha1
+                    .and_then(|sha1| read_sha512_tarball(self.bridge.cacache_dir(), sha512, sha1));
+                let path = self.bridge.content_path(&sha512);
+                match cached {
+                    Some((found, bytes)) => {
+                        let outcome = self
+                            .bridge
+                            .ensure_hashed_bytes(&sha512, &bytes)
+                            .map_err(|err| bridge_err(path, err))?;
+                        (found, outcome)
+                    }
+                    None => {
+                        let found = FoundIntegrity { sha512, sha1: None };
+                        let outcome = self
+                            .bridge
+                            .ensure_with_alias(&sha512, None)
+                            .map_err(|err| bridge_err(path, err))?;
+                        (found, outcome)
+                    }
+                }
             }
             (None, Some(sha1)) => {
                 let Some((found, bytes)) =

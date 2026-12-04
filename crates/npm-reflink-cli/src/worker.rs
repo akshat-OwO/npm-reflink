@@ -584,8 +584,9 @@ fn write_memo(
         }
         MemoRequestKey::Packument { url, version } => MemoKey::Packument { url, version },
         MemoRequestKey::Sha1(sha1) => {
+            // `found.sha1` is set only when the cached tarball's bytes hash to it.
             if found.sha1 != Some(*sha1) {
-                return Err("the tarball's SHA-1 is not the key's".to_owned());
+                return Err("no cached tarball hashes to the key's SHA-1".to_owned());
             }
             MemoKey::Sha1(*sha1)
         }
@@ -1046,7 +1047,8 @@ mod tests {
         );
 
         // 2. A SHA-512 from pacote (a lockfile entry without integrity) is stored from its blob,
-        //    and a packument record keeps the SHA-1 pacote also reported.
+        //    and a packument record keeps the SHA-1 pacote also reported once the blob's bytes
+        //    hash to it.
         let (tgz, sha512, sha1) = small_tgz(b"two");
         let integrity = Integrity::parse(&sha512).unwrap();
         let both = format!("{sha512} {sha1}");
@@ -1058,16 +1060,20 @@ mod tests {
             json!({"id":4,"ok":true,"integrity":sha512,"ingested":"not-cached","memo":true}),
             "the memo is written even when `_cacache` has no blob"
         );
+        let packument_key = MemoKey::Packument {
+            url: packument,
+            version: "1.0.0",
+        };
+        assert_eq!(
+            memo.get(&packument_key).unwrap().sha1,
+            None,
+            "a SHA-1 without bytes to hash is not recorded"
+        );
         write_blob(&content_path(&cacache, &integrity), &tgz);
         let resp = request(json!({"id":5,"op":"bridge","integrity":both,"key":key}));
         assert_eq!(resp["ingested"], "cacache", "{resp}");
         assert!(store.lookup(&integrity).is_some());
-        let found = memo
-            .get(&MemoKey::Packument {
-                url: packument,
-                version: "1.0.0",
-            })
-            .unwrap();
+        let found = memo.get(&packument_key).unwrap();
         assert_eq!(found.sha1.map(Sha1Digest::to_sri), Some(sha1));
 
         // 3. A SHA-512 whose blob npm keeps under the SHA-1 is found through that alias.
@@ -1117,6 +1123,35 @@ mod tests {
             ))
             .is_none()
         );
+
+        // 6. pacote can verify a SHA-512 on its own and report the lockfile's SHA-1 beside it.
+        //    The tarball is stored under the SHA-512, but a SHA-1 its bytes don't hash to is
+        //    neither recorded under its own key nor kept in another record.
+        let (_, _, wrong_sha1) = small_tgz(b"wrong");
+        let wrong = Sha1Digest::parse_sri_only(&wrong_sha1).unwrap();
+        let (tgz, sha512, _) = small_tgz(b"six");
+        let integrity = Integrity::parse(&sha512).unwrap();
+        write_blob(&content_path(&cacache, &integrity), &tgz);
+        let reported = format!("{sha512} {wrong_sha1}");
+        let resp = request(json!({
+            "id":9,"op":"bridge","integrity":reported,"key":{"sha1":wrong_sha1}
+        }));
+        assert_eq!(resp["integrity"], sha512, "{resp}");
+        assert_eq!(resp["ingested"], "cacache", "{resp}");
+        assert!(resp["memo"].as_str().unwrap().contains("SHA-1"), "{resp}");
+        assert!(store.lookup(&integrity).is_some());
+        assert!(memo.get(&MemoKey::Sha1(wrong)).is_none());
+        let key = json!({"packument":packument,"version":"6.0.0"});
+        let resp = request(json!({"id":10,"op":"bridge","integrity":reported,"key":key}));
+        assert_eq!(resp["ingested"], "present", "{resp}");
+        assert_eq!(resp["memo"], true, "{resp}");
+        let found = memo
+            .get(&MemoKey::Packument {
+                url: packument,
+                version: "6.0.0",
+            })
+            .unwrap();
+        assert_eq!((found.sha512, found.sha1), (integrity, None));
 
         for bad in [
             json!({"id":9,"op":"bridge"}),

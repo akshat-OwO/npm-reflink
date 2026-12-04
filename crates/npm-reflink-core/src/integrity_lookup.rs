@@ -422,6 +422,35 @@ pub fn read_sha1_tarball(
     check(bytes)
 }
 
+/// Reads npm's cached tarball whose SHA-512 is `sha512`, from its content path or, failing that,
+/// the blob npm stores under `sha1`. Returns `None` when neither blob holds those bytes.
+///
+/// The returned SHA-1 is `sha1` only when the same bytes hash to it. npm can report a lockfile's
+/// SHA-1 next to a SHA-512 it verified on its own, so a reported pair is not proof of a mapping.
+pub fn read_sha512_tarball(
+    cacache_dir: &Path,
+    sha512: Integrity,
+    sha1: Sha1Digest,
+) -> Option<(FoundIntegrity, Vec<u8>)> {
+    let bytes = match read_verified_content(cacache_dir, &sha512).ok().flatten() {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = read_regular_file(&sha1_content_path(cacache_dir, &sha1.0)).ok()?;
+            let digest: [u8; 64] = Sha512::digest(&bytes).into();
+            if Integrity::from_sha512_bytes(digest) != sha512 {
+                return None;
+            }
+            bytes
+        }
+    };
+    let actual: [u8; 20] = Sha1::digest(&bytes).into();
+    let found = FoundIntegrity {
+        sha512,
+        sha1: (actual == sha1.0).then_some(sha1),
+    };
+    Some((found, bytes))
+}
+
 /// Why npm's cached tarball for a `resolved` URL could not supply an integrity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TarballMiss {
