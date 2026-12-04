@@ -46,18 +46,64 @@ use crate::{
 
 /// Version of the rendered key. Bump it when the key's fields or their meaning change, so old
 /// built entries are never served under the new meaning.
-const BUILD_KEY_VERSION: u32 = 1;
+///
+/// 2: the configuration is keyed on each setting's resolved value ([`resolved_build_config`]),
+/// not on each layer.
+const BUILD_KEY_VERSION: u32 = 2;
 
 /// Domain separator for the SHA-512 that names a built Store Entry, so the name never equals a
 /// tarball's SHA-512 by construction.
 const ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry\0";
 
-/// npm's config layers the key holds, in precedence order. Lifecycle scripts run in npm's own
-/// process, so every layer npm loaded counts, including the project `.npmrc` and the command
+/// npm's config layers the key reads, lowest precedence first. Lifecycle scripts run in npm's
+/// own process, so every layer npm loaded counts, including the project `.npmrc` and the command
 /// line.
 const BUILD_CONFIG_LAYERS: [&str; 7] = [
     "default", "builtin", "global", "user", "project", "env", "cli",
 ];
+
+/// The variable npm's `user-agent` flattening writes the User-Agent it sends to, with the
+/// `{npm-version}`-style fields of the `user-agent` setting filled in.
+const USER_AGENT_VAR: &str = "npm_config_user_agent";
+
+/// The configuration a build key holds: every setting npm resolved, and the `npm_config_*`
+/// variables scripts see. `None` when `config` is malformed (see [`effective_config`]).
+///
+/// Each setting a layer other than `env` defines enters with the value of the highest layer that
+/// defines it, the value npm acts on, wherever it came from. That is what lets an `npm ci` that a
+/// lifecycle script runs (`postinstall: cd app && npm ci`) share builds with one run from a shell.
+/// The parent npm exports its settings to the script as `npm_config_*`, and the nested npm reads
+/// them back into its `env` layer: the same values, from another layer.
+///
+/// A setting only the `env` layer defines is left out: npm read it from an `npm_config_*`
+/// variable, which `rawEnv` holds verbatim. So is `user-agent` when `rawEnv` has
+/// [`USER_AGENT_VAR`]: a nested npm inherits the filled-in string, while one run from a shell
+/// holds the template, yet both send and export the same filled-in string, which `rawEnv` holds.
+fn resolved_build_config(config: Option<&Value>) -> Option<Value> {
+    let Value::Object(kept) = effective_config(config, &BUILD_CONFIG_LAYERS, CliLayer::Layer)?
+    else {
+        return None;
+    };
+    let layer = |name: &str| kept.get(name).and_then(Value::as_object);
+    let raw_env = kept.get("rawEnv")?.as_object()?;
+    let user_agent_exported = raw_env.contains_key(USER_AGENT_VAR);
+    let mut names: BTreeSet<&String> = BTreeSet::new();
+    for name in BUILD_CONFIG_LAYERS.iter().filter(|&&name| name != "env") {
+        names.extend(layer(name)?.keys());
+    }
+    let mut resolved = serde_json::Map::new();
+    for name in names {
+        if user_agent_exported && name == "user-agent" {
+            continue;
+        }
+        let value = BUILD_CONFIG_LAYERS
+            .iter()
+            .rev()
+            .find_map(|&where_| layer(where_)?.get(name))?;
+        resolved.insert(name.clone(), value.clone());
+    }
+    Some(json!({ "resolved": resolved, "rawEnv": raw_env }))
+}
 
 /// Errors from validating [`BuildKeyInputs`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -170,7 +216,8 @@ pub struct BuildKeyInputs {
     /// `npm.load()`: `{"default":{…},"builtin":{…},"global":{…},"user":{…},"project":{…},
     /// "env":{…},"cli":{…},"rawEnv":{…}}`. Each layer maps every own key to its value encoded as
     /// `[type, payload]`, as for the Git memo; `rawEnv` maps each `npm_config_*` variable of npm's
-    /// process, after npm exported its config, to its exact string. Required.
+    /// process, after npm exported its config, to its exact string. The key holds what
+    /// [`resolved_build_config`] makes of it. Required.
     #[serde(default)]
     pub config: Option<Value>,
 }
@@ -198,7 +245,7 @@ impl BuildKeyInputs {
         }
         let mut fields: BTreeMap<&'static str, Value> = BTreeMap::new();
         self.toolchain.insert_key_fields(&mut fields)?;
-        let config = effective_config(self.config.as_ref(), &BUILD_CONFIG_LAYERS, CliLayer::Layer)
+        let config = resolved_build_config(self.config.as_ref())
             .ok_or(BuildKeyError::MissingInput("config"))?;
 
         fields.insert("v", BUILD_KEY_VERSION.into());
@@ -966,7 +1013,7 @@ mod tests {
                     as fn(&mut Value),
             ),
             ("builtin", |c| {
-                c["builtin"]["save-exact"] = json!(["boolean", true])
+                c["builtin"]["fund"] = json!(["boolean", false])
             }),
             ("global", |c| {
                 c["global"]["save-exact"] = json!(["boolean", false])
@@ -1001,7 +1048,9 @@ mod tests {
             ("project nodedir", |c| {
                 c["project"]["nodedir"] = json!(["string", "/opt/node"])
             }),
-            ("env", |c| c["env"]["loglevel"] = json!(["string", "silly"])),
+            ("env", |c| {
+                c["env"]["registry"] = json!(["string", "https://env.example/"])
+            }),
             ("cli", |c| c["cli"]["audit"] = json!(["boolean", true])),
             ("cli added", |c| {
                 c["cli"]["foreground-scripts"] = json!(["boolean", true])
@@ -1015,10 +1064,8 @@ mod tests {
             ("raw env node-gyp", |c| {
                 c["rawEnv"]["npm_config_node_gyp"] = json!("/other/node-gyp.js")
             }),
-            ("layer swap", |c| {
-                let project = c["project"].take();
-                c["project"] = c["global"].take();
-                c["global"] = project;
+            ("user agent", |c| {
+                c["default"]["user-agent"] = json!(["string", "npm/{npm-version}"])
             }),
         ] {
             let mut changed = inputs();
@@ -1032,6 +1079,79 @@ mod tests {
                 panic!("{name} keys like {previous}");
             }
         }
+    }
+
+    /// What npm loads when a lifecycle script runs it (`postinstall: cd app && npm ci`): the parent
+    /// npm exported its settings as `npm_config_*`, so the `env` layer repeats them, the
+    /// `user-agent` filled in. Scripts see the same `npm_config_*` variables either way.
+    fn nested(top: &Value) -> Value {
+        let mut c = top.clone();
+        c["env"]["save-exact"] = json!(["boolean", true]);
+        c["env"]["legacy-peer-deps"] = json!(["boolean", true]);
+        c["env"]["registry"] = json!(["string", "https://registry.npmjs.org/"]);
+        c["env"]["global-prefix"] = json!(["string", "/usr/local"]);
+        c["env"]["node-gyp"] = json!(["string", "/npm/node_modules/node-gyp/bin/node-gyp.js"]);
+        c["env"]["user-agent"] = json!(["string", "npm/11.6.2 node/v22.11.0 darwin arm64"]);
+        c
+    }
+
+    /// [`config`] as an npm run from a shell loads it, with the `user-agent` template and the
+    /// variables npm exports while it loads.
+    fn top_level() -> Value {
+        let mut c = config();
+        c["default"]["user-agent"] = json!(["string", "npm/{npm-version} node/{node-version}"]);
+        c["rawEnv"]["npm_config_global_prefix"] = json!("/usr/local");
+        c["rawEnv"]["npm_config_user_agent"] = json!("npm/11.6.2 node/v22.11.0 darwin arm64");
+        c
+    }
+
+    fn keyed(config: Value) -> Integrity {
+        let mut changed = inputs();
+        changed.config = Some(config);
+        id(&changed)
+    }
+
+    #[test]
+    fn where_a_setting_comes_from_leaves_the_key_alone() {
+        let top = keyed(top_level());
+        assert_eq!(keyed(nested(&top_level())), top, "nested npm ci");
+        let mut swapped = top_level();
+        let project = swapped["project"].take();
+        swapped["project"] = swapped["global"].take();
+        swapped["global"] = project;
+        assert_eq!(keyed(swapped), top, "layer swap");
+        let mut shadowed = top_level();
+        shadowed["default"]["save-exact"] = json!(["boolean", false]);
+        assert_eq!(keyed(shadowed), top, "a value a higher layer replaces");
+
+        // A setting the parent didn't export, or exported with another value, still counts.
+        let mut changed = nested(&top_level());
+        changed["env"]["save-exact"] = json!(["boolean", false]);
+        assert_ne!(keyed(changed), top);
+        let mut changed = nested(&top_level());
+        changed["rawEnv"]["npm_config_user_agent"] = json!("npm/11.6.2 node/v22.11.0 linux x64");
+        assert_ne!(keyed(changed), top);
+        let mut changed = nested(&top_level());
+        changed["rawEnv"]["npm_config_python"] = json!("/usr/bin/python3");
+        assert_ne!(keyed(changed), top);
+    }
+
+    #[test]
+    fn user_agent_is_keyed_on_what_npm_sends() {
+        // With the filled-in string exported, the template doesn't matter on its own.
+        let base = keyed(top_level());
+        let mut other = top_level();
+        other["default"]["user-agent"] = json!(["string", "npm/{npm-version}"]);
+        assert_eq!(keyed(other), base);
+        // Without it, the template is all the key has.
+        let mut unexported = top_level();
+        unexported["rawEnv"]
+            .as_object_mut()
+            .unwrap()
+            .remove("npm_config_user_agent");
+        let mut other = unexported.clone();
+        other["default"]["user-agent"] = json!(["string", "npm/{npm-version}"]);
+        assert_ne!(keyed(unexported), keyed(other));
     }
 
     #[test]

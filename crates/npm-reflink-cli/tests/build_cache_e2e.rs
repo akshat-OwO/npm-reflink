@@ -2461,6 +2461,94 @@ fn npm_path_saves_before_workspace_and_root_scripts() {
     assert_eq!(env.built_entries(), 1, "only the dependency is saved");
 }
 
+/// A project whose `postinstall` installs another one (`cd app && npm ci`), as monorepos without
+/// workspaces do. The nested npm inherits the outer one's settings as `npm_config_*` and reads them
+/// into its `env` layer, so builds share a key only if the key holds what each setting resolved to,
+/// not which layer set it. Both directions: the nested install serves what the outer one saved, and
+/// an `npm ci` run from a shell in `app` serves what the nested one saved.
+#[test]
+fn an_install_a_lifecycle_script_runs_shares_builds() {
+    let test = "an_install_a_lifecycle_script_runs_shares_builds";
+    if skip(test) {
+        return;
+    }
+    let simple = simple_pkg("fixture-simple", "postinstall");
+    let other = simple_pkg("fixture-other", "postinstall");
+    for npm_path in [false, true] {
+        let env = Env::new(&[&simple, &other]);
+        let project = TempDir::new().unwrap();
+        let dir = project.path();
+        let app = dir.join("app");
+        // `npm_execpath` keeps the nested install on the npm under test, whatever `PATH` holds.
+        env.write_project(
+            dir,
+            &[&simple],
+            &[&simple],
+            json!({ "scripts": {
+                "postinstall": "cd app && \"$npm_node_execpath\" \"$npm_execpath\" ci --no-audit --no-fund"
+            } }),
+        );
+        env.write_project(&app, &[&simple, &other], &[&simple, &other], json!({}));
+        let run = |dir: &Path| {
+            if npm_path {
+                env.npm_path(dir)
+            } else {
+                env.hooked(dir)
+            }
+        };
+        let what = |step: &str| {
+            format!(
+                "{test} ({}): {step}",
+                if npm_path { "npm's path" } else { "Fast-Path" }
+            )
+        };
+
+        let out = run(dir);
+        assert_ok(&out, &what("outer install"));
+        assert_eq!(
+            env.log_lines(),
+            ["fixture-simple", "fixture-other"],
+            "{}: the nested install serves the outer one's build:\n{}",
+            what("outer install"),
+            stderr(&out)
+        );
+        for built in [
+            "node_modules/fixture-simple",
+            "app/node_modules/fixture-simple",
+        ] {
+            assert_eq!(
+                fs::read_to_string(dir.join(built).join("out/built.txt")).unwrap(),
+                "built\n",
+                "{}: {built}",
+                what("outer install")
+            );
+        }
+        assert_eq!(env.built_entries(), 2, "{}", what("outer install"));
+
+        fs::remove_dir_all(app.join("node_modules")).unwrap();
+        let out = run(&app);
+        assert_ok(&out, &what("install in app from a shell"));
+        assert!(
+            stderr(&out).contains("build hit node_modules/fixture-other"),
+            "{}: serves the nested install's build:\n{}",
+            what("install in app from a shell"),
+            stderr(&out)
+        );
+        assert_eq!(
+            env.log_lines().len(),
+            2,
+            "{}",
+            what("install in app from a shell")
+        );
+        assert_eq!(
+            env.built_entries(),
+            2,
+            "{}",
+            what("install in app from a shell")
+        );
+    }
+}
+
 /// `install-strategy=nested` is outside the Fast-Path, so npm installs, and nests every
 /// dependency under the package that needs it.
 #[test]
