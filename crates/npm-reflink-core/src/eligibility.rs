@@ -3212,16 +3212,30 @@ fn parse_cli_flags_in<S: ReasonSink>(
     };
     let sink = deferring.sink;
     if rescan {
-        let mut normalized: Vec<String> = head.iter().map(|a| (*a).to_owned()).collect();
-        read_cli_flags_nopt(
-            sink,
-            &mut state,
-            &mut normalized,
-            tail,
-            policy_keys,
-            npm_major,
-        )?;
-        cli.normalized = Some(normalized);
+        let normalized: Vec<String> = head.iter().map(|a| (*a).to_owned()).collect();
+        // The split gives `--loglevel`, `--omit` and `--include` the next argument before the
+        // command even when it is `--`, which ends npm's options, so every argument after the
+        // command is positional.
+        if head
+            .iter()
+            .any(|a| a.len() >= 2 && a.bytes().all(|b| b == b'-'))
+        {
+            state
+                .positionals
+                .extend(tail.iter().map(|a| (*a).to_owned()));
+            cli.normalized = Some(normalized);
+        } else {
+            let mut normalized = normalized;
+            read_cli_flags_nopt(
+                sink,
+                &mut state,
+                &mut normalized,
+                tail,
+                policy_keys,
+                npm_major,
+            )?;
+            cli.normalized = Some(normalized);
+        }
     }
 
     let CliFlagState {
@@ -7966,6 +7980,23 @@ mod tests {
                 &["--loglevel", "warn", "ci", "--cache", "/y", "--offline"],
                 vec![unsupported("--cache")],
                 &["--loglevel", "warn", "--offline"],
+            ),
+            // A `--` the split took as the value of a flag before the command still ends npm's
+            // options, so `--strict-allow-scripts` is not passed on to the Script Policy.
+            (
+                &[
+                    "--loglevel",
+                    "--",
+                    "ci",
+                    "--cache",
+                    "/y",
+                    "--strict-allow-scripts",
+                ],
+                vec![
+                    invalid("--loglevel", "--"),
+                    positional(&["--cache", "/y", "--strict-allow-scripts"]),
+                ],
+                &["--loglevel", "--"],
             ),
             // The allowlist's first reason stays, as first-reason mode reports it; `nopt` reports
             // the rest, so `--cache` after `--` is only a positional argument.
