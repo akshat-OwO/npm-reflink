@@ -517,25 +517,32 @@ fn linked_install_keys_builds_of_packages_without_a_sha512() {
     let env = Env::new();
     let linked = "install-strategy=linked\n";
 
+    // npm 12 allows a registry package's scripts by the name and version in its `resolved` URL.
+    // A linked store node of a lockfile entry without `resolved` has none, so npm 12 skips
+    // `nr-shasum-built`'s script. Plain npm decides which scripts the hooked installs must run.
+    let vanilla = env.project("vanilla", linked);
+    assert_ok(
+        &env.vanilla(&vanilla, "vanilla-cache"),
+        "vanilla linked npm ci",
+    );
+    let expected = env.script_runs();
+    if npm_major_version().unwrap_or(11) < 12 {
+        assert_eq!(expected, env.scripted_names());
+    }
+    for name in ["nr-resolved-built", "nr-sha1-built"] {
+        assert!(
+            expected.iter().any(|b| b == name),
+            "{name} must build: {expected:?}"
+        );
+    }
+    fs::remove_file(&env.log).unwrap();
+
     let first = env.project("first", linked);
     let out = env.hooked(&first, &[]);
     assert_ok(&out, "first linked npm ci");
     let err = stderr(&out);
-    // npm 12 allows a registry package's scripts by the name and version in its `resolved` URL.
-    // A linked store node of a lockfile entry without `resolved` has none, so npm 12 skips
-    // `nr-shasum-built`'s script, and the build cache plans only what npm runs.
-    let built = env.script_runs();
-    if npm_major_version().unwrap_or(11) < 12 {
-        assert_eq!(built, env.scripted_names());
-    } else {
-        for name in ["nr-resolved-built", "nr-sha1-built"] {
-            assert!(
-                built.iter().any(|b| b == name),
-                "{name} must build: {built:?}"
-            );
-        }
-    }
-    let n = built.len();
+    assert_eq!(env.script_runs(), expected);
+    let n = expected.len();
     assert!(
         err.contains(&format!("build cache: hits=0 misses={n} saved={n}")),
         "{err}"
