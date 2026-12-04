@@ -29,6 +29,7 @@ use npm_reflink_core::{
 use thiserror::Error;
 
 pub use self::{gc::Age, profile::Shell};
+use crate::stdio::{errln, print_out, write_err};
 
 /// Arguments for `npm-reflink enable`.
 #[derive(Debug, Args)]
@@ -84,24 +85,23 @@ pub struct DoctorArgs {
 pub fn run_enable(args: EnableArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let out = profile::enable(&env, &args.shell, args.print, current_exe().as_deref())?;
-        print!("{out}");
-        Ok(ExitCode::SUCCESS)
+        Ok(print_out(&out, ExitCode::SUCCESS))
     }))
 }
 
 /// Runs `npm-reflink disable`.
 pub fn run_disable(_args: DisableArgs) -> ExitCode {
-    report(AdminEnv::from_process().and_then(|env| {
-        print!("{}", profile::disable(&env)?);
-        Ok(ExitCode::SUCCESS)
-    }))
+    report(
+        AdminEnv::from_process()
+            .and_then(|env| Ok(print_out(&profile::disable(&env)?, ExitCode::SUCCESS))),
+    )
 }
 
 /// Runs `npm-reflink status`.
 pub fn run_status(_args: StatusArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
-        print!("{}", status::render(&env, &status::gather(&env)?));
-        Ok(ExitCode::SUCCESS)
+        let text = status::render(&env, &status::gather(&env)?);
+        Ok(print_out(&text, ExitCode::SUCCESS))
     }))
 }
 
@@ -109,12 +109,12 @@ pub fn run_status(_args: StatusArgs) -> ExitCode {
 pub fn run_gc(args: GcArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let (out, failed) = gc::run(&env, &args.older_than, args.dry_run, SystemTime::now())?;
-        print!("{out}");
-        Ok(if failed {
+        let code = if failed {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
-        })
+        };
+        Ok(print_out(&out, code))
     }))
 }
 
@@ -130,18 +130,16 @@ pub fn run_doctor(args: DoctorArgs) -> ExitCode {
         });
         let bench = args.benchmark.then(|| {
             benchmark::run(&env, args.runs, &mut |line| {
-                eprintln!("npm-reflink doctor --benchmark: {line}");
+                errln!("npm-reflink doctor --benchmark: {line}");
             })
         });
-        if args.json {
+        let text = if args.json {
             let mut out = serde_json::json!({ "checks": doctor::to_json(&checks) });
             if let Some(bench) = &bench {
                 out["benchmark"] = benchmark::to_json(bench, args.runs);
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
-            );
+            let json = serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string());
+            format!("{json}\n")
         } else {
             let mut text = doctor::render(&checks);
             if let Some(bench) = &bench {
@@ -149,21 +147,22 @@ pub fn run_doctor(args: DoctorArgs) -> ExitCode {
                 let summary_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
                 text.insert_str(summary_at, &benchmark::render(&env, bench, args.runs));
             }
-            print!("{text}");
-        }
-        if checks.iter().any(|c| c.level == doctor::Level::Fail)
+            text
+        };
+        let code = if checks.iter().any(|c| c.level == doctor::Level::Fail)
             || bench.as_ref().is_some_and(benchmark::Benchmark::failed)
         {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
-        }
+        };
+        print_out(&text, code)
     }))
 }
 
 fn report(result: Result<ExitCode, AdminError>) -> ExitCode {
     result.unwrap_or_else(|err| {
-        eprint!("{}", render_diagnostic(&err));
+        write_err(format_args!("{}", render_diagnostic(&err)));
         ExitCode::FAILURE
     })
 }

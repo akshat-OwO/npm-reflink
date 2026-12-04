@@ -100,6 +100,8 @@ use npm_reflink_core::{
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
+use crate::stdio::{errln, print_out};
+
 const MAX_THREADS: usize = 8;
 
 /// Options for [`run`].
@@ -118,7 +120,7 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
     let service = match open_service(&opts) {
         Ok(service) => service,
         Err(err) => {
-            eprintln!("npm-reflink worker: {err}");
+            errln!("npm-reflink worker: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -127,7 +129,7 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
         NonZeroUsize::get,
     );
     if debug {
-        eprintln!(
+        errln!(
             "[npm-reflink] worker pid={} threads={threads} store={} cacache={}",
             std::process::id(),
             service.bridge().store().root().display(),
@@ -197,10 +199,7 @@ fn open_service(opts: &WorkerOptions) -> Result<ExtractService<Materializer>, St
 /// `{ "ok": true, "ingested": "streamed" | "present" }` or `{ "ok": false, "error": ... }`. Nothing
 /// is published unless the whole tarball's SHA-512 matches.
 pub fn run_ingest_stream(store_dir: Option<PathBuf>, integrity: &str) -> ExitCode {
-    let respond = |value: &Value, code: ExitCode| {
-        println!("{value}");
-        code
-    };
+    let respond = |value: &Value, code: ExitCode| print_out(&format!("{value}\n"), code);
     let integrity = match Integrity::parse(integrity) {
         Ok(integrity) => integrity,
         Err(err) => {
@@ -261,7 +260,7 @@ fn handle_line(
     }));
     let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
     if debug {
-        eprintln!(
+        errln!(
             "[npm-reflink] worker {} {} -> {} in {:.2}ms",
             request.get("op").and_then(Value::as_str).unwrap_or("?"),
             request
