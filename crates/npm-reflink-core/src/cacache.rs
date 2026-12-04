@@ -458,10 +458,11 @@ impl CacacheBridge {
         self.ensure_with_alias(integrity, None)
     }
 
-    /// [`Self::ensure`], also trying `alias` when the SHA-512 blob is missing. npm stores the
-    /// tarball of a lockfile entry whose only integrity is `sha1-` under its SHA-1 digest
-    /// ([`sha1_content_path`]). The alias blob is verified against `integrity` like any other, and
-    /// one that is missing or holds other content counts as [`BridgeOutcome::Missing`].
+    /// [`Self::ensure`], also trying `alias` when the SHA-512 blob is missing or fails its digest.
+    /// npm stores the tarball of a lockfile entry whose only integrity is `sha1-` under its SHA-1
+    /// digest ([`sha1_content_path`]). The alias blob is verified against `integrity` like any
+    /// other. One that is missing or holds other content counts as [`BridgeOutcome::Missing`], or
+    /// as the SHA-512 blob's digest error when that blob was damaged.
     pub fn ensure_with_alias(
         &self,
         integrity: &Integrity,
@@ -471,18 +472,22 @@ impl CacacheBridge {
             return Ok(BridgeOutcome::Hit(entry));
         }
 
-        match self.bridge_blob(integrity, &self.content_path(integrity))? {
-            Some(entry) => Ok(BridgeOutcome::Bridged(entry)),
-            None => match alias {
-                Some(alias) => match self.bridge_blob(integrity, alias) {
-                    Ok(Some(entry)) => Ok(BridgeOutcome::Bridged(entry)),
-                    Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => {
-                        Ok(BridgeOutcome::Missing)
-                    }
-                    Err(err) => Err(err),
-                },
+        let damaged = match self.bridge_blob(integrity, &self.content_path(integrity)) {
+            Ok(Some(entry)) => return Ok(BridgeOutcome::Bridged(entry)),
+            Ok(None) => None,
+            Err(err @ CacacheError::IntegrityMismatch { .. }) if alias.is_some() => Some(err),
+            Err(err) => return Err(err),
+        };
+        let Some(alias) = alias else {
+            return Ok(BridgeOutcome::Missing);
+        };
+        match self.bridge_blob(integrity, alias) {
+            Ok(Some(entry)) => Ok(BridgeOutcome::Bridged(entry)),
+            Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => match damaged {
+                Some(err) => Err(err),
                 None => Ok(BridgeOutcome::Missing),
             },
+            Err(err) => Err(err),
         }
     }
 
@@ -1645,6 +1650,32 @@ mod tests {
             BridgeOutcome::Missing
         );
         assert!(fx.store.lookup(&other).is_none());
+
+        // A damaged SHA-512 blob doesn't hide a valid alias. Without one, its error stands.
+        let fx = TestEnv::new();
+        let primary = fx.bridge.content_path(&integrity);
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, b"damaged").unwrap();
+        let missing_alias = fx.bridge.cacache_dir().join("no-such-alias");
+        assert!(matches!(
+            fx.bridge
+                .ensure_with_alias(&integrity, Some(&missing_alias)),
+            Err(CacacheError::IntegrityMismatch { .. })
+        ));
+        assert!(matches!(
+            fx.bridge.ensure(&integrity),
+            Err(CacacheError::IntegrityMismatch { .. })
+        ));
+        let alias = sha1_content_path(fx.bridge.cacache_dir(), &sha1);
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&alias, &bytes).unwrap();
+        assert!(matches!(
+            fx.bridge
+                .ensure_with_alias(&integrity, Some(&alias))
+                .unwrap(),
+            BridgeOutcome::Bridged(_)
+        ));
+        assert!(fx.store.lookup(&integrity).is_some());
     }
 
     #[test]
