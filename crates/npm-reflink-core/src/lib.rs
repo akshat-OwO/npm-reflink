@@ -3,6 +3,7 @@
 
 pub mod bin_links;
 pub mod build_cache;
+mod bundle_synthesis;
 pub mod cacache;
 pub mod eligibility;
 pub mod extract;

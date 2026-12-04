@@ -568,6 +568,7 @@ mod tests {
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,
+            legacy_peer_deps: false,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,

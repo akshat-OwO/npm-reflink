@@ -23,12 +23,13 @@ use crate::{
         resolve_in_staged,
     },
     build_cache::{BuildCandidate, plan_build_candidates},
+    bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
     cacache::{CacacheBridge, CacacheError, sha1_content_path},
     eligibility::{
         AllReasons, DerivedIntegrity, Eligibility, FirstReason, IneligibleReason, InstallCommand,
-        IntegrityDirs, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform, ReasonSink,
-        UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_with_integrity_dirs,
-        group_reasons, node_modules_depth,
+        IntegrityDirs, NpmConfig, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform,
+        ReasonSink, UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_with_integrity_dirs,
+        evaluate_lockfile_raw, group_reasons, node_modules_depth,
     },
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
@@ -1255,7 +1256,7 @@ fn run_fast_path_inner(
         path: opts.cwd.clone(),
         source: io::Error::other("missing loaded npm config for eligible plan"),
     })?;
-    let lockfile_raw = evaluated.lockfile_raw.ok_or_else(|| FastPathError::Io {
+    let mut lockfile_raw = evaluated.lockfile_raw.ok_or_else(|| FastPathError::Io {
         operation: "read_lockfile",
         path: opts.cwd.join("package-lock.json"),
         source: io::Error::other("missing loaded lockfile raw JSON for eligible plan"),
@@ -1501,6 +1502,19 @@ fn run_fast_path_inner(
                 path: store.entry_path(&integrity),
             })?;
         entries.insert(integrity, entry);
+    }
+    // 4a. `npm ci` loads the bundled packages a lockfile omits from the bundler's tarball: add
+    //     them to the plan from the bundler's Store Entry.
+    if let Some(reason) = synthesize_omitted_bundles_into_plan(
+        opts,
+        &mut plan,
+        &mut lockfile_raw,
+        &entries,
+        &config,
+        &manifests,
+        &argv_refs,
+    )? {
+        return Ok(emit_fallback(&reason, &timings));
     }
     let resolved_scripts = match resolve_plan_scripts(
         &opts.cwd,
@@ -2106,13 +2120,120 @@ fn read_pkg_install_scripts(dir: &Path, include_prepare: bool) -> Vec<(Lifecycle
         .collect()
 }
 
+/// Runs [`synthesize_omitted_bundles`] and, when it adds bundled packages, adds them to `plan`
+/// and replaces `lockfile_raw` with the lockfile that lists them. Returns a fallback reason when
+/// npm would install a different tree.
+///
+/// Only the bundled nodes come from planning that lockfile again. npm decides which packages to
+/// install, and which optional ones fail the platform check, from the original lockfile before it
+/// loads any bundle, so the original plan's packages stay. Their optional sets are taken from the
+/// new plan, which reflects the edges into the bundles as npm sees them when a script fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "planning again needs the loaded project inputs and the resolved Store Entries"
+)]
+fn synthesize_omitted_bundles_into_plan(
+    opts: &FastPathOptions,
+    plan: &mut Plan,
+    lockfile_raw: &mut String,
+    entries: &BTreeMap<Integrity, StoreEntry>,
+    config: &NpmConfig,
+    manifests: &ProjectManifests<'_>,
+    argv: &[&str],
+) -> Result<Option<String>, FastPathError> {
+    // Only a bundler without bundled nodes in the plan can lack lockfile entries for them.
+    let listed: BTreeSet<&str> = plan
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            PlannedNodeKind::Bundled { bundler, .. } => Some(bundler.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut bundler_dirs: BTreeMap<&str, &Path> = BTreeMap::new();
+    for node in &plan.nodes {
+        if node.has_bundle_dependencies
+            && !listed.contains(node.path.as_str())
+            && let PlannedNodeKind::Package { integrity, .. } = &node.kind
+            && let Some(entry) = entries.get(&Integrity::parse(integrity)?)
+        {
+            bundler_dirs.insert(node.path.as_str(), entry.path());
+        }
+    }
+    if bundler_dirs.is_empty() {
+        return Ok(None);
+    }
+    let synthesized = match synthesize_omitted_bundles(
+        plan,
+        lockfile_raw,
+        &bundler_dirs,
+        manifests.root.overrides.is_some(),
+    ) {
+        Synthesis::Unchanged => return Ok(None),
+        Synthesis::Fallback(reason) => return Ok(Some(reason)),
+        Synthesis::Lockfile(raw) => raw,
+    };
+    let replanned = match evaluate_lockfile_raw(
+        &opts.cwd,
+        "ci",
+        argv,
+        config,
+        manifests,
+        &synthesized,
+        &opts.env,
+        opts.home.as_deref(),
+        &opts.integrity_dirs(),
+    ) {
+        Ok(replanned) => replanned,
+        Err(reason) => {
+            return Ok(Some(format!(
+                "{BUNDLED_MISMATCH_REASON}: lockfile with the omitted bundled packages is \
+                 ineligible: {reason}"
+            )));
+        }
+    };
+    // Merge by location: a bundler whose children the lockfile lists has them in both plans.
+    let index: BTreeMap<String, usize> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.path.clone(), idx))
+        .collect();
+    let mut bundled: Vec<PlannedNode> = Vec::new();
+    for node in replanned.nodes {
+        if let Some(existing) = index
+            .get(&node.path)
+            .and_then(|&idx| plan.nodes.get_mut(idx))
+        {
+            existing.optional_set = node.optional_set;
+        } else if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
+            bundled.push(node);
+        }
+    }
+    if opts.debug {
+        eprintln!(
+            "[npm-reflink] bundled packages missing from the lockfile: added {} from Store \
+             Entries",
+            bundled.len()
+        );
+    }
+    plan.nodes.extend(bundled);
+    plan.nodes.sort_by(|a, b| {
+        node_modules_depth(&a.path)
+            .cmp(&node_modules_depth(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    *lockfile_raw = synthesized;
+    Ok(None)
+}
+
 /// Metadata inspected from a bundled package directory inside a bundler's Store Entry.
-struct DiskBundledPkg {
-    name: String,
-    version: String,
-    bins: BTreeMap<String, String>,
-    has_install_script: bool,
-    meta: BTreeMap<&'static str, serde_json::Value>,
+pub(crate) struct DiskBundledPkg {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) bins: BTreeMap<String, String>,
+    pub(crate) has_install_script: bool,
+    pub(crate) meta: BTreeMap<&'static str, serde_json::Value>,
 }
 
 /// Manifest fields copied by Arborist's `Shrinkwrap.metaFromNode` (`shrinkwrap.js#L85-L106`) into
@@ -2418,7 +2539,7 @@ fn verify_bundled_store_entries(
 
 /// Walks `<entry_dir>/node_modules/**` without following symlinks and records every bundled
 /// package inside the bundler's Store Entry.
-fn discover_bundled_packages(
+pub(crate) fn discover_bundled_packages(
     bundler_loc: &str,
     entry_dir: &Path,
 ) -> Result<BTreeMap<String, DiskBundledPkg>, String> {
@@ -4514,6 +4635,7 @@ mod tests {
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,
+            legacy_peer_deps: false,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
@@ -4659,6 +4781,7 @@ mod tests {
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0,
+            legacy_peer_deps: false,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes: vec![
@@ -4965,6 +5088,7 @@ mod tests {
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
             npm_umask: 0,
+            legacy_peer_deps: false,
             color: true,
             loglevel: "notice".to_owned(),
             script_shell: None,
@@ -5197,6 +5321,7 @@ mod tests {
             loglevel: "notice".to_owned(),
             script_shell: None,
             npm_umask: 0o022,
+            legacy_peer_deps: false,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes: vec![
