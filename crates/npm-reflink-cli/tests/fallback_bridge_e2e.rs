@@ -506,8 +506,8 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
 }
 
 /// `install-strategy=linked` always takes npm's path, whose `.store` nodes carry no integrity.
-/// Those without a SHA-512 in the lockfile take the one bridging learned, so their builds are
-/// saved on the first linked install and served on the next.
+/// Those without a SHA-512 in the lockfile take the one bridging learned, so the builds npm runs
+/// are saved on the first linked install and served on the next.
 #[test]
 fn linked_install_keys_builds_of_packages_without_a_sha512() {
     let test = "linked_install_keys_builds_of_packages_without_a_sha512";
@@ -521,17 +521,34 @@ fn linked_install_keys_builds_of_packages_without_a_sha512() {
     let out = env.hooked(&first, &[]);
     assert_ok(&out, "first linked npm ci");
     let err = stderr(&out);
+    // npm 12 allows a registry package's scripts by the name and version in its `resolved` URL.
+    // A linked store node of a lockfile entry without `resolved` has none, so npm 12 skips
+    // `nr-shasum-built`'s script, and the build cache plans only what npm runs.
+    let built = env.script_runs();
+    if npm_major_version().unwrap_or(11) < 12 {
+        assert_eq!(built, env.scripted_names());
+    } else {
+        for name in ["nr-resolved-built", "nr-sha1-built"] {
+            assert!(
+                built.iter().any(|b| b == name),
+                "{name} must build: {built:?}"
+            );
+        }
+    }
+    let n = built.len();
     assert!(
-        err.contains("build cache: hits=0 misses=4 saved=4"),
+        err.contains(&format!("build cache: hits=0 misses={n} saved={n}")),
         "{err}"
     );
-    assert_eq!(env.script_runs(), env.scripted_names());
     fs::remove_file(&env.log).unwrap();
 
     let second = env.project("second", linked);
     let out = env.hooked(&second, &[]);
     assert_ok(&out, "second linked npm ci");
     let err = stderr(&out);
-    assert!(err.contains("build cache: hits=4 misses=0"), "{err}");
+    assert!(
+        err.contains(&format!("build cache: hits={n} misses=0")),
+        "{err}"
+    );
     assert!(env.script_runs().is_empty(), "{:?}", env.script_runs());
 }
