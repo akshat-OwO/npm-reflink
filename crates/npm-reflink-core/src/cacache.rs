@@ -656,7 +656,35 @@ impl CacacheBridge {
     }
 }
 
-fn open_content_blob(path: &Path) -> io::Result<fs::File> {
+/// Streams the regular file at `path` through SHA-512 and SHA-1 at once. Returns `Ok(None)` when
+/// it does not exist or is not a regular file.
+pub fn hash_blob(path: &Path) -> io::Result<Option<([u8; 64], [u8; 20])>> {
+    let mut file = match open_content_blob(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut sha512 = Sha512::new();
+    let mut sha1 = Sha1::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        sha512.update(chunk);
+        sha1.update(chunk);
+    }
+    Ok(Some((sha512.finalize().into(), sha1.finalize().into())))
+}
+
+pub(crate) fn open_content_blob(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2241,6 +2269,37 @@ mod tests {
         );
         assert!(env.store.lookup(&integrity).is_none());
         assert!(staging_leftovers(&env.store).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_blob_streams_both_digests_and_skips_fifos_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob");
+        let bytes: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&blob, &bytes).unwrap();
+        let want512: [u8; 64] = Sha512::digest(&bytes).into();
+        let want1: [u8; 20] = Sha1::digest(&bytes).into();
+        assert_eq!(hash_blob(&blob).unwrap(), Some((want512, want1)));
+        assert_eq!(hash_blob(&dir.path().join("missing")).unwrap(), None);
+
+        let fifo = dir.path().join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(hash_blob(&fifo).map_err(|err| err.to_string()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hash_blob hung on a FIFO");
+        handle.join().unwrap();
+        assert_eq!(result, Ok(None));
     }
 
     #[test]

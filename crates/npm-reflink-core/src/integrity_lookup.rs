@@ -35,8 +35,8 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::{
     cacache::{
-        REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, content_path, read_index_entry,
-        read_request_cache_entries, read_verified_content, sha1_content_path,
+        REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, content_path, hash_blob, open_content_blob,
+        read_index_entry, read_request_cache_entries, read_verified_content, sha1_content_path,
     },
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
 };
@@ -422,33 +422,29 @@ pub fn read_sha1_tarball(
     check(bytes)
 }
 
-/// Reads npm's cached tarball whose SHA-512 is `sha512`, from its content path or, failing that,
-/// the blob npm stores under `sha1`. Returns `None` when neither blob holds those bytes.
+/// Whether npm's cached tarball whose SHA-512 is `sha512` also hashes to `sha1`. Streams the blob
+/// at its content path or, failing that, the one npm stores under `sha1`; `false` when neither
+/// holds those bytes.
 ///
-/// The returned SHA-1 is `sha1` only when the same bytes hash to it. npm can report a lockfile's
-/// SHA-1 next to a SHA-512 it verified on its own, so a reported pair is not proof of a mapping.
-pub fn read_sha512_tarball(
+/// npm can report a lockfile's SHA-1 next to a SHA-512 it verified on its own, so a reported pair
+/// is not proof of a mapping.
+pub fn cached_tarball_matches_sha1(
     cacache_dir: &Path,
-    sha512: Integrity,
+    sha512: &Integrity,
     sha1: Sha1Digest,
-) -> Option<(FoundIntegrity, Vec<u8>)> {
-    let bytes = match read_verified_content(cacache_dir, &sha512).ok().flatten() {
-        Some(bytes) => bytes,
-        None => {
-            let bytes = read_regular_file(&sha1_content_path(cacache_dir, &sha1.0)).ok()?;
-            let digest: [u8; 64] = Sha512::digest(&bytes).into();
-            if Integrity::from_sha512_bytes(digest) != sha512 {
-                return None;
-            }
-            bytes
+) -> bool {
+    let paths = [
+        content_path(cacache_dir, sha512),
+        sha1_content_path(cacache_dir, &sha1.0),
+    ];
+    for path in paths {
+        if let Ok(Some((actual512, actual1))) = hash_blob(&path)
+            && Integrity::from_sha512_bytes(actual512) == *sha512
+        {
+            return actual1 == sha1.0;
         }
-    };
-    let actual: [u8; 20] = Sha1::digest(&bytes).into();
-    let found = FoundIntegrity {
-        sha512,
-        sha1: (actual == sha1.0).then_some(sha1),
-    };
-    Some((found, bytes))
+    }
+    false
 }
 
 /// Why npm's cached tarball for a `resolved` URL could not supply an integrity.
@@ -635,7 +631,8 @@ pub fn read_tarball_integrity(
 }
 
 fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
+    // Non-blocking, so a FIFO is rejected below rather than waited on.
+    let mut file = open_content_blob(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
