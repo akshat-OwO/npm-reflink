@@ -870,6 +870,17 @@ claim_work_dir() {
   touch "${dir}/${WORK_DIR_MARKER}"
 }
 
+# Sets PHYSICAL_DIR to the physical path of the existing directory "$1".
+# `cd -P` resolves symlinks before `..`, as the kernel does; a logical `cd`
+# would collapse `link/..` first and could pick a different directory. Command
+# substitution strips trailing newlines, so append a sentinel and remove it
+# plus `pwd`'s own newline to keep names ending in newlines intact.
+physical_dir() {
+  PHYSICAL_DIR="$(cd -P -- "$1" && pwd -P && printf x)"
+  PHYSICAL_DIR="${PHYSICAL_DIR%x}"
+  PHYSICAL_DIR="${PHYSICAL_DIR%?}"
+}
+
 # Keeps the user's npm, pnpm and bun configuration out of every run: npm and
 # pnpm read an empty user and global npmrc, pnpm reads its global rc from an
 # empty XDG_CONFIG_HOME, and bun runs with an empty HOME (tool_install_cmd),
@@ -1102,6 +1113,13 @@ run_benchmark_suite() {
   require_cmd node
 
   claim_work_dir "$work_dir"
+  # Every path under the scratch directory must be physical, including on the
+  # first run, which creates it. `npm install --package-lock-only` leaves the
+  # `inBundle` entries out of the lockfile when its cache path goes through a
+  # symlink, such as macOS's /tmp -> /private/tmp, and later runs reuse that
+  # lockfile.
+  physical_dir "$work_dir"
+  work_dir="$PHYSICAL_DIR"
   isolate_tool_config "$work_dir"
   if [ "$registry_mode" = "mirror" ]; then
     MIRROR_DIR="${work_dir}/registry"
@@ -1560,15 +1578,10 @@ main() {
     *) work_dir="${PWD}/${work_dir}" ;;
   esac
   # Work on the real directory: with a symlinked --work-dir, the marker check
-  # would follow the link while `rm -rf` removed only the link itself. `cd -P`
-  # resolves symlinks before `..`, as the kernel does; a logical `cd` would
-  # collapse `link/..` first and could pick a different directory.
-  # Command substitution strips trailing newlines, so append a sentinel and
-  # remove it plus `pwd`'s own newline to keep names ending in newlines intact.
+  # would follow the link while `rm -rf` removed only the link itself.
   if [ -d "$work_dir" ]; then
-    work_dir="$(cd -P -- "$work_dir" && pwd -P && printf x)"
-    work_dir="${work_dir%x}"
-    work_dir="${work_dir%?}"
+    physical_dir "$work_dir"
+    work_dir="$PHYSICAL_DIR"
   fi
 
   if [ "$clean_mode" = "1" ]; then

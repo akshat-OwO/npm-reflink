@@ -558,6 +558,156 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
     }
 }
 
+/// A lockfile can declare a bundler's `bundleDependencies` without listing the packages inside
+/// its tarball (`npm install --package-lock-only` writes one when its cache path goes through a
+/// symlink). `npm ci` takes them from the bundler's Store Entry, as npm takes them from the
+/// tarball, and matches vanilla npm. `npm install` still falls back, so npm adds them to
+/// `package-lock.json`, and the next `npm install` is a no-op.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let registry = start_bundled_registry();
+    let work = TempDir::new().unwrap();
+    let scratch = work.path().join("scratch");
+    let home = work.path().join("home");
+    let store = work.path().join("store");
+    let vanilla_cache = work.path().join("vanilla-cache");
+    let hooked_cache = work.path().join("hooked-cache");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let hook = write_isolated_hook(&home);
+
+    let pkg = json!({
+        "name": "omitted-bundle-demo",
+        "version": "1.0.0",
+        "dependencies": {
+            "bundler-pkg": "1.0.0",
+            "shared-dep": "2.0.0",
+        },
+    });
+    let seed = make_project(&work.path().join("seed"), &registry, &pkg);
+    let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("seed vanilla npm install", &seed_out);
+
+    // Drop every `inBundle` entry; the bundler keeps `bundleDependencies`, and its non-bundled
+    // nested `shared-dep@1.0.0` stays.
+    let mut lock: Value =
+        serde_json::from_str(&fs::read_to_string(seed.join("package-lock.json")).unwrap()).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    let before = packages.len();
+    packages.retain(|_, entry| entry.get("inBundle") != Some(&json!(true)));
+    assert_eq!(
+        before - packages.len(),
+        3,
+        "expected 3 bundled entries in the seed lockfile"
+    );
+    assert!(packages["node_modules/bundler-pkg"]["bundleDependencies"].is_array());
+    assert!(packages.contains_key("node_modules/bundler-pkg/node_modules/shared-dep"));
+    let omitted_lock = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    let project = |name: &str| -> PathBuf {
+        let dir = make_project(&work.path().join(name), &registry, &pkg);
+        fs::write(dir.join("package-lock.json"), &omitted_lock).unwrap();
+        dir
+    };
+    let added = |out: &Output| -> String {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added "))
+            .and_then(|l| l.split(" in ").next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    for (label, args) in [
+        ("ci", vec!["ci"]),
+        ("no-rebuild-bundle", vec!["--no-rebuild-bundle", "ci"]),
+    ] {
+        let vanilla = project(&format!("v-{label}"));
+        let hooked = project(&format!("h-{label}"));
+        let v_log = work.path().join(format!("v-{label}.log"));
+        let h_log = work.path().join(format!("h-{label}.log"));
+        let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+            .args(&args)
+            .env("BUNDLE_LOG", &v_log)
+            .output()
+            .unwrap();
+        assert_success(&format!("vanilla {label}"), &v_out);
+        let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+            .args(&args)
+            .env("BUNDLE_LOG", &h_log)
+            .output()
+            .unwrap();
+        assert_success(&format!("hooked {label}"), &h_out);
+        let h_err = stderr(&h_out);
+        assert!(
+            h_err.contains("fast-path status=done")
+                && h_err.contains("bundled packages missing from the lockfile: added 3"),
+            "expected a Fast-Path Install with the omitted bundled packages ({label}):\n{h_err}"
+        );
+        // npm leaves `package-lock.json` alone and records the bundle in the Hidden Lockfile.
+        assert_eq!(
+            fs::read_to_string(hooked.join("package-lock.json")).unwrap(),
+            omitted_lock
+        );
+        assert!(
+            fs::read_to_string(hooked.join("node_modules/.package-lock.json"))
+                .unwrap()
+                .contains("\"inBundle\": true")
+        );
+        assert_project_matches(&vanilla, &hooked);
+        assert_eq!(read_sorted_log(&h_log), read_sorted_log(&v_log), "{label}");
+        assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out), "{label}");
+        assert_eq!(added(&h_out), added(&v_out), "{label}");
+    }
+
+    // `npm install` over that tree falls back: npm writes the bundled entries into
+    // `package-lock.json`, as vanilla npm does, and the next `npm install` is a no-op.
+    let vanilla = work.path().join("v-ci");
+    let hooked = work.path().join("h-ci");
+    let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+        .arg("install")
+        .env("BUNDLE_LOG", work.path().join("v-install.log"))
+        .output()
+        .unwrap();
+    assert_success("vanilla install", &v_install);
+    let h_install = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+        .arg("install")
+        .env("BUNDLE_LOG", work.path().join("h-install.log"))
+        .output()
+        .unwrap();
+    assert_success("hooked install", &h_install);
+    let h_err = stderr(&h_install);
+    assert!(
+        h_err.contains("fast-path status=fallback"),
+        "`npm install` must leave the lockfile to npm:\n{h_err}"
+    );
+    assert!(
+        fs::read_to_string(hooked.join("package-lock.json"))
+            .unwrap()
+            .contains("\"inBundle\": true"),
+        "npm should add the bundled entries to package-lock.json"
+    );
+    assert_project_matches(&vanilla, &hooked);
+    let noop = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+        .arg("install")
+        .env("BUNDLE_LOG", work.path().join("h-noop.log"))
+        .output()
+        .unwrap();
+    assert_success("hooked install noop", &noop);
+    assert!(
+        stderr(&noop).contains("fast-path status=noop"),
+        "{}",
+        stderr(&noop)
+    );
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 fn git_available() -> bool {

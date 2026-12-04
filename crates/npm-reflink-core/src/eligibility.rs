@@ -1100,6 +1100,9 @@ pub struct Plan {
     /// execute bit: such a value makes the install ineligible.
     #[serde(default)]
     pub npm_umask: u32,
+    /// Effective `legacy-peer-deps` setting: Arborist then loads no `peerDependencies` edges.
+    #[serde(default)]
+    pub legacy_peer_deps: bool,
     /// Effective omitted dependency classes after merging `omit`, `include`, `production`, etc.
     pub omit: BTreeSet<OmitType>,
     /// Target runtime platform used for evaluation.
@@ -2082,6 +2085,42 @@ fn evaluate_dir_in<S: ReasonSink>(
     }
 }
 
+/// Plans `command` again against `lockfile_raw`, an in-memory lockfile, reusing the npm config and
+/// manifests an earlier [`evaluate_dir_with_integrity_dirs`] loaded for the same project. The
+/// Fast-Path uses it once it has added the bundled packages a lockfile omits (see
+/// [`crate::bundle_synthesis`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the loaded project inputs plus the integrity lookup context"
+)]
+pub(crate) fn evaluate_lockfile_raw(
+    cwd: &Path,
+    command: &str,
+    argv: &[&str],
+    config: &NpmConfig,
+    manifests: &ProjectManifests<'_>,
+    lockfile_raw: &str,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    dirs: &IntegrityDirs,
+) -> Result<Plan, IneligibleReason> {
+    let lockfile =
+        Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
+            detail: err.to_string(),
+        })?;
+    let mut lookup = dirs.lookup(cwd, env, home, config);
+    evaluate_inner(
+        command,
+        argv,
+        config,
+        &config.platform,
+        &lockfile,
+        manifests,
+        &mut FirstReason,
+        &mut lookup,
+    )
+}
+
 /// Splits raw npm CLI arguments (e.g. `["--offline", "ci", "--no-audit"]`) into
 /// `(command, remaining_argv)`.
 ///
@@ -3011,6 +3050,7 @@ fn evaluate_inner<S: ReasonSink>(
         loglevel: effective.loglevel,
         script_shell: effective.script_shell,
         npm_umask: effective.npm_umask.bits(),
+        legacy_peer_deps: effective.legacy_peer_deps,
         omit: effective.omit,
         platform: platform.clone(),
         nodes,
@@ -5623,7 +5663,7 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
 
 /// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry without
 /// dereferencing link entries, matching `calc-dep-flags.js` (`edge.to` points at the `Link`).
-fn resolve_raw_dep_location<'a>(
+pub(crate) fn resolve_raw_dep_location<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     from_loc: &str,
     dep_name: &str,
@@ -5675,7 +5715,7 @@ pub(crate) fn resolve_dep_location<'a>(
     }
 }
 
-fn parent_resolve_dir(loc: &str) -> &str {
+pub(crate) fn parent_resolve_dir(loc: &str) -> &str {
     match loc.rsplit_once("/node_modules/") {
         Some((parent, _)) => parent,
         None => "",
