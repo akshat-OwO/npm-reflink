@@ -3216,8 +3216,12 @@ fn parse_cli_flags_in<S: ReasonSink>(
         // The split gives `--loglevel`, `--omit` and `--include` the next argument before the
         // command even when it is `--`, and keeps a flag given `=--` whole. `nopt` reads either
         // `--` as the end of npm's options, so every argument after the command is positional.
+        // Only an option is split at `=`: `nopt` takes a separate value such as `foo=--` whole.
         let ends_options = |a: &&str| {
-            let value = a.split_once('=').map_or(*a, |(_, v)| v);
+            let value = match a.split_once('=') {
+                Some((_, v)) if a.starts_with('-') => v,
+                _ => *a,
+            };
             value.len() >= 2 && value.bytes().all(|b| b == b'-')
         };
         if head.iter().any(ends_options) {
@@ -8012,6 +8016,12 @@ mod tests {
                     positional(&["--cache", "/y", "--strict-allow-scripts"]),
                 ],
                 &["--loglevel=--"],
+            ),
+            // `nopt` takes `foo=--` whole as the value of `--loglevel`, so options go on.
+            (
+                &["--loglevel", "foo=--", "ci", "--cache", "/y", "--offline"],
+                vec![invalid("--loglevel", "foo=--"), unsupported("--cache")],
+                &["--loglevel", "foo=--", "--offline"],
             ),
             (
                 &["--no-audit=---", "ci", "--cache", "/y"],
