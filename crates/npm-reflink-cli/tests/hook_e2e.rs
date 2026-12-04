@@ -4493,6 +4493,9 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
             true,
         );
         c.args(["--no-audit", "--no-fund"]);
+        // Ctrl-C must land in reify's downloads. Resolution Prefetch would request the tarballs
+        // while Arborist still resolves, so the first request would press it too early.
+        c.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
         c
     };
     let nm = dir.join("node_modules");

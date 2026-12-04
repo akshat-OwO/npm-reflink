@@ -3496,6 +3496,14 @@ function startResolutionPrefetch(ctx, arb, options) {
     ctx.inflight.set(job.integrity, done);
   }
 
+  // Settles once the lockfile's tarballs are queued (or there is no lockfile). With a complete
+  // lockfile, Arborist can finish `buildIdealTree` before these local reads do, as npm 10 does;
+  // `run` waits for them, so `settle` still starts every locked tarball npm's tree needs.
+  let lockSeeded;
+  const lockSeeding = new Promise((resolve) => {
+    lockSeeded = resolve;
+  });
+
   // Seeds: the root's and workspaces' edges the lockfile doesn't already satisfy, and the specs
   // npm was asked to add. A global install has only those.
   (async () => {
@@ -3513,6 +3521,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       const lock = await readLockedPackages(fs, path, root);
       locked = lock ? lock.packages : null;
       await queueLockedTarballs(lock);
+      lockSeeded();
       let workspaces = new Map();
       if (pkg.workspaces) {
         try {
@@ -3556,7 +3565,9 @@ function startResolutionPrefetch(ctx, arb, options) {
         resolveEdge(parsed.name, parsed.rawSpec || '*', DEP_ALL, '').catch(() => {});
       }
     }
-  })().catch((err) => debugLog(`resolution prefetch: seeding failed (${err && err.message})`));
+  })()
+    .catch((err) => debugLog(`resolution prefetch: seeding failed (${err && err.message})`))
+    .finally(() => lockSeeded());
 
   // Once `buildIdealTree` returns `tree` (or `null` when it threw): no new request starts, a
   // download npm's tree doesn't need is cancelled, and Arborist's packument cache is its own again.
@@ -3626,6 +3637,7 @@ function startResolutionPrefetch(ctx, arb, options) {
         if (target.packumentCache === shared) {
           target.packumentCache = inner;
         }
+        await lockSeeding;
         settle(tree);
       }
     },

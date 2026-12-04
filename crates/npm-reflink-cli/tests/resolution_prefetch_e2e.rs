@@ -292,6 +292,22 @@ fn extract_counts(err: &str) -> (usize, usize, usize) {
     (number("hits="), number(" ("), number("misses="))
 }
 
+/// `plat-helper` is needed only by `plat-only`, which this platform excludes. npm 11 and later
+/// leave both out (Arborist's inert optional set), and so does the prefetch. npm 10 still extracts
+/// `plat-helper` before it rolls back the failed optional, so there npm downloads it itself: one
+/// Extract Hook miss, and no request from the prefetch. Returns the misses it accounts for.
+fn assert_plat_helper(requests: &[String], err: &str) -> usize {
+    let helper = tarball_path("plat-helper", "1.0.0");
+    let fetched = requests.iter().filter(|path| **path == helper).count();
+    if npm_major_version().is_some_and(|major| major <= 10) {
+        assert!(fetched <= 1, "{requests:?}\n{err}");
+        fetched
+    } else {
+        assert_eq!(fetched, 0, "{requests:?}\n{err}");
+        0
+    }
+}
+
 #[test]
 fn unlocked_install_prefetches_each_request_once_and_matches_vanilla() {
     if !assert_npm_available() {
@@ -333,10 +349,10 @@ fn unlocked_install_prefetches_each_request_once_and_matches_vanilla() {
     assert_eq!(actual, expected, "{err}");
     assert!(!requests.contains(&tarball_path("pinned", "1.2.0")));
     assert!(!requests.contains(&tarball_path("plat-only", "1.0.0")));
-    assert!(!requests.contains(&tarball_path("plat-helper", "1.0.0")));
+    let helper_misses = assert_plat_helper(&requests, &err);
 
     let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, 0, "{err}");
+    assert_eq!(misses, helper_misses, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
     assert!(
         err.contains("(1 streamed)"),
@@ -522,9 +538,9 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
         assert_eq!(n, 1, "{path} requested {n} times\n{err}");
     }
     assert!(!requests.contains(&tarball_path("plat-only", "1.0.0")));
-    assert!(!requests.contains(&tarball_path("plat-helper", "1.0.0")));
+    let helper_misses = assert_plat_helper(&requests, &err);
     let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, 0, "{err}");
+    assert_eq!(misses, helper_misses, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
     assert!(
         err.contains("(1 streamed)"),
