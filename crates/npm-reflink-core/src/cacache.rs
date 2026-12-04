@@ -458,10 +458,11 @@ impl CacacheBridge {
         self.ensure_with_alias(integrity, None)
     }
 
-    /// [`Self::ensure`], also trying `alias` when the SHA-512 blob is missing. npm stores the
-    /// tarball of a lockfile entry whose only integrity is `sha1-` under its SHA-1 digest
-    /// ([`sha1_content_path`]). The alias blob is verified against `integrity` like any other, and
-    /// one that is missing or holds other content counts as [`BridgeOutcome::Missing`].
+    /// [`Self::ensure`], also trying `alias` when the SHA-512 blob is missing or fails its digest.
+    /// npm stores the tarball of a lockfile entry whose only integrity is `sha1-` under its SHA-1
+    /// digest ([`sha1_content_path`]). The alias blob is verified against `integrity` like any
+    /// other. One that is missing or holds other content counts as [`BridgeOutcome::Missing`], or
+    /// as the SHA-512 blob's digest error when that blob was damaged.
     pub fn ensure_with_alias(
         &self,
         integrity: &Integrity,
@@ -471,18 +472,22 @@ impl CacacheBridge {
             return Ok(BridgeOutcome::Hit(entry));
         }
 
-        match self.bridge_blob(integrity, &self.content_path(integrity))? {
-            Some(entry) => Ok(BridgeOutcome::Bridged(entry)),
-            None => match alias {
-                Some(alias) => match self.bridge_blob(integrity, alias) {
-                    Ok(Some(entry)) => Ok(BridgeOutcome::Bridged(entry)),
-                    Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => {
-                        Ok(BridgeOutcome::Missing)
-                    }
-                    Err(err) => Err(err),
-                },
+        let damaged = match self.bridge_blob(integrity, &self.content_path(integrity)) {
+            Ok(Some(entry)) => return Ok(BridgeOutcome::Bridged(entry)),
+            Ok(None) => None,
+            Err(err @ CacacheError::IntegrityMismatch { .. }) if alias.is_some() => Some(err),
+            Err(err) => return Err(err),
+        };
+        let Some(alias) = alias else {
+            return Ok(BridgeOutcome::Missing);
+        };
+        match self.bridge_blob(integrity, alias) {
+            Ok(Some(entry)) => Ok(BridgeOutcome::Bridged(entry)),
+            Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => match damaged {
+                Some(err) => Err(err),
                 None => Ok(BridgeOutcome::Missing),
             },
+            Err(err) => Err(err),
         }
     }
 
@@ -596,6 +601,21 @@ impl CacacheBridge {
         Ok(report)
     }
 
+    /// Adds the tarball `bytes` to the Package Store as `integrity`, unless that Store Entry is
+    /// already there. The caller has computed `integrity` from `bytes`, so they are not hashed
+    /// again.
+    pub(crate) fn ensure_hashed_bytes(
+        &self,
+        integrity: &Integrity,
+        bytes: &[u8],
+    ) -> Result<BridgeOutcome, CacacheError> {
+        if let Some(entry) = self.store.lookup(integrity) {
+            return Ok(BridgeOutcome::Hit(entry));
+        }
+        self.ingest_verified_bytes(*integrity, bytes)
+            .map(BridgeOutcome::Bridged)
+    }
+
     fn ingest_verified_bytes(
         &self,
         integrity: Integrity,
@@ -641,7 +661,35 @@ impl CacacheBridge {
     }
 }
 
-fn open_content_blob(path: &Path) -> io::Result<fs::File> {
+/// Streams the regular file at `path` through SHA-512 and SHA-1 at once. Returns `Ok(None)` when
+/// it does not exist or is not a regular file.
+pub fn hash_blob(path: &Path) -> io::Result<Option<([u8; 64], [u8; 20])>> {
+    let mut file = match open_content_blob(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut sha512 = Sha512::new();
+    let mut sha1 = Sha1::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        sha512.update(chunk);
+        sha1.update(chunk);
+    }
+    Ok(Some((sha512.finalize().into(), sha1.finalize().into())))
+}
+
+pub(crate) fn open_content_blob(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1602,6 +1650,32 @@ mod tests {
             BridgeOutcome::Missing
         );
         assert!(fx.store.lookup(&other).is_none());
+
+        // A damaged SHA-512 blob doesn't hide a valid alias. Without one, its error stands.
+        let fx = TestEnv::new();
+        let primary = fx.bridge.content_path(&integrity);
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, b"damaged").unwrap();
+        let missing_alias = fx.bridge.cacache_dir().join("no-such-alias");
+        assert!(matches!(
+            fx.bridge
+                .ensure_with_alias(&integrity, Some(&missing_alias)),
+            Err(CacacheError::IntegrityMismatch { .. })
+        ));
+        assert!(matches!(
+            fx.bridge.ensure(&integrity),
+            Err(CacacheError::IntegrityMismatch { .. })
+        ));
+        let alias = sha1_content_path(fx.bridge.cacache_dir(), &sha1);
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&alias, &bytes).unwrap();
+        assert!(matches!(
+            fx.bridge
+                .ensure_with_alias(&integrity, Some(&alias))
+                .unwrap(),
+            BridgeOutcome::Bridged(_)
+        ));
+        assert!(fx.store.lookup(&integrity).is_some());
     }
 
     #[test]
@@ -2226,6 +2300,37 @@ mod tests {
         );
         assert!(env.store.lookup(&integrity).is_none());
         assert!(staging_leftovers(&env.store).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_blob_streams_both_digests_and_skips_fifos_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob");
+        let bytes: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&blob, &bytes).unwrap();
+        let want512: [u8; 64] = Sha512::digest(&bytes).into();
+        let want1: [u8; 20] = Sha1::digest(&bytes).into();
+        assert_eq!(hash_blob(&blob).unwrap(), Some((want512, want1)));
+        assert_eq!(hash_blob(&dir.path().join("missing")).unwrap(), None);
+
+        let fifo = dir.path().join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(hash_blob(&fifo).map_err(|err| err.to_string()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hash_blob hung on a FIFO");
+        handle.join().unwrap();
+        assert_eq!(result, Ok(None));
     }
 
     #[test]
