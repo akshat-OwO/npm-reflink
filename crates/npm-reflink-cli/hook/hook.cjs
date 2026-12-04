@@ -1853,12 +1853,31 @@ function buildCacheConfig(config, env = process.env) {
         rawEnv[envKey] = String(envVal);
       }
     }
+    const nodeGyp = scriptNodeGyp(config);
+    if (nodeGyp !== null) {
+      rawEnv.npm_config_node_gyp = nodeGyp;
+    }
     out.rawEnv = rawEnv;
     return out;
   } catch (err) {
     debugLog(`build cache off: npm config unreadable: ${err && err.message}`);
     return null;
   }
+}
+
+// The `npm_config_node_gyp` an npm without a `node-gyp` setting (npm 10) gives every dependency
+// script, or `null` when npm defines the setting. npm 11 exports the setting itself, so `rawEnv`
+// already holds what scripts see. npm 10 exports nothing: `@npmcli/run-script` sets the variable on
+// each script to its own `require.resolve('node-gyp/bin/node-gyp.js')`, whatever npm's environment
+// holds. An `npm ci` that a lifecycle script runs inherits that variable, one run from a shell
+// lacks it, and both run their scripts with the same path.
+function scriptNodeGyp(config) {
+  if (!config.defaults || Object.prototype.hasOwnProperty.call(config.defaults, 'node-gyp')) {
+    return null;
+  }
+  const path = require('node:path');
+  const runScript = require.resolve('@npmcli/run-script', { paths: [config.npmPath] });
+  return require.resolve('node-gyp/bin/node-gyp.js', { paths: [path.dirname(runScript)] });
 }
 
 // Build cache for the Fast-Path's dependency install scripts. `candidates` are the dependencies
