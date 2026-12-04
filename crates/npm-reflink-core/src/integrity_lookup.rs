@@ -384,19 +384,30 @@ pub fn map_sha1(
     sha1: Sha1Digest,
     tarball_url: Option<&str>,
 ) -> Option<FoundIntegrity> {
-    let check = |bytes: &[u8]| -> Option<FoundIntegrity> {
-        let actual: [u8; 20] = Sha1::digest(bytes).into();
+    read_sha1_tarball(cacache_dir, sha1, tarball_url).map(|(found, _)| found)
+}
+
+/// [`map_sha1`], also returning the tarball bytes it hashed, so a caller can unpack them without
+/// reading the blob again.
+pub fn read_sha1_tarball(
+    cacache_dir: &Path,
+    sha1: Sha1Digest,
+    tarball_url: Option<&str>,
+) -> Option<(FoundIntegrity, Vec<u8>)> {
+    let check = |bytes: Vec<u8>| -> Option<(FoundIntegrity, Vec<u8>)> {
+        let actual: [u8; 20] = Sha1::digest(&bytes).into();
         if actual != sha1.0 {
             return None;
         }
-        let sha512: [u8; 64] = Sha512::digest(bytes).into();
-        Some(FoundIntegrity {
+        let sha512: [u8; 64] = Sha512::digest(&bytes).into();
+        let found = FoundIntegrity {
             sha512: Integrity::from_sha512_bytes(sha512),
             sha1: Some(sha1),
-        })
+        };
+        Some((found, bytes))
     };
     if let Ok(bytes) = read_regular_file(&sha1_content_path(cacache_dir, &sha1.0))
-        && let Some(found) = check(&bytes)
+        && let Some(found) = check(bytes)
     {
         return Some(found);
     }
@@ -408,7 +419,7 @@ pub fn map_sha1(
     let bytes = read_verified_content(cacache_dir, &integrity)
         .ok()
         .flatten()?;
-    check(&bytes)
+    check(bytes)
 }
 
 /// Why npm's cached tarball for a `resolved` URL could not supply an integrity.

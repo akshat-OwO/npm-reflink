@@ -20,6 +20,15 @@
 //!   `{"id":3,"op":"memo","key":{"packument":"https://…/name","version":"1.0.0"},"integrity":"…"}`
 //!   → `{"id":3,"ok":true}`: records the SHA-512 npm verified for a registry tarball whose
 //!   lockfile entry has no integrity, in the Package Store's integrity memo.
+//! - `{"id":10,"op":"bridge","integrity":"<SRI pacote returned>","key":{…}|null,"url":"https://…"}`
+//!   → `{"id":10,"ok":true,"integrity":"sha512-…","ingested":"cacache","memo":true}`: for a
+//!   tarball npm just extracted whose lockfile entry has no SHA-512. Adds it to the Package Store
+//!   from `_cacache` only (never from the extracted folder), learning its SHA-512 by hashing the
+//!   cached tarball when pacote reported only a `sha1-`. `url` is the tarball URL npm fetched,
+//!   where `_cacache` may index a SHA-1 tarball. Then records the SHA-512 in the integrity memo
+//!   under `key`: a `memo` key, or `{"sha1":"sha1-…"}` for a lockfile entry whose only integrity
+//!   is that SHA-1. `"memo"` is `true`, `null` without a key, or why no record was written.
+//!   Without a SHA-512 or a cached SHA-1 tarball the answer is `{"ok":true,"ingested":"not-cached"}`.
 //!
 //! - `{"id":7,"op":"git-lookup","key":{…}}` → `{"id":7,"ok":true,"sources":["clone"]}`: which
 //!   [`GitSource`](npm_reflink_core::git_cache::GitSource)s the Git memo has a record for, given a
@@ -459,28 +468,13 @@ fn handle_request(
             }
         }
         "memo" => match memo_request(request) {
-            Ok((key, found)) => {
-                let memo = IntegrityMemo::new(service.bridge().store().root());
-                let key = match &key {
-                    MemoRequestKey::Tarball(url) => {
-                        if let Err(why) =
-                            tarball_memo_allowed(service.bridge().cacache_dir(), url, &found)
-                        {
-                            return error_response(id.clone(), &why);
-                        }
-                        MemoKey::Tarball(url)
-                    }
-                    MemoRequestKey::Packument { url, version } => {
-                        MemoKey::Packument { url, version }
-                    }
-                };
-                match memo.put(&key, found) {
-                    Ok(()) => json!({ "id": id, "ok": true }),
-                    Err(err) => error_response(id.clone(), &err.to_string()),
-                }
-            }
+            Ok((key, found)) => match write_memo(service, &key, found) {
+                Ok(()) => json!({ "id": id, "ok": true }),
+                Err(msg) => error_response(id.clone(), &msg),
+            },
             Err(msg) => error_response(id.clone(), &msg),
         },
+        "bridge" => bridge_response(service, request, id),
         other => error_response(id.clone(), &format!("unknown op `{other}`")),
     }
 }
@@ -573,38 +567,133 @@ fn tarball_memo_allowed(
 enum MemoRequestKey<'a> {
     Tarball(&'a str),
     Packument { url: &'a str, version: &'a str },
+    Sha1(Sha1Digest),
+}
+
+/// Records `found` in the integrity memo under `key`. A tarball record is written only when
+/// [`tarball_memo_allowed`] lets it, and a SHA-1 record only for the tarball with that SHA-1.
+fn write_memo(
+    service: &ExtractService<Materializer>,
+    key: &MemoRequestKey<'_>,
+    found: FoundIntegrity,
+) -> Result<(), String> {
+    let key = match key {
+        MemoRequestKey::Tarball(url) => {
+            tarball_memo_allowed(service.bridge().cacache_dir(), url, &found)?;
+            MemoKey::Tarball(url)
+        }
+        MemoRequestKey::Packument { url, version } => MemoKey::Packument { url, version },
+        MemoRequestKey::Sha1(sha1) => {
+            if found.sha1 != Some(*sha1) {
+                return Err("the tarball's SHA-1 is not the key's".to_owned());
+            }
+            MemoKey::Sha1(*sha1)
+        }
+    };
+    IntegrityMemo::new(service.bridge().store().root())
+        .put(&key, found)
+        .map_err(|err| err.to_string())
+}
+
+/// Parses a memo `key`: `{tarball}` or `{packument, version}` with an HTTP(S) URL, or, when
+/// `sha1` is allowed, `{sha1}` with a `sha1-` SRI string.
+fn parse_memo_key(key: &Value, sha1: bool) -> Result<MemoRequestKey<'_>, String> {
+    let http = |raw: &str| raw.starts_with("https://") || raw.starts_with("http://");
+    match (
+        key.get("tarball").and_then(Value::as_str),
+        key.get("packument").and_then(Value::as_str),
+        key.get("version").and_then(Value::as_str),
+        key.get("sha1").and_then(Value::as_str),
+    ) {
+        (Some(url), None, None, None) if http(url) => Ok(MemoRequestKey::Tarball(url)),
+        (None, Some(url), Some(version), None) if http(url) && !version.is_empty() => {
+            Ok(MemoRequestKey::Packument { url, version })
+        }
+        (None, None, None, Some(raw)) if sha1 => Sha1Digest::parse_sri_only(raw)
+            .map(MemoRequestKey::Sha1)
+            .ok_or_else(|| "`key.sha1` must be a `sha1-` SRI string".to_owned()),
+        _ => Err(if sha1 {
+            "`key` must be {tarball} or {packument, version} with an HTTP(S) URL, or {sha1}".into()
+        } else {
+            "`key` must be {tarball} or {packument, version} with an HTTP(S) URL".into()
+        }),
+    }
+}
+
+/// The `sha1-` digest in an SRI string that may also name other algorithms.
+fn sri_sha1(raw: &str) -> Option<Sha1Digest> {
+    raw.split_whitespace()
+        .filter(|t| t.starts_with("sha1-"))
+        .find_map(Sha1Digest::parse_sri_only)
 }
 
 /// Parses a `memo` request: an HTTP(S) key URL and an integrity with a SHA-512 (and optionally
 /// the `sha1-` npm also computed).
 fn memo_request(request: &Value) -> Result<(MemoRequestKey<'_>, FoundIntegrity), String> {
-    let key = request.get("key").ok_or("missing `key`")?;
-    let http = |raw: &str| raw.starts_with("https://") || raw.starts_with("http://");
-    let key = match (
-        key.get("tarball").and_then(Value::as_str),
-        key.get("packument").and_then(Value::as_str),
-        key.get("version").and_then(Value::as_str),
-    ) {
-        (Some(url), None, None) if http(url) => MemoRequestKey::Tarball(url),
-        (None, Some(url), Some(version)) if http(url) && !version.is_empty() => {
-            MemoRequestKey::Packument { url, version }
-        }
-        _ => {
-            return Err(
-                "`key` must be {tarball} or {packument, version} with an HTTP(S) URL".into(),
-            );
-        }
-    };
+    let key = parse_memo_key(request.get("key").ok_or("missing `key`")?, false)?;
     let raw = request
         .get("integrity")
         .and_then(Value::as_str)
         .ok_or("missing `integrity`")?;
     let sha512 = Integrity::parse(raw).map_err(|e| e.to_string())?;
-    let sha1 = raw
-        .split_whitespace()
-        .filter(|t| t.starts_with("sha1-"))
-        .find_map(Sha1Digest::parse_sri_only);
-    Ok((key, FoundIntegrity { sha512, sha1 }))
+    Ok((
+        key,
+        FoundIntegrity {
+            sha512,
+            sha1: sri_sha1(raw),
+        },
+    ))
+}
+
+/// Handles a `bridge` request: adds a tarball npm just extracted for a lockfile entry without a
+/// SHA-512 to the Package Store from `_cacache`, then records its SHA-512 in the integrity memo
+/// under `key`. A memo that can't be written leaves the Store Entry in place.
+fn bridge_response(service: &ExtractService<Materializer>, request: &Value, id: &Value) -> Value {
+    let Some(raw) = request.get("integrity").and_then(Value::as_str) else {
+        return error_response(id.clone(), "missing `integrity`");
+    };
+    let sha512 = Integrity::parse(raw).ok();
+    let sha1 = sri_sha1(raw);
+    if sha512.is_none() && sha1.is_none() {
+        return error_response(id.clone(), "`integrity` has neither a sha512 nor a sha1");
+    }
+    let key = match request.get("key") {
+        None | Some(Value::Null) => None,
+        Some(key) => match parse_memo_key(key, true) {
+            Ok(key) => Some(key),
+            Err(msg) => return error_response(id.clone(), &msg),
+        },
+    };
+    let url = match request.get("url") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(url)) if url.starts_with("https://") || url.starts_with("http://") => {
+            Some(url.as_str())
+        }
+        Some(other) => {
+            return error_response(id.clone(), &format!("`url` must be HTTP(S), got {other}"));
+        }
+    };
+    let (found, outcome) = match service.ingest_cached_found(sha512, sha1, url) {
+        Ok(Some(done)) => done,
+        Ok(None) => {
+            return json!({ "id": id, "ok": true, "ingested": IngestOutcome::NotCached.as_str() });
+        }
+        Err(err) => return error_response(id.clone(), &err.to_string()),
+    };
+    let memo = match &key {
+        None => Value::Null,
+        Some(key) => match write_memo(service, key, found) {
+            Ok(()) => Value::Bool(true),
+            Err(why) => Value::String(why),
+        },
+    };
+    json!({
+        "id": id,
+        "ok": true,
+        "integrity": found.sha512.to_sri(),
+        "ingested": outcome.as_str(),
+        "memo": memo,
+    })
 }
 
 fn ingest_response(id: &Value, outcome: &IngestOutcome) -> Value {
@@ -872,6 +961,172 @@ mod tests {
             json!({"id":3,"op":"memo","integrity":sha512}),
         ] {
             let resp = handle_line(&service, &bad.to_string(), false);
+            assert_eq!(resp["ok"], false, "{bad}: {resp}");
+        }
+    }
+
+    /// A one-file package tarball and its SHA-512 and SHA-1 SRI strings.
+    fn small_tgz(body: &[u8]) -> (Vec<u8>, String, String) {
+        use std::io::Write as _;
+
+        use sha1::{Digest as _, Sha1};
+        use sha2::Sha512;
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let manifest = br#"{"name":"a","version":"1.0.0"}"#;
+            for (name, content) in [("package.json", &manifest[..]), ("index.js", body)] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_mtime(1_700_000_000);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("package/{name}"), content)
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        let tgz = gz.finish().unwrap();
+        let sha512 = Integrity::from_sha512_bytes(Sha512::digest(&tgz).into()).to_sri();
+        let sha1 = Sha1Digest(Sha1::digest(&tgz).into()).to_sri();
+        (tgz, sha512, sha1)
+    }
+
+    fn write_blob(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn bridge_requests_ingest_from_cacache_and_record_the_memo() {
+        use npm_reflink_core::cacache::{content_path, sha1_content_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let cacache = dir.path().join("_cacache");
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(store_dir.clone()),
+            cacache_dir: Some(cacache.clone()),
+            threads: None,
+        })
+        .unwrap();
+        let memo = IntegrityMemo::new(&store_dir);
+        let store = service.bridge().store();
+        let request = |value: Value| handle_line(&service, &value.to_string(), false);
+
+        // 1. pacote reported only a SHA-1 (a `sha1-` lockfile entry with `resolved`), and npm
+        //    keeps the tarball under that SHA-1: the worker hashes it once, stores it, and
+        //    records the SHA-512 under the SHA-1.
+        let (tgz, sha512, sha1) = small_tgz(b"one");
+        let parsed_sha1 = Sha1Digest::parse_sri_only(&sha1).unwrap();
+        let resp = request(json!({"id":1,"op":"bridge","integrity":sha1,"key":{"sha1":sha1}}));
+        assert_eq!(
+            resp,
+            json!({"id":1,"ok":true,"ingested":"not-cached"}),
+            "nothing cached yet"
+        );
+        write_blob(&sha1_content_path(&cacache, &parsed_sha1.0), &tgz);
+        let resp = request(json!({"id":2,"op":"bridge","integrity":sha1,"key":{"sha1":sha1}}));
+        assert_eq!(
+            resp,
+            json!({"id":2,"ok":true,"integrity":sha512,"ingested":"cacache","memo":true})
+        );
+        let integrity = Integrity::parse(&sha512).unwrap();
+        assert!(store.lookup(&integrity).is_some());
+        let found = memo.get(&MemoKey::Sha1(parsed_sha1)).unwrap();
+        assert_eq!(found.sha512, integrity);
+        let resp = request(json!({"id":3,"op":"bridge","integrity":sha1,"key":null}));
+        assert_eq!(
+            resp,
+            json!({"id":3,"ok":true,"integrity":sha512,"ingested":"present","memo":null})
+        );
+
+        // 2. A SHA-512 from pacote (a lockfile entry without integrity) is stored from its blob,
+        //    and a packument record keeps the SHA-1 pacote also reported.
+        let (tgz, sha512, sha1) = small_tgz(b"two");
+        let integrity = Integrity::parse(&sha512).unwrap();
+        let both = format!("{sha512} {sha1}");
+        let packument = "https://registry.example/a";
+        let key = json!({"packument":packument,"version":"1.0.0"});
+        let resp = request(json!({"id":4,"op":"bridge","integrity":both,"key":key}));
+        assert_eq!(
+            resp,
+            json!({"id":4,"ok":true,"integrity":sha512,"ingested":"not-cached","memo":true}),
+            "the memo is written even when `_cacache` has no blob"
+        );
+        write_blob(&content_path(&cacache, &integrity), &tgz);
+        let resp = request(json!({"id":5,"op":"bridge","integrity":both,"key":key}));
+        assert_eq!(resp["ingested"], "cacache", "{resp}");
+        assert!(store.lookup(&integrity).is_some());
+        let found = memo
+            .get(&MemoKey::Packument {
+                url: packument,
+                version: "1.0.0",
+            })
+            .unwrap();
+        assert_eq!(found.sha1.map(Sha1Digest::to_sri), Some(sha1));
+
+        // 3. A SHA-512 whose blob npm keeps under the SHA-1 is found through that alias.
+        let (tgz, sha512, sha1) = small_tgz(b"three");
+        write_blob(
+            &sha1_content_path(&cacache, &Sha1Digest::parse_sri_only(&sha1).unwrap().0),
+            &tgz,
+        );
+        let both = format!("{sha512} {sha1}");
+        let resp = request(json!({"id":6,"op":"bridge","integrity":both,"key":{"sha1":sha1}}));
+        assert_eq!(
+            resp,
+            json!({"id":6,"ok":true,"integrity":sha512,"ingested":"cacache","memo":true})
+        );
+
+        // 4. A tarball response that varies by request headers gets no URL record, but its
+        //    content-addressed Store Entry is still stored.
+        let (tgz, sha512, _) = small_tgz(b"four");
+        let integrity = Integrity::parse(&sha512).unwrap();
+        let url = "https://registry.example/a/-/a-4.tgz";
+        write_blob(&content_path(&cacache, &integrity), &tgz);
+        append_request_cache_record(&cacache, url, &sha512, "User-Agent");
+        let resp = request(json!({"id":7,"op":"bridge","integrity":sha512,"key":{"tarball":url}}));
+        assert_eq!(resp["ingested"], "cacache", "{resp}");
+        assert!(
+            resp["memo"].as_str().unwrap().contains("request headers"),
+            "{resp}"
+        );
+        assert!(memo.get(&MemoKey::Tarball(url)).is_none());
+        assert!(store.lookup(&integrity).is_some());
+
+        // 5. A SHA-1 key for another tarball is never written.
+        let (_, _, other_sha1) = small_tgz(b"other");
+        let (tgz, sha512, sha1) = small_tgz(b"five");
+        write_blob(
+            &content_path(&cacache, &Integrity::parse(&sha512).unwrap()),
+            &tgz,
+        );
+        let both = format!("{sha512} {sha1}");
+        let resp =
+            request(json!({"id":8,"op":"bridge","integrity":both,"key":{"sha1":other_sha1}}));
+        assert_eq!(resp["ingested"], "cacache", "{resp}");
+        assert!(resp["memo"].is_string(), "{resp}");
+        assert!(
+            memo.get(&MemoKey::Sha1(
+                Sha1Digest::parse_sri_only(&other_sha1).unwrap()
+            ))
+            .is_none()
+        );
+
+        for bad in [
+            json!({"id":9,"op":"bridge"}),
+            json!({"id":9,"op":"bridge","integrity":"sha256-AAAA"}),
+            json!({"id":9,"op":"bridge","integrity":sha512,"key":{"tarball":"git+ssh://x"}}),
+            json!({"id":9,"op":"bridge","integrity":sha512,"key":{"sha1":"sha512-x"}}),
+            json!({"id":9,"op":"bridge","integrity":sha512,"url":"file:///x"}),
+            json!({"id":9,"op":"memo","key":{"sha1":sha1},"integrity":sha512}),
+        ] {
+            let resp = request(bad.clone());
             assert_eq!(resp["ok"], false, "{bad}: {resp}");
         }
     }

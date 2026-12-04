@@ -892,6 +892,47 @@ function pickSha512(integrity) {
   return /^sha512-[A-Za-z0-9+/]{86}==$/.test(digest) ? digest : null;
 }
 
+// The SHA-1 digest of an SRI string whose only algorithm is `sha1` (a lockfile entry from npm 5 or
+// older), as `Sha1Digest::parse_sri_only` reads one. Returns `null` for anything else.
+function sha1OnlyIntegrity(integrity) {
+  if (typeof integrity !== 'string') {
+    return null;
+  }
+  const tokens = integrity
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((token) => token.split('?')[0]);
+  const digests = new Set(tokens);
+  if (tokens.length === 0 || digests.size !== 1) {
+    return null;
+  }
+  const [digest] = digests;
+  return /^sha1-[A-Za-z0-9+/]{27}=$/.test(digest) ? digest : null;
+}
+
+// Whether `node` is a dependency whose install scripts Arborist's `rebuild` may run, so the build
+// cache may plan it (`planExtractHookBuild`).
+function mayRunBuildScripts(node) {
+  if (
+    !node ||
+    node.isLink ||
+    node.isProjectRoot ||
+    node.isRoot ||
+    node.isWorkspace ||
+    node.inBundle ||
+    node.patched ||
+    typeof node.path !== 'string' ||
+    typeof node.location !== 'string'
+  ) {
+    return false;
+  }
+  const scripts = node.package && node.package.scripts;
+  return Boolean(
+    node.hasInstallScript || (scripts && BUILD_SCRIPT_EVENTS.some((event) => scripts[event])),
+  );
+}
+
 // The C library a native build on Linux links against, as npm's `npm-install-checks` detects
 // it; `null` elsewhere. Read once, and only when a Git dependency needs a key.
 function linuxLibc() {
@@ -928,8 +969,8 @@ function keyToolchain(npmVersion, env = process.env) {
   return { ...toolchainInputs, nodeEnv };
 }
 
-// Worker requests npm never waits for, which may finish after npm exits.
-const BACKGROUND_OPS = new Set(['memo', 'git-ingest']);
+// Worker requests npm need not wait for, which may finish after npm exits.
+const BACKGROUND_OPS = new Set(['memo', 'git-ingest', 'bridge']);
 
 // Wraps `@npmcli/git`'s `clone` as pacote's `GitFetcher` calls it, adding the npa spec of every
 // clone to `clonedSpecs`. That tells a hosted Git dependency's clone fallback apart from the
@@ -2006,26 +2047,9 @@ function planExtractHookBuild(arb, nodes, ctx) {
   if (options.ignoreScripts || options.global || options.dryRun || options.packageLockOnly) {
     return null;
   }
-  const installable = (node) =>
-    node &&
-    !node.isLink &&
-    !node.isProjectRoot &&
-    !node.isRoot &&
-    !node.isWorkspace &&
-    !node.inBundle &&
-    !node.patched &&
-    typeof node.path === 'string' &&
-    typeof node.location === 'string';
-  const hasScripts = (node) => {
-    const scripts = node.package && node.package.scripts;
-    return Boolean(
-      node.hasInstallScript ||
-        (scripts && BUILD_SCRIPT_EVENTS.some((event) => scripts[event])),
-    );
-  };
   const first = [];
   for (const node of nodes) {
-    if (installable(node) && hasScripts(node)) {
+    if (mayRunBuildScripts(node)) {
       first.push(node);
     }
   }
@@ -2111,14 +2135,30 @@ function planExtractHookBuild(arb, nodes, ctx) {
   };
   // `install-strategy=linked` store nodes carry no integrity: take it from the ideal tree's.
   const linkedIntegrity = ctx.linkedIntegrity instanceof Map ? ctx.linkedIntegrity : new Map();
+  // A package this reify extracted whose lockfile entry has no SHA-512 has the one pacote
+  // verified, or the worker hashed from the SHA-1 tarball in `_cacache`, keyed by its folder.
+  const extracted = ctx.extractedIntegrity instanceof Map ? ctx.extractedIntegrity : new Map();
+  const extractedIntegrity = (node) => extracted.get(path.resolve(node.path)) || null;
   const packageIntegrity = (node) => {
     if (node.isLink || node.patched || node.isProjectRoot || node.isRoot || node.isWorkspace || isGit(node)) {
       return null;
     }
     if (node.isInStore) {
-      return typeof node.resolved === 'string' ? pickSha512(linkedIntegrity.get(node.resolved)) : null;
+      return (
+        (typeof node.resolved === 'string' && pickSha512(linkedIntegrity.get(node.resolved))) ||
+        extractedIntegrity(node)
+      );
     }
-    return pickSha512(node.integrity);
+    return pickSha512(node.integrity) || extractedIntegrity(node);
+  };
+  // The lockfile's own integrity, as `plan_build_candidates` keys it: the SHA-512 when the entry
+  // has one, otherwise its `sha1-` value or nothing (`DerivedIntegrity.lockfile`), which is also
+  // what npm passes scripts in `npm_package_integrity`.
+  const lockfileIntegrity = (node, integrity) => {
+    if (node.isInStore || pickSha512(node.integrity)) {
+      return integrity;
+    }
+    return typeof node.integrity === 'string' && node.integrity !== '' ? node.integrity : null;
   };
 
   // What this `rebuild` builds (`#buildQueues`): `nodes`, plus the bundled dependencies of each
@@ -2309,7 +2349,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       key: {
         ...ctx.toolchain(),
         integrity,
-        lockfileIntegrity: integrity,
+        lockfileIntegrity: lockfileIntegrity(node, integrity),
         resolved: typeof node.resolved === 'string' ? node.resolved : null,
         optional: Boolean(node.optional),
         dev: Boolean(node.dev),
@@ -2625,13 +2665,27 @@ function installExtractHook(
 
   const { spawn } = require('node:child_process');
   const originalExtract = pacote.extract;
-  const stats = { hit: 0, miss: 0, bypass: 0, memo: 0, gitHit: 0, gitMiss: 0, gitProbe: 0 };
+  const stats = {
+    hit: 0,
+    miss: 0,
+    bypass: 0,
+    memo: 0,
+    bridge: 0,
+    gitHit: 0,
+    gitMiss: 0,
+    gitProbe: 0,
+  };
   const gitCacheEnabled = process.env.NPM_REFLINK_GIT_CACHE !== '0';
   const clonedSpecs = new WeakSet();
   const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
   const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
   const npmConfig = captureNpmConfig(path, npmDir);
   const linkedIntegrity = new Map();
+  // Bridging during a reify (`bridgeExtracted`): the SHA-512 of each package extracted without one
+  // in its lockfile entry, by folder, and the bridge requests still learning a SHA-512 from a
+  // SHA-1 tarball, which the build cache waits for.
+  const extractedIntegrity = new Map();
+  const pendingResolutions = new Set();
   let client = null;
   let projectMutablePromise = null;
   // The build cache session of the Arborist `rebuild` running now (`extractHookBuildSession`).
@@ -2807,6 +2861,8 @@ function installExtractHook(
       } catch (err) {
         debugLog(`isolate-tree before reify failed: ${err && err.message}`);
       }
+      extractedIntegrity.clear();
+      // npm doesn't wait for bridging: the worker finishes what is still queued after npm exits.
       return originalReify.call(this, options);
     };
     wrappedReify.npmReflinkReifyHook = true;
@@ -2993,6 +3049,7 @@ function installExtractHook(
       },
       toolchain: () => keyToolchain(npmVersion),
       linkedIntegrity,
+      extractedIntegrity,
     };
     const wrappedRebuild = async function npmReflinkRebuild(options = {}) {
       let session = null;
@@ -3010,6 +3067,14 @@ function installExtractHook(
           // `[_build]` passes an array; any other iterable is read once, here.
           const nodes = Array.isArray(options.nodes) ? options.nodes : [...options.nodes];
           args = nodes === options.nodes ? options : { ...options, nodes };
+          // A package extracted with only a SHA-1 gets its SHA-512 from the worker. Wait for those
+          // only when some dependency has install scripts the plan may key on them.
+          if (pendingResolutions.size > 0 && nodes.some(mayRunBuildScripts)) {
+            const started = Date.now();
+            const waiting = pendingResolutions.size;
+            await settleAll(pendingResolutions);
+            debugLog(`build cache waited ${Date.now() - started}ms for ${waiting} SHA-1 lookups`);
+          }
           const candidates = planExtractHookBuild(this, nodes, ctx);
           if (candidates) {
             const opts = this.options || {};
@@ -3136,25 +3201,16 @@ function installExtractHook(
     return projectMutablePromise;
   }
 
-  // A registry tarball whose lockfile entry has no integrity gets a memo key: the URL npm fetches
-  // it from, or, without `resolved`, the packument URL and version npm asks the registry for.
-  // After npm extracts it, the SHA-512 pacote verified (or computed) goes into the Package
-  // Store's integrity memo, so the next Fast-Path Install finds it with one keyed lookup. The
-  // worker writes a tarball record only when npm's cache holds a response npm would reuse for any
-  // request for that URL (no `Vary` on a header npm sends). Entries with only a `sha1-` integrity
-  // are left to the Fast-Path, which hashes the cached tarball.
-  function integrityMemoKey(spec, dest, opts) {
-    if (typeof dest !== 'string' || !path.isAbsolute(dest) || !opts || typeof opts !== 'object') {
-      return null;
-    }
+  // The integrity memo key of a registry or remote tarball whose lockfile entry has no SHA-512,
+  // given the fetcher pacote extracts it with. An entry with no integrity is keyed by the URL npm
+  // fetches it from, or, without `resolved`, by the packument URL and version npm asks the registry
+  // for. An entry whose only integrity is `sha1-` is keyed by that SHA-1. The worker writes a
+  // tarball record only when npm's cache holds a response npm would reuse for any request for that
+  // URL (no `Vary` on a header npm sends).
+  function integrityMemoKey(fetcher, opts) {
     if (opts.integrity) {
-      return null;
-    }
-    let fetcher;
-    try {
-      fetcher = getFetcher(spec, opts);
-    } catch {
-      return null;
+      const sha1 = sha1OnlyIntegrity(String(opts.integrity));
+      return sha1 ? { sha1 } : null;
     }
     if (typeof opts.resolved === 'string') {
       // `replace-registry-host` can send the fetch elsewhere than the lockfile's `resolved`:
@@ -3196,22 +3252,83 @@ function installExtractHook(
     }
   }
 
-  // Fire and forget: npm never waits on the memo write, and a lost write only costs the next
-  // install a packument lookup.
-  function rememberIntegrity(key, result, opts) {
-    const integrity = result && result.integrity ? String(result.integrity) : '';
-    if (!pickSha512(integrity)) {
+  // The fetcher for a registry or remote tarball whose lockfile entry has no SHA-512 (none at
+  // all, or only `sha1-`), which the worker can bridge into the Package Store once npm has
+  // extracted it. `null` for anything else, which npm extracts with no Package Store involved.
+  function bridgeableFetcher(spec, dest, opts) {
+    if (
+      typeof dest !== 'string' ||
+      !path.isAbsolute(dest) ||
+      !opts ||
+      typeof opts !== 'object' ||
+      (opts.integrity && !sha1OnlyIntegrity(String(opts.integrity))) ||
+      (client && client.dead)
+    ) {
+      return null;
+    }
+    let fetcher;
+    try {
+      fetcher = getFetcher(spec, opts);
+    } catch {
+      // npm's own call throws the same error.
+      return null;
+    }
+    return fetcher instanceof pacote.RegistryFetcher || fetcher instanceof pacote.RemoteFetcher
+      ? fetcher
+      : null;
+  }
+
+  // After npm extracted a tarball whose lockfile entry has no SHA-512, asks the worker to add it
+  // to the Package Store from `_cacache` and record its SHA-512 in the integrity memo, without
+  // making npm wait: the worker finishes what is still queued after npm exits. Never reads `dest`,
+  // which lifecycle scripts may already be changing. The SHA-512 pacote verified (or, when
+  // pacote reported only a SHA-1, the one the worker hashes from the cached tarball) goes into
+  // `extractedIntegrity`, so the build cache can key the package.
+  function bridgeExtracted(fetcher, dest, result, opts) {
+    const reported = result && result.integrity ? String(result.integrity) : '';
+    const sha512 = pickSha512(reported);
+    if (!sha512 && !/(?:^|\s)sha1-/.test(reported)) {
       return;
+    }
+    const folder = path.resolve(dest);
+    if (sha512) {
+      extractedIntegrity.set(folder, sha512);
     }
     if (ensureClient(opts).dead) {
       return;
     }
-    stats.memo += 1;
-    client.request({ op: 'memo', key, integrity }).then((res) => {
-      if (!res || !res.ok) {
-        debugLog(`integrity memo not written: ${res ? res.error : 'worker unavailable'}`);
-      }
-    });
+    const key = integrityMemoKey(fetcher, opts);
+    if (key) {
+      stats.memo += 1;
+    }
+    stats.bridge += 1;
+    const url = typeof fetcher.resolved === 'string' ? requestCacheUrl(fetcher.resolved) : null;
+    const pending = client
+      .request({ op: 'bridge', integrity: reported, key, url })
+      .then((res) => {
+        if (!res || !res.ok) {
+          debugLog(`bridge failed: ${res ? res.error : 'worker unavailable'} ${dest}`);
+          return;
+        }
+        const learned = pickSha512(res.integrity);
+        if (learned && !sha512) {
+          extractedIntegrity.set(folder, learned);
+        }
+        const memo = res.memo === true ? '' : res.memo ? ` (memo not written: ${res.memo})` : '';
+        debugLog(`bridge ${res.ingested}${memo} ${dest}`);
+      })
+      .catch((err) => debugLog(`bridge failed: ${err && err.message} ${dest}`))
+      .finally(() => pendingResolutions.delete(pending));
+    if (!sha512) {
+      pendingResolutions.add(pending);
+    }
+  }
+
+  // Waits for every request in `pending`, including any started meanwhile.
+  async function settleAll(pending) {
+    while (pending.size > 0) {
+      await Promise.allSettled([...pending]);
+    }
   }
 
   function ensureClient(opts) {
@@ -3361,12 +3478,18 @@ function installExtractHook(
         : null;
     if (!integrity || (client && client.dead)) {
       stats.bypass += 1;
-      const memoKey = !integrity ? integrityMemoKey(spec, dest, opts) : null;
-      if (!memoKey) {
+      const fetcher = !integrity ? bridgeableFetcher(spec, dest, opts) : null;
+      if (!fetcher) {
         return originalExtract.apply(this, arguments);
       }
-      return originalExtract.apply(this, arguments).then((result) => {
-        rememberIntegrity(memoKey, result, opts);
+      // `pacote.extract` is `get(spec, opts).extract(dest)`: extracting with this fetcher leaves
+      // what pacote resolved and verified on it.
+      return fetcher.extract(dest).then((result) => {
+        try {
+          bridgeExtracted(fetcher, dest, result, opts);
+        } catch (err) {
+          debugLog(`bridge skipped: ${err && err.message} ${dest}`);
+        }
         return result;
       });
     }
@@ -3418,7 +3541,7 @@ function installExtractHook(
   pacote.extract = extract;
   process.once('exit', () => {
     debugLog(
-      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
+      `extract hook: hits=${stats.hit} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.bridge ? ` bridged=${stats.bridge}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
     );
   });
   debugLog('extract hook installed');

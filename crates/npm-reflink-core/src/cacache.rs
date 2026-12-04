@@ -596,6 +596,21 @@ impl CacacheBridge {
         Ok(report)
     }
 
+    /// Adds the tarball `bytes` to the Package Store as `integrity`, unless that Store Entry is
+    /// already there. The caller has computed `integrity` from `bytes`, so they are not hashed
+    /// again.
+    pub(crate) fn ensure_hashed_bytes(
+        &self,
+        integrity: &Integrity,
+        bytes: &[u8],
+    ) -> Result<BridgeOutcome, CacacheError> {
+        if let Some(entry) = self.store.lookup(integrity) {
+            return Ok(BridgeOutcome::Hit(entry));
+        }
+        self.ingest_verified_bytes(*integrity, bytes)
+            .map(BridgeOutcome::Bridged)
+    }
+
     fn ingest_verified_bytes(
         &self,
         integrity: Integrity,

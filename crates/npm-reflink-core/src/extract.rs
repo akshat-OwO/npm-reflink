@@ -16,8 +16,9 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    cacache::{BridgeOutcome, CacacheBridge},
+    cacache::{BridgeOutcome, CacacheBridge, CacacheError, sha1_content_path},
     fast_path::PackageMaterializer,
+    integrity_lookup::{FoundIntegrity, Sha1Digest, read_sha1_tarball},
     store::{EntryKind, Integrity, StoreEntry, StoreError},
     umask::Umask,
 };
@@ -328,6 +329,61 @@ impl<M: PackageMaterializer> ExtractService<M> {
                 source: io::Error::other(err.to_string()),
             }),
         }
+    }
+
+    /// Adds a tarball npm extracted for a lockfile entry without a SHA-512 to the Package Store,
+    /// from `_cacache` only, like [`Self::ingest_cached`].
+    ///
+    /// `sha512` and `sha1` are the digests pacote reported for the tarball. With a SHA-512, the
+    /// blob is looked up under it and then under `sha1`, where npm stores a tarball it verified by
+    /// SHA-1 only. With only a SHA-1, the tarball is found as
+    /// [`map_sha1`](crate::integrity_lookup::map_sha1) finds it (given the
+    /// `tarball_url` npm fetched) and hashed once to learn its SHA-512.
+    ///
+    /// Returns the SHA-512 (with the SHA-1 when known) and what was stored, or `None` when only a
+    /// SHA-1 is known and `_cacache` holds no tarball with it.
+    pub fn ingest_cached_found(
+        &self,
+        sha512: Option<Integrity>,
+        sha1: Option<Sha1Digest>,
+        tarball_url: Option<&str>,
+    ) -> Result<Option<(FoundIntegrity, IngestOutcome)>, ExtractError> {
+        let _store_guard = self.bridge.store().read_guard().map_err(Box::new)?;
+        let bridge_err = |path: PathBuf, err: CacacheError| ExtractError::Io {
+            action: "bridge",
+            path,
+            source: io::Error::other(err.to_string()),
+        };
+        let (found, outcome) = match (sha512, sha1) {
+            (Some(sha512), sha1) => {
+                let found = FoundIntegrity { sha512, sha1 };
+                let alias = sha1.map(|sha1| sha1_content_path(self.bridge.cacache_dir(), &sha1.0));
+                let outcome = self
+                    .bridge
+                    .ensure_with_alias(&sha512, alias.as_deref())
+                    .map_err(|err| bridge_err(self.bridge.content_path(&sha512), err))?;
+                (found, outcome)
+            }
+            (None, Some(sha1)) => {
+                let Some((found, bytes)) =
+                    read_sha1_tarball(self.bridge.cacache_dir(), sha1, tarball_url)
+                else {
+                    return Ok(None);
+                };
+                let outcome = self
+                    .bridge
+                    .ensure_hashed_bytes(&found.sha512, &bytes)
+                    .map_err(|err| bridge_err(self.bridge.content_path(&found.sha512), err))?;
+                (found, outcome)
+            }
+            (None, None) => return Ok(None),
+        };
+        let outcome = match outcome {
+            BridgeOutcome::Hit(_) => IngestOutcome::Present,
+            BridgeOutcome::Bridged(_) => IngestOutcome::Bridged,
+            BridgeOutcome::Missing => IngestOutcome::NotCached,
+        };
+        Ok(Some((found, outcome)))
     }
 
     fn resolve_entry(
