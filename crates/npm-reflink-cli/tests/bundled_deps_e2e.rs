@@ -705,14 +705,19 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     let h_mixed = mixed_project("h-mixed");
     let v_mixed_log = work.path().join("v-mixed.log");
     let h_mixed_log = work.path().join("h-mixed.log");
+    // npm 12 skips dependency scripts unless allowed, and the count below needs them to run.
+    let mut mixed_args = vec!["ci"];
+    if npm_major_version().unwrap_or(11) >= 12 {
+        mixed_args.push("--dangerously-allow-all-scripts");
+    }
     let v_mixed_out = isolated_npm_cmd(&v_mixed, &scratch, &vanilla_cache)
-        .arg("ci")
+        .args(&mixed_args)
         .env("BUNDLE_LOG", &v_mixed_log)
         .output()
         .unwrap();
     assert_success("vanilla mixed ci", &v_mixed_out);
     let h_mixed_out = hooked_npm_cmd(&h_mixed, &scratch, &hooked_cache, &store, &hook, true)
-        .arg("ci")
+        .args(&mixed_args)
         .env("BUNDLE_LOG", &h_mixed_log)
         .output()
         .unwrap();
