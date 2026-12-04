@@ -2,8 +2,9 @@
 //! nopt 8.1.0 in npm 10.9 and 9.0.0 in npm 11 and 12, which read arguments the same way) with the
 //! config types and shorthands from `@npmcli/config` (`definitions/index.js`).
 //!
-//! Only `plan --all-reasons` uses this, to find the command npm would run after an unsupported
-//! flag. A real install passes the command explicitly and never gets here.
+//! Only `plan --all-reasons` uses this, after an unsupported flag: to find the command npm would
+//! run, and to read the arguments after it. A real install stops at the first reason and never
+//! gets here.
 
 mod tables;
 
@@ -149,8 +150,8 @@ pub(crate) struct Token {
 pub(crate) enum Item {
     /// An option from argument `origin`. `value` is the argument it took as its value, if any.
     Option { origin: usize, value: Option<Token> },
-    /// `--` (or more dashes): every argument after it is positional.
-    EndOfOptions,
+    /// `--` (or more dashes) from argument `origin`: every argument after it is positional.
+    EndOfOptions { origin: usize },
     /// A positional argument.
     Positional(Token),
 }
@@ -186,7 +187,9 @@ impl Scanner {
         loop {
             let token = self.queue.pop_front()?;
             if is_all_dashes(&token.text) {
-                return Some(Item::EndOfOptions);
+                return Some(Item::EndOfOptions {
+                    origin: token.origin,
+                });
             }
             if !token.text.starts_with('-') || token.text.len() < 2 {
                 return Some(Item::Positional(token));
@@ -359,7 +362,7 @@ mod tests {
         let mut scanner = Scanner::new(NoptTables::for_npm_major(Some(major)), &args);
         let mut items = Vec::new();
         while let Some(item) = scanner.next_item() {
-            let stop = matches!(item, Item::EndOfOptions);
+            let stop = matches!(item, Item::EndOfOptions { .. });
             items.push(item);
             if stop {
                 break;
@@ -473,7 +476,7 @@ mod tests {
                     origin: 0,
                     value: None
                 },
-                Item::EndOfOptions
+                Item::EndOfOptions { origin: 1 }
             ]
         );
         assert_eq!(rest, ["ci", "--global"]);

@@ -245,3 +245,42 @@ fn npm11_and_npm12_keep_their_script_policy_handling() {
         }
     }
 }
+
+/// After an unsupported flag, the Script Policy reads the flags npm ends up with, not the raw
+/// arguments.
+#[test]
+fn script_policy_reads_cli_flags_like_nopt_after_an_unsupported_flag() {
+    for major in [11, 12] {
+        // `--cache` takes `--strict-allow-scripts` as its value.
+        let got = reasons(
+            major,
+            "ignore-scripts",
+            "false",
+            Source::Cli,
+            &["--cache", "--strict-allow-scripts"],
+        );
+        assert_eq!(got.len(), 1, "npm {major}: {got:?}");
+        assert!(got[0].contains("`--cache`"), "npm {major}: {got:?}");
+
+        // `--no-ignore-scripts false` turns scripts off, so the strict preflight doesn't run.
+        let got = reasons(
+            major,
+            "strict-allow-scripts",
+            "true",
+            Source::Cli,
+            &["--cache", "/y", "--no-ignore-scripts", "false"],
+        );
+        assert_eq!(got.len(), 1, "npm {major}: {got:?}");
+        assert!(got[0].contains("`--cache`"), "npm {major}: {got:?}");
+
+        // `allow-scripts` from the command line is reported by both checks, with `dep` as its
+        // value rather than a positional argument.
+        let got = reasons(major, "allow-scripts", "true", Source::Cli, &["dep"]);
+        assert_eq!(got.len(), 2, "npm {major}: {got:?}");
+        assert!(got[0].contains("`--allow-scripts`"), "npm {major}: {got:?}");
+        assert!(
+            got[1].contains("`allow-scripts-cli`"),
+            "npm {major}: {got:?}"
+        );
+    }
+}

@@ -581,3 +581,125 @@ fn all_reasons_keeps_checking_the_project_past_an_unsupported_pre_command_flag()
         );
     }
 }
+
+#[test]
+fn all_reasons_reads_flags_after_the_command_like_npm_after_an_unsupported_flag() {
+    let proj = TempDir::new().unwrap();
+    write_unreviewed_scripts_project(proj.path());
+    let missing_integrity = summary_row("missing_integrity", "", "node_modules/esbuild");
+
+    for (npm_args, flag) in [
+        // npm reads `/y` as the cache directory, not as a positional argument.
+        (&["ci", "--cache", "/y"][..], "--cache"),
+        (&["ci", "--reg", "https://registry.npmjs.org"][..], "--reg"),
+        (&["ci", "-gC", "/x"][..], "-gC"),
+        // A separate `true`/`false` after a Boolean flag, before or after the unsupported flag.
+        (
+            &["ci", "--no-audit", "true", "--cache", "/y"][..],
+            "--cache",
+        ),
+        (
+            &["ci", "--cache", "/y", "--no-ignore-scripts", "false"][..],
+            "--cache",
+        ),
+        (&["--json", "ci", "--no-audit", "true"][..], "--json"),
+    ] {
+        let first: serde_json::Value = serde_json::from_slice(
+            &run_isolated_in(&["plan"], proj.path(), npm_args, false).stdout,
+        )
+        .unwrap();
+        assert_eq!(first["detail"]["reason"], "unsupported_flag", "{first}");
+        assert_eq!(first["detail"]["flag"], flag, "{first}");
+
+        let all: serde_json::Value = serde_json::from_slice(
+            &run_isolated_in(
+                &["plan", "--all-reasons", "--json"],
+                proj.path(),
+                npm_args,
+                false,
+            )
+            .stdout,
+        )
+        .unwrap();
+        assert_eq!(all["reasons"][0], first["detail"], "{npm_args:?}");
+        assert_eq!(
+            reason_summary(&all),
+            vec![
+                summary_row("unsupported_flag", flag, ""),
+                missing_integrity.clone()
+            ],
+            "{npm_args:?}"
+        );
+    }
+
+    // `false` comes after the command, so it is a positional argument, not the value of
+    // `--no-audit`.
+    let all: serde_json::Value = serde_json::from_slice(
+        &run_isolated_in(
+            &["plan", "--all-reasons", "--json"],
+            proj.path(),
+            &["--no-audit", "ci", "false", "--cache", "/y"],
+            false,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        reason_summary(&all),
+        vec![
+            summary_row("unsupported_flag", "--cache", ""),
+            summary_row("positional_arguments", "", ""),
+            missing_integrity.clone()
+        ],
+        "{all}"
+    );
+    assert_eq!(
+        all["reasons"][1]["args"],
+        serde_json::json!(["false"]),
+        "{all}"
+    );
+
+    // `---` ends npm's options, so `--global` is a positional argument.
+    let all: serde_json::Value = serde_json::from_slice(
+        &run_isolated_in(
+            &["plan", "--all-reasons", "--json"],
+            proj.path(),
+            &["ci", "---", "--global"],
+            false,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        reason_summary(&all),
+        vec![
+            summary_row("unsupported_flag", "---", ""),
+            summary_row("positional_arguments", "", ""),
+            missing_integrity.clone()
+        ],
+        "{all}"
+    );
+    assert_eq!(
+        all["reasons"][1]["args"],
+        serde_json::json!(["--global"]),
+        "{all}"
+    );
+
+    // Without an unsupported flag, collection reads the arguments as first-reason mode does.
+    let all: serde_json::Value = serde_json::from_slice(
+        &run_isolated_in(
+            &["plan", "--all-reasons", "--json"],
+            proj.path(),
+            &["ci", "--no-audit", "true"],
+            false,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(all["reasons"][0]["reason"], "positional_arguments", "{all}");
+    assert_eq!(
+        all["reasons"][0]["args"],
+        serde_json::json!(["true"]),
+        "{all}"
+    );
+}

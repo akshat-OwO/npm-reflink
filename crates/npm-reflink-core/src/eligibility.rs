@@ -1048,7 +1048,7 @@ impl Eligibility {
     ) -> Self {
         match evaluate_inner(
             command,
-            argv,
+            &mut CliArgv::plain(argv),
             config,
             platform,
             lockfile,
@@ -1980,8 +1980,14 @@ fn evaluate_dir_in<S: ReasonSink>(
         integrity_lookup: LookupStats::default(),
     };
 
-    let (command, argv) = match explicit_command {
-        Some(cmd) => (cmd.to_owned(), raw_npm_argv.to_vec()),
+    let (command, args) = match explicit_command {
+        Some(cmd) => (
+            cmd.to_owned(),
+            CommandArgs {
+                args: raw_npm_argv.to_vec(),
+                ..CommandArgs::default()
+            },
+        ),
         None => match split_npm_argv_in(sink, raw_npm_argv, || {
             runtime.and_then(NpmRuntime::npm_major)
         }) {
@@ -2060,11 +2066,17 @@ fn evaluate_dir_in<S: ReasonSink>(
         return ineligible(stop);
     }
 
-    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
+    let mut cli = CliArgv {
+        args: &argv_refs,
+        command_at: args.command_at,
+        nopt: args.nopt,
+        normalized: None,
+    };
     let mut lookup = dirs.lookup(cwd, env, home, &config);
     let decision = match evaluate_inner(
         &command,
-        &argv_refs,
+        &mut cli,
         &config,
         &config.platform,
         &lockfile,
@@ -2075,6 +2087,9 @@ fn evaluate_dir_in<S: ReasonSink>(
         Ok(plan) => Eligibility::Eligible(plan),
         Err(reason) => Eligibility::Ineligible(reason),
     };
+    // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
+    // as given.
+    let argv = cli.normalized.take().unwrap_or(args.args);
     EvaluatedDir {
         decision,
         config: Some(config),
@@ -2111,7 +2126,7 @@ pub(crate) fn evaluate_lockfile_raw(
     let mut lookup = dirs.lookup(cwd, env, home, config);
     evaluate_inner(
         command,
-        argv,
+        &mut CliArgv::plain(argv),
         config,
         &config.platform,
         &lockfile,
@@ -2128,7 +2143,20 @@ pub(crate) fn evaluate_lockfile_raw(
 /// flag encountered before the command is rejected immediately so it cannot be mistaken for a
 /// subcommand.
 pub fn split_npm_argv(raw_argv: &[String]) -> Result<(String, Vec<String>), IneligibleReason> {
-    split_npm_argv_in(&mut FirstReason, raw_argv, || None)
+    split_npm_argv_in(&mut FirstReason, raw_argv, || None).map(|(cmd, args)| (cmd, args.args))
+}
+
+/// The arguments for [`parse_cli_flags_in`]: the allowlisted flags from before the npm command,
+/// then the arguments after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CommandArgs {
+    args: Vec<String>,
+    /// How many of `args` came before the command.
+    command_at: usize,
+    /// Set when [`split_npm_argv_in`] read the arguments before the command with `nopt`: the
+    /// flags before the command are each joined to their value, and the arguments after it are
+    /// read with `nopt` too.
+    nopt: bool,
 }
 
 /// [`split_npm_argv`] with a reason sink. When the sink keeps going past an unsupported
@@ -2147,9 +2175,10 @@ fn split_npm_argv_in<S: ReasonSink>(
     sink: &mut S,
     raw_argv: &[String],
     npm_major: impl FnOnce() -> Option<u32>,
-) -> Result<(String, Vec<String>), IneligibleReason> {
+) -> Result<(String, CommandArgs), IneligibleReason> {
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::with_capacity(raw_argv.len());
+    let mut command_at = 0usize;
     let mut idx = 0usize;
 
     while idx < raw_argv.len() {
@@ -2189,6 +2218,7 @@ fn split_npm_argv_in<S: ReasonSink>(
             }
         } else {
             command = Some(arg.clone());
+            command_at = rest.len();
             idx += 1;
         }
     }
@@ -2197,37 +2227,61 @@ fn split_npm_argv_in<S: ReasonSink>(
         return Err(IneligibleReason::MissingCommand);
     };
 
-    Ok((cmd, rest))
+    Ok((
+        cmd,
+        CommandArgs {
+            args: rest,
+            command_at,
+            nopt: false,
+        },
+    ))
 }
 
 /// Reads `raw_rest`, which starts with the unsupported flag `first` that a collecting sink kept
 /// going past, the way npm's `nopt` does, and returns the command npm would run with the arguments
-/// for [`parse_cli_flags_in`] (`rest` so far, then the ones after the command).
+/// for [`parse_cli_flags_in`] (`rest` so far, then the ones after the command, which
+/// [`parse_cli_flags_in`] reads with `nopt` too).
 fn recover_npm_command<S: ReasonSink>(
     sink: &mut S,
     raw_rest: &[String],
     mut rest: Vec<String>,
     first: IneligibleReason,
     npm_major: Option<u32>,
-) -> Result<(String, Vec<String>), IneligibleReason> {
+) -> Result<(String, CommandArgs), IneligibleReason> {
     let mut scanner = nopt::Scanner::new(nopt::NoptTables::for_npm_major(npm_major), raw_rest);
     // Argument 0 is `first`, already reported.
     let mut last_origin = 0usize;
     loop {
         match scanner.next_item() {
             None => return Err(first),
-            Some(nopt::Item::EndOfOptions) => {
+            Some(nopt::Item::EndOfOptions { .. }) => {
                 let mut positionals = scanner.into_rest().into_iter();
                 let Some(cmd) = positionals.next() else {
                     return Err(first);
                 };
+                let command_at = rest.len();
                 rest.push("--".to_owned());
                 rest.extend(positionals);
-                return Ok((cmd, rest));
+                return Ok((
+                    cmd,
+                    CommandArgs {
+                        args: rest,
+                        command_at,
+                        nopt: true,
+                    },
+                ));
             }
             Some(nopt::Item::Positional(token)) => {
+                let command_at = rest.len();
                 rest.extend(scanner.into_rest());
-                return Ok((token.text, rest));
+                return Ok((
+                    token.text,
+                    CommandArgs {
+                        args: rest,
+                        command_at,
+                        nopt: true,
+                    },
+                ));
             }
             Some(nopt::Item::Option { origin, value }) => {
                 // A glommed shorthand such as `-gC` yields an option per letter.
@@ -2325,7 +2379,7 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
 )]
 fn evaluate_inner<S: ReasonSink>(
     command: &str,
-    argv: &[&str],
+    cli: &mut CliArgv<'_>,
     config: &NpmConfig,
     platform: &Platform,
     lockfile: &Lockfile<'_>,
@@ -2346,7 +2400,12 @@ fn evaluate_inner<S: ReasonSink>(
     };
 
     // 2. CLI flag allowlist and positional argument check.
-    let cli_layer = parse_cli_flags_in(sink, argv, config.defines_script_policy_keys())?;
+    let cli_layer = parse_cli_flags_in(
+        sink,
+        cli,
+        config.defines_script_policy_keys(),
+        config.npm_major,
+    )?;
 
     // 3. Flatten and validate effective npm config across all precedence layers.
     let effective = flatten_config_in(sink, config, &cli_layer, cmd)?;
@@ -3068,7 +3127,30 @@ const VALID_LOGLEVELS: &[&str] = &[
 
 #[cfg(test)]
 fn parse_cli_flags(argv: &[&str]) -> Result<ConfigLayer, IneligibleReason> {
-    parse_cli_flags_in(&mut FirstReason, argv, true)
+    parse_cli_flags_in(&mut FirstReason, &mut CliArgv::plain(argv), true, None)
+}
+
+/// The arguments after the npm command, as [`parse_cli_flags_in`] reads them.
+struct CliArgv<'a> {
+    args: &'a [&'a str],
+    /// See [`CommandArgs::command_at`].
+    command_at: usize,
+    /// See [`CommandArgs::nopt`].
+    nopt: bool,
+    /// Set by [`parse_cli_flags_in`] when it read `args` with `nopt`: the flags npm ends up with,
+    /// for [`crate::policy::ScriptPolicy::resolve`].
+    normalized: Option<Vec<String>>,
+}
+
+impl<'a> CliArgv<'a> {
+    fn plain(args: &'a [&'a str]) -> Self {
+        Self {
+            args,
+            command_at: 0,
+            nopt: false,
+            normalized: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3078,27 +3160,156 @@ struct CliFlagState {
     include_vals: Vec<IncludeType>,
     saw_omit: bool,
     saw_include: bool,
+    positionals: Vec<String>,
 }
 
-/// Reads the allowlisted CLI flags in `argv` into a [`ConfigLayer`]. With `policy_keys` false
+/// Reads the allowlisted CLI flags in `cli.args` into a [`ConfigLayer`]. With `policy_keys` false
 /// (npm 10, see [`defines_script_policy_keys`]), the Script Policy flags are accepted and ignored
 /// the way npm 10 reads them.
+///
+/// A real install stops at the first unsupported flag. When the sink keeps going past one after
+/// the command, the arguments after the command are read again the way npm's `nopt` reads them,
+/// with the config keys and shorthands of npm `npm_major` (see [`read_cli_flags_nopt`]), so a
+/// flag's value is not reported as a positional argument. The first reason the allowlist found
+/// after the command stays, as first-reason mode reports it, and `nopt` reports the rest. When
+/// the arguments before the command were already read with `nopt` (`cli.nopt`), the ones after
+/// it are read with `nopt` from the start. Either way `cli.normalized` gets the flags npm ends up
+/// with. The flags before the command are never read again, so `nopt` never takes an argument
+/// after the command as the value of one before it.
 fn parse_cli_flags_in<S: ReasonSink>(
     sink: &mut S,
+    cli: &mut CliArgv<'_>,
+    policy_keys: bool,
+    npm_major: Option<u32>,
+) -> Result<ConfigLayer, IneligibleReason> {
+    let argv = cli.args;
+    let (head, tail) = argv.split_at(cli.command_at.min(argv.len()));
+    let mut state = CliFlagState::default();
+    let mut deferring = Deferring {
+        sink,
+        reported: false,
+        held: Vec::new(),
+    };
+    read_cli_flags_allowlist(&mut deferring, &mut state, head, policy_keys, false)?;
+    deferring.flush()?;
+    let rescan = if cli.nopt {
+        true
+    } else if read_cli_flags_allowlist(&mut deferring, &mut state, tail, policy_keys, true)? {
+        // Read the flags before the command again for their values; their reasons are reported.
+        state = CliFlagState::default();
+        read_cli_flags_allowlist(
+            &mut AllReasons::default(),
+            &mut state,
+            head,
+            policy_keys,
+            false,
+        )?;
+        deferring.held.clear();
+        true
+    } else {
+        deferring.flush()?;
+        false
+    };
+    let sink = deferring.sink;
+    if rescan {
+        let normalized: Vec<String> = head.iter().map(|a| (*a).to_owned()).collect();
+        // The split gives `--loglevel`, `--omit` and `--include` the next argument before the
+        // command even when it is `--`, and keeps a flag given `=--` whole. `nopt` reads either
+        // `--` as the end of npm's options, so every argument after the command is positional.
+        // Only an option is split at `=`: `nopt` takes a separate value such as `foo=--` whole.
+        let ends_options = |a: &&str| {
+            let value = match a.split_once('=') {
+                Some((_, v)) if a.starts_with('-') => v,
+                _ => *a,
+            };
+            value.len() >= 2 && value.bytes().all(|b| b == b'-')
+        };
+        if head.iter().any(ends_options) {
+            state
+                .positionals
+                .extend(tail.iter().map(|a| (*a).to_owned()));
+            cli.normalized = Some(normalized);
+        } else {
+            let mut normalized = normalized;
+            read_cli_flags_nopt(
+                sink,
+                &mut state,
+                &mut normalized,
+                tail,
+                policy_keys,
+                npm_major,
+            )?;
+            cli.normalized = Some(normalized);
+        }
+    }
+
+    let CliFlagState {
+        mut layer,
+        omit_vals,
+        include_vals,
+        saw_omit,
+        saw_include,
+        positionals,
+    } = state;
+    if !positionals.is_empty() {
+        sink.report(IneligibleReason::PositionalArguments { args: positionals })?;
+    }
+    if saw_omit {
+        layer.omit = Some(ConfigValue::Valid(omit_vals));
+    }
+    if saw_include {
+        layer.include = Some(ConfigValue::Valid(include_vals));
+    }
+
+    Ok(layer)
+}
+
+/// Passes the first reason to `sink` and holds the rest, so [`parse_cli_flags_in`] can drop the
+/// ones a `nopt` rescan reads differently. Only a collecting sink gets past the first reason.
+struct Deferring<'s, S> {
+    sink: &'s mut S,
+    reported: bool,
+    held: Vec<IneligibleReason>,
+}
+
+impl<S: ReasonSink> Deferring<'_, S> {
+    fn flush(&mut self) -> Result<(), IneligibleReason> {
+        for reason in std::mem::take(&mut self.held) {
+            self.sink.report(reason)?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: ReasonSink> ReasonSink for Deferring<'_, S> {
+    fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
+        if self.reported {
+            self.held.push(reason);
+            Ok(())
+        } else {
+            self.reported = true;
+            self.sink.report(reason)
+        }
+    }
+}
+
+/// Reads `argv` with the allowlist, collecting positional arguments in `state`. With `switch`,
+/// returns `true` as soon as the sink keeps going past an unsupported flag.
+fn read_cli_flags_allowlist<S: ReasonSink>(
+    sink: &mut S,
+    state: &mut CliFlagState,
     argv: &[&str],
     policy_keys: bool,
-) -> Result<ConfigLayer, IneligibleReason> {
-    let mut state = CliFlagState::default();
-    let mut positionals: Vec<String> = Vec::new();
+    switch: bool,
+) -> Result<bool, IneligibleReason> {
     let mut end_of_opts = false;
-
     let mut idx = 0usize;
     while idx < argv.len() {
         let arg = argv[idx];
         idx += 1;
 
         if end_of_opts {
-            positionals.push(arg.to_owned());
+            state.positionals.push(arg.to_owned());
             continue;
         }
 
@@ -3108,34 +3319,128 @@ fn parse_cli_flags_in<S: ReasonSink>(
         }
 
         if !arg.starts_with('-') || arg == "-" {
-            positionals.push(arg.to_owned());
+            state.positionals.push(arg.to_owned());
             continue;
         }
 
-        if let Err(reason) = apply_cli_flag(&mut state, arg, argv, &mut idx, policy_keys) {
+        if let Err(reason) = apply_cli_flag(state, arg, argv, &mut idx, policy_keys) {
+            let unsupported = matches!(reason, IneligibleReason::UnsupportedFlag { .. });
             sink.report(reason)?;
+            if switch && unsupported {
+                return Ok(true);
+            }
         }
     }
+    Ok(false)
+}
 
-    if !positionals.is_empty() {
-        sink.report(IneligibleReason::PositionalArguments { args: positionals })?;
+/// Reads `argv`, the arguments after the npm command, the way npm's `nopt` does (see
+/// [`crate::nopt`]), for a sink that kept going past an unsupported flag:
+///
+/// - An unsupported option is reported, and the value `nopt` gives it is not a positional
+///   argument. On npm 11+, `--allow-scripts` still goes into `normalized` with its value, so
+///   [`crate::policy::ScriptPolicy::resolve`] reports it too.
+/// - An allowlisted option goes to [`apply_cli_flag`] and into `normalized`, joined to its value:
+///   `--loglevel warn` is `--loglevel=warn`, `--no-audit true` is `--no-audit`, and
+///   `--no-ignore-scripts false` is `--ignore-scripts`. One given with `=` is read as given, and
+///   the value `nopt` splits off it is not a positional argument.
+/// - Two or more dashes end the options. Only `--` is allowlisted, so `---` is reported as it is
+///   in first-reason mode.
+fn read_cli_flags_nopt<S: ReasonSink>(
+    sink: &mut S,
+    state: &mut CliFlagState,
+    normalized: &mut Vec<String>,
+    argv: &[&str],
+    policy_keys: bool,
+    npm_major: Option<u32>,
+) -> Result<(), IneligibleReason> {
+    let owned: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    let mut scanner = nopt::Scanner::new(nopt::NoptTables::for_npm_major(npm_major), &owned);
+    let mut last_origin = None;
+    // The argument whose `=` value `apply_cli_flag` reads.
+    let mut eq_origin = None;
+    while let Some(item) = scanner.next_item() {
+        match item {
+            nopt::Item::EndOfOptions { origin } => {
+                if let Some(&raw) = argv.get(origin)
+                    && raw != "--"
+                    && raw.bytes().all(|b| b == b'-')
+                {
+                    sink.report(IneligibleReason::UnsupportedFlag {
+                        flag: raw.to_owned(),
+                    })?;
+                }
+                state.positionals.extend(scanner.into_rest());
+                break;
+            }
+            nopt::Item::Positional(token) => {
+                if eq_origin != Some(token.origin) {
+                    state.positionals.push(token.text);
+                }
+            }
+            nopt::Item::Option { origin, value } => {
+                // A glommed shorthand such as `-gC` yields an option per letter.
+                if last_origin == Some(origin) {
+                    continue;
+                }
+                last_origin = Some(origin);
+                let Some(&raw) = argv.get(origin) else {
+                    continue;
+                };
+                let value = value.filter(|v| v.origin != origin).map(|v| v.text);
+                let name = raw.split_once('=').map_or(raw, |(k, _)| k);
+                let allowlisted = is_known_pre_command_bool_or_eq_flag(raw)
+                    || (!policy_keys && is_npm10_ignored_policy_flag(name));
+                if !allowlisted {
+                    sink.report(IneligibleReason::UnsupportedFlag {
+                        flag: raw.to_owned(),
+                    })?;
+                    if policy_keys && name == "--allow-scripts" {
+                        let val = raw.split_once('=').map(|(_, v)| v.to_owned()).or(value);
+                        normalized.push(format!("--allow-scripts={}", val.unwrap_or_default()));
+                    }
+                    continue;
+                }
+                let flag = if raw.contains('=') {
+                    eq_origin = Some(origin);
+                    raw.to_owned()
+                } else {
+                    match value {
+                        Some(v) if matches!(raw, "--loglevel" | "--omit" | "--include") => {
+                            format!("{raw}={v}")
+                        }
+                        Some(v) => {
+                            effective_bool_flag(raw, &v).unwrap_or_else(|| format!("{raw}={v}"))
+                        }
+                        None => raw.to_owned(),
+                    }
+                };
+                // The value is joined to the flag, so a value flag without one reports it
+                // missing.
+                if let Err(reason) = apply_cli_flag(state, &flag, &[], &mut 0, policy_keys) {
+                    sink.report(reason)?;
+                }
+                normalized.push(flag);
+            }
+        }
     }
+    Ok(())
+}
 
-    let CliFlagState {
-        mut layer,
-        omit_vals,
-        include_vals,
-        saw_omit,
-        saw_include,
-    } = state;
-    if saw_omit {
-        layer.omit = Some(ConfigValue::Valid(omit_vals));
-    }
-    if saw_include {
-        layer.include = Some(ConfigValue::Valid(include_vals));
-    }
-
-    Ok(layer)
+/// The Script Policy flags npm 10 has no definitions for, which it reads as unknown keys and
+/// otherwise ignores.
+fn is_npm10_ignored_policy_flag(name: &str) -> bool {
+    let Some(key) = name.strip_prefix("--") else {
+        return false;
+    };
+    matches!(
+        key.strip_prefix("no-").unwrap_or(key),
+        "strict-allow-scripts"
+            | "dangerously-allow-all-scripts"
+            | "allow-scripts"
+            | "allow-scripts-pending"
+            | "allow-scripts-pin"
+    )
 }
 
 /// Applies one allowlisted CLI flag (and the value it takes, advancing `idx`) to `state`.
@@ -7202,7 +7507,7 @@ mod tests {
         let argv = owned(args);
         let first = split_npm_argv(&argv);
         let mut all = AllReasons::default();
-        let collected = split_npm_argv_in(&mut all, &argv, || Some(11));
+        let collected = split_npm_argv_in(&mut all, &argv, || Some(11)).map(|(c, a)| (c, a.args));
         (first, collected, all.reasons)
     }
 
@@ -7349,11 +7654,11 @@ mod tests {
         let argv = owned(&["--node-g", "/x", "ci"]);
         let mut all = AllReasons::default();
         assert_eq!(
-            split_npm_argv_in(&mut all, &argv, || Some(10)),
+            split_npm_argv_in(&mut all, &argv, || Some(10)).map(|(c, a)| (c, a.args)),
             split_ok("/x", &["ci"])
         );
         assert_eq!(
-            split_npm_argv_in(&mut all, &argv, || Some(11)),
+            split_npm_argv_in(&mut all, &argv, || Some(11)).map(|(c, a)| (c, a.args)),
             split_ok("ci", &[])
         );
     }
@@ -7369,8 +7674,14 @@ mod tests {
             let mut all = AllReasons::default();
             let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
             assert_eq!(cmd, "ci");
-            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            parse_cli_flags_in(&mut all, &rest, true).unwrap();
+            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
+            let mut cli = CliArgv {
+                args: &refs,
+                command_at: rest.command_at,
+                nopt: rest.nopt,
+                normalized: None,
+            };
+            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
             assert_eq!(
                 all.reasons.last(),
                 Some(&IneligibleReason::PositionalArguments {
@@ -7379,6 +7690,383 @@ mod tests {
                 "{args:?}"
             );
             assert!(!all.reasons.contains(&unsupported("--global")), "{args:?}");
+        }
+    }
+
+    fn invalid(flag: &str, value: &str) -> IneligibleReason {
+        let detail = if flag.starts_with("--no-") {
+            "negated flag does not accept a value"
+        } else if value.is_empty() {
+            "missing flag value"
+        } else if flag == "--loglevel" {
+            return IneligibleReason::InvalidFlagValue {
+                flag: flag.to_owned(),
+                value: value.to_owned(),
+                detail: format!("expected one of: {}", VALID_LOGLEVELS.join(", ")),
+            };
+        } else {
+            "expected `true` or `false`"
+        };
+        IneligibleReason::InvalidFlagValue {
+            flag: flag.to_owned(),
+            value: value.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn positional(args: &[&str]) -> IneligibleReason {
+        IneligibleReason::PositionalArguments { args: owned(args) }
+    }
+
+    /// Reads the arguments after the command in both modes with npm `major`'s tables: the first
+    /// reason, every reason, and the flags passed on to the Script Policy when collecting.
+    fn read_cli(
+        major: u32,
+        args: &[&str],
+    ) -> (
+        Option<IneligibleReason>,
+        Vec<IneligibleReason>,
+        Option<Vec<String>>,
+    ) {
+        let policy_keys = defines_script_policy_keys(Some(major));
+        let first = parse_cli_flags_in(
+            &mut FirstReason,
+            &mut CliArgv::plain(args),
+            policy_keys,
+            Some(major),
+        )
+        .err();
+        let mut all = AllReasons::default();
+        let mut cli = CliArgv::plain(args);
+        parse_cli_flags_in(&mut all, &mut cli, policy_keys, Some(major))
+            .expect("a collecting sink never stops");
+        (first, all.reasons, cli.normalized)
+    }
+
+    /// After an unsupported flag, the arguments after the command are read the way npm's `nopt`
+    /// reads them, from the first one.
+    #[test]
+    fn parse_cli_flags_reads_like_nopt_after_an_unsupported_flag() {
+        type Case<'a> = (&'a [&'a str], Vec<IneligibleReason>, &'a [&'a str]);
+        let cases: Vec<Case<'_>> = vec![
+            // Value keys, their shorthands, glommed shorthands and abbreviations take the value.
+            (&["--cache", "/y"], vec![unsupported("--cache")], &[]),
+            (
+                &["--reg", "https://r.example"],
+                vec![unsupported("--reg")],
+                &[],
+            ),
+            (&["-gC", "/x"], vec![unsupported("-gC")], &[]),
+            (
+                &["--regis", "https://r.example"],
+                vec![unsupported("--regis")],
+                &[],
+            ),
+            // A separate `true` or `false` after a Boolean flag, on either side of the flag.
+            (
+                &["--cache", "/y", "--no-audit", "true"],
+                vec![unsupported("--cache")],
+                &["--no-audit"],
+            ),
+            (
+                &["--no-audit", "true", "--cache", "/y"],
+                vec![unsupported("--cache")],
+                &["--no-audit"],
+            ),
+            (
+                &["--cache", "/y", "--no-ignore-scripts", "false"],
+                vec![unsupported("--cache")],
+                &["--ignore-scripts"],
+            ),
+            (
+                &["--no-ignore-scripts", "false", "--cache", "/y"],
+                vec![unsupported("--cache")],
+                &["--ignore-scripts"],
+            ),
+            (
+                &["--cache", "/y", "--audit", "false"],
+                vec![unsupported("--cache")],
+                &["--no-audit"],
+            ),
+            (
+                &["--cache", "/y", "--audit", "true"],
+                vec![unsupported("--cache"), unsupported("--audit")],
+                &["--audit"],
+            ),
+            // Allowlisted value flags are joined to their value.
+            (
+                &["--cache", "/y", "--loglevel", "warn"],
+                vec![unsupported("--cache")],
+                &["--loglevel=warn"],
+            ),
+            (
+                &["--cache", "/y", "-s"],
+                vec![unsupported("--cache")],
+                &["-s"],
+            ),
+            (
+                &["--cache", "/y", "--loglevel"],
+                vec![unsupported("--cache"), invalid("--loglevel", "")],
+                &["--loglevel"],
+            ),
+            (
+                &["--cache", "/y", "--loglevel", "--", "x"],
+                vec![
+                    unsupported("--cache"),
+                    invalid("--loglevel", ""),
+                    positional(&["x"]),
+                ],
+                &["--loglevel"],
+            ),
+            // Positional arguments are still reported.
+            (
+                &["foo", "--cache", "/y"],
+                vec![unsupported("--cache"), positional(&["foo"])],
+                &[],
+            ),
+            (
+                &["--cache", "/y", "--", "--global"],
+                vec![unsupported("--cache"), positional(&["--global"])],
+                &[],
+            ),
+            (
+                &["---", "--global"],
+                vec![unsupported("---"), positional(&["--global"])],
+                &[],
+            ),
+            (
+                &["--global=foo"],
+                vec![unsupported("--global=foo"), positional(&["foo"])],
+                &[],
+            ),
+            // An allowlisted flag given `=` is read as given, without a positional for its value.
+            (
+                &["--cache", "/y", "--strict-allow-scripts=maybe"],
+                vec![
+                    unsupported("--cache"),
+                    invalid("--strict-allow-scripts", "maybe"),
+                ],
+                &["--strict-allow-scripts=maybe"],
+            ),
+            (
+                &["--cache", "/y", "--no-audit=true"],
+                vec![unsupported("--cache"), invalid("--no-audit", "true")],
+                &["--no-audit=true"],
+            ),
+            // A value that looks like a flag is still the value of a path key.
+            (
+                &["--cache", "--strict-allow-scripts"],
+                vec![unsupported("--cache")],
+                &[],
+            ),
+            // `allow-scripts` is passed on, so the Script Policy reports it too.
+            (
+                &["--allow-scripts", "dep"],
+                vec![unsupported("--allow-scripts")],
+                &["--allow-scripts=dep"],
+            ),
+            (
+                &["--allow-scripts=dep"],
+                vec![unsupported("--allow-scripts=dep")],
+                &["--allow-scripts=dep"],
+            ),
+        ];
+        for (args, want, normalized) in cases {
+            let (first, all, got_normalized) = read_cli(11, args);
+            assert_eq!(first.as_ref(), want.first(), "{args:?}");
+            assert_eq!(all, want, "{args:?}");
+            assert_eq!(got_normalized, Some(owned(normalized)), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parse_cli_flags_reads_with_the_runtime_npm_major() {
+        // `node-gyp` (a path) arrived in npm 11, so npm 10 reads `--node-g` as an unknown boolean.
+        let (_, all, _) = read_cli(10, &["--node-g", "/x"]);
+        assert_eq!(all, [unsupported("--node-g"), positional(&["/x"])]);
+        let (_, all, _) = read_cli(11, &["--node-g", "/x"]);
+        assert_eq!(all, [unsupported("--node-g")]);
+        // npm 10 reads its unknown Script Policy keys as booleans and ignores them.
+        let (_, all, normalized) =
+            read_cli(10, &["--cache", "/y", "--strict-allow-scripts", "true"]);
+        assert_eq!(all, [unsupported("--cache")]);
+        assert_eq!(normalized, Some(owned(&["--strict-allow-scripts"])));
+        let (_, all, _) = read_cli(10, &["--cache", "/y", "--allow-scripts", "dep"]);
+        assert_eq!(all, [unsupported("--cache"), positional(&["dep"])]);
+    }
+
+    #[test]
+    fn parse_cli_flags_without_an_unsupported_flag_is_the_same_in_both_modes() {
+        for (major, args, want) in [
+            (11, &["--no-audit", "true"][..], vec![positional(&["true"])]),
+            (
+                11,
+                &["--strict-allow-scripts=maybe"],
+                vec![invalid("--strict-allow-scripts", "maybe")],
+            ),
+            (10, &["--allow-scripts", "dep"], vec![positional(&["dep"])]),
+            (11, &["--loglevel", "warn", "--offline"], vec![]),
+        ] {
+            let (first, all, normalized) = read_cli(major, args);
+            assert_eq!(first.as_ref(), want.first(), "{args:?}");
+            assert_eq!(all, want, "{args:?}");
+            assert_eq!(normalized, None, "{args:?}");
+        }
+    }
+
+    /// After an unsupported flag before the command, the arguments after it are read with `nopt`
+    /// from the start, and the ones before it are not read again.
+    #[test]
+    fn parse_cli_flags_reads_like_nopt_after_an_unsupported_pre_command_flag() {
+        for (args, want, normalized) in [
+            (
+                &["--json", "ci", "--no-audit", "true"][..],
+                vec![unsupported("--json")],
+                &["--no-audit"][..],
+            ),
+            (
+                &["--json", "--no-audit", "true", "ci", "--offline"],
+                vec![unsupported("--json")],
+                &["--no-audit", "--offline"],
+            ),
+            // `true` comes after the command, so it is not the value of `--no-audit`.
+            (
+                &["--json", "--no-audit", "ci", "true"],
+                vec![unsupported("--json"), positional(&["true"])],
+                &["--no-audit"],
+            ),
+            (
+                &["--json", "ci", "--cache", "/y"],
+                vec![unsupported("--json"), unsupported("--cache")],
+                &[],
+            ),
+            (
+                &["--json", "--loglevel", "warn", "ci", "---", "x"],
+                vec![
+                    unsupported("--json"),
+                    unsupported("---"),
+                    positional(&["x"]),
+                ],
+                &["--loglevel=warn"],
+            ),
+        ] {
+            let mut all = AllReasons::default();
+            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
+            assert_eq!(cmd, "ci", "{args:?}");
+            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
+            let mut cli = CliArgv {
+                args: &refs,
+                command_at: rest.command_at,
+                nopt: rest.nopt,
+                normalized: None,
+            };
+            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
+            assert_eq!(all.reasons, want, "{args:?}");
+            assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
+        }
+    }
+
+    /// An unsupported flag after the command rescans only the arguments after it, so `nopt` never
+    /// takes one of them as the value of a flag before the command.
+    #[test]
+    fn parse_cli_flags_rescan_keeps_the_command_boundary() {
+        for (args, want, normalized) in [
+            (
+                &["--no-audit", "ci", "false", "--cache", "/y"][..],
+                vec![unsupported("--cache"), positional(&["false"])],
+                &["--no-audit"][..],
+            ),
+            (
+                &["--no-ignore-scripts", "ci", "false", "--cache", "/y"],
+                vec![unsupported("--cache"), positional(&["false"])],
+                &["--no-ignore-scripts"],
+            ),
+            (
+                &["--loglevel", "warn", "ci", "--cache", "/y", "--offline"],
+                vec![unsupported("--cache")],
+                &["--loglevel", "warn", "--offline"],
+            ),
+            // A `--` the split took as the value of a flag before the command still ends npm's
+            // options, so `--strict-allow-scripts` is not passed on to the Script Policy.
+            (
+                &[
+                    "--loglevel",
+                    "--",
+                    "ci",
+                    "--cache",
+                    "/y",
+                    "--strict-allow-scripts",
+                ],
+                vec![
+                    invalid("--loglevel", "--"),
+                    positional(&["--cache", "/y", "--strict-allow-scripts"]),
+                ],
+                &["--loglevel", "--"],
+            ),
+            (
+                &[
+                    "--loglevel=--",
+                    "ci",
+                    "--cache",
+                    "/y",
+                    "--strict-allow-scripts",
+                ],
+                vec![
+                    invalid("--loglevel", "--"),
+                    positional(&["--cache", "/y", "--strict-allow-scripts"]),
+                ],
+                &["--loglevel=--"],
+            ),
+            // `nopt` takes `foo=--` whole as the value of `--loglevel`, so options go on.
+            (
+                &["--loglevel", "foo=--", "ci", "--cache", "/y", "--offline"],
+                vec![invalid("--loglevel", "foo=--"), unsupported("--cache")],
+                &["--loglevel", "foo=--", "--offline"],
+            ),
+            (
+                &["--no-audit=---", "ci", "--cache", "/y"],
+                vec![invalid("--no-audit", "---"), positional(&["--cache", "/y"])],
+                &["--no-audit=---"],
+            ),
+            // The allowlist's first reason stays, as first-reason mode reports it; `nopt` reports
+            // the rest, so `--cache` after `--` is only a positional argument.
+            (
+                &["ci", "--loglevel", "--", "--cache", "/y"],
+                vec![
+                    invalid("--loglevel", "--"),
+                    invalid("--loglevel", ""),
+                    positional(&["--cache", "/y"]),
+                ],
+                &["--loglevel"],
+            ),
+        ] {
+            let mut all = AllReasons::default();
+            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
+            assert_eq!(cmd, "ci", "{args:?}");
+            assert!(!rest.nopt, "{args:?}");
+            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
+            let first = parse_cli_flags_in(
+                &mut FirstReason,
+                &mut CliArgv {
+                    args: &refs,
+                    command_at: rest.command_at,
+                    nopt: false,
+                    normalized: None,
+                },
+                true,
+                Some(11),
+            )
+            .err();
+            let mut cli = CliArgv {
+                args: &refs,
+                command_at: rest.command_at,
+                nopt: false,
+                normalized: None,
+            };
+            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
+            assert_eq!(first.as_ref(), want.first(), "{args:?}");
+            assert_eq!(all.reasons, want, "{args:?}");
+            assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
         }
     }
 }
