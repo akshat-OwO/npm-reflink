@@ -537,7 +537,7 @@ fn verify_nm_dir_entries(
             return false;
         };
         if name.starts_with('@') {
-            if !ft.is_dir() || !expected_scopes.contains(name) {
+            if !ft.is_dir() {
                 return false;
             }
             let scope_path = entry.path();
@@ -546,6 +546,14 @@ fn verify_nm_dir_entries(
             };
             if !mtime_not_newer(&scope_meta, lock_deadline) {
                 return false;
+            }
+            // `assertNoNewer` (`shrinkwrap.js`) walks every `@scope` directory and accepts one
+            // without packages: npm leaves it behind when it removes the scope's last package.
+            if !expected_scopes.contains(name) {
+                if has_any_non_dot_entry(&scope_path).unwrap_or(true) {
+                    return false;
+                }
+                continue;
             }
             let Ok(scope_rd) = fs::read_dir(&scope_path) else {
                 return false;
@@ -918,6 +926,61 @@ mod tests {
         let deps_idx = rendered.find("\"dependencies\"").unwrap();
         let bin_idx = rendered.find("\"bin\"").unwrap();
         assert!(deps_idx < bin_idx, "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn empty_scope_directory_left_by_npm_keeps_the_tree_up_to_date() {
+        let lock_raw = r#"{
+  "name": "scope-demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": { "name": "scope-demo", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "license": "MIT"
+    }
+  }
+}"#;
+        let lock = Lockfile::parse(lock_raw).unwrap();
+        let manifests = ProjectManifests {
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"scope-demo","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+        let Eligibility::Eligible(plan) =
+            Eligibility::evaluate("install", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nm = tmp.path().join("node_modules");
+        fs::create_dir_all(nm.join("ms")).unwrap();
+        fs::write(
+            nm.join("ms/package.json"),
+            r#"{"name":"ms","version":"2.1.3"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(nm.join("@gone")).unwrap();
+        let write_hidden = || {
+            let hidden = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
+            fs::write(nm.join(HIDDEN_LOCKFILE_NAME), hidden).unwrap();
+        };
+        write_hidden();
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+
+        // A package npm does not know about inside that scope still makes it out of date.
+        fs::create_dir_all(nm.join("@gone/stray")).unwrap();
+        write_hidden();
+        assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
     }
 
     #[test]
