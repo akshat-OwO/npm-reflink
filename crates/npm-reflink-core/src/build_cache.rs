@@ -62,23 +62,36 @@ const BUILD_CONFIG_LAYERS: [&str; 7] = [
     "default", "builtin", "global", "user", "project", "env", "cli",
 ];
 
-/// The variable npm's `user-agent` flattening writes the User-Agent it sends to, with the
-/// `{npm-version}`-style fields of the `user-agent` setting filled in.
-const USER_AGENT_VAR: &str = "npm_config_user_agent";
+/// Settings whose final value npm writes into its own environment, so `rawEnv` holds what
+/// scripts see even where the layers disagree: `(setting, variable)`.
+///
+/// - `user-agent`: npm's flattening writes the User-Agent it sends, the `{npm-version}`-style
+///   fields of the setting filled in. An npm run from a shell holds the template, a nested one the
+///   filled-in string it inherited.
+/// - `global-prefix`: npm computes it instead of reading a layer, and always exports it. A nested
+///   npm reads the variable back into its `env` layer.
+/// - `node-gyp`: npm 11 and later always export the setting. npm 10 has no such setting, but
+///   `@npmcli/run-script` sets the variable on every script, so a nested npm 10 has it in `env`
+///   and one run from a shell has nothing. The hook adds the path run-script uses to `rawEnv`.
+const EXPORTED_BY_NPM: [(&str, &str); 3] = [
+    ("user-agent", "npm_config_user_agent"),
+    ("global-prefix", "npm_config_global_prefix"),
+    ("node-gyp", "npm_config_node_gyp"),
+];
 
 /// The configuration a build key holds: every setting npm resolved, and the `npm_config_*`
 /// variables scripts see. `None` when `config` is malformed (see [`effective_config`]).
 ///
-/// Each setting a layer other than `env` defines enters with the value of the highest layer that
-/// defines it, the value npm acts on, wherever it came from. That is what lets an `npm ci` that a
-/// lifecycle script runs (`postinstall: cd app && npm ci`) share builds with one run from a shell.
-/// The parent npm exports its settings to the script as `npm_config_*`, and the nested npm reads
-/// them back into its `env` layer: the same values, from another layer.
+/// Each setting any layer defines enters with the value of the highest layer that defines it, as
+/// npm parsed it: the value npm acts on, wherever it came from. That is what lets an `npm ci` that
+/// a lifecycle script runs (`postinstall: cd app && npm ci`) share builds with one run from a
+/// shell. The parent npm exports its settings to the script as `npm_config_*`, and the nested npm
+/// reads them back into its `env` layer: the same values, from another layer. `rawEnv` alone
+/// would not do, since npm expands `${VAR}` in a variable's value and exports what it parsed only
+/// for settings the environment didn't set.
 ///
-/// A setting only the `env` layer defines is left out: npm read it from an `npm_config_*`
-/// variable, which `rawEnv` holds verbatim. So is `user-agent` when `rawEnv` has
-/// [`USER_AGENT_VAR`]: a nested npm inherits the filled-in string, while one run from a shell
-/// holds the template, yet both send and export the same filled-in string, which `rawEnv` holds.
+/// A setting of [`EXPORTED_BY_NPM`] is left out when `rawEnv` has its variable, which holds the
+/// value npm wrote.
 fn resolved_build_config(config: Option<&Value>) -> Option<Value> {
     let Value::Object(kept) = effective_config(config, &BUILD_CONFIG_LAYERS, CliLayer::Layer)?
     else {
@@ -86,14 +99,16 @@ fn resolved_build_config(config: Option<&Value>) -> Option<Value> {
     };
     let layer = |name: &str| kept.get(name).and_then(Value::as_object);
     let raw_env = kept.get("rawEnv")?.as_object()?;
-    let user_agent_exported = raw_env.contains_key(USER_AGENT_VAR);
     let mut names: BTreeSet<&String> = BTreeSet::new();
-    for name in BUILD_CONFIG_LAYERS.iter().filter(|&&name| name != "env") {
+    for name in BUILD_CONFIG_LAYERS {
         names.extend(layer(name)?.keys());
     }
     let mut resolved = serde_json::Map::new();
     for name in names {
-        if user_agent_exported && name == "user-agent" {
+        let held_raw = EXPORTED_BY_NPM
+            .iter()
+            .any(|&(setting, var)| name == setting && raw_env.contains_key(var));
+        if held_raw {
             continue;
         }
         let value = BUILD_CONFIG_LAYERS
@@ -1134,6 +1149,33 @@ mod tests {
         let mut changed = nested(&top_level());
         changed["rawEnv"]["npm_config_python"] = json!("/usr/bin/python3");
         assert_ne!(keyed(changed), top);
+    }
+
+    #[test]
+    fn a_setting_only_the_environment_defines_is_keyed_on_its_parsed_value() {
+        // npm expands `${BUILD_MODE}` and leaves the variable as it was.
+        let mut a = top_level();
+        a["rawEnv"]["npm_config_fixture_build_mode"] = json!("${BUILD_MODE}");
+        let mut b = a.clone();
+        a["env"]["fixture-build-mode"] = json!(["string", "debug"]);
+        b["env"]["fixture-build-mode"] = json!(["string", "release"]);
+        assert_ne!(keyed(a), keyed(b));
+    }
+
+    #[test]
+    fn a_custom_setting_the_parent_exports_keeps_the_key() {
+        // The parent read it from its project `.npmrc` and exported it. The nested npm, in another
+        // project, reads it from the environment only.
+        let mut top = top_level();
+        top["project"]["fixture-build-mode"] = json!(["string", "custom"]);
+        top["rawEnv"]["npm_config_fixture_build_mode"] = json!("custom");
+        let mut nested = nested(&top);
+        nested["project"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fixture-build-mode");
+        nested["env"]["fixture-build-mode"] = json!(["string", "custom"]);
+        assert_eq!(keyed(nested), keyed(top));
     }
 
     #[test]
