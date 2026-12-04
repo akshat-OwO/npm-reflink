@@ -933,7 +933,11 @@ stop_mirror() {
 # one cold install per tool family (npm, pnpm, bun) with the lockfile, one
 # without it when a -nolock scenario runs, and one that adds the update
 # scenario's dependencies when it runs. npm-reflink fetches through npm's
-# pacote, so the npm installs cover it. A marker per repo, family and mode
+# pacote, so the npm installs cover its lockfile installs. Without a lockfile,
+# its Resolution Prefetch may guess versions npm doesn't install, so
+# npm-reflink-install records its own -nolock and update installs: a wrong
+# guess then pays for its request on replay, as on a live registry, instead of
+# missing the mirror. A marker per repo, family and mode
 # keeps later runs in the same scratch directory from recording again, so they
 # replay the same packuments. Delete <work-dir>/registry to record afresh.
 record_mirror() {
@@ -945,7 +949,8 @@ record_mirror() {
   local families=() t
   for t in "$@"; do
     case "$t" in
-      npm-ci | npm-install | npm-reflink | npm-reflink-install) families+=("npm") ;;
+      npm-ci | npm-install | npm-reflink) families+=("npm") ;;
+      npm-reflink-install) families+=("npm" "npm-reflink") ;;
       pnpm | bun) families+=("$t") ;;
     esac
   done
@@ -963,6 +968,8 @@ record_mirror() {
   mkdir -p "${MIRROR_DIR}/recorded"
   for family in $(printf '%s\n' "${families[@]}" | sort -u); do
     for mode in "${modes[@]}"; do
+      # Its lockfile installs fetch what npm ci fetches.
+      [ "$family" = "npm-reflink" ] && [ "$mode" = "lock" ] && continue
       marker="${MIRROR_DIR}/recorded/${repo}-${family}-${mode}"
       [ -f "$marker" ] && continue
       if [ "$started" = "0" ]; then
@@ -971,7 +978,9 @@ record_mirror() {
         started=1
       fi
       tool="$family"
-      if [ "$family" = "npm" ]; then
+      if [ "$family" = "npm-reflink" ]; then
+        tool="npm-reflink-install"
+      elif [ "$family" = "npm" ]; then
         if [ "$mode" = "lock" ]; then tool="npm-ci"; else tool="npm-install"; fi
       fi
       local scenario="cold"
@@ -983,7 +992,11 @@ record_mirror() {
         run_tool_install "$tool" "$wt" "$tmp_cache" lock
         add_update_dependencies "$wt"
       fi
-      run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
+      if [ "$family" = "npm-reflink" ]; then
+        NPM_REFLINK_RESOLVE_PREFETCH_DRAIN=1 run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
+      else
+        run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
+      fi
       remove_worktree "$repo" "$work_dir" "$wt"
       touch "$marker"
     done

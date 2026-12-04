@@ -619,7 +619,12 @@ fn oversized_fast_path_answer_falls_back_with_the_extract_hook() {
             &cache,
             &store,
             CI,
-            &[("NPM_REFLINK_BIN", wrapper.as_str())],
+            // Resolution Prefetch would download the cold package ahead of the Extract Hook;
+            // this test counts the hook's own miss.
+            &[
+                ("NPM_REFLINK_BIN", wrapper.as_str()),
+                ("NPM_REFLINK_RESOLVE_PREFETCH", "0"),
+            ],
         ),
         None,
     );

@@ -192,6 +192,45 @@ fn open_service(opts: &WorkerOptions) -> Result<ExtractService<Materializer>, St
     Ok(ExtractService::new(bridge, materializer))
 }
 
+/// `npm-reflink ingest-stream`: unpacks the tarball arriving on stdin into the Package Store as
+/// `integrity` while it downloads (the hook pipes pacote's download in), and prints one JSON line,
+/// `{ "ok": true, "ingested": "streamed" | "present" }` or `{ "ok": false, "error": ... }`. Nothing
+/// is published unless the whole tarball's SHA-512 matches.
+pub fn run_ingest_stream(store_dir: Option<PathBuf>, integrity: &str) -> ExitCode {
+    let respond = |value: &Value, code: ExitCode| {
+        println!("{value}");
+        code
+    };
+    let integrity = match Integrity::parse(integrity) {
+        Ok(integrity) => integrity,
+        Err(err) => {
+            return respond(
+                &json!({ "ok": false, "error": err.to_string() }),
+                ExitCode::FAILURE,
+            );
+        }
+    };
+    let service = match open_service(&WorkerOptions {
+        store_dir,
+        cacache_dir: None,
+        threads: None,
+    }) {
+        Ok(service) => service,
+        Err(err) => return respond(&json!({ "ok": false, "error": err }), ExitCode::FAILURE),
+    };
+    let stdin = io::stdin();
+    match service.ingest_stream(&integrity, stdin.lock(), Path::new("<stdin>")) {
+        Ok(outcome) => respond(
+            &json!({ "ok": true, "ingested": outcome.as_str() }),
+            ExitCode::SUCCESS,
+        ),
+        Err(err) => respond(
+            &json!({ "ok": false, "error": err.to_string() }),
+            ExitCode::FAILURE,
+        ),
+    }
+}
+
 /// Writes one NDJSON line and flushes it, so the hook has it even if the worker dies next.
 fn write_line(stdout: &Mutex<io::Stdout>, message: &Value) -> io::Result<()> {
     let mut line = message.to_string();

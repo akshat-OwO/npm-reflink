@@ -68,6 +68,11 @@ enum Command {
     #[command(hide = true)]
     Worker(WorkerArgs),
 
+    /// Unpack the tarball arriving on stdin into the Package Store as it downloads, and print a
+    /// JSON outcome.
+    #[command(hide = true)]
+    IngestStream(IngestStreamArgs),
+
     /// Delete displaced `node_modules` directories previously parked under `<store>/v2/trash/`.
     #[command(hide = true)]
     ReapTrash(ReapTrashArgs),
@@ -82,6 +87,17 @@ struct ReapTrashArgs {
     /// Basenames (`.tmp-del-*`) directly under `<store>/v2/trash/` to delete.
     #[arg(required = true)]
     entries: Vec<OsString>,
+}
+
+#[derive(Debug, Args)]
+struct IngestStreamArgs {
+    /// Package Store root. Defaults to `$NPM_REFLINK_DIR` or `~/.npm-reflink`.
+    #[arg(long)]
+    store_dir: Option<PathBuf>,
+
+    /// The tarball's SHA-512 SRI; nothing is stored unless the tarball matches it.
+    #[arg(long)]
+    integrity: String,
 }
 
 #[derive(Debug, Args)]
@@ -232,6 +248,9 @@ fn main() -> ExitCode {
             cacache_dir: args.cacache_dir,
             threads: args.threads,
         }),
+        Some(Command::IngestStream(args)) => {
+            worker::run_ingest_stream(args.store_dir, &args.integrity)
+        }
         Some(Command::ReapTrash(args)) => run_reap_trash_cmd(args),
     }
 }

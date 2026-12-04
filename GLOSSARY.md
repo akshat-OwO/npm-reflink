@@ -16,6 +16,14 @@ _Avoid_: hydration, unpacking, extraction, linking
 Materializing `node_modules` directly from `package-lock.json` before npm's Arborist loads, when the lockfile and manifest are in sync.
 _Avoid_: bypass, direct install, Tier 1
 
+**Fast-Path Prefetch**:
+Downloading and ingesting missing tarballs named by an eligible lockfile through npm before running a Fast-Path Install.
+_Avoid_: cold prefetch, tarball prewarm
+
+**Resolution Prefetch**:
+Speculatively fetching registry packuments and candidate tarballs in parallel during an Arborist resolution so metadata and Store Entries are already local when npm resolves and extracts.
+_Avoid_: metadata prewarm, graph pre-fetch, eager resolve
+
 **Extract Hook**:
 Intercepting npm's `pacote.extract` step inside a full Arborist run so packages are materialized from or ingested into the Package Store.
 _Avoid_: Tier 2, monkey-patch, pacote wrapper

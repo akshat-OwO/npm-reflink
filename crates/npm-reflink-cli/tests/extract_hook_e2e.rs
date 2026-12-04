@@ -291,7 +291,9 @@ impl Harness {
             &self.hook,
             true,
         );
-        cmd.args(args);
+        // These tests cover the Extract Hook's own misses and Ingestion; Resolution Prefetch,
+        // which would download the tarballs first, has `resolution_prefetch_e2e`.
+        cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0").args(args);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -316,14 +318,16 @@ impl Harness {
     fn under_umask(&self, project: &Path, args: &[&str], umask: &str, hooked: bool) -> Output {
         let cache = project.with_extension("cache");
         let cmd = if hooked {
-            hooked_npm_cmd(
+            let mut cmd = hooked_npm_cmd(
                 project,
                 self.tmp.path(),
                 &cache,
                 &self.store,
                 &self.hook,
                 true,
-            )
+            );
+            cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
+            cmd
         } else {
             isolated_npm_cmd(project, self.tmp.path(), &cache)
         };
@@ -792,6 +796,7 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
             let cache = project.with_extension("cache");
             let mut cmd = hooked_npm_cmd(&project, h.tmp.path(), &cache, &h.store, &h.hook, true);
             cmd.args(INSTALL_ARGS)
+                .env("NPM_REFLINK_RESOLVE_PREFETCH", "0")
                 .env("NPM_REFLINK_BIN", &wrapper)
                 .env("FAKE_WORKER_LOG", &fake_log);
             // Only `hang` tests the worker timeout; `crash` keeps the default timeout so CPU
