@@ -2192,13 +2192,22 @@ fn synthesize_omitted_bundles_into_plan(
             )));
         }
     };
-    let mut optional_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Merge by location: a bundler whose children the lockfile lists has them in both plans.
+    let index: BTreeMap<String, usize> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.path.clone(), idx))
+        .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
     for node in replanned.nodes {
-        if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
+        if let Some(existing) = index
+            .get(&node.path)
+            .and_then(|&idx| plan.nodes.get_mut(idx))
+        {
+            existing.optional_set = node.optional_set;
+        } else if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
             bundled.push(node);
-        } else {
-            optional_sets.insert(node.path, node.optional_set);
         }
     }
     if opts.debug {
@@ -2207,11 +2216,6 @@ fn synthesize_omitted_bundles_into_plan(
              Entries",
             bundled.len()
         );
-    }
-    for node in &mut plan.nodes {
-        if let Some(set) = optional_sets.remove(&node.path) {
-            node.optional_set = set;
-        }
     }
     plan.nodes.extend(bundled);
     plan.nodes.sort_by(|a, b| {

@@ -667,6 +667,75 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         assert_eq!(added(&h_out), added(&v_out), "{label}");
     }
 
+    // One bundler's children listed and another's omitted (an alias of the same package): each
+    // bundled package is planned once, so its scripts run as often as with vanilla npm.
+    let mixed_pkg = json!({
+        "name": "mixed-bundle-demo",
+        "version": "1.0.0",
+        "dependencies": {
+            "bundler-pkg": "1.0.0",
+            "bundler-alias": "npm:bundler-pkg@1.0.0",
+            "shared-dep": "2.0.0",
+        },
+    });
+    let mixed_seed = make_project(&work.path().join("seed-mixed"), &registry, &mixed_pkg);
+    let mixed_seed_out = isolated_npm_cmd(&mixed_seed, &scratch, &vanilla_cache)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_success("seed mixed vanilla npm install", &mixed_seed_out);
+    let mut mixed_lock: Value =
+        serde_json::from_str(&fs::read_to_string(mixed_seed.join("package-lock.json")).unwrap())
+            .unwrap();
+    let mixed_packages = mixed_lock["packages"].as_object_mut().unwrap();
+    let before = mixed_packages.len();
+    mixed_packages.retain(|loc, entry| {
+        !(loc.starts_with("node_modules/bundler-alias/")
+            && entry.get("inBundle") == Some(&json!(true)))
+    });
+    assert_eq!(before - mixed_packages.len(), 3);
+    assert!(mixed_packages.contains_key("node_modules/bundler-pkg/node_modules/inner-a"));
+    let mixed_lock = format!("{}\n", serde_json::to_string_pretty(&mixed_lock).unwrap());
+    let mixed_project = |name: &str| -> PathBuf {
+        let dir = make_project(&work.path().join(name), &registry, &mixed_pkg);
+        fs::write(dir.join("package-lock.json"), &mixed_lock).unwrap();
+        dir
+    };
+    let v_mixed = mixed_project("v-mixed");
+    let h_mixed = mixed_project("h-mixed");
+    let v_mixed_log = work.path().join("v-mixed.log");
+    let h_mixed_log = work.path().join("h-mixed.log");
+    let v_mixed_out = isolated_npm_cmd(&v_mixed, &scratch, &vanilla_cache)
+        .arg("ci")
+        .env("BUNDLE_LOG", &v_mixed_log)
+        .output()
+        .unwrap();
+    assert_success("vanilla mixed ci", &v_mixed_out);
+    let h_mixed_out = hooked_npm_cmd(&h_mixed, &scratch, &hooked_cache, &store, &hook, true)
+        .arg("ci")
+        .env("BUNDLE_LOG", &h_mixed_log)
+        .output()
+        .unwrap();
+    assert_success("hooked mixed ci", &h_mixed_out);
+    let h_mixed_err = stderr(&h_mixed_out);
+    assert!(
+        h_mixed_err.contains("fast-path status=done")
+            && h_mixed_err.contains("bundled packages missing from the lockfile: added 3"),
+        "expected a Fast-Path Install adding only the alias's bundled packages:\n{h_mixed_err}"
+    );
+    assert_project_matches(&v_mixed, &h_mixed);
+    let h_mixed_lines = read_sorted_log(&h_mixed_log);
+    assert_eq!(
+        h_mixed_lines
+            .iter()
+            .filter(|line| *line == "inner-a-postinstall")
+            .count(),
+        2,
+        "one `inner-a` postinstall per bundler copy"
+    );
+    assert_eq!(h_mixed_lines, read_sorted_log(&v_mixed_log));
+    assert_eq!(added(&h_mixed_out), added(&v_mixed_out));
+
     // `npm install` over that tree falls back: npm writes the bundled entries into
     // `package-lock.json`, as vanilla npm does, and the next `npm install` is a no-op.
     let vanilla = work.path().join("v-ci");
