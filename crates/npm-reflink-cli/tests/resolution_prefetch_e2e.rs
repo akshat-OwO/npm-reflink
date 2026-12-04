@@ -800,3 +800,66 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
         "{requests:?}\n{err}"
     );
 }
+
+/// The `allow-remote` exemption follows Arborist's `#isRegistryResolvedTarball`, on the URL npm
+/// actually fetches: a URL that `replace-registry-host` moves, for example a scoped tarball that
+/// `always` sends to the default registry, gets none.
+#[test]
+fn allow_remote_exemption_matches_arborist_after_registry_rewrites() {
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((node, npm_dir)) = detect_active_npm_runtime() else {
+        return;
+    };
+    const SCRIPT: &str = r#"
+const { registryExemption } = require(process.argv[1]);
+const { pickRegistry } = require(require.resolve('npm-registry-fetch', { paths: [process.argv[2]] }));
+const r1 = 'https://r1.example/';
+const r2 = 'https://r2.example/scoped/';
+const scoped = 'https://r2.example/scoped/@s/x/-/x-1.0.0.tgz';
+const cases = {
+  defaultRegistry: ['foo', 'https://r1.example/foo/-/foo-1.0.0.tgz', true, { registry: r1 }],
+  nonRegistryEdge: ['foo', 'https://r1.example/foo/-/foo-1.0.0.tgz', false, { registry: r1 }],
+  scopedRegistry: ['@s/x', scoped, true, { registry: r1, '@s:registry': r2 }],
+  scopedRewrittenAlways: ['@s/x', scoped, true, { registry: r1, '@s:registry': r2, replaceRegistryHost: 'always' }],
+  scopedRewrittenByUrl: ['@s/x', scoped, true, { registry: r1, '@s:registry': r2, replaceRegistryHost: 'https://r2.example/scoped' }],
+  scopedNever: ['@s/x', scoped, true, { registry: r1, '@s:registry': r2, replaceRegistryHost: 'never' }],
+  npmjsPinBehindMirror: ['foo', 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz', true, { registry: r1 }],
+  npmjsPinNever: ['foo', 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz', true, { registry: r1, replaceRegistryHost: 'never' }],
+  npmjsDefault: ['foo', 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz', true, { registry: 'https://registry.npmjs.org/' }],
+  outsideRegistryPath: ['foo', 'https://r1.example/other/foo-1.0.0.tgz', true, { registry: 'https://r1.example/npm/' }],
+  insideRegistryPath: ['foo', 'https://r1.example/npm/foo/-/foo-1.0.0.tgz', true, { registry: 'https://r1.example/npm/', replaceRegistryHost: 'never' }],
+};
+const out = {};
+for (const [label, [name, resolved, edges, opts]] of Object.entries(cases)) {
+  out[label] = registryExemption(name, resolved, edges, opts, pickRegistry);
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new(node)
+        .args(["-e", SCRIPT, hook])
+        .arg(&npm_dir)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({
+            "defaultRegistry": true,
+            "nonRegistryEdge": false,
+            "scopedRegistry": true,
+            "scopedRewrittenAlways": false,
+            "scopedRewrittenByUrl": false,
+            "scopedNever": true,
+            "npmjsPinBehindMirror": false,
+            "npmjsPinNever": false,
+            "npmjsDefault": true,
+            "outsideRegistryPath": false,
+            "insideRegistryPath": true,
+        })
+    );
+}

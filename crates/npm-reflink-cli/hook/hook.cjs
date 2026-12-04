@@ -3002,6 +3002,84 @@ function lockedInstallSet(packages, installable, isRegistrySpec) {
 // Arborist reading packuments through the prefetch, and settles the prefetch once it returns.
 // `ctx.inflight` maps a SHA-512 to the download and Ingestion of its tarball, for the Extract Hook
 // to wait on; `ctx.prefetched` collects what this run downloaded into the Package Store.
+// Whether `replace-registry-host` leaves `url` where it is, both as Arborist's `#registryResolved`
+// rewrites a lockfile URL (a host, or a URL prefix) and as pacote's `RemoteFetcher` rewrites the
+// spec the prefetch hands it (a host). Only then is the URL npm checks the one the prefetch
+// requests.
+function unrewrittenByRegistryHost(url, opts) {
+  const rrh =
+    !opts.replaceRegistryHost || opts.replaceRegistryHost === 'npmjs'
+      ? 'registry.npmjs.org'
+      : String(opts.replaceRegistryHost);
+  if (rrh === 'never') {
+    return true;
+  }
+  let registry;
+  try {
+    registry = new URL(opts.registry || 'https://registry.npmjs.org');
+  } catch {
+    return false;
+  }
+  const registryPath = registry.pathname.replace(/\/$/, '');
+  const hasPrefix = (pathname, prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`);
+  // pacote: the whole path moves onto the configured registry's origin.
+  if ((rrh === 'always' || rrh === url.host) && new URL(url.pathname, registry).href !== url.href) {
+    return false;
+  }
+  // Arborist: the host (and, for a URL value, its path prefix) moves onto the registry.
+  let match = null;
+  try {
+    match = new URL(rrh);
+  } catch {
+    match = null;
+  }
+  const matchHost = match ? match.hostname : rrh;
+  const matchPath = match ? match.pathname.replace(/\/$/, '') : null;
+  if (
+    (rrh === 'always' || matchHost === url.hostname) &&
+    (!matchPath || hasPrefix(url.pathname, matchPath))
+  ) {
+    const moved = new URL(url.href);
+    moved.protocol = registry.protocol;
+    moved.hostname = registry.hostname;
+    moved.port = registry.port;
+    if (matchPath) {
+      moved.pathname = registryPath + url.pathname.slice(matchPath.length);
+    } else if (registryPath && !hasPrefix(url.pathname, registryPath)) {
+      moved.pathname = registryPath + url.pathname;
+    }
+    if (moved.href !== url.href) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Arborist's `#isRegistryResolvedTarball` for a prefetch download of `name` from `resolved`:
+// every edge in is a registry spec (`registryEdges`), and the URL npm fetches is on the registry
+// `pickRegistry` (npm-registry-fetch's) picks for `name`. Only then does reify pass
+// `allowRemote: 'all'` (npm 11 and 12); otherwise pacote applies the user's `allow-remote`, and
+// under a restrictive one refuses before it makes a request, leaving the package to npm. A URL
+// that `replace-registry-host` moves gets no exemption: the hook doesn't follow the rewrite.
+function registryExemption(name, resolved, registryEdges, opts, pickRegistry) {
+  if (!registryEdges) {
+    return false;
+  }
+  let url;
+  let registry;
+  try {
+    url = new URL(resolved);
+    registry = new URL(pickRegistry(name, opts));
+  } catch {
+    return false;
+  }
+  if (!unrewrittenByRegistryHost(url, opts)) {
+    return false;
+  }
+  const prefix = registry.pathname.replace(/\/?$/, '/');
+  return url.origin === registry.origin && (prefix === '/' || url.pathname.startsWith(prefix));
+}
+
 function startResolutionPrefetch(ctx, arb, options) {
   const { fs, path, pacote, deps, stats } = ctx;
   const opts = { ...(arb.options || {}), ...(options || {}) };
@@ -3419,28 +3497,10 @@ function startResolutionPrefetch(ctx, arb, options) {
     return Boolean(ra && rb && ra.href === rb.href);
   }
 
-  // Arborist's `#isRegistryResolvedTarball`: every edge in is a registry spec, and `resolved` is on
-  // the registry npm picks for `name`. Only then does reify pass `allowRemote: 'all'` (npm 11 and
-  // 12); otherwise pacote applies the user's `allow-remote`, and under a restrictive one refuses
-  // before it makes a request, leaving the package to npm.
   function registryResolved(job) {
     const registryEdges =
       typeof job.registryEdges === 'function' ? job.registryEdges() : job.registryEdges;
-    if (!registryEdges) {
-      return false;
-    }
-    const registry = registryFor(job.name);
-    let url;
-    try {
-      url = new URL(job.resolved);
-    } catch {
-      return false;
-    }
-    if (!registry) {
-      return false;
-    }
-    const prefix = registry.pathname.replace(/\/?$/, '/');
-    return url.origin === registry.origin && (prefix === '/' || url.pathname.startsWith(prefix));
+    return registryExemption(job.name, job.resolved, registryEdges, opts, deps.pickRegistry);
   }
 
   const queuedIntegrity = new Set();
@@ -5921,8 +5981,10 @@ function installExtractHook(
 })();
 
 // For tests: requiring the hook outside npm installs nothing and exposes the config encoder and
-// loader, the build cache key inputs, and the build cache planner of npm's path.
+// loader, the build cache key inputs, the build cache planner of npm's path, and Resolution
+// Prefetch's `allow-remote` exemption.
 module.exports = {
+  registryExemption,
   encodeConfigValue,
   encodeConfigLayer,
   subtreeDigest,
