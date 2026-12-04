@@ -179,6 +179,11 @@ impl Fixture {
     /// A project without a lockfile: `app-a`, the `npm:shared@^2` alias, the dev tool, and an
     /// override pinning `pinned` to 1.0.0.
     fn project(&self, label: &str) -> PathBuf {
+        self.project_with(label, &json!({}))
+    }
+
+    /// [`Fixture::project`] with `extra` added to its dependencies.
+    fn project_with(&self, label: &str, extra: &Value) -> PathBuf {
         let dir = self.scratch.path().join("projects").join(label);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -186,13 +191,18 @@ impl Fixture {
             format!("registry={}/\n", self.registry.url("")),
         )
         .unwrap();
-        let root = json!({
+        let mut root = json!({
             "name": "resolution-prefetch-fixture",
             "version": "1.0.0",
             "dependencies": { "app-a": "^1.0.0", "aliased": "npm:shared@^2.0.0" },
             "devDependencies": { "dev-tool": "^1.0.0" },
             "overrides": { "pinned": "1.0.0" },
         });
+        if let Value::Object(extra) = extra {
+            for (name, spec) in extra {
+                root["dependencies"][name] = spec.clone();
+            }
+        }
         fs::write(
             dir.join("package.json"),
             serde_json::to_string_pretty(&root).unwrap(),
@@ -580,5 +590,213 @@ fn a_cold_fast_path_install_streams_large_tarballs_into_the_store() {
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),
         false,
+    );
+}
+
+/// Runs `cmd` to completion, or panics after `secs` seconds instead of hanging the suite.
+#[cfg(test)]
+fn output_within(cmd: &mut Command, secs: u64) -> Output {
+    use std::{
+        io::Read as _,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut buf = Vec::new();
+        out_pipe.read_to_end(&mut buf).unwrap();
+        buf
+    });
+    let err = thread::spawn(move || {
+        let mut buf = Vec::new();
+        err_pipe.read_to_end(&mut buf).unwrap();
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "still running after {secs}s:\n{}",
+                String::from_utf8_lossy(&err.join().unwrap())
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
+#[test]
+fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    // `ingest-stream` exits without reading a byte, so writes back up and the pipe closes while
+    // the download is paused. Every other call runs the real binary.
+    let wrapper = fx.scratch.path().join("npm-reflink-early-exit");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = ingest-stream ]; then exit 0; fi\nexec '{}' \"$@\"\n",
+            bin_path().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let hooked = fx.project("hooked");
+    let out = output_within(
+        fx.hooked_cmd(
+            &hooked,
+            &fx.cache("hooked"),
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .env("NPM_REFLINK_BIN", &wrapper),
+        120,
+    );
+    assert_ok(&out, "hooked npm install");
+    let err = stderr(&out);
+    let requests = fx.take_requests();
+    // The download finished through pacote, and the Package Store took `big-blob` from
+    // `_cacache`: reify served it from the store without a request of its own.
+    assert_eq!(
+        counts(&requests)
+            .get(tarball_path("big-blob", "1.0.0").as_str())
+            .copied(),
+        Some(1),
+        "{requests:?}\n{err}"
+    );
+    assert!(err.contains("tarballs finally"), "{err}");
+    assert!(err.contains("(0 streamed)"), "{err}");
+    let helper_misses = assert_plat_helper(&requests, &err);
+    let (hits, prefetched, misses) = extract_counts(&err);
+    assert_eq!(misses, helper_misses, "{err}");
+    assert!(hits > 0 && prefetched == hits, "{err}");
+}
+
+#[test]
+fn omit_peer_downloads_no_peer_only_tarball() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let args = ["install", "--omit=peer", "--no-audit", "--no-fund"];
+    let vanilla = fx.project("vanilla");
+    fx.vanilla(&vanilla, &args);
+    let vanilla_requests = fx.take_requests();
+    assert!(!vanilla_requests.contains(&tarball_path("peer-x", "1.0.0")));
+
+    let hooked = fx.project("hooked");
+    let out = fx.hooked(&hooked, &fx.cache("hooked"), &args);
+    let err = stderr(&out);
+    let requests = fx.take_requests();
+    assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
+    assert!(
+        !requests.contains(&tarball_path("peer-x", "1.0.0")),
+        "{requests:?}\n{err}"
+    );
+    let mut expected: Vec<&String> = vanilla_requests.iter().collect();
+    let mut actual: Vec<&String> = requests.iter().collect();
+    expected.sort();
+    expected.dedup();
+    actual.sort();
+    assert_eq!(actual, expected, "{err}");
+}
+
+/// npm 11 and later gate URL dependencies with `allow-remote`. Arborist exempts a tarball only
+/// when every edge to it is a registry spec and its URL is on that package's registry, and so does
+/// the prefetch: under `allow-remote=none` it still downloads every registry package, but never a
+/// URL dependency npm refuses, even one whose URL is on the registry.
+#[test]
+fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
+    if !assert_npm_available() || npm_major_version().is_some_and(|major| major <= 10) {
+        return;
+    }
+    let fx = Fixture::new();
+    let remote = format!("{}{}", fx.registry.url(""), tarball_path("extra", "1.0.0"));
+    let remote_deps = json!({ "remote-dep": remote });
+    let ci = |project: &Path, label: &str| {
+        fx.hooked_cmd(
+            project,
+            &fx.cache(label),
+            &["ci", "--allow-remote=none", "--no-audit", "--no-fund"],
+        )
+        .env("NPM_REFLINK_FAST_PATH", "0")
+        .output()
+        .unwrap()
+    };
+
+    // Registry packages only: every tarball is prefetched, and npm extracts each from the store.
+    let locked = fx.project("locked");
+    fx.vanilla(
+        &locked,
+        &["install", "--allow-remote=all", "--no-audit", "--no-fund"],
+    );
+    fx.take_requests();
+    let out = ci(&locked, "registry-only");
+    assert_ok(&out, "hooked npm ci --allow-remote=none");
+    let err = stderr(&out);
+    let requests = fx.take_requests();
+    let helper_misses = assert_plat_helper(&requests, &err);
+    let (hits, prefetched, misses) = extract_counts(&err);
+    assert_eq!(misses, helper_misses, "{err}");
+    assert!(hits > 0 && prefetched == hits, "{err}");
+
+    // A URL dependency on the registry's own host: npm refuses it, and the prefetch never
+    // requests it either.
+    let with_remote = fx.project_with("with-remote", &remote_deps);
+    fx.vanilla(
+        &with_remote,
+        &["install", "--allow-remote=all", "--no-audit", "--no-fund"],
+    );
+    fx.take_requests();
+    let vanilla_ci = isolated_npm_cmd(&with_remote, fx.scratch.path(), &fx.cache("vanilla-ci"))
+        .args(["ci", "--allow-remote=none", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        !vanilla_ci.status.success(),
+        "vanilla npm ci should refuse the URL dependency"
+    );
+    assert!(
+        stderr(&vanilla_ci).contains("EALLOWREMOTE"),
+        "{}",
+        stderr(&vanilla_ci)
+    );
+    assert!(!fx.take_requests().contains(&tarball_path("extra", "1.0.0")));
+
+    let hooked = fx.project_with("hooked-remote", &remote_deps);
+    fs::copy(
+        with_remote.join("package-lock.json"),
+        hooked.join("package-lock.json"),
+    )
+    .unwrap();
+    let out = ci(&hooked, "with-remote");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), vanilla_ci.status.code(), "{err}");
+    assert!(err.contains("EALLOWREMOTE"), "{err}");
+    let requests = fx.take_requests();
+    assert!(
+        !requests.contains(&tarball_path("extra", "1.0.0")),
+        "{requests:?}\n{err}"
     );
 }

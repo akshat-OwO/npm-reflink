@@ -1726,6 +1726,20 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
       let buffered = [];
       let size = 0;
       let child = null;
+      // `child.stdin` while the child takes bytes. A pipe or child that fails drops out: pacote
+      // keeps reading, verifies the tarball and writes `_cacache`, which serves instead.
+      let sink = null;
+      let paused = false;
+      const unpause = () => {
+        if (paused) {
+          paused = false;
+          stream.resume();
+        }
+      };
+      const detach = () => {
+        sink = null;
+        unpause();
+      };
       const start = () => {
         let out = '';
         try {
@@ -1738,15 +1752,20 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
           streaming = null;
           return;
         }
-        // A worker that died early: the bytes go nowhere, and `_cacache` serves instead.
-        child.stdin.on('error', () => {});
+        sink = child.stdin;
+        sink.on('error', detach);
+        sink.on('close', detach);
         streaming = new Promise((done) => {
           child.stdout.setEncoding('utf8');
           child.stdout.on('data', (chunk) => {
             out += chunk;
           });
-          child.on('error', () => done(null));
+          child.on('error', () => {
+            detach();
+            done(null);
+          });
           child.on('close', () => {
+            detach();
             try {
               done(JSON.parse(out.trim()));
             } catch {
@@ -1755,15 +1774,18 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
           });
         });
         for (const chunk of buffered) {
-          child.stdin.write(chunk);
+          if (sink) {
+            sink.write(chunk);
+          }
         }
         buffered = null;
       };
       stream.on('data', (chunk) => {
-        if (child) {
-          if (!child.stdin.write(chunk)) {
+        if (sink) {
+          if (!sink.write(chunk) && sink) {
+            paused = true;
             stream.pause();
-            child.stdin.once('drain', () => stream.resume());
+            sink.once('drain', unpause);
           }
           return;
         }
@@ -1777,8 +1799,8 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
         }
       });
       stream.on('end', () => {
-        if (child) {
-          child.stdin.end();
+        if (sink) {
+          sink.end();
         }
         resolve();
       });
@@ -2762,7 +2784,12 @@ const RESOLVE_HEAP_SHARE = 0.5;
 const DEP_PROD = 1;
 const DEP_REQUIRED = 2;
 const DEP_INSTALLABLE = 4;
-const DEP_ALL = DEP_PROD | DEP_REQUIRED | DEP_INSTALLABLE;
+// Reached through an edge other than a peer's: npm's `omit=peer` leaves the rest out.
+const DEP_NOT_PEER = 8;
+const DEP_ALL = DEP_PROD | DEP_REQUIRED | DEP_INSTALLABLE | DEP_NOT_PEER;
+// An alias edge whose name picks another registry than the package's own. Arborist picks the
+// registry by the alias, so the walk can't establish npm's `allow-remote` exemption. Not inherited.
+const DEP_CROSS_REGISTRY = 16;
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 
 // The switch that turns Resolution Prefetch off, or `null`.
@@ -2785,6 +2812,7 @@ function loadResolutionDeps(path, npmDir, arboristLib) {
     semver: load('semver'),
     checkPlatform: load('npm-install-checks').checkPlatform,
     mapWorkspaces: load('@npmcli/map-workspaces'),
+    pickRegistry: load('npm-registry-fetch').pickRegistry,
     releaseAge: null,
   };
   try {
@@ -2793,8 +2821,12 @@ function loadResolutionDeps(path, npmDir, arboristLib) {
   } catch {
     // Older npm: `before` applies to every package.
   }
-  if (typeof deps.npa !== 'function' || typeof deps.pickManifest !== 'function') {
-    throw new Error('unsupported npm-package-arg or npm-pick-manifest');
+  if (
+    typeof deps.npa !== 'function' ||
+    typeof deps.pickManifest !== 'function' ||
+    typeof deps.pickRegistry !== 'function'
+  ) {
+    throw new Error('unsupported npm-package-arg, npm-pick-manifest or npm-registry-fetch');
   }
   return deps;
 }
@@ -2885,10 +2917,13 @@ async function readLockedPackages(fs, path, root) {
 // The lockfile `packages` locations npm installs on this platform: those reached from the root
 // and its workspaces through dependency edges, resolved as Node resolves them, without passing
 // through a package whose `os`, `cpu` or `libc` excludes this platform. npm leaves such an optional
-// package out, with everything only it depends on (Arborist's inert optional set).
-function lockedInstallSet(packages, installable) {
+// package out, with everything only it depends on (Arborist's inert optional set). `nonRegistry`
+// holds the locations some edge reaches with a spec that isn't a registry one (Arborist's
+// `isRegistryDependency` is false for those).
+function lockedInstallSet(packages, installable, isRegistrySpec) {
   const visited = new Set();
   const reached = new Set();
+  const nonRegistry = new Set();
   const queue = [];
   const reach = (location) => {
     let at = location;
@@ -2936,26 +2971,30 @@ function lockedInstallSet(packages, installable) {
   while (queue.length > 0) {
     const from = queue.shift();
     const entry = packages[from];
-    const names = new Set();
+    // Each name, and whether every spec for it is a registry one.
+    const names = new Map();
     // The root and workspaces install their dev dependencies too.
     const fields = from.includes('node_modules/')
       ? ['dependencies', 'optionalDependencies', 'peerDependencies']
       : DEP_FIELDS;
     for (const field of fields) {
       if (entry[field] && typeof entry[field] === 'object') {
-        for (const name of Object.keys(entry[field])) {
-          names.add(name);
+        for (const [name, spec] of Object.entries(entry[field])) {
+          names.set(name, names.get(name) !== false && isRegistrySpec(name, spec));
         }
       }
     }
-    for (const name of names) {
+    for (const [name, registry] of names) {
       const to = resolve(from, name);
       if (to) {
+        if (!registry) {
+          nonRegistry.add(to);
+        }
         reach(to);
       }
     }
   }
-  return reached;
+  return { reached, nonRegistry };
 }
 
 // Starts a Resolution Prefetch for one `buildIdealTree(options)` call on `arb`. Returns `null` when
@@ -3261,7 +3300,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       }
     }
     if (mani) {
-      visit(mani, flags);
+      visit(mani, name !== mani.name && !sameRegistry(name, mani.name) ? flags | DEP_CROSS_REGISTRY : flags);
     }
   }
 
@@ -3295,7 +3334,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       local.versions += 1;
     }
     considerTarball(node);
-    walk(mani, node.flags, null, false);
+    walk(mani, node.flags & ~DEP_CROSS_REGISTRY, null, false);
   }
 
   // Follows a manifest's edges as Arborist would: optional dependencies win over dependencies,
@@ -3317,7 +3356,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       if (peers && typeof peers === 'object') {
         for (const [name, raw] of Object.entries(peers)) {
           if (!(meta[name] && meta[name].optional)) {
-            edges.set(name, [raw, flags]);
+            edges.set(name, [raw, flags & ~DEP_NOT_PEER]);
           }
         }
       }
@@ -3350,20 +3389,62 @@ function startResolutionPrefetch(ctx, arb, options) {
     if (
       !(flags & DEP_INSTALLABLE) ||
       (omit.has('dev') && !(flags & DEP_PROD)) ||
-      (omit.has('optional') && !(flags & DEP_REQUIRED))
+      (omit.has('optional') && !(flags & DEP_REQUIRED)) ||
+      (omit.has('peer') && !(flags & DEP_NOT_PEER))
     ) {
       return;
     }
     node.tarball = true;
+    // The walk follows registry specs only, so every edge it saw is a registry one.
     queueTarball(
       mani.name,
       mani.dist && typeof mani.dist.tarball === 'string' ? mani.dist.tarball : null,
       pickSha512(mani.dist && mani.dist.integrity),
+      () => !(node.flags & DEP_CROSS_REGISTRY),
     );
   }
 
+  // The registry npm fetches `name` from (npm-registry-fetch's `pickRegistry`), or null.
+  function registryFor(name) {
+    try {
+      return new URL(deps.pickRegistry(name, opts));
+    } catch {
+      return null;
+    }
+  }
+
+  function sameRegistry(a, b) {
+    const ra = registryFor(a);
+    const rb = registryFor(b);
+    return Boolean(ra && rb && ra.href === rb.href);
+  }
+
+  // Arborist's `#isRegistryResolvedTarball`: every edge in is a registry spec, and `resolved` is on
+  // the registry npm picks for `name`. Only then does reify pass `allowRemote: 'all'` (npm 11 and
+  // 12); otherwise pacote applies the user's `allow-remote`, and under a restrictive one refuses
+  // before it makes a request, leaving the package to npm.
+  function registryResolved(job) {
+    const registryEdges =
+      typeof job.registryEdges === 'function' ? job.registryEdges() : job.registryEdges;
+    if (!registryEdges) {
+      return false;
+    }
+    const registry = registryFor(job.name);
+    let url;
+    try {
+      url = new URL(job.resolved);
+    } catch {
+      return false;
+    }
+    if (!registry) {
+      return false;
+    }
+    const prefix = registry.pathname.replace(/\/?$/, '/');
+    return url.origin === registry.origin && (prefix === '/' || url.pathname.startsWith(prefix));
+  }
+
   const queuedIntegrity = new Set();
-  function queueTarball(name, resolved, integrity) {
+  function queueTarball(name, resolved, integrity, registryEdges) {
     if (!tarballs || settled || !integrity || !resolved || queuedIntegrity.has(integrity)) {
       return;
     }
@@ -3372,7 +3453,7 @@ function startResolutionPrefetch(ctx, arb, options) {
     }
     queuedIntegrity.add(integrity);
     tally.queued += 1;
-    queue.push({ name, resolved, integrity });
+    queue.push({ name, resolved, integrity, registryEdges });
     pump();
   }
 
@@ -3399,7 +3480,13 @@ function startResolutionPrefetch(ctx, arb, options) {
       }
       nodeModules = !installed && fs.existsSync(path.join(root, 'node_modules'));
     }
-    const installs = lockedInstallSet(lock.packages, installable);
+    const installs = lockedInstallSet(lock.packages, installable, (name, spec) => {
+      try {
+        return typeof spec === 'string' && Boolean(deps.npa.resolve(name, spec, root).registry);
+      } catch {
+        return false;
+      }
+    });
     for (const [location, entry] of Object.entries(lock.packages)) {
       if (settled) {
         return;
@@ -3418,7 +3505,8 @@ function startResolutionPrefetch(ctx, arb, options) {
         (omit.has('dev') && entry.dev) ||
         (omit.has('optional') && entry.optional) ||
         (omit.has('dev') && omit.has('optional') && entry.devOptional) ||
-        !installs.has(location)
+        (omit.has('peer') && entry.peer) ||
+        !installs.reached.has(location)
       ) {
         continue;
       }
@@ -3428,7 +3516,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       if (nodeModules && fs.existsSync(path.join(root, location, 'package.json'))) {
         continue;
       }
-      queueTarball(name, entry.resolved, integrity);
+      queueTarball(name, entry.resolved, integrity, !installs.nonRegistry.has(location));
     }
   }
 
@@ -3467,7 +3555,7 @@ function startResolutionPrefetch(ctx, arb, options) {
           ...baseOpts,
           resolved: job.resolved,
           // As Arborist's reify extracts a registry tarball (npm 11 and 12 `allow-remote`).
-          allowRemote: 'all',
+          ...(registryResolved(job) ? { allowRemote: 'all' } : {}),
           signal: abort.signal,
         },
         integrity: job.integrity,
@@ -3637,7 +3725,9 @@ function startResolutionPrefetch(ctx, arb, options) {
         if (target.packumentCache === shared) {
           target.packumentCache = inner;
         }
-        await lockSeeding;
+        if (tree) {
+          await lockSeeding;
+        }
         settle(tree);
       }
     },
