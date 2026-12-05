@@ -254,7 +254,7 @@ impl Fixture {
                      fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
                      if (process.env.GIT_PREP_FAIL) process.exit(1);\n\
                      if (process.env.GIT_PREP_FAIL_IF && fs.existsSync(process.env.GIT_PREP_FAIL_IF)) process.exit(1);\n\
-                     if (process.env.GIT_PREP_HOLD) { fs.writeFileSync(process.env.GIT_PREP_HOLD, ''); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); }\n\
+                     if (process.env.GIT_PREP_HOLD) { fs.writeFileSync(process.env.GIT_PREP_HOLD, ''); const until = Date.now() + 60000; const release = process.env.GIT_PREP_RELEASE; while (Date.now() < until && !(release && fs.existsSync(release))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); }\n\
                      fs.mkdirSync('dist', { recursive: true });\n\
                      fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
                 ),
@@ -1327,6 +1327,78 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
     // The next install drops a record whose tree is gone.
     let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
     assert!(!log.contains("retired"), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
+}
+
+/// A record that can't be removed once the install published (`<store>/v2/aside/` turned
+/// read-only while `prepare` ran) leaves the published Fast-Path install as it is: no fallback to
+/// npm. The next install drops the record.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn a_cleanup_error_after_publishing_keeps_the_fast_path() {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let set_mode = |p: &Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Permissions only bind a process that isn't root.
+    let probe = f.tmp.path().join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    set_mode(&probe, 0o555);
+    let enforced = fs::write(probe.join("file"), "").is_err();
+    set_mode(&probe, 0o755);
+    if !enforced {
+        return;
+    }
+    let dir = f.project("published", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let release = f.tmp.path().join("prepare-release");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[
+            ("GIT_PREP_HOLD", started.to_str().unwrap()),
+            ("GIT_PREP_RELEASE", release.to_str().unwrap()),
+        ],
+    );
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let records = f.store.join("v2/aside");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
+    set_mode(&records, 0o555);
+    fs::write(&release, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    set_mode(&records, 0o755);
+    let log = stderr(&out);
+    assert_success("hooked npm ci", &out);
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
+    assert_project_matches(&vanilla, &dir);
+
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
     assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
 }
 
