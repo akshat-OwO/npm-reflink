@@ -1748,8 +1748,38 @@ const fastPathFailed = new Set();
 // of this run, by `resolved`, one per failed node. After the fallback, the Extract Hook rejects
 // npm's extraction of each with its error instead of preparing it again, so the dependency's
 // lifecycle scripts run once, as under npm, and npm reports the failure, or skips an optional
-// dependency, as its own (ADR 0005). Not filled when `npm ci` will delete an existing tree first.
+// dependency, as its own (ADR 0005).
 const failedGitPreparations = new Map();
+
+// Whether `npm ci` in `projectDir` deletes something before it prepares a Git dependency: it
+// empties the root's and each workspace's `node_modules` first. Workspaces are taken from the
+// lockfile's folder entries (keys without a `node_modules` segment), which also counts linked
+// folders npm leaves alone. A preparation beside such a tree could see files npm's never does.
+function ciClearsATree(fs, path, projectDir) {
+  const dirs = [projectDir];
+  for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) {
+    let lock;
+    try {
+      lock = JSON.parse(fs.readFileSync(path.join(projectDir, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    const packages = lock && typeof lock.packages === 'object' && lock.packages ? lock.packages : {};
+    for (const key of Object.keys(packages)) {
+      if (key && !key.split('/').includes('node_modules')) {
+        dirs.push(path.join(projectDir, key));
+      }
+    }
+    break;
+  }
+  return dirs.some((dir) => {
+    try {
+      return fs.readdirSync(path.join(dir, 'node_modules')).length > 0;
+    } catch {
+      return false;
+    }
+  });
+}
 
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
 // and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
@@ -5440,6 +5470,14 @@ function installExtractHook(
             return { fallback: `git-prepare: ${req.location} is not a Git dependency of the plan` };
           }
         }
+        // npm would prepare only after emptying those trees, so it prepares, once, itself.
+        const projectDir =
+          typeof ctx.flat.localPrefix === 'string' && ctx.flat.localPrefix
+            ? ctx.flat.localPrefix
+            : process.cwd();
+        if (ctx.command === 'ci' && ciClearsATree(fs, path, projectDir)) {
+          return { fallback: 'git-prepare: npm ci empties an existing node_modules first' };
+        }
       }
       const prefetchStart = Date.now();
       const worker = prefetchWorker(ctx);
@@ -5450,20 +5488,6 @@ function installExtractHook(
         prepares.length,
       );
       let streamed = 0;
-      // `npm ci` deletes an existing `node_modules` before it extracts anything, so npm prepares
-      // without the tree this preparation saw. A failure here may not happen under npm, so it is
-      // left to npm's own attempt rather than handed over.
-      const projectDir =
-        typeof ctx.flat.localPrefix === 'string' && ctx.flat.localPrefix
-          ? ctx.flat.localPrefix
-          : process.cwd();
-      let treePresent = false;
-      try {
-        treePresent = fs.readdirSync(path.join(projectDir, 'node_modules')).length > 0;
-      } catch {
-        // No tree: npm prepares in the same state.
-      }
-      const handOverFailures = ctx.command !== 'ci' || !treePresent;
       const prepareOne = async (req) => {
         const node = byLocation.get(req.location);
         const entry = keys.nodes[req.location];
@@ -5481,11 +5505,9 @@ function installExtractHook(
             Boolean(entry.hosted),
           );
         } catch (err) {
-          if (handOverFailures) {
-            const failures = failedGitPreparations.get(node.resolved) || [];
-            failures.push(err);
-            failedGitPreparations.set(node.resolved, failures);
-          }
+          const failures = failedGitPreparations.get(node.resolved) || [];
+          failures.push(err);
+          failedGitPreparations.set(node.resolved, failures);
           const message = String((err && (err.code || err.message)) || err).split('\n')[0];
           throw new Error(`git prepare failed for ${req.location} (${message})`);
         }

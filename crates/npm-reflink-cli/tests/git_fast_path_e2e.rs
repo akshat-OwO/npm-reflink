@@ -253,6 +253,7 @@ impl Fixture {
                     "const fs = require('fs');\n\
                      fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
                      if (process.env.GIT_PREP_FAIL) process.exit(1);\n\
+                     if (process.env.GIT_PREP_FAIL_IF && fs.existsSync(process.env.GIT_PREP_FAIL_IF)) process.exit(1);\n\
                      fs.mkdirSync('dist', { recursive: true });\n\
                      fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
                 ),
@@ -1031,8 +1032,8 @@ fn git_dependency_preparation_follows_npm() {
     assert_eq!(git_record_count(&f.store), 1, "{log}");
     f.codeload_requests();
 
-    // `npm ci` deletes an existing tree before npm prepares, so a failure beside one may not be
-    // npm's: npm prepares again itself, and the outcome is still npm's.
+    // Over an existing tree, `npm ci` empties it before preparing, so the hook leaves the
+    // preparation to npm: `prepare` still runs as often as without the hook.
     let installed = f.project("failing-installed", true);
     f.copy_lockfile(&vanilla, &installed);
     fs::create_dir_all(installed.join("node_modules/stale")).unwrap();
@@ -1043,12 +1044,9 @@ fn git_dependency_preparation_follows_npm() {
         .unwrap();
     let log = stderr(&out);
     assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
-    assert!(
-        log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
-        "{log}"
-    );
-    assert!(!log.contains("git prepare already failed"), "{log}");
-    assert_eq!(f.prepare_runs() - before, 2 * vanilla_runs, "{log}");
+    assert!(log.contains(CI_EMPTIES_A_TREE), "{log}");
+    assert!(!log.contains("git prepare failed"), "{log}");
+    assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
     assert_eq!(
         npm_error_code(&log),
         npm_error_code(&stderr(&vanilla_out)),
@@ -1082,6 +1080,74 @@ fn git_dependency_preparation_follows_npm() {
     let built = |p: &Path| p.join("node_modules/git-tool/dist/cli.js").is_file();
     assert_eq!(built(&ignored), built(&ignored_vanilla));
     assert_project_matches(&ignored_vanilla, &ignored);
+}
+
+/// The fallback reason when `npm ci` would empty a `node_modules` before preparing.
+#[cfg(test)]
+const CI_EMPTIES_A_TREE: &str = "git-prepare: npm ci empties an existing node_modules first";
+
+/// `npm ci` empties the root's and each workspace's `node_modules` before it prepares a Git
+/// dependency, so the hook doesn't prepare beside such a tree: a `prepare` that fails only while
+/// a stale entry exists passes, as under npm, and runs as often as under npm.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_preparation_leaves_trees_npm_ci_empties_to_npm() {
+    if skip() {
+        return;
+    }
+    for stale in ["node_modules/stale", "ws/node_modules/stale"] {
+        let f = Fixture::new();
+        let package_json = f
+            .package_json
+            .replacen('{', "{\n  \"workspaces\": [\"ws\"],", 1);
+        let setup = |name: &str| {
+            let dir = f.project(name, true);
+            fs::write(dir.join("package.json"), &package_json).unwrap();
+            fs::create_dir_all(dir.join("ws")).unwrap();
+            fs::write(
+                dir.join("ws/package.json"),
+                "{\"name\":\"ws\",\"version\":\"1.0.0\"}\n",
+            )
+            .unwrap();
+            dir
+        };
+        let locked = setup("locked");
+        f.vanilla(&locked, &["install"]);
+        f.codeload_requests();
+        let run = |name: &str, hooked: bool| {
+            let dir = setup(name);
+            f.copy_lockfile(&locked, &dir);
+            fs::create_dir_all(dir.join(stale)).unwrap();
+            let marker = dir.join(stale);
+            let marker = marker.to_str().unwrap();
+            let before = f.prepare_runs();
+            let out = if hooked {
+                f.hooked_cmd(&dir, PRIVATE, &[("GIT_PREP_FAIL_IF", marker)])
+                    .output()
+                    .unwrap()
+            } else {
+                f.vanilla_cmd(&dir, &["ci"])
+                    .env("GIT_PREP_FAIL_IF", marker)
+                    .output()
+                    .unwrap()
+            };
+            f.codeload_requests();
+            (out, f.prepare_runs() - before)
+        };
+        let (vanilla_out, vanilla_runs) = run("vanilla", false);
+        assert!(vanilla_runs > 0, "{stale}: {}", stderr(&vanilla_out));
+        let (out, runs) = run("hooked", true);
+        let log = stderr(&out);
+        assert_eq!(
+            out.status.code(),
+            vanilla_out.status.code(),
+            "{stale}: {log}"
+        );
+        assert!(log.contains(CI_EMPTIES_A_TREE), "{stale}: {log}");
+        assert!(!log.contains("hook git prepared clone"), "{stale}: {log}");
+        assert_eq!(runs, vanilla_runs, "{stale}: {log}");
+    }
 }
 
 /// A Git edge moved to another repository while the node's `resolved` still names the old one
