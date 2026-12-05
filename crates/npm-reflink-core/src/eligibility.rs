@@ -1114,6 +1114,10 @@ pub struct Plan {
     /// by lockfile location (see [`PrefetchSpec`]). Never serialized.
     #[serde(skip)]
     pub prefetch: BTreeMap<String, PrefetchSpec>,
+    /// The lockfile's non-empty `deprecated` messages, keyed by location, read in the same parse
+    /// as the nodes (see `plan_deprecations`). Never serialized.
+    #[serde(skip)]
+    pub deprecations: BTreeMap<String, String>,
 }
 
 /// How npm's Arborist fetches a registry node's tarball (`reify.js` `#extractOrLink`), for a node
@@ -2665,6 +2669,13 @@ fn evaluate_inner<S: ReasonSink>(
 
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
+    let deprecations: BTreeMap<String, String> = packages
+        .iter()
+        .filter_map(|(loc, entry)| {
+            let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
+            Some((loc.as_ref().to_owned(), message.to_owned()))
+        })
+        .collect();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -3114,6 +3125,7 @@ fn evaluate_inner<S: ReasonSink>(
         platform: platform.clone(),
         nodes,
         prefetch,
+        deprecations,
     })
 }
 

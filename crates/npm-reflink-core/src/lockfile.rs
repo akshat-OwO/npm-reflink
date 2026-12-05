@@ -305,6 +305,15 @@ pub struct LockfilePackage<'a> {
         skip_serializing_if = "Option::is_none"
     )]
     pub npm_extension_applied: Option<serde_json::Value>,
+
+    /// The registry's deprecation message for this version, which npm's reify prints as it
+    /// installs the package. A value that isn't a string reads as `None`.
+    #[serde(
+        default,
+        deserialize_with = "borrowed::tolerant_opt_cow",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deprecated: Option<Cow<'a, str>>,
 }
 
 impl<'a> LockfilePackage<'a> {
@@ -1770,6 +1779,16 @@ mod borrowed {
         }
     }
 
+    /// Deserializes a string as `Some`, and any other JSON value as `None`.
+    pub(super) fn tolerant_opt_cow<'de: 'a, 'a, D>(
+        deserializer: D,
+    ) -> Result<Option<Cow<'a, str>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(OptStringCow::deserialize(deserializer)?.0)
+    }
+
     pub(super) fn tolerant_cow_map<'de: 'a, 'a, D>(
         deserializer: D,
     ) -> Result<BTreeMap<Cow<'a, str>, Cow<'a, str>>, D::Error>
@@ -2023,6 +2042,34 @@ mod tests {
         assert!(matches!(entry.version, Some(Cow::Borrowed("1.3.0"))));
         assert!(matches!(entry.resolved, Some(Cow::Borrowed(_))));
         assert!(matches!(entry.integrity, Some(Cow::Borrowed(_))));
+    }
+
+    /// `deprecated` reads as a string; any other value is `None` and never fails the parse.
+    #[test]
+    fn parse_reads_deprecated_strings_only() {
+        let raw = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/a": { "version": "1.0.0", "deprecated": "use b" },
+                "node_modules/b": { "version": "1.0.0", "deprecated": true },
+                "node_modules/c": { "version": "1.0.0", "deprecated": { "why": "x" } },
+                "node_modules/d": { "version": "1.0.0", "deprecated": null },
+                "node_modules/e": { "version": "1.0.0" }
+            }
+        }"#;
+        let lock = Lockfile::parse(raw).unwrap();
+        let packages = lock.packages.as_ref().unwrap();
+        let deprecated = |loc: &str| packages.get(loc).unwrap().deprecated.as_deref();
+        assert_eq!(deprecated("node_modules/a"), Some("use b"));
+        for loc in [
+            "node_modules/b",
+            "node_modules/c",
+            "node_modules/d",
+            "node_modules/e",
+        ] {
+            assert_eq!(deprecated(loc), None, "{loc}");
+        }
     }
 
     #[test]

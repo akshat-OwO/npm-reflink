@@ -741,6 +741,7 @@ mod tests {
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
             prefetch: BTreeMap::new(),
+            deprecations: BTreeMap::new(),
         }
     }
 
