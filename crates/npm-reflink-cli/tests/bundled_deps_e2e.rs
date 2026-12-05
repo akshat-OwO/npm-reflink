@@ -923,12 +923,49 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         dir
     };
 
-    // First hooked install misses Git Memo and records the prepared Git bundler via Extract Hook.
+    // With the prefetch on, a cold install prepares the Git bundler on the Fast-Path, in a
+    // store of its own, and matches vanilla `npm ci`.
+    let v_cold = make_copy("vanilla-cold");
+    let v_cold_log = work_root.join("v-cold.log");
+    let v_cold_out = isolated_npm_cmd(&v_cold, &scratch, &v_cache)
+        .arg("ci")
+        .env("BUNDLE_LOG", &v_cold_log)
+        .output()
+        .unwrap();
+    assert_success("vanilla cold git bundler ci", &v_cold_out);
+    let cold = make_copy("cold");
+    let cold_log = work_root.join("cold.log");
+    let cold_out = hooked_npm_cmd(
+        &cold,
+        &scratch,
+        &work_root.join("cold-cache"),
+        &work_root.join("cold-store"),
+        &hook,
+        true,
+    )
+    .arg("ci")
+    .env("BUNDLE_LOG", &cold_log)
+    .output()
+    .unwrap();
+    assert_success("cold git bundler ci", &cold_out);
+    let cold_err = stderr(&cold_out);
+    assert!(
+        cold_err.contains("hook git prepared clone node_modules/git-bundler")
+            && cold_err.contains("fast-path status=done")
+            && !cold_err.contains("hook extract hook installed"),
+        "expected the Fast-Path to prepare the Git bundler:\n{cold_err}"
+    );
+    assert_project_matches(&v_cold, &cold);
+    assert_eq!(read_sorted_log(&cold_log), read_sorted_log(&v_cold_log));
+
+    // With `NPM_REFLINK_PREFETCH=0`, the first hooked install misses the Git Memo and records
+    // the prepared Git bundler via the Extract Hook.
     let warm = make_copy("warm");
     let warm_log = work_root.join("warm.log");
     let warm_out = hooked_npm_cmd(&warm, &scratch, &cache, &store, &hook, true)
         .arg("ci")
         .env("BUNDLE_LOG", &warm_log)
+        .env("NPM_REFLINK_PREFETCH", "0")
         .output()
         .unwrap();
     assert_success("warm git bundler ci", &warm_out);

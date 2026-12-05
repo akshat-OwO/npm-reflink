@@ -17,8 +17,8 @@ Materializing `node_modules` directly from `package-lock.json` before npm's Arbo
 _Avoid_: bypass, direct install, Tier 1
 
 **Fast-Path Prefetch**:
-Downloading and ingesting missing tarballs named by an eligible lockfile through npm before running a Fast-Path Install.
-_Avoid_: cold prefetch, tarball prewarm
+Getting what an eligible lockfile needs but the Package Store lacks, through npm, before running a Fast-Path Install: downloading and ingesting missing registry tarballs, and preparing Git dependencies the Git Memo has no record for.
+_Avoid_: cold prefetch, tarball prewarm, Git prepare
 
 **Resolution Prefetch**:
 Speculatively fetching registry packuments and candidate tarballs in parallel during an Arborist resolution so metadata and Store Entries are already local when npm resolves and extracts.

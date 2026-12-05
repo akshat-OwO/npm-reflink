@@ -214,15 +214,16 @@ struct FastPathArgs {
     git_keys_stdin: bool,
 
     /// Keep one run open while the hook builds Git Memo keys (passed by `hook.cjs` after a run
-    /// answered `git`): print each `git` or `git_probe` answer as one JSON line, then read the
-    /// hook's `GitKeys` as one JSON line from `stdin` and continue the same run with them, until
-    /// the final answer. Closing `stdin` instead ends the run as a fallback.
+    /// answered `git`): print each `git`, `git_probe`, or `prefetch` answer as one JSON line, then
+    /// read the hook's `GitKeys` as one JSON line from `stdin` and continue the same run with
+    /// them, until the final answer. Closing `stdin` instead ends the run as a fallback.
     #[arg(long)]
     git_session: bool,
 
-    /// When some registry packages are in neither the Package Store nor `_cacache`, answer
-    /// `prefetch` with them instead of falling back (passed by `hook.cjs`, which fetches them
-    /// with npm's pacote and runs the Fast-Path again without this flag).
+    /// When some registry packages are in neither the Package Store nor `_cacache`, or some Git
+    /// dependencies have no usable Git Memo record, answer `prefetch` with them instead of
+    /// falling back (passed by `hook.cjs`, which fetches and prepares them with npm's pacote,
+    /// then answers the Git session or runs the Fast-Path again without this flag).
     #[arg(long)]
     prefetch: bool,
 

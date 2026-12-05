@@ -281,9 +281,10 @@ function writeDeprecations(deprecations, color) {
   }
 }
 
-// A one-line download count on stderr while a cold Fast-Path prefetches tarballs, on a TTY and
-// unless npm is silent or prints JSON. `done()` clears it before anything else prints.
-function prefetchProgress(result, total, npmProgress) {
+// A one-line count on stderr while a cold Fast-Path prefetches tarballs (`total`) and prepares Git
+// dependencies (`gitTotal`), on a TTY and unless npm is silent or prints JSON. `tick()` counts a
+// tarball, `tickGit()` a Git dependency. `done()` clears the line before anything else prints.
+function prefetchProgress(result, total, npmProgress, gitTotal = 0) {
   const json = process.env.npm_config_json === 'true' || process.argv.includes('--json');
   if (
     !process.stderr.isTTY ||
@@ -294,18 +295,26 @@ function prefetchProgress(result, total, npmProgress) {
     npmProgress === false ||
     json
   ) {
-    return { tick() {}, done() {} };
+    return { tick() {}, tickGit() {}, done() {} };
   }
   const color = result.color !== false && !process.env.NO_COLOR;
   const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let frame = 0;
   let fetched = 0;
+  let prepared = 0;
+  const bold = (text) => (color ? `\x1b[1m${text}\x1b[22m` : text);
   const render = () => {
     const spin = color ? `\x1b[${UI_SGR.P}m${frames[frame]}\x1b[39m` : frames[frame];
-    const count = `${fetched}/${total}`;
-    process.stderr.write(
-      `\r\x1b[2K${spin} npm-reflink: downloading ${color ? `\x1b[1m${count}\x1b[22m` : count} packages`,
-    );
+    const parts = [];
+    if (total > 0) {
+      parts.push(`downloading ${bold(`${fetched}/${total}`)} packages`);
+    }
+    if (gitTotal > 0) {
+      parts.push(
+        `preparing ${bold(`${prepared}/${gitTotal}`)} Git ${gitTotal === 1 ? 'dependency' : 'dependencies'}`,
+      );
+    }
+    process.stderr.write(`\r\x1b[2K${spin} npm-reflink: ${parts.join(', ')}`);
     frame = (frame + 1) % frames.length;
   };
   render();
@@ -314,6 +323,9 @@ function prefetchProgress(result, total, npmProgress) {
   return {
     tick() {
       fetched += 1;
+    },
+    tickGit() {
+      prepared += 1;
     },
     done() {
       clearInterval(timer);
@@ -1366,7 +1378,10 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
     // The Extract Hook can't tell a clone from the host's tarball either.
   }
   const fallsBack = gitTarballFallbackRule(fs, path, pacotePath);
+  let preparing = null;
   return {
+    command,
+    npmDir,
     captured,
     env,
     flat,
@@ -1375,6 +1390,22 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
     getFetcher,
     fallsBack,
     canTellSource: clonesTrackable && Boolean(fallsBack),
+    // What `prepareGitDependency` needs beyond the fetcher, loaded on first use: npm's Arborist
+    // class and the clone wrapper's record. Throws when either isn't available.
+    gitPreparation() {
+      if (!preparing) {
+        const Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+        if (typeof Arborist !== 'function') {
+          throw new Error('unsupported Arborist API');
+        }
+        const clonedSpecs = new Set();
+        if (!trackGitClones(path, pacotePath, clonedSpecs)) {
+          throw new Error('Git clones can not be tracked');
+        }
+        preparing = { getFetcher, Arborist, clonedSpecs };
+      }
+      return preparing;
+    },
   };
 }
 
@@ -1714,6 +1745,257 @@ const STREAM_INGEST_BYTES = 1024 * 1024;
 // sees no extra request.
 const fastPathFailed = new Set();
 
+// The errors pacote threw for Git dependencies whose preparation failed in the Fast-Path Prefetch
+// of this run, by `resolved`, one per failed node. After the fallback, the Extract Hook rejects
+// npm's extraction of each with its error instead of preparing it again, so the dependency's
+// lifecycle scripts run once, as under npm, and npm reports the failure, or skips an optional
+// dependency, as its own (ADR 0005).
+const failedGitPreparations = new Map();
+
+// The folders whose `node_modules` `npm ci` empties before it installs anything (and so before
+// it prepares a Git dependency): the root's and each workspace's, which `lib/commands/ci.js` lists
+// with npm's own `lib/utils/get-workspaces.js`. Rejects when npm's helper isn't there.
+async function ciTreeDirs(path, npmDir, projectDir) {
+  const getWorkspaces = require(path.join(npmDir, 'lib', 'utils', 'get-workspaces.js'));
+  const workspaces = await getWorkspaces([], { path: projectDir, includeWorkspaceRoot: true });
+  return [...new Set([projectDir, ...workspaces.values()])];
+}
+
+// The Package Store root the binary uses: `$NPM_REFLINK_DIR` when set and non-empty, otherwise
+// `~/.npm-reflink` (`default_store_root` in `store.rs`). `null` without either.
+function storeRootOf(path) {
+  const env = process.env.NPM_REFLINK_DIR;
+  const home = process.env.HOME || (process.platform === 'win32' ? process.env.USERPROFILE : '');
+  return env ? path.resolve(env) : home ? path.join(home, '.npm-reflink') : null;
+}
+
+// Name prefix of a tree `moveTreesAside` moved, beside the `node_modules` it was.
+const TREE_ASIDE_PREFIX = '.npm-reflink-old-node_modules-';
+
+// Removes a `moveTreesAside` record. Best effort: a record left behind points at a tree that is
+// gone or settled, and a later `retireTreesAside` drops it.
+function dropRecord(fs, record) {
+  if (!record) {
+    return;
+  }
+  try {
+    fs.rmSync(record, { force: true });
+  } catch {
+    // Left for a later install.
+  }
+}
+
+// Before the Fast-Path Prefetch prepares a Git dependency for `npm ci`, each tree npm would empty
+// first is moved aside, and an empty `node_modules` takes its place, so the preparation sees what
+// it sees under npm (ADR 0005). The old tree waits beside it as `.npm-reflink-old-node_modules-*`
+// until the install either publishes, and the tree goes as npm's would, or falls back, and it is
+// put back first. Each move is recorded first under `<store>/v2/aside/`, so a later install
+// retires a tree a killed one left aside (`retireTreesAside`). Throws, having put back what it
+// moved, when a move fails or a tree isn't a plain directory.
+function moveTreesAside(fs, path, dirs) {
+  const store = storeRootOf(path);
+  if (!store) {
+    throw new Error('no Package Store to record the move in');
+  }
+  const records = path.join(store, 'v2', 'aside');
+  const moved = [];
+  try {
+    for (const dir of dirs) {
+      const target = path.join(dir, 'node_modules');
+      let st;
+      try {
+        st = fs.lstatSync(target);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`${target} is not a directory`);
+      }
+      if (fs.readdirSync(target).length === 0) {
+        continue;
+      }
+      const suffix = `${process.pid}-${require('node:crypto').randomBytes(4).toString('hex')}`;
+      const aside = path.join(dir, `${TREE_ASIDE_PREFIX}${suffix}`);
+      const record = path.join(records, `${suffix}.json`);
+      fs.mkdirSync(records, { recursive: true });
+      fs.writeFileSync(record, JSON.stringify({ pid: process.pid, target, aside }));
+      try {
+        fs.renameSync(target, aside);
+      } catch (err) {
+        dropRecord(fs, record);
+        throw err;
+      }
+      const tree = { target, aside, record, created: false };
+      moved.push(tree);
+      fs.mkdirSync(target, { mode: st.mode & 0o7777 });
+      tree.created = true;
+    }
+  } catch (err) {
+    putTreesBack(fs, moved);
+    throw err;
+  }
+  return moved;
+}
+
+// Puts trees `moveTreesAside` moved back where they were. A tree whose place is no longer an empty
+// directory stays aside, with a warning naming where, and a later install retires it.
+function putTreesBack(fs, trees) {
+  for (const { target, aside, record, created } of [...trees].reverse()) {
+    try {
+      if (created) {
+        fs.rmdirSync(target);
+      }
+      fs.renameSync(aside, target);
+    } catch (err) {
+      process.stderr.write(
+        `npm-reflink: could not put the previous ${target} back (${err && (err.code || err.message)}); it is at ${aside}\n`,
+      );
+      continue;
+    }
+    dropRecord(fs, record);
+  }
+}
+
+// Deletes trees `moveTreesAside` moved once the install published, as the Fast-Path deletes the
+// tree it displaces: parked under `<store>/v2/trash/` for a detached `npm-reflink reap-trash`
+// (which `npm-reflink gc` also sweeps), or deleted here when that isn't possible. A tree's record
+// goes once the tree has left the project.
+function discardTrees(fs, path, trees, bin) {
+  if (trees.length === 0) {
+    return;
+  }
+  const store = storeRootOf(path);
+  const removeHere = (dir) => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      // Read-only directories: make them writable, then delete.
+      const writable = (p) => {
+        const st = fs.lstatSync(p);
+        if (st.isDirectory()) {
+          fs.chmodSync(p, (st.mode & 0o7777) | 0o700);
+          for (const name of fs.readdirSync(p)) {
+            writable(path.join(p, name));
+          }
+        }
+      };
+      try {
+        writable(dir);
+        fs.rmSync(dir, { recursive: true, force: true });
+        return true;
+      } catch (err) {
+        process.stderr.write(
+          `npm-reflink: could not delete the previous node_modules at ${dir} (${err && (err.code || err.message)})\n`,
+        );
+        return false;
+      }
+    }
+  };
+  const parked = [];
+  for (const { aside, record } of trees) {
+    const name = `.tmp-del-${process.pid}-${require('node:crypto').randomBytes(6).toString('hex')}`;
+    let gone;
+    try {
+      if (!store) {
+        throw new Error('no Package Store');
+      }
+      const trash = path.join(store, 'v2', 'trash');
+      fs.mkdirSync(trash, { recursive: true });
+      fs.renameSync(aside, path.join(trash, name));
+      parked.push(name);
+      gone = true;
+    } catch {
+      gone = removeHere(aside);
+    }
+    if (gone) {
+      dropRecord(fs, record);
+    }
+  }
+  if (parked.length === 0) {
+    return;
+  }
+  try {
+    const { spawn } = require('node:child_process');
+    const child = spawn(bin, ['reap-trash', '--store-dir', store, '--', ...parked], {
+      cwd: store,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.on('error', () => {
+      for (const name of parked) {
+        removeHere(path.join(store, 'v2', 'trash', name));
+      }
+    });
+    child.unref();
+  } catch {
+    for (const name of parked) {
+      removeHere(path.join(store, 'v2', 'trash', name));
+    }
+  }
+}
+
+// Retires trees an install moved aside (`moveTreesAside`) and never settled because it was killed:
+// for each record under `<store>/v2/aside/` whose process is gone, the tree is discarded as that
+// install would have once it published. It came from an `npm ci`, which empties it either way.
+// Returns how many it retired.
+function retireTreesAside(fs, path, bin) {
+  const store = storeRootOf(path);
+  if (!store) {
+    return 0;
+  }
+  const records = path.join(store, 'v2', 'aside');
+  let names;
+  try {
+    names = fs.readdirSync(records);
+  } catch {
+    return 0;
+  }
+  const stale = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) {
+      continue;
+    }
+    const record = path.join(records, name);
+    let entry;
+    try {
+      entry = JSON.parse(fs.readFileSync(record, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!entry || !Number.isInteger(entry.pid) || typeof entry.aside !== 'string') {
+      continue;
+    }
+    let alive = true;
+    try {
+      process.kill(entry.pid, 0);
+    } catch (err) {
+      alive = Boolean(err && err.code === 'EPERM');
+    }
+    if (alive) {
+      continue;
+    }
+    // Only ever a folder `moveTreesAside` named.
+    if (!path.basename(entry.aside).startsWith(TREE_ASIDE_PREFIX)) {
+      dropRecord(fs, record);
+      continue;
+    }
+    try {
+      fs.lstatSync(entry.aside);
+    } catch (err) {
+      // Gone: nothing to retire. Unreachable for now (`EACCES`): keep the record to retry.
+      if (err && err.code === 'ENOENT') {
+        dropRecord(fs, record);
+      }
+      continue;
+    }
+    stale.push({ aside: entry.aside, record });
+  }
+  discardTrees(fs, path, stale, bin);
+  return stale.length;
+}
+
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
 // and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
 // how it got there (`streamed`, `cacache` or `present`); rejects when the download fails, or when
@@ -1823,6 +2105,57 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
     throw new Error(`ingest: ${res ? res.error || res.ingested : 'worker unavailable'}`);
   }
   return res.ingested;
+}
+
+// Runs `fn` with `process.env` set to `env`, then puts it back as it was. The Fast-Path prepares
+// Git dependencies before npm loads, but pacote's `npm install` in the clone and the `prepare`
+// script read `process.env`, which on npm's normal path already holds what `Config#load`
+// exported: `env` is that environment (see `loadNpmConfig`), the one their Git Memo key holds.
+// npm's main module loads only after `fn` settles, so its own `Config#load` reads the original.
+async function withProcessEnv(env, fn) {
+  const saved = { ...process.env };
+  const apply = (target) => {
+    for (const name of Object.keys(process.env)) {
+      if (!Object.hasOwn(target, name)) {
+        delete process.env[name];
+      }
+    }
+    for (const [name, value] of Object.entries(target)) {
+      if (value !== undefined && process.env[name] !== String(value)) {
+        process.env[name] = String(value);
+      }
+    }
+  };
+  apply(env);
+  try {
+    return await fn();
+  } finally {
+    apply(saved);
+  }
+}
+
+// Prepares the Git dependency `spec` as Arborist's `#extractOrLink` gets it on a Git Memo miss:
+// `opts` are the options it passes to `pacote.extract`, plus its `Arborist` class, which pacote
+// needs to pack. pacote clones the repository or downloads the host's tarball, runs `npm install`
+// and `prepare` there, packs the result, and writes it to `_cacache`, exactly as for npm, so
+// `allow-git`, `ignore-scripts`, `foreground-scripts`, and the error a failure throws are npm's.
+// Only the unpacking into `node_modules` is left out. `clonedSpecs` is filled by the
+// `@npmcli/git` clone wrapper (see `trackGitClones`). Resolves to the SHA-512 pacote computed
+// over the packed tarball and the source it came from (`clone` or `tarball`).
+async function prepareGitDependency({ getFetcher, Arborist, clonedSpecs }, spec, opts, hosted) {
+  const fetcher = getFetcher(spec, { ...opts, Arborist });
+  await fetcher.tarballStream(
+    (stream) =>
+      new Promise((resolve, reject) => {
+        stream.on('error', reject);
+        stream.on('end', resolve);
+        stream.resume();
+      }),
+  );
+  // Without a hosted tarball pacote can only clone. With one, it cloned only if the wrapper saw
+  // this spec.
+  const source = !hosted || clonedSpecs.has(fetcher.spec) ? 'clone' : 'tarball';
+  return { integrity: pickSha512(fetcher.integrity && String(fetcher.integrity)), source };
 }
 
 // The config layers the build cache keys on, in npm's precedence order. Lifecycle scripts run in
@@ -4726,6 +5059,18 @@ function installExtractHook(
   }
 
   const extract = function npmReflinkExtract(spec, dest, opts) {
+    const failures =
+      opts && typeof opts === 'object' && typeof opts.resolved === 'string'
+        ? failedGitPreparations.get(opts.resolved)
+        : null;
+    if (failures && failures.length > 0) {
+      const err = failures.shift();
+      if (failures.length === 0) {
+        failedGitPreparations.delete(opts.resolved);
+      }
+      debugLog(`git prepare already failed, not repeated: ${dest}`);
+      return Promise.reject(err);
+    }
     if (
       gitCacheEnabled &&
       opts &&
@@ -4971,6 +5316,9 @@ function installExtractHook(
     if (parsed.rest.length > 0) {
       fpArgs.push('--', ...parsed.rest);
     }
+    // `NPM_REFLINK_PREFETCH=0` keeps a missing package or Git dependency a fallback to npm: the
+    // Fast-Path then never fetches or prepares anything.
+    const prefetchArgs = process.env.NPM_REFLINK_PREFETCH === '0' ? [] : ['--prefetch'];
 
     const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_TIMEOUT_MS || '', 10);
     const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
@@ -5070,7 +5418,7 @@ function installExtractHook(
     const startGitSession = () => {
       const args = fpArgs.slice();
       const sep = args.indexOf('--');
-      args.splice(sep === -1 ? args.length : sep, 0, '--git-session');
+      args.splice(sep === -1 ? args.length : sep, 0, '--git-session', ...prefetchArgs);
       const answers = [];
       const waiting = [];
       const exitWaiting = [];
@@ -5197,14 +5545,347 @@ function installExtractHook(
       };
     };
 
-    // The lockfile has Git dependencies and everything else is ready: build their Git Memo keys
-    // from npm's resolved config, as the Extract Hook would, and continue the install with them in
-    // one `fast-path --git-session` run, which checks the install again while npm's config loads.
-    // For a hosted repository with a record, first ask the host for the tarball the way pacote
-    // does, to learn which source's record applies. Resolves to `{ result, warnings, npmConfig }`
-    // (`done` or `noop`, the warnings pacote would have logged, and the npm config the keys came
-    // from) or `{ fallback }`.
+    // Clears the prefetch progress line and ends npm by the signal if one arrives while the
+    // Fast-Path fetches or prepares: nothing is published yet. Returns the function that stops
+    // listening.
+    const listenForInterrupt = (answer, progress) => {
+      const onSignal = new Map();
+      const stopListening = () => {
+        for (const [signal, listener] of onSignal) {
+          process.removeListener(signal, listener);
+        }
+      };
+      for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+        const listener = () => {
+          stopListening();
+          progress.done();
+          writeInterrupted(startedAt, 'node_modules unchanged', {
+            color: answer.color !== false,
+            silent: Boolean(answer.silent),
+          });
+          if (process.listenerCount(signal) === 0) {
+            try {
+              process.kill(process.pid, signal);
+            } catch {
+              process.exit(INTERRUPT_SIGNALS[signal]);
+            }
+          }
+        };
+        onSignal.set(signal, listener);
+        process.on(signal, listener);
+      }
+      return stopListening;
+    };
+
+    // The worker that ingests what a prefetch fetches, for `ctx`'s npm cache.
+    const prefetchWorker = (ctx) =>
+      createWorkerClient({
+        spawn,
+        fs,
+        path,
+        bin,
+        cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
+      });
+
+    // Fetches one registry package of a prefetch through npm's own pacote and config, as
+    // Arborist's `#extractOrLink` would: the spec `<folder name>@<resolved>`, the lockfile's
+    // `resolved` and `integrity`, and on npm 11 and 12 `allowRemote: 'all'` for a registry
+    // tarball. pacote writes the tarball to `_cacache`, and the worker ingests it into the
+    // Package Store at once while the other downloads continue, as pnpm overlaps fetching and
+    // unpacking. Resolves to whether it was unpacked as it streamed in.
+    const fetchIntoStore = async (ctx, worker, req) => {
+      try {
+        const how = await downloadIntoStore({
+          spawn,
+          bin,
+          pacote: ctx.pacote,
+          worker,
+          spec: `${req.name}@${req.resolved}`,
+          opts: {
+            ...ctx.opts,
+            resolved: req.resolved,
+            ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+            // A failure sends the install to npm, which fetches with its own retries.
+            retry: { ...ctx.opts.retry, retries: 0 },
+          },
+          integrity: req.integrity,
+        });
+        return how === 'streamed';
+      } catch (err) {
+        fastPathFailed.add(req.integrity);
+        // A download error keeps its code for the fallback reason; an Ingestion one names the
+        // package.
+        if (err && err.code) {
+          throw err;
+        }
+        throw new Error(`${req.location}: ${err && err.message}`);
+      }
+    };
+
+    // Asks the host of each hosted Git dependency in `probes` for its tarball the way pacote
+    // does, and sets the source pacote would use in `keys`. Resolves to `{}`, or `{ fallback }`
+    // when a probe fails or names a source without a record (`allowMissing` keeps that source,
+    // so the Git session asks to prepare the dependency instead).
+    const probeGitSources = async (ctx, probes, fetchers, keys, allowMissing) => {
+      const probeStart = Date.now();
+      const answers = await Promise.all(
+        probes.map(async (probe) => {
+          const known = fetchers.get(probe.location);
+          const source = known
+            ? await probeHostedTarball(
+                { fs, path, pacote: ctx.pacote, fallsBack: ctx.fallsBack },
+                known.fetcher,
+                known.tarballUrl,
+              )
+            : null;
+          if (known && source) {
+            probedSources.set(known.fetcher.resolved, source);
+          }
+          return { probe, source };
+        }),
+      );
+      debugLog(`git probes: ${probes.length} in ${Date.now() - probeStart}ms`);
+      for (const { probe, source } of answers) {
+        if (!source) {
+          return { fallback: `git probe failed for ${probe.location}` };
+        }
+        const recorded = Array.isArray(probe.sources) && probe.sources.includes(source);
+        if (!recorded && !allowMissing) {
+          return { fallback: `git-miss: no record of the ${source} for ${probe.location}` };
+        }
+        keys.nodes[probe.location].source = source;
+      }
+      return {};
+    };
+
+    // A `prefetch` answer of the Git session: fetch the registry packages it lists, probe the
+    // hosts it lists, and prepare the Git dependencies it lists, all at once (ADR 0005). Each
+    // Git dependency is prepared by npm's own pacote (see `prepareGitDependency`) under the
+    // environment npm would have exported, and the worker records the result in the Git Memo
+    // under the key in `keys` and the source pacote used, which then goes into `keys` too.
+    // Resolves to `{ downloaded, prepared }` once everything succeeded, or `{ fallback }` once
+    // everything settled after a failure. Nothing in `node_modules` has changed either way.
+    const prefetchInGitSession = async (ctx, answer, nodes, fetchers, keys, aside) => {
+      const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];
+      const prepares = Array.isArray(answer.gitPrepare) ? answer.gitPrepare : [];
+      const probes = Array.isArray(answer.gitProbe) ? answer.gitProbe : [];
+      if (requests.length + prepares.length + probes.length === 0) {
+        return { fallback: 'status=prefetch with nothing to fetch' };
+      }
+      const byLocation = new Map(nodes.map((node) => [node.location, node]));
+      let preparation = null;
+      if (prepares.length > 0) {
+        try {
+          preparation = ctx.gitPreparation();
+        } catch (err) {
+          return { fallback: `git-prepare: ${err && err.message}` };
+        }
+        for (const req of prepares) {
+          if (!byLocation.has(req.location) || !keys.nodes[req.location]) {
+            return { fallback: `git-prepare: ${req.location} is not a Git dependency of the plan` };
+          }
+        }
+        // `npm ci` empties the root's and workspaces' `node_modules` before it prepares: move
+        // those trees aside first, so the preparation sees what it sees under npm.
+        if (ctx.command === 'ci') {
+          // `npm.localPrefix`, where `npm ci` empties trees.
+          const prefix = ctx.captured && ctx.captured.config && ctx.captured.config.localPrefix;
+          const projectDir = typeof prefix === 'string' && prefix ? prefix : process.cwd();
+          try {
+            const moved = aside.move(await ciTreeDirs(path, ctx.npmDir, projectDir));
+            if (moved > 0) {
+              debugLog(`git prepare: moved ${moved} node_modules aside, as npm ci empties them`);
+            }
+          } catch (err) {
+            return {
+              fallback: `git-prepare: could not empty node_modules as npm ci does (${err && (err.code || err.message)})`,
+            };
+          }
+        }
+      }
+      const prefetchStart = Date.now();
+      const worker = prefetchWorker(ctx);
+      const progress = prefetchProgress(
+        answer,
+        requests.length,
+        ctx.opts.progress,
+        prepares.length,
+      );
+      let streamed = 0;
+      const prepareOne = async (req) => {
+        const node = byLocation.get(req.location);
+        const entry = keys.nodes[req.location];
+        let prepared;
+        try {
+          prepared = await prepareGitDependency(
+            preparation,
+            `${node.name}@${node.resolved}`,
+            {
+              ...ctx.opts,
+              resolved: node.resolved,
+              integrity: null,
+              _isRoot: Boolean(node.rootDependency),
+            },
+            Boolean(entry.hosted),
+          );
+        } catch (err) {
+          const failures = failedGitPreparations.get(node.resolved) || [];
+          failures.push(err);
+          failedGitPreparations.set(node.resolved, failures);
+          const message = String((err && (err.code || err.message)) || err).split('\n')[0];
+          throw new Error(`git prepare failed for ${req.location} (${message})`);
+        }
+        if (!prepared.integrity) {
+          throw new Error(`git prepare failed for ${req.location} (no SHA-512)`);
+        }
+        const ingested = await worker.request({
+          op: 'git-ingest',
+          key: { ...entry.key, source: prepared.source },
+          integrity: prepared.integrity,
+        });
+        if (!ingested || !ingested.ok || !ingested.recorded) {
+          const why = ingested ? ingested.error || ingested.ingested : 'worker unavailable';
+          throw new Error(`git ingest failed for ${req.location} (${why})`);
+        }
+        debugLog(`git prepared ${prepared.source} ${req.location}`);
+        if (entry.hosted) {
+          entry.source = prepared.source;
+          const known = fetchers.get(req.location);
+          if (known) {
+            probedSources.set(known.fetcher.resolved, prepared.source);
+          }
+        }
+        progress.tickGit();
+      };
+      const stopListening = listenForInterrupt(answer, progress);
+      // Wait for every task, so none still runs beside npm after a fallback.
+      const run = () =>
+        Promise.allSettled([
+          ...requests.map((req) =>
+            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
+              streamed += wasStreamed ? 1 : 0;
+              progress.tick();
+            }),
+          ),
+          ...(probes.length > 0
+            ? [
+                probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
+                  if (res.fallback) {
+                    throw new Error(res.fallback);
+                  }
+                }),
+              ]
+            : []),
+          ...prepares.map(prepareOne),
+        ]);
+      const outcomes = prepares.length > 0 ? await withProcessEnv(ctx.env, run) : await run();
+      stopListening();
+      progress.done();
+      debugLog(
+        `prefetch: ${requests.length} packages (${streamed} streamed), ${prepares.length} Git prepared, ${probes.length} probed in ${Date.now() - prefetchStart}ms`,
+      );
+      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+      if (failed) {
+        const err = failed.reason;
+        const message = (err && (err.code || err.message)) || String(err);
+        return {
+          fallback: /^git (?:prepare|ingest|probe) failed|^git-miss/.test(message)
+            ? message
+            : `prefetch failed (${message})`,
+        };
+      }
+      return { downloaded: requests.length, prepared: prepares.length };
+    };
+
+    // The lockfile has Git dependencies: build their Git Memo keys from npm's resolved config, as
+    // the Extract Hook would, and continue the install with them in one `fast-path --git-session`
+    // run, which checks the install again while npm's config loads. For a hosted repository with
+    // a record, ask the host for the tarball the way pacote does, to learn which source's record
+    // applies. With `NPM_REFLINK_PREFETCH` on, the session then lists in one `prefetch` answer
+    // what the Package Store still lacks: registry packages, Git dependencies with no usable
+    // record, and probes; the hook fetches, prepares, and probes them all at once and continues
+    // the session. Resolves to `{ result, warnings, npmConfig, downloaded, prepared }` (`done` or
+    // `noop`, the warnings pacote would have logged, the npm config the keys came from, and the
+    // counts for the summary) or `{ fallback }`.
+    // The trees `moveTreesAside` moved for one Git session. Until the session settles, an interrupt
+    // or an exit puts them back before the process ends.
+    const treesAside = () => {
+      const trees = [];
+      const listeners = new Map();
+      const stop = () => {
+        for (const [event, listener] of listeners) {
+          process.removeListener(event, listener);
+        }
+        listeners.clear();
+      };
+      const putBack = () => {
+        stop();
+        const moved = trees.splice(0);
+        if (moved.length > 0) {
+          putTreesBack(fs, moved);
+          debugLog(`git prepare: put ${moved.length} node_modules back`);
+        }
+      };
+      const arm = () => {
+        for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+          const listener = () => {
+            putBack();
+            if (process.listenerCount(signal) === 0) {
+              try {
+                process.kill(process.pid, signal);
+              } catch {
+                process.exit(INTERRUPT_SIGNALS[signal]);
+              }
+            }
+          };
+          listeners.set(signal, listener);
+          process.on(signal, listener);
+        }
+        const onExit = () => putBack();
+        listeners.set('exit', onExit);
+        process.on('exit', onExit);
+      };
+      return {
+        move(dirs) {
+          const moved = moveTreesAside(fs, path, dirs);
+          if (moved.length > 0 && trees.length === 0) {
+            arm();
+          }
+          trees.push(...moved);
+          return moved.length;
+        },
+        putBack,
+        discard() {
+          stop();
+          discardTrees(fs, path, trees.splice(0), bin);
+        },
+      };
+    };
+
+    // A Git session, with the trees it moved aside settled by its outcome: deleted once it
+    // published, put back otherwise, before npm runs.
     const gitFastPath = async (first) => {
+      const aside = treesAside();
+      let outcome;
+      try {
+        outcome = await gitSessionFastPath(first, aside);
+        return outcome;
+      } finally {
+        // Settling never changes the outcome: a tree that couldn't be settled is reported, and a
+        // later install retires it.
+        try {
+          if (outcome && outcome.result && outcome.result.status === 'done') {
+            aside.discard();
+          } else {
+            aside.putBack();
+          }
+        } catch (err) {
+          debugLog(`git prepare: could not settle node_modules moved aside (${err && err.message})`);
+        }
+      }
+    };
+
+    const gitSessionFastPath = async (first, aside) => {
       if (!Array.isArray(first.gitNodes) || first.gitNodes.length === 0) {
         return { fallback: 'status=git without Git dependencies' };
       }
@@ -5274,49 +5955,45 @@ function installExtractHook(
         debugLog(`git keys: ${nodes.length} in ${Date.now() - keysStart}ms`);
         session.send(keys);
         let res = await session.next();
-        if (res.result && res.result.status === 'git_probe') {
-          const probes = Array.isArray(res.result.gitProbe) ? res.result.gitProbe : [];
-          const probeStart = Date.now();
-          const answers = await Promise.all(
-            probes.map(async (probe) => {
-              const known = fetchers.get(probe.location);
-              const source = known
-                ? await probeHostedTarball(
-                    { fs, path, pacote: ctx.pacote, fallsBack: ctx.fallsBack },
-                    known.fetcher,
-                    known.tarballUrl,
-                  )
-                : null;
-              if (known && source) {
-                probedSources.set(known.fetcher.resolved, source);
-              }
-              return { probe, source };
-            }),
-          );
-          debugLog(`git probes: ${probes.length} in ${Date.now() - probeStart}ms`);
-          for (const { probe, source } of answers) {
-            if (!source) {
-              return { fallback: `git probe failed for ${probe.location}` };
+        const counts = { downloaded: 0, prepared: 0 };
+        // Each answer the session needs the hook for. The binary falls back on anything still
+        // missing after the hook answered for it, so this ends after a few rounds.
+        while (res.result && (res.result.status === 'git_probe' || res.result.status === 'prefetch')) {
+          if (res.result.status === 'git_probe') {
+            const probes = Array.isArray(res.result.gitProbe) ? res.result.gitProbe : [];
+            // With the prefetch on, a source without a record is prepared in the next round.
+            const probed = await probeGitSources(
+              ctx,
+              probes,
+              fetchers,
+              keys,
+              prefetchArgs.length > 0,
+            );
+            if (probed.fallback) {
+              return probed;
             }
-            if (!Array.isArray(probe.sources) || !probe.sources.includes(source)) {
-              return { fallback: `git-miss: no record of the ${source} for ${probe.location}` };
+          } else {
+            const fetched = await prefetchInGitSession(ctx, res.result, nodes, fetchers, keys, aside);
+            if (fetched.fallback) {
+              return fetched;
             }
-            keys.nodes[probe.location].source = source;
+            counts.downloaded += fetched.downloaded;
+            counts.prepared += fetched.prepared;
           }
           session.send(keys);
           res = await session.next();
         }
         // Awaited, so `close()` runs once the session has exited and never ends one that has
         // already published `node_modules`.
-        return await finishGitSession(session, res, warnings, ctx);
+        return await finishGitSession(session, res, warnings, ctx, counts);
       } finally {
         session.close();
       }
     };
 
     // The session's last answer, once the run exited cleanly: `done` or `noop` as
-    // `{ result, warnings, npmConfig }`, anything else as `{ fallback }`.
-    const finishGitSession = async (session, res, warnings, ctx) => {
+    // `{ result, warnings, npmConfig, downloaded, prepared }`, anything else as `{ fallback }`.
+    const finishGitSession = async (session, res, warnings, ctx, counts = {}) => {
       if (!res.result) {
         return { fallback: res.error };
       }
@@ -5327,20 +6004,22 @@ function installExtractHook(
       debugLog(`git session: ${session.answered} answers from one fast-path run`);
       const { status } = res.result;
       if (status === 'done' || status === 'noop') {
-        return { result: res.result, warnings, npmConfig: ctx };
+        return {
+          result: res.result,
+          warnings,
+          npmConfig: ctx,
+          downloaded: counts.downloaded || 0,
+          prepared: counts.prepared || 0,
+        };
       }
       reportReasons(res.result);
       return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
     };
 
-    // Partial Fast-Path Install: some registry packages are in neither the Package Store nor
-    // `_cacache`. Fetch only those through npm's own pacote and config, as Arborist's
-    // `#extractOrLink` would: the spec `<folder name>@<resolved>`, the lockfile's `resolved` and
-    // `integrity`, and on npm 11 and 12 `allowRemote: 'all'` for a registry tarball. pacote writes
-    // each tarball to `_cacache`, and the worker ingests it into the Package Store at once while
-    // the other downloads continue, as pnpm overlaps fetching and unpacking. The Fast-Path then
-    // runs again without `--prefetch`. Resolves to `{ result, warnings }` or `{ fallback }`.
-    // Nothing in `node_modules` has changed until then.
+    // Partial Fast-Path Install of a lockfile without Git dependencies: some registry packages
+    // are in neither the Package Store nor `_cacache`. Fetch only those (see `fetchIntoStore`),
+    // then run the Fast-Path again without `--prefetch`. Resolves to `{ result, warnings }` or
+    // `{ fallback }`. Nothing in `node_modules` has changed until then.
     const prefetchFastPath = async (first) => {
       const requests = Array.isArray(first.prefetch) ? first.prefetch : [];
       if (requests.length === 0) {
@@ -5353,72 +6032,19 @@ function installExtractHook(
       } catch (err) {
         return { fallback: `prefetch: npm config unavailable (${err && err.message})` };
       }
-      const worker = createWorkerClient({
-        spawn,
-        fs,
-        path,
-        bin,
-        cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
-      });
+      const worker = prefetchWorker(ctx);
       let streamed = 0;
-      const fetchAndIngest = async (req) => {
-        try {
-          const how = await downloadIntoStore({
-            spawn,
-            bin,
-            pacote: ctx.pacote,
-            worker,
-            spec: `${req.name}@${req.resolved}`,
-            opts: {
-              ...ctx.opts,
-              resolved: req.resolved,
-              ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
-              // A failure sends the install to npm, which fetches with its own retries.
-              retry: { ...ctx.opts.retry, retries: 0 },
-            },
-            integrity: req.integrity,
-          });
-          streamed += how === 'streamed' ? 1 : 0;
-        } catch (err) {
-          fastPathFailed.add(req.integrity);
-          // A download error keeps its code for the fallback reason; an Ingestion one names the
-          // package.
-          if (err && err.code) {
-            throw err;
-          }
-          throw new Error(`${req.location}: ${err && err.message}`);
-        }
-        progress.tick();
-      };
-      // Wait for every fetch, so none still runs beside npm after a fallback.
       const progress = prefetchProgress(first, requests.length, ctx.opts.progress);
-      // Nothing is published yet: a signal clears the progress line, says so, and ends npm by it.
-      const onSignal = new Map();
-      const stopListening = () => {
-        for (const [signal, listener] of onSignal) {
-          process.removeListener(signal, listener);
-        }
-      };
-      for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
-        const listener = () => {
-          stopListening();
-          progress.done();
-          writeInterrupted(startedAt, 'node_modules unchanged', {
-            color: first.color !== false,
-            silent: Boolean(first.silent),
-          });
-          if (process.listenerCount(signal) === 0) {
-            try {
-              process.kill(process.pid, signal);
-            } catch {
-              process.exit(INTERRUPT_SIGNALS[signal]);
-            }
-          }
-        };
-        onSignal.set(signal, listener);
-        process.on(signal, listener);
-      }
-      const outcomes = await Promise.allSettled(requests.map(fetchAndIngest));
+      const stopListening = listenForInterrupt(first, progress);
+      // Wait for every fetch, so none still runs beside npm after a fallback.
+      const outcomes = await Promise.allSettled(
+        requests.map((req) =>
+          fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
+            streamed += wasStreamed ? 1 : 0;
+            progress.tick();
+          }),
+        ),
+      );
       stopListening();
       progress.done();
       debugLog(
@@ -5468,6 +6094,7 @@ function installExtractHook(
                 outcome.warnings,
                 outcome.npmConfig,
                 outcome.downloaded || 0,
+                outcome.prepared || 0,
               );
               return;
             }
@@ -5478,8 +6105,17 @@ function installExtractHook(
       };
     };
 
-    // `NPM_REFLINK_PREFETCH=0` keeps a cache miss a fallback to npm.
-    const first = runFastPath(process.env.NPM_REFLINK_PREFETCH === '0' ? [] : ['--prefetch']);
+    // Trees a killed `npm ci` left aside while it prepared a Git dependency.
+    let retired = 0;
+    try {
+      retired = retireTreesAside(fs, path, bin);
+    } catch (err) {
+      debugLog(`could not retire node_modules left aside (${err && err.message})`);
+    }
+    if (retired > 0) {
+      debugLog(`retired ${retired} node_modules an interrupted install left aside`);
+    }
+    const first = runFastPath(prefetchArgs);
     if (first.spawnError) {
       debugLog(`fallback: ${first.spawnError}`);
       return;
@@ -5506,7 +6142,14 @@ function installExtractHook(
     // Steps 8 onward, once the Fast-Path is done: `runNpm` loads npm's main module, for when the
     // published tree still needs npm to run its scripts. `npmConfig` is the config `gitFastPath`
     // loaded (see `loadNpmConfig`), if it ran.
-    function startFinish(result, runNpm, gitWarnings = [], npmConfig = null, downloaded = 0) {
+    function startFinish(
+      result,
+      runNpm,
+      gitWarnings = [],
+      npmConfig = null,
+      downloaded = 0,
+      prepared = 0,
+    ) {
     const scriptPlan = Array.isArray(result.scriptPlan) ? result.scriptPlan : [];
     const unreviewedScripts = Array.isArray(result.unreviewedScripts)
       ? result.unreviewedScripts
@@ -5548,10 +6191,15 @@ function installExtractHook(
         elapsedMs: Math.max(0, Date.now() - startedAt),
         npmVersion,
         deps,
-        sources: [
-          `${count - Math.min(downloaded, count)} from store`,
-          `${Math.min(downloaded, count)} downloaded`,
-        ],
+        sources: (() => {
+          const fetched = Math.min(downloaded, count);
+          const built = Math.min(prepared, count - fetched);
+          return [
+            `${count - fetched - built} from store`,
+            `${fetched} downloaded`,
+            ...(built > 0 ? [`${built} prepared`] : []),
+          ];
+        })(),
         deprecations: mode.minimal ? [] : deprecations,
       });
       process.stdout.write(`${lines.join('\n')}\n`);

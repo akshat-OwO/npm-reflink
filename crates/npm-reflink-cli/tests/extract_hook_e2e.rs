@@ -1422,6 +1422,9 @@ fn git_dependencies_are_prepared_once_then_served_from_the_store() {
         let _ = fs::remove_dir_all(&npm_cache);
         let mut env = env.to_vec();
         env.push(("npm_config_cache", npm_cache.as_path()));
+        // Without the prefetch, which would prepare a Git dependency on the Fast-Path, npm
+        // prepares it through the Extract Hook.
+        env.push(("NPM_REFLINK_PREFETCH", Path::new("0")));
         stderr(&h.hooked_with(project, &["ci"], &env))
     };
 
@@ -2129,6 +2132,9 @@ fn hosted_git_tarball_and_clone_fallback_never_stand_in_for_each_other() {
         // The same npm cache path every time, emptied first: the path is part of the key.
         let _ = fs::remove_dir_all(&npm_cache);
         pairs.push(("npm_config_cache", &npm_cache));
+        // Without the prefetch, which would prepare a Git dependency on the Fast-Path, npm
+        // prepares it through the Extract Hook.
+        pairs.push(("NPM_REFLINK_PREFETCH", Path::new("0")));
         stderr(&h.hooked_with(project, &["ci"], &pairs))
     };
     let has_extra = |project: &Path| project.join("node_modules/hosted/extra.txt").is_file();

@@ -252,6 +252,9 @@ impl Fixture {
                     "build.js",
                     "const fs = require('fs');\n\
                      fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
+                     if (process.env.GIT_PREP_FAIL) process.exit(1);\n\
+                     if (process.env.GIT_PREP_FAIL_IF && fs.existsSync(process.env.GIT_PREP_FAIL_IF)) process.exit(1);\n\
+                     if (process.env.GIT_PREP_HOLD) { fs.writeFileSync(process.env.GIT_PREP_HOLD, ''); const until = Date.now() + 60000; const release = process.env.GIT_PREP_RELEASE; while (Date.now() < until && !(release && fs.existsSync(release))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); }\n\
                      fs.mkdirSync('dist', { recursive: true });\n\
                      fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
                 ),
@@ -474,12 +477,14 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     let runs_per_install = f.prepare_runs() / 2;
     assert!(runs_per_install > 0, "npm never ran `prepare`");
 
-    // An empty store: the Fast-Path falls back before it builds a key, and npm clones and
-    // prepares. The Extract Hook records both results.
+    // An empty store with `NPM_REFLINK_PREFETCH=0`: the Fast-Path falls back before it builds
+    // a key, and npm clones and prepares. The Extract Hook records both results. (With the
+    // prefetch on, the Fast-Path prepares them itself; see
+    // `git_dependencies_without_a_usable_record_are_prepared`.)
     let first = f.project("first", true);
     f.copy_lockfile(&vanilla, &first);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&first, PRIVATE, &[]));
+    let log = stderr(&f.hooked(&first, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
     assert!(
         log.contains("hook fallback: status=fallback reason=git-miss: no Git Memo record"),
         "{log}"
@@ -638,10 +643,11 @@ fn git_dependency_build_hit_reuses_the_git_keys_config() {
     fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
     let vanilla_out = f.vanilla(&vanilla, &["ci"]);
 
-    // npm prepares the dependency, and the Extract Hook records it.
+    // npm prepares the dependency, and the Extract Hook records it. (The prefetch would prepare
+    // it on the Fast-Path, which would also save the `postinstall` build.)
     let seed = project("seed");
     f.copy_lockfile(&vanilla, &seed);
-    f.hooked(&seed, PRIVATE, &[]);
+    f.hooked(&seed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]);
     wait_for_git_records(&f.store, 1);
 
     // The Fast-Path: the `postinstall` misses, so npm loads and runs it, and it is saved.
@@ -690,8 +696,10 @@ fn git_dependency_build_hit_reuses_the_git_keys_config() {
     assert_eq!(out.status.code(), Some(0));
 }
 
-/// Every way a Git dependency stays with npm: a missing Store Entry, the opt-out, a host that
-/// now serves a tarball the store has no record of, and npm 12's default `allow-git=none`.
+/// Every way a Git dependency stays with npm: the opt-out, and npm 12's default
+/// `allow-git=none`; and with `NPM_REFLINK_PREFETCH=0`, a missing Store Entry and a host that now
+/// serves a tarball the store has no record of (with the prefetch on, the Fast-Path prepares
+/// those; see `git_dependencies_without_a_usable_record_are_prepared`).
 #[cfg(test)]
 #[cfg(unix)]
 #[test]
@@ -703,7 +711,7 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
     let (vanilla, _) = vanilla_reference(&f, "vanilla");
     let seed = f.project("seed", true);
     f.copy_lockfile(&vanilla, &seed);
-    f.hooked(&seed, PRIVATE, &[]);
+    f.hooked(&seed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]);
     wait_for_git_records(&f.store, 2);
     f.codeload_requests();
 
@@ -727,7 +735,7 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
         tarball: true,
         git: true,
     };
-    let log = stderr(&f.hooked(&tarball, net, &[]));
+    let log = stderr(&f.hooked(&tarball, net, &[("NPM_REFLINK_PREFETCH", "0")]));
     assert!(
         log.contains("hook fallback: git-miss: no record of the tarball for node_modules/hosted"),
         "{log}"
@@ -746,7 +754,7 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
     assert_eq!(remove_store_entries_named(&f.store, "git-tool"), 1);
     let mixed = f.project("mixed", true);
     f.copy_lockfile(&vanilla, &mixed);
-    let log = stderr(&f.hooked(&mixed, PRIVATE, &[]));
+    let log = stderr(&f.hooked(&mixed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
     assert!(log.contains("fast-path status=git "), "{log}");
     assert!(log.contains("hook git keys: 2 in "), "{log}");
     assert!(
@@ -770,7 +778,7 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
     }
     let missing = f.project("missing", true);
     f.copy_lockfile(&vanilla, &missing);
-    let log = stderr(&f.hooked(&missing, PRIVATE, &[]));
+    let log = stderr(&f.hooked(&missing, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
     assert!(log.contains("fast-path status=fallback "), "{log}");
     assert!(!log.contains("hook git keys"), "{log}");
     assert_project_matches(&vanilla, &missing);
@@ -795,6 +803,603 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
             stderr(&out)
         );
     }
+}
+
+/// With the prefetch on, a Git dependency without a usable record is prepared on the Fast-Path
+/// by npm's own pacote (ADR 0005): with no Git Memo at all, when the host now serves a tarball
+/// that has no record, when a record's Store Entry is gone, and when the lockfile moves a
+/// dependency to a new commit. Registry packages missing beside recorded Git dependencies are
+/// fetched in the same round. Every result matches plain npm, and `prepare` runs as often as it
+/// would under npm.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_dependencies_without_a_usable_record_are_prepared() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, vanilla_out) = vanilla_reference(&f, "vanilla");
+    let runs_per_install = f.prepare_runs() / 2;
+    assert!(runs_per_install > 0, "npm never ran `prepare`");
+
+    // No Git Memo, an empty store, and an empty npm cache: one Fast-Path run prepares both Git
+    // dependencies and downloads the registry package, then installs.
+    let cold = f.project("cold", true);
+    f.copy_lockfile(&vanilla, &cold);
+    let before = f.prepare_runs();
+    let out = f.hooked(&cold, PRIVATE, &[]);
+    let log = stderr(&out);
+    assert_eq!(count(&log, "fast-path status=prefetch "), 1, "{log}");
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hook git prepared clone node_modules/hosted"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hook prefetch: 1 packages (0 streamed), 2 Git prepared, 0 probed"),
+        "{log}"
+    );
+    assert_eq!(count(&log, "fast-path status=done "), 1, "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert!(!log.contains("hook extract hook installed"), "{log}");
+    assert_eq!(f.prepare_runs() - before, runs_per_install, "{log}");
+    assert_eq!(git_record_count(&f.store), 2, "{log}");
+    // pacote asks the host for the tarball first, as for npm, and clones after the 404.
+    assert_eq!(f.codeload_requests(), 1, "{log}");
+    assert_project_matches(&vanilla, &cold);
+    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
+    assert_eq!(summary(&out), summary(&vanilla_out));
+
+    // What it recorded serves the next install: no `git`, no `prepare`.
+    let warm = f.project("warm", true);
+    f.copy_lockfile(&vanilla, &warm);
+    let before = f.prepare_runs();
+    let log = stderr(&f.hooked(&warm, OFFLINE, &[]));
+    assert!(!log.contains("hook git prepared"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(count(&log, "fast-path status=git-probe "), 1, "{log}");
+    assert_eq!(f.prepare_runs(), before, "{log}");
+    assert_eq!(f.codeload_requests(), 1, "the probe only: {log}");
+    assert_project_matches(&vanilla, &warm);
+
+    // Recorded Git dependencies, and a registry package in neither the store nor npm's cache:
+    // the package is downloaded in the round that probes the host, and nothing is prepared.
+    assert!(remove_store_entries_named(&f.store, "reg-dep") >= 1);
+    let registry_miss = f.project("registry-miss", true);
+    f.copy_lockfile(&vanilla, &registry_miss);
+    let before = f.prepare_runs();
+    let log = stderr(&f.hooked(&registry_miss, PRIVATE, &[]));
+    assert!(
+        log.contains("hook prefetch: 1 packages (0 streamed), 0 Git prepared, 1 probed"),
+        "{log}"
+    );
+    assert!(!log.contains("hook git prepared"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(f.prepare_runs(), before, "{log}");
+    assert_eq!(f.codeload_requests(), 1, "the probe only: {log}");
+    assert_project_matches(&vanilla, &registry_miss);
+
+    // The host now serves the tarball, which has no record: the probe says so, and the hosted
+    // dependency is prepared from the tarball and recorded under it.
+    let tarball = f.project("tarball", true);
+    f.copy_lockfile(&vanilla, &tarball);
+    let net = Net {
+        tarball: true,
+        git: true,
+    };
+    let log = stderr(&f.hooked(&tarball, net, &[]));
+    assert!(
+        log.contains("hook git prepared tarball node_modules/hosted"),
+        "{log}"
+    );
+    assert_eq!(count(&log, "hook git prepared "), 1, "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(
+        f.codeload_requests(),
+        2,
+        "the probe and pacote's download: {log}"
+    );
+    assert_eq!(git_record_count(&f.store), 3, "{log}");
+    assert_project_matches(&vanilla, &tarball);
+
+    // A record whose Store Entry is gone (and npm's cache has no copy): prepared again. On a
+    // store with writable entries, the Fast-Path left one beside the read-only one.
+    assert!(remove_store_entries_named(&f.store, "git-tool") >= 1);
+    let missing = f.project("missing", true);
+    f.copy_lockfile(&vanilla, &missing);
+    let before = f.prepare_runs();
+    let log = stderr(&f.hooked(&missing, PRIVATE, &[]));
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert_eq!(count(&log, "hook git prepared "), 1, "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(f.prepare_runs() - before, runs_per_install, "{log}");
+    assert_eq!(git_record_count(&f.store), 3, "{log}");
+    assert_project_matches(&vanilla, &missing);
+    f.codeload_requests();
+
+    // The lockfile moves `git-tool` to a new commit: only that dependency is prepared.
+    let repos = f.tmp.path().join("repos");
+    let work = repos.join("git-tool-src");
+    fs::write(work.join("CHANGES.md"), "next\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "next"]);
+    let bare = repos.join("git-tool.git");
+    git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    let old_sha = f
+        .package_json
+        .split("git-tool.git#")
+        .nth(1)
+        .and_then(|rest| rest.get(..40))
+        .unwrap()
+        .to_owned();
+    let new_sha = git(&work, &["rev-parse", "HEAD"]);
+    let next_json = f.package_json.replace(&old_sha, new_sha.trim());
+    assert_ne!(next_json, f.package_json);
+    let next_vanilla = f.project("next-vanilla", true);
+    fs::write(next_vanilla.join("package.json"), &next_json).unwrap();
+    f.vanilla(&next_vanilla, &["install"]);
+    fs::remove_dir_all(next_vanilla.join("node_modules")).unwrap();
+    f.vanilla(&next_vanilla, &["ci"]);
+    f.codeload_requests();
+    let next = f.project("next", true);
+    fs::write(next.join("package.json"), &next_json).unwrap();
+    f.copy_lockfile(&next_vanilla, &next);
+    let before = f.prepare_runs();
+    let log = stderr(&f.hooked(&next, PRIVATE, &[]));
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert_eq!(count(&log, "hook git prepared "), 1, "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(f.prepare_runs() - before, runs_per_install, "{log}");
+    assert_project_matches(&next_vanilla, &next);
+}
+
+/// A Git dependency whose `prepare` fails would fail under npm too: the Fast-Path waits for
+/// the other preparations, falls back before `node_modules` changes, and npm fails with the
+/// error pacote threw, its own error code and exit code, without running `prepare` again. `ignore-scripts` reaches pacote as it does under npm, and the tree
+/// matches plain `npm ci --ignore-scripts`.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_dependency_preparation_follows_npm() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+
+    // `build.js` exits 1 after counting the run.
+    let failing_vanilla = f.project("failing-vanilla", true);
+    f.copy_lockfile(&vanilla, &failing_vanilla);
+    let before = f.prepare_runs();
+    let vanilla_out = f
+        .vanilla_cmd(&failing_vanilla, &["ci"])
+        .env("GIT_PREP_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(!vanilla_out.status.success());
+    let vanilla_runs = f.prepare_runs() - before;
+    assert!(vanilla_runs > 0, "{}", stderr(&vanilla_out));
+    let failing = f.project("failing", true);
+    f.copy_lockfile(&vanilla, &failing);
+    let before = f.prepare_runs();
+    let out = f
+        .hooked_cmd(&failing, PRIVATE, &[("GIT_PREP_FAIL", "1")])
+        .output()
+        .unwrap();
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
+    assert!(
+        log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(!log.contains("fast-path status=done "), "{log}");
+    // npm gets the failure from the Fast-Path rather than preparing again, so `prepare` ran as
+    // often as without the hook.
+    assert!(
+        log.lines().any(
+            |line| line.contains("git prepare already failed, not repeated: ")
+                && line.ends_with("node_modules/git-tool")
+        ),
+        "{log}"
+    );
+    assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
+    // npm reports the failure itself, as without the hook.
+    let npm_error_code = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with("npm error code "))
+            .map(str::to_owned)
+    };
+    assert!(
+        npm_error_code(&stderr(&vanilla_out)).is_some(),
+        "{}",
+        stderr(&vanilla_out)
+    );
+    assert_eq!(
+        npm_error_code(&log),
+        npm_error_code(&stderr(&vanilla_out)),
+        "{log}"
+    );
+    // The hosted dependency, which has no `prepare`, was prepared and stays recorded.
+    assert_eq!(git_record_count(&f.store), 1, "{log}");
+    f.codeload_requests();
+
+    // Over an existing tree, the hook moves it aside before preparing, as `npm ci` empties it,
+    // and puts it back before falling back; npm then gets the same failure without preparing
+    // again.
+    let installed = f.project("failing-installed", true);
+    f.copy_lockfile(&vanilla, &installed);
+    fs::create_dir_all(installed.join("node_modules/stale")).unwrap();
+    let before = f.prepare_runs();
+    let out = f
+        .hooked_cmd(&installed, PRIVATE, &[("GIT_PREP_FAIL", "1")])
+        .output()
+        .unwrap();
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
+    assert!(
+        log.contains("git prepare: moved 1 node_modules aside"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(
+        log.contains("git prepare: put 1 node_modules back"),
+        "{log}"
+    );
+    assert!(
+        log.contains("git prepare already failed, not repeated: "),
+        "{log}"
+    );
+    assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
+    assert_eq!(
+        npm_error_code(&log),
+        npm_error_code(&stderr(&vanilla_out)),
+        "{log}"
+    );
+    assert_eq!(trees_aside(&installed), Vec::<String>::new(), "{log}");
+    f.codeload_requests();
+
+    // `ignore-scripts` reaches pacote as under npm, which runs `prepare` or not depending on
+    // its version (npm 10's pacote still prepares a Git dependency; npm 11 and 12 skip it).
+    let ignored_vanilla = f.project("ignored-vanilla", true);
+    f.copy_lockfile(&vanilla, &ignored_vanilla);
+    let before = f.prepare_runs();
+    let out = f
+        .vanilla_cmd(&ignored_vanilla, &["ci"])
+        .env("npm_config_ignore_scripts", "true")
+        .output()
+        .unwrap();
+    assert_success("vanilla npm ci --ignore-scripts", &out);
+    let vanilla_runs = f.prepare_runs() - before;
+    f.codeload_requests();
+    let ignored = f.project("ignored", true);
+    f.copy_lockfile(&vanilla, &ignored);
+    let before = f.prepare_runs();
+    let log = stderr(&f.hooked(&ignored, PRIVATE, &[("npm_config_ignore_scripts", "true")]));
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
+    let built = |p: &Path| p.join("node_modules/git-tool/dist/cli.js").is_file();
+    assert_eq!(built(&ignored), built(&ignored_vanilla));
+    assert_project_matches(&ignored_vanilla, &ignored);
+}
+
+/// The `.npm-reflink-old-node_modules-*` folders left in `dir`.
+#[cfg(test)]
+fn trees_aside(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with(".npm-reflink-old-node_modules-"))
+        .collect()
+}
+
+/// `npm ci` empties the root's and each workspace's `node_modules` before it prepares a Git
+/// dependency, so the hook moves those trees aside before preparing, and the install stays on the
+/// Fast-Path: a `prepare` that fails only while a stale entry exists passes, as under npm, runs as
+/// often as under npm, and the old tree is gone afterwards, as under npm.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_preparation_sees_the_trees_npm_ci_empties() {
+    if skip() {
+        return;
+    }
+    for stale in ["node_modules/stale", "ws/node_modules/stale"] {
+        let f = Fixture::new();
+        let package_json = f
+            .package_json
+            .replacen('{', "{\n  \"workspaces\": [\"ws\"],", 1);
+        let setup = |name: &str| {
+            let dir = f.project(name, true);
+            fs::write(dir.join("package.json"), &package_json).unwrap();
+            fs::create_dir_all(dir.join("ws")).unwrap();
+            fs::write(
+                dir.join("ws/package.json"),
+                "{\"name\":\"ws\",\"version\":\"1.0.0\"}\n",
+            )
+            .unwrap();
+            dir
+        };
+        let locked = setup("locked");
+        f.vanilla(&locked, &["install"]);
+        f.codeload_requests();
+        let run = |name: &str, hooked: bool| {
+            let dir = setup(name);
+            f.copy_lockfile(&locked, &dir);
+            fs::create_dir_all(dir.join(stale)).unwrap();
+            let marker = dir.join(stale);
+            let marker = marker.to_str().unwrap();
+            let before = f.prepare_runs();
+            let out = if hooked {
+                f.hooked_cmd(&dir, PRIVATE, &[("GIT_PREP_FAIL_IF", marker)])
+                    .output()
+                    .unwrap()
+            } else {
+                f.vanilla_cmd(&dir, &["ci"])
+                    .env("GIT_PREP_FAIL_IF", marker)
+                    .output()
+                    .unwrap()
+            };
+            f.codeload_requests();
+            (dir, out, f.prepare_runs() - before)
+        };
+        let (vanilla_dir, vanilla_out, vanilla_runs) = run("vanilla", false);
+        assert_success("vanilla npm ci", &vanilla_out);
+        assert!(vanilla_runs > 0, "{stale}");
+        let (dir, out, runs) = run("hooked", true);
+        let log = stderr(&out);
+        assert_success("hooked npm ci", &out);
+        assert!(
+            log.contains("node_modules aside, as npm ci empties them"),
+            "{stale}: {log}"
+        );
+        assert!(
+            log.contains("hook git prepared clone node_modules/git-tool"),
+            "{stale}: {log}"
+        );
+        assert!(!log.contains("hook fallback"), "{stale}: {log}");
+        assert!(log.contains("fast-path status=done"), "{stale}: {log}");
+        assert_eq!(runs, vanilla_runs, "{stale}: {log}");
+        assert!(!dir.join(stale).exists(), "{stale}: {log}");
+        assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{stale}: {log}");
+        assert_eq!(
+            trees_aside(&dir.join("ws")),
+            Vec::<String>::new(),
+            "{stale}: {log}"
+        );
+        let records = fs::read_dir(f.store.join("v2/aside")).unwrap().count();
+        assert_eq!(records, 0, "{stale}: {log}");
+        assert_project_matches(&vanilla_dir, &dir);
+    }
+}
+
+/// An interrupt while the old tree waits aside puts it back before the install ends: `npm ci`
+/// would not have emptied it yet either.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn an_interrupted_preparation_puts_the_old_tree_back() {
+    use std::{
+        os::unix::process::CommandExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let dir = f.project("interrupted", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[("GIT_PREP_HOLD", started.to_str().unwrap())],
+    );
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    // Aside while `prepare` runs.
+    assert!(!dir.join("node_modules/stale").exists());
+    assert_eq!(trees_aside(&dir).len(), 1);
+    let killed = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let out = child.wait_with_output().unwrap();
+    let log = stderr(&out);
+    assert!(!out.status.success(), "{log}");
+    assert!(
+        log.contains("git prepare: put 1 node_modules back"),
+        "{log}"
+    );
+    assert!(dir.join("node_modules/stale").is_dir(), "{log}");
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    let records = fs::read_dir(f.store.join("v2/aside")).unwrap().count();
+    assert_eq!(records, 0, "{log}");
+}
+
+/// A forced kill while the old tree waits aside leaves it there, recorded under
+/// `<store>/v2/aside/`; the next install retires it, as the killed `npm ci` would have.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
+    use std::{
+        os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let dir = f.project("killed", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[("GIT_PREP_HOLD", started.to_str().unwrap())],
+    );
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let killed = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    child.wait().unwrap();
+    let records = f.store.join("v2/aside");
+    assert_eq!(trees_aside(&dir).len(), 1);
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.join("node_modules")).unwrap().count(), 0);
+    let set_mode = |p: &Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Permissions only bind a process that isn't root.
+    set_mode(&dir, 0o000);
+    let enforced = fs::read_dir(&dir).is_err();
+    set_mode(&dir, 0o755);
+
+    if enforced {
+        // While the project can't be read, another install keeps the record to retry later.
+        let other = f.project("other", true);
+        f.copy_lockfile(&vanilla, &other);
+        set_mode(&dir, 0o000);
+        let log = stderr(&f.hooked(&other, PRIVATE, &[]));
+        set_mode(&dir, 0o755);
+        assert!(!log.contains("retired"), "{log}");
+        assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
+    }
+
+    // A record that can't be removed doesn't undo an install that published.
+    if enforced {
+        set_mode(&records, 0o555);
+    }
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    if enforced {
+        set_mode(&records, 0o755);
+    }
+    assert!(
+        log.contains("retired 1 node_modules an interrupted install left aside"),
+        "{log}"
+    );
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    assert!(!dir.join("node_modules/stale").exists(), "{log}");
+    assert_project_matches(&vanilla, &dir);
+
+    // The next install drops a record whose tree is gone.
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    assert!(!log.contains("retired"), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
+}
+
+/// A record that can't be removed once the install published (`<store>/v2/aside/` turned
+/// read-only while `prepare` ran) leaves the published Fast-Path install as it is: no fallback to
+/// npm. The next install drops the record.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn a_cleanup_error_after_publishing_keeps_the_fast_path() {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let set_mode = |p: &Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Permissions only bind a process that isn't root.
+    let probe = f.tmp.path().join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    set_mode(&probe, 0o555);
+    let enforced = fs::write(probe.join("file"), "").is_err();
+    set_mode(&probe, 0o755);
+    if !enforced {
+        return;
+    }
+    let dir = f.project("published", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let release = f.tmp.path().join("prepare-release");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[
+            ("GIT_PREP_HOLD", started.to_str().unwrap()),
+            ("GIT_PREP_RELEASE", release.to_str().unwrap()),
+        ],
+    );
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let records = f.store.join("v2/aside");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
+    set_mode(&records, 0o555);
+    fs::write(&release, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    set_mode(&records, 0o755);
+    let log = stderr(&out);
+    assert_success("hooked npm ci", &out);
+    assert!(
+        log.contains("hook git prepared clone node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
+    assert_project_matches(&vanilla, &dir);
+
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
 }
 
 /// A Git edge moved to another repository while the node's `resolved` still names the old one
@@ -1092,6 +1697,12 @@ fn fast_path_asks_the_hook_for_git_keys() {
     let json = parse_single_json_stdout(&out);
     assert_eq!(json["status"], "fallback", "{json}");
     assert_eq!(json["reason"], "git-miss: no Git Memo record", "{json}");
+    // With the prefetch, the hook prepares what has no record, so the keys are still asked for.
+    let out = run(&["--prefetch", "--", "ci"], &[], None);
+    assert_success("fast-path", &out);
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "git", "{json}");
+    assert!(!store.join("v2/git/hmac-key").exists());
 
     npm_reflink_core::git_cache::GitMemo::new(&store)
         .secret_or_create()
@@ -1346,6 +1957,93 @@ fn git_session_continues_one_run_through_keys_and_probe() {
         fs::read_to_string(project.join("node_modules/my-git-pkg/package.json")).unwrap(),
         r#"{"name":"my-git-pkg","version":"1.0.0"}"#
     );
+
+    // With `--prefetch` and a store without a Git Memo: the keys are asked for, then the
+    // dependency is listed for the hook to prepare.
+    fs::remove_dir_all(project.join("node_modules")).unwrap();
+    let cold_store = tmp.path().join("cold-store");
+    let start_prefetch = || {
+        let mut cmd = fast_path_cli_cmd(
+            &project,
+            &cold_store,
+            &cache,
+            tmp.path(),
+            Some((&node, &npm_dir)),
+            &["--git-session", "--prefetch", "--", "ci"],
+            false,
+        );
+        cmd.env_remove("NPM_REFLINK_GIT_CACHE");
+        GitSessionRun::start(cmd)
+    };
+    let mut run = start_prefetch();
+    assert_eq!(run.answer()["status"], "git");
+    run.send(&keys(None));
+    let prefetch = run.answer();
+    assert_eq!(prefetch["status"], "prefetch", "{prefetch}");
+    assert_eq!(prefetch["gitPrepare"], json!([{ "location": location }]));
+    assert!(prefetch.get("gitProbe").is_none(), "{prefetch}");
+    assert!(prefetch.get("prefetch").is_none(), "{prefetch}");
+    // The hook answers without having recorded anything: no second request for it.
+    run.send(&keys(Some("tarball")));
+    assert_eq!(
+        fallback_reason(&run.answer()),
+        format!("git-miss: `{location}` is still missing after preparing it")
+    );
+    run.end();
+    assert!(!project.join("node_modules").exists());
+
+    // The hook prepares it (here: records what is already in npm's cache) and names the source
+    // pacote used: the same run installs.
+    let mut run = start_prefetch();
+    assert_eq!(run.answer()["status"], "git");
+    run.send(&keys(None));
+    assert_eq!(run.answer()["status"], "prefetch");
+    let cold_memo = GitMemo::new(&cold_store);
+    let cold_secret = cold_memo.secret_or_create().unwrap();
+    cold_memo
+        .put(&GitKey::new(&recorded, &cold_secret).unwrap(), &integrity)
+        .unwrap();
+    run.send(&keys(Some("tarball")));
+    let done = run.answer();
+    assert_eq!(done["status"], "done", "{done}");
+    run.end();
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/my-git-pkg/package.json")).unwrap(),
+        r#"{"name":"my-git-pkg","version":"1.0.0"}"#
+    );
+
+    // A recorded source whose Store Entry is gone, with nothing in npm's cache: listed for
+    // preparation again.
+    fs::remove_dir_all(project.join("node_modules")).unwrap();
+    let empty_cache = tmp.path().join("empty-cache");
+    let gone_store = tmp.path().join("gone-store");
+    let gone_memo = GitMemo::new(&gone_store);
+    let gone_secret = gone_memo.secret_or_create().unwrap();
+    gone_memo
+        .put(&GitKey::new(&recorded, &gone_secret).unwrap(), &integrity)
+        .unwrap();
+    let mut cmd = fast_path_cli_cmd(
+        &project,
+        &gone_store,
+        &empty_cache,
+        tmp.path(),
+        Some((&node, &npm_dir)),
+        &["--git-session", "--prefetch", "--", "ci"],
+        false,
+    );
+    cmd.env_remove("NPM_REFLINK_GIT_CACHE");
+    let mut run = GitSessionRun::start(cmd);
+    assert_eq!(run.answer()["status"], "git");
+    run.send(&keys(Some("tarball")));
+    let prefetch = run.answer();
+    assert_eq!(prefetch["status"], "prefetch", "{prefetch}");
+    assert_eq!(prefetch["gitPrepare"], json!([{ "location": location }]));
+    drop(run.input.take());
+    assert_eq!(
+        fallback_reason(&run.answer()),
+        "git-session: the hook closed the session"
+    );
+    run.end();
 }
 
 /// A script-free Git dependency materialized by a warm `npm ci --ignore-scripts` (hardlinked on
