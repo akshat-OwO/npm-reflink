@@ -29,9 +29,11 @@ fi
 # Claim the work dir the way bench.sh does, before deleting or creating anything in it: only an
 # empty or missing directory, or one bench.sh already marked, may be used.
 readonly WORK_DIR_MARKER=".npm-reflink-bench"
+# A directory that can't be listed counts as not empty.
+listing=""
 if [ -e "$work" ] && [ ! -f "${work}/${WORK_DIR_MARKER}" ] \
-  && [ -n "$(ls -A "$work" 2>/dev/null || true)" ]; then
-  echo "ERROR: '${work}' exists, is not empty, and was not created by bench.sh." >&2
+  && { ! listing="$(ls -A "$work" 2>/dev/null)" || [ -n "$listing" ]; }; then
+  echo "ERROR: '${work}' exists, is not empty or can't be listed, and was not created by bench.sh." >&2
   echo "       Pick a new --work-dir; bench-ab.sh only writes to and cleans its own directory." >&2
   exit 1
 fi
