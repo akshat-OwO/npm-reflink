@@ -128,6 +128,7 @@ scripts/bench.sh --lima --clean
 - **Registry:** the suite records its own mirror (`scripts/bench-registry.mjs`) with each tool's cold install and with a debug run of each build per scenario, then replays it over the `--rtt-ms` and `--bandwidth-mbit` link. A request the mirror never recorded fails the suite.
 - **Scenarios:** `cold` (empty npm cache, empty Package Store, no Git Memo); `registry-bump` (installed once, then 20 registry packages removed from the Package Store and the npm cache before each run); `git-bump` (installed once, then each run moves the TypeScript dependency to a new commit). `--scenario` picks one.
 - **Rounds:** `--runs` rounds (default 8). Each round runs every scenario once per tool, in random tool order.
+- **Scratch directory:** `<work-dir>/git-deps`. The script marks it with `.npm-reflink-bench-git-deps` and refuses an existing non-empty directory without the marker, because each run deletes what the previous one left there.
 - **Result:** `benchmarks/benchmark_<YYYY-MM-DD>_<HHMM>_git-deps.md` and `.json`, with each build's Fast-Path decisions from the debug runs. The suite exits 1 when, in some scenario, the build under test has a higher median than the baseline and the two ranges do not overlap.
 
 ```bash

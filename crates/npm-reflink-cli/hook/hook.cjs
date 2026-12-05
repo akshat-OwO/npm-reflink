@@ -1743,6 +1743,13 @@ const STREAM_INGEST_BYTES = 1024 * 1024;
 // sees no extra request.
 const fastPathFailed = new Set();
 
+// The errors pacote threw for Git dependencies whose preparation failed in the Fast-Path Prefetch
+// of this run, by `resolved`, one per failed node. After the fallback, the Extract Hook rejects
+// npm's extraction of each with its error instead of preparing it again, so the dependency's
+// lifecycle scripts run once, as under npm, and npm reports the failure, or skips an optional
+// dependency, as its own (ADR 0005).
+const failedGitPreparations = new Map();
+
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
 // and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
 // how it got there (`streamed`, `cacache` or `present`); rejects when the download fails, or when
@@ -4806,6 +4813,18 @@ function installExtractHook(
   }
 
   const extract = function npmReflinkExtract(spec, dest, opts) {
+    const failures =
+      opts && typeof opts === 'object' && typeof opts.resolved === 'string'
+        ? failedGitPreparations.get(opts.resolved)
+        : null;
+    if (failures && failures.length > 0) {
+      const err = failures.shift();
+      if (failures.length === 0) {
+        failedGitPreparations.delete(opts.resolved);
+      }
+      debugLog(`git prepare already failed, not repeated: ${dest}`);
+      return Promise.reject(err);
+    }
     if (
       gitCacheEnabled &&
       opts &&
@@ -5447,6 +5466,9 @@ function installExtractHook(
             Boolean(entry.hosted),
           );
         } catch (err) {
+          const failures = failedGitPreparations.get(node.resolved) || [];
+          failures.push(err);
+          failedGitPreparations.set(node.resolved, failures);
           const message = String((err && (err.code || err.message)) || err).split('\n')[0];
           throw new Error(`git prepare failed for ${req.location} (${message})`);
         }

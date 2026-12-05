@@ -46,6 +46,7 @@ const FIXTURE_DIR = path.join(SCRIPT_DIR, 'bench-fixtures', 'git-deps');
 const UPSTREAM = 'https://registry.npmjs.org/';
 const TOOLS = ['npm-ci', 'npm-reflink-baseline', 'npm-reflink'];
 const SCENARIOS = ['cold', 'registry-bump', 'git-bump'];
+const WORK_DIR_MARKER = '.npm-reflink-bench-git-deps';
 
 function parseArgs(argv) {
   const opts = {
@@ -328,7 +329,15 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const scenarios = opts.scenario === 'all' ? SCENARIOS : [opts.scenario];
   const work = opts.workDir;
+  // The suite deletes what it left in `work` before, so it only takes a directory it created.
+  const marker = path.join(work, WORK_DIR_MARKER);
+  if (fs.existsSync(work) && !fs.existsSync(marker) && fs.readdirSync(work).length > 0) {
+    throw new Error(
+      `${work} exists, is not empty, and was not created by this suite: pick a new --work-dir`,
+    );
+  }
   fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(marker, '');
   const dirs = {
     repos: path.join(work, 'repos'),
     codeload: path.join(work, 'codeload'),

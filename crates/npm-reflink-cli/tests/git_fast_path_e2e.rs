@@ -252,6 +252,7 @@ impl Fixture {
                     "build.js",
                     "const fs = require('fs');\n\
                      fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
+                     if (process.env.GIT_PREP_FAIL) process.exit(1);\n\
                      fs.mkdirSync('dist', { recursive: true });\n\
                      fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
                 ),
@@ -961,8 +962,8 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
 }
 
 /// A Git dependency whose `prepare` fails would fail under npm too: the Fast-Path waits for
-/// the other preparations, falls back before `node_modules` changes, and npm fails with its own
-/// error and exit code. `ignore-scripts` reaches pacote as it does under npm, and the tree
+/// the other preparations, falls back before `node_modules` changes, and npm fails with the
+/// error pacote threw, its own error code and exit code, without running `prepare` again. `ignore-scripts` reaches pacote as it does under npm, and the tree
 /// matches plain `npm ci --ignore-scripts`.
 #[cfg(test)]
 #[cfg(unix)]
@@ -974,21 +975,23 @@ fn git_dependency_preparation_follows_npm() {
     let f = Fixture::new();
     let (vanilla, _) = vanilla_reference(&f, "vanilla");
 
-    // `build.js` appends to `GIT_PREP_MARKER`, which can't be created here.
-    let unwritable = f.tmp.path().join("no-such-dir/prepare.log");
-    let unwritable = unwritable.to_str().unwrap();
+    // `build.js` exits 1 after counting the run.
     let failing_vanilla = f.project("failing-vanilla", true);
     f.copy_lockfile(&vanilla, &failing_vanilla);
+    let before = f.prepare_runs();
     let vanilla_out = f
         .vanilla_cmd(&failing_vanilla, &["ci"])
-        .env("GIT_PREP_MARKER", unwritable)
+        .env("GIT_PREP_FAIL", "1")
         .output()
         .unwrap();
     assert!(!vanilla_out.status.success());
+    let vanilla_runs = f.prepare_runs() - before;
+    assert!(vanilla_runs > 0, "{}", stderr(&vanilla_out));
     let failing = f.project("failing", true);
     f.copy_lockfile(&vanilla, &failing);
+    let before = f.prepare_runs();
     let out = f
-        .hooked_cmd(&failing, PRIVATE, &[("GIT_PREP_MARKER", unwritable)])
+        .hooked_cmd(&failing, PRIVATE, &[("GIT_PREP_FAIL", "1")])
         .output()
         .unwrap();
     let log = stderr(&out);
@@ -998,6 +1001,16 @@ fn git_dependency_preparation_follows_npm() {
         "{log}"
     );
     assert!(!log.contains("fast-path status=done "), "{log}");
+    // npm gets the failure from the Fast-Path rather than preparing again, so `prepare` ran as
+    // often as without the hook.
+    assert!(
+        log.lines().any(
+            |line| line.contains("git prepare already failed, not repeated: ")
+                && line.ends_with("node_modules/git-tool")
+        ),
+        "{log}"
+    );
+    assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
     // npm reports the failure itself, as without the hook.
     let npm_error_code = |text: &str| {
         text.lines()
