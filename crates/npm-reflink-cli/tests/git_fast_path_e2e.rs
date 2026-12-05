@@ -254,6 +254,7 @@ impl Fixture {
                      fs.appendFileSync(process.env.GIT_PREP_MARKER, 'prepare\\n');\n\
                      if (process.env.GIT_PREP_FAIL) process.exit(1);\n\
                      if (process.env.GIT_PREP_FAIL_IF && fs.existsSync(process.env.GIT_PREP_FAIL_IF)) process.exit(1);\n\
+                     if (process.env.GIT_PREP_HOLD) { fs.writeFileSync(process.env.GIT_PREP_HOLD, ''); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); }\n\
                      fs.mkdirSync('dist', { recursive: true });\n\
                      fs.writeFileSync('dist/cli.js', '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o755 });\n",
                 ),
@@ -1032,8 +1033,9 @@ fn git_dependency_preparation_follows_npm() {
     assert_eq!(git_record_count(&f.store), 1, "{log}");
     f.codeload_requests();
 
-    // Over an existing tree, `npm ci` empties it before preparing, so the hook leaves the
-    // preparation to npm: `prepare` still runs as often as without the hook.
+    // Over an existing tree, the hook moves it aside before preparing, as `npm ci` empties it,
+    // and puts it back before falling back; npm then gets the same failure without preparing
+    // again.
     let installed = f.project("failing-installed", true);
     f.copy_lockfile(&vanilla, &installed);
     fs::create_dir_all(installed.join("node_modules/stale")).unwrap();
@@ -1044,14 +1046,29 @@ fn git_dependency_preparation_follows_npm() {
         .unwrap();
     let log = stderr(&out);
     assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
-    assert!(log.contains(CI_EMPTIES_A_TREE), "{log}");
-    assert!(!log.contains("git prepare failed"), "{log}");
+    assert!(
+        log.contains("git prepare: moved 1 node_modules aside"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(
+        log.contains("git prepare: put 1 node_modules back"),
+        "{log}"
+    );
+    assert!(
+        log.contains("git prepare already failed, not repeated: "),
+        "{log}"
+    );
     assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
     assert_eq!(
         npm_error_code(&log),
         npm_error_code(&stderr(&vanilla_out)),
         "{log}"
     );
+    assert_eq!(trees_aside(&installed), Vec::<String>::new(), "{log}");
     f.codeload_requests();
 
     // `ignore-scripts` reaches pacote as under npm, which runs `prepare` or not depending on
@@ -1082,17 +1099,24 @@ fn git_dependency_preparation_follows_npm() {
     assert_project_matches(&ignored_vanilla, &ignored);
 }
 
-/// The fallback reason when `npm ci` would empty a `node_modules` before preparing.
+/// The `.npm-reflink-old-node_modules-*` folders left in `dir`.
 #[cfg(test)]
-const CI_EMPTIES_A_TREE: &str = "git-prepare: npm ci empties an existing node_modules first";
+fn trees_aside(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with(".npm-reflink-old-node_modules-"))
+        .collect()
+}
 
 /// `npm ci` empties the root's and each workspace's `node_modules` before it prepares a Git
-/// dependency, so the hook doesn't prepare beside such a tree: a `prepare` that fails only while
-/// a stale entry exists passes, as under npm, and runs as often as under npm.
+/// dependency, so the hook moves those trees aside before preparing, and the install stays on the
+/// Fast-Path: a `prepare` that fails only while a stale entry exists passes, as under npm, runs as
+/// often as under npm, and the old tree is gone afterwards, as under npm.
 #[cfg(test)]
 #[cfg(unix)]
 #[test]
-fn git_preparation_leaves_trees_npm_ci_empties_to_npm() {
+fn git_preparation_sees_the_trees_npm_ci_empties() {
     if skip() {
         return;
     }
@@ -1133,21 +1157,87 @@ fn git_preparation_leaves_trees_npm_ci_empties_to_npm() {
                     .unwrap()
             };
             f.codeload_requests();
-            (out, f.prepare_runs() - before)
+            (dir, out, f.prepare_runs() - before)
         };
-        let (vanilla_out, vanilla_runs) = run("vanilla", false);
-        assert!(vanilla_runs > 0, "{stale}: {}", stderr(&vanilla_out));
-        let (out, runs) = run("hooked", true);
+        let (vanilla_dir, vanilla_out, vanilla_runs) = run("vanilla", false);
+        assert_success("vanilla npm ci", &vanilla_out);
+        assert!(vanilla_runs > 0, "{stale}");
+        let (dir, out, runs) = run("hooked", true);
         let log = stderr(&out);
-        assert_eq!(
-            out.status.code(),
-            vanilla_out.status.code(),
+        assert_success("hooked npm ci", &out);
+        assert!(
+            log.contains("node_modules aside, as npm ci empties them"),
             "{stale}: {log}"
         );
-        assert!(log.contains(CI_EMPTIES_A_TREE), "{stale}: {log}");
-        assert!(!log.contains("hook git prepared clone"), "{stale}: {log}");
+        assert!(
+            log.contains("hook git prepared clone node_modules/git-tool"),
+            "{stale}: {log}"
+        );
+        assert!(!log.contains("hook fallback"), "{stale}: {log}");
+        assert!(log.contains("fast-path status=done"), "{stale}: {log}");
         assert_eq!(runs, vanilla_runs, "{stale}: {log}");
+        assert!(!dir.join(stale).exists(), "{stale}: {log}");
+        assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{stale}: {log}");
+        assert_eq!(
+            trees_aside(&dir.join("ws")),
+            Vec::<String>::new(),
+            "{stale}: {log}"
+        );
+        assert_project_matches(&vanilla_dir, &dir);
     }
+}
+
+/// An interrupt while the old tree waits aside puts it back before the install ends: `npm ci`
+/// would not have emptied it yet either.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn an_interrupted_preparation_puts_the_old_tree_back() {
+    use std::{
+        os::unix::process::CommandExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let dir = f.project("interrupted", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[("GIT_PREP_HOLD", started.to_str().unwrap())],
+    );
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    // Aside while `prepare` runs.
+    assert!(!dir.join("node_modules/stale").exists());
+    assert_eq!(trees_aside(&dir).len(), 1);
+    let killed = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let out = child.wait_with_output().unwrap();
+    let log = stderr(&out);
+    assert!(!out.status.success(), "{log}");
+    assert!(
+        log.contains("git prepare: put 1 node_modules back"),
+        "{log}"
+    );
+    assert!(dir.join("node_modules/stale").is_dir(), "{log}");
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
 }
 
 /// A Git edge moved to another repository while the node's `resolved` still names the old one

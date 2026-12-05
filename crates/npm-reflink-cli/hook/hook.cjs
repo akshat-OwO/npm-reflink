@@ -1381,6 +1381,7 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   let preparing = null;
   return {
     command,
+    npmDir,
     captured,
     env,
     flat,
@@ -1751,34 +1752,141 @@ const fastPathFailed = new Set();
 // dependency, as its own (ADR 0005).
 const failedGitPreparations = new Map();
 
-// Whether `npm ci` in `projectDir` deletes something before it prepares a Git dependency: it
-// empties the root's and each workspace's `node_modules` first. Workspaces are taken from the
-// folder entries (keys without a `node_modules` segment) of both `npm-shrinkwrap.json` and
-// `package-lock.json`, whichever one this npm reads, which also counts linked folders npm leaves
-// alone. A preparation beside such a tree could see files npm's never does.
-function ciClearsATree(fs, path, projectDir) {
-  const dirs = [projectDir];
-  for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) {
-    let lock;
-    try {
-      lock = JSON.parse(fs.readFileSync(path.join(projectDir, name), 'utf8'));
-    } catch {
-      continue;
-    }
-    const packages = lock && typeof lock.packages === 'object' && lock.packages ? lock.packages : {};
-    for (const key of Object.keys(packages)) {
-      if (key && !key.split('/').includes('node_modules')) {
-        dirs.push(path.join(projectDir, key));
+// The folders whose `node_modules` `npm ci` empties before it installs anything (and so before
+// it prepares a Git dependency): the root's and each workspace's, which `lib/commands/ci.js` lists
+// with npm's own `lib/utils/get-workspaces.js`. Rejects when npm's helper isn't there.
+async function ciTreeDirs(path, npmDir, projectDir) {
+  const getWorkspaces = require(path.join(npmDir, 'lib', 'utils', 'get-workspaces.js'));
+  const workspaces = await getWorkspaces([], { path: projectDir, includeWorkspaceRoot: true });
+  return [...new Set([projectDir, ...workspaces.values()])];
+}
+
+// Before the Fast-Path Prefetch prepares a Git dependency for `npm ci`, each tree npm would empty
+// first is moved aside, and an empty `node_modules` takes its place, so the preparation sees what
+// it sees under npm (ADR 0005). The old tree waits beside it as `.npm-reflink-old-node_modules-*`
+// until the install either publishes, and the tree goes as npm's would, or falls back, and it is
+// put back first. Throws, having put back what it moved, when a move fails or a tree isn't a
+// plain directory.
+function moveTreesAside(fs, path, dirs) {
+  const moved = [];
+  try {
+    for (const dir of dirs) {
+      const target = path.join(dir, 'node_modules');
+      let st;
+      try {
+        st = fs.lstatSync(target);
+      } catch {
+        continue;
       }
+      if (!st.isDirectory()) {
+        throw new Error(`${target} is not a directory`);
+      }
+      if (fs.readdirSync(target).length === 0) {
+        continue;
+      }
+      const suffix = `${process.pid}-${require('node:crypto').randomBytes(4).toString('hex')}`;
+      const aside = path.join(dir, `.npm-reflink-old-node_modules-${suffix}`);
+      fs.renameSync(target, aside);
+      const tree = { target, aside, created: false };
+      moved.push(tree);
+      fs.mkdirSync(target, { mode: st.mode & 0o7777 });
+      tree.created = true;
+    }
+  } catch (err) {
+    putTreesBack(fs, moved);
+    throw err;
+  }
+  return moved;
+}
+
+// Puts trees `moveTreesAside` moved back where they were. A tree whose place is no longer an empty
+// directory stays aside, with a warning naming where.
+function putTreesBack(fs, trees) {
+  for (const { target, aside, created } of [...trees].reverse()) {
+    try {
+      if (created) {
+        fs.rmdirSync(target);
+      }
+      fs.renameSync(aside, target);
+    } catch (err) {
+      process.stderr.write(
+        `npm-reflink: could not put the previous ${target} back (${err && (err.code || err.message)}); it is at ${aside}\n`,
+      );
     }
   }
-  return dirs.some((dir) => {
+}
+
+// Deletes trees `moveTreesAside` moved once the install published, as the Fast-Path deletes the
+// tree it displaces: parked under `<store>/v2/trash/` for a detached `npm-reflink reap-trash`
+// (which `npm-reflink gc` also sweeps), or deleted here when that isn't possible.
+function discardTrees(fs, path, trees, bin) {
+  if (trees.length === 0) {
+    return;
+  }
+  const env = process.env.NPM_REFLINK_DIR;
+  const home = process.env.HOME || (process.platform === 'win32' ? process.env.USERPROFILE : '');
+  const store = env ? path.resolve(env) : home ? path.join(home, '.npm-reflink') : null;
+  const removeHere = (dir) => {
     try {
-      return fs.readdirSync(path.join(dir, 'node_modules')).length > 0;
+      fs.rmSync(dir, { recursive: true, force: true });
     } catch {
-      return false;
+      // Read-only directories: make them writable, then delete.
+      const writable = (p) => {
+        const st = fs.lstatSync(p);
+        if (st.isDirectory()) {
+          fs.chmodSync(p, (st.mode & 0o7777) | 0o700);
+          for (const name of fs.readdirSync(p)) {
+            writable(path.join(p, name));
+          }
+        }
+      };
+      try {
+        writable(dir);
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        process.stderr.write(
+          `npm-reflink: could not delete the previous node_modules at ${dir} (${err && (err.code || err.message)})\n`,
+        );
+      }
     }
-  });
+  };
+  const parked = [];
+  for (const { aside } of trees) {
+    const name = `.tmp-del-${process.pid}-${require('node:crypto').randomBytes(6).toString('hex')}`;
+    try {
+      if (!store) {
+        throw new Error('no Package Store');
+      }
+      const trash = path.join(store, 'v2', 'trash');
+      fs.mkdirSync(trash, { recursive: true });
+      fs.renameSync(aside, path.join(trash, name));
+      parked.push(name);
+    } catch {
+      removeHere(aside);
+    }
+  }
+  if (parked.length === 0) {
+    return;
+  }
+  try {
+    const { spawn } = require('node:child_process');
+    const child = spawn(bin, ['reap-trash', '--store-dir', store, '--', ...parked], {
+      cwd: store,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.on('error', () => {
+      for (const name of parked) {
+        removeHere(path.join(store, 'v2', 'trash', name));
+      }
+    });
+    child.unref();
+  } catch {
+    for (const name of parked) {
+      removeHere(path.join(store, 'v2', 'trash', name));
+    }
+  }
 }
 
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
@@ -5450,7 +5558,7 @@ function installExtractHook(
     // under the key in `keys` and the source pacote used, which then goes into `keys` too.
     // Resolves to `{ downloaded, prepared }` once everything succeeded, or `{ fallback }` once
     // everything settled after a failure. Nothing in `node_modules` has changed either way.
-    const prefetchInGitSession = async (ctx, answer, nodes, fetchers, keys) => {
+    const prefetchInGitSession = async (ctx, answer, nodes, fetchers, keys, aside) => {
       const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];
       const prepares = Array.isArray(answer.gitPrepare) ? answer.gitPrepare : [];
       const probes = Array.isArray(answer.gitProbe) ? answer.gitProbe : [];
@@ -5470,13 +5578,22 @@ function installExtractHook(
             return { fallback: `git-prepare: ${req.location} is not a Git dependency of the plan` };
           }
         }
-        // npm would prepare only after emptying those trees, so it prepares, once, itself.
-        const projectDir =
-          typeof ctx.flat.localPrefix === 'string' && ctx.flat.localPrefix
-            ? ctx.flat.localPrefix
-            : process.cwd();
-        if (ctx.command === 'ci' && ciClearsATree(fs, path, projectDir)) {
-          return { fallback: 'git-prepare: npm ci empties an existing node_modules first' };
+        // `npm ci` empties the root's and workspaces' `node_modules` before it prepares: move
+        // those trees aside first, so the preparation sees what it sees under npm.
+        if (ctx.command === 'ci') {
+          // `npm.localPrefix`, where `npm ci` empties trees.
+          const prefix = ctx.captured && ctx.captured.config && ctx.captured.config.localPrefix;
+          const projectDir = typeof prefix === 'string' && prefix ? prefix : process.cwd();
+          try {
+            const moved = aside.move(await ciTreeDirs(path, ctx.npmDir, projectDir));
+            if (moved > 0) {
+              debugLog(`git prepare: moved ${moved} node_modules aside, as npm ci empties them`);
+            }
+          } catch (err) {
+            return {
+              fallback: `git-prepare: could not empty node_modules as npm ci does (${err && (err.code || err.message)})`,
+            };
+          }
         }
       }
       const prefetchStart = Date.now();
@@ -5583,7 +5700,79 @@ function installExtractHook(
     // the session. Resolves to `{ result, warnings, npmConfig, downloaded, prepared }` (`done` or
     // `noop`, the warnings pacote would have logged, the npm config the keys came from, and the
     // counts for the summary) or `{ fallback }`.
+    // The trees `moveTreesAside` moved for one Git session. Until the session settles, an interrupt
+    // or an exit puts them back before the process ends.
+    const treesAside = () => {
+      const trees = [];
+      const listeners = new Map();
+      const stop = () => {
+        for (const [event, listener] of listeners) {
+          process.removeListener(event, listener);
+        }
+        listeners.clear();
+      };
+      const putBack = () => {
+        stop();
+        const moved = trees.splice(0);
+        if (moved.length > 0) {
+          putTreesBack(fs, moved);
+          debugLog(`git prepare: put ${moved.length} node_modules back`);
+        }
+      };
+      const arm = () => {
+        for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
+          const listener = () => {
+            putBack();
+            if (process.listenerCount(signal) === 0) {
+              try {
+                process.kill(process.pid, signal);
+              } catch {
+                process.exit(INTERRUPT_SIGNALS[signal]);
+              }
+            }
+          };
+          listeners.set(signal, listener);
+          process.on(signal, listener);
+        }
+        const onExit = () => putBack();
+        listeners.set('exit', onExit);
+        process.on('exit', onExit);
+      };
+      return {
+        move(dirs) {
+          const moved = moveTreesAside(fs, path, dirs);
+          if (moved.length > 0 && trees.length === 0) {
+            arm();
+          }
+          trees.push(...moved);
+          return moved.length;
+        },
+        putBack,
+        discard() {
+          stop();
+          discardTrees(fs, path, trees.splice(0), bin);
+        },
+      };
+    };
+
+    // A Git session, with the trees it moved aside settled by its outcome: deleted once it
+    // published, put back otherwise, before npm runs.
     const gitFastPath = async (first) => {
+      const aside = treesAside();
+      let outcome;
+      try {
+        outcome = await gitSessionFastPath(first, aside);
+        return outcome;
+      } finally {
+        if (outcome && outcome.result && outcome.result.status === 'done') {
+          aside.discard();
+        } else {
+          aside.putBack();
+        }
+      }
+    };
+
+    const gitSessionFastPath = async (first, aside) => {
       if (!Array.isArray(first.gitNodes) || first.gitNodes.length === 0) {
         return { fallback: 'status=git without Git dependencies' };
       }
@@ -5671,7 +5860,7 @@ function installExtractHook(
               return probed;
             }
           } else {
-            const fetched = await prefetchInGitSession(ctx, res.result, nodes, fetchers, keys);
+            const fetched = await prefetchInGitSession(ctx, res.result, nodes, fetchers, keys, aside);
             if (fetched.fallback) {
               return fetched;
             }
