@@ -3875,6 +3875,20 @@ function startResolutionPrefetch(ctx, arb, options) {
     pump();
   }
 
+  // Whether a package that encloses `location` (`<it>/node_modules/...`) is one this platform
+  // excludes.
+  function excludedAncestor(packages, location) {
+    for (let at = location.lastIndexOf('/node_modules/'); at > 0; ) {
+      const ancestor = location.slice(0, at);
+      const entry = packages[ancestor];
+      if (entry && typeof entry === 'object' && !installable(entry)) {
+        return true;
+      }
+      at = ancestor.lastIndexOf('/node_modules/');
+    }
+    return false;
+  }
+
   // The tarballs the lockfile pins that npm will extract: every registry or remote entry with a
   // SHA-512 that `omit` and this platform keep, unless the Hidden Lockfile (or, without one, the
   // folder itself) shows `node_modules` already holds it. An entry npm replaces after all is a
@@ -3898,17 +3912,11 @@ function startResolutionPrefetch(ctx, arb, options) {
       }
       nodeModules = !installed && fs.existsSync(path.join(root, 'node_modules'));
     }
-    const installs = lockedInstallSet(lock.packages, installable, (name, spec) => {
-      try {
-        return typeof spec === 'string' && Boolean(deps.npa.resolve(name, spec, root).registry);
-      } catch {
-        return false;
-      }
-    });
+    // The entries a tarball could be queued for, before the walk over every edge below: when
+    // `node_modules` already holds every one this platform installs (an `npm install` that adds a
+    // package), there are none.
+    const candidates = [];
     for (const [location, entry] of Object.entries(lock.packages)) {
-      if (settled) {
-        return;
-      }
       const at = location.lastIndexOf('node_modules/');
       if (at === -1 || !entry || typeof entry !== 'object' || entry.link || entry.inBundle) {
         continue;
@@ -3923,18 +3931,53 @@ function startResolutionPrefetch(ctx, arb, options) {
         (omit.has('dev') && entry.dev) ||
         (omit.has('optional') && entry.optional) ||
         (omit.has('dev') && omit.has('optional') && entry.devOptional) ||
-        (omit.has('peer') && entry.peer) ||
-        !installs.reached.has(location)
+        (omit.has('peer') && entry.peer)
       ) {
         continue;
       }
       if (installed && installed[location] && installed[location].integrity === entry.integrity) {
         continue;
       }
+      // The walk never reaches a package this platform excludes (another OS's native build,
+      // which the Hidden Lockfile leaves out), or one nested in such a package's `node_modules`,
+      // which resolves only from inside it. Neither needs the walk to rule out.
+      if (!installable(entry) || excludedAncestor(lock.packages, location)) {
+        continue;
+      }
+      candidates.push({ location, name, resolved: entry.resolved, integrity });
+    }
+    if (candidates.length === 0 || settled) {
+      return;
+    }
+    // Most edges repeat a `name@spec` another package has, so ask npm-package-arg once for each.
+    const registrySpecs = new Map();
+    const installs = lockedInstallSet(lock.packages, installable, (name, spec) => {
+      if (typeof spec !== 'string') {
+        return false;
+      }
+      const key = `${name}\0${spec}`;
+      let registry = registrySpecs.get(key);
+      if (registry === undefined) {
+        try {
+          registry = Boolean(deps.npa.resolve(name, spec, root).registry);
+        } catch {
+          registry = false;
+        }
+        registrySpecs.set(key, registry);
+      }
+      return registry;
+    });
+    for (const { location, name, resolved, integrity } of candidates) {
+      if (settled) {
+        return;
+      }
+      if (!installs.reached.has(location)) {
+        continue;
+      }
       if (nodeModules && fs.existsSync(path.join(root, location, 'package.json'))) {
         continue;
       }
-      queueTarball(name, entry.resolved, integrity, !installs.nonRegistry.has(location));
+      queueTarball(name, resolved, integrity, !installs.nonRegistry.has(location));
     }
   }
 
