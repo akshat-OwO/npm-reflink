@@ -143,12 +143,10 @@ A release runs the full suite on four filesystems, each with the previous releas
 | Filesystem | Where | How |
 | --- | --- | --- |
 | APFS | a Mac, on its own disk | `scripts/bench-ab.sh` |
-| XFS (`reflink=1`), ext4 | a Modal VM sandbox per filesystem, 8 vCPU, 16 GiB, 300 GiB loop disk | `scripts/bench-modal.py` |
-| Btrfs | a Lima VM on the same Mac, after the APFS run | `scripts/bench-ab.sh` inside the VM |
+| Btrfs, XFS (`reflink=1`), ext4 | a Linux machine or VM with the filesystem mounted (a loop device works), about 40 GB free | `scripts/bench-ab.sh` with `--work-dir` on that filesystem |
 
-- Modal's VM kernel has no btrfs module, so Btrfs can't run there.
-- Don't run the Lima VM during the APFS run. They share the Mac's CPUs.
-- Every machine uses the same node, npm, pnpm, bun and hyperfine versions. `scripts/bench-modal.py` pins them.
+- Run one benchmark at a time on a machine. A VM on the Mac shares its CPUs with the APFS run.
+- Use the same node, npm, pnpm, bun and hyperfine versions on every machine. `results/run-meta.json` records them, and the report prints them per filesystem.
 
 `scripts/bench-ab.sh` runs `scripts/bench.sh --registry mirror` twice in one scratch directory:
 
@@ -161,10 +159,9 @@ cargo build --release -p npm-reflink-cli
 scripts/bench-ab.sh --work-dir /tmp/bench-apfs \
   --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.2.0/npm-reflink
 
-# Modal, one sandbox per filesystem; the commit must be on GitHub
-python scripts/bench-modal.py start xfs --commit <sha> --baseline v0.2.0
-python scripts/bench-modal.py status xfs
-python scripts/bench-modal.py fetch xfs /tmp/bench-modal && python scripts/bench-modal.py stop xfs
+# Linux, with the filesystem under test mounted at /mnt/xfs
+scripts/bench-ab.sh --work-dir /mnt/xfs/bench \
+  --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.2.0/npm-reflink
 ```
 
 ## Recording a run
@@ -175,7 +172,7 @@ Results live in [`benchmarks/`](../benchmarks/), one set of files per run, named
 node scripts/bench-report.mjs --out benchmarks/benchmark_<YYYY-MM-DD>_<HHMM> --readme README.md \
   --baseline "macOS APFS=/tmp/bench-apfs/results-baseline" \
   "macOS APFS=/tmp/bench-apfs/results-head" \
-  "Linux XFS (reflink=1)=/tmp/bench-modal/xfs/results-head"
+  "Linux XFS (reflink=1)=/mnt/xfs/bench/results-head"
 ```
 
 - `benchmark_<YYYY-MM-DD>_<HHMM>.md`: machines and versions, install time per project, disk per worktree, the Fast-Path status of each probe, and, with `--baseline`, a table against the baseline that marks each regression. Write the notes between `<!-- NOTES:START -->` and `<!-- NOTES:END -->`; a rerun keeps them.

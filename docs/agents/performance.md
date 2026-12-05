@@ -1,6 +1,6 @@
 # Measuring performance
 
-`docs/benchmarks.md` documents the harness (`scripts/bench.sh`, `scripts/bench-ab.sh`) and where each filesystem runs (macOS, Modal, Lima). This file covers how to make a speed claim that holds. Prefer extending the harness over writing a one-off driver: it already isolates caches, canonicalizes paths, and records tool versions and load.
+`docs/benchmarks.md` documents the harness (`scripts/bench.sh`, `scripts/bench-ab.sh`) and where each filesystem runs. This file covers how to make a speed claim that holds. Prefer extending the harness over writing a one-off driver: it already isolates caches, canonicalizes paths, and records tool versions and load.
 
 ## Cover every filesystem
 
@@ -26,7 +26,7 @@ Nothing else heavy runs while timing: no `cargo build` or `cargo test`, no secon
 
 ## Compare against current tools
 
-- Use the latest published pnpm, bun and npm (`npm view pnpm version`), and record each version with the results. Before a published run, check that the versions pinned in `scripts/bench-modal.py` are still the latest.
+- Use the latest published pnpm, bun and npm (`npm view pnpm version`), and record each version with the results. Use the same versions on every machine of a run.
 - Check claims about other package managers, such as their implementation language or caching, against their current source, not memory. Both change between releases.
 - Give every tool an isolated cache. pnpm without `--cache-dir` keeps registry data in `~/Library/Caches/pnpm`, and its cold runs then aren't cold.
 - On macOS, pass canonical paths (`pwd -P`) for work directories and caches. `/tmp` is a symlink to `/private/tmp`, and npm's Arborist mishandles a cache reached through a symlink.
