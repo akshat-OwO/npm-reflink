@@ -1183,6 +1183,8 @@ fn git_preparation_sees_the_trees_npm_ci_empties() {
             Vec::<String>::new(),
             "{stale}: {log}"
         );
+        let records = fs::read_dir(f.store.join("v2/aside")).unwrap().count();
+        assert_eq!(records, 0, "{stale}: {log}");
         assert_project_matches(&vanilla_dir, &dir);
     }
 }
@@ -1238,6 +1240,64 @@ fn an_interrupted_preparation_puts_the_old_tree_back() {
     );
     assert!(dir.join("node_modules/stale").is_dir(), "{log}");
     assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    let records = fs::read_dir(f.store.join("v2/aside")).unwrap().count();
+    assert_eq!(records, 0, "{log}");
+}
+
+/// A forced kill while the old tree waits aside leaves it there, recorded under
+/// `<store>/v2/aside/`; the next install retires it, as the killed `npm ci` would have.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
+    use std::{
+        os::unix::process::CommandExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let dir = f.project("killed", true);
+    f.copy_lockfile(&vanilla, &dir);
+    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
+    let started = f.tmp.path().join("prepare-started");
+    let mut cmd = f.hooked_cmd(
+        &dir,
+        PRIVATE,
+        &[("GIT_PREP_HOLD", started.to_str().unwrap())],
+    );
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "prepare never started");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let killed = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    child.wait().unwrap();
+    let records = f.store.join("v2/aside");
+    assert_eq!(trees_aside(&dir).len(), 1);
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.join("node_modules")).unwrap().count(), 0);
+
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    assert!(
+        log.contains("retired 1 node_modules an interrupted install left aside"),
+        "{log}"
+    );
+    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
+    assert!(!dir.join("node_modules/stale").exists(), "{log}");
+    assert_project_matches(&vanilla, &dir);
 }
 
 /// A Git edge moved to another repository while the node's `resolved` still names the old one

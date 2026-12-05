@@ -1761,13 +1761,30 @@ async function ciTreeDirs(path, npmDir, projectDir) {
   return [...new Set([projectDir, ...workspaces.values()])];
 }
 
+// The Package Store root the binary uses: `$NPM_REFLINK_DIR` when set and non-empty, otherwise
+// `~/.npm-reflink` (`default_store_root` in `store.rs`). `null` without either.
+function storeRootOf(path) {
+  const env = process.env.NPM_REFLINK_DIR;
+  const home = process.env.HOME || (process.platform === 'win32' ? process.env.USERPROFILE : '');
+  return env ? path.resolve(env) : home ? path.join(home, '.npm-reflink') : null;
+}
+
+// Name prefix of a tree `moveTreesAside` moved, beside the `node_modules` it was.
+const TREE_ASIDE_PREFIX = '.npm-reflink-old-node_modules-';
+
 // Before the Fast-Path Prefetch prepares a Git dependency for `npm ci`, each tree npm would empty
 // first is moved aside, and an empty `node_modules` takes its place, so the preparation sees what
 // it sees under npm (ADR 0005). The old tree waits beside it as `.npm-reflink-old-node_modules-*`
 // until the install either publishes, and the tree goes as npm's would, or falls back, and it is
-// put back first. Throws, having put back what it moved, when a move fails or a tree isn't a
-// plain directory.
+// put back first. Each move is recorded first under `<store>/v2/aside/`, so a later install
+// retires a tree a killed one left aside (`retireTreesAside`). Throws, having put back what it
+// moved, when a move fails or a tree isn't a plain directory.
 function moveTreesAside(fs, path, dirs) {
+  const store = storeRootOf(path);
+  if (!store) {
+    throw new Error('no Package Store to record the move in');
+  }
+  const records = path.join(store, 'v2', 'aside');
   const moved = [];
   try {
     for (const dir of dirs) {
@@ -1785,9 +1802,17 @@ function moveTreesAside(fs, path, dirs) {
         continue;
       }
       const suffix = `${process.pid}-${require('node:crypto').randomBytes(4).toString('hex')}`;
-      const aside = path.join(dir, `.npm-reflink-old-node_modules-${suffix}`);
-      fs.renameSync(target, aside);
-      const tree = { target, aside, created: false };
+      const aside = path.join(dir, `${TREE_ASIDE_PREFIX}${suffix}`);
+      const record = path.join(records, `${suffix}.json`);
+      fs.mkdirSync(records, { recursive: true });
+      fs.writeFileSync(record, JSON.stringify({ pid: process.pid, target, aside }));
+      try {
+        fs.renameSync(target, aside);
+      } catch (err) {
+        fs.rmSync(record, { force: true });
+        throw err;
+      }
+      const tree = { target, aside, record, created: false };
       moved.push(tree);
       fs.mkdirSync(target, { mode: st.mode & 0o7777 });
       tree.created = true;
@@ -1800,14 +1825,15 @@ function moveTreesAside(fs, path, dirs) {
 }
 
 // Puts trees `moveTreesAside` moved back where they were. A tree whose place is no longer an empty
-// directory stays aside, with a warning naming where.
+// directory stays aside, with a warning naming where, and a later install retires it.
 function putTreesBack(fs, trees) {
-  for (const { target, aside, created } of [...trees].reverse()) {
+  for (const { target, aside, record, created } of [...trees].reverse()) {
     try {
       if (created) {
         fs.rmdirSync(target);
       }
       fs.renameSync(aside, target);
+      fs.rmSync(record, { force: true });
     } catch (err) {
       process.stderr.write(
         `npm-reflink: could not put the previous ${target} back (${err && (err.code || err.message)}); it is at ${aside}\n`,
@@ -1818,17 +1844,17 @@ function putTreesBack(fs, trees) {
 
 // Deletes trees `moveTreesAside` moved once the install published, as the Fast-Path deletes the
 // tree it displaces: parked under `<store>/v2/trash/` for a detached `npm-reflink reap-trash`
-// (which `npm-reflink gc` also sweeps), or deleted here when that isn't possible.
+// (which `npm-reflink gc` also sweeps), or deleted here when that isn't possible. A tree's record
+// goes once the tree has left the project.
 function discardTrees(fs, path, trees, bin) {
   if (trees.length === 0) {
     return;
   }
-  const env = process.env.NPM_REFLINK_DIR;
-  const home = process.env.HOME || (process.platform === 'win32' ? process.env.USERPROFILE : '');
-  const store = env ? path.resolve(env) : home ? path.join(home, '.npm-reflink') : null;
+  const store = storeRootOf(path);
   const removeHere = (dir) => {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
+      return true;
     } catch {
       // Read-only directories: make them writable, then delete.
       const writable = (p) => {
@@ -1843,16 +1869,19 @@ function discardTrees(fs, path, trees, bin) {
       try {
         writable(dir);
         fs.rmSync(dir, { recursive: true, force: true });
+        return true;
       } catch (err) {
         process.stderr.write(
           `npm-reflink: could not delete the previous node_modules at ${dir} (${err && (err.code || err.message)})\n`,
         );
+        return false;
       }
     }
   };
   const parked = [];
-  for (const { aside } of trees) {
+  for (const { aside, record } of trees) {
     const name = `.tmp-del-${process.pid}-${require('node:crypto').randomBytes(6).toString('hex')}`;
+    let gone;
     try {
       if (!store) {
         throw new Error('no Package Store');
@@ -1861,8 +1890,12 @@ function discardTrees(fs, path, trees, bin) {
       fs.mkdirSync(trash, { recursive: true });
       fs.renameSync(aside, path.join(trash, name));
       parked.push(name);
+      gone = true;
     } catch {
-      removeHere(aside);
+      gone = removeHere(aside);
+    }
+    if (gone && record) {
+      fs.rmSync(record, { force: true });
     }
   }
   if (parked.length === 0) {
@@ -1887,6 +1920,57 @@ function discardTrees(fs, path, trees, bin) {
       removeHere(path.join(store, 'v2', 'trash', name));
     }
   }
+}
+
+// Retires trees an install moved aside (`moveTreesAside`) and never settled because it was killed:
+// for each record under `<store>/v2/aside/` whose process is gone, the tree is discarded as that
+// install would have once it published. It came from an `npm ci`, which empties it either way.
+// Returns how many it retired.
+function retireTreesAside(fs, path, bin) {
+  const store = storeRootOf(path);
+  if (!store) {
+    return 0;
+  }
+  const records = path.join(store, 'v2', 'aside');
+  let names;
+  try {
+    names = fs.readdirSync(records);
+  } catch {
+    return 0;
+  }
+  const stale = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) {
+      continue;
+    }
+    const record = path.join(records, name);
+    let entry;
+    try {
+      entry = JSON.parse(fs.readFileSync(record, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!entry || !Number.isInteger(entry.pid) || typeof entry.aside !== 'string') {
+      continue;
+    }
+    let alive = true;
+    try {
+      process.kill(entry.pid, 0);
+    } catch (err) {
+      alive = Boolean(err && err.code === 'EPERM');
+    }
+    if (alive) {
+      continue;
+    }
+    // Only ever a folder `moveTreesAside` named.
+    if (!path.basename(entry.aside).startsWith(TREE_ASIDE_PREFIX) || !fs.existsSync(entry.aside)) {
+      fs.rmSync(record, { force: true });
+      continue;
+    }
+    stale.push({ aside: entry.aside, record });
+  }
+  discardTrees(fs, path, stale, bin);
+  return stale.length;
 }
 
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
@@ -5992,6 +6076,11 @@ function installExtractHook(
       };
     };
 
+    // Trees a killed `npm ci` left aside while it prepared a Git dependency.
+    const retired = retireTreesAside(fs, path, bin);
+    if (retired > 0) {
+      debugLog(`retired ${retired} node_modules an interrupted install left aside`);
+    }
     const first = runFastPath(prefetchArgs);
     if (first.spawnError) {
       debugLog(`fallback: ${first.spawnError}`);
