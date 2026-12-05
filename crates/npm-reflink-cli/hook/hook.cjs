@@ -243,13 +243,19 @@ function npmTextCleaner(npmDir) {
   };
 }
 
-// The `deprecations` a Fast-Path result lists, as `{ id, message }` cleaned by `clean`.
-function resultDeprecations(result, clean = (text) => text) {
-  return Array.isArray(result.deprecations)
-    ? result.deprecations
-        .filter((d) => d && typeof d.id === 'string' && typeof d.message === 'string')
-        .map((d) => ({ id: clean(d.id), message: clean(d.message) }))
+// The `deprecations` a Fast-Path result lists, as `{ id, message }` cleaned by the function
+// `cleaner()` returns. `cleaner` runs only when there is something to clean.
+function resultDeprecations(result, cleaner = () => (text) => text) {
+  const listed = Array.isArray(result.deprecations)
+    ? result.deprecations.filter(
+        (d) => d && typeof d.id === 'string' && typeof d.message === 'string',
+      )
     : [];
+  if (listed.length === 0) {
+    return [];
+  }
+  const clean = cleaner();
+  return listed.map((d) => ({ id: clean(d.id), message: clean(d.message) }));
 }
 
 // Style B's line for an interrupted install, on stderr when it is a TTY:
@@ -6168,7 +6174,7 @@ function installExtractHook(
     // Deprecations print only when npm would show warnings. Off a TTY, `warnedByNpm` says npm's
     // log already printed them; otherwise they go to stderr ahead of the summary, as from reify.
     const deprecations = showsWarnings(result.loglevel || 'notice')
-      ? resultDeprecations(result, npmTextCleaner(npmDir))
+      ? resultDeprecations(result, () => npmTextCleaner(npmDir))
       : [];
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
