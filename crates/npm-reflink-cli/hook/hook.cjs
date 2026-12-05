@@ -1772,6 +1772,19 @@ function storeRootOf(path) {
 // Name prefix of a tree `moveTreesAside` moved, beside the `node_modules` it was.
 const TREE_ASIDE_PREFIX = '.npm-reflink-old-node_modules-';
 
+// Removes a `moveTreesAside` record. Best effort: a record left behind points at a tree that is
+// gone or settled, and a later `retireTreesAside` drops it.
+function dropRecord(fs, record) {
+  if (!record) {
+    return;
+  }
+  try {
+    fs.rmSync(record, { force: true });
+  } catch {
+    // Left for a later install.
+  }
+}
+
 // Before the Fast-Path Prefetch prepares a Git dependency for `npm ci`, each tree npm would empty
 // first is moved aside, and an empty `node_modules` takes its place, so the preparation sees what
 // it sees under npm (ADR 0005). The old tree waits beside it as `.npm-reflink-old-node_modules-*`
@@ -1809,7 +1822,7 @@ function moveTreesAside(fs, path, dirs) {
       try {
         fs.renameSync(target, aside);
       } catch (err) {
-        fs.rmSync(record, { force: true });
+        dropRecord(fs, record);
         throw err;
       }
       const tree = { target, aside, record, created: false };
@@ -1833,12 +1846,13 @@ function putTreesBack(fs, trees) {
         fs.rmdirSync(target);
       }
       fs.renameSync(aside, target);
-      fs.rmSync(record, { force: true });
     } catch (err) {
       process.stderr.write(
         `npm-reflink: could not put the previous ${target} back (${err && (err.code || err.message)}); it is at ${aside}\n`,
       );
+      continue;
     }
+    dropRecord(fs, record);
   }
 }
 
@@ -1894,8 +1908,8 @@ function discardTrees(fs, path, trees, bin) {
     } catch {
       gone = removeHere(aside);
     }
-    if (gone && record) {
-      fs.rmSync(record, { force: true });
+    if (gone) {
+      dropRecord(fs, record);
     }
   }
   if (parked.length === 0) {
@@ -1963,8 +1977,17 @@ function retireTreesAside(fs, path, bin) {
       continue;
     }
     // Only ever a folder `moveTreesAside` named.
-    if (!path.basename(entry.aside).startsWith(TREE_ASIDE_PREFIX) || !fs.existsSync(entry.aside)) {
-      fs.rmSync(record, { force: true });
+    if (!path.basename(entry.aside).startsWith(TREE_ASIDE_PREFIX)) {
+      dropRecord(fs, record);
+      continue;
+    }
+    try {
+      fs.lstatSync(entry.aside);
+    } catch (err) {
+      // Gone: nothing to retire. Unreachable for now (`EACCES`): keep the record to retry.
+      if (err && err.code === 'ENOENT') {
+        dropRecord(fs, record);
+      }
       continue;
     }
     stale.push({ aside: entry.aside, record });
@@ -5848,10 +5871,16 @@ function installExtractHook(
         outcome = await gitSessionFastPath(first, aside);
         return outcome;
       } finally {
-        if (outcome && outcome.result && outcome.result.status === 'done') {
-          aside.discard();
-        } else {
-          aside.putBack();
+        // Settling never changes the outcome: a tree that couldn't be settled is reported, and a
+        // later install retires it.
+        try {
+          if (outcome && outcome.result && outcome.result.status === 'done') {
+            aside.discard();
+          } else {
+            aside.putBack();
+          }
+        } catch (err) {
+          debugLog(`git prepare: could not settle node_modules moved aside (${err && err.message})`);
         }
       }
     };
@@ -6077,7 +6106,12 @@ function installExtractHook(
     };
 
     // Trees a killed `npm ci` left aside while it prepared a Git dependency.
-    const retired = retireTreesAside(fs, path, bin);
+    let retired = 0;
+    try {
+      retired = retireTreesAside(fs, path, bin);
+    } catch (err) {
+      debugLog(`could not retire node_modules left aside (${err && err.message})`);
+    }
     if (retired > 0) {
       debugLog(`retired ${retired} node_modules an interrupted install left aside`);
     }

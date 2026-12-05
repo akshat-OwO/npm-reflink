@@ -1251,7 +1251,7 @@ fn an_interrupted_preparation_puts_the_old_tree_back() {
 #[test]
 fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
     use std::{
-        os::unix::process::CommandExt as _,
+        os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
         thread,
         time::{Duration, Instant},
     };
@@ -1288,16 +1288,46 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
     assert_eq!(trees_aside(&dir).len(), 1);
     assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
     assert_eq!(fs::read_dir(dir.join("node_modules")).unwrap().count(), 0);
+    let set_mode = |p: &Path, mode: u32| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Permissions only bind a process that isn't root.
+    set_mode(&dir, 0o000);
+    let enforced = fs::read_dir(&dir).is_err();
+    set_mode(&dir, 0o755);
 
+    if enforced {
+        // While the project can't be read, another install keeps the record to retry later.
+        let other = f.project("other", true);
+        f.copy_lockfile(&vanilla, &other);
+        set_mode(&dir, 0o000);
+        let log = stderr(&f.hooked(&other, PRIVATE, &[]));
+        set_mode(&dir, 0o755);
+        assert!(!log.contains("retired"), "{log}");
+        assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
+    }
+
+    // A record that can't be removed doesn't undo an install that published.
+    if enforced {
+        set_mode(&records, 0o555);
+    }
     let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    if enforced {
+        set_mode(&records, 0o755);
+    }
     assert!(
         log.contains("retired 1 node_modules an interrupted install left aside"),
         "{log}"
     );
+    assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
-    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
     assert!(!dir.join("node_modules/stale").exists(), "{log}");
     assert_project_matches(&vanilla, &dir);
+
+    // The next install drops a record whose tree is gone.
+    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
+    assert!(!log.contains("retired"), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
 }
 
 /// A Git edge moved to another repository while the node's `resolved` still names the old one
