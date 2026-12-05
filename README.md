@@ -58,7 +58,7 @@ See [Usage](docs/usage.md) for every command and environment variable.
 ## Benchmarks
 
 - **New worktree, warm cache:** 2× to 79× faster than npm, and faster than pnpm in most rows.
-- **Cold, no lockfile** (a new project): 1.4× to 3.6× faster than npm, from [Resolution Prefetch](docs/how-it-works.md#resolution-prefetch). On macOS APFS it matches pnpm.
+- **Cold, no lockfile** (a new project): 1.4× to 3.5× faster than npm, from [Resolution Prefetch](docs/how-it-works.md#resolution-prefetch). On macOS APFS it matches pnpm.
 - **Cold, with a lockfile** (CI without a cache): up to 1.3× faster than `npm ci`, and faster than pnpm on `t3` and `vscode` on every filesystem.
 
 <!-- BENCH:START -->
