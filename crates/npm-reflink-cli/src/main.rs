@@ -27,7 +27,7 @@ use npm_reflink_core::{
 use npm_reflink_fs::Materializer;
 use stdio::{errln, print_out};
 
-/// Rust-powered global Package Store for npm.
+/// Speeds up npm ci and npm install with a machine-wide Package Store.
 #[derive(Debug, Parser)]
 #[command(name = "npm-reflink", version, about)]
 struct Cli {

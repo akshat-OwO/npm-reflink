@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Runs on main are not cancelled: they carry
+# the matrix cells pull requests skip, so every merged commit gets a complete result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # imports_granularity and group_imports in .rustfmt.toml are nightly-only;
@@ -21,6 +23,57 @@ env:
   RUSTFMT_TOOLCHAIN: nightly-2026-11-20
 
 jobs:
+  # A pull request that changes only prose skips the Rust, filesystem, parity, and packaging
+  # jobs, and `ci-ok` accepts them as skipped. README.md and LICENSE ship in the npm package, so
+  # changing them still runs the packaging job. Every other event runs everything.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      package: ${{ steps.classify.outputs.package }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          # The pull request's merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
+
+      - id: classify
+        name: Classify changed files
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          code=true
+          package=true
+          # Any doubt, including a failed diff, runs everything.
+          if [ "$EVENT" = pull_request ] && files="$(git diff --name-only HEAD^1 HEAD)"; then
+            code=false
+            package=false
+            while IFS= read -r f; do
+              case "$f" in
+                "") ;;
+                README.md | LICENSE) package=true ;;
+                docs/* | benchmarks/* | assets/* | .agents/* | .claude/* | .out-of-scope/*) ;;
+                scripts/bench*) ;;
+                # Markdown below the root can be a test fixture.
+                */*) code=true ;;
+                *.md) ;;
+                *) code=true ;;
+              esac
+            done <<< "$files"
+            echo "Changed files:"
+            printf '%s\n' "$files" | sed 's/^/  /'
+          fi
+          if [ "$code" = true ]; then
+            package=true
+          fi
+          echo "code=$code package=$package"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -36,6 +89,8 @@ jobs:
 
   check:
     name: check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,6 +99,17 @@ jobs:
           - macos-latest
           - ubuntu-latest
           - ubuntu-24.04-arm
+        # Nearly every slow test drives real npm, so the suite runs whole once per npm. A pull
+        # request runs it once per OS, each OS against a different npm, so every OS and every
+        # npm major run the suite; the parity jobs pair the same majors with other platforms.
+        # Push to main and the release gate run all three npm majors on every OS.
+        include:
+          - os: macos-latest
+            pr-npm: latest
+          - os: ubuntu-latest
+            pr-npm: "10"
+          - os: ubuntu-24.04-arm
+            pr-npm: "11"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -56,41 +122,53 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # nextest schedules tests from every test binary at once. `cargo test` runs the binaries
+      # one after another, and each one waits for its slowest test while the other cores idle.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Tests that compare against real npm run against npm 10, npm 11, and
-      # npm@latest instead of whatever the runner bundles. npm 10's `--dry-run
-      # --json` report has no per-package paths, so the npm 10 pass covers npm's
-      # rejection cases and skips exact-path parity; npm 11 and npm@latest
-      # require full parity.
+      - name: Build tests
+        run: cargo test --workspace --no-run
+
+      # nextest does not run doctests.
+      - name: Run doctests
+        run: cargo test --workspace --doc
+
+      # Tests that compare against real npm run against a pinned npm major instead of whatever
+      # the runner bundles. npm 10's `--dry-run --json` report has no per-package paths, so the
+      # npm 10 pass covers npm's rejection cases and skips exact-path parity; npm 11 and
+      # npm@latest require full parity.
       - name: Run tests with npm 10
+        if: github.event_name != 'pull_request' || matrix.pr-npm == '10'
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/npm-10" npm@10
-          export PATH="$RUNNER_TEMP/npm-10/bin:$PATH"
-          npm --version
-          cargo test --workspace
+          PATH="$(scripts/e2e/install-npm.sh 10 "$RUNNER_TEMP/npm-10"):$PATH"
+          cargo nextest run --workspace --no-fail-fast
 
       - name: Run tests with npm 11
+        if: github.event_name != 'pull_request' || matrix.pr-npm == '11'
         env:
           NPM_REFLINK_REQUIRE_NPM_PATH_PARITY: "1"
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/npm-11" npm@11
-          export PATH="$RUNNER_TEMP/npm-11/bin:$PATH"
-          npm --version
-          cargo test --workspace
+          PATH="$(scripts/e2e/install-npm.sh 11 "$RUNNER_TEMP/npm-11"):$PATH"
+          cargo nextest run --workspace --no-fail-fast
 
       - name: Run tests with npm@latest
+        if: github.event_name != 'pull_request' || matrix.pr-npm == 'latest'
         env:
           NPM_REFLINK_REQUIRE_NPM_PATH_PARITY: "1"
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/npm-latest" npm@latest
-          export PATH="$RUNNER_TEMP/npm-latest/bin:$PATH"
-          npm --version
-          cargo test --workspace
+          PATH="$(scripts/e2e/install-npm.sh latest "$RUNNER_TEMP/npm-latest"):$PATH"
+          cargo nextest run --workspace --no-fail-fast
 
   fs-linux:
     name: fs (${{ matrix.os }}, ${{ matrix.fs.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -171,6 +249,8 @@ jobs:
 
   fs-macos:
     name: fs (macos-latest, apfs)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -210,12 +290,18 @@ jobs:
 
   e2e:
     name: e2e
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/e2e.yml
+    with:
+      full: ${{ github.event_name != 'pull_request' }}
 
   # The release scripts and npm launcher run only when someone dispatches release.yml, so test
   # them here, and pack and install the npm package with this runner's binary on every change.
   release-scripts:
     name: release scripts
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -256,17 +342,43 @@ jobs:
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [fmt, check, fs-linux, fs-macos, e2e, release-scripts]
+    needs: [changes, fmt, check, fs-linux, fs-macos, e2e, release-scripts]
     if: always()
     steps:
+      # Every job must succeed, except that a job `changes` ruled out for a prose-only pull
+      # request may be skipped. If `changes` itself fails, its outputs are empty and nothing may
+      # be skipped.
       - name: Verify all CI jobs succeeded
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          PACKAGE: ${{ needs.changes.outputs.package }}
+          CHANGES: ${{ needs.changes.result }}
+          FMT: ${{ needs.fmt.result }}
+          CHECK: ${{ needs.check.result }}
+          FS_LINUX: ${{ needs.fs-linux.result }}
+          FS_MACOS: ${{ needs.fs-macos.result }}
+          E2E: ${{ needs.e2e.result }}
+          RELEASE_SCRIPTS: ${{ needs.release-scripts.result }}
         run: |
-          if [ "${{ needs.fmt.result }}" != "success" ] \
-            || [ "${{ needs.check.result }}" != "success" ] \
-            || [ "${{ needs.fs-linux.result }}" != "success" ] \
-            || [ "${{ needs.fs-macos.result }}" != "success" ] \
-            || [ "${{ needs.e2e.result }}" != "success" ] \
-            || [ "${{ needs.release-scripts.result }}" != "success" ]; then
-            echo "CI failed (fmt: ${{ needs.fmt.result }}, check: ${{ needs.check.result }}, fs-linux: ${{ needs.fs-linux.result }}, fs-macos: ${{ needs.fs-macos.result }}, e2e: ${{ needs.e2e.result }}, release-scripts: ${{ needs.release-scripts.result }})"
-            exit 1
-          fi
+          failed=0
+          # verify <job> <result> <may be skipped: true|false>
+          verify() {
+            if [ "$2" = success ] || { [ "$3" = true ] && [ "$2" = skipped ]; }; then
+              echo "$1: $2"
+            else
+              echo "::error::$1: $2"
+              failed=1
+            fi
+          }
+          no_code=false
+          no_package=false
+          [ "$CODE" = false ] && no_code=true
+          [ "$PACKAGE" = false ] && no_package=true
+          verify changes "$CHANGES" false
+          verify fmt "$FMT" false
+          verify check "$CHECK" "$no_code"
+          verify fs-linux "$FS_LINUX" "$no_code"
+          verify fs-macos "$FS_MACOS" "$no_code"
+          verify e2e "$E2E" "$no_code"
+          verify release-scripts "$RELEASE_SCRIPTS" "$no_package"
+          exit "$failed"

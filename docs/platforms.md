@@ -2,18 +2,71 @@
 
 ## Supported platforms
 
-| OS | Architectures | Notes |
+| OS | Architectures | Release binary |
 | --- | --- | --- |
-| macOS | arm64, x86_64 | |
-| Linux | arm64, x86_64 | glibc 2.17 or later, or musl (static binary) |
+| macOS | arm64, x86_64 | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| Linux, glibc 2.17 or later | arm64, x86_64 | `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` |
+| Linux, musl | arm64, x86_64 | `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static) |
 
-CI tests npm 10, 11, and 12. The npm package needs Node.js 18 or later.
+Windows and other operating systems are not supported. The npm package and the install script refuse to install there.
 
-Windows doesn't work yet. Support is planned for v2.
+## npm and Node.js versions
+
+| Tool | Versions |
+| --- | --- |
+| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. Other versions are untested. |
+| Node.js | 18 or later for the `npm-reflink` npm package. The hook runs on the Node that runs npm. |
+
+## Materialization by filesystem
+
+The store and the project must be on the same filesystem for clones and hardlinks. Otherwise npm-reflink copies every file.
+
+| OS and filesystem | Regular packages | Packages that need private files |
+| --- | --- | --- |
+| macOS, APFS | Clone of the whole directory (`clonefile`) | Clone |
+| macOS, other filesystems | Hardlink | Copy |
+| Linux, Btrfs or XFS with `reflink=1` | Hardlink | Clone of each file (`FICLONE`) |
+| Linux, ext4, tmpfs, and others without `FICLONE` | Hardlink | Copy |
+| Store and project on different filesystems | Copy | Copy |
+
+A package needs private files when any of these is true:
+
+- It has install scripts.
+- The install runs root or workspace lifecycle scripts, such as `patch-package`.
+- On Linux, your umask hides files from group or others.
+- `NPM_REFLINK_HARDLINKS=0` is set.
+
+`npm-reflink doctor` reports whether the current directory and the store support clones.
 
 ## Limitations
 
-- Projects with `install-strategy=linked`, in `.npmrc` or as a flag, never get the Fast-Path Install. npm builds the tree and the Extract Hook serves packages from the Package Store.
-- The Fast-Path Install accepts registry packages with a SHA-512 integrity, and Git dependencies pinned to a commit, which it prepares through npm's own pacote when the Package Store has no prepared build of them yet. A lockfile with file or remote tarball dependencies falls back to npm, and the Extract Hook still serves the registry packages.
-- On Linux and on filesystems without copy-on-write clones, hardlinked regular packages keep the Store Entry's read-only modes instead of the `0644` and `0755` that npm writes. Packages with install scripts and installs that run root or workspace lifecycle scripts stay writable with private inodes (via `FICLONE` on Btrfs/XFS or a copy on ext4). Set `NPM_REFLINK_HARDLINKS=0` to always materialize private writable inodes.
-- Don't expect a cold install, with empty caches, to be faster. npm still fetches every tarball, and npm-reflink also writes each package into the store. The [latest benchmark](../benchmarks/benchmark_2026-12-03_0833.md) ran each cold case once, so a consistent speedup remains unestablished; in those single observations, `npm ci + npm-reflink` measured slightly faster than `npm ci` on `microsoft/TypeScript` across all four filesystems and 47.3 s against 47.0 s on `microsoft/vscode`.
+### When the Fast-Path falls back to npm
+
+These send an install to npm's normal path, with the Extract Hook, before `node_modules` changes. The install still works and still reuses the Package Store, but npm does the work.
+
+`npm-reflink plan --all-reasons -- ci` lists every reason for your project ([Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
+
+| Area | Falls back when |
+| --- | --- |
+| Command | The command is `npm update`. Package names are on the command line, as in `npm install lodash`. |
+| Flags | A flag is outside the supported set. Supported: `--ignore-scripts`, `--foreground-scripts`, `--legacy-peer-deps`, `--production`, `--offline`, `--prefer-offline`, `--audit`, `--fund`, `--progress`, `--save`, and `--rebuild-bundle`, each with its `--no-` form. Also `--omit`, `--include`, `--loglevel`, `-s`, `--silent`, `-q`, `--quiet`, and the npm 11 Script Policy flags, such as `--allow-scripts`. |
+| npm config, from `.npmrc`, `npm_config_*`, or a flag | `install-strategy` is not `hoisted` (for example `linked` or `nested`). `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict`, or `json` is `true`. A `workspace` filter (`-w`), `workspaces=false`, or `bin-links=false` is set. `package-lock=false` is set for `npm install`. `legacy-peer-deps` would change the locked tree. An npm `umask` clears execute bits. |
+| Lockfile | There is no `package-lock.json`, or it is version 1. It is out of sync with `package.json` or the workspaces. It has extraneous entries. |
+| Dependency types | A `file:` dependency, a remote tarball URL, or a link to a folder that isn't a workspace. A Git dependency not pinned to a full commit, or one `allow-git` blocks. A dependency with its own `npm-shrinkwrap.json`. An entry with no SHA-512 that npm-reflink can't find on this machine. |
+| `package.json` | Root `overrides` npm-reflink can't verify, such as a dist-tag or a Git value. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. |
+| Scripts | On npm 12, the root project has a `preinstall` script. On npm 11 and 12, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
+| Existing install | `npm install` runs over a `node_modules` that needs changes. `npm ci` replaces the tree and doesn't fall back. |
+| Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. |
+| Environment variables | `NPM_REFLINK_FAST_PATH=0`. `NPM_REFLINK_PREFETCH=0` with missing packages. `NPM_REFLINK_GIT_CACHE=0` with Git dependencies. |
+
+### Other limitations
+
+| Limitation | What to do |
+| --- | --- |
+| npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there as `npm-reflink enable --print` shows. |
+| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. | Set `NPM_REFLINK_HARDLINKS=0`. |
+| A cold install with a lockfile and empty caches still downloads every tarball, so it gains less than a warm one: up to 1.3× faster than npm. | None. The large gains come from the second install on. |
+| An install that resolves the dependency graph (no lockfile, `npm install <pkg>`, `npm update`) still runs npm's resolver. Resolution Prefetch makes it 1.2× to 4× faster than npm, and a cold one comes close to pnpm. With a warm cache, pnpm and bun stay faster. | Commit `package-lock.json` and use `npm ci` where you can. |
+| A restored built dependency skips what its scripts wrote outside the package, such as the browser Cypress or Puppeteer downloads into `~/.cache`. | Run the package's own install command, or set `NPM_REFLINK_BUILD_CACHE=0`. |
+| A store on another filesystem than your projects means copies, not clones or hardlinks. | Set `NPM_REFLINK_DIR` to a folder on the same filesystem as your projects. |
+| `npm-reflink doctor --benchmark` doesn't run on projects with workspaces or `file:` and `link:` dependencies. | None. |

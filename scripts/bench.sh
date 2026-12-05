@@ -866,10 +866,11 @@ readonly WORK_DIR_MARKER=".npm-reflink-bench"
 # Creates the scratch directory, or reuses one the harness created before.
 # Refuses an existing non-empty directory without the marker.
 claim_work_dir() {
-  local dir="$1"
+  local dir="$1" listing=""
+  # A directory that can't be listed counts as not empty.
   if [ -e "$dir" ] && [ ! -f "${dir}/${WORK_DIR_MARKER}" ] \
-    && [ -n "$(ls -A "$dir" 2>/dev/null || true)" ]; then
-    echo "ERROR: '${dir}' exists, is not empty, and was not created by bench.sh." >&2
+    && { ! listing="$(ls -A "$dir" 2>/dev/null)" || [ -n "$listing" ]; }; then
+    echo "ERROR: '${dir}' exists, is not empty or can't be listed, and was not created by bench.sh." >&2
     echo "       Pick a new --work-dir; bench.sh only writes to and cleans its own directory." >&2
     exit 1
   fi
@@ -1053,10 +1054,20 @@ write_run_meta() {
   local rtt_ms="$4"
   local bandwidth_mbit="$5"
   local phase="$6"
-  local commit dirty=false
-  commit="$(git -C "${SCRIPT_DIR}/.." rev-parse HEAD 2>/dev/null || echo unknown)"
-  if [ -n "$(git -C "${SCRIPT_DIR}/.." status --porcelain 2>/dev/null || true)" ]; then
-    dirty=true
+  local commit dirty=false src="${SCRIPT_DIR}/.."
+  # The commit of the npm-reflink build under test, which may come from another checkout than
+  # this harness: NPM_REFLINK_BENCH_COMMIT when set, otherwise the git checkout that holds the
+  # binary, otherwise "unknown". Without an npm-reflink tool, the harness checkout.
+  if [ -n "$NPM_REFLINK_HOOK" ] && [ -n "$NPM_REFLINK_BENCH_BIN" ]; then
+    src="$(dirname "$NPM_REFLINK_BENCH_BIN")"
+  fi
+  if [ -n "${NPM_REFLINK_BENCH_COMMIT:-}" ]; then
+    commit="$NPM_REFLINK_BENCH_COMMIT"
+  else
+    commit="$(git -C "$src" rev-parse HEAD 2>/dev/null || echo unknown)"
+    if [ "$commit" != unknown ] && [ -n "$(git -C "$src" status --porcelain 2>/dev/null || true)" ]; then
+      dirty=true
+    fi
   fi
   local reflink_version="n/a"
   if [ -n "$NPM_REFLINK_HOOK" ]; then

@@ -1,0 +1,520 @@
+#!/usr/bin/env node
+// Turns the results directories of one or more `scripts/bench.sh` runs into Markdown tables.
+//
+//   node scripts/bench-report.mjs --out benchmarks/benchmark_<YYYY-MM-DD>_<HHMM> \
+//     [--readme README.md] [--commit-note "<text>"] [--baseline "<label>=<results-dir>"]... "<label>=<results-dir>"...
+//
+// Each positional argument is one filesystem: a label such as "Linux XFS (reflink=1)" and the
+// `results/` directory bench.sh wrote for it. A `--baseline` with the same label adds the
+// npm-reflink rows of another build, such as the previous release, for a regression table.
+// `--commit-note` adds text after the commit in the README intro, such as which rows another build
+// timed.
+//
+// Writes:
+// - `<out>.md`: every table. The part between `<!-- NOTES:START -->` and `<!-- NOTES:END -->`
+//   is hand-written and kept when the file already exists.
+// - `<out>.json`: the parsed numbers behind the tables.
+// - `<out>.html`: an interactive page of every number in `<out>.json`, from the template
+//   `scripts/bench-report.html`.
+// - With `--readme`: the summary tables between `<!-- BENCH:START -->` and `<!-- BENCH:END -->`.
+//
+// `node scripts/bench-report.mjs --html <out>.json` rewrites only `<out>.html`, for example after a
+// change to the template.
+
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, relative, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPOS = ["typescript", "t3", "vscode", "gutenberg"];
+const SCENARIOS = ["cold", "cold-nolock", "warm-worktree", "warm-nolock", "repeat", "update"];
+const TOOLS = ["npm-ci", "npm-install", "pnpm", "bun", "npm-reflink", "npm-reflink-install"];
+const HOOKED = ["npm-reflink", "npm-reflink-install"];
+
+const SCENARIO_TITLES = {
+  cold: "Cold install with a lockfile",
+  "cold-nolock": "Cold install without a lockfile",
+  "warm-worktree": "Fresh worktree, warm cache",
+  "warm-nolock": "Warm cache, no lockfile",
+  repeat: "Install again, nothing changed",
+  update: "Add dependencies to an installed project",
+};
+const SCENARIO_CASES = {
+  cold: "CI without a cache",
+  "cold-nolock": "a new project",
+  "warm-worktree": "a new clone or worktree on a developer machine",
+  "warm-nolock": "regenerating the lockfile",
+  repeat: "running install again",
+  update: "new dependencies in `package.json`, then `npm install`",
+};
+// Which npm command each README table compares: what people type in that situation. CI runs
+// `npm ci` from a cold cache; on a developer machine it's `npm install`. With a lockfile both
+// take the Fast-Path Install, and the full report has both.
+const NPM_FOR = (scenario) =>
+  scenario === "cold"
+    ? { npm: "npm-ci", hooked: "npm-reflink", verb: "ci" }
+    : { npm: "npm-install", hooked: "npm-reflink-install", verb: "install" };
+
+function usage(message) {
+  if (message) console.error(`error: ${message}`);
+  console.error(
+    'usage: node scripts/bench-report.mjs --out <path-without-extension> [--readme README.md] [--commit-note "<text>"] [--baseline "<label>=<dir>"]... "<label>=<dir>"...\n       node scripts/bench-report.mjs --html <out>.json',
+  );
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const opts = { envs: [], baselines: [], out: null, readme: null, commitNote: null };
+  // The last `=` splits, so a label such as "Linux XFS (reflink=1)" keeps its own.
+  const pair = (s) => {
+    const i = s.lastIndexOf("=");
+    if (i <= 0) usage(`expected <label>=<dir>, got ${s}`);
+    return { label: s.slice(0, i), dir: s.slice(i + 1) };
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--out") opts.out = argv[++i];
+    else if (a === "--readme") opts.readme = argv[++i];
+    else if (a === "--commit-note") opts.commitNote = argv[++i];
+    else if (a === "--baseline") opts.baselines.push(pair(argv[++i] ?? ""));
+    else if (a === "-h" || a === "--help") usage();
+    else if (a.startsWith("--")) usage(`unknown option ${a}`);
+    else opts.envs.push(pair(a));
+  }
+  if (!opts.out) usage("--out is required");
+  if (opts.envs.length === 0) usage("give at least one <label>=<results-dir>");
+  return opts;
+}
+
+// --- Reading one results directory -------------------------------------------------------------
+
+function readTiming(file) {
+  let r;
+  try {
+    r = JSON.parse(readFileSync(file, "utf8")).results[0];
+  } catch (err) {
+    // hyperfine writes the file as it goes, so a run in progress leaves it incomplete.
+    console.error(`warning: skipping ${file}: ${err.message}`);
+    return null;
+  }
+  const s = r.summary?.time_wall_clock ?? r;
+  const mem = r.summary?.memory_peak_resident;
+  return {
+    mean: s.mean,
+    stddev: s.stddev ?? null,
+    median: s.median ?? null,
+    min: s.min,
+    max: s.max,
+    runs: s.count ?? r.times?.length ?? null,
+    peakRssMiB: mem?.unit === "byte" ? Math.round(mem.max / 2 ** 20) : null,
+  };
+}
+
+// The last `fast-path status=` line of a `NPM_REFLINK_DEBUG=1` probe, or the first fallback line.
+function readPath(file) {
+  const lines = readFileSync(file, "utf8").split("\n");
+  const status = lines.filter((l) => l.includes("fast-path status=")).pop();
+  if (status) {
+    const m = status.match(/status=(\S+)(?: reason="((?:[^"\\]|\\.)*)")?/);
+    return m[2] ? `${m[1]}: ${m[2].replace(/\\"/g, '"')}` : m[1];
+  }
+  const fallback = lines.find((l) => l.includes("fallback:"));
+  if (fallback) return `fallback: ${fallback.split("fallback:")[1].trim()}`;
+  return "no hook output";
+}
+
+function readResults(dir) {
+  if (!existsSync(dir)) usage(`no such directory: ${dir}`);
+  const files = readdirSync(dir);
+  const meta = existsSync(join(dir, "run-meta.json"))
+    ? JSON.parse(readFileSync(join(dir, "run-meta.json"), "utf8"))
+    : null;
+  const timings = {};
+  const paths = {};
+  const disk = {};
+  for (const repo of REPOS) {
+    for (const scenario of SCENARIOS) {
+      for (const tool of TOOLS) {
+        const base = `${repo}-${scenario}-${tool}`;
+        const timing = files.includes(`${base}.json`) ? readTiming(join(dir, `${base}.json`)) : null;
+        if (timing) ((timings[repo] ??= {})[scenario] ??= {})[tool] = timing;
+        if (files.includes(`${base}-path.log`)) {
+          ((paths[repo] ??= {})[scenario] ??= {})[tool] = readPath(join(dir, `${base}-path.log`));
+        }
+      }
+    }
+    if (files.includes(`${repo}-disk.tsv`)) {
+      for (const line of readFileSync(join(dir, `${repo}-disk.tsv`), "utf8").split("\n")) {
+        const [tool, du, df] = line.split("\t");
+        if (tool) (disk[repo] ??= {})[tool] = { duMiB: Number(du), dfMiB: Number(df) };
+      }
+    }
+  }
+  return { meta, timings, paths, disk };
+}
+
+// --- Formatting ---------------------------------------------------------------------------------
+
+const code = (s) => `\`${s}\``;
+const secs = (t) => (t ? t.mean.toFixed(3) : "–");
+const secsMedian = (t) => (t ? (t.median ?? t.mean).toFixed(3) : "–");
+const secsSd = (t) => (t ? `${t.mean.toFixed(3)} ± ${(t.stddev ?? 0).toFixed(3)}` : "–");
+const mib = (v) => (v == null || Number.isNaN(v) ? "–" : v >= 100 ? v.toFixed(0) : v.toFixed(1));
+
+function table(header, rows, align) {
+  const out = [`| ${header.join(" | ")} |`, `| ${align.join(" | ")} |`];
+  for (const r of rows) out.push(`| ${r.join(" | ")} |`);
+  return out.join("\n");
+}
+
+// Bolds the lowest of the numeric cells; equal-to-the-millisecond ties all get bold.
+function boldMin(cells, values) {
+  const nums = values.filter((v) => typeof v === "number");
+  if (nums.length < 2) return cells;
+  const min = Math.min(...nums);
+  return cells.map((c, i) => (typeof values[i] === "number" && values[i].toFixed(3) === min.toFixed(3) ? `**${c}**` : c));
+}
+
+function versionOf(envs, key) {
+  const set = [...new Set(envs.map((e) => e.meta?.versions?.[key]).filter(Boolean))];
+  return set.length ? set.join(" / ") : "?";
+}
+
+function toolLabel(tool, envs, withVersion = true) {
+  const v = (k) => (withVersion ? ` ${versionOf(envs, k)}` : "");
+  return {
+    "npm-ci": `npm ci${v("npm")}`,
+    "npm-install": `npm install${v("npm")}`,
+    pnpm: `pnpm${v("pnpm")}`,
+    bun: `bun${v("bun")}`,
+    "npm-reflink": "npm ci + npm-reflink",
+    "npm-reflink-install": "npm install + npm-reflink",
+  }[tool];
+}
+
+const shortCommit = (envs) =>
+  [...new Set(envs.map((e) => e.meta?.npmReflinkCommit?.slice(0, 7)).filter(Boolean))].join(" / ") || "?";
+
+function machinesTable(envs) {
+  const row = (name, f) => [name, ...envs.map((e) => f(e.meta) ?? "?")];
+  const rows = [
+    row("Host", (m) => m && `${m.host.cpu}, ${m.host.cores} cores, ${m.host.memoryGiB} GiB`),
+    row("OS", (m) => m && `${m.host.os} (${m.host.arch})`),
+    row("node", (m) => m?.versions.node),
+    row("npm", (m) => m?.versions.npm),
+    row("pnpm", (m) => m?.versions.pnpm),
+    row("bun", (m) => m?.versions.bun),
+    row("hyperfine", (m) => m?.versions.hyperfine),
+    row("npm-reflink", (m) => m && `${code(m.npmReflinkCommit.slice(0, 7))}${m.npmReflinkTreeDirty ? " (uncommitted changes)" : ""}`),
+    row("Registry", (m) =>
+      m && (m.registry.mode === "mirror" ? `mirror, ${m.registry.rttMs} ms RTT, ${m.registry.bandwidthMbit} Mbit/s` : "live registry.npmjs.org"),
+    ),
+    row("Started", (m) => m?.started?.replace(/\.\d+Z$/, "Z")),
+  ];
+  return table(["", ...envs.map((e) => e.label)], rows, ["---", ...envs.map(() => "---")]);
+}
+
+function timeTables(envs) {
+  const out = [];
+  for (const repo of REPOS) {
+    const have = envs.filter((e) => e.timings[repo]);
+    if (have.length === 0) continue;
+    out.push(`### ${code(repo)}\n`);
+    const rows = [];
+    for (const scenario of SCENARIOS) {
+      for (const e of have) {
+        const t = e.timings[repo][scenario];
+        if (!t) continue;
+        const values = TOOLS.map((tool) => t[tool]?.mean);
+        rows.push([code(scenario), e.label, ...boldMin(TOOLS.map((tool) => secsSd(t[tool])), values)]);
+      }
+    }
+    out.push(
+      table(["Scenario", "Filesystem", ...TOOLS.map((t) => toolLabel(t, envs))], rows, ["---", "---", ...TOOLS.map(() => "---:")]),
+      "",
+    );
+  }
+  return out.join("\n");
+}
+
+function diskTable(envs) {
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      const d = e.disk[repo] ?? (e.timings[repo] ? {} : null);
+      if (!d) continue;
+      const values = TOOLS.map((t) => d[t]?.dfMiB);
+      rows.push([
+        code(repo),
+        e.label,
+        ...boldMin(TOOLS.map((t) => (d[t] ? `${mib(d[t].duMiB)} / ${mib(d[t].dfMiB)}` : "–")), values),
+      ]);
+    }
+  }
+  return table(["Project", "Filesystem", ...TOOLS.map((t) => toolLabel(t, envs, false))], rows, ["---", "---", ...TOOLS.map(() => "---:")]);
+}
+
+function pathTable(envs) {
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      const p = e.paths[repo];
+      if (!p) continue;
+      // The status goes in a code span; a fallback reason stays plain text, since it quotes
+      // names in backticks of its own.
+      const cell = (scenario, tool) => {
+        const s = p[scenario]?.[tool];
+        if (!s) return "–";
+        const [status, ...reason] = s.split(": ");
+        const text = reason.join(": ").replace(/\|/g, "\\|");
+        return text ? `${code(status)}: ${text}` : code(status);
+      };
+      rows.push([
+        code(repo),
+        e.label,
+        cell("warm-worktree", "npm-reflink"),
+        cell("repeat", "npm-reflink-install"),
+        cell("update", "npm-reflink-install"),
+      ]);
+    }
+  }
+  return table(
+    ["Project", "Filesystem", "`warm-worktree` (`npm ci`)", "`repeat` (`npm install`)", "`update` (`npm install`)"],
+    rows,
+    ["---", "---", "---", "---", "---"],
+  );
+}
+
+// A build is slower when its mean is more than 3% above the baseline's and the two ranges of
+// samples don't overlap, so the gap is larger than the run-to-run spread.
+function compare(base, head) {
+  const delta = (head.mean - base.mean) / base.mean;
+  const verdict = delta > 0.03 && head.min > base.max ? "slower" : delta < -0.03 && head.max < base.min ? "faster" : "same";
+  return { delta, verdict };
+}
+
+function regressionTable(envs, baselines, baseLabel) {
+  const rows = [];
+  const regressions = [];
+  for (const e of envs) {
+    const b = baselines.find((x) => x.label === e.label);
+    if (!b) continue;
+    for (const repo of REPOS) {
+      for (const scenario of SCENARIOS) {
+        for (const tool of HOOKED) {
+          const base = b.timings[repo]?.[scenario]?.[tool];
+          const head = e.timings[repo]?.[scenario]?.[tool];
+          if (!base || !head) continue;
+          const { delta, verdict } = compare(base, head);
+          const pct = `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`;
+          rows.push([e.label, code(repo), code(scenario), toolLabel(tool, envs), secsSd(base), secsSd(head), verdict === "slower" ? `**${pct}**` : pct, verdict]);
+          if (verdict === "slower") regressions.push({ env: e.label, repo, scenario, tool, base, head, delta });
+        }
+      }
+    }
+  }
+  if (rows.length === 0) return { text: "", regressions };
+  const text = table(
+    ["Filesystem", "Project", "Scenario", "Tool", baseLabel, shortCommit(envs), "Change", "Verdict"],
+    rows,
+    ["---", "---", "---", "---", "---:", "---:", "---:", "---"],
+  );
+  return { text, regressions };
+}
+
+// --- README summary -----------------------------------------------------------------------------
+
+function readmeScenarioTable(envs, scenario) {
+  const { npm, hooked } = NPM_FOR(scenario);
+  const tools = [npm, "pnpm", "bun", hooked];
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      const t = e.timings[repo]?.[scenario];
+      if (!t) continue;
+      // Medians: one filesystem stall in a few runs moves a mean, not a median. The full report
+      // keeps mean ± σ, so stalls stay visible there.
+      const values = tools.map((tool) => t[tool]?.median ?? t[tool]?.mean);
+      rows.push([code(repo), e.label, ...boldMin(tools.map((tool) => secsMedian(t[tool])), values)]);
+    }
+  }
+  const header = ["Project", "Filesystem", ...tools.map((t) => toolLabel(t, envs).replace(" + npm-reflink", " + **npm-reflink**"))];
+  return table(header, rows, ["---", "---", ...tools.map(() => "---:")]);
+}
+
+function readmeDiskTable(envs) {
+  const tools = ["npm-install", "pnpm", "bun", "npm-reflink-install"];
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      // A repo that ran but has no disk row (its pass stopped early) shows dashes, not nothing.
+      const d = e.disk[repo] ?? (e.timings[repo] ? {} : null);
+      if (!d) continue;
+      const values = tools.map((t) => d[t]?.dfMiB);
+      rows.push([code(repo), e.label, ...boldMin(tools.map((t) => mib(d[t]?.dfMiB)), values)]);
+    }
+  }
+  return table(["Project", "Filesystem", ...tools.map((t) => toolLabel(t, envs))], rows, ["---", "---", ...tools.map(() => "---:")]);
+}
+
+// Where the installs fetched from, from each run's metadata: one sentence when every filesystem
+// used the same registry, otherwise a pointer to the report's machines table.
+function registrySentence(envs) {
+  const kinds = new Set(envs.map((e) => {
+    const r = e.meta?.registry;
+    if (!r) return "unknown";
+    return r.mode === "mirror" ? `mirror ${r.rttMs} ${r.bandwidthMbit}` : "live";
+  }));
+  if (kinds.size !== 1) return "The registry differs between filesystems; the full report lists it per machine.";
+  const [kind] = kinds;
+  if (kind === "live") return "Every install fetches from the live registry.npmjs.org.";
+  if (kind === "unknown") return "";
+  const r = envs[0].meta.registry;
+  return `Every install fetches from a recorded registry mirror over an emulated ${r.rttMs} ms, ${r.bandwidthMbit} Mbit/s link.`;
+}
+
+function readmeSection(envs, mdPath, readmePath) {
+  const link = relative(dirname(readmePath), mdPath).split("\\").join("/");
+  const versions = `npm ${versionOf(envs, "npm")}, pnpm ${versionOf(envs, "pnpm")}, bun ${versionOf(envs, "bun")}, node ${versionOf(envs, "node")}`;
+  const parts = [
+    `Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up \`npm install\` and \`npm ci\` alike: these tables use \`npm install\`, except the cold one, which uses \`npm ci\` as CI does; the full report has both. npm-reflink at ${code(shortCommit(envs))}${opts.commitNote ? ` ${opts.commitNote}` : ""}; ${versions}.${registrySentence(envs) ? ` ${registrySentence(envs)}` : ""} Full tables, all six scenarios and the machines: [${basename(mdPath)}](${link}).`,
+    "",
+    `**${SCENARIO_TITLES["warm-worktree"]}** (${SCENARIO_CASES["warm-worktree"]})`,
+    "",
+    readmeScenarioTable(envs, "warm-worktree"),
+    "",
+    `**New disk per worktree, MiB** (\`df\` delta for one fresh worktree with a warm cache)`,
+    "",
+    readmeDiskTable(envs),
+  ];
+  for (const scenario of ["cold", "repeat", "update", "cold-nolock"]) {
+    parts.push(
+      "",
+      `<details><summary><b>${SCENARIO_TITLES[scenario]}</b> (${SCENARIO_CASES[scenario]})</summary>`,
+      "",
+      readmeScenarioTable(envs, scenario),
+      "",
+      "</details>",
+    );
+  }
+  return parts.join("\n");
+}
+
+function replaceBetween(text, start, end, body, file) {
+  const i = text.indexOf(start);
+  const j = text.indexOf(end);
+  if (i < 0 || j < i) throw new Error(`${file} has no ${start} ... ${end} markers`);
+  return `${text.slice(0, i + start.length)}\n${body}\n${text.slice(j)}`;
+}
+
+// --- Main ---------------------------------------------------------------------------------------
+
+// The JSON goes into a <script>, so escape "<" to keep "</script>" in a string from closing it.
+function writeHtml(jsonPath) {
+  const template = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "bench-report.html"), "utf8");
+  const data = JSON.stringify(JSON.parse(readFileSync(jsonPath, "utf8"))).replace(/</g, "\\u003c");
+  const htmlPath = jsonPath.replace(/\.json$/, ".html");
+  writeFileSync(htmlPath, template.replace("/*DATA*/null", () => data));
+  return htmlPath;
+}
+
+if (process.argv[2] === "--html") {
+  if (!process.argv[3]?.endsWith(".json")) usage("--html takes a <out>.json file");
+  console.log(`wrote ${writeHtml(process.argv[3])}`);
+  process.exit(0);
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const envs = opts.envs.map(({ label, dir }) => ({ label, ...readResults(dir) }));
+const baselines = opts.baselines.map(({ label, dir }) => ({ label, ...readResults(dir) }));
+const baseLabel =
+  [...new Set(baselines.map((b) => b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") ||
+  "baseline";
+
+const mdPath = `${opts.out}.md`;
+const NOTES_START = "<!-- NOTES:START -->";
+const NOTES_END = "<!-- NOTES:END -->";
+let notes = "Write what to take from this run here.";
+if (existsSync(mdPath)) {
+  const old = readFileSync(mdPath, "utf8");
+  const i = old.indexOf(NOTES_START);
+  const j = old.indexOf(NOTES_END);
+  if (i >= 0 && j > i) notes = old.slice(i + NOTES_START.length, j).trim();
+}
+
+const { text: regressionText, regressions } = regressionTable(envs, baselines, baseLabel);
+// benchmark_2026-12-05_1850 -> "2026-12-05 18:50"
+const stamp = basename(opts.out)
+  .replace(/^benchmark_/, "")
+  .replace(/^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(.*)$/, "$1 $2:$3$4");
+const md = [
+  `# Benchmark, ${stamp}`,
+  "",
+  `Generated by \`scripts/bench-report.mjs\` from \`scripts/bench.sh\` results. Cells are hyperfine means ± σ in seconds; the fastest tool per row is in **bold**. A dash means the tool can't run that scenario: \`npm ci\` needs a lockfile that matches \`package.json\`. [docs/benchmarks.md](../docs/benchmarks.md) explains the scenarios and the method. The numbers are in [${basename(opts.out)}.json](${basename(opts.out)}.json).`,
+  "",
+  NOTES_START,
+  notes,
+  NOTES_END,
+  "",
+  "## Machines",
+  "",
+  machinesTable(envs),
+  "",
+  "## Install time",
+  "",
+  timeTables(envs),
+  "## Disk per worktree",
+  "",
+  "`du` of `node_modules` / `df` delta, in MiB, for one fresh worktree with a warm cache or store. The `df` delta is the new disk the install really used.",
+  "",
+  diskTable(envs),
+  "",
+  "## Fast-Path Install status",
+  "",
+  "The last `fast-path status=` line of each `NPM_REFLINK_DEBUG=1` probe.",
+  "",
+  pathTable(envs),
+  "",
+];
+if (regressionText) {
+  md.push(
+    `## Against ${baseLabel}`,
+    "",
+    `npm-reflink ${baseLabel} timed in the same scratch directory, against the same mirror, right after this build. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
+    "",
+    regressionText,
+    "",
+  );
+}
+writeFileSync(mdPath, md.join("\n"));
+
+// The numbers behind the tables, kept small enough to commit: no Fast-Path status lines (the
+// Markdown has them), values rounded to the tables' precision, one line per environment.
+const lean = ({ label, meta, timings, disk }) => ({ label, meta, timings, disk });
+const round = (_key, v) => (typeof v === "number" && !Number.isInteger(v) ? Math.round(v * 1000) / 1000 : v);
+const json = {
+  generated: new Date().toISOString(),
+  environments: envs.map(lean),
+  baselines: baselines.map(lean),
+  regressions: regressions.map((r) => ({ env: r.env, repo: r.repo, scenario: r.scenario, tool: r.tool, baseMean: r.base.mean, headMean: r.head.mean, delta: r.delta })),
+};
+const line = (v) => JSON.stringify(v, round);
+const list = (items) => `[\n${items.map((v) => `    ${line(v)}`).join(",\n")}\n  ]`;
+writeFileSync(
+  `${opts.out}.json`,
+  `{\n  "generated": ${line(json.generated)},\n  "environments": ${list(json.environments)},\n  "baselines": ${list(json.baselines)},\n  "regressions": ${list(json.regressions)}\n}\n`,
+);
+
+if (opts.readme) {
+  const text = readFileSync(opts.readme, "utf8");
+  writeFileSync(opts.readme, replaceBetween(text, "<!-- BENCH:START -->", "<!-- BENCH:END -->", readmeSection(envs, mdPath, opts.readme), opts.readme));
+}
+
+writeHtml(`${opts.out}.json`);
+
+console.log(`wrote ${mdPath}, ${opts.out}.json and ${opts.out}.html${opts.readme ? ` and updated ${opts.readme}` : ""}`);
+if (regressions.length) {
+  console.log(`${regressions.length} slower than ${baseLabel}:`);
+  for (const r of regressions) {
+    console.log(`  ${r.env} ${r.repo} ${r.scenario} ${r.tool}: ${r.base.mean.toFixed(3)} -> ${r.head.mean.toFixed(3)} s (+${(r.delta * 100).toFixed(1)}%)`);
+  }
+}

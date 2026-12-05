@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly PACKAGE_SRC="${REPO_ROOT}/npm/npm-reflink"
 readonly RAW_BASE="https://raw.githubusercontent.com/akshat-OwO/npm-reflink/main/"
+readonly BLOB_BASE="https://github.com/akshat-OwO/npm-reflink/blob/main/"
 
 die() {
   printf 'assemble-npm: %s\n' "$*" >&2
@@ -56,10 +57,12 @@ cp "${PACKAGE_SRC}/package.json" "${stage}/package.json"
 cp "${PACKAGE_SRC}/bin/npm-reflink.js" "${stage}/bin/npm-reflink.js"
 chmod 0755 "${stage}/bin/npm-reflink.js"
 cp "${REPO_ROOT}/LICENSE" "${stage}/LICENSE"
-# npm renders the README outside the repository, so repository-relative image paths would break.
+# npm renders the README outside the repository, so repository-relative image paths and links
+# would break.
 sed -E \
   -e "s#src=\"assets/#src=\"${RAW_BASE}assets/#g" \
   -e "s#(!\[[^]]*\]\()(benchmarks/)#\1${RAW_BASE}\2#g" \
+  -e "s#\]\((docs/|benchmarks/|GLOSSARY\.md|LICENSE)#](${BLOB_BASE}\1#g" \
   "${REPO_ROOT}/README.md" >"${stage}/README.md"
 
 # Stamp the staged manifest only; the checkout keeps its placeholder.

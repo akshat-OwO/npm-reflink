@@ -1,0 +1,278 @@
+<!doctype html>
+<!-- Template for scripts/bench-report.mjs: it replaces the DATA placeholder below with a
+     benchmark JSON file and writes the page next to it as <out>.html. -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>npm-reflink benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #ffffff; --foreground: #191919; --muted: #efefef; --muted-foreground: #666666;
+    --card: #ffffff; --border: #e2e2e2; --ring: #257de0; --popover: #ffffff; --popover-foreground: #191919;
+    --fast: #2370cd; --slow: #dc3c3d; --radius: 8px; --good: #15803d; --bad: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: #191919; --foreground: #efefef; --muted: #383838; --muted-foreground: #9c9c9c;
+      --card: #191919; --border: #333333; --ring: #338ced; --popover: #242424; --popover-foreground: #efefef;
+      --fast: #338ced; --slow: #eb6263; --good: #4ade80; --bad: #f87171;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --background: #191919; --foreground: #efefef; --muted: #383838; --muted-foreground: #9c9c9c;
+    --card: #191919; --border: #333333; --ring: #338ced; --popover: #242424; --popover-foreground: #efefef;
+    --fast: #338ced; --slow: #eb6263; --good: #4ade80; --bad: #f87171;
+  }
+  body { margin: 0; background: var(--background); color: var(--foreground); font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .viz { max-width: 1000px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 32px 0 4px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.95em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 12px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+  .tile { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .v { font-size: 22px; font-weight: 650; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .tile .d { font-size: 12px; color: var(--muted-foreground); }
+  .heat { display: grid; gap: 2px; font-variant-numeric: tabular-nums; min-width: 640px; }
+  .heat .h { font-size: 11px; color: var(--muted-foreground); text-align: center; padding: 2px 0; }
+  .heat .env { border-bottom: 1px solid var(--border); font-weight: 600; color: var(--foreground); }
+  .heat .rl { font-size: 12px; padding: 5px 6px 5px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .heat .rl small { color: var(--muted-foreground); }
+  .cell { font-size: 11px; text-align: center; padding: 6px 0; border-radius: 4px; cursor: default; }
+  .cell.na { color: var(--muted-foreground); background: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in oklab, var(--muted-foreground) 18%, transparent) 3px 4px); }
+  .cell.flag { box-shadow: inset 0 0 0 2px var(--foreground); font-weight: 650; }
+  .cell[data-i]:hover { outline: 2px solid var(--ring); }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted-foreground); margin: 8px 0 0; }
+  .legend .sw { display: inline-block; width: 14px; height: 10px; border-radius: 3px; vertical-align: -1px; margin-right: 5px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 6px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  #slow th:nth-child(3), #slow td:nth-child(3) { text-align: left; }
+  td.best { font-weight: 700; }
+  .seg { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 10px; }
+  .seg button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--foreground); cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+  .pos { color: var(--slow); }
+  #cmp { font-size: 12px; }
+  #cmp th, #cmp td { padding: 4px 5px; }
+  #cmp th.grp { text-align: center; color: var(--foreground); border-bottom: 1px solid var(--border); }
+  #cmp tr.first td { border-top: 2px solid var(--border); }
+  #cmp td.dim { color: var(--muted-foreground); }
+  #cmp td.good { color: var(--good); font-weight: 600; }
+  #cmp td.bad { color: var(--bad); font-weight: 600; }
+  #cmp tr.scn td { text-align: left; padding-top: 18px; border-bottom: 2px solid var(--border); white-space: normal; font-size: 12px; }
+  #cmp tr.scn span { color: var(--muted-foreground); font-weight: 400; }
+  #cmp td[data-c]:hover { outline: 2px solid var(--ring); }
+  @media (max-width: 820px) { #cmp { font-size: 10.5px; } #cmp th, #cmp td { padding: 3px 3px; } .viz { padding-left: 8px; padding-right: 8px; } }
+  .note { font-size: 12px; color: var(--muted-foreground); margin-top: 8px; }
+  #tip { position: fixed; pointer-events: none; background: var(--popover); color: var(--popover-foreground); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 12px; box-shadow: 0 4px 14px rgb(0 0 0 / .15); display: none; z-index: 10; max-width: 280px; }
+  .scroll { overflow-x: auto; }
+</style></head>
+<body><div class="viz">
+<h1 id="title">npm-reflink benchmark</h1>
+<p class="sub" id="intro"></p>
+<div class="tiles" id="tiles"></div>
+
+<section id="base-section">
+<h2 id="heat-title"></h2>
+<p class="sub" id="heat-sub"></p>
+<div class="scroll"><div class="heat" id="heat"></div></div>
+<div class="legend">
+  <span><span class="sw" style="background:color-mix(in oklab,var(--fast) 80%,var(--card))"></span>faster</span>
+  <span><span class="sw" style="background:var(--muted)"></span>within 3%</span>
+  <span><span class="sw" style="background:color-mix(in oklab,var(--slow) 80%,var(--card))"></span>slower</span>
+  <span><span class="sw" style="box-shadow:inset 0 0 0 2px var(--foreground)"></span>confirmed slower</span>
+  <span><span class="sw cell na" style="padding:0"></span>not measured</span>
+</div>
+<h2 id="slow-title"></h2>
+<p class="sub">Means, as the report's test uses.</p>
+<div class="scroll"><table id="slow"></table></div>
+</section>
+
+<h2>Every benchmark</h2>
+<p class="sub">Every tool in every scenario, on every filesystem, and how npm-reflink compares with npm, pnpm and bun in each. Hover a time for the mean, spread, run count and memory.</p>
+<div class="seg" id="seg"></div>
+<div class="scroll"><table id="cmp"></table></div>
+<p class="note" id="cmpnote"></p>
+</div>
+<div id="tip"></div>
+<script>
+const DATA = /*DATA*/null;
+const REPOS = ["typescript", "t3", "vscode", "gutenberg"];
+const SHORT = { typescript: "ts", t3: "t3", vscode: "vsc", gutenberg: "gut" };
+const FS = (label) => label.replace(/^(macOS|Linux) /, "").replace(/ \(.*\)$/, "");
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const fmt = (s) => s == null ? "–" : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(2)} s`;
+const pct = (x) => `${x > 0 ? "+" : x < 0 ? "−" : ""}${Math.abs(Math.round(x * 100))}%`;
+const med = (t) => t ? (t.median ?? t.mean) : null;
+const envs = DATA.environments.map((e) => ({ ...e, base: DATA.baselines.find((b) => b.label === e.label) ?? null }));
+const get = (e, side, repo, sc, tool) => (side === "base" ? e.base : e)?.timings?.[repo]?.[sc]?.[tool] ?? null;
+const commit = [...new Set(envs.map((e) => e.meta?.npmReflinkCommit?.slice(0, 7)).filter(Boolean))].join(" / ") || "this build";
+const baseName = [...new Set(DATA.baselines.map((b) => b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") || "the baseline";
+const hasBase = DATA.baselines.length > 0;
+const v = envs[0]?.meta?.versions ?? {};
+const reg = envs[0]?.meta?.registry;
+
+const tip = document.getElementById("tip");
+const showTip = (ev, html) => { tip.innerHTML = html; tip.style.display = "block"; const r = tip.getBoundingClientRect(); let x = ev.clientX + 12, y = ev.clientY + 12; if (x + r.width > innerWidth - 4) x = ev.clientX - r.width - 12; if (y + r.height > innerHeight - 4) y = ev.clientY - r.height - 12; tip.style.left = x + "px"; tip.style.top = y + "px"; };
+const hideTip = () => (tip.style.display = "none");
+
+document.title = `npm-reflink ${commit} benchmark`;
+document.getElementById("title").innerHTML = `npm-reflink <code>${esc(commit)}</code>${hasBase ? ` against ${esc(baseName)}` : ""}`;
+document.getElementById("intro").textContent = `Generated ${DATA.generated.slice(0, 16).replace("T", " ")} UTC. Medians unless noted; npm ${v.npm ?? "?"}, pnpm ${v.pnpm ?? "?"}, bun ${v.bun ?? "?"}, node ${v.node ?? "?"}${reg?.mode === "mirror" ? `, recorded registry mirror at ${reg.rttMs} ms RTT and ${reg.bandwidthMbit} Mbit/s` : ""}. Each filesystem may have run on different hardware, so compare tools within a filesystem. The Markdown report next to this file has the notes and the machines.`;
+
+// Tiles
+const PAIRS = [["npm-ci", "npm-reflink"], ["npm-install", "npm-reflink-install"]];
+const SCENARIOS = ["cold", "cold-nolock", "warm-worktree", "warm-nolock", "repeat", "update"];
+const ratios = (sc, npm, hooked) => envs.flatMap((e) => REPOS.map((r) => { const n = med(get(e, "head", r, sc, npm)), h = med(get(e, "head", r, sc, hooked)); return n && h ? n / h : null; })).filter(Boolean);
+let total = 0; const slower = [];
+for (const sc of SCENARIOS) for (const [a, b] of PAIRS) for (const e of envs) for (const r of REPOS) {
+  const n = med(get(e, "head", r, sc, a)), h = med(get(e, "head", r, sc, b));
+  if (n && h) { total++; if (h >= n) slower.push(r); }
+}
+const range = (rs) => { if (!rs.length) return "–"; const hi = Math.max(...rs); return `${Math.min(...rs).toFixed(1)}× – ${hi < 10 ? hi.toFixed(1) : Math.round(hi)}×`; };
+const ww = ratios("warm-worktree", "npm-install", "npm-reflink-install"), cn = ratios("cold-nolock", "npm-install", "npm-reflink-install");
+const regs = DATA.regressions ?? [];
+const worstMs = regs.reduce((a, r) => Math.max(a, r.headMean - r.baseMean), 0);
+const tiles = [
+  ["Faster than npm", `${total - slower.length} of ${total}`, slower.length ? `comparisons on the same npm command. Not faster: ${[...new Set(slower)].join(", ")} (${slower.length})` : "comparisons on the same npm command"],
+  ["New worktree, warm cache", range(ww), "faster than npm install"],
+  ["Cold, no lockfile", range(cn), "faster than npm install"],
+];
+if (hasBase) tiles.push([`Slower than ${baseName}`, `${regs.length} cases`, regs.length ? `largest +${Math.round(worstMs * 1000)} ms; listed below` : "none confirmed"]);
+document.getElementById("tiles").innerHTML = tiles.map(([k, val, d]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(val)}</div><div class="d">${esc(d)}</div></div>`).join("");
+
+// Heatmap against the baseline
+const ROWS = [
+  ["Cold, lockfile", "cold", "npm-reflink", "ci"], ["Cold, lockfile", "cold", "npm-reflink-install", "install"],
+  ["Cold, no lockfile", "cold-nolock", "npm-reflink-install", "install"],
+  ["New worktree", "warm-worktree", "npm-reflink", "ci"], ["New worktree", "warm-worktree", "npm-reflink-install", "install"],
+  ["Warm, no lockfile", "warm-nolock", "npm-reflink-install", "install"],
+  ["Repeat", "repeat", "npm-reflink", "ci"], ["Repeat (no-op)", "repeat", "npm-reflink-install", "install"],
+  ["Add dependencies", "update", "npm-reflink-install", "install"],
+];
+const SCN = { cold: "Cold, lockfile", "cold-nolock": "Cold, no lockfile", "warm-worktree": "New worktree", "warm-nolock": "Warm, no lockfile", repeat: "Repeat", update: "Add dependencies" };
+if (!hasBase) document.getElementById("base-section").hidden = true;
+else {
+  document.getElementById("heat-title").textContent = `Change against ${baseName}`;
+  document.getElementById("heat-sub").textContent = `npm-reflink only, medians. Blue is faster than ${baseName}, red is slower, gray is within 3%. A thick outline means the report's test confirmed the slowdown: mean more than 3% higher and the ranges don't overlap. Hover a cell for the times.`;
+  document.getElementById("slow-title").textContent = `Every confirmed slowdown against ${baseName}`;
+  const heat = document.getElementById("heat");
+  heat.style.gridTemplateColumns = `138px repeat(${envs.length * REPOS.length}, minmax(0, 1fr))`;
+  const isFlag = (env, repo, sc, tool) => regs.some((r) => r.env === env && r.repo === repo && r.scenario === sc && r.tool === tool);
+  let h = `<div></div>` + envs.map((e) => `<div class="h env" style="grid-column: span ${REPOS.length}">${esc(e.label)}</div>`).join("");
+  h += `<div></div>` + envs.map(() => REPOS.map((r) => `<div class="h">${SHORT[r]}</div>`).join("")).join("");
+  const cells = [];
+  for (const [label, sc, tool, cmd] of ROWS) {
+    h += `<div class="rl">${label} <small>${cmd}</small></div>`;
+    for (const e of envs) for (const repo of REPOS) {
+      const b = med(get(e, "base", repo, sc, tool)), n = med(get(e, "head", repo, sc, tool));
+      if (!b || !n) { h += `<div class="cell na">–</div>`; continue; }
+      const d = n / b - 1, k = Math.min(Math.abs(d) / 0.3, 1);
+      const bg = Math.abs(d) < 0.03 ? "var(--muted)" : `color-mix(in oklab, var(${d < 0 ? "--fast" : "--slow"}) ${Math.round(22 + k * 58)}%, var(--card))`;
+      const flag = isFlag(e.label, repo, sc, tool);
+      cells.push({ e: e.label, repo, label, cmd, b, n, d, flag });
+      h += `<div class="cell${flag ? " flag" : ""}" style="background:${bg}" data-i="${cells.length - 1}">${pct(d)}</div>`;
+    }
+  }
+  heat.innerHTML = h;
+  heat.addEventListener("mousemove", (ev) => { const c = ev.target.closest(".cell[data-i]"); if (!c) return hideTip(); const x = cells[c.dataset.i]; showTip(ev, `<b>${x.repo}</b>, ${esc(x.e)}<br>${x.label}, npm ${x.cmd}<br>${esc(baseName)} ${fmt(x.b)} → ${esc(commit)} ${fmt(x.n)}<br><b>${pct(x.d)}</b> (${x.n >= x.b ? "+" : "−"}${Math.round(Math.abs(x.n - x.b) * 1000)} ms)${x.flag ? "<br>confirmed slower" : ""}`); });
+  heat.addEventListener("mouseleave", hideTip);
+  const sorted = [...regs].sort((a, b) => (b.headMean - b.baseMean) - (a.headMean - a.baseMean));
+  document.getElementById("slow").innerHTML = regs.length ? `<tr><th>Project</th><th>Filesystem</th><th>Case</th><th>${esc(baseName)}</th><th>${esc(commit)}</th><th>Change</th><th>Extra</th></tr>` +
+    sorted.map((r) => `<tr><td>${r.repo}</td><td>${esc(FS(r.env))}</td><td>${SCN[r.scenario]}, npm ${r.tool === "npm-reflink" ? "ci" : "install"}</td><td>${fmt(r.baseMean)}</td><td>${fmt(r.headMean)}</td><td class="pos">${pct(r.delta)}</td><td class="pos">+${Math.round((r.headMean - r.baseMean) * 1000)} ms</td></tr>`).join("")
+    : `<tr><td>None.</td></tr>`;
+}
+
+// Every benchmark: each tool's time, and npm-reflink against npm, pnpm and bun.
+const TOOLS6 = [["npm-ci", "npm ci"], ["npm-install", "npm install"], ["pnpm", "pnpm"], ["bun", "bun"], ["npm-reflink", "npm ci"], ["npm-reflink-install", "npm install"]];
+const TABS = [["all", "All scenarios"], ["warm-worktree", "New worktree, warm cache"], ["cold", "Cold, lockfile"], ["cold-nolock", "Cold, no lockfile"], ["warm-nolock", "Warm, no lockfile"], ["repeat", "Repeat"], ["update", "Add dependencies"], ["disk", "Disk per worktree"]];
+const NOTES = {
+  "warm-worktree": "New worktree, warm cache: a new clone or worktree on a machine that already has the packages.",
+  cold: "Cold, lockfile: empty caches and an empty Package Store, with a lockfile, as in CI without a cache.",
+  "cold-nolock": "Cold, no lockfile: empty caches and no lockfile, a new project. npm ci can't run without a lockfile.",
+  "warm-nolock": "Warm, no lockfile: warm caches, no lockfile. npm's resolver still runs. npm ci can't run without a lockfile.",
+  repeat: "Repeat: install again with node_modules in place. npm ci deletes node_modules and rebuilds it every time; npm install, pnpm and bun exit early when nothing changed.",
+  update: "Add dependencies: new entries in package.json of an installed project, then an install that resolves them. npm ci can't add packages.",
+  disk: "Disk space one more worktree adds (df delta, MiB). Hover for the apparent size (du).",
+};
+// npm-reflink with the command each scenario is measured with: npm ci when cold, npm install otherwise.
+const HOOKED = (sc) => (sc === "cold" ? "npm-reflink" : "npm-reflink-install");
+const NPM_FOR = (sc) => (sc === "cold" ? "npm-ci" : "npm-install");
+// "2.3× faster" or "1.4× slower" for npm-reflink against another tool. The color follows the
+// change in npm-reflink's time relative to that tool: green below -3%, red above +3%.
+function versus(other, hooked) {
+  const a = med(other), b = med(hooked);
+  if (!a || !b) return `<td class="dim">–</td>`;
+  const r = a / b, x = r >= 1 ? r : 1 / r;
+  const txt = `${x < 10 ? x.toFixed(x < 1.995 ? 2 : 1) : Math.round(x)}× ${r >= 1 ? "faster" : "slower"}`;
+  const d = b / a - 1;
+  return `<td class="${Math.abs(d) <= 0.03 ? "dim" : d < 0 ? "good" : "bad"}">${txt}</td>`;
+}
+let cur = "all";
+const seg = document.getElementById("seg");
+seg.innerHTML = TABS.map(([k, l]) => `<button type="button" data-k="${k}">${l}</button>`).join("");
+seg.addEventListener("click", (ev) => { const b = ev.target.closest("button"); if (b) { cur = b.dataset.k; draw(); } });
+const cmp = document.getElementById("cmp");
+let cmpCells = [];
+function rows(sc) {
+  let h = "";
+  for (const repo of REPOS) envs.forEach((e, ei) => {
+    const vals = TOOLS6.map(([tool]) => get(e, "head", repo, sc, tool));
+    const nums = vals.map(med), now = nums.filter((x) => x != null), best = now.length ? Math.min(...now) : null;
+    h += `<tr${repo !== REPOS[0] && ei === 0 ? ' class="first"' : ""}><td>${ei === 0 ? repo : ""}</td><td>${esc(FS(e.label))}</td>`;
+    vals.forEach((x, i) => {
+      if (nums[i] == null) { h += `<td class="dim">–</td>`; return; }
+      cmpCells.push({ x, repo, env: e.label, sc, col: TOOLS6[i], disk: false, nr: i >= 4 });
+      h += `<td class="${nums[i] === best ? "best" : ""}" data-c="${cmpCells.length - 1}">${fmt(nums[i])}</td>`;
+    });
+    const hooked = get(e, "head", repo, sc, HOOKED(sc));
+    h += versus(get(e, "head", repo, sc, NPM_FOR(sc)), hooked) + versus(get(e, "head", repo, sc, "pnpm"), hooked) + versus(get(e, "head", repo, sc, "bun"), hooked) + `</tr>`;
+  });
+  return h;
+}
+function diskRows() {
+  let h = "";
+  for (const repo of REPOS) envs.forEach((e, ei) => {
+    const vals = TOOLS6.map(([tool]) => e.disk?.[repo]?.[tool] ?? null);
+    const nums = vals.map((x) => x?.dfMiB ?? null), now = nums.filter((x) => x != null), best = now.length ? Math.min(...now) : null;
+    h += `<tr${repo !== REPOS[0] && ei === 0 ? ' class="first"' : ""}><td>${ei === 0 ? repo : ""}</td><td>${esc(FS(e.label))}</td>`;
+    vals.forEach((x, i) => {
+      if (nums[i] == null) { h += `<td class="dim">–</td>`; return; }
+      cmpCells.push({ x, repo, env: e.label, col: TOOLS6[i], disk: true, nr: i >= 4 });
+      h += `<td class="${nums[i] === best ? "best" : ""}" data-c="${cmpCells.length - 1}">${nums[i] < 10 ? nums[i].toFixed(1) : Math.round(nums[i])}</td>`;
+    });
+    h += `</tr>`;
+  });
+  return h;
+}
+function draw() {
+  seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.k === cur)));
+  const disk = cur === "disk";
+  cmpCells = [];
+  const span = disk ? 8 : 11;
+  let h = `<thead><tr><th></th><th></th><th colspan="2" class="grp">npm</th><th colspan="2" class="grp">others</th><th colspan="2" class="grp">npm-reflink <code>${esc(commit)}</code></th>${disk ? "" : `<th colspan="3" class="grp">npm-reflink against</th>`}</tr>`;
+  h += `<tr><th>Project</th><th>FS</th>${TOOLS6.map((c) => `<th>${c[1]}</th>`).join("")}${disk ? "" : "<th>npm</th><th>pnpm</th><th>bun</th>"}</tr></thead><tbody>`;
+  if (disk) h += diskRows();
+  else for (const sc of cur === "all" ? SCENARIOS : [cur]) {
+    if (cur === "all") h += `<tr class="scn"><td colspan="${span}"><b>${TABS.find((t) => t[0] === sc)[1]}</b> <span>${esc(NOTES[sc].replace(/^[^:]*: /, ""))}</span></td></tr>`;
+    h += rows(sc);
+  }
+  cmp.innerHTML = h + "</tbody>";
+  document.getElementById("cmpnote").textContent = disk ? NOTES.disk : `Medians. Fastest tool in bold. The last three columns compare npm-reflink, with npm ci for the cold scenario and npm install otherwise, against plain npm on the same command, pnpm and bun: green when npm-reflink is more than 3% faster, red when more than 3% slower.${cur !== "all" ? ` ${NOTES[cur]}` : ""}`;
+}
+cmp.addEventListener("mousemove", (ev) => {
+  const td = ev.target.closest("td[data-c]"); if (!td) return hideTip();
+  const c = cmpCells[td.dataset.c];
+  const who = `${c.nr ? `npm-reflink ${esc(commit)}, ` : ""}${c.col[1]}`;
+  if (c.disk) return showTip(ev, `<b>${c.repo}</b>, ${esc(c.env)}<br>${who}<br>df delta ${c.x.dfMiB} MiB<br>du ${c.x.duMiB} MiB`);
+  const t = c.x;
+  showTip(ev, `<b>${c.repo}</b>, ${esc(c.env)}, ${SCN[c.sc]}<br>${who}<br>median ${fmt(med(t))}<br>mean ${fmt(t.mean)} ± ${fmt(t.stddev ?? 0)}<br>min ${fmt(t.min)}, max ${fmt(t.max)}<br>${t.runs ?? "?"} runs${t.peakRssMiB ? `, peak RSS ${t.peakRssMiB} MiB` : ""}`);
+});
+cmp.addEventListener("mouseleave", hideTip);
+draw();
+</script>
+</body></html>
