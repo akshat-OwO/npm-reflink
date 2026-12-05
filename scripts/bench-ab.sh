@@ -8,6 +8,9 @@
 #     [scripts/bench.sh options...]
 #
 # Runs with --registry mirror. Extra options (--repo, --scenario, --runs, ...) go to every pass.
+# bench.sh records each build's commit from the git checkout that holds its binary. For a binary
+# from elsewhere, set NPM_REFLINK_BENCH_COMMIT for the build under test and
+# NPM_REFLINK_BENCH_BASELINE_COMMIT for the baseline.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,7 +102,9 @@ bench_each "$work/results-head" all --npm-reflink-bin "$head_bin"
 for tool in npm-reflink npm-reflink-install; do
   drop_hooked_state
   log "baseline: ${tool}"
-  bench_each "$work/results-baseline" "$tool" --npm-reflink-bin "$base_bin" --tool "$tool"
+  # The head's commit override must not label the baseline.
+  NPM_REFLINK_BENCH_COMMIT="${NPM_REFLINK_BENCH_BASELINE_COMMIT:-}" \
+    bench_each "$work/results-baseline" "$tool" --npm-reflink-bin "$base_bin" --tool "$tool"
 done
 drop_hooked_state
 log "done (exit ${status})"
