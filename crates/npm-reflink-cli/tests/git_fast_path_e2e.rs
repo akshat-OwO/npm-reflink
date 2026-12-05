@@ -1031,6 +1031,31 @@ fn git_dependency_preparation_follows_npm() {
     assert_eq!(git_record_count(&f.store), 1, "{log}");
     f.codeload_requests();
 
+    // `npm ci` deletes an existing tree before npm prepares, so a failure beside one may not be
+    // npm's: npm prepares again itself, and the outcome is still npm's.
+    let installed = f.project("failing-installed", true);
+    f.copy_lockfile(&vanilla, &installed);
+    fs::create_dir_all(installed.join("node_modules/stale")).unwrap();
+    let before = f.prepare_runs();
+    let out = f
+        .hooked_cmd(&installed, PRIVATE, &[("GIT_PREP_FAIL", "1")])
+        .output()
+        .unwrap();
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
+    assert!(
+        log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
+        "{log}"
+    );
+    assert!(!log.contains("git prepare already failed"), "{log}");
+    assert_eq!(f.prepare_runs() - before, 2 * vanilla_runs, "{log}");
+    assert_eq!(
+        npm_error_code(&log),
+        npm_error_code(&stderr(&vanilla_out)),
+        "{log}"
+    );
+    f.codeload_requests();
+
     // `ignore-scripts` reaches pacote as under npm, which runs `prepare` or not depending on
     // its version (npm 10's pacote still prepares a Git dependency; npm 11 and 12 skip it).
     let ignored_vanilla = f.project("ignored-vanilla", true);

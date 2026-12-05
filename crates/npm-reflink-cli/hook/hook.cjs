@@ -1380,6 +1380,7 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   const fallsBack = gitTarballFallbackRule(fs, path, pacotePath);
   let preparing = null;
   return {
+    command,
     captured,
     env,
     flat,
@@ -1747,7 +1748,7 @@ const fastPathFailed = new Set();
 // of this run, by `resolved`, one per failed node. After the fallback, the Extract Hook rejects
 // npm's extraction of each with its error instead of preparing it again, so the dependency's
 // lifecycle scripts run once, as under npm, and npm reports the failure, or skips an optional
-// dependency, as its own (ADR 0005).
+// dependency, as its own (ADR 0005). Not filled when `npm ci` will delete an existing tree first.
 const failedGitPreparations = new Map();
 
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
@@ -5449,6 +5450,20 @@ function installExtractHook(
         prepares.length,
       );
       let streamed = 0;
+      // `npm ci` deletes an existing `node_modules` before it extracts anything, so npm prepares
+      // without the tree this preparation saw. A failure here may not happen under npm, so it is
+      // left to npm's own attempt rather than handed over.
+      const projectDir =
+        typeof ctx.flat.localPrefix === 'string' && ctx.flat.localPrefix
+          ? ctx.flat.localPrefix
+          : process.cwd();
+      let treePresent = false;
+      try {
+        treePresent = fs.readdirSync(path.join(projectDir, 'node_modules')).length > 0;
+      } catch {
+        // No tree: npm prepares in the same state.
+      }
+      const handOverFailures = ctx.command !== 'ci' || !treePresent;
       const prepareOne = async (req) => {
         const node = byLocation.get(req.location);
         const entry = keys.nodes[req.location];
@@ -5466,9 +5481,11 @@ function installExtractHook(
             Boolean(entry.hosted),
           );
         } catch (err) {
-          const failures = failedGitPreparations.get(node.resolved) || [];
-          failures.push(err);
-          failedGitPreparations.set(node.resolved, failures);
+          if (handOverFailures) {
+            const failures = failedGitPreparations.get(node.resolved) || [];
+            failures.push(err);
+            failedGitPreparations.set(node.resolved, failures);
+          }
           const message = String((err && (err.code || err.message)) || err).split('\n')[0];
           throw new Error(`git prepare failed for ${req.location} (${message})`);
         }
