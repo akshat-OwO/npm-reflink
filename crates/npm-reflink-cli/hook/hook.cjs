@@ -1753,8 +1753,9 @@ const failedGitPreparations = new Map();
 
 // Whether `npm ci` in `projectDir` deletes something before it prepares a Git dependency: it
 // empties the root's and each workspace's `node_modules` first. Workspaces are taken from the
-// lockfile's folder entries (keys without a `node_modules` segment), which also counts linked
-// folders npm leaves alone. A preparation beside such a tree could see files npm's never does.
+// folder entries (keys without a `node_modules` segment) of both `npm-shrinkwrap.json` and
+// `package-lock.json`, whichever one this npm reads, which also counts linked folders npm leaves
+// alone. A preparation beside such a tree could see files npm's never does.
 function ciClearsATree(fs, path, projectDir) {
   const dirs = [projectDir];
   for (const name of ['npm-shrinkwrap.json', 'package-lock.json']) {
@@ -1770,7 +1771,6 @@ function ciClearsATree(fs, path, projectDir) {
         dirs.push(path.join(projectDir, key));
       }
     }
-    break;
   }
   return dirs.some((dir) => {
     try {
