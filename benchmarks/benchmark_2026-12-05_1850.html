@@ -152,9 +152,9 @@ const ROWS = [
   ["New worktree", "warm-worktree", "npm-reflink", "ci"], ["New worktree", "warm-worktree", "npm-reflink-install", "install"],
   ["Warm, no lockfile", "warm-nolock", "npm-reflink-install", "install"],
   ["Repeat", "repeat", "npm-reflink", "ci"], ["Repeat (no-op)", "repeat", "npm-reflink-install", "install"],
-  ["Update a package", "update", "npm-reflink-install", "install"],
+  ["Add dependencies", "update", "npm-reflink-install", "install"],
 ];
-const SCN = { cold: "Cold, lockfile", "cold-nolock": "Cold, no lockfile", "warm-worktree": "New worktree", "warm-nolock": "Warm, no lockfile", repeat: "Repeat", update: "Update a package" };
+const SCN = { cold: "Cold, lockfile", "cold-nolock": "Cold, no lockfile", "warm-worktree": "New worktree", "warm-nolock": "Warm, no lockfile", repeat: "Repeat", update: "Add dependencies" };
 if (!hasBase) document.getElementById("base-section").hidden = true;
 else {
   document.getElementById("heat-title").textContent = `Change against ${baseName}`;
@@ -189,26 +189,28 @@ else {
 
 // Every benchmark: each tool's time, and npm-reflink against npm, pnpm and bun.
 const TOOLS6 = [["npm-ci", "npm ci"], ["npm-install", "npm install"], ["pnpm", "pnpm"], ["bun", "bun"], ["npm-reflink", "npm ci"], ["npm-reflink-install", "npm install"]];
-const TABS = [["all", "All scenarios"], ["warm-worktree", "New worktree, warm cache"], ["cold", "Cold, lockfile"], ["cold-nolock", "Cold, no lockfile"], ["warm-nolock", "Warm, no lockfile"], ["repeat", "Repeat"], ["update", "Update a package"], ["disk", "Disk per worktree"]];
+const TABS = [["all", "All scenarios"], ["warm-worktree", "New worktree, warm cache"], ["cold", "Cold, lockfile"], ["cold-nolock", "Cold, no lockfile"], ["warm-nolock", "Warm, no lockfile"], ["repeat", "Repeat"], ["update", "Add dependencies"], ["disk", "Disk per worktree"]];
 const NOTES = {
   "warm-worktree": "New worktree, warm cache: a new clone or worktree on a machine that already has the packages.",
   cold: "Cold, lockfile: empty caches and an empty Package Store, with a lockfile, as in CI without a cache.",
   "cold-nolock": "Cold, no lockfile: empty caches and no lockfile, a new project. npm ci can't run without a lockfile.",
   "warm-nolock": "Warm, no lockfile: warm caches, no lockfile. npm's resolver still runs. npm ci can't run without a lockfile.",
   repeat: "Repeat: install again with node_modules in place. npm ci deletes node_modules and rebuilds it every time; npm install, pnpm and bun exit early when nothing changed.",
-  update: "Update a package: add one package to an installed project. npm ci can't add packages.",
+  update: "Add dependencies: new entries in package.json of an installed project, then an install that resolves them. npm ci can't add packages.",
   disk: "Disk space one more worktree adds (df delta, MiB). Hover for the apparent size (du).",
 };
 // npm-reflink with the command each scenario is measured with: npm ci when cold, npm install otherwise.
 const HOOKED = (sc) => (sc === "cold" ? "npm-reflink" : "npm-reflink-install");
 const NPM_FOR = (sc) => (sc === "cold" ? "npm-ci" : "npm-install");
-// "2.3× faster" or "1.4× slower" for npm-reflink against another tool, colored outside ±3%.
+// "2.3× faster" or "1.4× slower" for npm-reflink against another tool. The color follows the
+// change in npm-reflink's time relative to that tool: green below -3%, red above +3%.
 function versus(other, hooked) {
   const a = med(other), b = med(hooked);
   if (!a || !b) return `<td class="dim">–</td>`;
   const r = a / b, x = r >= 1 ? r : 1 / r;
   const txt = `${x < 10 ? x.toFixed(x < 1.995 ? 2 : 1) : Math.round(x)}× ${r >= 1 ? "faster" : "slower"}`;
-  return `<td class="${Math.abs(r - 1) < 0.03 ? "dim" : r > 1 ? "good" : "bad"}">${txt}</td>`;
+  const d = b / a - 1;
+  return `<td class="${Math.abs(d) <= 0.03 ? "dim" : d < 0 ? "good" : "bad"}">${txt}</td>`;
 }
 let cur = "all";
 const seg = document.getElementById("seg");

@@ -152,7 +152,7 @@ Median seconds over several runs, lower is better, fastest in **bold**; a dash m
 
 </details>
 
-<details><summary><b>Add dependencies to an installed project</b> (`npm install <pkg>`)</summary>
+<details><summary><b>Add dependencies to an installed project</b> (new dependencies in `package.json`, then `npm install`)</summary>
 
 | Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |

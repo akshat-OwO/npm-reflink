@@ -44,7 +44,7 @@ const SCENARIO_CASES = {
   "warm-worktree": "a new clone or worktree on a developer machine",
   "warm-nolock": "regenerating the lockfile",
   repeat: "running install again",
-  update: "`npm install <pkg>`",
+  update: "new dependencies in `package.json`, then `npm install`",
 };
 // Which npm command each README table compares: what people type in that situation. CI runs
 // `npm ci` from a cold cache; on a developer machine it's `npm install`. With a lockfile both
@@ -356,11 +356,27 @@ function readmeDiskTable(envs) {
   return table(["Project", "Filesystem", ...tools.map((t) => toolLabel(t, envs))], rows, ["---", "---", ...tools.map(() => "---:")]);
 }
 
+// Where the installs fetched from, from each run's metadata: one sentence when every filesystem
+// used the same registry, otherwise a pointer to the report's machines table.
+function registrySentence(envs) {
+  const kinds = new Set(envs.map((e) => {
+    const r = e.meta?.registry;
+    if (!r) return "unknown";
+    return r.mode === "mirror" ? `mirror ${r.rttMs} ${r.bandwidthMbit}` : "live";
+  }));
+  if (kinds.size !== 1) return "The registry differs between filesystems; the full report lists it per machine.";
+  const [kind] = kinds;
+  if (kind === "live") return "Every install fetches from the live registry.npmjs.org.";
+  if (kind === "unknown") return "";
+  const r = envs[0].meta.registry;
+  return `Every install fetches from a recorded registry mirror over an emulated ${r.rttMs} ms, ${r.bandwidthMbit} Mbit/s link.`;
+}
+
 function readmeSection(envs, mdPath, readmePath) {
   const link = relative(dirname(readmePath), mdPath).split("\\").join("/");
   const versions = `npm ${versionOf(envs, "npm")}, pnpm ${versionOf(envs, "pnpm")}, bun ${versionOf(envs, "bun")}, node ${versionOf(envs, "node")}`;
   const parts = [
-    `Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up \`npm install\` and \`npm ci\` alike: these tables use \`npm install\`, except the cold one, which uses \`npm ci\` as CI does; the full report has both. npm-reflink at ${code(shortCommit(envs))}${opts.commitNote ? ` ${opts.commitNote}` : ""}; ${versions}. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [${basename(mdPath)}](${link}).`,
+    `Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up \`npm install\` and \`npm ci\` alike: these tables use \`npm install\`, except the cold one, which uses \`npm ci\` as CI does; the full report has both. npm-reflink at ${code(shortCommit(envs))}${opts.commitNote ? ` ${opts.commitNote}` : ""}; ${versions}.${registrySentence(envs) ? ` ${registrySentence(envs)}` : ""} Full tables, all six scenarios and the machines: [${basename(mdPath)}](${link}).`,
     "",
     `**${SCENARIO_TITLES["warm-worktree"]}** (${SCENARIO_CASES["warm-worktree"]})`,
     "",
