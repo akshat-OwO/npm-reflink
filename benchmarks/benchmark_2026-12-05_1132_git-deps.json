@@ -1,0 +1,324 @@
+{
+  "decisions": {
+    "npm-reflink-baseline": {
+      "cold": [
+        "fast-path status=fallback reason=\"git-miss: no Git Memo record\"",
+        "hook fallback: status=fallback reason=git-miss: no Git Memo record"
+      ],
+      "registry-bump": [
+        "fast-path status=fallback reason=\"cache-miss\"",
+        "hook fallback: status=fallback reason=cache-miss"
+      ],
+      "git-bump": [
+        "fast-path status=git",
+        "fast-path status=git",
+        "fast-path status=fallback reason=\"git-miss: no Git Memo record for `node_modules/tsc-lib`\"",
+        "hook fallback: status=fallback reason=git-miss: no Git Memo record for `node_modules/tsc-lib`"
+      ]
+    },
+    "npm-reflink": {
+      "cold": [
+        "fast-path status=git",
+        "fast-path status=git",
+        "fast-path status=prefetch",
+        "hook git prepared tarball node_modules/hosted-plain",
+        "hook git prepared clone node_modules/plain-b",
+        "hook git prepared clone node_modules/plain-a",
+        "hook git prepared tarball node_modules/hosted-build",
+        "hook git prepared clone node_modules/tsc-lib",
+        "hook prefetch: 1213 packages (4 streamed), 5 Git prepared, 0 probed in 3243ms",
+        "fast-path status=done"
+      ],
+      "registry-bump": [
+        "fast-path status=git",
+        "fast-path status=git",
+        "fast-path status=prefetch",
+        "hook prefetch: 20 packages (0 streamed), 0 Git prepared, 2 probed in 121ms",
+        "fast-path status=done"
+      ],
+      "git-bump": [
+        "fast-path status=git",
+        "fast-path status=git",
+        "fast-path status=prefetch",
+        "hook git prepared clone node_modules/tsc-lib",
+        "hook prefetch: 0 packages (0 streamed), 1 Git prepared, 2 probed in 967ms",
+        "fast-path status=done"
+      ]
+    }
+  },
+  "scenarios": {
+    "cold": {
+      "times": {
+        "npm-ci": [
+          5.46495775,
+          5.495769083,
+          5.505551833,
+          5.486036458,
+          5.52832225,
+          5.520911708,
+          5.501281167,
+          5.547593,
+          5.534117833,
+          5.499317,
+          5.519878667,
+          5.572882542
+        ],
+        "npm-reflink-baseline": [
+          5.850962917,
+          5.8672475,
+          5.880397084,
+          5.811773958,
+          5.831643666,
+          5.844489833,
+          5.854311375,
+          5.905429916,
+          5.933001542,
+          5.923199042,
+          6.025370584,
+          5.996689167
+        ],
+        "npm-reflink": [
+          5.670843666,
+          5.6593535,
+          5.685270959,
+          5.640816167,
+          5.618588792,
+          5.667912583,
+          5.639677667,
+          5.664264041,
+          5.675142625,
+          5.746154541,
+          5.9802035,
+          5.719391875
+        ]
+      },
+      "stats": {
+        "npm-ci": {
+          "runs": 12,
+          "median": 5.51271525,
+          "mean": 5.51471827425,
+          "stddev": 0.02899817533116483,
+          "min": 5.46495775,
+          "max": 5.572882542
+        },
+        "npm-reflink-baseline": {
+          "runs": 12,
+          "median": 5.873822292,
+          "mean": 5.893709715333333,
+          "stddev": 0.06587552694012538,
+          "min": 5.811773958,
+          "max": 6.025370584
+        },
+        "npm-reflink": {
+          "runs": 12,
+          "median": 5.6693781245,
+          "mean": 5.6973016596666675,
+          "stddev": 0.09551103446118768,
+          "min": 5.618588792,
+          "max": 5.9802035
+        }
+      },
+      "ok": true,
+      "overlap": true
+    },
+    "registry-bump": {
+      "times": {
+        "npm-ci": [
+          2.902241625,
+          2.986447708,
+          2.960292542,
+          3.02119925,
+          2.982696458,
+          2.990607459,
+          3.000646459,
+          3.59369825,
+          3.95546825,
+          3.772617667,
+          3.669818375,
+          4.161571958
+        ],
+        "npm-reflink-baseline": [
+          1.405125959,
+          1.391339334,
+          1.386707958,
+          1.390037916,
+          1.396003041,
+          1.401387959,
+          1.435613625,
+          1.449164333,
+          1.451289333,
+          1.584170333,
+          1.563363042,
+          1.457921208
+        ],
+        "npm-reflink": [
+          0.997400208,
+          0.99857675,
+          1.107568459,
+          0.995059791,
+          0.994407208,
+          0.990047,
+          0.98303725,
+          0.98046175,
+          0.984703792,
+          0.990518542,
+          0.999819625,
+          0.993017917
+        ]
+      },
+      "stats": {
+        "npm-ci": {
+          "runs": 12,
+          "median": 3.0109228545,
+          "mean": 3.3331088334166665,
+          "stddev": 0.4613082073341768,
+          "min": 2.902241625,
+          "max": 4.161571958
+        },
+        "npm-reflink-baseline": {
+          "runs": 12,
+          "median": 1.420369792,
+          "mean": 1.4426770034166667,
+          "stddev": 0.06661715977602552,
+          "min": 1.386707958,
+          "max": 1.584170333
+        },
+        "npm-reflink": {
+          "runs": 12,
+          "median": 0.9937125625000001,
+          "mean": 1.001218191,
+          "stddev": 0.03405721042195582,
+          "min": 0.98046175,
+          "max": 1.107568459
+        }
+      },
+      "ok": true,
+      "overlap": false
+    },
+    "git-bump": {
+      "times": {
+        "npm-ci": [
+          2.889409542,
+          2.977810084,
+          2.962818583,
+          2.9722985,
+          2.978938209,
+          3.057621916,
+          3.500647625,
+          3.582465375,
+          3.556662584,
+          3.953197,
+          3.870198291,
+          3.743901
+        ],
+        "npm-reflink-baseline": [
+          2.075757583,
+          2.113024667,
+          2.073814333,
+          2.077273167,
+          2.057943667,
+          2.163539708,
+          2.09604975,
+          2.148335333,
+          2.171911125,
+          2.208836875,
+          2.229417708,
+          2.307152375
+        ],
+        "npm-reflink": [
+          1.820565208,
+          1.918721458,
+          1.766496292,
+          1.794951,
+          1.799781708,
+          1.877422167,
+          1.864471708,
+          1.796562959,
+          1.816139667,
+          1.809440167,
+          1.858729,
+          1.852419542
+        ]
+      },
+      "stats": {
+        "npm-ci": {
+          "runs": 12,
+          "median": 3.2791347705,
+          "mean": 3.337164059083334,
+          "stddev": 0.4015296432196471,
+          "min": 2.889409542,
+          "max": 3.953197
+        },
+        "npm-reflink-baseline": {
+          "runs": 12,
+          "median": 2.13068,
+          "mean": 2.14358802425,
+          "stddev": 0.07627474735856678,
+          "min": 2.057943667,
+          "max": 2.307152375
+        },
+        "npm-reflink": {
+          "runs": 12,
+          "median": 1.8183524375000002,
+          "mean": 1.8313084063333334,
+          "stddev": 0.043287906080184534,
+          "min": 1.766496292,
+          "max": 1.918721458
+        }
+      },
+      "ok": true,
+      "overlap": false
+    }
+  },
+  "pass": true,
+  "meta": {
+    "date": "2026-12-05T06:02:48.449Z",
+    "rounds": 12,
+    "rttMs": 50,
+    "bandwidthMbit": 200,
+    "bumpCount": 20,
+    "registryPackages": 1288,
+    "registryTarballs": 1213,
+    "gitDependencies": [
+      {
+        "name": "hosted-build",
+        "source": "host tarball",
+        "prepare": true
+      },
+      {
+        "name": "hosted-plain",
+        "source": "host tarball",
+        "prepare": false
+      },
+      {
+        "name": "tsc-lib",
+        "source": "clone",
+        "prepare": true
+      },
+      {
+        "name": "plain-a",
+        "source": "clone",
+        "prepare": false
+      },
+      {
+        "name": "plain-b",
+        "source": "clone",
+        "prepare": false
+      }
+    ],
+    "host": {
+      "os": "Darwin 27.0.0",
+      "arch": "arm64",
+      "cpu": "Apple M5",
+      "cores": 10
+    },
+    "versions": {
+      "node": "v26.14.0",
+      "npm": "11.21.3",
+      "baseline": "npm-reflink 0.0.0",
+      "change": "npm-reflink 0.0.0"
+    },
+    "commit": "d598fd6b1a3c17c73d0ea5c6f82e3515a0745324",
+    "treeDirty": true
+  }
+}

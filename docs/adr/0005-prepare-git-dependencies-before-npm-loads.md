@@ -1,0 +1,9 @@
+# Prepare unrecorded Git dependencies before npm loads
+
+When a Fast-Path Install needs a Git dependency the Git Memo has no usable record for, the hook prepares it during the Fast-Path Prefetch, before npm's main module loads, instead of sending the install to npm's normal path. It calls the `GitFetcher` that Arborist's `#extractOrLink` would call, with the same options, so pacote clones or downloads the source, runs `npm install` and `prepare` in it, and packs the result into `_cacache` exactly as npm does. `allow-git`, `ignore-scripts`, `foreground-scripts`, the Script Policy, and the error text therefore come from npm, not from npm-reflink. The worker ingests the packed tarball and records it in the Git Memo, and the install continues on the Fast-Path. If preparation fails, the install falls back to npm, which prepares again and reports its own error; a dependency whose `prepare` fails would fail under npm too. This means a dependency's own code runs before npm loads, which a reader may not expect.
+
+## Considered Options
+
+- **Always fall back to npm for an unrecorded Git dependency.** Every project with Git dependencies took npm's normal path on a first install, after a Git dependency changed commit, or after a config or toolchain change, even when every registry package could be fetched.
+- **Clone and prepare in npm-reflink's own code.** It would have to copy pacote's clone, host-tarball, inner-install config, and script behavior, and keep that copy matching npm 10, 11, and 12. ADR 0002 already keeps network fetches in npm.
+- **Fetch registry packages first, then handle Git dependencies.** Simpler, but the Git preparation, the slowest step, would wait for every download. Instead the hook builds the Git keys first, and the Git session reports the missing registry packages and the unrecorded Git dependencies together so the hook fetches and prepares them concurrently.

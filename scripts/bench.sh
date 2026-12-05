@@ -85,7 +85,12 @@ Options:
                           repeat: 2; warmup: 0). Target: < 10 minutes.
   --repo <name>           Repo to benchmark: t3, typescript, gutenberg,
                           vscode, or all (default: all; typescript when
-                          --quick is set).
+                          --quick is set). git-deps runs the separate Git
+                          dependency suite (scripts/bench-git-deps.mjs):
+                          npm ci against two npm-reflink builds over the
+                          mirror, scenarios cold, registry-bump and git-bump,
+                          --runs rounds (default 8). It needs
+                          --baseline-bin and is not part of all.
   --scenario <name>       Scenario: cold, cold-nolock, warm-worktree,
                           warm-nolock, repeat, update, or all (default:
                           all). The -nolock scenarios delete every lockfile
@@ -120,6 +125,8 @@ Options:
                           \$NPM_REFLINK_BENCH_BIN, else the release build in
                           \${CARGO_TARGET_DIR:-target}/release/npm-reflink).
                           Not forwarded with --lima; the VM uses its own build.
+  --baseline-bin <path>   With --repo git-deps: the npm-reflink build to
+                          compare against, such as a release build of main.
   --lima                  Run inside the npm-reflink-dev Lima VM on /mnt/btrfs,
                           /mnt/xfs, and /mnt/ext4 (or --mount <path>).
   --mount <path>          With --lima, run only on a specific mount point.
@@ -1431,6 +1438,44 @@ run_in_lima() {
   done
 }
 
+# The Git dependency suite: scripts/bench-git-deps.mjs in <work dir>/git-deps,
+# comparing NPM_REFLINK_BENCH_BIN with the --baseline-bin build. It records
+# and replays its own mirror, and writes benchmarks/benchmark_*_git-deps.*.
+run_git_deps_suite() {
+  local work_dir="$1"
+  local baseline_bin="$2"
+  local scenario="$3"
+  local rounds="$4"
+  local rtt_ms="$5"
+  local bandwidth_mbit="$6"
+  if [ -z "$baseline_bin" ]; then
+    echo "ERROR: --repo git-deps needs --baseline-bin <npm-reflink binary>." >&2
+    exit 1
+  fi
+  case "$baseline_bin" in
+    /*) ;;
+    *) baseline_bin="${PWD}/${baseline_bin}" ;;
+  esac
+  case "$scenario" in
+    all | cold | registry-bump | git-bump) ;;
+    *)
+      echo "ERROR: --repo git-deps takes --scenario cold, registry-bump, git-bump, or all." >&2
+      exit 1
+      ;;
+  esac
+  claim_work_dir "$work_dir"
+  node "${SCRIPT_DIR}/bench-git-deps.mjs" \
+    --work-dir "${work_dir}/git-deps" \
+    --bin "$NPM_REFLINK_BENCH_BIN" \
+    --baseline-bin "$baseline_bin" \
+    --rounds "$rounds" \
+    --scenario "$scenario" \
+    --rtt-ms "$rtt_ms" \
+    --bandwidth-mbit "$bandwidth_mbit" \
+    --port "$MIRROR_PORT" \
+    --out "${SCRIPT_DIR}/../benchmarks"
+}
+
 main() {
   if [ "${1:-}" = "_prepare" ]; then
     shift
@@ -1450,6 +1495,7 @@ main() {
   local cold_runs=""
   local warmup_runs=""
   local registry_mode="live"
+  local baseline_bin=""
   local rtt_ms="$DEFAULT_RTT_MS"
   local bandwidth_mbit="$DEFAULT_BANDWIDTH_MBIT"
   MIRROR_PORT="$DEFAULT_MIRROR_PORT"
@@ -1518,6 +1564,10 @@ main() {
         ;;
       --npm-reflink-bin)
         NPM_REFLINK_BENCH_BIN="${2:-}"
+        shift 2
+        ;;
+      --baseline-bin)
+        baseline_bin="${2:-}"
         shift 2
         ;;
       --lima)
@@ -1609,6 +1659,12 @@ main() {
     /*) ;;
     *) NPM_REFLINK_BENCH_BIN="${PWD}/${NPM_REFLINK_BENCH_BIN}" ;;
   esac
+
+  if [ "$repo_filter" = "git-deps" ]; then
+    run_git_deps_suite "$work_dir" "$baseline_bin" "$scenario_filter" "${warm_runs:-8}" \
+      "$rtt_ms" "$bandwidth_mbit"
+    exit $?
+  fi
 
   if [ -z "$warm_runs" ]; then
     if [ "$quick" = "1" ]; then warm_runs=2; else warm_runs=5; fi

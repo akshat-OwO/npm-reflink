@@ -83,7 +83,9 @@ pub const NO_ROLLBACK_IDENTITY_REASON: &str = "no-rollback-identity";
 pub const GIT_CACHE_ENV: &str = "NPM_REFLINK_GIT_CACHE";
 
 /// Reason string returned when a Git dependency has no Git Memo record for its key, or the Store
-/// Entry it records is gone: npm clones and prepares it, and the Extract Hook records the result.
+/// Entry it records is gone, and the hook can't prepare it (no [`FastPathOptions::prefetch`], or
+/// it already did and the entry is still missing): npm clones and prepares it, and the Extract
+/// Hook records the result.
 pub const GIT_MISS_REASON: &str = "git-miss";
 
 /// Reason string returned when the lockfile has Git dependencies and `NPM_REFLINK_GIT_CACHE=0`.
@@ -363,11 +365,15 @@ pub enum FastPathStatus {
     /// Nothing was changed; the hook learns which source pacote would use and sends it back
     /// through a [`GitSession`], or runs the Fast-Path again with it.
     GitProbe,
-    /// Every check passed, but some registry packages are in neither the Package Store nor
-    /// `_cacache`, and the hook can fetch each one exactly as npm would
-    /// ([`FastPathOptions::prefetch`]). [`FastPathResult::prefetch`] lists them. Nothing was
-    /// changed; the hook fetches them with npm's pacote, has the worker ingest each one, and runs
-    /// the Fast-Path again.
+    /// Every check passed, but the Package Store lacks something the hook can get through npm
+    /// ([`FastPathOptions::prefetch`]): registry packages in neither the Package Store nor
+    /// `_cacache` that it can fetch exactly as npm would ([`FastPathResult::prefetch`]), Git
+    /// dependencies the Git Memo has no usable record for, which it prepares with npm's pacote
+    /// ([`FastPathResult::git_prepare`]), and hosted Git dependencies whose source it must learn
+    /// ([`FastPathResult::git_probe`]). Nothing was changed. The hook does all of it at once, has
+    /// the worker ingest each result, and then answers through a [`GitSession`] (with the source
+    /// pacote used for each hosted dependency it prepared or probed), or, without one, runs the
+    /// Fast-Path again.
     Prefetch,
 }
 
@@ -730,10 +736,14 @@ pub struct FastPathResult {
     /// With [`FastPathStatus::Git`], the Git dependencies the hook must build keys for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_nodes: Vec<GitNodeRequest>,
-    /// With [`FastPathStatus::GitProbe`], the hosted Git dependencies whose source the hook must
-    /// learn, each with the sources that have a record.
+    /// With [`FastPathStatus::GitProbe`] or [`FastPathStatus::Prefetch`], the hosted Git
+    /// dependencies whose source the hook must learn, each with the sources that have a record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_probe: Vec<GitProbeRequest>,
+    /// With [`FastPathStatus::Prefetch`], the Git dependencies the hook must prepare with npm's
+    /// pacote and record in the Git Memo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_prepare: Vec<GitPrepareRequest>,
     /// With [`FastPathStatus::Prefetch`], the registry packages the hook must fetch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<PrefetchRequest>,
@@ -763,6 +773,16 @@ pub struct GitNodeRequest {
 pub struct GitProbeRequest {
     pub location: String,
     pub sources: Vec<GitSource>,
+}
+
+/// A Git dependency with no usable Git Memo record: the store has no Git Memo secret yet, no
+/// record matches its key (for a hosted one, under the source the hook named), or the Store Entry
+/// its record names is gone. The hook prepares it with the `GitFetcher` Arborist would use
+/// (ADR 0005), and the worker records the result under the source pacote used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPrepareRequest {
+    pub location: String,
 }
 
 /// The Git Memo keys the hook built for a plan's Git dependencies, keyed by lockfile location.
@@ -802,15 +822,18 @@ pub enum GitSessionError {
 
 /// The hook's side of one Fast-Path run with Git dependencies (`fast-path --git-session`).
 ///
-/// Without a session, a run that needs the hook's Git Memo keys, or the source of a hosted Git
-/// dependency, ends with [`FastPathStatus::Git`] or [`FastPathStatus::GitProbe`], and the hook runs
-/// the Fast-Path again, which parses the lockfile and evaluates every check again. With a session,
+/// Without a session, a run that needs the hook's Git Memo keys, the source of a hosted Git
+/// dependency, or a prefetch, ends with [`FastPathStatus::Git`], [`FastPathStatus::GitProbe`], or
+/// [`FastPathStatus::Prefetch`], and the hook runs the Fast-Path again, which parses the lockfile
+/// and evaluates every check again. With a session,
 /// [`run_fast_path_with_git_session`] hands that answer to [`GitSession::exchange`] instead and
 /// continues the same run with the keys it gets back, so the lockfile is parsed once.
 pub trait GitSession {
-    /// Sends `answer` (a [`FastPathStatus::Git`] or [`FastPathStatus::GitProbe`] result) to the
-    /// hook, and returns the keys it answers with: every Git dependency's key, and for an answer
-    /// to [`FastPathStatus::GitProbe`], the source of each hosted one listed.
+    /// Sends `answer` (a [`FastPathStatus::Git`], [`FastPathStatus::GitProbe`], or
+    /// [`FastPathStatus::Prefetch`] result) to the hook, and returns the keys it answers with:
+    /// every Git dependency's key, and for an answer that lists probes or Git dependencies to
+    /// prepare, the source pacote would use (or used) for each hosted one listed. For a
+    /// `Prefetch` answer the hook first fetches and prepares everything listed.
     fn exchange(&mut self, answer: &FastPathResult) -> Result<GitKeys, GitSessionError>;
 }
 
@@ -849,6 +872,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
         }
@@ -883,6 +907,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
         }
@@ -911,6 +936,7 @@ impl FastPathResult {
             reason_count: 0,
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
+            git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
         }
@@ -1114,9 +1140,13 @@ pub struct FastPathOptions {
     /// [`FastPathResult::deferred_trash`] so the CLI can spawn a detached remover after locks
     /// drop, instead of deleting them synchronously.
     pub defer_delete: bool,
-    /// Answer [`FastPathStatus::Prefetch`] instead of falling back with `cache-miss` when every
-    /// missing Store Entry is a registry package the hook can fetch as npm would. The hook sets it
-    /// on its first run only, so the run after a prefetch falls back on any remaining miss.
+    /// Answer [`FastPathStatus::Prefetch`] instead of falling back when every missing Store Entry
+    /// is a registry package the hook can fetch as npm would or a Git dependency it can prepare
+    /// (see [`GitPrepareRequest`]). A plan with Git dependencies then asks for their keys before
+    /// the Package Store is complete, so the hook fetches and prepares everything at once. The
+    /// hook sets it on its first run and on a [`GitSession`], not on the run after a prefetch, so
+    /// that run falls back on any remaining miss; a session falls back on anything still missing
+    /// after the hook answered a prefetch for it.
     pub prefetch: bool,
 }
 
@@ -1195,10 +1225,11 @@ pub fn run_fast_path(
     run_fast_path_inner(opts, materializer, None)
 }
 
-/// [`run_fast_path`], asking `session` for the Git Memo keys, and the sources of hosted Git
-/// dependencies, where a run without one would answer [`FastPathStatus::Git`] or
-/// [`FastPathStatus::GitProbe`]. [`FastPathOptions::git`] holds the keys to start with, if any.
-/// Never returns either status: the session's answer continues the run, and a session that ends
+/// [`run_fast_path`], asking `session` for the Git Memo keys, the sources of hosted Git
+/// dependencies, and (with [`FastPathOptions::prefetch`]) what the Package Store lacks, where a
+/// run without one would answer [`FastPathStatus::Git`], [`FastPathStatus::GitProbe`], or
+/// [`FastPathStatus::Prefetch`]. [`FastPathOptions::git`] holds the keys to start with, if any.
+/// Never returns those statuses: the session's answer continues the run, and a session that ends
 /// without keys makes it fall back with [`GIT_SESSION_REASON`].
 ///
 /// The Store Entries checked before an exchange stay locked against `gc` until the run ends, so
@@ -1378,6 +1409,10 @@ fn run_fast_path_inner(
     let mut probed = false;
     // Store Entries already confirmed present, under `store_guard`, by an earlier round.
     let mut ensured: BTreeSet<Integrity> = BTreeSet::new();
+    // What the hook already fetched or prepared in answer to a prefetch in this run: anything of
+    // it still missing in a later round falls back instead of being asked for again.
+    let mut fetched: BTreeSet<Integrity> = BTreeSet::new();
+    let mut prepared: BTreeSet<String> = BTreeSet::new();
     // Held until the last Store Entry read (and the LRU touch) so `gc` cannot evict an entry
     // between its lookup and the reads that materialize it, or between two rounds of a
     // `GitSession`. A plan without Store Entries reads nothing, so it needs neither the lock nor a
@@ -1386,23 +1421,35 @@ fn run_fast_path_inner(
     let mut bridge: Option<CacacheBridge> = None;
     // Each round resolves the Git dependencies under the keys known so far (none at first),
     // checks the Store Entries, and either continues to Materialization or asks the hook (through
-    // `session`, or by answering `git` / `git_probe`) for what it still needs.
+    // `session`, or by answering `git`, `git_probe`, or `prefetch`) for what it still needs.
     let integrities = loop {
         let t_git = Instant::now();
-        let git = resolve_git_nodes(opts, git_keys.as_ref(), &mut plan, &store);
+        let git = resolve_git_nodes(opts, git_keys.as_ref(), &plan, &store, opts.prefetch);
         timings.git += t_git.elapsed();
         if let GitResolution::Fallback(reason) = &git {
             return Ok(emit_fallback(reason, &timings));
         }
 
-        // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge.
-        //    Before the hook builds Git keys or probes a host, every Store Entry the install needs
-        //    besides the Git ones (and, before a probe, every Git one the records name, hosted or
-        //    not) must be present, so a miss falls back before that work.
+        // 4. Ensure every planned integrity is in the Package Store via the Cacache Bridge. The
+        //    Git nodes are not packages yet, so `registry` holds every other Store Entry.
+        //    Without `prefetch`, every Store Entry the install needs besides the Git ones (and,
+        //    before a probe, every Git one the records name, hosted or not) must be present
+        //    before the hook builds Git keys or probes a host, so a miss falls back before that
+        //    work. With it, a miss waits for the keys, so the hook fetches registry packages,
+        //    probes hosts, and prepares Git dependencies all at once.
         let t_cacache = Instant::now();
-        let mut integrities = collect_unique_integrities(&plan)?;
-        if let GitResolution::NeedProbe { candidates, .. } = &git {
-            integrities.extend(candidates.iter().cloned());
+        let registry = collect_unique_integrities(&plan)?;
+        let mut integrities = registry.clone();
+        // The nodes whose record names each Store Entry: prepared again when it is gone.
+        let mut git_entries: BTreeMap<Integrity, Vec<usize>> = BTreeMap::new();
+        if let GitResolution::Keyed(keyed) = &git {
+            for &(i, integrity) in &keyed.found {
+                git_entries.entry(integrity).or_default().push(i);
+                integrities.push(integrity);
+            }
+            if !opts.prefetch && !keyed.probes.is_empty() {
+                integrities.extend(keyed.candidates.iter().copied());
+            }
             integrities.sort();
             integrities.dedup();
         }
@@ -1411,6 +1458,7 @@ fn run_fast_path_inner(
             .filter(|integrity| !ensured.contains(*integrity))
             .copied()
             .collect();
+        let mut missing: Vec<Integrity> = Vec::new();
         if !pending.is_empty() {
             if store_guard.is_none() {
                 store_guard = Some(store.read_guard()?);
@@ -1421,35 +1469,61 @@ fn run_fast_path_inner(
             };
             let aliases = collect_sha1_aliases(&plan, bridge.cacache_dir());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
-            timings.cacache += t_cacache.elapsed();
-            if !report.is_complete() {
-                let requests = (opts.prefetch && matches!(git, GitResolution::NoGit))
-                    .then(|| prefetch_requests(&plan, &report.missing))
-                    .flatten();
-                if let Some(requests) = requests {
-                    let elapsed = total_start.elapsed();
-                    if opts.debug {
-                        timings.emit_debug(FastPathStatus::Prefetch, None, elapsed);
-                    }
-                    let mut result = FastPathResult::fallback(String::new(), elapsed);
-                    result.status = FastPathStatus::Prefetch;
-                    result.reason = None;
-                    result.prefetch = requests;
-                    // The hook shows download progress only where npm would show output.
-                    result.silent = plan.loglevel == "silent";
-                    result.loglevel = plan.loglevel.clone();
-                    result.color = plan.color;
-                    return Ok(result);
-                }
+            missing = report.missing;
+            ensured.extend(
+                pending
+                    .into_iter()
+                    .filter(|integrity| !missing.contains(integrity)),
+            );
+        }
+        timings.cacache += t_cacache.elapsed();
+
+        // What the hook must fetch or prepare before the install can continue.
+        let mut requests: Vec<PrefetchRequest> = Vec::new();
+        let mut prepare: Vec<usize> = match &git {
+            GitResolution::Keyed(keyed) => keyed.prepare.clone(),
+            _ => Vec::new(),
+        };
+        if !missing.is_empty() {
+            if !opts.prefetch {
                 return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
             }
-            ensured.extend(pending);
-        } else {
-            timings.cacache += t_cacache.elapsed();
+            let mut registry_missing: Vec<Integrity> = Vec::new();
+            for integrity in &missing {
+                if let Some(nodes) = git_entries.get(integrity) {
+                    prepare.extend(nodes.iter().copied());
+                }
+                if registry.binary_search(integrity).is_ok() {
+                    registry_missing.push(*integrity);
+                }
+            }
+            if registry_missing
+                .iter()
+                .any(|integrity| fetched.contains(integrity))
+            {
+                return Ok(emit_fallback(CACHE_MISS_REASON, &timings));
+            }
+            match prefetch_requests(&plan, &registry_missing) {
+                Some(found) => requests = found,
+                None => return Ok(emit_fallback(CACHE_MISS_REASON, &timings)),
+            }
+        }
+        prepare.sort_unstable();
+        prepare.dedup();
+        if let Some(path) = prepare
+            .iter()
+            .map(|&i| &plan.nodes[i].path)
+            .find(|path| prepared.contains(*path))
+        {
+            let reason = format!("{GIT_MISS_REASON}: `{path}` is still missing after preparing it");
+            return Ok(emit_fallback(&reason, &timings));
         }
 
         let elapsed = total_start.elapsed();
         let answer = match git {
+            GitResolution::Fallback(reason) => return Ok(emit_fallback(&reason, &timings)),
+            // A registry miss waits for the keys here (only with `prefetch`; it fell back above
+            // without).
             GitResolution::NeedKeys(nodes) => {
                 let mut result = FastPathResult::fallback(String::new(), elapsed);
                 result.status = FastPathStatus::Git;
@@ -1457,21 +1531,41 @@ fn run_fast_path_inner(
                 result.git_nodes = nodes;
                 result
             }
-            GitResolution::NeedProbe { probes, .. } => {
-                if probed {
+            GitResolution::NoGit if requests.is_empty() => break integrities,
+            GitResolution::NoGit => {
+                prefetch_answer(&plan, elapsed, requests, Vec::new(), Vec::new())
+            }
+            GitResolution::Keyed(keyed)
+                if requests.is_empty() && prepare.is_empty() && keyed.probes.is_empty() =>
+            {
+                resolve_found_git_nodes(&mut plan, &keyed.found);
+                break collect_unique_integrities(&plan)?;
+            }
+            GitResolution::Keyed(keyed) => {
+                if probed && let Some(probe) = keyed.probes.first() {
                     // The keys sent after a probe left a probed dependency's source out.
-                    let location = probes.first().map_or("", |probe| probe.location.as_str());
-                    let reason = format!("{GIT_KEY_REASON}: `{location}` has no probed source");
+                    let reason = format!(
+                        "{GIT_KEY_REASON}: `{}` has no probed source",
+                        probe.location
+                    );
                     return Ok(emit_fallback(&reason, &timings));
                 }
-                let mut result = FastPathResult::fallback(String::new(), elapsed);
-                result.status = FastPathStatus::GitProbe;
-                result.reason = None;
-                result.git_probe = probes;
-                result
-            }
-            GitResolution::NoGit | GitResolution::Resolved | GitResolution::Fallback(_) => {
-                break integrities;
+                // A round with only probes stays a `git_probe` answer, as on a warm install.
+                if !requests.is_empty() || !prepare.is_empty() {
+                    let prepare = prepare
+                        .iter()
+                        .map(|&i| GitPrepareRequest {
+                            location: plan.nodes[i].path.clone(),
+                        })
+                        .collect();
+                    prefetch_answer(&plan, elapsed, requests, prepare, keyed.probes)
+                } else {
+                    let mut result = FastPathResult::fallback(String::new(), elapsed);
+                    result.status = FastPathStatus::GitProbe;
+                    result.reason = None;
+                    result.git_probe = keyed.probes;
+                    result
+                }
             }
         };
         if opts.debug {
@@ -1480,7 +1574,19 @@ fn run_fast_path_inner(
         let Some(session) = session.as_deref_mut() else {
             return Ok(answer);
         };
-        probed |= answer.status == FastPathStatus::GitProbe;
+        probed |= !answer.git_probe.is_empty();
+        fetched.extend(
+            answer
+                .prefetch
+                .iter()
+                .filter_map(|request| Integrity::parse(&request.integrity).ok()),
+        );
+        prepared.extend(
+            answer
+                .git_prepare
+                .iter()
+                .map(|request| request.location.clone()),
+        );
         match session.exchange(&answer) {
             Ok(keys) => git_keys = Some(keys),
             Err(err) => {
@@ -1500,7 +1606,7 @@ fn run_fast_path_inner(
     // LRU touch all reuse this map instead of re-statting each entry.
     let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
     // `integrities` is exactly the plan's unique integrities here: Git probe candidates are only
-    // added on the `NeedProbe` path, which returned above.
+    // added in a round that asks the hook for a probe, which never ends the loop.
     for integrity in integrities {
         let entry = store
             .lookup(&integrity)
@@ -1880,36 +1986,47 @@ enum GitResolution {
     NoGit,
     /// The hook must build their keys.
     NeedKeys(Vec<GitNodeRequest>),
-    /// The hook must learn which source pacote would use for these hosted ones. `candidates` are
-    /// the Store Entries their records name, plus the ones already found for the other Git nodes:
-    /// all must be present before the hook probes a host, so a missing entry falls back first.
-    NeedProbe {
-        probes: Vec<GitProbeRequest>,
-        candidates: Vec<Integrity>,
-    },
-    /// Every Git node is now a [`PlannedNodeKind::Package`] for the Store Entry its record names.
-    Resolved,
+    /// Under the hook's keys: the Store Entry each Git dependency's record names, where one
+    /// applies, and what the hook still has to do for the others.
+    Keyed(GitKeyed),
     /// npm must install them.
     Fallback(String),
 }
 
+/// [`GitResolution::Keyed`]: each Git node of the plan is in exactly one of these lists.
+#[derive(Default)]
+struct GitKeyed {
+    /// Nodes (by plan index) with the Store Entry their record names.
+    found: Vec<(usize, Integrity)>,
+    /// Hosted nodes with records for one or both sources, whose source the hook must learn.
+    probes: Vec<GitProbeRequest>,
+    /// The Store Entries the records of `probes` name.
+    candidates: Vec<Integrity>,
+    /// Nodes (by plan index) with no usable record, which the hook must prepare. Always empty
+    /// unless [`resolve_git_nodes`] may ask for preparation.
+    prepare: Vec<usize>,
+}
+
 /// Finds the Store Entry the Git Memo records for every Git dependency of `plan`, under the keys
 /// the hook built from npm's resolved config (`keys`: [`FastPathOptions::git`], or what a
-/// [`GitSession`] answered), and turns each Git node
-/// into a [`PlannedNodeKind::Package`] for it. The node keeps the lockfile's `resolved` and, like
-/// npm, no integrity ([`DerivedIntegrity`] with no lockfile value): npm writes the lockfile entry
-/// unchanged to the Hidden Lockfile and passes `null` to scripts as `npm_package_integrity`.
+/// [`GitSession`] answered). Pass the result's `found` to [`resolve_found_git_nodes`] once every
+/// Store Entry is present.
 ///
-/// Reads the Git Memo only. It never creates the store's secret or writes a record: a store
-/// without the secret has no record, so the install falls back before the hook loads npm's config.
-/// A non-hosted repository is only ever cloned, so its key's source is `clone`. For a hosted one
+/// Reads the Git Memo only. It never creates the store's secret or writes a record. A
+/// non-hosted repository is only ever cloned, so its key's source is `clone`. For a hosted one
 /// the hook names the source once it has probed the host the way pacote does; until then every
 /// recorded source is a candidate.
+///
+/// With `prepare_missing` ([`FastPathOptions::prefetch`]), a dependency without a usable record
+/// goes to [`GitKeyed::prepare`] instead of falling back, and a store without the Git Memo's
+/// secret, which has no record at all, still asks for keys: the hook prepares every dependency,
+/// and the worker creates the secret when it records the first one.
 fn resolve_git_nodes(
     opts: &FastPathOptions,
     keys: Option<&GitKeys>,
-    plan: &mut Plan,
+    plan: &Plan,
     store: &Store,
+    prepare_missing: bool,
 ) -> GitResolution {
     let git_nodes: Vec<usize> = plan
         .nodes
@@ -1926,7 +2043,8 @@ fn resolve_git_nodes(
     }
     let memo = GitMemo::new(store.root());
     let secret = match memo.secret() {
-        Ok(Some(secret)) => secret,
+        Ok(Some(secret)) => Some(secret),
+        Ok(None) if prepare_missing => None,
         Ok(None) => {
             return GitResolution::Fallback(format!("{GIT_MISS_REASON}: no Git Memo record"));
         }
@@ -1961,9 +2079,7 @@ fn resolve_git_nodes(
         );
     };
 
-    let mut found: Vec<(usize, Integrity)> = Vec::new();
-    let mut probes: Vec<GitProbeRequest> = Vec::new();
-    let mut candidates: Vec<Integrity> = Vec::new();
+    let mut keyed = GitKeyed::default();
     for &i in &git_nodes {
         let node = &plan.nodes[i];
         let PlannedNodeKind::Git { resolved, .. } = &node.kind else {
@@ -1991,7 +2107,9 @@ fn resolve_git_nodes(
             inputs.source = Some(source);
             match inputs.prepare() {
                 Ok(prepared) => {
-                    if let Some(integrity) = memo.get(&prepared.key(&secret)) {
+                    if let Some(secret) = &secret
+                        && let Some(integrity) = memo.get(&prepared.key(secret))
+                    {
                         recorded.push((source, integrity));
                     }
                 }
@@ -1999,27 +2117,39 @@ fn resolve_git_nodes(
             }
         }
         if recorded.is_empty() {
+            if prepare_missing {
+                keyed.prepare.push(i);
+                continue;
+            }
             return GitResolution::Fallback(format!(
                 "{GIT_MISS_REASON}: no Git Memo record for `{}`",
                 node.path
             ));
         }
         if input.hosted && input.source.is_none() {
-            probes.push(GitProbeRequest {
+            keyed.probes.push(GitProbeRequest {
                 location: node.path.clone(),
                 sources: recorded.iter().map(|(source, _)| *source).collect(),
             });
-            candidates.extend(recorded.into_iter().map(|(_, integrity)| integrity));
+            keyed
+                .candidates
+                .extend(recorded.into_iter().map(|(_, integrity)| integrity));
         } else if let Some((_, integrity)) = recorded.into_iter().next() {
-            found.push((i, integrity));
+            keyed.found.push((i, integrity));
         }
     }
-    if !probes.is_empty() {
-        candidates.extend(found.into_iter().map(|(_, integrity)| integrity));
-        return GitResolution::NeedProbe { probes, candidates };
-    }
-    for (i, integrity) in found {
-        let node = &mut plan.nodes[i];
+    GitResolution::Keyed(keyed)
+}
+
+/// Turns each Git node of `found` into a [`PlannedNodeKind::Package`] for the Store Entry its
+/// record names. The node keeps the lockfile's `resolved` and, like npm, no integrity
+/// ([`DerivedIntegrity`] with no lockfile value): npm writes the lockfile entry unchanged to the
+/// Hidden Lockfile and passes `null` to scripts as `npm_package_integrity`.
+fn resolve_found_git_nodes(plan: &mut Plan, found: &[(usize, Integrity)]) {
+    for &(i, integrity) in found {
+        let Some(node) = plan.nodes.get_mut(i) else {
+            continue;
+        };
         if let PlannedNodeKind::Git {
             resolved,
             integrity: lockfile,
@@ -2038,7 +2168,6 @@ fn resolve_git_nodes(
             };
         }
     }
-    GitResolution::Resolved
 }
 
 /// The error for a Git node that reached a step after [`resolve_git_nodes`] without resolving.
@@ -4158,6 +4287,28 @@ fn prefetch_requests(plan: &Plan, missing: &[Integrity]) -> Option<Vec<PrefetchR
         }
     }
     wanted.is_empty().then_some(requests)
+}
+
+/// A [`FastPathStatus::Prefetch`] answer: the registry packages to fetch, the Git dependencies to
+/// prepare, and the hosted ones to probe. The hook shows download progress only where npm would
+/// show output.
+fn prefetch_answer(
+    plan: &Plan,
+    elapsed: Duration,
+    requests: Vec<PrefetchRequest>,
+    prepare: Vec<GitPrepareRequest>,
+    probes: Vec<GitProbeRequest>,
+) -> FastPathResult {
+    let mut result = FastPathResult::fallback(String::new(), elapsed);
+    result.status = FastPathStatus::Prefetch;
+    result.reason = None;
+    result.prefetch = requests;
+    result.git_prepare = prepare;
+    result.git_probe = probes;
+    result.silent = plan.loglevel == "silent";
+    result.loglevel = plan.loglevel.clone();
+    result.color = plan.color;
+    result
 }
 
 fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, FastPathError> {

@@ -120,6 +120,21 @@ scripts/bench.sh --clean
 scripts/bench.sh --lima --clean
 ```
 
+### Git dependency suite (`--repo git-deps`)
+
+`scripts/bench.sh --repo git-deps` runs `scripts/bench-git-deps.mjs` instead of the hyperfine suite. It compares `npm ci`, `npm ci` with a baseline npm-reflink build (`--baseline-bin`, for example a release build of `main`), and `npm ci` with the build under test (`--npm-reflink-bin`) on a project with Git dependencies. It is not part of `--repo all`.
+
+- **Project:** the registry packages of `scripts/bench-fixtures/git-deps` (a pinned lockfile of about 1,300 packages) plus five Git dependencies from local repositories: two `github:` shorthands, whose host tarballs a stub serves from `git archive` after two round trips, and three `git+file:` repositories that pacote clones. One hosted dependency builds with esbuild in `prepare`, and one cloned dependency builds with TypeScript.
+- **Registry:** the suite records its own mirror (`scripts/bench-registry.mjs`) with each tool's cold install and with a debug run of each build per scenario, then replays it over the `--rtt-ms` and `--bandwidth-mbit` link. A request the mirror never recorded fails the suite.
+- **Scenarios:** `cold` (empty npm cache, empty Package Store, no Git Memo); `registry-bump` (installed once, then 20 registry packages removed from the Package Store and the npm cache before each run); `git-bump` (installed once, then each run moves the TypeScript dependency to a new commit). `--scenario` picks one.
+- **Rounds:** `--runs` rounds (default 8). Each round runs every scenario once per tool, in random tool order.
+- **Result:** `benchmarks/benchmark_<YYYY-MM-DD>_<HHMM>_git-deps.md` and `.json`, with each build's Fast-Path decisions from the debug runs. The suite exits 1 when, in some scenario, the build under test has a higher median than the baseline and the two ranges do not overlap.
+
+```bash
+scripts/bench.sh --repo git-deps --runs 12 \
+  --npm-reflink-bin target/release/npm-reflink --baseline-bin /tmp/main/release/npm-reflink
+```
+
 ## Recording a run
 
 Results live in [`benchmarks/`](../benchmarks/), one set of files per run, named after the date and local time the run finished:
