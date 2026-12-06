@@ -872,7 +872,29 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-/// Writes `bytes` to `target` via a sibling temporary file and atomic `rename(2)`.
+/// Creates `dir` with owner-only (`0o700`) permissions on Unix, refusing symlinks.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(dir)?.is_dir() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes `bytes` to `target` via an owner-only (`0o600` on Unix) sibling temporary file and
+/// atomic `rename(2)`.
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> {
     let (Some(shard), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(PackumentIndexError::Io {
@@ -880,7 +902,23 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> 
             source: io::Error::other("packument index path has no parent"),
         });
     };
-    fs::create_dir_all(shard).map_err(|source| PackumentIndexError::Io {
+    let Some(packument_dir) = shard.parent() else {
+        return Err(PackumentIndexError::Io {
+            path: shard.to_path_buf(),
+            source: io::Error::other("packument shard path has no parent"),
+        });
+    };
+    if let Some(v2_dir) = packument_dir.parent() {
+        fs::create_dir_all(v2_dir).map_err(|source| PackumentIndexError::Io {
+            path: v2_dir.to_path_buf(),
+            source,
+        })?;
+    }
+    create_private_dir(packument_dir).map_err(|source| PackumentIndexError::Io {
+        path: packument_dir.to_path_buf(),
+        source,
+    })?;
+    create_private_dir(shard).map_err(|source| PackumentIndexError::Io {
         path: shard.to_path_buf(),
         source,
     })?;
@@ -891,7 +929,14 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> 
         name.to_string_lossy()
     ));
     let write = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         // No fsync: a truncated file fails JSON parsing and falls back to npm's full read.
         fs::rename(&tmp, target)
@@ -1144,6 +1189,90 @@ mod tests {
                 .build_from_cacache(&cacache_dir, &integrity, true)
                 .unwrap(),
             BuildOutcome::NotCached
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packument_index_writes_owner_only_dirs_and_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("store");
+        let v2_dir = store_root.join(STORE_VERSION_DIR);
+        fs::create_dir_all(&v2_dir).unwrap();
+        // Traversable store root and v2 directory (as with a shared/default umask 022).
+        fs::set_permissions(&store_root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&v2_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Owner-only npm cache holding private registry metadata.
+        let cacache_dir = tmp.path().join("_cacache");
+        let body = br#"{"name":"@private/secret","dist-tags":{"latest":"1.0.0"},"time":{"1.0.0":"2026-01-01T00:00:00.000Z"},"versions":{"1.0.0":{"name":"@private/secret","version":"1.0.0"}}}"#;
+        let integrity = write_cacache_blob(&cacache_dir, body);
+        fs::set_permissions(&cacache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            content_path(&cacache_dir, &integrity),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let store = PackumentIndexStore::new(&store_root);
+        assert_eq!(
+            store
+                .build_from_cacache(&cacache_dir, &integrity, false)
+                .unwrap(),
+            BuildOutcome::Built
+        );
+
+        let index_path = store.index_path(&integrity);
+        let shard_dir = index_path.parent().unwrap();
+        let packument_dir = shard_dir.parent().unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(packument_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "v2/packument must be owner-only (0700)"
+        );
+        assert_eq!(
+            fs::symlink_metadata(shard_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "packument shard dir must be owner-only (0700)"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&index_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "published packument index file must be owner-only (0600)"
+        );
+
+        // Even if the shard directory already had broader permissions, a rebuilt record stays 0600.
+        fs::set_permissions(packument_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(shard_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            store
+                .build_from_cacache(&cacache_dir, &integrity, true)
+                .unwrap(),
+            BuildOutcome::Built
+        );
+        assert_eq!(
+            fs::symlink_metadata(&index_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "rebuilt packument index file must still be owner-only (0600)"
         );
     }
 }

@@ -663,10 +663,10 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         h_err2.contains("old-dep@1.0.0: use new-dep instead"),
         "expected deprecation warning in stderr:\n{h_err2}"
     );
-    assert_eq!(
-        snapshot_tree(&h_nolock.join("node_modules")),
-        snapshot_tree(&v_nolock.join("node_modules")),
-        "node_modules tree and contents must match plain npm"
+    assert_trees_match_npm(
+        &snapshot_tree(&v_nolock.join("node_modules")),
+        &snapshot_tree(&h_nolock.join("node_modules")),
+        false,
     );
 
     // Non-debug warm unlocked run: exact stderr parity with vanilla npm!
@@ -710,9 +710,10 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         fs::read_to_string(h_nolock.join("package-lock.json")).unwrap(),
         fs::read_to_string(v_nolock.join("package-lock.json")).unwrap(),
     );
-    assert_eq!(
-        snapshot_tree(&h_nolock.join("node_modules")),
-        snapshot_tree(&v_nolock.join("node_modules")),
+    assert_trees_match_npm(
+        &snapshot_tree(&v_nolock.join("node_modules")),
+        &snapshot_tree(&h_nolock.join("node_modules")),
+        false,
     );
     wait_for_packument_indexes(&store, 4); // + extra
 
@@ -780,9 +781,10 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         fs::read_to_string(h_upd.join("package-lock.json")).unwrap(),
         fs::read_to_string(v_upd.join("package-lock.json")).unwrap(),
     );
-    assert_eq!(
-        snapshot_tree(&h_upd.join("node_modules")),
-        snapshot_tree(&v_upd.join("node_modules")),
+    assert_trees_match_npm(
+        &snapshot_tree(&v_upd.join("node_modules")),
+        &snapshot_tree(&h_upd.join("node_modules")),
+        false,
     );
 }
 
@@ -1047,6 +1049,49 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
         thread::sleep(Duration::from_millis(20));
     };
 
+    // Case 2b: Valid JSON index with malformed version tuple (`versions: [null]`) — must fail
+    // validation, fall back to npm's full read without throwing TypeError, and rebuild.
+    let mut bad_tuple = valid_json.clone();
+    bad_tuple["versions"] = json!([null]);
+    fs::write(&idx_path, serde_json::to_vec(&bad_tuple).unwrap()).unwrap();
+    let h_bad_tuple = f.project("h-bad-tuple", json!({ "beta": "^1.0.0" }));
+    let out_bad_tuple = f
+        .hooked_cmd(
+            &h_bad_tuple,
+            &hook_cache,
+            &store,
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .output()
+        .unwrap();
+    assert_ok(&out_bad_tuple, "malformed versions tuple");
+    let err_bad_tuple = String::from_utf8_lossy(&out_bad_tuple.stderr);
+    assert_eq!(
+        parse_packument_stats(&err_bad_tuple),
+        Some((0, 0, 1)),
+        "{err_bad_tuple}"
+    );
+    assert_eq!(
+        fs::read_to_string(h_bad_tuple.join("package-lock.json")).unwrap(),
+        expected_lock
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(raw) = fs::read(&idx_path)
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+            && v["versions"]
+                .as_array()
+                .is_some_and(|a| a.first().is_some_and(Value::is_array))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for rebuild after malformed tuple"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
     // Case 3: Corrupted BLAKE3 hash for the picked version inside the index file.
     let mut bad_blake = valid_json.clone();
     let versions = bad_blake["versions"].as_array_mut().unwrap();
@@ -1135,20 +1180,162 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
 
     // Because fallback ran make-fetch-happen's invalidation, the next install refetches cleanly.
     let h_recover = f.project("h-recover", json!({ "beta": "^1.0.0" }));
-    let out_recover = f
-        .hooked_cmd(
-            &h_recover,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let mut recover_cmd = f.hooked_cmd(
+        &h_recover,
+        &hook_cache,
+        &store,
+        &["install", "--no-audit", "--no-fund"],
+    );
+    recover_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
+    let out_recover = recover_cmd.output().unwrap();
     assert_ok(&out_recover, "recover after deleted _cacache body");
     assert_eq!(
         fs::read_to_string(h_recover.join("package-lock.json")).unwrap(),
         expected_lock
     );
+    wait_for_packument_indexes(&store, 1);
+
+    // Case 5: Same-length corruption in the selected version slice of the `_cacache` body.
+    // `stat.size` still matches `index.bodySize`, so the hook serves the indexed packument,
+    // catches the slice mismatch via BLAKE3, fails SHA-512 verification with `EINTEGRITY`,
+    // removes the stale index + corrupt blob + npm HTTP cache entry, and the next install
+    // recovers cleanly on the first try (even without Resolution Prefetch retrying).
+    let raw_body = fs::read(&hook_body).unwrap();
+    let idx_rebuilt: Value = serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+    let last_entry = idx_rebuilt["versions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let slice_start = usize::try_from(last_entry[1].as_u64().unwrap()).unwrap();
+    let mut corrupted_body = raw_body.clone();
+    // Flip a byte inside the picked version slice while keeping the exact file length.
+    corrupted_body[slice_start + 1] ^= 0x01;
+    assert_eq!(corrupted_body.len(), raw_body.len());
+    fs::write(&hook_body, &corrupted_body).unwrap();
+
+    // Warm vanilla cache back first so we can compare the same corruption against plain npm.
+    let v_rewarm = f.project("v-rewarm", json!({ "beta": "^1.0.0" }));
+    assert_ok(
+        &f.vanilla_cmd(
+            &v_rewarm,
+            &vanilla_cache,
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .output()
+        .unwrap(),
+        "vanilla rewarm",
+    );
+    fs::write(&vanilla_body, &corrupted_body).unwrap();
+
+    let v_corrupt = f.project("v-corrupt", json!({ "beta": "^1.0.0" }));
+    let h_corrupt = f.project("h-corrupt", json!({ "beta": "^1.0.0" }));
+    let v_corrupt_out = f
+        .vanilla_cmd(
+            &v_corrupt,
+            &vanilla_cache,
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .output()
+        .unwrap();
+    let mut h_corrupt_cmd = f.hooked_cmd(
+        &h_corrupt,
+        &hook_cache,
+        &store,
+        &["install", "--no-audit", "--no-fund"],
+    );
+    h_corrupt_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
+    let h_corrupt_out = h_corrupt_cmd.output().unwrap();
+    assert_eq!(
+        h_corrupt_out.status.code(),
+        v_corrupt_out.status.code(),
+        "same-length body corruption exit code must match plain npm\nvanilla:\n{}\nhook:\n{}",
+        String::from_utf8_lossy(&v_corrupt_out.stderr),
+        String::from_utf8_lossy(&h_corrupt_out.stderr),
+    );
+    let err_corrupt = String::from_utf8_lossy(&h_corrupt_out.stderr);
+    assert!(
+        err_corrupt.contains("EINTEGRITY"),
+        "expected EINTEGRITY on same-length body corruption:\n{err_corrupt}"
+    );
+    assert!(!idx_path.exists(), "corrupt body must unlink stale index");
+    assert!(!hook_body.exists(), "corrupt body must unlink corrupt blob");
+
+    // Because HTTP cache invalidation ran on the first failure, the very next install succeeds
+    // cleanly without failing on a stale `index-v5` entry.
+    let h_corrupt_recover = f.project("h-corrupt-recover", json!({ "beta": "^1.0.0" }));
+    let mut corrupt_recover_cmd = f.hooked_cmd(
+        &h_corrupt_recover,
+        &hook_cache,
+        &store,
+        &["install", "--no-audit", "--no-fund"],
+    );
+    corrupt_recover_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
+    let out_corrupt_recover = corrupt_recover_cmd.output().unwrap();
+    assert_ok(
+        &out_corrupt_recover,
+        "first-try recovery after same-length body corruption",
+    );
+    assert_eq!(
+        fs::read_to_string(h_corrupt_recover.join("package-lock.json")).unwrap(),
+        expected_lock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn package_lock_only_preserves_cache_confidentiality_under_umask_022() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new();
+    let cache = f.cache("private-cache");
+    let store = f.store("traversable-store");
+
+    // Owner-only npm cache, traversable Package Store under umask 022.
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let project = f.project("lock-only", json!({ "beta": "^1.0.0" }));
+    let cmd = f.hooked_cmd(
+        &project,
+        &cache,
+        &store,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let out = under_umask(&cmd, "022").output().unwrap();
+    assert_ok(&out, "package-lock-only under umask 022");
+
+    let index_files = wait_for_packument_indexes(&store, 1);
+    let index_store = PackumentIndexStore::new(&store);
+    let packument_dir = index_store.dir();
+    assert_eq!(
+        fs::symlink_metadata(packument_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "v2/packument must be owner-only (0700)"
+    );
+    for file in index_files {
+        let shard = file.parent().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(shard).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "packument shard directory `{}` must be owner-only (0700)",
+            shard.display()
+        );
+        assert_eq!(
+            fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "packument index file `{}` must be owner-only (0600)",
+            file.display()
+        );
+    }
 }
 
 #[test]

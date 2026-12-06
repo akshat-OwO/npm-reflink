@@ -4387,6 +4387,92 @@ function sha512HexOf(sri) {
   }
 }
 
+function isValidSliceRef(ref, bodySize) {
+  return (
+    Array.isArray(ref) &&
+    ref.length === 3 &&
+    Number.isInteger(ref[0]) &&
+    Number.isInteger(ref[1]) &&
+    ref[0] >= 0 &&
+    ref[1] > 0 &&
+    ref[0] + ref[1] <= bodySize &&
+    typeof ref[2] === 'string'
+  );
+}
+
+function isValidVersionTuple(entry, bodySize, enginesLen) {
+  if (!Array.isArray(entry) || entry.length < 4 || entry.length > 7) {
+    return false;
+  }
+  if (typeof entry[0] !== 'string') {
+    return false;
+  }
+  if (
+    !Number.isInteger(entry[1]) ||
+    !Number.isInteger(entry[2]) ||
+    entry[1] < 0 ||
+    entry[2] <= 0 ||
+    entry[1] + entry[2] > bodySize ||
+    typeof entry[3] !== 'string'
+  ) {
+    return false;
+  }
+  if (entry.length >= 5 && entry[4] !== 0 && entry[4] !== 1) {
+    return false;
+  }
+  if (
+    entry.length >= 6 &&
+    (!Number.isInteger(entry[5]) || entry[5] < -1 || entry[5] >= enginesLen)
+  ) {
+    return false;
+  }
+  if (entry.length >= 7 && (!Array.isArray(entry[6]) || entry[6].length > 1)) {
+    return false;
+  }
+  return true;
+}
+
+function isValidOtherMap(other, bodySize) {
+  if (other === undefined) {
+    return true;
+  }
+  if (!other || typeof other !== 'object' || Array.isArray(other)) {
+    return false;
+  }
+  for (const key of Object.keys(other)) {
+    if (!isValidSliceRef(other[key], bodySize)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidSubVersions(sub, bodySize, enginesLen) {
+  if (sub === undefined) {
+    return true;
+  }
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) {
+    return false;
+  }
+  if (!Array.isArray(sub.keys) || !sub.keys.every((k) => typeof k === 'string')) {
+    return false;
+  }
+  if (sub.versions !== undefined) {
+    if (!Array.isArray(sub.versions)) {
+      return false;
+    }
+    for (const entry of sub.versions) {
+      if (!isValidVersionTuple(entry, bodySize, enginesLen)) {
+        return false;
+      }
+    }
+  }
+  if (!isValidOtherMap(sub.other, bodySize)) {
+    return false;
+  }
+  return true;
+}
+
 function validatePackumentIndex(data, sha512, bodySize) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return false;
@@ -4397,16 +4483,33 @@ function validatePackumentIndex(data, sha512, bodySize) {
   if (data.integrity !== sha512) {
     return false;
   }
-  if (typeof data.bodySize !== 'number' || data.bodySize !== bodySize) {
+  if (!Number.isInteger(data.bodySize) || data.bodySize !== bodySize) {
     return false;
   }
-  if (!Array.isArray(data.keys)) {
-    return false;
-  }
-  if (data.versions !== undefined && !Array.isArray(data.versions)) {
+  if (!Array.isArray(data.keys) || !data.keys.every((k) => typeof k === 'string')) {
     return false;
   }
   if (data.engines !== undefined && !Array.isArray(data.engines)) {
+    return false;
+  }
+  const enginesLen = Array.isArray(data.engines) ? data.engines.length : 0;
+  if (data.versions !== undefined) {
+    if (!Array.isArray(data.versions)) {
+      return false;
+    }
+    for (const entry of data.versions) {
+      if (!isValidVersionTuple(entry, bodySize, enginesLen)) {
+        return false;
+      }
+    }
+  }
+  if (!isValidOtherMap(data.other, bodySize)) {
+    return false;
+  }
+  if (!isValidSubVersions(data.stagedVersions, bodySize, enginesLen)) {
+    return false;
+  }
+  if (!isValidSubVersions(data.policyRestrictions, bodySize, enginesLen)) {
     return false;
   }
   return true;
@@ -4524,12 +4627,12 @@ function createIndexedPackument({
     try {
       raw = fs.readFileSync(bodyPath);
     } catch (err) {
-      onCorruptBody();
+      onCorruptBody(err && err.code);
       throw err;
     }
     const actualSha512 = `sha512-${crypto.createHash('sha512').update(raw).digest('base64')}`;
     if (actualSha512 !== sha512) {
-      onCorruptBody();
+      onCorruptBody('EINTEGRITY');
       try {
         fs.unlinkSync(bodyPath);
       } catch {
@@ -5064,11 +5167,18 @@ function installPackumentIndexHook(fs, path, npmDir) {
         }
         if (status === 'hit' || status === 'stale' || status === 'revalidated') {
           const rawHash = res.headers.get('x-local-cache-hash');
+          const rawKey = res.headers.get('x-local-cache-key');
           let cacheHash = null;
+          let cacheKey = null;
           try {
             cacheHash = rawHash ? decodeURIComponent(rawHash) : null;
           } catch {
             cacheHash = null;
+          }
+          try {
+            cacheKey = rawKey ? decodeURIComponent(rawKey) : null;
+          } catch {
+            cacheKey = null;
           }
           const sha512 = pickSha512(cacheHash);
           const hex = sha512HexOf(sha512);
@@ -5128,12 +5238,27 @@ function installPackumentIndexHook(fs, path, npmDir) {
                 state.stats.fallback += 1;
                 enqueueIndex(sha512, cachePath, true);
               },
-              onCorruptBody: () => {
+              onCorruptBody: (errCode) => {
                 state.stats.fallback += 1;
                 try {
                   fs.unlinkSync(indexPath);
                 } catch {
                   // Best-effort cleanup of stale index.
+                }
+                if ((errCode === 'ENOENT' || errCode === 'EINTEGRITY') && cacheKey) {
+                  try {
+                    const keyHash = crypto.createHash('sha256').update(cacheKey).digest('hex');
+                    const bucketPath = path.join(
+                      cachePath,
+                      'index-v5',
+                      keyHash.slice(0, 2),
+                      keyHash.slice(2, 4),
+                      keyHash.slice(4),
+                    );
+                    fs.rmSync(bucketPath, { recursive: true, force: true });
+                  } catch {
+                    // Best-effort HTTP cache invalidation, matching make-fetch-happen.
+                  }
                 }
               },
             });
