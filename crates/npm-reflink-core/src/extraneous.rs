@@ -13,11 +13,14 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    path::Path,
 };
+
+use serde_json::{Map, Value};
 
 use crate::{
     eligibility::{normalize_relpath, parent_resolve_dir, resolve_link_target},
-    lockfile::LockfilePackage,
+    lockfile::{LockfilePackage, Manifest, ProjectManifests},
 };
 
 /// Which edges keep a package from staying `extraneous` in the active npm's `calcDepFlags`.
@@ -272,6 +275,166 @@ fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
 // ----------------------------------------------------------------------------
 // The lockfile `npm install` saves
 // ----------------------------------------------------------------------------
+
+/// `pkgMetaKeys` (`shrinkwrap.js`): the `package.json` fields npm copies into a lockfile entry.
+const PKG_META_KEYS: [&str; 18] = [
+    "version",
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "_integrity",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "workspaces",
+];
+
+/// JavaScript truthiness of a JSON value.
+fn js_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// The lockfile entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, from its
+/// `package.json` as `@npmcli/package-json` normalizes it (`funding`, `bin`, and the `install`
+/// script a `binding.gyp` implies). `None` for a normalization this doesn't model
+/// (`bundledDependencies`, a boolean `bundleDependencies`).
+fn top_entry_meta(
+    pkg: &Value,
+    manifest: &Manifest<'_>,
+    dir: &Path,
+    folder: Option<&str>,
+) -> Option<Value> {
+    if pkg.get("bundledDependencies").is_some()
+        || pkg.get("bundleDependencies").is_some_and(Value::is_boolean)
+    {
+        return None;
+    }
+    let mut meta = Map::new();
+    for key in PKG_META_KEYS {
+        let Some(val) = pkg.get(key).filter(|v| js_truthy(v)) else {
+            continue;
+        };
+        let out = match (key, val) {
+            ("license", Value::Object(obj)) if obj.get("type").is_some_and(js_truthy) => {
+                obj.get("type").cloned().unwrap_or(Value::Null)
+            }
+            ("funding", Value::String(url)) => Value::Object(Map::from_iter([(
+                "url".to_owned(),
+                Value::String(url.clone()),
+            )])),
+            ("bin", _) => {
+                let bins = manifest.normalized_bins(None);
+                if bins.is_empty() {
+                    continue;
+                }
+                Value::Object(
+                    bins.into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect(),
+                )
+            }
+            (_, Value::Object(obj)) if obj.is_empty() => continue,
+            (_, Value::Array(arr)) if arr.is_empty() => continue,
+            _ => val.clone(),
+        };
+        meta.insert(key.trim_start_matches('_').to_owned(), out);
+    }
+    let name = pkg.get("name").and_then(Value::as_str);
+    if let Some(name) = name
+        && folder != Some(name)
+    {
+        meta.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(dev) = pkg.get("devDependencies").filter(|v| js_truthy(v)) {
+        meta.insert("devDependencies".to_owned(), dev.clone());
+    }
+    let scripts = pkg.get("scripts");
+    let script = |event: &str| scripts.and_then(|s| s.get(event)).is_some_and(js_truthy);
+    let gyp = !script("install")
+        && !script("preinstall")
+        && pkg.get("gypfile") != Some(&Value::Bool(false))
+        && dir.join("binding.gyp").is_file();
+    if pkg.get("hasInstallScript").is_some_and(js_truthy)
+        || script("install")
+        || script("preinstall")
+        || script("postinstall")
+        || gyp
+    {
+        meta.insert("hasInstallScript".to_owned(), Value::Bool(true));
+    }
+    Some(Value::Object(meta))
+}
+
+/// Where `npm install` would rewrite more of the lockfile `lock` than the pruned entries: the
+/// root and workspace entries and the top-level `name` and `version`, which npm writes from each
+/// `package.json` on disk. Returns the location and why, or `None` when npm keeps them as they
+/// are.
+pub(crate) fn top_entry_rewrite(
+    lock: &Value,
+    cwd: &Path,
+    workspace_paths: &BTreeSet<String>,
+    manifests: &ProjectManifests<'_>,
+) -> Option<(String, String)> {
+    let read = |dir: &Path| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).ok()?).ok()
+    };
+    let packages = lock.get("packages");
+    let differs = |loc: &str, dir: &Path, manifest: &Manifest<'_>, folder: Option<&str>| {
+        let Some(pkg) = read(dir) else {
+            return Some((
+                loc.to_owned(),
+                "its `package.json` can't be read".to_owned(),
+            ));
+        };
+        let expected = top_entry_meta(&pkg, manifest, dir, folder);
+        let actual = packages.and_then(|p| p.get(loc));
+        if expected.is_none() || expected.as_ref() != actual {
+            return Some((
+                loc.to_owned(),
+                "npm rewrites this entry from `package.json` when it saves the lockfile".to_owned(),
+            ));
+        }
+        if loc.is_empty() {
+            for key in ["name", "version"] {
+                if pkg.get(key).filter(|v| js_truthy(v)) != lock.get(key) {
+                    return Some((
+                        String::new(),
+                        format!("npm rewrites the lockfile's `{key}` from `package.json`"),
+                    ));
+                }
+            }
+        }
+        None
+    };
+    if let Some(found) = differs("", cwd, &manifests.root, None) {
+        return Some(found);
+    }
+    for ws in workspace_paths {
+        let Some(manifest) = manifests.workspaces.get(ws) else {
+            return Some((ws.clone(), "its `package.json` can't be read".to_owned()));
+        };
+        let folder = ws.rsplit('/').next();
+        if let Some(found) = differs(ws, &cwd.join(ws), manifest, folder) {
+            return Some(found);
+        }
+    }
+    None
+}
 
 /// One member of a JSON object, by byte offsets into the source text.
 struct Member {

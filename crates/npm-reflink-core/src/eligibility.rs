@@ -318,6 +318,8 @@ struct ConfigLayer {
     /// `save`: `npm install` writes `package-lock.json` only when it holds (`reify.js`
     /// `#saveIdealTree`).
     save: Option<ConfigValue<bool>>,
+    /// `lockfile-version`: `Some(None)` for `null`, `Some(Some(raw))` for any other value.
+    lockfile_version: Option<Option<String>>,
     package_lock_only: Option<ConfigValue<bool>>,
     dry_run: Option<ConfigValue<bool>>,
     force: Option<ConfigValue<bool>>,
@@ -2632,14 +2634,26 @@ fn evaluate_dir_in<S: ReasonSink>(
         sink,
         &mut lookup,
     ) {
-        Ok(mut plan) => {
-            if let Some(save) = plan.lockfile_save.as_mut()
-                && let Some(file) = lock_path.file_name()
-            {
-                save.file = file.to_string_lossy().into_owned();
+        Ok(mut plan) => match plan.lockfile_save.as_mut() {
+            Some(save) => {
+                if let Some(file) = lock_path.file_name() {
+                    save.file = file.to_string_lossy().into_owned();
+                }
+                // npm writes the file in place once the tree is built; one it can't write fails
+                // the install, which npm reports itself.
+                match fs::OpenOptions::new().write(true).open(&lock_path) {
+                    Ok(_) => Eligibility::Eligible(plan),
+                    Err(err) => Eligibility::Ineligible(IneligibleReason::ExtraneousPackage {
+                        path: lock_path.display().to_string(),
+                        detail: format!(
+                            "`npm install` saves this lockfile without the extraneous entries, \
+                             and it can't be written: {err}"
+                        ),
+                    }),
+                }
             }
-            Eligibility::Eligible(plan)
-        }
+            None => Eligibility::Eligible(plan),
+        },
         Err(reason) => Eligibility::Ineligible(reason),
     };
     // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
@@ -3103,8 +3117,19 @@ fn evaluate_inner<S: ReasonSink>(
             }
             Ok((pruned, orphans)) => {
                 if cmd == InstallCommand::Install && !pruned.is_empty() {
-                    lockfile_save =
-                        saved_lockfile(sink, lockfile_raw, &pruned, packages, effective.save)?;
+                    lockfile_save = saved_lockfile(
+                        sink,
+                        SaveInputs {
+                            raw: lockfile_raw,
+                            lockfile_version,
+                            cwd,
+                            workspace_paths: &workspace_paths,
+                            manifests,
+                        },
+                        &pruned,
+                        packages,
+                        &effective,
+                    )?;
                 }
                 orphaned_extraneous = orphans.iter().map(|o| (*o).to_owned()).collect();
                 left_out = pruned.union(&orphans).copied().collect();
@@ -4525,6 +4550,8 @@ struct EffectiveConfig {
     npm_major: Option<u32>,
     /// Effective `save`, or `None` when its value isn't a boolean.
     save: Option<bool>,
+    /// Effective `lockfile-version` as written, or `None` when unset or `null`.
+    lockfile_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -4763,6 +4790,13 @@ fn flatten_config_in<S: ReasonSink>(
             ConfigValue::Invalid { .. } => None,
         });
 
+    // `lockfile-version` (`definitions.js`), read only when `npm install` saves the lockfile.
+    let lockfile_version = layers
+        .iter()
+        .rev()
+        .find_map(|(_, layer)| layer.lockfile_version.clone())
+        .flatten();
+
     let ignore_scripts = resolve_bool_in(
         sink,
         &layers,
@@ -4957,6 +4991,7 @@ fn flatten_config_in<S: ReasonSink>(
         release_age_filter,
         npm_major: config.npm_major,
         save,
+        lockfile_version,
     })
 }
 
@@ -5530,6 +5565,13 @@ fn apply_config_entry(
         }
         "save" => {
             layer.save = Some(parse_bool_value(&value, env));
+        }
+        "lockfile-version" => {
+            layer.lockfile_version = Some(if is_null_value(&value, env) {
+                None
+            } else {
+                Some(ini_value_display(&value))
+            });
         }
         "package-lock-only" => {
             layer.package_lock_only = Some(parse_bool_value(&value, env));
@@ -6805,17 +6847,75 @@ fn check_kept_extraneous<S: ReasonSink>(
     Ok(())
 }
 
+/// What [`saved_lockfile`] checks the lockfile npm saves against.
+struct SaveInputs<'s> {
+    raw: Option<&'s str>,
+    lockfile_version: u32,
+    cwd: Option<&'s Path>,
+    workspace_paths: &'s BTreeSet<String>,
+    manifests: &'s ProjectManifests<'s>,
+}
+
 /// The `package-lock.json` `npm install` saves after pruning `pruned`, or `None` with
-/// `save=false`.
+/// `save=false`. Reports a reason when npm would also rewrite something else: convert the
+/// lockfile to another `lockfile-version`, or refresh the root or a workspace entry from its
+/// `package.json` (see [`crate::extraneous::top_entry_rewrite`]).
 fn saved_lockfile<S: ReasonSink>(
     sink: &mut S,
-    lockfile_raw: Option<&str>,
+    inputs: SaveInputs<'_>,
     pruned: &BTreeSet<&str>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
-    save: Option<bool>,
+    effective: &EffectiveConfig,
 ) -> Result<Option<Box<LockfileSave>>, IneligibleReason> {
     let first = pruned.first().copied().unwrap_or_default().to_owned();
-    let detail = match (save, lockfile_raw) {
+    let converts = effective
+        .lockfile_version
+        .as_deref()
+        .is_some_and(|v| v != inputs.lockfile_version.to_string());
+    let rewrite = || -> Option<(String, String)> {
+        let lock: serde_json::Value = serde_json::from_str(inputs.raw?).ok()?;
+        crate::extraneous::top_entry_rewrite(
+            &lock,
+            inputs.cwd?,
+            inputs.workspace_paths,
+            inputs.manifests,
+        )
+    };
+    if effective.save != Some(false) {
+        if converts {
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: format!(
+                    "`npm install` saves `package-lock.json` without it and converts the lockfile \
+                     to `lockfile-version={}`",
+                    effective.lockfile_version.as_deref().unwrap_or_default()
+                ),
+            })?;
+            return Ok(None);
+        }
+        if inputs.cwd.is_none() {
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: "`npm install` saves `package-lock.json` without it".to_owned(),
+            })?;
+            return Ok(None);
+        }
+        if let Some((loc, why)) = rewrite() {
+            let shown = if loc.is_empty() {
+                "the root"
+            } else {
+                loc.as_str()
+            };
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: format!(
+                    "`npm install` saves `package-lock.json` without it, and at {shown}: {why}"
+                ),
+            })?;
+            return Ok(None);
+        }
+    }
+    let detail = match (effective.save, inputs.raw) {
         (Some(false), _) => return Ok(None),
         (None, _) => "`npm install` may save `package-lock.json` without it, and `save` is not a \
                       boolean"

@@ -8744,7 +8744,35 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     let saved = fs::read_to_string(h_v2.path().join("package-lock.json")).unwrap();
     assert_eq!(saved.matches(r#""extraneous": true"#).count(), 1, "{saved}");
 
-    // 6. `install-strategy=linked`: npm prunes them where it supports the modern layout, which
+    // 6. Where npm also rewrites the rest of the lockfile, the hook falls back and npm saves it:
+    //    `lockfile-version=2` converts the v3 lockfile, and a `license` added to the root
+    //    `package.json` refreshes the root entry.
+    for (npmrc_extra, root) in [
+        ("lockfile-version=2\n", root_pkg.to_owned()),
+        (
+            "",
+            root_pkg.replacen(
+                r#""version":"1.0.0","#,
+                r#""version":"1.0.0","license":"MIT","#,
+                1,
+            ),
+        ),
+    ] {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for dir in [v_dir.path(), h_dir.path()] {
+            project(dir);
+            fs::write(dir.join("package.json"), &root).unwrap();
+            fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
+        }
+        compare(&["install"], Some((v_dir.path(), h_dir.path())), "fallback");
+        assert_ne!(
+            fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
+            lock_text,
+            "npm rewrote the lockfile"
+        );
+    }
+
+    // 7. `install-strategy=linked`: npm prunes them where it supports the modern layout, which
     //    starts after npm 11.11.1; elsewhere the hook falls back.
     if common::active_npm_supports_modern_linked_layout() {
         assert!(ci_prunes);

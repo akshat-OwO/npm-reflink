@@ -5957,3 +5957,76 @@ fn gutenberg_extraneous_entries_are_left_out_on_npm_11_21_and_12() {
         assert_eq!(extraneous, !prunes, "npm {version}: {reasons:?}");
     }
 }
+
+#[test]
+fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
+    let is_save_fallback = |decision: &Eligibility, needle: &str| {
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { detail, .. })
+                if detail.contains(needle)
+        )
+    };
+
+    // `lockfile-version=2` converts the v3 lockfile; `3` keeps it.
+    let v2 = TempDir::new().unwrap();
+    write_extraneous_project(v2.path(), "lockfile-version=2\n");
+    let decision = evaluate_extraneous_project(v2.path(), "12.2.3", &["install"]);
+    assert!(
+        is_save_fallback(&decision, "lockfile-version=2"),
+        "{decision:?}"
+    );
+    // `npm ci` and `--no-save` never save the lockfile.
+    planned_paths(&evaluate_extraneous_project(v2.path(), "12.2.3", &["ci"]));
+    planned_paths(&evaluate_extraneous_project(
+        v2.path(),
+        "12.2.3",
+        &["install", "--no-save"],
+    ));
+    let v3 = TempDir::new().unwrap();
+    write_extraneous_project(v3.path(), "lockfile-version=3\n");
+    planned_paths(&evaluate_extraneous_project(
+        v3.path(),
+        "12.2.3",
+        &["install"],
+    ));
+
+    // A `license` added to the root `package.json` that the lockfile's root entry lacks.
+    let license = TempDir::new().unwrap();
+    write_extraneous_project(license.path(), "");
+    fs::write(
+        license.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","license":"MIT","workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(license.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+
+    // A workspace `package.json` npm would copy into its entry.
+    let ws = TempDir::new().unwrap();
+    write_extraneous_project(ws.path(), "");
+    fs::write(
+        ws.path().join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","scripts":{"postinstall":"node x.js"},"dependencies":{"kind-of":"6.0.3"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(ws.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at packages/a"), "{decision:?}");
+
+    // A lockfile npm can't write: npm fails the install and reports it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro = TempDir::new().unwrap();
+        write_extraneous_project(ro.path(), "");
+        let lock = ro.path().join("package-lock.json");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&lock).is_err() {
+            let decision = evaluate_extraneous_project(ro.path(), "12.2.3", &["install"]);
+            assert!(
+                is_save_fallback(&decision, "can't be written"),
+                "{decision:?}"
+            );
+        }
+    }
+}
