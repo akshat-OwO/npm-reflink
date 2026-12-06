@@ -152,6 +152,7 @@ pub fn active_npm_supports_modern_linked_layout() -> bool {
         npm_reflink_core::eligibility::NpmRuntime {
             node_exec_path,
             npm_dir,
+            node_version: None,
         }
         .supports_modern_linked_layout()
     })
@@ -164,8 +165,34 @@ pub fn active_npm_forwards_workspace_overrides() -> bool {
         npm_reflink_core::eligibility::NpmRuntime {
             node_exec_path,
             npm_dir,
+            node_version: None,
         }
         .forwards_workspace_overrides()
+    })
+}
+
+/// Whether the active npm enforces root `devEngines` (npm 10.9.0+ / 11+ / 12+).
+pub fn active_npm_supports_dev_engines() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .supports_dev_engines()
+    })
+}
+
+/// Whether the active npm's Arborist skips omitted dependencies during `#checkEngineAndPlatform`
+/// (npm 11+ / 12+; npm 10 checks engines on omitted non-optional dependencies too).
+pub fn active_npm_skips_omitted_engine_checks() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .skips_omitted_engine_checks()
     })
 }
 

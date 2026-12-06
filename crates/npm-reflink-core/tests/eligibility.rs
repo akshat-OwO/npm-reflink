@@ -227,6 +227,7 @@ fn no_npm_runtime() -> NpmRuntime {
     NpmRuntime {
         node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
         npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+        node_version: Some("v22.0.0".to_owned()),
     }
 }
 
@@ -244,6 +245,7 @@ fn npm_runtime_with_version(version: &str) -> (TempDir, NpmRuntime) {
     let runtime = NpmRuntime {
         node_exec_path: install.path().join("bin/node"),
         npm_dir,
+        node_version: Some("v22.0.0".to_owned()),
     };
     (install, runtime)
 }
@@ -290,7 +292,7 @@ fn golden_typescript_is_eligible_and_filters_platforms_deterministically() {
     assert!(matches!(sample_pkg.integrity, Some(Cow::Borrowed(_))));
 
     let darwin = Platform::new("darwin", "arm64", None::<String>);
-    let cfg_darwin = NpmConfig::new(darwin.clone());
+    let cfg_darwin = NpmConfig::new(darwin.clone()).with_node_version("v22.0.0");
     let decision = Eligibility::evaluate("ci", &[], &cfg_darwin, &lock, &manifests);
     let Eligibility::Eligible(plan_darwin) = decision else {
         panic!("expected TypeScript to be eligible on darwin/arm64, got: {decision:?}");
@@ -340,7 +342,7 @@ fn golden_typescript_is_eligible_and_filters_platforms_deterministically() {
 
     // Linux glibc includes linux-x64 platform binaries and skips darwin/win32 ones.
     let linux = Platform::new("linux", "x64", Some("glibc"));
-    let cfg_linux = NpmConfig::new(linux);
+    let cfg_linux = NpmConfig::new(linux).with_node_version("v22.0.0");
     let Eligibility::Eligible(plan_linux) =
         Eligibility::evaluate("ci", &[], &cfg_linux, &lock, &manifests)
     else {
@@ -482,10 +484,9 @@ fn multi_blocker_reasons() -> Vec<IneligibleReason> {
     let git = "git+https://github.com/example/my-git-pkg.git#semver:^1.0.0";
     let mut expected = vec![
         IneligibleReason::UnsupportedConfigOption {
-            key: "engine-strict".to_owned(),
-            value: "true".to_owned(),
-            detail: "`engine-strict` requires semver engine enforcement against active Node/npm"
-                .to_owned(),
+            key: "bin-links".to_owned(),
+            value: "false".to_owned(),
+            detail: "`bin-links=false` disables executable linking".to_owned(),
             path: None,
         },
         IneligibleReason::OverrideConflict {
@@ -611,8 +612,7 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
     assert_eq!(
         groups,
         vec![
-            "unsupported config `engine-strict=true`: `engine-strict` requires semver engine \
-             enforcement against active Node/npm"
+            "unsupported config `bin-links=false`: `bin-links=false` disables executable linking"
                 .to_owned(),
             "override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm \
              `EOVERRIDE`)"
@@ -896,7 +896,6 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
         ("workspaces = false", "workspaces"),
         ("workspace[] = @demo/pkg-a", "workspace"),
         ("bin-links = false", "bin-links"),
-        ("engine-strict = true", "engine-strict"),
     ] {
         let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone());
         let res = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
@@ -1080,13 +1079,15 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         for value in ["all", "none", "root"] {
             let rc = format!("{key} = {value}");
             let cfg_rc =
-                NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+                NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone())
+                    .with_node_version("v22.0.0");
             let mut env = BTreeMap::new();
             env.insert(
                 format!("npm_config_{}", key.replace('-', "_")),
                 value.to_owned(),
             );
-            let cfg_env = NpmConfig::from_sources(None, None, None, &env, platform.clone());
+            let cfg_env = NpmConfig::from_sources(None, None, None, &env, platform.clone())
+                .with_node_version("v22.0.0");
 
             for (label, cfg) in [("rc", &cfg_rc), ("env", &cfg_env)] {
                 for cmd in ["ci", "install"] {
@@ -1154,7 +1155,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         let rc = format!(
             "registry = https://mirror.example.com/\nreplace-registry-host = never\nallow-remote = {mode}\n"
         );
-        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone())
+            .with_node_version("v22.0.0");
         let res = Eligibility::evaluate("ci", &[], &cfg, &ts_lock, &ts_manifests);
         assert!(
             matches!(
@@ -1174,7 +1176,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         Some("registry = https://mirror.example.com/\nreplace-registry-host = never\n"),
         &empty_env(),
         platform.clone(),
-    );
+    )
+    .with_node_version("v22.0.0");
     assert!(matches!(
         Eligibility::evaluate("ci", &[], &cfg_never_unset, &ts_lock, &ts_manifests),
         Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
@@ -1188,7 +1191,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         ),
         &empty_env(),
         platform.clone(),
-    );
+    )
+    .with_node_version("v22.0.0");
     assert!(
         Eligibility::evaluate("ci", &[], &cfg_never_all, &ts_lock, &ts_manifests).is_eligible()
     );
@@ -1199,7 +1203,8 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         let rc = format!(
             "registry = https://mirror.example.com/npm/\nreplace-registry-host = {rrh}\nallow-remote = none\n"
         );
-        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone());
+        let cfg = NpmConfig::from_sources(None, None, Some(&rc), &empty_env(), platform.clone())
+            .with_node_version("v22.0.0");
         assert!(
             Eligibility::evaluate("ci", &[], &cfg, &ts_lock, &ts_manifests).is_eligible(),
             "expected custom mirror + replace-registry-host={rrh} + allow-remote=none to stay eligible"
@@ -2954,6 +2959,7 @@ fn global_config_follows_prefix_builtin_and_node_location() {
     let runtime = NpmRuntime {
         node_exec_path: install.path().join("bin/node"),
         npm_dir: install.path().join("lib/node_modules/npm"),
+        node_version: Some("v22.0.0".to_owned()),
     };
     let with_node_prefix = monorepo_plan_paths(project.path(), &empty_env(), &runtime);
     assert!(!with_node_prefix.contains("node_modules/shared-tool"));
@@ -2964,6 +2970,7 @@ fn global_config_follows_prefix_builtin_and_node_location() {
     let runtime = NpmRuntime {
         node_exec_path: npm_install.path().join("bin/node"),
         npm_dir: npm_install.path().join("lib/node_modules/npm"),
+        node_version: Some("v22.0.0".to_owned()),
     };
     let with_builtin = monorepo_plan_paths(project.path(), &empty_env(), &runtime);
     assert!(!with_builtin.contains("node_modules/shared-tool"));
@@ -4147,6 +4154,7 @@ fn legacy_peer_deps_accepted_from_cli_rc_env_and_pre_command_flags() {
     let fake_rt = NpmRuntime {
         node_exec_path: fake_install.path().join("bin/node"),
         npm_dir: fake_install.path().join("lib/node_modules/npm"),
+        node_version: Some("v22.0.0".to_owned()),
     };
     let pre_argv = [
         "--legacy-peer-deps".to_owned(),
@@ -4814,6 +4822,7 @@ fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
     let runtime = NpmRuntime {
         node_exec_path: fake_npm.path().join("bin/node"),
         npm_dir: fake_npm.path().to_path_buf(),
+        node_version: Some("v22.0.0".to_owned()),
     };
     let (reasons, _) = evaluate_dir_all_reasons(
         dir.path(),
@@ -5085,4 +5094,554 @@ fn workspace_override_forwarding_tracks_arborist_runtime_and_clears_gutenberg_ov
             "expected no override errors on gutenberg with npm {ver}, got {reasons:?}"
         );
     }
+}
+
+#[test]
+fn engine_strict_enforces_root_workspace_and_dependency_engines() {
+    let dir = fixtures_dir().join("workspace-monorepo");
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let base_cfg = || {
+        NpmConfig::from_sources(
+            None,
+            None,
+            Some("engine-strict = true\n"),
+            &empty_env(),
+            platform.clone(),
+        )
+        .with_node_version("v24.18.0")
+        .with_npm_version("11.20.0")
+    };
+
+    // Baseline workspace-monorepo with `engine-strict = true` passes when no engines fail.
+    let lock_raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    let lock = Lockfile::parse(&lock_raw).unwrap();
+    let manifests = ProjectManifests::load_from_dir(&dir).unwrap();
+    assert!(Eligibility::evaluate("ci", &[], &base_cfg(), &lock, &manifests).is_eligible());
+
+    // CLI `--engine-strict` and `--no-engine-strict` override `.npmrc`.
+    let tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&dir, tmp.path());
+    set_lock_entry_field(
+        &tmp.path().join("package-lock.json"),
+        "node_modules/shared-tool",
+        "engines",
+        serde_json::json!({ "node": ">=30.0.0" }),
+    );
+    let mod_lock_raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let mod_lock = Lockfile::parse(&mod_lock_raw).unwrap();
+    let mod_manifests = ProjectManifests::load_from_dir(tmp.path()).unwrap();
+
+    // Fails under `engine-strict = true` from `.npmrc`.
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &base_cfg(), &mod_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+    // `--no-engine-strict` stays eligible when engines match, and falls back when a package's
+    // engines fail so npm emits its `EBADENGINE` warning.
+    assert!(
+        Eligibility::evaluate(
+            "ci",
+            &["--no-engine-strict"],
+            &base_cfg(),
+            &lock,
+            &manifests
+        )
+        .is_eligible()
+    );
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &["--no-engine-strict"],
+            &base_cfg(),
+            &mod_lock,
+            &mod_manifests,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+    // `--engine-strict` turns it on when `.npmrc` doesn't set it.
+    let non_strict_cfg = NpmConfig::new(platform.clone())
+        .with_node_version("v24.18.0")
+        .with_npm_version("11.20.0");
+    assert!(
+        Eligibility::evaluate("ci", &[], &non_strict_cfg, &mod_lock, &mod_manifests).is_eligible()
+    );
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &["--engine-strict"],
+            &non_strict_cfg,
+            &mod_lock,
+            &mod_manifests,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+    // `--omit=dev` skips the omitted devDependency `shared-tool` on npm 11+ (where Arborist
+    // gates `#checkEngineAndPlatform` on `!node.shouldOmit(omitSet)`), but rejects it on npm 10
+    // (which checks engines on omitted non-optional dependencies too).
+    assert!(
+        Eligibility::evaluate(
+            "ci",
+            &["--omit=dev"],
+            &base_cfg().with_skips_omitted_engine_checks(true),
+            &mod_lock,
+            &mod_manifests,
+        )
+        .is_eligible()
+    );
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &["--omit=dev"],
+            &base_cfg().with_skips_omitted_engine_checks(false),
+            &mod_lock,
+            &mod_manifests,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+    // Without a readable bundled Arborist `build-ideal-tree.js` (e.g. npm 11.0.0 or Arborist
+    // hoisted into a sibling `node_modules`), the probe stays conservative and still checks
+    // omitted required dependencies.
+    let (_d_11_0, rt_11_0) = npm_runtime_with_version("11.0.0");
+    assert!(!rt_11_0.skips_omitted_engine_checks());
+    assert!(matches!(
+        Eligibility::evaluate("ci", &["--omit=dev"], &base_cfg(), &mod_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+
+    // Pre-command `--engine-strict` and `--no-engine-strict` parse via `split_npm_argv`.
+    assert!(
+        npm_reflink_core::eligibility::split_npm_argv(&[
+            "--engine-strict".to_owned(),
+            "ci".to_owned()
+        ])
+        .is_ok()
+    );
+    assert!(
+        npm_reflink_core::eligibility::split_npm_argv(&[
+            "--no-engine-strict".to_owned(),
+            "ci".to_owned()
+        ])
+        .is_ok()
+    );
+
+    // Prerelease npm version honors `includePrerelease: true`: `12.0.0-alpha.0` satisfies
+    // `>=11.18.0` and `>=12`, but fails `>=12.0.0`.
+    set_lock_entry_field(
+        &tmp.path().join("package-lock.json"),
+        "node_modules/shared-tool",
+        "engines",
+        serde_json::json!({ "npm": ">=12.0.0" }),
+    );
+    let npm_eng_raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let npm_eng_lock = Lockfile::parse(&npm_eng_raw).unwrap();
+    let cfg_pre = NpmConfig::from_sources(
+        None,
+        None,
+        Some("engine-strict = true\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_node_version("v24.18.0")
+    .with_npm_version("12.0.0-alpha.0");
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_pre, &npm_eng_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+    set_lock_entry_field(
+        &tmp.path().join("package-lock.json"),
+        "node_modules/shared-tool",
+        "engines",
+        serde_json::json!({ "npm": ">=12" }),
+    );
+    let npm_eng_raw2 = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let npm_eng_lock2 = Lockfile::parse(&npm_eng_raw2).unwrap();
+    assert!(
+        Eligibility::evaluate("ci", &[], &cfg_pre, &npm_eng_lock2, &mod_manifests).is_eligible()
+    );
+    // Partial tilde `~12.0` with prerelease `12.0.0-alpha.0` differs between `semver@7.6.x` and
+    // `semver@7.7+`, so eligibility falls back conservatively to the active npm.
+    set_lock_entry_field(
+        &tmp.path().join("package-lock.json"),
+        "node_modules/shared-tool",
+        "engines",
+        serde_json::json!({ "npm": "~12.0" }),
+    );
+    let npm_eng_tilde_raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let npm_eng_tilde_lock = Lockfile::parse(&npm_eng_tilde_raw).unwrap();
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_pre, &npm_eng_tilde_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
+
+    // Legacy array-form `engines` and falsy map values are ignored like `checkEngine`;
+    // truthy non-strings and unsupported semver syntax fail closed.
+    for (engines_val, expect_eligible) in [
+        (serde_json::json!(["node >= 999.0.0"]), true),
+        (serde_json::json!({ "node": null, "npm": "" }), true),
+        (serde_json::json!({ "node": false, "npm": 0 }), true),
+        (serde_json::json!({ "node": 18 }), false),
+        (serde_json::json!({ "node": "01.2.3" }), false),
+    ] {
+        set_lock_entry_field(
+            &tmp.path().join("package-lock.json"),
+            "node_modules/shared-tool",
+            "engines",
+            engines_val.clone(),
+        );
+        let raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+        let parsed = Lockfile::parse(&raw).unwrap();
+        let res = Eligibility::evaluate("ci", &[], &base_cfg(), &parsed, &mod_manifests);
+        assert_eq!(
+            res.is_eligible(),
+            expect_eligible,
+            "engines={engines_val} gave {res:?}"
+        );
+    }
+
+    // Root and workspace `package.json` `engines` are enforced under `engine-strict = true`.
+    let ws_tmp = TempDir::new().unwrap();
+    copy_dir_recursive(&dir, ws_tmp.path());
+    let mut root_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ws_tmp.path().join("package.json")).unwrap())
+            .unwrap();
+    root_pkg["engines"] = serde_json::json!({ "node": ">=30.0.0" });
+    fs::write(
+        ws_tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&root_pkg).unwrap(),
+    )
+    .unwrap();
+    let ws_lock_raw = fs::read_to_string(ws_tmp.path().join("package-lock.json")).unwrap();
+    let ws_lock = Lockfile::parse(&ws_lock_raw).unwrap();
+    let ws_manifests = ProjectManifests::load_from_dir(ws_tmp.path()).unwrap();
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &base_cfg(), &ws_lock, &ws_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path.is_empty()
+    ));
+
+    // Fix root `engines` and break workspace `packages/pkg-a` `engines`.
+    root_pkg["engines"] = serde_json::json!({ "node": ">=20.0.0" });
+    fs::write(
+        ws_tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&root_pkg).unwrap(),
+    )
+    .unwrap();
+    let mut pkg_a: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ws_tmp.path().join("packages/pkg-a/package.json")).unwrap(),
+    )
+    .unwrap();
+    pkg_a["engines"] = serde_json::json!({ "npm": ">=99.0.0" });
+    fs::write(
+        ws_tmp.path().join("packages/pkg-a/package.json"),
+        serde_json::to_string_pretty(&pkg_a).unwrap(),
+    )
+    .unwrap();
+    let ws_manifests2 = ProjectManifests::load_from_dir(ws_tmp.path()).unwrap();
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &base_cfg(), &ws_lock, &ws_manifests2),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "packages/pkg-a"
+    ));
+
+    // Unknown Node version fails closed when `engines.node` must be checked.
+    let unknown_node_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("engine-strict = true\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_npm_version("11.20.0");
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &unknown_node_cfg, &ws_lock, &ws_manifests2),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path.is_empty()
+    ));
+
+    // Real WordPress/gutenberg fixture: satisfies `engine-strict = true`, all 2,171 `engines`
+    // entries, and root `devEngines` on Node 26.14 + npm 11.21.3 / 12.2.3, and reports
+    // `IncompatibleDevEngine` on Node 22.0.0.
+    let gutenberg_dir = fixtures_dir().join("gutenberg");
+    let has_engine_blocker = |reasons: &[IneligibleReason]| {
+        reasons.iter().any(|r| {
+            matches!(
+                r,
+                IneligibleReason::IncompatibleEngine { .. }
+                    | IneligibleReason::IncompatibleDevEngine { .. }
+            ) || matches!(
+                r,
+                IneligibleReason::UnsupportedConfigOption { key, .. } if key == "engine-strict"
+            )
+        })
+    };
+    for ver in ["11.21.3", "12.2.3"] {
+        let (_d, mut rt) = npm_runtime_with_version(ver);
+        rt.node_version = Some("v26.14.0".to_owned());
+        let (reasons, _) = evaluate_dir_all_reasons(
+            &gutenberg_dir,
+            None,
+            &["ci".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&rt),
+        );
+        assert!(
+            !has_engine_blocker(&reasons),
+            "expected no engine/devEngines blockers on gutenberg with Node 26.14 + npm {ver}, got {reasons:?}"
+        );
+    }
+    let (_d_old, mut rt_old) = npm_runtime_with_version("11.21.3");
+    rt_old.node_version = Some("v22.0.0".to_owned());
+    let (old_reasons, _) = evaluate_dir_all_reasons(
+        &gutenberg_dir,
+        None,
+        &["ci".to_owned()],
+        platform,
+        &empty_env(),
+        None,
+        Some(&rt_old),
+    );
+    assert!(
+        old_reasons.iter().any(|r| matches!(
+            r,
+            IneligibleReason::IncompatibleDevEngine { engine, .. } if engine == "runtime"
+        )),
+        "expected devEngines.runtime failure on gutenberg with Node 22, got {old_reasons:?}"
+    );
+}
+
+#[test]
+fn dev_engines_parity_on_all_fast_path_installs() {
+    let dir = fixtures_dir().join("workspace-monorepo");
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let lock_raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    let lock = Lockfile::parse(&lock_raw).unwrap();
+
+    let eval_with_root_patch = |patch: serde_json::Value, cfg: &NpmConfig| -> Eligibility {
+        let tmp = TempDir::new().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        let mut root_pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tmp.path().join("package.json")).unwrap())
+                .unwrap();
+        for (k, v) in patch.as_object().unwrap() {
+            root_pkg[k] = v.clone();
+        }
+        fs::write(
+            tmp.path().join("package.json"),
+            serde_json::to_string_pretty(&root_pkg).unwrap(),
+        )
+        .unwrap();
+        let manifests = ProjectManifests::load_from_dir(tmp.path()).unwrap();
+        Eligibility::evaluate("ci", &[], cfg, &lock, &manifests)
+    };
+
+    let cfg = NpmConfig::new(platform.clone())
+        .with_node_version("v24.18.0")
+        .with_npm_version("11.20.0")
+        .with_dev_engines(true);
+
+    // Passing `devEngines` (including array alternatives and `onFail: "ignore"`) stays eligible
+    // even with `engine-strict = false`, and skips root `engines` under `engine-strict = true`.
+    let strict_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("engine-strict = true\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_node_version("v24.18.0")
+    .with_npm_version("11.20.0")
+    .with_dev_engines(true);
+    assert!(
+        eval_with_root_patch(
+            serde_json::json!({
+                "engines": { "node": ">=99.0.0" },
+                "devEngines": {
+                    "runtime": [
+                        { "name": "bun", "version": ">=1.0.0" },
+                        { "name": "node", "version": ">=24.18.0" }
+                    ],
+                    "packageManager": { "name": "npm", "version": ">=11.18.0", "onFail": "error" },
+                    "os": { "name": "darwin" },
+                    "cpu": { "name": "arm64" }
+                }
+            }),
+            &strict_cfg,
+        )
+        .is_eligible()
+    );
+
+    // On npm < 10.9 (without `devEngines` support), `devEngines` is ignored and root `engines`
+    // IS still enforced under `engine-strict = true`.
+    let old_npm_strict_cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("engine-strict = true\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_node_version("v24.18.0")
+    .with_npm_version("10.8.2")
+    .with_dev_engines(false);
+    assert!(matches!(
+        eval_with_root_patch(
+            serde_json::json!({
+                "engines": { "node": ">=99.0.0" },
+                "devEngines": { "runtime": { "name": "node", "version": ">=20.0.0" } }
+            }),
+            &old_npm_strict_cfg,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path.is_empty()
+    ));
+
+    // Failing `onFail: "ignore"` passes; `"error"`, `"download"`, `"warn"`, and default fail.
+    assert!(
+        eval_with_root_patch(
+            serde_json::json!({
+                "devEngines": { "runtime": { "name": "node", "version": ">=99.0.0", "onFail": "ignore" } }
+            }),
+            &cfg,
+        )
+        .is_eligible()
+    );
+    for on_fail in [None, Some("error"), Some("download"), Some("warn")] {
+        let mut rule = serde_json::json!({ "name": "node", "version": ">=99.0.0" });
+        if let Some(mode) = on_fail {
+            rule["onFail"] = serde_json::json!(mode);
+        }
+        assert!(
+            matches!(
+                eval_with_root_patch(serde_json::json!({ "devEngines": { "runtime": rule } }), &cfg),
+                Eligibility::Ineligible(IneligibleReason::IncompatibleDevEngine { ref engine, .. })
+                    if engine == "runtime"
+            ),
+            "expected devEngines failure for onFail={on_fail:?}"
+        );
+    }
+
+    // `devEngines` uses `includePrerelease: false`: `24.18.1-alpha.1` does NOT satisfy `>=24.18.0`.
+    let pre_node_cfg = NpmConfig::new(platform)
+        .with_node_version("v24.18.1-alpha.1")
+        .with_npm_version("11.20.0")
+        .with_dev_engines(true);
+    assert!(matches!(
+        eval_with_root_patch(
+            serde_json::json!({
+                "devEngines": { "runtime": { "name": "node", "version": ">=24.18.0" } }
+            }),
+            &pre_node_cfg,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleDevEngine { ref engine, .. })
+            if engine == "runtime"
+    ));
+
+    // Invalid shapes (`null`, unknown engine, unknown prop, missing name, `os.version`) fall back.
+    for bad in [
+        serde_json::json!(null),
+        serde_json::json!({ "unknown": { "name": "x" } }),
+        serde_json::json!({ "runtime": { "name": "node", "bogus": true } }),
+        serde_json::json!({ "runtime": { "version": ">=20" } }),
+        serde_json::json!({ "runtime": { "name": "node", "onFail": "nope" } }),
+        serde_json::json!({ "os": { "name": "darwin", "version": ">=20.0.0" } }),
+        serde_json::json!({ "libc": { "name": "glibc" } }),
+    ] {
+        let res = eval_with_root_patch(serde_json::json!({ "devEngines": bad }), &cfg);
+        assert!(
+            matches!(
+                res,
+                Eligibility::Ineligible(IneligibleReason::IncompatibleDevEngine { .. })
+            ),
+            "expected IncompatibleDevEngine for devEngines={bad}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn optional_dependency_engine_mismatch_prunes_optional_set() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let root_manifest = npm_reflink_core::lockfile::Manifest::parse(
+        r#"{
+            "name": "opt-eng-app",
+            "version": "1.0.0",
+            "dependencies": { "shared": "^1.0.0" },
+            "optionalDependencies": { "opt-parent": "^1.0.0" }
+        }"#,
+    )
+    .unwrap();
+    let lock_json = serde_json::json!({
+        "name": "opt-eng-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "opt-eng-app",
+                "version": "1.0.0",
+                "dependencies": { "shared": "^1.0.0" },
+                "optionalDependencies": { "opt-parent": "^1.0.0" }
+            },
+            "node_modules/shared": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/shared/-/shared-1.0.0.tgz",
+                "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            },
+            "node_modules/opt-parent": {
+                "version": "1.0.0",
+                "optional": true,
+                "engines": { "node": ">=30.0.0" },
+                "resolved": "https://registry.npmjs.org/opt-parent/-/opt-parent-1.0.0.tgz",
+                "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==",
+                "dependencies": {
+                    "opt-only-child": "^1.0.0",
+                    "shared": "^1.0.0"
+                }
+            },
+            "node_modules/opt-only-child": {
+                "version": "1.0.0",
+                "optional": true,
+                "resolved": "https://registry.npmjs.org/opt-only-child/-/opt-only-child-1.0.0.tgz",
+                "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=="
+            }
+        }
+    })
+    .to_string();
+    let lock = Lockfile::parse(&lock_json).unwrap();
+    let manifests = ProjectManifests {
+        root: root_manifest,
+        workspaces: BTreeMap::new(),
+    };
+
+    // On Node 22 (non-strict), `opt-parent` and its exclusive `opt-only-child` are pruned;
+    // `shared` stays.
+    let cfg_22 = NpmConfig::new(platform.clone()).with_node_version("v22.0.0");
+    let Eligibility::Eligible(plan_22) =
+        Eligibility::evaluate("ci", &[], &cfg_22, &lock, &manifests)
+    else {
+        panic!("expected eligible on Node 22");
+    };
+    let paths_22: BTreeSet<&str> = plan_22.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert!(paths_22.contains("node_modules/shared"));
+    assert!(!paths_22.contains("node_modules/opt-parent"));
+    assert!(!paths_22.contains("node_modules/opt-only-child"));
+
+    // On Node 30, all three packages are included.
+    let cfg_30 = NpmConfig::new(platform).with_node_version("v30.0.0");
+    let Eligibility::Eligible(plan_30) =
+        Eligibility::evaluate("ci", &[], &cfg_30, &lock, &manifests)
+    else {
+        panic!("expected eligible on Node 30");
+    };
+    let paths_30: BTreeSet<&str> = plan_30.nodes.iter().map(|n| n.path.as_str()).collect();
+    assert!(paths_30.contains("node_modules/shared"));
+    assert!(paths_30.contains("node_modules/opt-parent"));
+    assert!(paths_30.contains("node_modules/opt-only-child"));
 }

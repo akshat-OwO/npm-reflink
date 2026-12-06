@@ -79,6 +79,7 @@ impl Project {
         let runtime = NpmRuntime {
             node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
             npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+            node_version: Some("v22.0.0".to_owned()),
         };
         let evaluated = evaluate_dir_with_integrity_dirs(
             &self.dir,
@@ -360,6 +361,7 @@ impl Project {
         let runtime = NpmRuntime {
             node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
             npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
+            node_version: Some("v22.0.0".to_owned()),
         };
         let env: BTreeMap<String, String> = env
             .iter()

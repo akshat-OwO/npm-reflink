@@ -1877,6 +1877,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -2223,6 +2224,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -2603,6 +2605,7 @@ fn install_revalidates_tree_published_while_staging() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -2824,6 +2827,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_root.clone()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -2927,6 +2931,7 @@ fn dependency_free_install_needs_no_writable_store() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -3050,6 +3055,7 @@ fn bench_typescript_fast_path() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_install.path().join("bin/node"),
             npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),
@@ -3236,6 +3242,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
         runtime: Some(NpmRuntime {
             node_exec_path: fake_node.clone(),
             npm_dir: fake_npm_dir.clone(),
+            node_version: Some("v22.0.0".to_owned()),
         }),
         store_dir: Some(store_dir.path().to_path_buf()),
         cacache_dir: Some(cache_dir.path().join("_cacache")),

@@ -56,6 +56,7 @@ fn npm_runtime(version: &str) -> (TempDir, NpmRuntime) {
     let runtime = NpmRuntime {
         node_exec_path: install.path().join("bin/node"),
         npm_dir,
+        node_version: Some("v22.0.0".to_owned()),
     };
     (install, runtime)
 }

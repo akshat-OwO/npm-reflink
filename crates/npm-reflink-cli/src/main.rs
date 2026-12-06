@@ -169,6 +169,11 @@ struct RuntimeArgs {
     /// package behind `npm` on `PATH`.
     #[arg(long)]
     npm_dir: Option<PathBuf>,
+
+    /// Active Node.js version string (`process.version`, e.g. `v24.18.0`). When omitted, engine
+    /// checks query `<node> -v` lazily only if needed.
+    #[arg(long)]
+    node_version: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -362,6 +367,7 @@ fn resolve_runtime_env(args: RuntimeArgs) -> (PathBuf, ResolvedEnv) {
             .map(|(node_exec_path, npm_dir)| NpmRuntime {
                 node_exec_path,
                 npm_dir,
+                node_version: args.node_version,
             });
 
     (

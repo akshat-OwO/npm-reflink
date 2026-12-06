@@ -48,6 +48,7 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
         if runtime {
             cmd.arg("--node")
                 .arg(fake_install.path().join("bin/node"))
+                .args(["--node-version", "v22.0.0"])
                 .arg("--npm-dir")
                 .arg(fake_install.path().join("lib/node_modules/npm"));
         } else {
@@ -213,6 +214,7 @@ fn run_isolated_in(
         .arg(cwd)
         .args(["--os", "darwin", "--cpu", "arm64", "--node"])
         .arg(fake_install.path().join("bin/node"))
+        .args(["--node-version", "v22.0.0"])
         .arg("--npm-dir")
         .arg(fake_install.path().join("lib/node_modules/npm"))
         .arg("--")
@@ -249,7 +251,7 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
         serde_json::from_slice(&run_isolated(&["plan"], "multi-blocker", false).stdout).unwrap();
     assert_eq!(first["status"], "ineligible");
     assert_eq!(first["detail"]["reason"], "unsupported_config_option");
-    assert_eq!(first["detail"]["key"], "engine-strict");
+    assert_eq!(first["detail"]["key"], "bin-links");
 
     // `--all-reasons --json`: every reason with every lockfile path, byte-for-byte stable.
     let json_out = run_isolated(&["plan", "--all-reasons", "--json"], "multi-blocker", false);
@@ -297,8 +299,8 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
     assert_eq!(
         human,
         "Not eligible for the Fast-Path Install (10 reasons):\n\
-         \x20 - unsupported config `engine-strict=true`: `engine-strict` requires semver engine \
-         enforcement against active Node/npm\n\
+         \x20 - unsupported config `bin-links=false`: `bin-links=false` disables executable \
+         linking\n\
          \x20 - override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm \
          `EOVERRIDE`)\n\
          \x20 - non-registry resolved: incoming dependency spec \
