@@ -8149,23 +8149,32 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
         "exit code mismatch for --engine-strict --omit=dev\nvanilla: {}\nhooked: {h_omit_stderr}",
         String::from_utf8_lossy(&v_omit_out.stderr)
     );
-    if common::active_npm_skips_omitted_engine_checks() {
-        assert!(v_omit_out.status.success());
+    let skips_omitted = common::active_npm_skips_omitted_engine_checks();
+    if skips_omitted {
         assert!(
             h_omit_stderr.contains("fast-path status=done"),
             "expected Fast-Path done for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
         );
+    } else {
+        assert!(
+            h_omit_stderr.contains("fast-path status=fallback"),
+            "expected Fast-Path fallback for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
+        );
+    }
+    if v_omit_out.status.success() {
         assert_trees_match_npm(
             &snapshot_tree(&v_omit.path().join("node_modules")),
             &snapshot_tree(&h_omit.path().join("node_modules")),
             npm_major < 11,
         );
     } else {
-        assert!(!v_omit_out.status.success());
         assert!(
-            h_omit_stderr.contains("fast-path status=fallback")
-                && h_omit_stderr.contains("EBADENGINE"),
-            "expected Fast-Path fallback + EBADENGINE for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
+            !skips_omitted,
+            "probe must stay conservative when vanilla npm rejects omitted engines"
+        );
+        assert!(
+            h_omit_stderr.contains("EBADENGINE"),
+            "expected EBADENGINE for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
         );
         assert!(!h_omit.path().join("node_modules/ok-eng").exists());
     }
