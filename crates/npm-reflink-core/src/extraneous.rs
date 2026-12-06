@@ -276,8 +276,10 @@ fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
 // The lockfile `npm install` saves
 // ----------------------------------------------------------------------------
 
-/// `pkgMetaKeys` (`shrinkwrap.js`): the `package.json` fields npm copies into a lockfile entry.
-const PKG_META_KEYS: [&str; 18] = [
+/// `pkgMetaKeys` (`shrinkwrap.js`): the `package.json` fields npm copies into a lockfile entry,
+/// without `_integrity`, which the `_attributes` normalize step removes from the root and the
+/// workspaces.
+const PKG_META_KEYS: [&str; 17] = [
     "version",
     "dependencies",
     "peerDependencies",
@@ -290,7 +292,6 @@ const PKG_META_KEYS: [&str; 18] = [
     "os",
     "cpu",
     "libc",
-    "_integrity",
     "license",
     "hasInstallScript",
     "bin",
@@ -309,34 +310,99 @@ fn js_truthy(val: &Value) -> bool {
     }
 }
 
-/// The lockfile entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, from its
-/// `package.json` as `@npmcli/package-json` normalizes it (`funding`, `bin`, and the `install`
-/// script a `binding.gyp` implies). `None` for a normalization this doesn't model
-/// (`bundledDependencies`, a boolean `bundleDependencies`).
-fn top_entry_meta(
-    pkg: &Value,
-    manifest: &Manifest<'_>,
-    dir: &Path,
-    folder: Option<&str>,
-) -> Option<Value> {
-    if pkg.get("bundledDependencies").is_some()
-        || pkg.get("bundleDependencies").is_some_and(Value::is_boolean)
+/// `package.json` as Arborist reads the root and the workspaces: `PackageJson.normalize` with its
+/// `normalizeSteps` (`@npmcli/package-json/lib/normalize.js`, the same steps in npm 10, 11 and 12
+/// for the fields a lockfile entry copies). `None` when a `directories.bin` without `bin` would
+/// expand into bins from the files on disk (the `binDir` step, npm 11 and 12 only).
+fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Value>> {
+    // `_attributes`
+    data.retain(|key, _| !key.starts_with('_'));
+    // `bundledDependencies`
+    if let Some(bundled) = data.remove("bundledDependencies")
+        && !data.contains_key("bundleDependencies")
+    {
+        data.insert("bundleDependencies".to_owned(), bundled);
+    }
+    // `bundleDependencies`
+    match data.get("bundleDependencies") {
+        Some(Value::Bool(false)) => {
+            data.insert("bundleDependencies".to_owned(), Value::Array(Vec::new()));
+        }
+        Some(Value::Bool(true)) => {
+            let names = data
+                .get("dependencies")
+                .and_then(Value::as_object)
+                .map(|deps| deps.keys().cloned().map(Value::String).collect())
+                .unwrap_or_default();
+            data.insert("bundleDependencies".to_owned(), Value::Array(names));
+        }
+        Some(Value::Array(_)) => {}
+        Some(Value::Object(obj)) => {
+            let names = obj.keys().cloned().map(Value::String).collect();
+            data.insert("bundleDependencies".to_owned(), Value::Array(names));
+        }
+        Some(_) => {
+            data.remove("bundleDependencies");
+        }
+        None => {}
+    }
+    // `optionalDedupe`
+    if let Some(optional) = data
+        .get("optionalDependencies")
+        .and_then(Value::as_object)
+        .cloned()
+        && let Some(Value::Object(deps)) = data.get_mut("dependencies")
+        && js_truthy(&Value::Object(deps.clone()))
+    {
+        for name in optional.keys() {
+            deps.remove(name);
+        }
+        if deps.is_empty() {
+            data.remove("dependencies");
+        }
+    }
+    // `scripts`
+    match data.get_mut("scripts") {
+        Some(Value::Object(scripts)) => scripts.retain(|_, v| v.is_string()),
+        Some(_) => {
+            data.remove("scripts");
+        }
+        None => {}
+    }
+    // `funding`
+    if let Some(Value::String(url)) = data.get("funding")
+        && !url.is_empty()
+    {
+        let funding = Map::from_iter([("url".to_owned(), Value::String(url.clone()))]);
+        data.insert("funding".to_owned(), Value::Object(funding));
+    }
+    // `binDir`
+    if data
+        .get("directories")
+        .and_then(|d| d.get("bin"))
+        .is_some_and(js_truthy)
+        && !data.get("bin").is_some_and(js_truthy)
     {
         return None;
     }
+    Some(data)
+}
+
+/// The lockfile entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, from its
+/// normalized `package.json` (see [`normalize_top_manifest`]). `manifest` gives the normalized
+/// `bin` (the `bin` step, `npm-normalize-package-bin`). `None` when the normalization isn't
+/// modeled.
+fn top_entry_meta(pkg: &Value, manifest: &Manifest<'_>, folder: Option<&str>) -> Option<Value> {
+    let data = normalize_top_manifest(pkg.as_object()?.clone())?;
     let mut meta = Map::new();
     for key in PKG_META_KEYS {
-        let Some(val) = pkg.get(key).filter(|v| js_truthy(v)) else {
+        let Some(val) = data.get(key).filter(|v| js_truthy(v)) else {
             continue;
         };
         let out = match (key, val) {
             ("license", Value::Object(obj)) if obj.get("type").is_some_and(js_truthy) => {
                 obj.get("type").cloned().unwrap_or(Value::Null)
             }
-            ("funding", Value::String(url)) => Value::Object(Map::from_iter([(
-                "url".to_owned(),
-                Value::String(url.clone()),
-            )])),
             ("bin", _) => {
                 let bins = manifest.normalized_bins(None);
                 if bins.is_empty() {
@@ -352,28 +418,27 @@ fn top_entry_meta(
             (_, Value::Array(arr)) if arr.is_empty() => continue,
             _ => val.clone(),
         };
-        meta.insert(key.trim_start_matches('_').to_owned(), out);
+        meta.insert(key.to_owned(), out);
     }
-    let name = pkg.get("name").and_then(Value::as_str);
+    let name = data.get("name").and_then(Value::as_str);
     if let Some(name) = name
         && folder != Some(name)
     {
         meta.insert("name".to_owned(), Value::String(name.to_owned()));
     }
-    if let Some(dev) = pkg.get("devDependencies").filter(|v| js_truthy(v)) {
+    if let Some(dev) = data.get("devDependencies").filter(|v| js_truthy(v)) {
         meta.insert("devDependencies".to_owned(), dev.clone());
     }
-    let scripts = pkg.get("scripts");
-    let script = |event: &str| scripts.and_then(|s| s.get(event)).is_some_and(js_truthy);
-    let gyp = !script("install")
-        && !script("preinstall")
-        && pkg.get("gypfile") != Some(&Value::Bool(false))
-        && dir.join("binding.gyp").is_file();
-    if pkg.get("hasInstallScript").is_some_and(js_truthy)
+    // `node.hasInstallScript` (`node.js`).
+    let script = |event: &str| {
+        data.get("scripts")
+            .and_then(|s| s.get(event))
+            .is_some_and(js_truthy)
+    };
+    if data.get("hasInstallScript").is_some_and(js_truthy)
         || script("install")
         || script("preinstall")
         || script("postinstall")
-        || gyp
     {
         meta.insert("hasInstallScript".to_owned(), Value::Bool(true));
     }
@@ -401,7 +466,7 @@ pub(crate) fn top_entry_rewrite(
                 "its `package.json` can't be read".to_owned(),
             ));
         };
-        let expected = top_entry_meta(&pkg, manifest, dir, folder);
+        let expected = top_entry_meta(&pkg, manifest, folder);
         let actual = packages.and_then(|p| p.get(loc));
         if expected.is_none() || expected.as_ref() != actual {
             return Some((

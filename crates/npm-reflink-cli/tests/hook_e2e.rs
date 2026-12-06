@@ -8745,10 +8745,11 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     assert_eq!(saved.matches(r#""extraneous": true"#).count(), 1, "{saved}");
 
     // 6. Where npm also rewrites the rest of the lockfile, the hook falls back and npm saves it:
-    //    `lockfile-version=2` converts the v3 lockfile, and a `license` added to the root
-    //    `package.json` refreshes the root entry.
-    for (npmrc_extra, root) in [
-        ("lockfile-version=2\n", root_pkg.to_owned()),
+    //    `lockfile-version=2` converts the v3 lockfile, a `license` added to the root
+    //    `package.json` refreshes the root entry, and so does a `directories.bin` that npm 11 and
+    //    12 expand into `bin` (npm 10 doesn't; the hook falls back on every npm).
+    for (npmrc_extra, root, bin_dir) in [
+        ("lockfile-version=2\n", root_pkg.to_owned(), false),
         (
             "",
             root_pkg.replacen(
@@ -8756,6 +8757,16 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
                 r#""version":"1.0.0","license":"MIT","#,
                 1,
             ),
+            false,
+        ),
+        (
+            "",
+            root_pkg.replacen(
+                r#""version":"1.0.0","#,
+                r#""version":"1.0.0","directories":{"bin":"bin"},"#,
+                1,
+            ),
+            true,
         ),
     ] {
         let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -8763,13 +8774,19 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
             project(dir);
             fs::write(dir.join("package.json"), &root).unwrap();
             fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
+            if bin_dir {
+                fs::create_dir_all(dir.join("bin")).unwrap();
+                fs::write(dir.join("bin/tool.js"), "#!/usr/bin/env node\n").unwrap();
+            }
         }
         compare(&["install"], Some((v_dir.path(), h_dir.path())), "fallback");
-        assert_ne!(
-            fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
-            lock_text,
-            "npm rewrote the lockfile"
-        );
+        if !bin_dir || npm_major >= 11 {
+            assert_ne!(
+                fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
+                lock_text,
+                "npm rewrote the lockfile"
+            );
+        }
     }
 
     // 7. `install-strategy=linked`: npm prunes them where it supports the modern layout, which

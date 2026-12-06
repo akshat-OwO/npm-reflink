@@ -6013,6 +6013,46 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
     let decision = evaluate_extraneous_project(ws.path(), "12.2.3", &["install"]);
     assert!(is_save_fallback(&decision, "at packages/a"), "{decision:?}");
 
+    // A `directories.bin` without `bin`, which npm 11 and 12 expand from the files on disk.
+    let bin_dir = TempDir::new().unwrap();
+    write_extraneous_project(bin_dir.path(), "");
+    fs::write(
+        bin_dir.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","directories":{"bin":"bin"},"workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+
+    // Normalizations npm applies before comparing: a `funding` string becomes `{ url }`, and a
+    // dependency also listed in `optionalDependencies` leaves `dependencies`.
+    let normalized = TempDir::new().unwrap();
+    write_extraneous_project(normalized.path(), "");
+    fs::write(
+        normalized.path().join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","funding":"https://example.com","dependencies":{"kind-of":"6.0.3","x":"1.0.0"},"optionalDependencies":{"x":"1.0.0"}}"#,
+    )
+    .unwrap();
+    set_lock_entry_field(
+        &normalized.path().join("package-lock.json"),
+        "packages/a",
+        "funding",
+        serde_json::json!({ "url": "https://example.com" }),
+    );
+    set_lock_entry_field(
+        &normalized.path().join("package-lock.json"),
+        "packages/a",
+        "optionalDependencies",
+        serde_json::json!({ "x": "1.0.0" }),
+    );
+    // npm writes the normalized entry the lockfile already has.
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(normalized.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a normalized workspace entry");
+    };
+    assert!(plan.lockfile_save.is_some());
+
     // A lockfile npm can't write: npm fails the install and reports it.
     #[cfg(unix)]
     {
