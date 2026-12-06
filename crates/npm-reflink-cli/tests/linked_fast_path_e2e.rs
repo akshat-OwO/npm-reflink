@@ -191,6 +191,38 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
             }),
             files: vec![("index.js", b"module.exports = 'peer-host';\n", 0o644)],
         },
+        // An optional dependency shipping an `npm-shrinkwrap.json` with a required registry child:
+        // under `--omit=optional`, npm still expands its inner graph into the outer one.
+        LinkedPkg {
+            name: "sw-child",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'sw-child';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "sw-pkg",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "sw-child": "^1.0.0" },
+                "_hasShrinkwrap": true
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'sw-pkg';\n", 0o644),
+                (
+                    "npm-shrinkwrap.json",
+                    b"{\"name\":\"sw-pkg\",\"version\":\"1.0.0\",\"lockfileVersion\":3,\"requires\":true,\"packages\":{\"\":{\"name\":\"sw-pkg\",\"version\":\"1.0.0\",\"dependencies\":{\"sw-child\":\"^1.0.0\"}},\"node_modules/sw-child\":{\"version\":\"1.0.0\"}}}\n",
+                    0o644,
+                ),
+            ],
+        },
+        LinkedPkg {
+            name: "sw-host",
+            version: "1.0.0",
+            manifest: json!({
+                "optionalDependencies": { "sw-pkg": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'sw-host';\n", 0o644)],
+        },
         // Package with `bundleDependencies` to verify clean pre-touch fallback under `linked`.
         LinkedPkg {
             name: "bundled-host",
@@ -814,6 +846,48 @@ fn linked_unsupported_cases_fall_back_cleanly_with_parity() {
         "legacy-peer-deps under linked must fall back:\n{lh_err}"
     );
     assert_dir_parity(&lv, &lh, "linked legacy-peer-deps fallback");
+
+    // Case 3: an omitted optional dependency with a nested shrinkwrap falls back cleanly, since
+    // npm expands its inner graph into the store even when `omit` skips the package itself.
+    let sw_tpl = h.path("sw-tpl");
+    fs::create_dir_all(&sw_tpl).unwrap();
+    h.write_npmrc(&sw_tpl, "install-strategy=linked\n");
+    fs::write(
+        sw_tpl.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-omitted-shrinkwrap",
+            "version": "1.0.0",
+            "dependencies": { "sw-host": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &sw_tpl,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let sw_lock: Value =
+        serde_json::from_str(&fs::read_to_string(sw_tpl.join("package-lock.json")).unwrap())
+            .unwrap();
+    // npm 12 no longer records or expands nested shrinkwraps; the case exists only where the
+    // lockfile records one.
+    let nested_shrinkwrap =
+        sw_lock["packages"]["node_modules/sw-pkg"]["hasShrinkwrap"] == json!(true);
+
+    let sv = h.path("sw-vanilla");
+    let sh = h.path("sw-hooked");
+    copy_dir_recursive(&sw_tpl, &sv);
+    copy_dir_recursive(&sw_tpl, &sh);
+    h.vanilla(&sv, &["ci", "--omit=optional", "--no-audit", "--no-fund"]);
+    let sh_out = h.hooked(&sh, &["ci", "--omit=optional", "--no-audit", "--no-fund"]);
+    let sh_err = String::from_utf8_lossy(&sh_out.stderr);
+    if nested_shrinkwrap {
+        assert!(
+            sh_err.contains("fast-path status=fallback"),
+            "omitted nested shrinkwrap under linked must fall back:\n{sh_err}"
+        );
+    }
+    assert_dir_parity(&sv, &sh, "linked omitted nested shrinkwrap fallback");
 }
 
 #[test]

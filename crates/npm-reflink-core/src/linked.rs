@@ -483,6 +483,11 @@ pub(crate) fn build_linked_plan(
                         .to_owned(),
             });
         }
+        // `#externalProxy` expands a nested shrinkwrap's inner graph into the outer one
+        // (`isolated-reifier.js#L149-L193`), omitted or not, as eligibility does for planned ones.
+        if entry.has_shrinkwrap {
+            return Err(IneligibleReason::NestedShrinkwrap { path: loc.clone() });
+        }
         if entry.link {
             // A non-workspace link target is a local proxy in `makeIdealGraph`, omitted or not.
             let target = entry
