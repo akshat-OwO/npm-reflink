@@ -24,7 +24,16 @@ pub(crate) use errln;
 
 /// Writes `args` to stderr and ignores any error: there is nowhere left to report it.
 pub fn write_err(args: fmt::Arguments<'_>) {
-    let _ = io::stderr().lock().write_fmt(args);
+    write_line_to(&mut io::stderr().lock(), args);
+}
+
+/// Formats `args` in memory and writes them with one `write_all`.
+///
+/// `io::Stderr` is unbuffered, so `write_fmt` would issue one `write(2)` per format piece. The
+/// worker shares stderr with npm under `NPM_REFLINK_DEBUG`, and npm's lines would land in the
+/// middle of ours. A single write of at most `PIPE_BUF` bytes reaches a pipe in one piece.
+fn write_line_to(out: &mut impl Write, args: fmt::Arguments<'_>) {
+    let _ = out.write_all(fmt::format(args).as_bytes());
 }
 
 /// Writes a command's output to stdout and returns the command's exit code.
@@ -53,7 +62,52 @@ mod tests {
         process::ExitCode,
     };
 
-    use super::write_out;
+    use super::{write_line_to, write_out};
+
+    /// A writer that records each `write` call separately.
+    #[derive(Default)]
+    struct Calls(Vec<String>);
+
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn diagnostic_line_is_one_write() {
+        let response = serde_json::json!({ "id": 7, "ok": true, "result": { "files": [1, 2] } });
+        let mut out = Calls::default();
+        write_line_to(
+            &mut out,
+            format_args!(
+                "{}\n",
+                format_args!(
+                    "[npm-reflink] worker {} -> {response} in {:.2}ms",
+                    "extract", 1.5
+                )
+            ),
+        );
+        assert_eq!(
+            out.0,
+            [format!(
+                "[npm-reflink] worker extract -> {response} in 1.50ms\n"
+            )]
+        );
+    }
+
+    #[test]
+    fn diagnostic_write_errors_are_ignored() {
+        write_line_to(
+            &mut Failing(io::ErrorKind::BrokenPipe),
+            format_args!("{}\n", 1),
+        );
+    }
 
     /// A writer that fails every write with `kind`.
     struct Failing(io::ErrorKind);
