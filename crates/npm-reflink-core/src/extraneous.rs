@@ -1,0 +1,820 @@
+//! Lockfile entries marked `"extraneous": true`: which ones npm's Arborist prunes, and the
+//! `package-lock.json` `npm install` saves without them.
+//!
+//! `buildIdealTree` reloads the lockfile with `loadVirtual({ root })`, which marks the dependency
+//! flags suspect (`load-virtual.js` `#loadFromShrinkwrap`), resets every node's flags, and runs
+//! `calcDepFlags`. `#fixDepFlags` then calls `#idealTreePrune`, which detaches every node left
+//! `extraneous` together with everything below it (`build-ideal-tree.js`). `npm install` always
+//! does this. `npm ci` does it since npm 11.11.1, where `lib/commands/ci.js` loads the lockfile
+//! with a separate Arborist (`virtualArb`, npm/cli#9083); before that, `ci` reused the Arborist
+//! whose virtual tree was already loaded, so `loadVirtual({ root })` returned early, the flags
+//! were never suspect, and the extraneous entries were installed.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use crate::{
+    eligibility::{normalize_relpath, parent_resolve_dir, resolve_link_target},
+    lockfile::LockfilePackage,
+};
+
+/// Which edges keep a package from staying `extraneous` in the active npm's `calcDepFlags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerOptionalRule {
+    /// Every edge counts (`calc-dep-flags.js` built on `treeverse`, npm 10 and npm 11.0.0 to
+    /// 11.6.2).
+    Counts,
+    /// An optional peer edge leaves its target extraneous ("only optional peer dependencies
+    /// should stay extraneous", npm 11.6.3+ and 12).
+    Ignored,
+}
+
+/// The edge types `node.js` `#loadDeps` creates, later types replacing earlier ones: `peer` and
+/// `peerOptional` (unless `legacy-peer-deps`), then `prod`, `optional`, and `dev` (top nodes
+/// only).
+fn edges_out<'a>(
+    entry: &'a LockfilePackage<'a>,
+    is_top: bool,
+    legacy_peer_deps: bool,
+) -> BTreeMap<&'a str, bool> {
+    // name -> whether the edge is `peerOptional`
+    let mut edges: BTreeMap<&'a str, bool> = BTreeMap::new();
+    if !legacy_peer_deps {
+        for name in entry.peer_dependencies.keys() {
+            let peer_optional = entry
+                .peer_dependencies_meta
+                .get(name.as_ref())
+                .is_some_and(|m| m.optional);
+            edges.insert(name.as_ref(), peer_optional);
+        }
+    }
+    for name in entry
+        .dependencies
+        .keys()
+        .chain(entry.optional_dependencies.keys())
+    {
+        edges.insert(name.as_ref(), false);
+    }
+    if is_top {
+        for name in entry.dev_dependencies.keys() {
+            edges.insert(name.as_ref(), false);
+        }
+    }
+    edges
+}
+
+/// [`crate::eligibility::resolve_raw_dep_location`] building each candidate location in
+/// `candidate` instead of a new string.
+fn resolve_raw<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+    candidate: &mut String,
+) -> Option<&'a str> {
+    let mut cur = from_loc;
+    loop {
+        candidate.clear();
+        if !cur.is_empty() {
+            candidate.push_str(cur);
+            candidate.push('/');
+        }
+        candidate.push_str("node_modules/");
+        candidate.push_str(dep_name);
+        if let Some((key, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
+}
+
+/// The lockfile locations npm's `calcDepFlags` leaves `extraneous`: every non-root entry no edge
+/// reaches from the root and the workspaces, other than the resolve parents of reached entries
+/// (`calc-dep-flags.js`: "Unset extraneous from all parents to avoid removal of children").
+pub(crate) fn computed_extraneous<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    rule: PeerOptionalRule,
+) -> BTreeSet<&'a str> {
+    fn reach<'a>(loc: &'a str, reached: &mut BTreeSet<&'a str>, queue: &mut Vec<&'a str>) {
+        if reached.insert(loc) {
+            queue.push(loc);
+        }
+    }
+
+    let mut reached: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: Vec<&'a str> = Vec::new();
+    let mut candidate = String::new();
+    reach("", &mut reached, &mut queue);
+    // The root's `workspace` edges point at the `node_modules/<name>` links of the workspaces.
+    for (loc, entry) in packages {
+        if entry.link
+            && resolve_link_target(packages, entry).is_some_and(|t| workspace_paths.contains(t))
+            && loc
+                .strip_prefix("node_modules/")
+                .is_some_and(|name| !name.contains("/node_modules/"))
+        {
+            reach(loc.as_ref(), &mut reached, &mut queue);
+        }
+    }
+
+    while let Some(loc) = queue.pop() {
+        let Some(entry) = packages.get(loc) else {
+            continue;
+        };
+        if entry.link {
+            if let Some(target) = resolve_link_target(packages, entry) {
+                reach(target, &mut reached, &mut queue);
+            }
+            continue;
+        }
+        let is_top = loc.is_empty() || workspace_paths.contains(loc);
+        for (name, peer_optional) in edges_out(entry, is_top, legacy_peer_deps) {
+            if peer_optional && rule == PeerOptionalRule::Ignored {
+                continue;
+            }
+            if let Some(target) = resolve_raw(packages, loc, name, &mut candidate) {
+                reach(target, &mut reached, &mut queue);
+            }
+        }
+    }
+
+    let mut kept: BTreeSet<&str> = BTreeSet::new();
+    for &loc in &reached {
+        let mut cur = loc;
+        while !cur.is_empty() && kept.insert(cur) {
+            cur = parent_resolve_dir(cur);
+        }
+    }
+    packages
+        .keys()
+        .map(AsRef::as_ref)
+        .filter(|loc| !loc.is_empty() && !kept.contains(loc))
+        .collect()
+}
+
+fn flagged<'a>(packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>) -> BTreeSet<&'a str> {
+    packages
+        .iter()
+        .filter(|(loc, entry)| !loc.is_empty() && entry.extraneous)
+        .map(|(loc, _)| loc.as_ref())
+        .collect()
+}
+
+/// The extraneous entries whose parent folder has no lockfile entry, such as
+/// `packages/a/node_modules/@scope/dom/node_modules/x` without
+/// `packages/a/node_modules/@scope/dom`. Arborist attaches such a node to the nearest folder it
+/// knows as an `fsChild`, not as a child (`node.js` `root` setter), so `#idealTreePrune`'s
+/// `node.parent = null` leaves it in the tree: no npm installs it, `npm install` keeps it in
+/// `package-lock.json`, and every npm lists it in the Hidden Lockfile of a `hoisted` install
+/// (not of a `linked` one).
+///
+/// Returns why npm's handling can't be reproduced when such an entry is a link or has entries
+/// below it.
+pub(crate) fn orphaned<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Result<BTreeSet<&'a str>, (String, String)> {
+    let orphans: BTreeSet<&'a str> = flagged(packages)
+        .into_iter()
+        .filter(|loc| {
+            let parent = parent_resolve_dir(loc);
+            !parent.is_empty() && !packages.contains_key(parent)
+        })
+        .collect();
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if orphans.contains(loc) && entry.link {
+            return Err((loc.to_owned(), "the entry is a link".to_owned()));
+        }
+        if let Some(orphan) = orphans
+            .iter()
+            .find(|o| loc != **o && is_at_or_below(loc, o))
+        {
+            return Err((
+                (*orphan).to_owned(),
+                format!("its parent folder has no entry, and `{loc}` lies below it"),
+            ));
+        }
+    }
+    Ok(orphans)
+}
+
+/// The entries `#idealTreePrune` removes, and the [`orphaned`] ones it leaves.
+pub(crate) type Unplanned<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>);
+
+/// The lockfile locations `#idealTreePrune` removes, and the [`orphaned`] entries it leaves: the
+/// entries flagged `extraneous` and every entry below one. Returns why the prune can't be
+/// reproduced exactly when npm would compute a different extraneous set than the lockfile
+/// records (`rules` lists every `calcDepFlags` the active npm may run), or when a pruned entry is
+/// a link, a link's target, or a workspace.
+pub(crate) fn pruned_locations<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    rules: &[PeerOptionalRule],
+) -> Result<Unplanned<'a>, (String, String)> {
+    let flagged = flagged(packages);
+    let orphans = orphaned(packages)?;
+    for &rule in rules {
+        let computed = computed_extraneous(packages, workspace_paths, legacy_peer_deps, rule);
+        if let Some(&loc) = computed.symmetric_difference(&flagged).next() {
+            let detail = if flagged.contains(loc) {
+                "npm finds a dependency on this entry, so it keeps it and clears the flag"
+            } else {
+                "nothing depends on this entry, so npm prunes it although the lockfile doesn't \
+                 mark it extraneous"
+            };
+            return Err((loc.to_owned(), detail.to_owned()));
+        }
+    }
+
+    let mut pruned: BTreeSet<&'a str> = BTreeSet::new();
+    for loc in packages.keys().map(AsRef::as_ref) {
+        if !orphans.contains(loc) && flagged.iter().any(|f| is_at_or_below(loc, f)) {
+            pruned.insert(loc);
+        }
+    }
+
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if pruned.contains(loc) && entry.link {
+            return Err((loc.to_owned(), "the entry is a link".to_owned()));
+        }
+        if pruned.contains(loc) && workspace_paths.contains(loc) {
+            return Err((loc.to_owned(), "the entry is a workspace".to_owned()));
+        }
+        if !pruned.contains(loc)
+            && let Some(target) = resolve_link_target(packages, entry)
+            && pruned.contains(target)
+        {
+            return Err((
+                target.to_owned(),
+                format!("the entry is the target of the link `{loc}`"),
+            ));
+        }
+    }
+    Ok((pruned, orphans))
+}
+
+/// Whether `loc` is `ancestor` or lies below it.
+fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
+    loc == ancestor
+        || loc
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+// ----------------------------------------------------------------------------
+// The lockfile `npm install` saves
+// ----------------------------------------------------------------------------
+
+/// One member of a JSON object, by byte offsets into the source text.
+struct Member {
+    key: String,
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+/// A replacement of `raw[start..end]`.
+struct Edit {
+    start: usize,
+    end: usize,
+    with: &'static str,
+}
+
+/// Removes the `pruned` entries from the lockfile text `raw`: from `packages`, and for a
+/// `lockfileVersion` 2 lockfile also from the legacy `dependencies` tree, which lists a link's
+/// target's children under the link (`shrinkwrap.js` `#buildLegacyLockfile`). A legacy
+/// `dependencies` object left empty goes away with its key, and an emptied `packages` object
+/// becomes `{}`, as `JSON.stringify` writes it.
+///
+/// Every other byte stays as it is. npm's rewrite matches this only when it would leave the rest
+/// of the lockfile unchanged, which the Fast-Path Install already relies on for `npm install`.
+pub(crate) fn remove_entries(
+    raw: &str,
+    pruned: &BTreeSet<&str>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+) -> Result<String, String> {
+    let b = raw.as_bytes();
+    let start = skip_ws(b, 0);
+    if b.get(start) != Some(&b'{') {
+        return Err("the lockfile is not a JSON object".to_owned());
+    }
+    let (top, _) = object_members(b, start)?;
+    let mut edits: Vec<Edit> = Vec::new();
+
+    let packages_member = top
+        .iter()
+        .find(|m| m.key == "packages")
+        .ok_or("the lockfile has no `packages`")?;
+    let (entries, _) = object_members(b, packages_member.value_start)?;
+    let remove: Vec<bool> = entries
+        .iter()
+        .map(|m| pruned.contains(m.key.as_str()))
+        .collect();
+    let removed = remove.iter().filter(|r| **r).count();
+    if removed != pruned.len() {
+        return Err("`packages` lists an entry twice or misses one".to_owned());
+    }
+    removal_edits(b, packages_member, &entries, &remove, &mut edits);
+
+    if let Some(legacy) = top.iter().find(|m| m.key == "dependencies") {
+        let (legacy_edits, emptied) = prune_legacy(b, legacy.value_start, "", pruned, packages)?;
+        if emptied {
+            let remove: Vec<bool> = top.iter().map(|m| m.key == "dependencies").collect();
+            let top_member = Member {
+                key: String::new(),
+                key_start: start,
+                value_start: start,
+                value_end: 0,
+            };
+            removal_edits(b, &top_member, &top, &remove, &mut edits);
+        } else {
+            edits.extend(legacy_edits);
+        }
+    }
+
+    edits.sort_by_key(|e| e.start);
+    let mut out = String::with_capacity(raw.len());
+    let mut at = 0;
+    for edit in edits {
+        if edit.start < at {
+            return Err("overlapping lockfile edits".to_owned());
+        }
+        out.push_str(&raw[at..edit.start]);
+        out.push_str(edit.with);
+        at = edit.end;
+    }
+    out.push_str(&raw[at..]);
+    Ok(out)
+}
+
+/// Edits that remove the members of `obj` (whose value starts at `obj.value_start`) marked in
+/// `remove`, keeping the separators of the members that stay. Removing every member leaves `{}`.
+fn removal_edits(
+    b: &[u8],
+    obj: &Member,
+    members: &[Member],
+    remove: &[bool],
+    edits: &mut Vec<Edit>,
+) {
+    let Some(last_kept) = remove.iter().rposition(|r| !r) else {
+        if !members.is_empty() {
+            let end = members
+                .last()
+                .map_or(obj.value_start, |m| skip_ws(b, m.value_end) + 1);
+            edits.push(Edit {
+                start: obj.value_start,
+                end,
+                with: "{}",
+            });
+        }
+        return;
+    };
+    for (i, member) in members.iter().enumerate() {
+        if !remove[i] {
+            continue;
+        }
+        if i < last_kept {
+            // The member, its comma, and the whitespace up to the next member.
+            edits.push(Edit {
+                start: member.key_start,
+                end: members[i + 1].key_start,
+                with: "",
+            });
+        } else if i == last_kept + 1 {
+            // Every member after the last kept one, with the comma that precedes them.
+            let end = members.last().map_or(member.value_end, |m| m.value_end);
+            edits.push(Edit {
+                start: members[last_kept].value_end,
+                end,
+                with: "",
+            });
+        }
+    }
+}
+
+/// Removes the pruned entries from a legacy `dependencies` object whose value starts at
+/// `obj_start`, under the entry at real location `parent`. Returns the edits and whether every
+/// member goes, in which case the caller removes the whole `dependencies` member instead.
+fn prune_legacy(
+    b: &[u8],
+    obj_start: usize,
+    parent: &str,
+    pruned: &BTreeSet<&str>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+) -> Result<(Vec<Edit>, bool), String> {
+    if b.get(obj_start) != Some(&b'{') {
+        return Err("a legacy `dependencies` value is not an object".to_owned());
+    }
+    let (members, _) = object_members(b, obj_start)?;
+    let mut edits = Vec::new();
+    let mut remove = Vec::with_capacity(members.len());
+    for member in &members {
+        let loc = if parent.is_empty() {
+            format!("node_modules/{}", member.key)
+        } else {
+            format!("{parent}/node_modules/{}", member.key)
+        };
+        if pruned.contains(loc.as_str()) {
+            remove.push(true);
+            continue;
+        }
+        remove.push(false);
+        let entry = packages.get(loc.as_str()).ok_or_else(|| {
+            format!("the legacy `dependencies` entry `{loc}` is not in `packages`")
+        })?;
+        if b.get(member.value_start) != Some(&b'{') {
+            return Err(format!(
+                "the legacy `dependencies` entry `{loc}` is not an object"
+            ));
+        }
+        let (fields, _) = object_members(b, member.value_start)?;
+        if fields.iter().any(|f| f.key == "extraneous") {
+            return Err(format!(
+                "the legacy `dependencies` entry `{loc}` stays and is marked extraneous"
+            ));
+        }
+        let Some(nested) = fields.iter().find(|f| f.key == "dependencies") else {
+            continue;
+        };
+        let real = match entry.link.then_some(entry.resolved.as_deref()).flatten() {
+            Some(target) => normalize_relpath(target),
+            None => loc,
+        };
+        let (nested_edits, emptied) = prune_legacy(b, nested.value_start, &real, pruned, packages)?;
+        if emptied {
+            let remove_fields: Vec<bool> = fields.iter().map(|f| f.key == "dependencies").collect();
+            removal_edits(b, member, &fields, &remove_fields, &mut edits);
+        } else {
+            edits.extend(nested_edits);
+        }
+    }
+    let emptied = !members.is_empty() && remove.iter().all(|r| *r);
+    if !emptied {
+        let obj = Member {
+            key: String::new(),
+            key_start: obj_start,
+            value_start: obj_start,
+            value_end: 0,
+        };
+        removal_edits(b, &obj, &members, &remove, &mut edits);
+    }
+    Ok((edits, emptied))
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b
+        .get(i)
+        .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The end (exclusive) of the string starting at `b[i] == '"'`.
+fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
+    let mut j = i + 1;
+    while let Some(&c) = b.get(j) {
+        match c {
+            b'"' => return Ok(j + 1),
+            b'\\' => j += 2,
+            _ => j += 1,
+        }
+    }
+    Err("unterminated string in the lockfile".to_owned())
+}
+
+/// The end (exclusive) of the JSON value starting at `b[i]`.
+fn scan_value(b: &[u8], i: usize) -> Result<usize, String> {
+    match b.get(i) {
+        Some(b'"') => scan_string(b, i),
+        Some(b'{') => object_members(b, i).map(|(_, end)| end),
+        Some(b'[') => {
+            let mut j = skip_ws(b, i + 1);
+            if b.get(j) == Some(&b']') {
+                return Ok(j + 1);
+            }
+            loop {
+                j = skip_ws(b, scan_value(b, j)?);
+                match b.get(j) {
+                    Some(b',') => j = skip_ws(b, j + 1),
+                    Some(b']') => return Ok(j + 1),
+                    _ => return Err("malformed array in the lockfile".to_owned()),
+                }
+            }
+        }
+        Some(_) => {
+            let mut j = i;
+            while b
+                .get(j)
+                .is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                j += 1;
+            }
+            if j == i {
+                return Err("malformed value in the lockfile".to_owned());
+            }
+            Ok(j)
+        }
+        None => Err("truncated lockfile".to_owned()),
+    }
+}
+
+/// The members of the object starting at `b[i] == '{'`, and the end (exclusive) of the object.
+fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
+    let mut members = Vec::new();
+    let mut j = skip_ws(b, i + 1);
+    if b.get(j) == Some(&b'}') {
+        return Ok((members, j + 1));
+    }
+    loop {
+        if b.get(j) != Some(&b'"') {
+            return Err("malformed object key in the lockfile".to_owned());
+        }
+        let key_end = scan_string(b, j)?;
+        let key: String = std::str::from_utf8(&b[j..key_end])
+            .ok()
+            .and_then(|k| serde_json::from_str(k).ok())
+            .ok_or("malformed object key in the lockfile")?;
+        let colon = skip_ws(b, key_end);
+        if b.get(colon) != Some(&b':') {
+            return Err("malformed object in the lockfile".to_owned());
+        }
+        let value_start = skip_ws(b, colon + 1);
+        let value_end = scan_value(b, value_start)?;
+        members.push(Member {
+            key,
+            key_start: j,
+            value_start,
+            value_end,
+        });
+        j = skip_ws(b, value_end);
+        match b.get(j) {
+            Some(b',') => j = skip_ws(b, j + 1),
+            Some(b'}') => return Ok((members, j + 1)),
+            _ => return Err("malformed object in the lockfile".to_owned()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lockfile::Lockfile;
+
+    fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
+        let lock = Lockfile::parse(raw).unwrap();
+        let pruned: BTreeSet<&str> = locs.iter().copied().collect();
+        remove_entries(raw, &pruned, lock.packages.as_ref().unwrap())
+    }
+
+    /// `JSON.stringify(value, null, 2) + "\n"`, as npm writes a lockfile.
+    fn npm_text(value: &serde_json::Value) -> String {
+        format!("{}\n", serde_json::to_string_pretty(value).unwrap())
+    }
+
+    #[test]
+    fn removes_middle_and_trailing_entries_like_json_stringify() {
+        let full = serde_json::json!({
+            "name": "root",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "root", "dependencies": { "a": "1.0.0" } },
+                "node_modules/a": { "version": "1.0.0" },
+                "node_modules/a/node_modules/x": { "version": "1.0.0", "extraneous": true },
+                "node_modules/b": { "version": "1.0.0" },
+                "node_modules/y": { "version": "1.0.0", "extraneous": true },
+                "node_modules/z": { "version": "1.0.0", "extraneous": true }
+            }
+        });
+        let mut expected = full.clone();
+        let packages = expected["packages"].as_object_mut().unwrap();
+        for loc in [
+            "node_modules/a/node_modules/x",
+            "node_modules/y",
+            "node_modules/z",
+        ] {
+            packages.remove(loc);
+        }
+        // `serde_json` sorts keys; the fixture is written in sorted order on purpose.
+        let out = prune(
+            &npm_text(&full),
+            &[
+                "node_modules/a/node_modules/x",
+                "node_modules/y",
+                "node_modules/z",
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, npm_text(&expected));
+    }
+
+    #[test]
+    fn keeps_crlf_and_tab_indentation() {
+        let raw = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/x\": {\r\n\t\t\t\"extraneous\": true\r\n\t\t}\r\n\t}\r\n}\r\n";
+        let out = prune(raw, &["node_modules/x"]).unwrap();
+        assert_eq!(
+            out,
+            "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {}\r\n\t}\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn prunes_the_legacy_tree_and_drops_emptied_dependencies() {
+        let full = serde_json::json!({
+            "dependencies": {
+                "a": { "version": "file:packages/a", "requires": { "k": "1.0.0" },
+                       "dependencies": { "even": { "extraneous": true, "version": "1.0.0" } } },
+                "is-number": { "dependencies": { "odd": { "extraneous": true, "version": "3.0.1" } },
+                               "version": "7.0.0" },
+                "k": { "version": "1.0.0" }
+            },
+            "lockfileVersion": 2,
+            "packages": {
+                "": { "workspaces": ["packages/a"] },
+                "node_modules/a": { "link": true, "resolved": "packages/a" },
+                "node_modules/is-number": { "version": "7.0.0" },
+                "node_modules/is-number/node_modules/odd": { "extraneous": true, "version": "3.0.1" },
+                "node_modules/k": { "version": "1.0.0" },
+                "packages/a": { "version": "1.0.0" },
+                "packages/a/node_modules/even": { "extraneous": true, "version": "1.0.0" }
+            }
+        });
+        let mut expected = full.clone();
+        expected["dependencies"]["a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dependencies");
+        expected["dependencies"]["is-number"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dependencies");
+        for loc in [
+            "node_modules/is-number/node_modules/odd",
+            "packages/a/node_modules/even",
+        ] {
+            expected["packages"].as_object_mut().unwrap().remove(loc);
+        }
+        let out = prune(
+            &npm_text(&full),
+            &[
+                "node_modules/is-number/node_modules/odd",
+                "packages/a/node_modules/even",
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, npm_text(&expected));
+    }
+
+    #[test]
+    fn a_kept_legacy_entry_marked_extraneous_is_an_error() {
+        let full = serde_json::json!({
+            "dependencies": { "k": { "extraneous": true, "version": "1.0.0" } },
+            "lockfileVersion": 2,
+            "packages": { "": {}, "node_modules/k": { "version": "1.0.0" } }
+        });
+        assert!(prune(&npm_text(&full), &[]).is_err());
+    }
+
+    fn lock(packages: serde_json::Value) -> String {
+        serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
+    }
+
+    fn pruned_set(
+        raw: &str,
+        ws: &[&str],
+        rules: &[PeerOptionalRule],
+    ) -> Result<Vec<String>, String> {
+        let lock = Lockfile::parse(raw).unwrap();
+        let ws: BTreeSet<String> = ws.iter().map(|s| (*s).to_owned()).collect();
+        pruned_locations(lock.packages.as_ref().unwrap(), &ws, false, rules)
+            .map(|(s, _)| s.into_iter().map(str::to_owned).collect())
+            .map_err(|(loc, _)| loc)
+    }
+
+    #[test]
+    fn prunes_flagged_entries_and_everything_below_them() {
+        let raw = lock(serde_json::json!({
+            "": { "dependencies": { "a": "1" } },
+            "node_modules/a": { "version": "1.0.0" },
+            "node_modules/x": { "version": "1.0.0", "extraneous": true,
+                                "dependencies": { "y": "1" } },
+            "node_modules/x/node_modules/y": { "version": "1.0.0", "extraneous": true }
+        }));
+        assert_eq!(
+            pruned_set(
+                &raw,
+                &[],
+                &[PeerOptionalRule::Ignored, PeerOptionalRule::Counts]
+            )
+            .unwrap(),
+            vec!["node_modules/x", "node_modules/x/node_modules/y"]
+        );
+    }
+
+    #[test]
+    fn a_flag_npm_would_clear_or_add_cannot_be_reproduced() {
+        // `a` depends on `x`, so npm clears the stale flag.
+        let stale = lock(serde_json::json!({
+            "": { "dependencies": { "a": "1" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "x": "1" } },
+            "node_modules/x": { "version": "1.0.0", "extraneous": true }
+        }));
+        assert_eq!(
+            pruned_set(&stale, &[], &[PeerOptionalRule::Ignored]),
+            Err("node_modules/x".to_owned())
+        );
+        // Nothing depends on `z`, yet the lockfile doesn't flag it.
+        let unflagged = lock(serde_json::json!({
+            "": {},
+            "node_modules/w": { "version": "1.0.0", "extraneous": true },
+            "node_modules/z": { "version": "1.0.0" }
+        }));
+        assert_eq!(
+            pruned_set(&unflagged, &[], &[PeerOptionalRule::Ignored]),
+            Err("node_modules/z".to_owned())
+        );
+    }
+
+    #[test]
+    fn optional_peers_depend_on_the_calc_dep_flags_of_the_npm() {
+        let raw = lock(serde_json::json!({
+            "": { "dependencies": { "a": "1" } },
+            "node_modules/a": { "version": "1.0.0", "peerDependencies": { "p": "1" },
+                                "peerDependenciesMeta": { "p": { "optional": true } } },
+            "node_modules/p": { "version": "1.0.0", "extraneous": true }
+        }));
+        assert_eq!(
+            pruned_set(&raw, &[], &[PeerOptionalRule::Ignored]).unwrap(),
+            vec!["node_modules/p"]
+        );
+        assert_eq!(
+            pruned_set(&raw, &[], &[PeerOptionalRule::Counts]),
+            Err("node_modules/p".to_owned())
+        );
+    }
+
+    #[test]
+    fn workspace_dependencies_and_resolve_parents_stay() {
+        let raw = lock(serde_json::json!({
+            "": { "workspaces": ["packages/a"] },
+            "node_modules/a": { "link": true, "resolved": "packages/a" },
+            "packages/a": { "version": "1.0.0", "devDependencies": { "k": "1" } },
+            "packages/a/node_modules/k": { "version": "1.0.0" },
+            "packages/a/node_modules/even": { "version": "1.0.0", "extraneous": true }
+        }));
+        assert_eq!(
+            pruned_set(&raw, &["packages/a"], &[PeerOptionalRule::Ignored]).unwrap(),
+            vec!["packages/a/node_modules/even"]
+        );
+    }
+
+    #[test]
+    fn orphans_stay_and_entries_below_them_fall_back() {
+        let raw = lock(serde_json::json!({
+            "": { "workspaces": ["packages/a"] },
+            "node_modules/a": { "link": true, "resolved": "packages/a" },
+            "packages/a": { "version": "1.0.0" },
+            "packages/a/node_modules/@t/dom/node_modules/x": { "version": "1.0.0", "extraneous": true },
+            "packages/a/node_modules/y": { "version": "1.0.0", "extraneous": true }
+        }));
+        let lock = Lockfile::parse(&raw).unwrap();
+        let ws: BTreeSet<String> = ["packages/a".to_owned()].into();
+        let (pruned, orphans) = pruned_locations(
+            lock.packages.as_ref().unwrap(),
+            &ws,
+            false,
+            &[PeerOptionalRule::Ignored],
+        )
+        .unwrap();
+        assert_eq!(
+            pruned.into_iter().collect::<Vec<_>>(),
+            vec!["packages/a/node_modules/y"]
+        );
+        assert_eq!(
+            orphans.into_iter().collect::<Vec<_>>(),
+            vec!["packages/a/node_modules/@t/dom/node_modules/x"]
+        );
+
+        let below = lock_text_with_child_of_orphan();
+        let lock = Lockfile::parse(&below).unwrap();
+        assert!(orphaned(lock.packages.as_ref().unwrap()).is_err());
+    }
+
+    fn lock_text_with_child_of_orphan() -> String {
+        lock(serde_json::json!({
+            "": {},
+            "node_modules/gone/node_modules/x": { "version": "1.0.0", "extraneous": true },
+            "node_modules/gone/node_modules/x/node_modules/z": { "version": "1.0.0", "extraneous": true }
+        }))
+    }
+}

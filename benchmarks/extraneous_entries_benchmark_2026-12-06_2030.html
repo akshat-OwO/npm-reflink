@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>npm-reflink — extraneous lockfile entries on the Fast-Path (#101) A/B Benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #ffffff;
+    --foreground: #191919;
+    --muted: #f3f4f6;
+    --muted-foreground: #666666;
+    --card: #ffffff;
+    --border: #e2e2e2;
+    --ring: #257de0;
+    --popover: #ffffff;
+    --popover-foreground: #191919;
+    --fast: #2370cd;
+    --base-bar: #94a3b8;
+    --npm-bar: #cbd5e1;
+    --slow: #dc3c3d;
+    --good: #15803d;
+    --good-bg: #dcfce7;
+    --bad: #c62828;
+    --neutral-bg: #f1f5f9;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: #171717;
+      --foreground: #efefef;
+      --muted: #262626;
+      --muted-foreground: #a3a3a3;
+      --card: #1d1d1d;
+      --border: #333333;
+      --ring: #338ced;
+      --popover: #242424;
+      --popover-foreground: #efefef;
+      --fast: #3b93f7;
+      --base-bar: #64748b;
+      --npm-bar: #475569;
+      --slow: #eb6263;
+      --good: #4ade80;
+      --good-bg: #14532d;
+      --bad: #f87171;
+      --neutral-bg: #262626;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .viz { max-width: 1040px; margin: 0 auto; padding: 26px 18px 48px; }
+  .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--fast) 14%, transparent);
+    color: var(--fast);
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 30px 0 4px; letter-spacing: -0.005em; }
+  h3 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .tile {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+  }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .v { font-size: 24px; font-weight: 700; margin: 3px 0; font-variant-numeric: tabular-nums; }
+  .tile .v.good { color: var(--good); }
+  .tile .v.fast { color: var(--fast); }
+  .tile .d { font-size: 12px; color: var(--muted-foreground); }
+
+  .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  @media (max-width: 820px) { .charts-grid { grid-template-columns: 1fr; } }
+  .panel {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted-foreground); margin: -4px 0 12px; }
+  .chart-svg { width: 100%; height: auto; display: block; font-variant-numeric: tabular-nums; }
+
+  .legend {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 10px 0 0;
+  }
+  .legend .sw {
+    display: inline-block;
+    width: 13px;
+    height: 10px;
+    border-radius: 3px;
+    vertical-align: -1px;
+    margin-right: 5px;
+  }
+
+  .seg { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 10px; }
+  .seg button {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--foreground);
+    color: var(--background);
+    border-color: var(--foreground);
+  }
+
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .badge.faster { background: color-mix(in oklab, var(--fast) 16%, transparent); color: var(--fast); }
+  .badge.same { background: var(--neutral-bg); color: var(--muted-foreground); }
+  td.good { color: var(--good); font-weight: 650; }
+  td.dim { color: var(--muted-foreground); }
+
+  .callout {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--fast);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 11px 14px;
+    margin-top: 16px;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+  .callout strong { color: var(--foreground); }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<div class="viz">
+  <span class="eyebrow">A/B Benchmark · Issue #101 · extraneous lockfile entries</span>
+  <h1><code>"extraneous": true</code> lockfiles on the Fast-Path vs. <code>origin/main</code> (Extract Hook)</h1>
+  <p class="sub">
+    Interleaved same-machine A/B runs on <code>WordPress/gutenberg</code> at <code>b57a0d1</code> (3,413 lockfile entries, 3 of them <code>"extraneous": true</code>) installed with <code>--install-strategy=hoisted</code>, unmodified <code>gutenberg</code> (<code>install-strategy=linked</code>, which still falls back for another reason), and a <code>microsoft/TypeScript</code> control without extraneous entries. This branch is compared against <code>origin/main</code> (<code>18ba0ed</code>) and plain <code>npm 11.21.3</code> on Linux ext4 (x86_64, 4 vCPU, Node <code>v24.22.1</code>), every install with <code>--ignore-scripts</code>.
+    Extends <a href="benchmark_2026-12-05_1850.html" style="color:var(--fast)">benchmark_2026-12-05_1850.html</a> and <a href="engine_strict_benchmark_2026-12-06_1645.html" style="color:var(--fast)">engine_strict_benchmark_2026-12-06_1645.html</a>.
+  </p>
+
+  <div class="tiles">
+    <div class="tile">
+      <div class="k"><code>gutenberg</code> (hoisted) warm <code>npm ci</code></div>
+      <div class="v fast">2.68× faster</div>
+      <div class="d"><code>8155 → 3045 ms</code> mean (<code>11.2×</code> vs plain <code>npm ci</code> <code>34120 ms</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k"><code>gutenberg</code> (hoisted) repeat <code>npm install</code></div>
+      <div class="v fast">31.8× faster</div>
+      <div class="d"><code>5361 → 168 ms</code> mean via Fast-Path <code>noop</code> (<code>28.3×</code> vs plain <code>npm</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k"><code>typescript</code> control (no extraneous entries)</div>
+      <div class="v good">0 regression</div>
+      <div class="d"><code>153.0 → 153.7 ms</code> warm <code>ci</code> &amp; <code>47.9 → 47.1 ms</code> repeat (n=15, within σ)</div>
+    </div>
+    <div class="tile">
+      <div class="k">Unmodified <code>gutenberg</code> (linked, still falls back)</div>
+      <div class="v good">within σ</div>
+      <div class="d"><code>15071 ± 1113 → 15558 ± 2223 ms</code> warm <code>ci</code>; <code>plan</code> <code>+16 ms</code> median</div>
+    </div>
+  </div>
+
+  <h2>What unlocked for lockfiles with extraneous entries</h2>
+  <p class="sub">
+    Previously, any lockfile entry marked <code>"extraneous": true</code> sent the install to npm and the Extract Hook. The branch now does what the running npm does: <code>npm install</code>, and <code>npm ci</code> since npm 11.11.1 (probed from <code>lib/commands/ci.js</code>), prune the entries npm's <code>calcDepFlags</code> leaves extraneous, and <code>npm install</code> saves <code>package-lock.json</code> without them; an older <code>npm ci</code> installs them. Entries whose parent folder has no lockfile entry, like Gutenberg's three under <code>packages/core-data/node_modules/@testing-library/dom</code>, are never installed and stay in the lockfile and the hoisted Hidden Lockfile, as with npm. Shorter bars are better.
+  </p>
+
+  <div class="charts-grid">
+    <div class="panel">
+      <h3><code>gutenberg</code> with <code>--install-strategy=hoisted</code> (ms)</h3>
+      <p class="panel-sub">Plain <code>npm</code> vs. <code>origin/main</code> (fallback to Extract Hook) vs. Fast-Path Install; bars scaled per scenario</p>
+      <svg class="chart-svg" id="chart-gain" viewBox="0 0 470 210"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--npm-bar)"></span>plain npm</span>
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main (fallback)</span>
+        <span><span class="sw" style="background:var(--fast)"></span>Fast-Path (#101)</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Regression check — control, fallback path &amp; <code>plan</code> (ms)</h3>
+      <p class="panel-sub"><code>origin/main</code> vs. Branch (#101); bars scaled per row</p>
+      <svg class="chart-svg" id="chart-control" viewBox="0 0 470 210"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main</span>
+        <span><span class="sw" style="background:var(--good)"></span>Branch (#101)</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>Detailed A/B measurements</h2>
+  <p class="sub">Interleaved runs with a rotating tool order, a fresh tree before every <code>npm ci</code>, the original <code>package-lock.json</code> restored before every run, and an isolated Package Store and npm cache per tool, all filled before timing (<code>n = 5</code> for installs, <code>n = 15</code> for the <code>typescript</code> control, <code>n = 9</code> for <code>plan --all-reasons</code>). Means ± σ.</p>
+  <div class="seg" id="filters"></div>
+  <div class="scroll">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>Suite</th>
+          <th>Scenario</th>
+          <th>Command</th>
+          <th>Plain npm</th>
+          <th>origin/main</th>
+          <th>Branch (#101)</th>
+          <th>vs main</th>
+          <th>Speedup</th>
+          <th>Verdict</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <strong>Environment &amp; verification notes:</strong>
+    Measured in a boat.dev sandbox: Linux 6.8 x86_64, ext4 (hardlink materialization), 4 vCPU and 8 GB, Node <code>v24.22.1</code>, npm <code>11.21.3</code>, release builds of both commits. The sandbox is shared hardware and was noisy (load average <code>2.9 → 4.7</code>), so σ is wide; only differences outside σ count. APFS, btrfs and xfs were not measured.
+    Debug logs confirm <code>origin/main</code> fell back on hoisted <code>gutenberg</code> (<code>fast-path status=fallback reason="extraneous lockfile entry at `packages/core-data/node_modules/@testing-library/dom/node_modules/ansi-styles`"</code>), whereas this branch took <code>fast-path status=done</code> (<code>plan=80.26 ms</code>, total <code>2204 ms</code>) on warm <code>npm ci</code> and <code>fast-path status=noop</code> (<code>noop_check=33.79 ms</code>, total <code>96.57 ms</code>) on repeat <code>npm install</code>. Both builds took <code>done</code>/<code>noop</code> on <code>typescript</code>.
+    <strong>Parity:</strong> on hoisted <code>gutenberg</code>, the branch's <code>npm ci</code> and <code>npm install</code> end with the same <code>node_modules</code> paths as plain npm, a byte-identical <code>package-lock.json</code> (npm keeps the three entries), and the same Hidden Lockfile JSON except for two differences <code>origin/main</code> already has on any such project: the indent (<a href="https://github.com/akshat-OwO/npm-reflink/issues/108" style="color:var(--fast)">#108</a>) and <code>bin</code> path normalization (<a href="https://github.com/akshat-OwO/npm-reflink/issues/109" style="color:var(--fast)">#109</a>).
+    <strong>Gutenberg status:</strong> unmodified <code>gutenberg</code> (<code>install-strategy=linked</code>) still falls back, now on <code>optional dependency targeting a workspace with `install-strategy=linked`</code>. Evaluating past the extraneous entries costs <code>+12 to +21 ms</code> of <code>plan</code> time on its 3,413 entries (a release microbenchmark puts the extraneous-set walk at about 4 ms and the filtered lockfile at 3 to 5 ms); the install itself stays within σ.
+  </div>
+</div>
+
+<script>
+const ROWS = [
+  { suite: "gutenberg-hoisted", sc: "warm-worktree", cmd: "npm ci",             npmRef: 34120.0, base: 8155.0,  baseSd: 1489.5, head: 3045.4,  headSd: 1142.7, runs: 5 },
+  { suite: "gutenberg-hoisted", sc: "repeat",        cmd: "npm install",        npmRef: 4762.4,  base: 5361.4,  baseSd: 987.1,  head: 168.4,   headSd: 35.2,   runs: 5 },
+  { suite: "gutenberg-linked",  sc: "warm-worktree", cmd: "npm ci",             npmRef: null,    base: 15070.6, baseSd: 1112.8, head: 15558.4, headSd: 2223.4, runs: 5 },
+  { suite: "ts-control",        sc: "warm-worktree", cmd: "npm ci",             npmRef: 2799.0,  base: 153.0,   baseSd: 35.3,   head: 153.7,   headSd: 35.7,   runs: 15 },
+  { suite: "ts-control",        sc: "repeat",        cmd: "npm install",        npmRef: 433.4,   base: 47.9,    baseSd: 9.8,    head: 47.1,    headSd: 12.1,   runs: 15 },
+  { suite: "gutenberg-plan",    sc: "linked",        cmd: "plan --all-reasons", npmRef: null,    base: 66.1,    baseSd: 12.9,   head: 78.4,    headSd: 12.7,   runs: 9 },
+  { suite: "gutenberg-plan",    sc: "hoisted",       cmd: "plan --all-reasons", npmRef: null,    base: 69.2,    baseSd: 14.8,   head: 90.6,    headSd: 11.9,   runs: 9 },
+];
+
+const fmtMs = (ms) => ms == null ? "–" : ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`;
+const fmtPct = (d) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${Math.abs(d * 100).toFixed(1)}%`;
+const delta = (r) => (r.head - r.base) / r.base;
+const verdict = (r) => {
+  const d = delta(r);
+  const fasterSep = (r.head + r.headSd) < (r.base - r.baseSd);
+  const slowerSep = (r.head - r.headSd) > (r.base + r.baseSd);
+  if (d <= -0.05 && fasterSep) return "faster";
+  if (d >= 0.05 && slowerSep) return "slower";
+  return "same";
+};
+
+(function renderGainChart() {
+  const svg = document.getElementById("chart-gain");
+  const items = ROWS.filter((r) => r.suite === "gutenberg-hoisted");
+  const left = 112, right = 96, top = 12, barH = 14, gapBar = 4, gapGroup = 26;
+  const chartW = 470 - left - right;
+  const groupH = barH * 3 + gapBar * 2;
+  const totalH = top + items.length * (groupH + gapGroup);
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+  let html = `<line x1="${left}" y1="${top}" x2="${left}" y2="${totalH - gapGroup + 4}" stroke="var(--border)"/>`;
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    const axisMax = Math.max(r.npmRef, r.base, r.head);
+    html += `<text x="${left - 8}" y="${y0 + 18}" text-anchor="end" fill="var(--foreground)" font-size="11" font-weight="600">${r.sc}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 32}" text-anchor="end" fill="var(--muted-foreground)" font-size="10">${r.cmd}</text>`;
+    const bars = [
+      { val: r.npmRef, color: "var(--npm-bar)", txt: fmtMs(r.npmRef) },
+      { val: r.base, color: "var(--base-bar)", txt: fmtMs(r.base) },
+      { val: r.head, color: "var(--fast)", txt: `${fmtMs(r.head)} (${(r.base / r.head).toFixed(1)}×)` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / axisMax) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 10.5}" fill="${j === 2 ? "var(--fast)" : "var(--muted-foreground)"}" font-size="10" font-weight="${j === 2 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+(function renderControlChart() {
+  const svg = document.getElementById("chart-control");
+  const items = ROWS.filter((r) => r.suite !== "gutenberg-hoisted");
+  const left = 112, right = 96, top = 12, barH = 13, gapBar = 4, gapGroup = 18;
+  const chartW = 470 - left - right;
+  const groupH = barH * 2 + gapBar;
+  const totalH = top + items.length * (groupH + gapGroup);
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+  let html = `<line x1="${left}" y1="${top}" x2="${left}" y2="${totalH - gapGroup + 4}" stroke="var(--border)"/>`;
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    const axisMax = Math.max(r.base + r.baseSd, r.head + r.headSd);
+    const label = r.suite === "ts-control" ? `ts · ${r.sc}` : r.suite === "gutenberg-linked" ? "gutenberg linked" : `plan · ${r.sc}`;
+    html += `<text x="${left - 8}" y="${y0 + 12}" text-anchor="end" fill="var(--foreground)" font-size="11" font-weight="600">${label}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 25}" text-anchor="end" fill="var(--muted-foreground)" font-size="10">${r.cmd}</text>`;
+    const bars = [
+      { val: r.base, sd: r.baseSd, color: "var(--base-bar)", txt: fmtMs(r.base) },
+      { val: r.head, sd: r.headSd, color: "var(--good)", txt: `${fmtMs(r.head)} (${fmtPct(delta(r))})` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / axisMax) * chartW);
+      const sdW = (b.sd / axisMax) * chartW;
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<line x1="${left + w - sdW}" x2="${left + w + sdW}" y1="${y + barH / 2}" y2="${y + barH / 2}" stroke="var(--foreground)" stroke-opacity="0.45"/>`;
+      html += `<text x="${left + w + sdW + 5}" y="${y + 10}" fill="${j === 1 ? "var(--good)" : "var(--muted-foreground)"}" font-size="10" font-weight="${j === 1 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+const FILTERS = ["All", "gutenberg-hoisted", "gutenberg-linked", "ts-control", "gutenberg-plan"];
+let activeFilter = "All";
+const filtersEl = document.getElementById("filters");
+const tbody = document.querySelector("#tbl tbody");
+
+function renderTable() {
+  const list = ROWS.filter((r) => activeFilter === "All" || r.suite === activeFilter);
+  tbody.innerHTML = list.map((r) => {
+    const d = delta(r);
+    const v = verdict(r);
+    const sp = (r.base / r.head).toFixed(2) + "×";
+    return `<tr>
+      <td><code>${r.suite}</code></td>
+      <td><code>${r.sc}</code></td>
+      <td><code>${r.cmd}</code></td>
+      <td class="dim">${fmtMs(r.npmRef)}</td>
+      <td>${fmtMs(r.base)} <span class="dim">± ${fmtMs(r.baseSd)}</span></td>
+      <td><b>${fmtMs(r.head)}</b> <span class="dim">± ${fmtMs(r.headSd)}</span></td>
+      <td class="${v === "faster" ? "good" : "dim"}">${fmtPct(d)}</td>
+      <td class="${v === "faster" ? "good" : "dim"}">${sp}</td>
+      <td><span class="badge ${v}">${v}</span></td>
+    </tr>`;
+  }).join("");
+}
+
+FILTERS.forEach((name) => {
+  const btn = document.createElement("button");
+  btn.textContent = name;
+  btn.setAttribute("aria-pressed", String(name === activeFilter));
+  btn.onclick = () => {
+    activeFilter = name;
+    filtersEl.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === activeFilter)));
+    renderTable();
+  };
+  filtersEl.appendChild(btn);
+});
+renderTable();
+</script>
+</body>
+</html>

@@ -27,9 +27,9 @@ use crate::{
     cacache::{CacacheBridge, CacacheError, sha1_content_path},
     eligibility::{
         AllReasons, DerivedIntegrity, Eligibility, FirstReason, IneligibleReason, InstallCommand,
-        IntegrityDirs, NpmConfig, NpmRuntime, Plan, PlannedNode, PlannedNodeKind, Platform,
-        ReasonSink, UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_with_integrity_dirs,
-        evaluate_lockfile_raw, group_reasons, node_modules_depth,
+        IntegrityDirs, LockfileSave, NpmConfig, NpmRuntime, Plan, PlannedNode, PlannedNodeKind,
+        Platform, ReasonSink, UnplannedScriptEntry, evaluate_dir_collect,
+        evaluate_dir_with_integrity_dirs, evaluate_lockfile_raw, group_reasons, node_modules_depth,
     },
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
@@ -759,6 +759,10 @@ pub struct FastPathResult {
     /// CLI after locks drop. Not serialized to `hook.cjs`.
     #[serde(skip)]
     pub deferred_trash: Option<DeferredTrash>,
+    /// With `npm install`, the lockfile the hook writes once the dependency scripts succeed, where
+    /// npm's reify saves it (see [`Plan::lockfile_save`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_save: Option<LockfileSave>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -883,6 +887,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
+            lockfile_save: plan.lockfile_save.as_deref().cloned(),
         }
     }
 
@@ -918,6 +923,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
+            lockfile_save: plan.lockfile_save.as_deref().cloned(),
         }
     }
 
@@ -947,6 +953,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
+            lockfile_save: None,
         }
     }
 
@@ -4993,6 +5000,8 @@ mod tests {
                 })
                 .collect(),
             omitted: Default::default(),
+            lockfile_save: None,
+            orphaned_extraneous: Vec::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -5138,6 +5147,8 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            lockfile_save: None,
+            orphaned_extraneous: Vec::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -5453,6 +5464,8 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            lockfile_save: None,
+            orphaned_extraneous: Vec::new(),
         };
 
         let isolator = CopyIsolator {
@@ -5719,6 +5732,8 @@ mod tests {
             ],
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            lockfile_save: None,
+            orphaned_extraneous: Vec::new(),
         };
 
         let mut entry_by_path = BTreeMap::new();

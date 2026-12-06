@@ -600,6 +600,8 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            lockfile_save: None,
+            orphaned_extraneous: Vec::new(),
         }
     }
 

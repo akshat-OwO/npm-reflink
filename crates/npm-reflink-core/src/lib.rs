@@ -9,6 +9,7 @@ mod bundle_synthesis;
 pub mod cacache;
 pub mod eligibility;
 pub mod extract;
+mod extraneous;
 pub mod fast_path;
 pub mod fs_ops;
 pub mod git_cache;
