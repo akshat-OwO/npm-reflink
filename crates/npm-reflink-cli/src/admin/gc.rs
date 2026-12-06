@@ -92,6 +92,9 @@ pub fn run(
                 .unwrap_or_else(|| entry.integrity.to_sri());
             let _ = writeln!(out, "  {id} (last used {})", format_utc(entry.last_used));
         }
+        for path in &report.removed_packument_indexes {
+            let _ = writeln!(out, "  packument-index {}", env.display(path));
+        }
         for path in &report.stale_staging {
             let _ = writeln!(out, "  staging {}", env.display(path));
         }
@@ -106,6 +109,13 @@ pub fn run(
         format_bytes(report.removed_bytes),
         env.display(&root)
     );
+    match report.removed_packument_indexes.len() {
+        0 => {}
+        1 => out.push_str(" and 1 packument index"),
+        n => {
+            let _ = write!(out, " and {n} packument indexes");
+        }
+    }
     match report.stale_staging.len() {
         0 => {}
         1 => out.push_str(" and 1 stale staging dir"),

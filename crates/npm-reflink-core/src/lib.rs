@@ -20,6 +20,7 @@ mod manifest_extensions;
 mod nopt;
 mod npm_semver;
 mod overrides;
+pub mod packument_index;
 pub mod policy;
 pub mod store;
 pub mod store_lock;

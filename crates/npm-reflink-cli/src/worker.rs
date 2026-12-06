@@ -68,10 +68,15 @@
 //!
 //! `umask` is npm's `umask` config (pacote's `opts.umask`), a non-negative integer that defaults
 //! to `0` when absent.
+//! - `{"id":11,"op":"packument-index","integrity":"sha512-…","cachePath":"/abs","force":false,"sync":false}` →
+//!   with `sync:false` (default), queues building the Packument Index for `integrity` after stdin
+//!   closes and replies `{"id":11,"ok":true,"queued":true}`; with `sync:true`, builds it
+//!   immediately and replies `{"id":11,"ok":true,"indexed":"built"|"present"|"not-cached"}`.
 //! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead as _, Write as _},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -94,6 +99,7 @@ use npm_reflink_core::{
     integrity_lookup::{
         FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
     },
+    packument_index::PackumentIndexStore,
     store::{Integrity, Store},
     umask::Umask,
 };
@@ -140,6 +146,10 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
     let (tx, rx) = mpsc::channel::<String>();
     let rx = Mutex::new(rx);
     let stdout = Mutex::new(io::stdout());
+    // Deferred Packument Index builds: queued while npm runs (zero CPU/queue contention during the
+    // install) and built in parallel across the worker pool once stdin closes.
+    let deferred_packuments: Mutex<BTreeMap<Integrity, (PathBuf, bool)>> =
+        Mutex::new(BTreeMap::new());
 
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -153,7 +163,8 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
                         break;
                     };
                     let notify = |message: &Value| write_line(&stdout, message);
-                    let response = handle_line(&service, &line, debug, &notify);
+                    let response =
+                        handle_line(&service, &line, debug, &notify, &deferred_packuments);
                     // A closed stdout means the hook is gone; stdin closes next and ends the
                     // worker.
                     let _ = write_line(&stdout, &response);
@@ -177,6 +188,13 @@ pub fn run(opts: WorkerOptions) -> ExitCode {
         }
         drop(tx);
     });
+
+    let deferred = deferred_packuments
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !deferred.is_empty() {
+        run_deferred_packument_indexes(&service, deferred, threads, debug);
+    }
 
     ExitCode::SUCCESS
 }
@@ -241,6 +259,49 @@ fn write_line(stdout: &Mutex<io::Stdout>, message: &Value) -> io::Result<()> {
     out.flush()
 }
 
+fn run_deferred_packument_indexes(
+    service: &ExtractService<Materializer>,
+    jobs: BTreeMap<Integrity, (PathBuf, bool)>,
+    threads: usize,
+    debug: bool,
+) {
+    let started = Instant::now();
+    let total = jobs.len();
+    let store = PackumentIndexStore::new(service.bridge().store().root());
+    let (tx, rx) = mpsc::channel::<(Integrity, PathBuf, bool)>();
+    for (integrity, (cache_dir, force)) in jobs {
+        let _ = tx.send((integrity, cache_dir, force));
+    }
+    drop(tx);
+    let rx = Mutex::new(rx);
+    let worker_count = threads.min(total).max(1);
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let next = rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    let Ok((integrity, cache_dir, force)) = next else {
+                        break;
+                    };
+                    let res = store.build_from_cacache(&cache_dir, &integrity, force);
+                    if debug && let Err(err) = res {
+                        errln!("[npm-reflink] worker packument-index failed: {err}");
+                    }
+                }
+            });
+        }
+    });
+    if debug {
+        errln!(
+            "[npm-reflink] worker packument-index drained {total} jobs in {:.2}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 /// Handles one request line and returns its response. `notify` sends a message the hook must
 /// have before the request goes on (see `build-extract`); an error from it aborts the request.
 fn handle_line(
@@ -248,6 +309,7 @@ fn handle_line(
     line: &str,
     debug: bool,
     notify: &dyn Fn(&Value) -> io::Result<()>,
+    deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
 ) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -256,7 +318,7 @@ fn handle_line(
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let started = Instant::now();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        handle_request(service, &request, &id, notify)
+        handle_request(service, &request, &id, notify, deferred_packuments)
     }));
     let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
     if debug {
@@ -280,6 +342,7 @@ fn handle_request(
     request: &Value,
     id: &Value,
     notify: &dyn Fn(&Value) -> io::Result<()>,
+    deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
 ) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
@@ -513,6 +576,46 @@ fn handle_request(
             Err(msg) => error_response(id.clone(), &msg),
         },
         "bridge" => bridge_response(service, request, id),
+        "packument-index" => {
+            let integrity = match parse_integrity(request) {
+                Ok(integrity) => integrity,
+                Err(msg) => return error_response(id.clone(), &msg),
+            };
+            let cache_dir = match request.get("cachePath") {
+                None | Some(Value::Null) => service.bridge().cacache_dir().to_path_buf(),
+                Some(_) => match absolute_path(request, "cachePath") {
+                    Ok(path) => path,
+                    Err(msg) => return error_response(id.clone(), &msg),
+                },
+            };
+            let force = request
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sync = request
+                .get("sync")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if sync {
+                let store = PackumentIndexStore::new(service.bridge().store().root());
+                match store.build_from_cacache(&cache_dir, &integrity, force) {
+                    Ok(outcome) => json!({ "id": id, "ok": true, "indexed": outcome.as_str() }),
+                    Err(err) => error_response(id.clone(), &err.to_string()),
+                }
+            } else {
+                let mut queue = deferred_packuments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue
+                    .entry(integrity)
+                    .and_modify(|(existing_dir, existing_force)| {
+                        *existing_dir = cache_dir.clone();
+                        *existing_force |= force;
+                    })
+                    .or_insert((cache_dir, force));
+                json!({ "id": id, "ok": true, "queued": true })
+            }
+        }
         other => error_response(id.clone(), &format!("unknown op `{other}`")),
     }
 }
@@ -828,7 +931,8 @@ mod tests {
 
     /// [`super::handle_line`] for requests that send no message before their response.
     fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
-        super::handle_line(service, line, debug, &|_| Ok(()))
+        let deferred = Mutex::new(BTreeMap::new());
+        super::handle_line(service, line, debug, &|_| Ok(()), &deferred)
     }
 
     #[test]
@@ -1423,10 +1527,17 @@ mod tests {
         let dest_before = identity(&dest);
         let sent = RefCell::new(Vec::new());
         let req = json!({"id":8,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
-        let resp = super::handle_line(&service, &req.to_string(), false, &|message| {
-            sent.borrow_mut().push(message.clone());
-            Ok(())
-        });
+        let deferred = Mutex::new(BTreeMap::new());
+        let resp = super::handle_line(
+            &service,
+            &req.to_string(),
+            false,
+            &|message| {
+                sent.borrow_mut().push(message.clone());
+                Ok(())
+            },
+            &deferred,
+        );
         assert_eq!(resp, json!({"id":8,"ok":true,"hit":true}));
         let sent = sent.into_inner();
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -1452,9 +1563,14 @@ mod tests {
         // When the hook can't be told what the restore may change, the restore touches nothing.
         let dest_before = identity(&dest);
         let req = json!({"id":10,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
-        let resp = super::handle_line(&service, &req.to_string(), false, &|_| {
-            Err(io::Error::from(io::ErrorKind::BrokenPipe))
-        });
+        let deferred = Mutex::new(BTreeMap::new());
+        let resp = super::handle_line(
+            &service,
+            &req.to_string(),
+            false,
+            &|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            &deferred,
+        );
         assert_eq!(resp["ok"], false, "{resp}");
         assert_eq!(identity(&dest), dest_before);
         assert_eq!(
