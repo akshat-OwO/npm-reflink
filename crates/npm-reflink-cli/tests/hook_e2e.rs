@@ -8383,3 +8383,430 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
         }
     }
 }
+
+#[cfg(test)]
+/// Serializes `value` the way npm writes a lockfile (`json-stringify-nice` with Arborist's
+/// `swKeyOrder`, 2-space indent): scalars and arrays before objects, preferred keys first, then
+/// the rest by name.
+fn npm_lockfile_text(value: &serde_json::Value) -> String {
+    const PREFERRED: [&str; 8] = [
+        "name",
+        "version",
+        "lockfileVersion",
+        "resolved",
+        "integrity",
+        "requires",
+        "packages",
+        "dependencies",
+    ];
+    fn write(value: &serde_json::Value, depth: usize, out: &mut String) {
+        let Some(obj) = value.as_object() else {
+            out.push_str(
+                &serde_json::to_string_pretty(value)
+                    .unwrap()
+                    .replace('\n', &format!("\n{}", "  ".repeat(depth))),
+            );
+            return;
+        };
+        if obj.is_empty() {
+            out.push_str("{}");
+            return;
+        }
+        let mut keys: Vec<&String> = obj.keys().collect();
+        keys.sort_by(|a, b| {
+            let (ao, bo) = (obj[*a].is_object(), obj[*b].is_object());
+            let rank = |k: &str| PREFERRED.iter().position(|p| *p == k);
+            ao.cmp(&bo).then_with(|| match (rank(a), rank(b)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.cmp(b),
+            })
+        });
+        out.push_str("{\n");
+        for (i, key) in keys.iter().enumerate() {
+            out.push_str(&"  ".repeat(depth + 1));
+            out.push_str(&serde_json::to_string(key).unwrap());
+            out.push_str(": ");
+            write(&obj[*key], depth + 1, out);
+            if i + 1 < keys.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str(&"  ".repeat(depth));
+        out.push('}');
+    }
+    let mut out = String::new();
+    write(value, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+/// Lockfile entries marked `extraneous` (one under a dependency, with a bin and an install
+/// script; one under a workspace; one at the top with an entry below it): `npm ci` installs them
+/// before npm 11.11.1 and prunes them since, `npm install` always prunes them and saves
+/// `package-lock.json` without them, and the Fast-Path Install does the same on every npm.
+#[test]
+fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+    let ci_prunes = common::active_npm_ci_prunes_extraneous();
+
+    let pkg = |name: &str, extra: &str| {
+        build_tgz(&[
+            (
+                "package.json",
+                format!(r#"{{"name":"{name}","version":"1.0.0"{extra}}}"#).as_bytes(),
+                0o644,
+            ),
+            (
+                "index.js",
+                format!("module.exports = '{name}';\n").as_bytes(),
+                0o644,
+            ),
+        ])
+    };
+    let (dep_tgz, dep_int) = pkg("dep", "");
+    let (bin_tgz, bin_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"has-bin","version":"1.0.0","bin":{"has-bin":"cli.js"},"scripts":{"install":"node -e \"require('fs').writeFileSync('built.txt','ok')\""}}"#,
+            0o644,
+        ),
+        ("cli.js", b"#!/usr/bin/env node\nconsole.log('has-bin');\n", 0o755),
+    ]);
+    let (stray_tgz, stray_int) = pkg("stray", r#","dependencies":{"inner":"1.0.0"}"#);
+    let (inner_tgz, inner_int) = pkg("inner", "");
+    let (ws_only_tgz, ws_only_int) = pkg("ws-only", "");
+    let (orphan_tgz, orphan_int) = pkg("orphan", "");
+    let tarballs = [
+        ("dep", &dep_tgz, &dep_int),
+        ("has-bin", &bin_tgz, &bin_int),
+        ("stray", &stray_tgz, &stray_int),
+        ("inner", &inner_tgz, &inner_int),
+        ("ws-only", &ws_only_tgz, &ws_only_int),
+        ("orphan", &orphan_tgz, &orphan_int),
+    ];
+    let reg = LocalTarballRegistry::start_with(|_base| {
+        tarballs
+            .iter()
+            .map(|(name, tgz, _)| (format!("/{name}/-/{name}-1.0.0.tgz"), (*tgz).clone()))
+            .collect()
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for (_, tgz, int) in &tarballs {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let entry = |name: &str, int: &npm_reflink_core::store::Integrity| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": reg.url(&format!("/{name}/-/{name}-1.0.0.tgz")),
+            "integrity": int.to_sri(),
+        })
+    };
+    let extraneous = |mut e: serde_json::Value| {
+        e["extraneous"] = serde_json::Value::Bool(true);
+        e
+    };
+    let mut has_bin = extraneous(entry("has-bin", &bin_int));
+    has_bin["hasInstallScript"] = serde_json::Value::Bool(true);
+    has_bin["bin"] = serde_json::json!({ "has-bin": "cli.js" });
+    let mut stray = extraneous(entry("stray", &stray_int));
+    stray["dependencies"] = serde_json::json!({ "inner": "1.0.0" });
+
+    let root_pkg = r#"{"name":"extraneous-app","version":"1.0.0","workspaces":["packages/w"],"dependencies":{"dep":"1.0.0"}}"#;
+    let ws_pkg = r#"{"name":"w","version":"1.0.0","dependencies":{"dep":"1.0.0"}}"#;
+    let lock = serde_json::json!({
+        "name": "extraneous-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "extraneous-app",
+                "version": "1.0.0",
+                "workspaces": ["packages/w"],
+                "dependencies": { "dep": "1.0.0" }
+            },
+            "node_modules/dep": entry("dep", &dep_int),
+            "node_modules/dep/node_modules/has-bin": has_bin,
+            "node_modules/stray": stray,
+            "node_modules/stray/node_modules/inner": extraneous(entry("inner", &inner_int)),
+            "node_modules/w": { "resolved": "packages/w", "link": true },
+            "packages/w": { "version": "1.0.0", "dependencies": { "dep": "1.0.0" } },
+            "packages/w/node_modules/ws-only": extraneous(entry("ws-only", &ws_only_int)),
+            // Its parent folder has no entry: no npm installs it or prunes it.
+            "packages/w/node_modules/@scope/gone/node_modules/orphan":
+                extraneous(entry("orphan", &orphan_int))
+        }
+    });
+    let orphan_key = r#""packages/w/node_modules/@scope/gone/node_modules/orphan""#;
+    let lock_text = npm_lockfile_text(&lock);
+    let npmrc = format!("registry={}/\n", reg.url(""));
+    let project = |dir: &Path| {
+        fs::create_dir_all(dir.join("packages/w")).unwrap();
+        fs::write(dir.join("package.json"), root_pkg).unwrap();
+        fs::write(dir.join("packages/w/package.json"), ws_pkg).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_text).unwrap();
+        fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    };
+    let extraneous_dirs = [
+        "node_modules/dep/node_modules/has-bin",
+        "node_modules/stray",
+        "packages/w/node_modules/ws-only",
+    ];
+    let orphan_dir = "packages/w/node_modules/@scope";
+
+    // Runs `args` with plain npm and with the hook in two fresh copies of the project (or in
+    // `dirs` when given), and checks both end the same way.
+    let compare = |args: &[&str], dirs: Option<(&Path, &Path)>, expect: &str| {
+        let (v_tmp, h_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (v_dir, h_dir) = match dirs {
+            Some(dirs) => dirs,
+            None => {
+                project(v_tmp.path());
+                project(h_tmp.path());
+                (v_tmp.path(), h_tmp.path())
+            }
+        };
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir, scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        // The tarballs are in npm's cache: the Fast-Path Install never needs the registry.
+        full.push("--offline");
+        let h_out = hooked_npm_cmd(
+            h_dir,
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr).into_owned();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(v_out.status.success(), "plain npm {args:?} failed: {v_err}");
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        assert!(
+            h_err.contains(&format!("fast-path status={expect}")),
+            "expected fast-path status={expect} for {args:?}, got: {h_err}"
+        );
+        for tree in ["node_modules", "packages/w/node_modules"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.join(tree)),
+                &snapshot_tree(&h_dir.join(tree)),
+                npm_major < 11,
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
+            fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
+            "package-lock.json differs after {args:?}"
+        );
+        (v_tmp, h_tmp)
+    };
+
+    // 1. `npm ci`: installed, with the bin linked and the script run, before npm 11.11.1;
+    //    pruned since. `package-lock.json` stays as it is.
+    let (_v_ci, h_ci) = compare(&["ci"], None, "done");
+    for rel in extraneous_dirs {
+        assert_eq!(
+            h_ci.path().join(rel).is_dir(),
+            !ci_prunes,
+            "{rel} after npm ci (npm prunes: {ci_prunes})"
+        );
+    }
+    assert!(!h_ci.path().join(orphan_dir).exists());
+    let hidden = fs::read_to_string(h_ci.path().join("node_modules/.package-lock.json")).unwrap();
+    assert!(
+        hidden.contains(orphan_key),
+        "npm lists the orphan: {hidden}"
+    );
+    assert_eq!(
+        fs::read_to_string(h_ci.path().join("package-lock.json")).unwrap(),
+        lock_text
+    );
+    if !ci_prunes {
+        let nested = h_ci.path().join("node_modules/dep/node_modules");
+        assert!(
+            nested.join("has-bin/built.txt").is_file(),
+            "install script ran"
+        );
+        assert!(nested.join(".bin/has-bin").exists(), "bin linked");
+    }
+
+    // 2. `npm install` on a fresh project prunes them and saves the lockfile without them.
+    let (v_install, h_install) = compare(&["install"], None, "done");
+    for rel in extraneous_dirs {
+        assert!(
+            !h_install.path().join(rel).exists(),
+            "{rel} after npm install"
+        );
+    }
+    assert!(!h_install.path().join(orphan_dir).exists());
+    let saved = fs::read_to_string(h_install.path().join("package-lock.json")).unwrap();
+    assert_eq!(
+        saved.matches(r#""extraneous": true"#).count(),
+        1,
+        "only the orphan stays: {saved}"
+    );
+    assert!(saved.contains(orphan_key), "{saved}");
+
+    // 3. `npm install` on that tree, with the extraneous entries back in the lockfile: nothing to
+    //    install, and the lockfile is saved again.
+    for dir in [v_install.path(), h_install.path()] {
+        fs::write(dir.join("package-lock.json"), &lock_text).unwrap();
+    }
+    compare(
+        &["install"],
+        Some((v_install.path(), h_install.path())),
+        "noop",
+    );
+
+    // 4. `--no-save` leaves the lockfile as it is.
+    let (_v_ns, h_ns) = compare(&["install", "--no-save"], None, "done");
+    assert_eq!(
+        fs::read_to_string(h_ns.path().join("package-lock.json")).unwrap(),
+        lock_text
+    );
+
+    // 5. A `lockfileVersion` 2 lockfile: `npm install` also prunes the legacy `dependencies`
+    //    tree, where a workspace's entries sit under its link.
+    let seed = TempDir::new().unwrap();
+    project(seed.path());
+    let mut clean = lock.clone();
+    clean["packages"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, e| e["extraneous"] != serde_json::Value::Bool(true));
+    fs::write(
+        seed.path().join("package-lock.json"),
+        npm_lockfile_text(&clean),
+    )
+    .unwrap();
+    let seeded = isolated_npm_cmd(seed.path(), scratch.path(), cache.path())
+        .args([
+            "install",
+            "--package-lock-only",
+            "--lockfile-version=2",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let mut v2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(seed.path().join("package-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(v2["lockfileVersion"], 2);
+    for (loc, value) in lock["packages"].as_object().unwrap() {
+        if value["extraneous"] == serde_json::Value::Bool(true) {
+            v2["packages"][loc] = value.clone();
+        }
+    }
+    let legacy =
+        |name: &str, int: &npm_reflink_core::store::Integrity| extraneous(entry(name, int));
+    v2["dependencies"]["dep"]["dependencies"] =
+        serde_json::json!({ "has-bin": legacy("has-bin", &bin_int) });
+    let mut legacy_stray = legacy("stray", &stray_int);
+    legacy_stray["requires"] = serde_json::json!({ "inner": "1.0.0" });
+    legacy_stray["dependencies"] = serde_json::json!({ "inner": legacy("inner", &inner_int) });
+    v2["dependencies"]["stray"] = legacy_stray;
+    v2["dependencies"]["w"]["dependencies"] =
+        serde_json::json!({ "ws-only": legacy("ws-only", &ws_only_int) });
+    let v2_text = npm_lockfile_text(&v2);
+    let (v_v2, h_v2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for dir in [v_v2.path(), h_v2.path()] {
+        project(dir);
+        fs::write(dir.join("package-lock.json"), &v2_text).unwrap();
+    }
+    compare(&["install"], Some((v_v2.path(), h_v2.path())), "done");
+    let saved = fs::read_to_string(h_v2.path().join("package-lock.json")).unwrap();
+    assert_eq!(saved.matches(r#""extraneous": true"#).count(), 1, "{saved}");
+
+    // 6. Where npm also rewrites the rest of the lockfile, the hook falls back and npm saves it:
+    //    `lockfile-version=2` converts the v3 lockfile, a `license` added to the root
+    //    `package.json` refreshes the root entry, and so does a `directories.bin` that npm 11 and
+    //    12 expand into `bin` (npm 10 doesn't; the hook falls back on every npm).
+    for (npmrc_extra, root, bin_dir) in [
+        ("lockfile-version=2\n", root_pkg.to_owned(), false),
+        (
+            "",
+            root_pkg.replacen(
+                r#""version":"1.0.0","#,
+                r#""version":"1.0.0","license":"MIT","#,
+                1,
+            ),
+            false,
+        ),
+        (
+            "",
+            root_pkg.replacen(
+                r#""version":"1.0.0","#,
+                r#""version":"1.0.0","directories":{"bin":"bin"},"#,
+                1,
+            ),
+            true,
+        ),
+    ] {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for dir in [v_dir.path(), h_dir.path()] {
+            project(dir);
+            fs::write(dir.join("package.json"), &root).unwrap();
+            fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
+            if bin_dir {
+                fs::create_dir_all(dir.join("bin")).unwrap();
+                fs::write(dir.join("bin/tool.js"), "#!/usr/bin/env node\n").unwrap();
+            }
+        }
+        compare(&["install"], Some((v_dir.path(), h_dir.path())), "fallback");
+        if !bin_dir || npm_major >= 11 {
+            assert_ne!(
+                fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
+                lock_text,
+                "npm rewrote the lockfile"
+            );
+        }
+    }
+
+    // 7. `install-strategy=linked`: npm prunes them where it supports the modern layout, which
+    //    starts after npm 11.11.1; elsewhere the hook falls back.
+    if common::active_npm_supports_modern_linked_layout() {
+        assert!(ci_prunes);
+        let (_v_l, h_l) = compare(&["ci", "--install-strategy=linked"], None, "done");
+        assert!(
+            !h_l.path()
+                .join("node_modules/.store")
+                .read_dir()
+                .unwrap()
+                .any(|e| {
+                    let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                    ["has-bin@", "stray@", "inner@", "ws-only@", "orphan@"]
+                        .iter()
+                        .any(|p| name.starts_with(p))
+                })
+        );
+    } else {
+        compare(&["ci", "--install-strategy=linked"], None, "fallback");
+    }
+}

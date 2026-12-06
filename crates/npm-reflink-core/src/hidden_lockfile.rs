@@ -126,6 +126,15 @@ pub fn format_hidden_lockfile(
         }
     }
 
+    // npm lists the extraneous entries whose parent folder has no entry although it never
+    // installs them (see `Plan::orphaned_extraneous`).
+    for loc in &plan.orphaned_extraneous {
+        let entry = source_packages
+            .get(loc)
+            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry { key: loc.clone() })?;
+        packages.insert(loc.clone(), entry.clone());
+    }
+
     // Include every workspace target referenced by a workspace link, matching
     // `shrinkwrap.js#L955-L985` (workspace fsChildren live in `root.inventory`) and
     // `load-virtual.js#L228` (workspace manifests are normalized from disk).
@@ -320,7 +329,13 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
         }
     }
 
-    if hidden_pkgs.len() != plan.nodes.len() + workspace_targets.len() {
+    if hidden_pkgs.len()
+        != plan.nodes.len() + workspace_targets.len() + plan.orphaned_extraneous.len()
+        || !plan
+            .orphaned_extraneous
+            .iter()
+            .all(|loc| hidden_pkgs.contains_key(loc.as_str()))
+    {
         return false;
     }
 

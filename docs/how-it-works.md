@@ -45,6 +45,7 @@ The Fast-Path Install builds `node_modules` straight from `package-lock.json`, b
 
 - **What it checks.** `package-lock.json` (version 2 or 3) is in sync with `package.json`, and every flag and npm config value is one it handles. Every entry is a registry package with a SHA-512 integrity, a workspace, or a Git dependency pinned to a commit.
 - **What it writes.** The whole `node_modules` tree, the `.bin` links, and the Hidden Lockfile, swapped into place in one step.
+- **Extraneous entries.** Lockfile entries marked `extraneous` get what your npm gives them. `npm install` leaves them out and saves `package-lock.json` without them, after the dependency scripts, as npm does. `npm ci` leaves them out on npm 11.11.1 and later and installs them on older npm. An extraneous entry whose parent folder has no entry of its own is never installed and stays in `package-lock.json`, as with npm.
 - **The old tree.** A replaced `node_modules` of 16 or more packages moves to `<store>/v2/trash/`, and a detached process deletes it after npm exits. Set `NPM_REFLINK_SYNC_DELETE=1` to delete it before npm exits.
 - **Scripts.** Lifecycle scripts run through npm's own lifecycle code. The Script Policy of your npm version decides which dependency scripts run.
 - **Output.** On a terminal, npm-reflink prints its own install summary in place of npm's. Piped output gets npm's usual summary line.

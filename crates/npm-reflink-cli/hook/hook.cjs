@@ -7373,6 +7373,23 @@ function installExtractHook(
     // `armInterruptRollback`). `rollbackWhere` becomes npm's prefix once npm loads.
     let rollbackWhere = cwd;
 
+    // `npm install` saves `package-lock.json` once the dependency and workspace scripts succeed
+    // and before the root's lifecycle scripts run (`reify.js` `#saveIdealTree` after `[_build]`,
+    // `Shrinkwrap#save` writing the file in place): the lockfile without the extraneous entries
+    // npm pruned. Absent when npm leaves the lockfile as it is.
+    const lockfileSave =
+      result.lockfileSave &&
+      typeof result.lockfileSave.file === 'string' &&
+      typeof result.lockfileSave.contents === 'string'
+        ? result.lockfileSave
+        : null;
+    const saveLockfile = (where) => {
+      if (lockfileSave) {
+        fs.writeFileSync(path.join(where, lockfileSave.file), lockfileSave.contents);
+        debugLog(`saved ${lockfileSave.file} without the extraneous entries npm prunes`);
+      }
+    };
+
     // npm's summary line, or the install UI on a TTY (see `renderInstallUi`). `silentNow` and
     // `colorNow` are npm's own once it has loaded; `write` is npm's output channel then.
     // Deprecations print only when npm would show warnings. Off a TTY, `warnedByNpm` says npm's
@@ -7506,6 +7523,7 @@ function installExtractHook(
     const finishServed = (buildCache) => {
       disarmInterrupt();
       buildCache.report();
+      saveLockfile(buildCache.where);
       // Keep the Hidden Lockfile's mtime >= every restored package directory's, as after scripts.
       const hiddenLockPath = path.join(buildCache.where, 'node_modules', '.package-lock.json');
       try {
@@ -7748,6 +7766,7 @@ function installExtractHook(
               // Best-effort refresh.
             }
           }
+          saveLockfile(where);
 
           // 8b. Run root lifecycle scripts.
           if (needsRootLifecycle) {
@@ -7794,6 +7813,7 @@ function installExtractHook(
         return;
       }
 
+      saveLockfile(cwd);
       writeSummary(cwd, added);
 
       process.exitCode = 0;

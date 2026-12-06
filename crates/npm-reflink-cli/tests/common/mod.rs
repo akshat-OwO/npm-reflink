@@ -171,6 +171,20 @@ pub fn active_npm_forwards_workspace_overrides() -> bool {
     })
 }
 
+/// Whether the active npm's `npm ci` prunes lockfile entries marked `extraneous` (npm 11.11.1+
+/// and 12+); older ones install them.
+pub fn active_npm_ci_prunes_extraneous() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .ci_prunes_extraneous()
+            == Some(true)
+    })
+}
+
 /// Whether the active npm enforces root `devEngines` (npm 10.9.0+ / 11+ / 12+).
 pub fn active_npm_supports_dev_engines() -> bool {
     detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {

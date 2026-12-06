@@ -5645,3 +5645,468 @@ fn optional_dependency_engine_mismatch_prunes_optional_set() {
     assert!(paths_30.contains("node_modules/opt-parent"));
     assert!(paths_30.contains("node_modules/opt-only-child"));
 }
+
+// ============================================================================
+// Extraneous lockfile entries
+// ============================================================================
+
+const ZERO_SRI: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+#[cfg(test)]
+fn registry_entry(name: &str, version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "version": version,
+        "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+        "integrity": ZERO_SRI,
+    })
+}
+
+#[cfg(test)]
+fn extraneous_entry(name: &str, version: &str) -> serde_json::Value {
+    let mut entry = registry_entry(name, version);
+    entry["extraneous"] = serde_json::Value::Bool(true);
+    entry
+}
+
+#[cfg(test)]
+/// A workspace project with one extraneous entry under a dependency and one under the workspace,
+/// as `JSON.stringify(lock, null, 2)` writes it.
+fn write_extraneous_project(dir: &std::path::Path, extra_npmrc: &str) -> String {
+    fs::create_dir_all(dir.join("packages/a")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","dependencies":{"kind-of":"6.0.3"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join(".npmrc"), extra_npmrc).unwrap();
+    let lock = serde_json::json!({
+        "lockfileVersion": 3,
+        "name": "root",
+        "packages": {
+            "": {
+                "dependencies": { "is-number": "7.0.0" },
+                "name": "root",
+                "version": "1.0.0",
+                "workspaces": ["packages/a"]
+            },
+            "node_modules/a": { "link": true, "resolved": "packages/a" },
+            "node_modules/is-number": registry_entry("is-number", "7.0.0"),
+            "node_modules/is-number/node_modules/is-odd": extraneous_entry("is-odd", "3.0.1"),
+            "node_modules/kind-of": registry_entry("kind-of", "6.0.3"),
+            "packages/a": { "dependencies": { "kind-of": "6.0.3" }, "version": "1.0.0" },
+            "packages/a/node_modules/@t/dom/node_modules/ansi-styles":
+                extraneous_entry("ansi-styles", "5.2.0"),
+            "packages/a/node_modules/is-even": extraneous_entry("is-even", "1.0.0")
+        },
+        "requires": true,
+        "version": "1.0.0"
+    });
+    let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    fs::write(dir.join("package-lock.json"), &text).unwrap();
+    text
+}
+
+#[cfg(test)]
+fn evaluate_extraneous_project(
+    dir: &std::path::Path,
+    npm_version: &str,
+    argv: &[&str],
+) -> Eligibility {
+    let (_install, runtime) = npm_runtime_with_version(npm_version);
+    let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    evaluate_dir(
+        dir,
+        &argv,
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&runtime),
+    )
+}
+
+const EXTRANEOUS_LOCS: [&str; 2] = [
+    "node_modules/is-number/node_modules/is-odd",
+    "packages/a/node_modules/is-even",
+];
+
+/// An extraneous entry whose parent folder has no entry: no npm installs or prunes it.
+const ORPHAN_LOC: &str = "packages/a/node_modules/@t/dom/node_modules/ansi-styles";
+
+#[cfg(test)]
+fn assert_orphan_left_out(decision: &Eligibility) {
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
+    };
+    assert!(plan.nodes.iter().all(|n| n.path != ORPHAN_LOC));
+    assert_eq!(plan.orphaned_extraneous, vec![ORPHAN_LOC.to_owned()]);
+}
+
+#[cfg(test)]
+fn planned_paths(decision: &Eligibility) -> BTreeSet<String> {
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
+    };
+    plan.nodes.iter().map(|n| n.path.clone()).collect()
+}
+
+#[test]
+fn npm_ci_installs_extraneous_entries_before_npm_11_11_1_and_prunes_them_since() {
+    let dir = TempDir::new().unwrap();
+    write_extraneous_project(dir.path(), "");
+
+    for version in ["10.9.11", "11.0.0", "11.11.0"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["ci"]);
+        let paths = planned_paths(&decision);
+        for loc in EXTRANEOUS_LOCS {
+            assert!(paths.contains(loc), "npm {version} ci should install {loc}");
+        }
+        assert_orphan_left_out(&decision);
+        let Eligibility::Eligible(plan) = decision else {
+            unreachable!()
+        };
+        assert_eq!(plan.lockfile_save, None);
+    }
+    for version in ["11.11.1", "11.21.3", "12.2.3"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["ci"]);
+        let paths = planned_paths(&decision);
+        for loc in EXTRANEOUS_LOCS {
+            assert!(!paths.contains(loc), "npm {version} ci should prune {loc}");
+        }
+        assert_orphan_left_out(&decision);
+        assert!(paths.contains("node_modules/is-number"));
+        assert!(paths.contains("node_modules/kind-of"));
+        let Eligibility::Eligible(plan) = decision else {
+            unreachable!()
+        };
+        assert_eq!(
+            plan.lockfile_save, None,
+            "`npm ci` never saves the lockfile"
+        );
+    }
+
+    // Without npm's version, what `npm ci` does is unknown.
+    let decision = evaluate_dir(
+        dir.path(),
+        &["ci".to_owned()],
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&no_npm_runtime()),
+    );
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { ref path, .. })
+                if path == EXTRANEOUS_LOCS[0]
+        ),
+        "{decision:?}"
+    );
+}
+
+#[test]
+fn npm_install_prunes_extraneous_entries_and_saves_the_lockfile_without_them() {
+    let dir = TempDir::new().unwrap();
+    let text = write_extraneous_project(dir.path(), "");
+    let mut expected: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for loc in EXTRANEOUS_LOCS {
+        expected["packages"].as_object_mut().unwrap().remove(loc);
+    }
+    let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+
+    for version in ["10.9.11", "11.21.3", "12.2.3"] {
+        let decision = evaluate_extraneous_project(dir.path(), version, &["install"]);
+        let paths = planned_paths(&decision);
+        for loc in EXTRANEOUS_LOCS {
+            assert!(
+                !paths.contains(loc),
+                "npm {version} install should prune {loc}"
+            );
+        }
+        assert_orphan_left_out(&decision);
+        let Eligibility::Eligible(plan) = decision else {
+            unreachable!()
+        };
+        let save = plan.lockfile_save.expect("npm install saves the lockfile");
+        assert_eq!(save.file, "package-lock.json");
+        assert_eq!(save.contents, expected);
+
+        // `--no-save` and `save=false` leave the lockfile alone.
+        let decision = evaluate_extraneous_project(dir.path(), version, &["install", "--no-save"]);
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("expected eligible with --no-save, got {decision:?}");
+        };
+        assert_eq!(plan.lockfile_save, None);
+    }
+
+    let no_save = TempDir::new().unwrap();
+    write_extraneous_project(no_save.path(), "save=false\n");
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(no_save.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with save=false");
+    };
+    assert_eq!(plan.lockfile_save, None);
+}
+
+#[test]
+fn extraneous_entries_npm_handles_differently_fall_back() {
+    let dir = TempDir::new().unwrap();
+    write_extraneous_project(dir.path(), "");
+    let lock_path = dir.path().join("package-lock.json");
+
+    // An older `npm ci` with `install-strategy=linked` lists them in the Hidden Lockfile without
+    // installing them.
+    let linked = TempDir::new().unwrap();
+    write_extraneous_project(linked.path(), "install-strategy=linked\n");
+    let (_install, runtime) = npm_runtime_with_version("10.9.11");
+    let (reasons, _) = evaluate_dir_all_reasons(
+        linked.path(),
+        None,
+        &["ci".to_owned()],
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&runtime),
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| matches!(r, IneligibleReason::ExtraneousPackage { .. })),
+        "{reasons:?}"
+    );
+
+    // A stale flag: `is-number` depends on `is-odd`, so npm keeps it and clears the flag.
+    set_lock_entry_field(
+        &lock_path,
+        "node_modules/is-number",
+        "dependencies",
+        serde_json::json!({ "is-odd": "3.0.1" }),
+    );
+    let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["ci"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { ref path, .. })
+                if path == EXTRANEOUS_LOCS[0]
+        ),
+        "{decision:?}"
+    );
+    // npm 10's `ci` installs the entry as the lockfile records it.
+    planned_paths(&evaluate_extraneous_project(dir.path(), "10.9.11", &["ci"]));
+}
+
+#[test]
+fn ci_extraneous_probe_reads_npm_ci_js_before_the_version() {
+    let (install, runtime) = npm_runtime_with_version("11.21.3");
+    assert_eq!(runtime.ci_prunes_extraneous(), Some(true));
+    let ci = runtime.npm_dir.join("lib/commands/ci.js");
+    fs::create_dir_all(ci.parent().unwrap()).unwrap();
+    fs::write(
+        &ci,
+        "const virtualInventory = new Map(arb.virtualTree.inventory)\n",
+    )
+    .unwrap();
+    assert_eq!(runtime.ci_prunes_extraneous(), Some(false));
+    fs::write(&ci, "const virtualArb = new Arborist(opts)\n").unwrap();
+    assert_eq!(runtime.ci_prunes_extraneous(), Some(true));
+    drop(install);
+
+    let (_old, old) = npm_runtime_with_version("11.11.0");
+    assert_eq!(old.ci_prunes_extraneous(), Some(false));
+    assert_eq!(no_npm_runtime().ci_prunes_extraneous(), None);
+}
+
+#[test]
+fn gutenberg_extraneous_entries_are_left_out_on_npm_11_21_and_12() {
+    // All three sit under `packages/core-data/node_modules/@testing-library/dom`, which has no
+    // entry: npm never installs them and `npm install` keeps them in the lockfile.
+    let gutenberg_dir = fixtures_dir().join("gutenberg");
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(gutenberg_dir.join("package-lock.json")).unwrap())
+            .unwrap();
+    let flagged: Vec<&String> = lock["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e["extraneous"] == serde_json::Value::Bool(true))
+        .map(|(loc, _)| loc)
+        .collect();
+    assert_eq!(flagged.len(), 3, "{flagged:?}");
+
+    for (version, prunes) in [("10.9.11", false), ("11.21.3", true), ("12.2.3", true)] {
+        let (_d, mut rt) = npm_runtime_with_version(version);
+        rt.node_version = Some("v26.14.0".to_owned());
+        let (reasons, _) = evaluate_dir_all_reasons(
+            &gutenberg_dir,
+            None,
+            &["ci".to_owned()],
+            Platform::new("linux", "x64", Some("glibc")),
+            &empty_env(),
+            None,
+            Some(&rt),
+        );
+        let extraneous = reasons
+            .iter()
+            .any(|r| matches!(r, IneligibleReason::ExtraneousPackage { .. }));
+        // npm 10 keeps them, and Gutenberg installs with `install-strategy=linked`.
+        assert_eq!(extraneous, !prunes, "npm {version}: {reasons:?}");
+    }
+}
+
+#[test]
+fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
+    let is_save_fallback = |decision: &Eligibility, needle: &str| {
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { detail, .. })
+                if detail.contains(needle)
+        )
+    };
+
+    // `lockfile-version=2` converts the v3 lockfile; `3` keeps it.
+    let v2 = TempDir::new().unwrap();
+    write_extraneous_project(v2.path(), "lockfile-version=2\n");
+    let decision = evaluate_extraneous_project(v2.path(), "12.2.3", &["install"]);
+    assert!(
+        is_save_fallback(&decision, "lockfile-version=2"),
+        "{decision:?}"
+    );
+    // `npm ci` and `--no-save` never save the lockfile.
+    planned_paths(&evaluate_extraneous_project(v2.path(), "12.2.3", &["ci"]));
+    planned_paths(&evaluate_extraneous_project(
+        v2.path(),
+        "12.2.3",
+        &["install", "--no-save"],
+    ));
+    let v3 = TempDir::new().unwrap();
+    write_extraneous_project(v3.path(), "lockfile-version=3\n");
+    planned_paths(&evaluate_extraneous_project(
+        v3.path(),
+        "12.2.3",
+        &["install"],
+    ));
+
+    // A `license` added to the root `package.json` that the lockfile's root entry lacks.
+    let license = TempDir::new().unwrap();
+    write_extraneous_project(license.path(), "");
+    fs::write(
+        license.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","license":"MIT","workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(license.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+
+    // A workspace `package.json` npm would copy into its entry.
+    let ws = TempDir::new().unwrap();
+    write_extraneous_project(ws.path(), "");
+    fs::write(
+        ws.path().join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","scripts":{"postinstall":"node x.js"},"dependencies":{"kind-of":"6.0.3"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(ws.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at packages/a"), "{decision:?}");
+
+    // A `directories.bin` without `bin`, which npm 11 and 12 expand from the files on disk.
+    let bin_dir = TempDir::new().unwrap();
+    write_extraneous_project(bin_dir.path(), "");
+    fs::write(
+        bin_dir.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","directories":{"bin":"bin"},"workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"]);
+    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+
+    // `bundleDependencies: true` expands into the dependency names in `package.json` key order,
+    // which the check can't see.
+    let bundle_all = TempDir::new().unwrap();
+    write_extraneous_project(bundle_all.path(), "");
+    fs::write(
+        bundle_all.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/a"],"bundleDependencies":true,"dependencies":{"is-number":"7.0.0","kind-of":"6.0.3"}}"#,
+    )
+    .unwrap();
+    let lock_path = bundle_all.path().join("package-lock.json");
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "dependencies",
+        serde_json::json!({ "is-number": "7.0.0", "kind-of": "6.0.3" }),
+    );
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "bundleDependencies",
+        serde_json::json!(["is-number", "kind-of"]),
+    );
+    let (_install, runtime) = npm_runtime_with_version("12.2.3");
+    let (reasons, _) = evaluate_dir_all_reasons(
+        bundle_all.path(),
+        None,
+        &["install".to_owned()],
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&runtime),
+    );
+    assert!(
+        reasons.iter().any(|r| matches!(
+            r,
+            IneligibleReason::ExtraneousPackage { detail, .. } if detail.contains("at the root")
+        )),
+        "{reasons:?}"
+    );
+
+    // Normalizations npm applies before comparing: a `funding` string becomes `{ url }`, and a
+    // dependency also listed in `optionalDependencies` leaves `dependencies`.
+    let normalized = TempDir::new().unwrap();
+    write_extraneous_project(normalized.path(), "");
+    fs::write(
+        normalized.path().join("packages/a/package.json"),
+        r#"{"name":"a","version":"1.0.0","funding":"https://example.com","dependencies":{"kind-of":"6.0.3","x":"1.0.0"},"optionalDependencies":{"x":"1.0.0"}}"#,
+    )
+    .unwrap();
+    set_lock_entry_field(
+        &normalized.path().join("package-lock.json"),
+        "packages/a",
+        "funding",
+        serde_json::json!({ "url": "https://example.com" }),
+    );
+    set_lock_entry_field(
+        &normalized.path().join("package-lock.json"),
+        "packages/a",
+        "optionalDependencies",
+        serde_json::json!({ "x": "1.0.0" }),
+    );
+    // npm writes the normalized entry the lockfile already has.
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(normalized.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a normalized workspace entry");
+    };
+    assert!(plan.lockfile_save.is_some());
+
+    // A lockfile npm can't write: npm fails the install and reports it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro = TempDir::new().unwrap();
+        write_extraneous_project(ro.path(), "");
+        let lock = ro.path().join("package-lock.json");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&lock).is_err() {
+            let decision = evaluate_extraneous_project(ro.path(), "12.2.3", &["install"]);
+            assert!(
+                is_save_fallback(&decision, "can't be written"),
+                "{decision:?}"
+            );
+        }
+    }
+}

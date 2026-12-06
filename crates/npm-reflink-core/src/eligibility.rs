@@ -315,6 +315,11 @@ struct ConfigLayer {
     legacy_peer_deps: Option<ConfigValue<bool>>,
     package_lock: Option<ConfigValue<bool>>,
     shrinkwrap: Option<ConfigValue<bool>>,
+    /// `save`: `npm install` writes `package-lock.json` only when it holds (`reify.js`
+    /// `#saveIdealTree`).
+    save: Option<ConfigValue<bool>>,
+    /// `lockfile-version`: `Some(None)` for `null`, `Some(Some(raw))` for any other value.
+    lockfile_version: Option<Option<String>>,
     package_lock_only: Option<ConfigValue<bool>>,
     dry_run: Option<ConfigValue<bool>>,
     force: Option<ConfigValue<bool>>,
@@ -461,6 +466,55 @@ impl NpmRuntime {
             return false;
         };
         rebuild.contains("NODE_PATH")
+    }
+
+    /// Whether the active npm's `npm ci` prunes the lockfile entries marked `extraneous`, or
+    /// `None` when unknown.
+    ///
+    /// Since npm 11.11.1 (npm/cli#9083), `lib/commands/ci.js` loads the lockfile with a separate
+    /// Arborist (`virtualArb`) and builds the ideal tree with a fresh one, whose
+    /// `loadVirtual({ root })` marks the dependency flags suspect, so `#idealTreePrune` removes
+    /// the extraneous entries. Before, `ci` built the ideal tree on the Arborist that had already
+    /// loaded the lockfile (`arb.virtualTree.inventory`), nothing was pruned, and `npm ci`
+    /// installed the extraneous entries. Falls back to npm's `package.json` version when
+    /// `ci.js` has neither form.
+    pub fn ci_prunes_extraneous(&self) -> Option<bool> {
+        if let Ok(ci) = fs::read_to_string(self.npm_dir.join("lib/commands/ci.js")) {
+            if ci.contains("virtualArb") {
+                return Some(true);
+            }
+            if ci.contains("arb.virtualTree.inventory") {
+                return Some(false);
+            }
+        }
+        self.npm_semver().map(|version| version >= (11, 11, 1))
+    }
+
+    /// Which `calcDepFlags` the active npm runs, or `None` when unknown: npm 11.6.3+ and 12 leave
+    /// a package only optional peers reach `extraneous` (`calc-dep-flags.js` checks
+    /// `peer && optional`), while npm 10 and 11.0.0 to 11.6.2 (built on `treeverse`) count every
+    /// edge. Falls back to npm's `package.json` version when the file has neither form.
+    pub(crate) fn peer_optional_rule(&self) -> Option<crate::extraneous::PeerOptionalRule> {
+        use crate::extraneous::PeerOptionalRule;
+
+        let calc = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/calc-dep-flags.js");
+        if let Ok(src) = fs::read_to_string(calc) {
+            if src.contains("peer && optional") {
+                return Some(PeerOptionalRule::Ignored);
+            }
+            if src.contains("treeverse") {
+                return Some(PeerOptionalRule::Counts);
+            }
+        }
+        self.npm_semver().map(|version| {
+            if version >= (11, 6, 3) {
+                PeerOptionalRule::Ignored
+            } else {
+                PeerOptionalRule::Counts
+            }
+        })
     }
 
     /// Major version from npm's own `package.json`, or `None` when it cannot be read.
@@ -697,6 +751,9 @@ pub struct NpmConfig {
     /// `#checkEngineAndPlatform` (used in tests; `None` probes `npm_dir` lazily when engine checks
     /// and `--omit` are both active).
     skips_omitted_engine_checks: Option<bool>,
+    /// Optional explicit override for whether `npm ci` prunes extraneous lockfile entries (used
+    /// in tests; `None` probes `npm_dir` lazily when the lockfile has such entries).
+    ci_prunes_extraneous: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -731,6 +788,7 @@ impl NpmConfig {
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
+            ci_prunes_extraneous: None,
         }
     }
 
@@ -864,6 +922,62 @@ impl NpmConfig {
         .supports_modern_linked_layout()
     }
 
+    /// Overrides whether `npm ci` prunes extraneous lockfile entries (for tests without an
+    /// installed npm directory).
+    pub fn with_ci_prunes_extraneous(mut self, prunes: bool) -> Self {
+        self.ci_prunes_extraneous = Some(prunes);
+        self
+    }
+
+    fn runtime_probe(&self) -> Option<NpmRuntime> {
+        self.npm_dir.as_ref().map(|npm_dir| NpmRuntime {
+            node_exec_path: PathBuf::new(),
+            npm_dir: npm_dir.clone(),
+            node_version: None,
+        })
+    }
+
+    /// Whether the active npm's `npm ci` prunes extraneous lockfile entries (see
+    /// [`NpmRuntime::ci_prunes_extraneous`]), or `None` when unknown. Probes the npm directory
+    /// lazily so lockfiles without extraneous entries pay zero filesystem I/O.
+    pub(crate) fn ci_prunes_extraneous(&self) -> Option<bool> {
+        if let Some(explicit) = self.ci_prunes_extraneous {
+            return Some(explicit);
+        }
+        if let Some(runtime) = self.runtime_probe() {
+            return runtime.ci_prunes_extraneous();
+        }
+        self.npm_version
+            .as_deref()
+            .and_then(parse_npm_semver_str)
+            .map(|version| version >= (11, 11, 1))
+    }
+
+    /// Every `calcDepFlags` the active npm may run (see [`NpmRuntime::peer_optional_rule`]):
+    /// one when known, both when not.
+    pub(crate) fn peer_optional_rules(&self) -> Vec<crate::extraneous::PeerOptionalRule> {
+        use crate::extraneous::PeerOptionalRule;
+
+        let known = match self.runtime_probe() {
+            Some(runtime) => runtime.peer_optional_rule(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(|version| {
+                    if version >= (11, 6, 3) {
+                        PeerOptionalRule::Ignored
+                    } else {
+                        PeerOptionalRule::Counts
+                    }
+                }),
+        };
+        match known {
+            Some(rule) => vec![rule],
+            None => vec![PeerOptionalRule::Ignored, PeerOptionalRule::Counts],
+        }
+    }
+
     /// Returns a copy of this configuration with its target [`Platform`] replaced.
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
@@ -933,6 +1047,7 @@ impl NpmConfig {
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
+            ci_prunes_extraneous: None,
         }
     }
 
@@ -1030,6 +1145,7 @@ impl NpmConfig {
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
+            ci_prunes_extraneous: None,
         }
     }
 
@@ -1450,6 +1566,26 @@ pub struct Plan {
     /// store key still hashes them. Never serialized.
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
+    /// With `npm install`, the `package-lock.json` npm saves once dependency scripts succeed:
+    /// the lockfile without the extraneous entries npm pruned. `None` when npm leaves the
+    /// lockfile as it is. Never serialized.
+    #[serde(skip)]
+    pub lockfile_save: Option<Box<LockfileSave>>,
+    /// Extraneous lockfile entries whose parent folder has no entry (see
+    /// `crate::extraneous::orphaned`): left out of `nodes`, since no npm installs them, but
+    /// listed in a `hoisted` install's Hidden Lockfile as npm lists them. Never serialized.
+    #[serde(skip)]
+    pub orphaned_extraneous: Vec<String>,
+}
+
+/// The lockfile `npm install` saves, relative to the project root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockfileSave {
+    /// `package-lock.json`, or `npm-shrinkwrap.json` when npm reads that one.
+    pub file: String,
+    /// The whole file.
+    pub contents: String,
 }
 
 impl Plan {
@@ -1711,8 +1847,11 @@ pub enum IneligibleReason {
     NestedShrinkwrap {
         path: String,
     },
+    /// npm installs or prunes a lockfile entry marked `extraneous` in a way the Fast-Path
+    /// Install can't reproduce.
     ExtraneousPackage {
         path: String,
+        detail: String,
     },
     NonWorkspaceLink {
         path: String,
@@ -1871,8 +2010,8 @@ impl fmt::Display for IneligibleReason {
             Self::NestedShrinkwrap { path } => {
                 write!(f, "nested shrinkwrap at `{path}` is not eligible in v1")
             }
-            Self::ExtraneousPackage { path } => {
-                write!(f, "extraneous lockfile entry at `{path}`")
+            Self::ExtraneousPackage { path, detail } => {
+                write!(f, "extraneous lockfile entry at `{path}`: {detail}")
             }
             Self::NonWorkspaceLink { path, target } => {
                 write!(
@@ -1955,7 +2094,7 @@ impl IneligibleReason {
             Self::InvalidLocation { path, .. }
             | Self::BundledDependency { path, .. }
             | Self::NestedShrinkwrap { path }
-            | Self::ExtraneousPackage { path }
+            | Self::ExtraneousPackage { path, .. }
             | Self::NonWorkspaceLink { path, .. }
             | Self::MissingLinkTarget { path, .. }
             | Self::IncompatiblePlatform { path, .. }
@@ -2495,7 +2634,26 @@ fn evaluate_dir_in<S: ReasonSink>(
         sink,
         &mut lookup,
     ) {
-        Ok(plan) => Eligibility::Eligible(plan),
+        Ok(mut plan) => match plan.lockfile_save.as_mut() {
+            Some(save) => {
+                if let Some(file) = lock_path.file_name() {
+                    save.file = file.to_string_lossy().into_owned();
+                }
+                // npm writes the file in place once the tree is built; one it can't write fails
+                // the install, which npm reports itself.
+                match fs::OpenOptions::new().write(true).open(&lock_path) {
+                    Ok(_) => Eligibility::Eligible(plan),
+                    Err(err) => Eligibility::Ineligible(IneligibleReason::ExtraneousPackage {
+                        path: lock_path.display().to_string(),
+                        detail: format!(
+                            "`npm install` saves this lockfile without the extraneous entries, \
+                             and it can't be written: {err}"
+                        ),
+                    }),
+                }
+            }
+            None => Eligibility::Eligible(plan),
+        },
         Err(reason) => Eligibility::Ineligible(reason),
     };
     // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
@@ -2922,7 +3080,77 @@ fn evaluate_inner<S: ReasonSink>(
         || (),
     )?;
 
-    // 6c. Under `legacy-peer-deps=true`, Arborist omits all `peer` / `peerOptional` edges
+    // 6c. Lockfile entries marked `extraneous` (see `crate::extraneous`). `npm install`, and
+    // `npm ci` since npm 11.11.1, prune them with everything below them, and `npm install` saves
+    // `package-lock.json` without them. An older `npm ci` installs them like any other entry.
+    let pruned_lockfile: Lockfile<'_>;
+    let mut lockfile_save: Option<Box<LockfileSave>> = None;
+    let mut orphaned_extraneous: Vec<String> = Vec::new();
+    // The entries left out of the plan: the pruned ones and the orphaned ones.
+    let mut left_out: BTreeSet<&str> = BTreeSet::new();
+    if let Some(first) = first_extraneous(packages) {
+        let prunes = match cmd {
+            InstallCommand::Install => Some(true),
+            InstallCommand::Ci => config.ci_prunes_extraneous(),
+        };
+        let decided = match prunes {
+            None => Err((
+                first.to_owned(),
+                "npm's version is unknown: `npm ci` installs extraneous entries before npm \
+                 11.11.1 and prunes them since"
+                    .to_owned(),
+            )),
+            Some(false) => {
+                check_kept_extraneous(sink, packages, effective.install_strategy)?;
+                crate::extraneous::orphaned(packages).map(|orphans| (BTreeSet::new(), orphans))
+            }
+            Some(true) => crate::extraneous::pruned_locations(
+                packages,
+                &workspace_paths,
+                effective.legacy_peer_deps,
+                &config.peer_optional_rules(),
+            ),
+        };
+        match decided {
+            Err((path, detail)) => {
+                sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;
+            }
+            Ok((pruned, orphans)) => {
+                if cmd == InstallCommand::Install && !pruned.is_empty() {
+                    lockfile_save = saved_lockfile(
+                        sink,
+                        SaveInputs {
+                            raw: lockfile_raw,
+                            lockfile_version,
+                            cwd,
+                            workspace_paths: &workspace_paths,
+                            manifests,
+                        },
+                        &pruned,
+                        packages,
+                        &effective,
+                    )?;
+                }
+                orphaned_extraneous = orphans.iter().map(|o| (*o).to_owned()).collect();
+                left_out = pruned.union(&orphans).copied().collect();
+            }
+        }
+    }
+    let (lockfile, packages, root_lock) = if left_out.is_empty() {
+        (lockfile, packages, root_lock)
+    } else {
+        pruned_lockfile = without_entries(lockfile, packages, &left_out);
+        let pruned_packages = pruned_lockfile
+            .packages
+            .as_ref()
+            .ok_or(IneligibleReason::MissingPackagesMap)?;
+        let pruned_root = pruned_packages
+            .get("")
+            .ok_or(IneligibleReason::MissingRootEntry)?;
+        (&pruned_lockfile, pruned_packages, pruned_root)
+    };
+
+    // 6d. Under `legacy-peer-deps=true`, Arborist omits all `peer` / `peerOptional` edges
     // (`node.js#L911`) and `buildIdealTree` runs `calcDepFlags` + `#idealTreePrune()` against the
     // loaded lockfile (`load-virtual.js#L69-L105`, `build-ideal-tree.js#L1678`). Verify that
     // omitting peer edges neither prunes any locked package nor changes any `dev` / `optional` /
@@ -3169,13 +3397,6 @@ fn evaluate_inner<S: ReasonSink>(
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
-            continue;
-        }
-
-        if entry.extraneous {
-            sink.report(IneligibleReason::ExtraneousPackage {
-                path: loc_str.to_owned(),
-            })?;
             continue;
         }
 
@@ -3644,6 +3865,8 @@ fn evaluate_inner<S: ReasonSink>(
         linked: None,
         prefetch,
         omitted,
+        lockfile_save,
+        orphaned_extraneous,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
@@ -4125,6 +4348,7 @@ fn apply_cli_flag<'a>(
         }
         "--no-save" => {
             reject_eq_val(flag, eq_val)?;
+            state.layer.save = Some(ConfigValue::Valid(false));
         }
         "--save" => {
             let val = parse_cli_bool(flag, eq_val, true)?;
@@ -4133,6 +4357,7 @@ fn apply_cli_flag<'a>(
                     flag: arg.to_owned(),
                 });
             }
+            state.layer.save = Some(ConfigValue::Valid(false));
         }
         "--no-progress" => {
             reject_eq_val(flag, eq_val)?;
@@ -4323,6 +4548,10 @@ struct EffectiveConfig {
     replace_registry_host: String,
     release_age_filter: bool,
     npm_major: Option<u32>,
+    /// Effective `save`, or `None` when its value isn't a boolean.
+    save: Option<bool>,
+    /// Effective `lockfile-version` as written, or `None` when unset or `null`.
+    lockfile_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -4550,6 +4779,24 @@ fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
+    // `save` (`definitions.js`), read only when `npm install` prunes extraneous lockfile entries:
+    // `None` when the winning layer has a value npm doesn't read as a boolean.
+    let save = layers
+        .iter()
+        .rev()
+        .find_map(|(_, layer)| layer.save.as_ref())
+        .map_or(Some(true), |val| match val {
+            ConfigValue::Valid(val) => Some(*val),
+            ConfigValue::Invalid { .. } => None,
+        });
+
+    // `lockfile-version` (`definitions.js`), read only when `npm install` saves the lockfile.
+    let lockfile_version = layers
+        .iter()
+        .rev()
+        .find_map(|(_, layer)| layer.lockfile_version.clone())
+        .flatten();
+
     let ignore_scripts = resolve_bool_in(
         sink,
         &layers,
@@ -4743,6 +4990,8 @@ fn flatten_config_in<S: ReasonSink>(
         replace_registry_host,
         release_age_filter,
         npm_major: config.npm_major,
+        save,
+        lockfile_version,
     })
 }
 
@@ -5313,6 +5562,16 @@ fn apply_config_entry(
         }
         "shrinkwrap" => {
             layer.shrinkwrap = Some(parse_bool_value(&value, env));
+        }
+        "save" => {
+            layer.save = Some(parse_bool_value(&value, env));
+        }
+        "lockfile-version" => {
+            layer.lockfile_version = Some(if is_null_value(&value, env) {
+                None
+            } else {
+                Some(ini_value_display(&value))
+            });
         }
         "package-lock-only" => {
             layer.package_lock_only = Some(parse_bool_value(&value, env));
@@ -6547,6 +6806,162 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
     }
 
     Ok(())
+}
+
+/// The first non-root lockfile entry marked `extraneous`, if any.
+fn first_extraneous<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Option<&'a str> {
+    packages
+        .iter()
+        .find(|(loc, entry)| !loc.is_empty() && entry.extraneous)
+        .map(|(loc, _)| loc.as_ref())
+}
+
+/// Checks the extraneous entries an `npm ci` that doesn't prune them installs like any other
+/// entry: not a bundled entry or a link, and not under `install-strategy=linked`, where npm lists
+/// them in the Hidden Lockfile without installing them.
+fn check_kept_extraneous<S: ReasonSink>(
+    sink: &mut S,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    strategy: InstallStrategy,
+) -> Result<(), IneligibleReason> {
+    for (loc, entry) in packages {
+        if loc.is_empty() || !entry.extraneous {
+            continue;
+        }
+        let detail = if strategy == InstallStrategy::Linked {
+            "this npm lists it in the Hidden Lockfile of a `linked` install without installing it"
+        } else if entry.in_bundle {
+            "this npm installs it as a bundled dependency"
+        } else if entry.link {
+            "this npm installs it as a link"
+        } else {
+            continue;
+        };
+        sink.report(IneligibleReason::ExtraneousPackage {
+            path: loc.to_string(),
+            detail: detail.to_owned(),
+        })?;
+    }
+    Ok(())
+}
+
+/// What [`saved_lockfile`] checks the lockfile npm saves against.
+struct SaveInputs<'s> {
+    raw: Option<&'s str>,
+    lockfile_version: u32,
+    cwd: Option<&'s Path>,
+    workspace_paths: &'s BTreeSet<String>,
+    manifests: &'s ProjectManifests<'s>,
+}
+
+/// The `package-lock.json` `npm install` saves after pruning `pruned`, or `None` with
+/// `save=false`. Reports a reason when npm would also rewrite something else: convert the
+/// lockfile to another `lockfile-version`, or refresh the root or a workspace entry from its
+/// `package.json` (see [`crate::extraneous::top_entry_rewrite`]).
+fn saved_lockfile<S: ReasonSink>(
+    sink: &mut S,
+    inputs: SaveInputs<'_>,
+    pruned: &BTreeSet<&str>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    effective: &EffectiveConfig,
+) -> Result<Option<Box<LockfileSave>>, IneligibleReason> {
+    let first = pruned.first().copied().unwrap_or_default().to_owned();
+    let converts = effective
+        .lockfile_version
+        .as_deref()
+        .is_some_and(|v| v != inputs.lockfile_version.to_string());
+    let rewrite = || -> Option<(String, String)> {
+        let lock: serde_json::Value = serde_json::from_str(inputs.raw?).ok()?;
+        crate::extraneous::top_entry_rewrite(
+            &lock,
+            inputs.cwd?,
+            inputs.workspace_paths,
+            inputs.manifests,
+        )
+    };
+    if effective.save != Some(false) {
+        if converts {
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: format!(
+                    "`npm install` saves `package-lock.json` without it and converts the lockfile \
+                     to `lockfile-version={}`",
+                    effective.lockfile_version.as_deref().unwrap_or_default()
+                ),
+            })?;
+            return Ok(None);
+        }
+        if inputs.cwd.is_none() {
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: "`npm install` saves `package-lock.json` without it".to_owned(),
+            })?;
+            return Ok(None);
+        }
+        if let Some((loc, why)) = rewrite() {
+            let shown = if loc.is_empty() {
+                "the root"
+            } else {
+                loc.as_str()
+            };
+            sink.report(IneligibleReason::ExtraneousPackage {
+                path: first,
+                detail: format!(
+                    "`npm install` saves `package-lock.json` without it, and at {shown}: {why}"
+                ),
+            })?;
+            return Ok(None);
+        }
+    }
+    let detail = match (effective.save, inputs.raw) {
+        (Some(false), _) => return Ok(None),
+        (None, _) => "`npm install` may save `package-lock.json` without it, and `save` is not a \
+                      boolean"
+            .to_owned(),
+        (Some(true), None) => "`npm install` saves `package-lock.json` without it".to_owned(),
+        (Some(true), Some(raw)) => match crate::extraneous::remove_entries(raw, pruned, packages) {
+            Ok(contents) => {
+                return Ok(Some(Box::new(LockfileSave {
+                    file: "package-lock.json".to_owned(),
+                    contents,
+                })));
+            }
+            Err(why) => format!("`npm install` saves `package-lock.json` without it, and {why}"),
+        },
+    };
+    sink.report(IneligibleReason::ExtraneousPackage {
+        path: first,
+        detail,
+    })?;
+    Ok(None)
+}
+
+/// `lockfile` without the `pruned` entries of its `packages`.
+fn without_entries<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    pruned: &BTreeSet<&str>,
+) -> Lockfile<'a> {
+    Lockfile {
+        name: lockfile.name.clone(),
+        version: lockfile.version.clone(),
+        lockfile_version: lockfile.lockfile_version,
+        packages: Some(
+            packages
+                .iter()
+                .filter(|(loc, _)| !pruned.contains(loc.as_ref()))
+                .map(|(loc, entry)| (loc.clone(), entry.clone()))
+                .collect(),
+        ),
+        package_order: lockfile
+            .package_order
+            .iter()
+            .filter(|loc| !pruned.contains(loc.as_ref()))
+            .cloned()
+            .collect(),
+    }
 }
 
 /// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry without
