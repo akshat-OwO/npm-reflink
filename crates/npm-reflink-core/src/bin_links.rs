@@ -71,6 +71,9 @@ pub struct PlannedBinLink {
     pub target_rel_in_pkg: String,
     /// When the owning node is a workspace link, its workspace target directory relative to `cwd`.
     pub workspace_target: Option<String>,
+    /// When the owning node is a linked-strategy store link (`isStoreLink`), the materialized
+    /// store package path inside `node_modules/.store/...` relative to `cwd`.
+    pub store_target: Option<String>,
 }
 
 /// Computes the deterministic, conflict-resolved list of `.bin` symlinks for `plan`.
@@ -94,7 +97,15 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
                     dep_nodes.push(node);
                 }
             }
-            PlannedNodeKind::Link { .. } => link_nodes.push(node),
+            PlannedNodeKind::Link { .. } => {
+                // Mirrors `rebuild.js#L109-L122`: store links (`isStoreLink`) run in the `deps`
+                // pass before workspace links (`linkNodes`).
+                if plan.is_store_link(&node.path) {
+                    dep_nodes.push(node);
+                } else {
+                    link_nodes.push(node);
+                }
+            }
         }
     }
 
@@ -114,11 +125,17 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
             continue;
         };
         let bin_dir_rel = format!("{nm_dir}/.bin");
-        let workspace_target = match &node.kind {
-            PlannedNodeKind::Link { link_target } => Some(link_target.clone()),
+        let (workspace_target, store_target) = match &node.kind {
+            PlannedNodeKind::Link { link_target } => {
+                if link_target.starts_with("node_modules/.store/") {
+                    (None, Some(link_target.clone()))
+                } else {
+                    (Some(link_target.clone()), None)
+                }
+            }
             PlannedNodeKind::Package { .. }
             | PlannedNodeKind::Git { .. }
-            | PlannedNodeKind::Bundled { .. } => None,
+            | PlannedNodeKind::Bundled { .. } => (None, None),
         };
 
         for (bin_name, target_rel) in &node.bins {
@@ -142,6 +159,7 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
                 node_path: node.path.clone(),
                 target_rel_in_pkg: target_rel.clone(),
                 workspace_target: workspace_target.clone(),
+                store_target: store_target.clone(),
             });
         }
     }
@@ -170,13 +188,19 @@ pub fn materialize_bin_links(
         let staged_bin_dir = resolve_in_staged(staged_nm_roots, &bin.bin_dir_rel)
             .ok_or_else(|| missing_staged_root_err(cwd, &bin.bin_dir_rel))?;
 
-        let (pkg_root, target_abs) = match &bin.workspace_target {
-            Some(ws_rel) => {
+        let (pkg_root, target_abs) = match (&bin.workspace_target, &bin.store_target) {
+            (Some(ws_rel), _) => {
                 let root = join_posix(cwd, ws_rel);
                 let target = join_posix(&root, &bin.target_rel_in_pkg);
                 (root, target)
             }
-            None => {
+            (None, Some(store_rel)) => {
+                let root = resolve_in_staged(staged_nm_roots, store_rel)
+                    .ok_or_else(|| missing_staged_root_err(cwd, store_rel))?;
+                let target = join_posix(&root, &bin.target_rel_in_pkg);
+                (root, target)
+            }
+            (None, None) => {
                 let root = resolve_in_staged(staged_nm_roots, &bin.node_path)
                     .ok_or_else(|| missing_staged_root_err(cwd, &bin.node_path))?;
                 let target = join_posix(&root, &bin.target_rel_in_pkg);
@@ -553,12 +577,13 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::eligibility::{InstallCommand, Platform};
+    use crate::eligibility::{InstallCommand, InstallStrategy, Platform};
 
     fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         Plan {
             command: InstallCommand::Ci,
             lockfile_version: 3,
+            install_strategy: InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -572,7 +597,9 @@ mod tests {
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
+            linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         }
     }
 

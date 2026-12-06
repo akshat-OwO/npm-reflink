@@ -963,6 +963,18 @@ impl<'a> Manifest<'a> {
         serde_json::from_str(input).map_err(|source| LockfileError::Parse { path: None, source })
     }
 
+    /// Returns normalized executable `bin` entries (`bin_name -> relative_target_path`), using the
+    /// manifest's `name` or `fallback_pkg_name` for string-form `bin` fields.
+    pub fn normalized_bins(&self, fallback_pkg_name: Option<&str>) -> BTreeMap<String, String> {
+        match &self.bin {
+            None => BTreeMap::new(),
+            Some(bin) => {
+                let pkg_name = self.name.as_deref().or(fallback_pkg_name);
+                normalize_bin_field(bin, pkg_name)
+            }
+        }
+    }
+
     /// Parses a `package.json` manifest from a JSON string slice, associating `path` on error.
     pub fn parse_with_path(
         input: &'a str,

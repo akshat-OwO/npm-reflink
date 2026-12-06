@@ -727,6 +727,7 @@ mod tests {
         Plan {
             command,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -740,7 +741,9 @@ mod tests {
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
+            linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         }
     }
 

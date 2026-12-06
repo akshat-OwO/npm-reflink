@@ -2639,15 +2639,17 @@ fn outer_pkg() -> Pkg {
     )
 }
 
-/// `install-strategy=linked` puts each package in a store inside `node_modules` and links its
-/// dependencies next to it. The Fast-Path leaves it to npm, which serves and saves builds keyed
-/// on the graph those links resolve.
+/// `install-strategy=linked` puts each package in `node_modules/.store` and links its dependencies
+/// next to it. On modern npm 11 and 12+, the Fast-Path Install handles it directly and shares
+/// Built Store Entries with the Extract Hook (`NPM_REFLINK_FAST_PATH=0`). On npm 10, it falls back
+/// to npm + Extract Hook and still saves and serves Built Store Entries.
 #[test]
 fn linked_install_strategy_uses_the_build_cache() {
     let test = "linked_install_strategy_uses_the_build_cache";
     if !assert_npm_available() {
         return;
     }
+    let modern_linked = common::active_npm_supports_modern_linked_layout();
     let inner = simple_pkg("fixture-inner", "postinstall");
     let outer = outer_pkg();
     let early = bin_pkg("fixture-early-bin", "early-bin", true);
@@ -2678,10 +2680,17 @@ fn linked_install_strategy_uses_the_build_cache() {
     let out = env.hooked(dir);
     assert_ok(&out, "cold hooked npm ci");
     let err = stderr(&out);
-    assert!(
-        err.contains("install-strategy"),
-        "{test}: must fall back:\n{err}"
-    );
+    if modern_linked {
+        assert!(
+            err.contains("fast-path status=done"),
+            "{test}: expected Fast-Path Install on modern linked npm:\n{err}"
+        );
+    } else {
+        assert!(
+            err.contains("install-strategy"),
+            "{test}: must fall back on npm without modern linked layout:\n{err}"
+        );
+    }
     assert_eq!(saved(&err), 3, "{test}: every build is saved:\n{err}");
     assert_eq!(
         env.log_lines().len(),
@@ -2695,6 +2704,12 @@ fn linked_install_strategy_uses_the_build_cache() {
     let out = env.hooked(dir);
     assert_ok(&out, "warm hooked npm ci");
     let err = stderr(&out);
+    if modern_linked {
+        assert!(
+            err.contains("fast-path status=done"),
+            "{test}: expected Fast-Path Install on warm linked npm ci:\n{err}"
+        );
+    }
     assert_eq!(hits(&err), 3, "{test}: every build hits:\n{err}");
     assert!(!err.contains("without its scripts"), "{err}");
     assert_eq!(env.log_lines().len(), 6, "a hit runs no install script");
@@ -2709,6 +2724,166 @@ fn linked_install_strategy_uses_the_build_cache() {
     assert_eq!(hits(&stderr(&out)), 3, "{}", stderr(&out));
     assert_eq!(env.log_lines().len(), 6);
     env.parity(&vanilla, other.path());
+
+    // Extract Hook (`NPM_REFLINK_FAST_PATH=0`) shares the exact same Built Store Entries saved by
+    // the Fast-Path Install.
+    if modern_linked {
+        let extract_only = TempDir::new().unwrap();
+        linked(extract_only.path());
+        let out = env
+            .hooked_cmd(extract_only.path())
+            .env("NPM_REFLINK_FAST_PATH", "0")
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_ok(&out, "extract-hook linked npm ci sharing fast-path builds");
+        let err = stderr(&out);
+        assert_eq!(
+            hits(&err),
+            3,
+            "{test}: Extract Hook must hit all 3 Built Store Entries saved by Fast-Path:\n{err}"
+        );
+        assert_eq!(env.log_lines().len(), 6, "shared build hits run no scripts");
+        env.parity(&vanilla, extract_only.path());
+        assert_eq!(hidden_lockfile(extract_only.path()), vanilla_lock);
+    }
+}
+
+/// Under `install-strategy=linked`, Arborist links an optional peer declared only in
+/// `peerDependenciesMeta` when the tree provides it, so a build warmed without the peer must miss
+/// once the peer is installed, on both install paths, while builds with the same peer graph share.
+#[test]
+fn linked_metadata_only_optional_peer_keys_the_build() {
+    let test = "linked_metadata_only_optional_peer_keys_the_build";
+    if !assert_npm_available() || !common::active_npm_supports_modern_linked_layout() {
+        return;
+    }
+    let meta = json!({ "fixture-meta-peer": { "optional": true } });
+    let consumer = pkg(
+        "fixture-peer-consumer",
+        "1.0.0",
+        json!({
+            "peerDependenciesMeta": meta,
+            "scripts": { "postinstall": "node build.js" },
+        }),
+        &[(
+            "build.js",
+            format!(
+                "{LOG_JS}let seen = 'absent';\n\
+try {{ require.resolve('fixture-meta-peer'); seen = 'present'; }} catch {{}}\n\
+require('node:fs').writeFileSync('peer.txt', seen + '\\n');\n"
+            )
+            .as_bytes(),
+            0o644,
+        )],
+        json!({ "hasInstallScript": true, "peerDependenciesMeta": meta }),
+    );
+    let peer = pkg(
+        "fixture-meta-peer",
+        "1.0.0",
+        json!({}),
+        &[("index.js", b"module.exports = 'peer';\n", 0o644)],
+        json!({}),
+    );
+    let peer_txt = |dir: &Path| {
+        let store = dir.join("node_modules/.store");
+        let container = fs::read_dir(&store)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.starts_with("fixture-peer-consumer@"))
+            .unwrap();
+        fs::read_to_string(
+            store
+                .join(container)
+                .join("node_modules/fixture-peer-consumer/peer.txt"),
+        )
+        .unwrap()
+    };
+    let hits = |out: &Output| stderr(out).matches("build hit ").count();
+
+    for npm_path in [false, true] {
+        let mode = if npm_path { "npm path" } else { "Fast-Path" };
+        let env = Env::new(&[&consumer, &peer]);
+        let project = |with_peer: bool| {
+            let dir = TempDir::new().unwrap();
+            let deps: Vec<&Pkg> = if with_peer {
+                vec![&consumer, &peer]
+            } else {
+                vec![&consumer]
+            };
+            env.write_project(dir.path(), &deps, &deps, json!({}));
+            fs::write(
+                dir.path().join(".npmrc"),
+                format!(
+                    "registry={}/\ninstall-strategy=linked\n",
+                    env.server.url("")
+                ),
+            )
+            .unwrap();
+            dir
+        };
+        let install = |dir: &Path| {
+            let out = if npm_path {
+                env.npm_path(dir)
+            } else {
+                env.hooked(dir)
+            };
+            assert_ok(&out, &format!("{test}: hooked npm ci ({mode})"));
+            if npm_path {
+                assert_npm_path(&out, test);
+            } else {
+                assert_fast_path(&out, test);
+            }
+            out
+        };
+
+        let vanilla_present = project(true);
+        assert_ok(&env.vanilla(vanilla_present.path()), "vanilla npm ci");
+        assert_eq!(peer_txt(vanilla_present.path()), "present\n");
+        let vanilla = snapshot_tree(&vanilla_present.path().join("node_modules"));
+
+        // Warm the Build Cache without the peer.
+        let absent = project(false);
+        install(absent.path());
+        assert_eq!(peer_txt(absent.path()), "absent\n", "{test} ({mode})");
+
+        // With the peer installed, the build misses and runs again, as plain npm does.
+        let present = project(true);
+        let out = install(present.path());
+        assert_eq!(
+            hits(&out),
+            0,
+            "{test} ({mode}): must miss:\n{}",
+            stderr(&out)
+        );
+        assert_eq!(peer_txt(present.path()), "present\n", "{test} ({mode})");
+        env.parity(&vanilla, present.path());
+
+        // The same peer graph shares the build, from either install path.
+        let again = project(true);
+        let out = install(again.path());
+        assert_eq!(
+            hits(&out),
+            1,
+            "{test} ({mode}): must hit:\n{}",
+            stderr(&out)
+        );
+        env.parity(&vanilla, again.path());
+        let other = project(true);
+        let out = if npm_path {
+            env.hooked(other.path())
+        } else {
+            env.npm_path(other.path())
+        };
+        assert_ok(&out, &format!("{test}: other install path ({mode})"));
+        assert_eq!(
+            hits(&out),
+            1,
+            "{test} ({mode}): other path must hit:\n{}",
+            stderr(&out)
+        );
+        env.parity(&vanilla, other.path());
+    }
 }
 
 /// A dependency kept from an earlier install was never built by this one, and may never have

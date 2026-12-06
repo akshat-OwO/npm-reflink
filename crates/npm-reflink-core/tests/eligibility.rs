@@ -712,7 +712,6 @@ fn cli_commands_and_safe_flag_allowlist() {
         "--package-lock-only",
         "--force",
         "-f",
-        "--install-strategy=linked",
         "--unknown-flag",
         "--audit",
         "--fund",
@@ -728,6 +727,37 @@ fn cli_commands_and_safe_flag_allowlist() {
             "expected `{bad_flag}` to be rejected as UnsupportedFlag, got: {res:?}"
         );
     }
+
+    // `--install-strategy` is parsed as a CLI flag: `nested`/`shallow` and `linked` without
+    // modern linked-layout support report `UnsupportedInstallStrategy`, while bogus values report
+    // `InvalidFlagValue`.
+    for (flag, strategy) in [
+        ("--install-strategy=linked", "linked"),
+        ("--install-strategy=nested", "nested"),
+        ("--install-strategy=shallow", "shallow"),
+    ] {
+        assert_eq!(
+            Eligibility::evaluate("ci", &[flag], &cfg, &lock, &manifests),
+            Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+                strategy: strategy.to_owned(),
+            }),
+            "expected `{flag}` to report UnsupportedInstallStrategy"
+        );
+    }
+    let linked_cfg = cfg.clone().with_modern_linked_layout(true);
+    let linked_plan = match Eligibility::evaluate(
+        "ci",
+        &["--install-strategy=linked"],
+        &linked_cfg,
+        &lock,
+        &manifests,
+    ) {
+        Eligibility::Eligible(plan) => plan,
+        other => panic!(
+            "expected `--install-strategy=linked` with modern npm to be eligible, got: {other:?}"
+        ),
+    };
+    assert!(linked_plan.is_linked());
 
     // Invalid flag values are rejected.
     for bad_argv in [

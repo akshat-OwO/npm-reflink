@@ -178,6 +178,45 @@ esac
 
 NPM_VERSION="$(run_env npm --version)"
 NPM_MAJOR="${NPM_VERSION%%.*}"
+NPM_ROOT_G="$(run_env npm root -g 2>/dev/null || true)"
+NPM_SUPPORTS_MODERN_LINKED="$(run_env node -e '
+  const fs = require("fs");
+  const path = require("path");
+  const candidates = [];
+  if (process.argv[1]) {
+    try {
+      const npmReal = fs.realpathSync(process.argv[1]);
+      candidates.push(path.resolve(path.dirname(npmReal), ".."));
+    } catch {}
+  }
+  if (process.argv[2]) {
+    candidates.push(path.join(process.argv[2], "npm"));
+  }
+  let ok = false;
+  const isNpmPkg = (dir) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).name === "npm";
+    } catch {
+      return false;
+    }
+  };
+  for (const npmDir of candidates) {
+    if (!isNpmPkg(npmDir)) continue;
+    const arb = path.join(npmDir, "node_modules/@npmcli/arborist/lib/arborist");
+    try {
+      const reify = fs.readFileSync(path.join(arb, "reify.js"), "utf8");
+      const iso = fs.readFileSync(path.join(arb, "isolated-reifier.js"), "utf8");
+      const rebuild = fs.readFileSync(path.join(arb, "rebuild.js"), "utf8");
+      ok =
+        reify.includes("#saveLinkedHiddenLockfile") &&
+        iso.includes("isUndeclaredWorkspaceLink") &&
+        iso.includes("peerDependenciesMeta") &&
+        rebuild.includes("NODE_PATH");
+    } catch {}
+    break;
+  }
+  process.stdout.write(ok ? "1" : "0");
+' "$(command -v npm)" "$NPM_ROOT_G")"
 NODE_VERSION="$(node --version)"
 RESULTS="${EVIDENCE_DIR}/results.tsv"
 printf 'fixture\tstep\tmode\tms\tdu_kb\tdf_delta_kb\thook\tparity\n' > "$RESULTS"
@@ -257,7 +296,7 @@ check_path() {
       want_hits=1
       ;;
     *)
-      if [ "$fixture" = linked ]; then
+      if [ "$fixture" = linked ] && [ "$NPM_SUPPORTS_MODERN_LINKED" != "1" ]; then
         want_status=fallback
         want_reason="unsupported install-strategy"
       elif [ "$fixture" = scripts ] && [ "$NPM_MAJOR" -ge 12 ]; then

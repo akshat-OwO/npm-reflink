@@ -189,9 +189,10 @@ impl IncludeType {
 /// npm `install-strategy` configuration values.
 ///
 /// Mirrors `workspaces/config/lib/definitions/definitions.js#L1203-L1223`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallStrategy {
+    #[default]
     Hoisted,
     Nested,
     Shallow,
@@ -383,6 +384,35 @@ impl NpmRuntime {
         Some((major, minor, patch))
     }
 
+    /// Whether the active npm's Arborist implements the modern `install-strategy=linked` layout:
+    /// isolated Hidden Lockfile serialization (`#saveLinkedHiddenLockfile`), unmaterialized
+    /// undeclared workspace links (`isUndeclaredWorkspaceLink`), `peerDependenciesMeta` optional
+    /// peer linking, and `NODE_PATH` injection for `.store` lifecycle scripts (present in modern
+    /// npm 11 and npm 12+).
+    pub fn supports_modern_linked_layout(&self) -> bool {
+        let arborist = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/arborist");
+        let Ok(reify) = fs::read_to_string(arborist.join("reify.js")) else {
+            return false;
+        };
+        if !reify.contains("#saveLinkedHiddenLockfile") {
+            return false;
+        }
+        let Ok(isolated) = fs::read_to_string(arborist.join("isolated-reifier.js")) else {
+            return false;
+        };
+        if !isolated.contains("isUndeclaredWorkspaceLink")
+            || !isolated.contains("peerDependenciesMeta")
+        {
+            return false;
+        }
+        let Ok(rebuild) = fs::read_to_string(arborist.join("rebuild.js")) else {
+            return false;
+        };
+        rebuild.contains("NODE_PATH")
+    }
+
     /// Major version from npm's own `package.json`, or `None` when it cannot be read.
     pub fn npm_major(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
@@ -543,6 +573,12 @@ pub struct NpmConfig {
     override_conflict_mode: crate::overrides::OverrideConflictMode,
     /// Whether the active npm runtime matches `name@range` overrides against `edge.rawSpec`.
     override_matches_raw_spec: bool,
+    /// npm package directory from the active runtime, probed lazily only when
+    /// `install-strategy=linked` is configured.
+    npm_dir: Option<PathBuf>,
+    /// Optional explicit override for modern linked-layout capability (used in tests; `None`
+    /// probes `npm_dir` lazily on linked installs only).
+    supports_modern_linked_layout: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -569,7 +605,32 @@ impl NpmConfig {
             npm_major: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
+            npm_dir: None,
+            supports_modern_linked_layout: None,
         }
+    }
+
+    /// Overrides the modern `install-strategy=linked` capability probe (for tests without an
+    /// installed npm directory).
+    pub fn with_modern_linked_layout(mut self, supported: bool) -> Self {
+        self.supports_modern_linked_layout = Some(supported);
+        self
+    }
+
+    /// Whether the active npm runtime supports the modern `install-strategy=linked` layout.
+    /// Probes the npm directory lazily so `hoisted` installs pay zero filesystem I/O.
+    pub(crate) fn supports_modern_linked_layout(&self) -> bool {
+        if let Some(explicit) = self.supports_modern_linked_layout {
+            return explicit;
+        }
+        let Some(npm_dir) = &self.npm_dir else {
+            return false;
+        };
+        NpmRuntime {
+            node_exec_path: PathBuf::new(),
+            npm_dir: npm_dir.clone(),
+        }
+        .supports_modern_linked_layout()
     }
 
     /// Returns a copy of this configuration with its target [`Platform`] replaced.
@@ -626,6 +687,8 @@ impl NpmConfig {
             npm_major: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
+            npm_dir: None,
+            supports_modern_linked_layout: None,
         }
     }
 
@@ -709,6 +772,8 @@ impl NpmConfig {
             npm_major: runtime.npm_major(),
             override_conflict_mode: runtime.override_conflict_mode(),
             override_matches_raw_spec: runtime.override_matches_raw_spec(),
+            npm_dir: Some(runtime.npm_dir.clone()),
+            supports_modern_linked_layout: None,
         }
     }
 
@@ -844,7 +909,9 @@ impl NpmConfig {
                         cli_allow_scripts = true;
                     }
                 }
-                "--loglevel" | "--omit" | "--include" if eq_val.is_none() => {
+                "--loglevel" | "--omit" | "--include" | "--install-strategy"
+                    if eq_val.is_none() =>
+                {
                     idx = idx.saturating_add(1);
                 }
                 _ => {}
@@ -1052,7 +1119,9 @@ impl Eligibility {
             config,
             platform,
             lockfile,
+            None,
             manifests,
+            None,
             &mut FirstReason,
             &mut NoLookup,
         ) {
@@ -1069,6 +1138,9 @@ pub struct Plan {
     pub command: InstallCommand,
     /// Lockfile format version (`2` or `3`).
     pub lockfile_version: u32,
+    /// Effective `install-strategy` (`hoisted` or `linked`).
+    #[serde(default)]
+    pub install_strategy: InstallStrategy,
     /// Effective `ignore-scripts` setting after merging CLI, env, `.npmrc`, and defaults.
     pub ignore_scripts: bool,
     /// Effective `rebuild-bundle` setting after merging CLI, env, `.npmrc`, and defaults (default
@@ -1110,10 +1182,52 @@ pub struct Plan {
     /// Every node to materialize or symlink, deterministically ordered by `(depth, path)` so
     /// parent packages always precede nested `node_modules`.
     pub nodes: Vec<PlannedNode>,
+    /// Linked-strategy layout metadata when `install_strategy == InstallStrategy::Linked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Box<crate::linked::LinkedPlanMeta>>,
     /// The registry nodes whose tarball the hook may fetch for a partial Fast-Path Install, keyed
     /// by lockfile location (see [`PrefetchSpec`]). Never serialized.
     #[serde(skip)]
     pub prefetch: BTreeMap<String, PrefetchSpec>,
+    /// Lockfile locations left out of `nodes` by `omit` alone (neither inert nor extraneous).
+    /// Arborist keeps these in the ideal tree, so a retained package's `install-strategy=linked`
+    /// store key still hashes them. Never serialized.
+    #[serde(skip)]
+    pub omitted: BTreeSet<String>,
+}
+
+impl Plan {
+    /// Whether this plan materializes npm's `install-strategy=linked` (`node_modules/.store`)
+    /// layout.
+    pub fn is_linked(&self) -> bool {
+        self.install_strategy == InstallStrategy::Linked && self.linked.is_some()
+    }
+
+    /// Maps a planned node path back to its source entry key in `package-lock.json` (identity for
+    /// hoisted plans; the original hoisted lockfile path for linked store packages).
+    pub fn source_lockfile_path<'a>(&'a self, node_path: &'a str) -> &'a str {
+        self.linked
+            .as_ref()
+            .and_then(|l| l.source_lockfile_paths.get(node_path))
+            .map(String::as_str)
+            .unwrap_or(node_path)
+    }
+
+    /// Whether `node_path` is an `isStoreLink` symlink in a linked plan.
+    pub fn is_store_link(&self, node_path: &str) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|l| l.store_links.contains(node_path))
+    }
+
+    /// Returns the enclosing `node_modules/.store/<key>/node_modules` directory for a linked store
+    /// package, or `None` for non-store nodes.
+    pub fn store_node_modules_dir(&self, node_path: &str) -> Option<&str> {
+        self.linked
+            .as_ref()
+            .and_then(|l| l.store_node_modules_dirs.get(node_path))
+            .map(String::as_str)
+    }
 }
 
 /// How npm's Arborist fetches a registry node's tarball (`reify.js` `#extractOrLink`), for a node
@@ -2080,7 +2194,9 @@ fn evaluate_dir_in<S: ReasonSink>(
         &config,
         &config.platform,
         &lockfile,
+        Some(&lock_raw),
         &manifests,
+        Some(cwd),
         sink,
         &mut lookup,
     ) {
@@ -2130,7 +2246,9 @@ pub(crate) fn evaluate_lockfile_raw(
         config,
         &config.platform,
         &lockfile,
+        Some(lockfile_raw),
         manifests,
+        Some(cwd),
         &mut FirstReason,
         &mut lookup,
     )
@@ -2195,7 +2313,10 @@ fn split_npm_argv_in<S: ReasonSink>(
 
         if arg.starts_with('-') {
             // Check whether this pre-command flag takes a separate next argument.
-            if matches!(arg.as_str(), "--loglevel" | "--omit" | "--include") {
+            if matches!(
+                arg.as_str(),
+                "--loglevel" | "--omit" | "--include" | "--install-strategy"
+            ) {
                 rest.push(arg.clone());
                 if let Some(val) = raw_argv.get(idx + 1) {
                     rest.push(val.clone());
@@ -2322,7 +2443,7 @@ fn effective_bool_flag(raw: &str, value: &str) -> Option<String> {
         .strip_prefix("no-")
         .map_or((key, false), |base| (base, true));
     // These take a value: `--loglevel true` sets the level to `true`.
-    if matches!(base, "loglevel" | "omit" | "include") {
+    if matches!(base, "loglevel" | "omit" | "include" | "install-strategy") {
         return None;
     }
     let flag = if on != negated {
@@ -2358,6 +2479,7 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
             | "-q"
             | "--omit"
             | "--include"
+            | "--install-strategy"
             | "--production"
             | "--no-production"
             | "--no-save"
@@ -2383,7 +2505,9 @@ fn evaluate_inner<S: ReasonSink>(
     config: &NpmConfig,
     platform: &Platform,
     lockfile: &Lockfile<'_>,
+    lockfile_raw: Option<&str>,
     manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
 ) -> Result<Plan, IneligibleReason> {
@@ -2665,6 +2789,7 @@ fn evaluate_inner<S: ReasonSink>(
 
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
+    let mut omitted: BTreeSet<String> = BTreeSet::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -2684,6 +2809,7 @@ fn evaluate_inner<S: ReasonSink>(
 
         // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
         if should_omit(entry, &effective.omit) {
+            omitted.insert(loc_str.to_owned());
             continue;
         }
 
@@ -3097,9 +3223,10 @@ fn evaluate_inner<S: ReasonSink>(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    Ok(Plan {
+    let plan = Plan {
         command: cmd,
         lockfile_version,
+        install_strategy: effective.install_strategy,
         ignore_scripts: effective.ignore_scripts,
         rebuild_bundle: effective.rebuild_bundle,
         foreground_scripts: effective.foreground_scripts,
@@ -3113,8 +3240,21 @@ fn evaluate_inner<S: ReasonSink>(
         omit: effective.omit,
         platform: platform.clone(),
         nodes,
+        linked: None,
         prefetch,
-    })
+        omitted,
+    };
+    if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
+        match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
+            Ok(linked_plan) => Ok(linked_plan),
+            Err(reason) => {
+                sink.report(reason.clone())?;
+                Err(reason)
+            }
+        }
+    } else {
+        Ok(plan)
+    }
 }
 
 // ============================================================================
@@ -3406,7 +3546,12 @@ fn read_cli_flags_nopt<S: ReasonSink>(
                     raw.to_owned()
                 } else {
                     match value {
-                        Some(v) if matches!(raw, "--loglevel" | "--omit" | "--include") => {
+                        Some(v)
+                            if matches!(
+                                raw,
+                                "--loglevel" | "--omit" | "--include" | "--install-strategy"
+                            ) =>
+                        {
                             format!("{raw}={v}")
                         }
                         Some(v) => {
@@ -3655,6 +3800,16 @@ fn apply_cli_flag<'a>(
             state.saw_include = true;
             state.include_vals.push(parsed);
         }
+        "--install-strategy" => {
+            let val = take_cli_value(flag, eq_val, argv, idx)?;
+            let parsed =
+                InstallStrategy::parse(val).ok_or_else(|| IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: val.to_owned(),
+                    detail: "expected one of: hoisted, nested, shallow, linked".to_owned(),
+                })?;
+            state.layer.install_strategy = Some(ConfigValue::Valid(parsed));
+        }
         _ => {
             return Err(IneligibleReason::UnsupportedFlag {
                 flag: arg.to_owned(),
@@ -3725,6 +3880,7 @@ fn take_cli_value<'a>(
 
 #[derive(Debug, Clone)]
 struct EffectiveConfig {
+    install_strategy: InstallStrategy,
     omit: BTreeSet<OmitType>,
     os: Option<String>,
     cpu: Option<String>,
@@ -3810,10 +3966,20 @@ fn flatten_config_in<S: ReasonSink>(
             install_strategy = InstallStrategy::Shallow;
         }
     }
-    if install_strategy != InstallStrategy::Hoisted {
-        sink.report(IneligibleReason::UnsupportedInstallStrategy {
-            strategy: install_strategy.as_str().to_owned(),
-        })?;
+    match install_strategy {
+        InstallStrategy::Hoisted => {}
+        InstallStrategy::Linked => {
+            if !config.supports_modern_linked_layout() {
+                sink.report(IneligibleReason::UnsupportedInstallStrategy {
+                    strategy: install_strategy.as_str().to_owned(),
+                })?;
+            }
+        }
+        InstallStrategy::Nested | InstallStrategy::Shallow => {
+            sink.report(IneligibleReason::UnsupportedInstallStrategy {
+                strategy: install_strategy.as_str().to_owned(),
+            })?;
+        }
     }
 
     // 2. Global / dry-run / package-lock-only / force / install-links / legacy-peer-deps /
@@ -4139,6 +4305,7 @@ fn flatten_config_in<S: ReasonSink>(
         resolve_release_age_filter(layers.iter().map(|(_, layer)| *layer), config.npm_major);
 
     Ok(EffectiveConfig {
+        install_strategy,
         omit,
         os,
         cpu,

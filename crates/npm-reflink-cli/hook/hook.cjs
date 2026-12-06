@@ -4,7 +4,12 @@
 const HOOK_VERSION = '__NPM_REFLINK_VERSION__';
 const RECORDED_BIN = '__NPM_REFLINK_BIN__';
 
-const VALUE_TAKING_PRE_FLAGS = new Set(['--loglevel', '--omit', '--include']);
+const VALUE_TAKING_PRE_FLAGS = new Set([
+  '--loglevel',
+  '--omit',
+  '--include',
+  '--install-strategy',
+]);
 const KNOWN_PRE_FLAGS = new Set([
   '--ignore-scripts',
   '--no-ignore-scripts',
@@ -27,6 +32,7 @@ const KNOWN_PRE_FLAGS = new Set([
   '-q',
   '--omit',
   '--include',
+  '--install-strategy',
   '--production',
   '--no-production',
   '--no-save',
@@ -2432,6 +2438,8 @@ function utf8Compare(a, b) {
 //   bundler>]` for a bundled dependency, or `null` when it has neither (no digest).
 // - `runs(node)`: whether npm runs the node's own install scripts.
 // - `depNames(node)`: its `dependencies`, `optionalDependencies`, and `peerDependencies` names.
+// - `metaPeerNames(node)`: optional peers it declares only in `peerDependenciesMeta`, which
+//   count only when installed (a linked store package; see `subtree_digest`).
 // - `resolve(node, name)`: the installed node `name` resolves to from `node` as Node's `require`
 //   finds it, `null` when none is installed, or `undefined` when it is a link (no digest).
 // Returns `{ digest, nodes }`, with every node the graph reaches, or `null`.
@@ -2445,7 +2453,9 @@ function subtreeDigest(crypto, root, graph) {
     if (content === null || content === undefined) {
       return null;
     }
-    const names = [...new Set(graph.depNames(node))].sort(utf8Compare);
+    const declared = new Set(graph.depNames(node));
+    const metaPeers = new Set(graph.metaPeerNames(node).filter((name) => !declared.has(name)));
+    const names = [...new Set([...declared, ...metaPeers])].sort(utf8Compare);
     const edges = [];
     for (const name of names) {
       const target = graph.resolve(node, name);
@@ -2453,7 +2463,9 @@ function subtreeDigest(crypto, root, graph) {
         return null;
       }
       if (target === null) {
-        edges.push([name, null]);
+        if (!metaPeers.has(name)) {
+          edges.push([name, null]);
+        }
         continue;
       }
       let number = index.get(target);
@@ -2771,6 +2783,15 @@ function planExtractHookBuild(arb, nodes, ctx) {
       return ['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) =>
         pkg[field] && typeof pkg[field] === 'object' ? Object.keys(pkg[field]) : [],
       );
+    },
+    // `isolated-reifier.js#L277-L289` links an optional peer declared only in
+    // `peerDependenciesMeta` into a store package's `node_modules` when the tree provides it.
+    metaPeerNames(node) {
+      const meta = node.isInStore && node.package && node.package.peerDependenciesMeta;
+      if (!meta || typeof meta !== 'object') {
+        return [];
+      }
+      return Object.keys(meta).filter((name) => meta[name] && meta[name].optional === true);
     },
     resolve(node, name) {
       if (node.isInStore) {
@@ -7596,11 +7617,18 @@ function installExtractHook(
               npm_package_peer: boolEnv(item.peer),
               npm_package_dev_optional: boolEnv(item.devOptional && !item.dev && !item.optional),
               // `rebuild.js` passes `node.resolved` and `node.integrity` as they are, and a
-              // `null` one (a Git dependency's integrity, a workspace's) reaches the script as
-              // the string "null".
+              // `null` one (a Git dependency's integrity, a workspace's, or a linked `.store`
+              // package's) reaches the script as the string "null".
               npm_package_resolved: item.resolved ?? null,
               npm_package_integrity: item.integrity ?? null,
             };
+            // Mirrors `rebuild.js#L336-L339`: expose a linked `.store` package's sibling
+            // `node_modules` via `NODE_PATH` so external bins resolve its dependencies.
+            if (typeof item.nodePath === 'string' && item.nodePath !== '') {
+              env.NODE_PATH = [path.resolve(where, item.nodePath), process.env.NODE_PATH]
+                .filter(Boolean)
+                .join(path.delimiter);
+            }
 
             try {
               if (!built) {
@@ -7662,15 +7690,21 @@ function installExtractHook(
             ) {
               try {
                 const binLinks = require(require.resolve('bin-links', { paths: [npmDir] }));
-                await binLinks({
-                  pkg,
-                  path: path.resolve(where, item.location),
-                  // Dependencies and workspace links are never top nodes (`rebuild.js` passes
-                  // `node.isTop || node.globalTop`), and `bin-links` skips local top packages.
-                  top: false,
-                  force: false,
-                  global: false,
-                });
+                const linkTargets = [
+                  item.location,
+                  ...(Array.isArray(item.binLinkPaths) ? item.binLinkPaths : []),
+                ];
+                for (const linkLoc of linkTargets) {
+                  await binLinks({
+                    pkg,
+                    path: path.resolve(where, linkLoc),
+                    // Dependencies and workspace links are never top nodes (`rebuild.js` passes
+                    // `node.isTop || node.globalTop`), and `bin-links` skips local top packages.
+                    top: false,
+                    force: false,
+                    global: false,
+                  });
+                }
               } catch (binErr) {
                 debugLog(
                   `post-script bin-links skipped (${item.location}): ${binErr && binErr.message}`,
