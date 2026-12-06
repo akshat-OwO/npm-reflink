@@ -7249,3 +7249,247 @@ fn real_npm_unrelated_overrides_fast_path_and_fallback_parity() {
     let res_1164 = run_fast_path_for_npm(fp_proj.path(), &npm1164_npm);
     assert_eq!(res_1164["status"], "done", "{res_1164}");
 }
+
+/// Verifies root `overrides` targeting direct and transitive workspace dependencies (matching the
+/// `WordPress/gutenberg` `packages/eslint-plugin -> eslint-plugin-import -> peer eslint` shape)
+/// against real npm:
+/// - On npm 11.18+ and 12+ (`active_npm_forwards_workspace_overrides()`), vanilla `npm ci` accepts
+///   the lockfile, hooked `npm ci` takes the Fast-Path Install (`status=done`), and the trees match.
+/// - On npm 10 and earlier npm 11, hooked `npm ci` falls back (`status=fallback`) and matches
+///   vanilla npm's outcome.
+#[test]
+fn real_npm_workspace_overrides_fast_path_and_fallback_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let (core_tgz, core_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"core-lib","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'core-2';\n", 0o644),
+    ]);
+    let (plugin_tgz, plugin_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"plugin-a","version":"1.0.0","peerDependencies":{"core-lib":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'plugin-1';\n", 0o644),
+    ]);
+    let (direct_tgz, direct_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"direct-dep","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'direct-2';\n", 0o644),
+    ]);
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        for (name, ver, tgz, int, peers) in [
+            (
+                "core-lib",
+                "2.0.0",
+                &core_tgz,
+                &core_int,
+                serde_json::json!({}),
+            ),
+            (
+                "plugin-a",
+                "1.0.0",
+                &plugin_tgz,
+                &plugin_int,
+                serde_json::json!({"core-lib": "^1.0.0"}),
+            ),
+            (
+                "direct-dep",
+                "2.0.0",
+                &direct_tgz,
+                &direct_int,
+                serde_json::json!({}),
+            ),
+        ] {
+            let tgz_path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(tgz_path.clone(), tgz.clone());
+            let mut v = serde_json::json!({
+                "name": name,
+                "version": ver,
+                "dist": {
+                    "tarball": format!("{base}{tgz_path}"),
+                    "integrity": int.to_sri(),
+                }
+            });
+            if !peers.as_object().unwrap().is_empty() {
+                v["peerDependencies"] = peers;
+            }
+            let pack = serde_json::json!({
+                "name": name,
+                "versions": { ver: v },
+                "dist-tags": { "latest": ver },
+            });
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    write_cacache_blob(cache.path(), &core_int, &core_tgz);
+    write_cacache_blob(cache.path(), &plugin_int, &plugin_tgz);
+    write_cacache_blob(cache.path(), &direct_int, &direct_tgz);
+
+    let root_pkg = serde_json::json!({
+        "name": "ws-overrides-e2e",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "devDependencies": {
+            "core-lib": "^2.0.0"
+        },
+        "overrides": {
+            "direct-dep": "2.0.0",
+            "plugin-a": {
+                "core-lib": "^2.0.0"
+            }
+        }
+    })
+    .to_string();
+    let ws_pkg = serde_json::json!({
+        "name": "@demo/ws-plugin",
+        "version": "1.0.0",
+        "dependencies": {
+            "direct-dep": "^1.0.0",
+            "plugin-a": "^1.0.0"
+        }
+    })
+    .to_string();
+    let lock = serde_json::json!({
+        "name": "ws-overrides-e2e",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "ws-overrides-e2e",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "devDependencies": {
+                    "core-lib": "^2.0.0"
+                }
+            },
+            "packages/ws-plugin": {
+                "name": "@demo/ws-plugin",
+                "version": "1.0.0",
+                "dependencies": {
+                    "direct-dep": "^1.0.0",
+                    "plugin-a": "^1.0.0"
+                }
+            },
+            "node_modules/@demo/ws-plugin": {
+                "resolved": "packages/ws-plugin",
+                "link": true
+            },
+            "node_modules/core-lib": {
+                "version": "2.0.0",
+                "resolved": reg.url("/core-lib/-/core-lib-2.0.0.tgz"),
+                "integrity": core_int.to_sri(),
+                "dev": true
+            },
+            "node_modules/direct-dep": {
+                "version": "2.0.0",
+                "resolved": reg.url("/direct-dep/-/direct-dep-2.0.0.tgz"),
+                "integrity": direct_int.to_sri()
+            },
+            "node_modules/plugin-a": {
+                "version": "1.0.0",
+                "resolved": reg.url("/plugin-a/-/plugin-a-1.0.0.tgz"),
+                "integrity": plugin_int.to_sri(),
+                "peerDependencies": {
+                    "core-lib": "^1.0.0"
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let vanilla = TempDir::new().unwrap();
+    let hooked = TempDir::new().unwrap();
+    for dir in [vanilla.path(), hooked.path()] {
+        fs::create_dir_all(dir.join("packages/ws-plugin")).unwrap();
+        fs::write(dir.join("package.json"), &root_pkg).unwrap();
+        fs::write(dir.join("packages/ws-plugin/package.json"), &ws_pkg).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock).unwrap();
+        fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+    }
+
+    let v_out = isolated_npm_cmd(vanilla.path(), scratch.path(), cache.path())
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    let h_out = hooked_npm_cmd(
+        hooked.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+    assert_eq!(
+        h_out.status.success(),
+        v_out.status.success(),
+        "hooked vs vanilla exit mismatch on workspace overrides (npm {npm_major})\nvanilla: {}\nhooked: {h_stderr}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    if common::active_npm_forwards_workspace_overrides() {
+        assert!(
+            v_out.status.success(),
+            "vanilla npm ci failed on workspace overrides: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path Install done on npm {npm_major}, got stderr: {h_stderr}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.path().join("node_modules")),
+            &snapshot_tree(&hooked.path().join("node_modules")),
+            npm_major < 11,
+        );
+    } else {
+        assert!(
+            h_stderr.contains("fast-path status=fallback"),
+            "expected Fast-Path fallback on conservative npm {npm_major}, got stderr: {h_stderr}"
+        );
+        if v_out.status.success() {
+            assert_trees_match_npm(
+                &snapshot_tree(&vanilla.path().join("node_modules")),
+                &snapshot_tree(&hooked.path().join("node_modules")),
+                npm_major < 11,
+            );
+        }
+    }
+}

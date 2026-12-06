@@ -489,6 +489,57 @@ impl NpmRuntime {
         )
     }
 
+    /// Determines how the installed npm's Arborist forwards root `overrides` through workspace
+    /// links.
+    ///
+    /// Inspects Arborist's installed `link.js` and `arborist/build-ideal-tree.js` when present,
+    /// falling back to npm's `package.json` semver:
+    /// - npm 11.18.0+ and npm 12.0.0+ (`link.js` checks `overrideMatchesSubtree` and
+    ///   `build-ideal-tree.js` forwards `link.overrides` to `link.target` in `#resolveLinks`):
+    ///   [`WorkspaceOverrideMode::Forwarded`]
+    /// - npm 11.14.0–11.14.1 (`link.js` defines unconditional `recalculateOutEdgesOverrides`
+    ///   without gating on target edges or subtree matching, `npm/cli#9357`):
+    ///   [`WorkspaceOverrideMode::UnsupportedRuntime`]
+    /// - npm 10.x, npm 11.0.0–11.13.x, npm 11.15.0–11.17.x, or an unknown runtime:
+    ///   [`WorkspaceOverrideMode::Conservative`]
+    pub(crate) fn workspace_override_mode(&self) -> crate::overrides::WorkspaceOverrideMode {
+        use crate::overrides::WorkspaceOverrideMode;
+
+        let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        if let Ok(link_js) = fs::read_to_string(arborist_lib.join("link.js")) {
+            if !link_js.contains("recalculateOutEdgesOverrides") {
+                return WorkspaceOverrideMode::Conservative;
+            }
+            if link_js.contains("overrideMatchesSubtree") {
+                let Ok(build_ideal_tree_js) =
+                    fs::read_to_string(arborist_lib.join("arborist/build-ideal-tree.js"))
+                else {
+                    return WorkspaceOverrideMode::Conservative;
+                };
+                if build_ideal_tree_js.contains("link.target.updateOverridesEdgeInAdded") {
+                    return WorkspaceOverrideMode::Forwarded;
+                }
+                return WorkspaceOverrideMode::Conservative;
+            }
+            if link_js.contains("edgesOut.has") {
+                return WorkspaceOverrideMode::Conservative;
+            }
+            return WorkspaceOverrideMode::UnsupportedRuntime;
+        }
+        match self.npm_semver() {
+            Some((major, _, _)) if major >= 12 => WorkspaceOverrideMode::Forwarded,
+            Some((11, minor, _)) if minor >= 18 => WorkspaceOverrideMode::Forwarded,
+            Some((11, 14, _)) => WorkspaceOverrideMode::UnsupportedRuntime,
+            _ => WorkspaceOverrideMode::Conservative,
+        }
+    }
+
+    /// Whether the active npm's Arborist forwards root `overrides` across workspace links
+    /// (npm 11.18.0+ and npm 12.0.0+).
+    pub fn forwards_workspace_overrides(&self) -> bool {
+        self.workspace_override_mode() == crate::overrides::WorkspaceOverrideMode::Forwarded
+    }
+
     /// Whether this npm may read manifest extensions (root `packageExtensions` and
     /// `.npm-extension` files), which npm 12.0.0 introduced. An unknown version counts as yes, as
     /// does an older npm that ships Arborist's extension modules.
@@ -573,8 +624,11 @@ pub struct NpmConfig {
     override_conflict_mode: crate::overrides::OverrideConflictMode,
     /// Whether the active npm runtime matches `name@range` overrides against `edge.rawSpec`.
     override_matches_raw_spec: bool,
+    /// Optional explicit workspace override forwarding mode (from `with_npm_major` in tests;
+    /// `None` probes `npm_dir` lazily only when both root `overrides` and workspaces are present).
+    workspace_override_mode: Option<crate::overrides::WorkspaceOverrideMode>,
     /// npm package directory from the active runtime, probed lazily only when
-    /// `install-strategy=linked` is configured.
+    /// `install-strategy=linked` or workspace root `overrides` are configured.
     npm_dir: Option<PathBuf>,
     /// Optional explicit override for modern linked-layout capability (used in tests; `None`
     /// probes `npm_dir` lazily on linked installs only).
@@ -605,9 +659,27 @@ impl NpmConfig {
             npm_major: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
+            workspace_override_mode: None,
             npm_dir: None,
             supports_modern_linked_layout: None,
         }
+    }
+
+    /// How the active npm runtime forwards root `overrides` through workspace links.
+    /// Probes the npm directory lazily so installs without workspace root `overrides` pay zero
+    /// filesystem I/O.
+    pub(crate) fn workspace_override_mode(&self) -> crate::overrides::WorkspaceOverrideMode {
+        if let Some(explicit) = self.workspace_override_mode {
+            return explicit;
+        }
+        let Some(npm_dir) = &self.npm_dir else {
+            return crate::overrides::WorkspaceOverrideMode::Conservative;
+        };
+        NpmRuntime {
+            node_exec_path: PathBuf::new(),
+            npm_dir: npm_dir.clone(),
+        }
+        .workspace_override_mode()
     }
 
     /// Overrides the modern `install-strategy=linked` capability probe (for tests without an
@@ -643,9 +715,16 @@ impl NpmConfig {
     /// (`None` when unknown). [`NpmConfig::load`] sets it from the npm runtime.
     pub fn with_npm_major(mut self, npm_major: Option<u32>) -> Self {
         self.npm_major = npm_major;
-        // npm 11.0–11.1 match `edge.spec` rather than `edge.rawSpec`, so a major-only `11` stays
-        // conservative (`false`). Only npm 12+ is unambiguously raw-spec from the major alone.
-        self.override_matches_raw_spec = npm_major.is_some_and(|major| major >= 12);
+        // npm 11.0–11.1 match `edge.spec` rather than `edge.rawSpec`, and npm 11.0–11.17 do not
+        // reliably forward overrides across workspace links, so a major-only `11` stays
+        // conservative for both. Only npm 12+ is unambiguous from the major alone.
+        let is_npm12_plus = npm_major.is_some_and(|major| major >= 12);
+        self.override_matches_raw_spec = is_npm12_plus;
+        self.workspace_override_mode = Some(if is_npm12_plus {
+            crate::overrides::WorkspaceOverrideMode::Forwarded
+        } else {
+            crate::overrides::WorkspaceOverrideMode::Conservative
+        });
         self
     }
 
@@ -687,6 +766,7 @@ impl NpmConfig {
             npm_major: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
+            workspace_override_mode: None,
             npm_dir: None,
             supports_modern_linked_layout: None,
         }
@@ -772,6 +852,7 @@ impl NpmConfig {
             npm_major: runtime.npm_major(),
             override_conflict_mode: runtime.override_conflict_mode(),
             override_matches_raw_spec: runtime.override_matches_raw_spec(),
+            workspace_override_mode: None,
             npm_dir: Some(runtime.npm_dir.clone()),
             supports_modern_linked_layout: None,
         }
@@ -2585,6 +2666,11 @@ fn evaluate_inner<S: ReasonSink>(
 
     // 6b. Root `overrides` must keep every locked edge valid: `npm ci` rebuilds the ideal tree
     // with overrides applied and rejects a lockfile that changes (`lib/commands/ci.js#L67-L80`).
+    let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
+        config.workspace_override_mode()
+    } else {
+        crate::overrides::WorkspaceOverrideMode::Conservative
+    };
     sink.check(
         crate::overrides::verify_root_overrides(
             packages,
@@ -2595,6 +2681,7 @@ fn evaluate_inner<S: ReasonSink>(
             crate::overrides::OverrideRuntime {
                 conflict_mode: config.override_conflict_mode,
                 matches_raw_spec: config.override_matches_raw_spec,
+                workspace_mode,
             },
         ),
         || (),
