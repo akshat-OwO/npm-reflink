@@ -7492,4 +7492,206 @@ fn real_npm_workspace_overrides_fast_path_and_fallback_parity() {
             );
         }
     }
+
+    // 2. A nested override reaching a workspace through a package dependency (`caller-pkg ->
+    //    ws-target -> nested-dep`) must be enforced whether the workspace link's `resolved` path
+    //    is canonical (`"packages/ws-target"`) or dot-prefixed (`"./packages/ws-target"`).
+    let (caller_tgz, caller_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"caller-pkg","version":"1.0.0","dependencies":{"ws-target":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'caller-1';\n", 0o644),
+    ]);
+    let (nested_tgz, nested_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"nested-dep","version":"2.0.5"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'nested-2.0.5';\n", 0o644),
+    ]);
+    let reg2 = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        for (name, ver, tgz, int, deps) in [
+            (
+                "caller-pkg",
+                "1.0.0",
+                &caller_tgz,
+                &caller_int,
+                serde_json::json!({"ws-target": "^1.0.0"}),
+            ),
+            (
+                "nested-dep",
+                "2.0.5",
+                &nested_tgz,
+                &nested_int,
+                serde_json::json!({}),
+            ),
+            (
+                "direct-dep",
+                "2.0.0",
+                &direct_tgz,
+                &direct_int,
+                serde_json::json!({}),
+            ),
+        ] {
+            let tgz_path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(tgz_path.clone(), tgz.clone());
+            let mut v = serde_json::json!({
+                "name": name,
+                "version": ver,
+                "dist": {
+                    "tarball": format!("{base}{tgz_path}"),
+                    "integrity": int.to_sri(),
+                }
+            });
+            if !deps.as_object().unwrap().is_empty() {
+                v["dependencies"] = deps;
+            }
+            let pack = serde_json::json!({
+                "name": name,
+                "versions": { ver: v },
+                "dist-tags": { "latest": ver },
+            });
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+    write_cacache_blob(cache.path(), &caller_int, &caller_tgz);
+    write_cacache_blob(cache.path(), &nested_int, &nested_tgz);
+
+    let nested_root_pkg = serde_json::json!({
+        "name": "ws-nested-link-e2e",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": {
+            "caller-pkg": "1.0.0"
+        },
+        "overrides": {
+            "caller-pkg": {
+                "nested-dep": "2.0.4"
+            },
+            "direct-dep": "2.0.0"
+        }
+    })
+    .to_string();
+    let nested_ws_pkg = serde_json::json!({
+        "name": "ws-target",
+        "version": "1.0.0",
+        "dependencies": {
+            "nested-dep": "^2.0.0",
+            "direct-dep": "^1.0.0"
+        }
+    })
+    .to_string();
+
+    for link_resolved in ["packages/ws-target", "./packages/ws-target"] {
+        let nested_lock = serde_json::json!({
+            "name": "ws-nested-link-e2e",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ws-nested-link-e2e",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": {
+                        "caller-pkg": "1.0.0"
+                    }
+                },
+                "packages/ws-target": {
+                    "name": "ws-target",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "nested-dep": "^2.0.0",
+                        "direct-dep": "^1.0.0"
+                    }
+                },
+                "node_modules/ws-target": {
+                    "resolved": link_resolved,
+                    "link": true
+                },
+                "node_modules/caller-pkg": {
+                    "version": "1.0.0",
+                    "resolved": reg2.url("/caller-pkg/-/caller-pkg-1.0.0.tgz"),
+                    "integrity": caller_int.to_sri(),
+                    "dependencies": {
+                        "ws-target": "^1.0.0"
+                    }
+                },
+                "node_modules/nested-dep": {
+                    "version": "2.0.5",
+                    "resolved": reg2.url("/nested-dep/-/nested-dep-2.0.5.tgz"),
+                    "integrity": nested_int.to_sri()
+                },
+                "node_modules/direct-dep": {
+                    "version": "2.0.0",
+                    "resolved": reg2.url("/direct-dep/-/direct-dep-2.0.0.tgz"),
+                    "integrity": direct_int.to_sri()
+                }
+            }
+        })
+        .to_string();
+
+        let v_dir = TempDir::new().unwrap();
+        let h_dir = TempDir::new().unwrap();
+        for dir in [v_dir.path(), h_dir.path()] {
+            fs::create_dir_all(dir.join("packages/ws-target")).unwrap();
+            fs::write(dir.join("package.json"), &nested_root_pkg).unwrap();
+            fs::write(dir.join("packages/ws-target/package.json"), &nested_ws_pkg).unwrap();
+            fs::write(dir.join("package-lock.json"), &nested_lock).unwrap();
+            fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg2.url(""))).unwrap();
+        }
+        let v_nested = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args([
+                "ci",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .output()
+            .unwrap();
+        let h_nested = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+        let h_nested_stderr = String::from_utf8_lossy(&h_nested.stderr);
+        assert_eq!(
+            h_nested.status.success(),
+            v_nested.status.success(),
+            "exit mismatch for link resolved={link_resolved}\nvanilla: {}\nhooked: {h_nested_stderr}",
+            String::from_utf8_lossy(&v_nested.stderr)
+        );
+        assert!(
+            h_nested_stderr.contains("fast-path status=fallback"),
+            "expected Fast-Path fallback for link resolved={link_resolved}, got stderr: {h_nested_stderr}"
+        );
+        if common::active_npm_forwards_workspace_overrides() {
+            assert!(
+                !v_nested.status.success(),
+                "expected plain npm ci to reject mismatched nested override for link resolved={link_resolved}"
+            );
+            assert!(
+                h_nested_stderr.contains("nested-dep@2.0.4"),
+                "expected nested-dep@2.0.4 mismatch reason for link resolved={link_resolved}, got: {h_nested_stderr}"
+            );
+        }
+    }
 }

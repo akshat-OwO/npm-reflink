@@ -33,7 +33,7 @@ use std::{
 };
 
 use crate::{
-    eligibility::{IneligibleReason, edge_specs, resolve_dep_location},
+    eligibility::{IneligibleReason, edge_specs, resolve_dep_location, resolve_link_target},
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{Range, Version},
 };
@@ -390,16 +390,8 @@ fn propagate_contexts<'a>(
             continue;
         };
         if entry.link {
-            if let Some(resolved) = entry.resolved.as_deref()
-                && let Some((target_key, _)) = packages.get_key_value(resolved)
-            {
-                insert_context(
-                    target_key.as_ref(),
-                    ctx,
-                    &mut contexts,
-                    &mut lca_sets,
-                    &mut queue,
-                );
+            if let Some(target_key) = resolve_link_target(packages, entry) {
+                insert_context(target_key, ctx, &mut contexts, &mut lca_sets, &mut queue);
             }
             continue;
         }
@@ -669,11 +661,10 @@ fn tainted_by_name_override<'a>(
             continue;
         };
         if pkg.link {
-            if let Some(resolved) = pkg.resolved.as_deref()
-                && let Some((target_key, _)) = packages.get_key_value(resolved)
-                && tainted.insert(target_key.as_ref())
+            if let Some(target_key) = resolve_link_target(packages, pkg)
+                && tainted.insert(target_key)
             {
-                queue.push_back(target_key.as_ref());
+                queue.push_back(target_key);
             }
             continue;
         }
@@ -2581,25 +2572,44 @@ mod tests {
             )
         );
 
-        // 3. A nested override reaching a workspace through a package link still propagates both
-        //    ROOT and the nested context to the workspace target, so an edge not overridden under
-        //    ROOT must still satisfy `rawSpec`.
-        let nested_into_ws = json!({
-            "": { "name": "root", "workspaces": ["packages/*"], "dependencies": { "pkg-x": "^1" } },
-            "packages/w": { "name": "w", "version": "1.0.0", "dependencies": { "c": "^1" } },
-            "node_modules/w": { "resolved": "packages/w", "link": true },
-            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "w": "^1" } },
-            "node_modules/c": { "version": "2.0.0" },
-        })
-        .to_string();
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                &nested_into_ws,
-                r#"{ "pkg-x": { "c": "2.0.0" } }"#,
-                &ws,
-                forwarded,
-            )),
-            ("packages/w".to_owned(), "c@^1".to_owned())
-        );
+        // 3. A nested override reaching a workspace through a package link propagates both ROOT
+        //    and the nested context to the workspace target, whether the link's `resolved` path is
+        //    canonical (`"packages/w"`) or dot-prefixed (`"./packages/w"`).
+        for link_resolved in ["packages/w", "./packages/w"] {
+            let nested_into_ws = json!({
+                "": { "name": "root", "workspaces": ["packages/*"], "dependencies": { "pkg-x": "^1" } },
+                "packages/w": {
+                    "name": "w",
+                    "version": "1.0.0",
+                    "dependencies": { "c": "^1", "is-buffer": "^2.0.0", "isarray": "^1.0.0" }
+                },
+                "node_modules/w": { "resolved": link_resolved, "link": true },
+                "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "w": "^1" } },
+                "node_modules/c": { "version": "2.0.0" },
+                "node_modules/is-buffer": { "version": "2.0.5" },
+                "node_modules/isarray": { "version": "2.0.5" },
+            })
+            .to_string();
+            assert_eq!(
+                not_satisfied_at(verify_raw_with_runtime(
+                    &nested_into_ws,
+                    r#"{ "pkg-x": { "c": "2.0.0" }, "isarray": "2.0.5" }"#,
+                    &ws,
+                    forwarded,
+                )),
+                ("packages/w".to_owned(), "c@^1".to_owned()),
+                "link resolved={link_resolved}"
+            );
+            assert_eq!(
+                not_satisfied_at(verify_raw_with_runtime(
+                    &nested_into_ws,
+                    r#"{ "pkg-x": { "is-buffer": "2.0.4" }, "isarray": "2.0.5" }"#,
+                    &ws,
+                    forwarded,
+                )),
+                ("packages/w".to_owned(), "is-buffer@2.0.4".to_owned()),
+                "link resolved={link_resolved}"
+            );
+        }
     }
 }

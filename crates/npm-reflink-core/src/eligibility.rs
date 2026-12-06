@@ -6244,6 +6244,26 @@ pub(crate) fn resolve_raw_dep_location<'a>(
     }
 }
 
+/// Resolves a lockfile link entry's `resolved` target to its canonical key in `packages`,
+/// normalizing relative path spellings (such as `"./packages/w"`) the same way Arborist's
+/// `loadVirtual#resolveLinks` and workspace validation do.
+pub(crate) fn resolve_link_target<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    entry: &LockfilePackage<'_>,
+) -> Option<&'a str> {
+    if !entry.link {
+        return None;
+    }
+    let raw = entry.resolved.as_deref()?;
+    if let Some((target_key, _)) = packages.get_key_value(raw) {
+        return Some(target_key.as_ref());
+    }
+    let normalized = normalize_relpath(raw);
+    packages
+        .get_key_value(normalized.as_str())
+        .map(|(k, _)| k.as_ref())
+}
+
 /// Resolves a dependency `dep_name` from `from_loc` walking up `node_modules` ancestry, following
 /// workspace symlinks (`workspaces/arborist/lib/node.js#L1571-L1588`).
 pub(crate) fn resolve_dep_location<'a>(
@@ -6259,11 +6279,8 @@ pub(crate) fn resolve_dep_location<'a>(
             format!("{cur}/node_modules/{dep_name}")
         };
         if let Some((key, pkg)) = packages.get_key_value(candidate.as_str()) {
-            if pkg.link
-                && let Some(target) = pkg.resolved.as_deref()
-                && let Some((target_key, _)) = packages.get_key_value(target)
-            {
-                return Some(target_key.as_ref());
+            if let Some(target_key) = resolve_link_target(packages, pkg) {
+                return Some(target_key);
             }
             return Some(key.as_ref());
         }
