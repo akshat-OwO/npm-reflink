@@ -594,8 +594,9 @@ fn linked_omit_keeps_omitted_transitive_deps_in_store_keys() {
         assert_dir_parity(&vanilla, &hooked, &label);
 
         // A hooked repeat install with the same flag recognizes the tree plain npm built.
-        let over_npm = vanilla.clone();
-        let repeat = h.hooked(&over_npm, &["install", flag, "--no-audit", "--no-fund"]);
+        let npm_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let npm_lock = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
+        let repeat = h.hooked(&vanilla, &["install", flag, "--no-audit", "--no-fund"]);
         let repeat_err = String::from_utf8_lossy(&repeat.stderr);
         if modern {
             assert!(
@@ -603,10 +604,15 @@ fn linked_omit_keeps_omitted_transitive_deps_in_store_keys() {
                 "expected repeat {label} over npm's tree to be a no-op:\n{repeat_err}"
             );
         }
-        assert_dir_parity(
-            &hooked,
-            &over_npm,
-            &format!("repeat {label} over npm's tree"),
+        assert_eq!(
+            snapshot_tree(&vanilla.join("node_modules")),
+            npm_tree,
+            "repeat {label} must leave npm's tree unchanged"
+        );
+        assert_eq!(
+            fs::read_to_string(vanilla.join("package-lock.json")).unwrap(),
+            npm_lock,
+            "repeat {label} must leave package-lock.json unchanged"
         );
     }
 }
