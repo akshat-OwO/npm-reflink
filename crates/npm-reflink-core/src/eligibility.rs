@@ -26,11 +26,11 @@ use crate::{
         Sha1Digest, TarballRewrite,
     },
     lockfile::{
-        Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
+        EnginesField, Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
         matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
         workspace_pattern_supported,
     },
-    nopt,
+    nopt, npm_semver,
     store::Integrity,
     umask::{Umask, parse_npm_umask},
 };
@@ -364,24 +364,53 @@ pub struct NpmRuntime {
     pub node_exec_path: PathBuf,
     /// npm's package directory (the directory containing npm's `package.json`).
     pub npm_dir: PathBuf,
+    /// Active Node.js version string (e.g. `v24.18.0` from `process.version`), when known by the
+    /// caller. When `None`, engine checks that need the Node version lazily query
+    /// `<node_exec_path> -v`.
+    pub node_version: Option<String>,
+}
+
+fn parse_npm_semver_str(version: &str) -> Option<(u32, u32, u32)> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok().filter(|&m| m > 0)?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
 }
 
 impl NpmRuntime {
-    /// Parses `(major, minor, patch)` from npm's own `package.json`, or `None` when it cannot be
-    /// read.
-    pub(crate) fn npm_semver(&self) -> Option<(u32, u32, u32)> {
+    /// Reads the full `version` string from npm's own `package.json` (preserving prerelease tags),
+    /// or `None` when it cannot be read.
+    pub(crate) fn npm_version(&self) -> Option<String> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
         let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
         if val.get("name").and_then(serde_json::Value::as_str) != Some("npm") {
             return None;
         }
-        let version = val.get("version").and_then(serde_json::Value::as_str)?;
-        let core = version.split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u32>().ok().filter(|&m| m > 0)?;
-        let minor = parts.next()?.parse::<u32>().ok()?;
-        let patch = parts.next()?.parse::<u32>().ok()?;
-        Some((major, minor, patch))
+        val.get("version")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Parses `(major, minor, patch)` from npm's own `package.json`, or `None` when it cannot be
+    /// read.
+    pub(crate) fn npm_semver(&self) -> Option<(u32, u32, u32)> {
+        parse_npm_semver_str(&self.npm_version()?)
+    }
+
+    /// Whether the active npm enforces root `devEngines` (and skips root `engines` when root
+    /// `devEngines` is present), introduced in npm 10.9.0.
+    pub fn supports_dev_engines(&self) -> bool {
+        let base_cmd = self.npm_dir.join("lib/base-cmd.js");
+        if let Ok(content) = fs::read_to_string(base_cmd) {
+            return content.contains("checkDevEngines");
+        }
+        matches!(
+            self.npm_semver(),
+            Some((major, minor, _)) if major >= 11 || (major == 10 && minor >= 9)
+        )
     }
 
     /// Whether the active npm's Arborist implements the modern `install-strategy=linked` layout:
@@ -620,6 +649,13 @@ pub struct NpmConfig {
     env: ConfigLayer,
     /// Major version of the npm whose config definitions apply, when known.
     npm_major: Option<u32>,
+    /// Full npm version string (preserving prerelease tags) for `engines.npm` and `devEngines`.
+    npm_version: Option<String>,
+    /// Active Node.js version string (e.g. `v24.18.0`) for `engines.node` and `devEngines`.
+    node_version: Option<String>,
+    /// Node binary path from the active runtime, queried lazily (`<node> -v`) only when
+    /// `node_version` is `None` and an engine/`devEngines` check requires the Node version.
+    node_exec_path: Option<PathBuf>,
     /// Override conflict mode for the active npm runtime.
     override_conflict_mode: crate::overrides::OverrideConflictMode,
     /// Whether the active npm runtime matches `name@range` overrides against `edge.rawSpec`.
@@ -628,11 +664,14 @@ pub struct NpmConfig {
     /// `None` probes `npm_dir` lazily only when both root `overrides` and workspaces are present).
     workspace_override_mode: Option<crate::overrides::WorkspaceOverrideMode>,
     /// npm package directory from the active runtime, probed lazily only when
-    /// `install-strategy=linked` or workspace root `overrides` are configured.
+    /// `install-strategy=linked`, `devEngines`, or workspace root `overrides` are configured.
     npm_dir: Option<PathBuf>,
     /// Optional explicit override for modern linked-layout capability (used in tests; `None`
     /// probes `npm_dir` lazily on linked installs only).
     supports_modern_linked_layout: Option<bool>,
+    /// Optional explicit override for `devEngines` support (used in tests; `None` probes
+    /// `npm_dir` lazily when root `devEngines` is present).
+    supports_dev_engines: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -657,12 +696,79 @@ impl NpmConfig {
             project: ConfigLayer::default(),
             env: ConfigLayer::default(),
             npm_major: None,
+            npm_version: None,
+            node_version: None,
+            node_exec_path: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
             workspace_override_mode: None,
             npm_dir: None,
             supports_modern_linked_layout: None,
+            supports_dev_engines: None,
         }
+    }
+
+    /// Sets the active Node.js version string (for tests without a live Node binary).
+    pub fn with_node_version(mut self, version: impl Into<String>) -> Self {
+        self.node_version = Some(version.into());
+        self
+    }
+
+    /// Sets the active npm version string (for tests without an installed npm directory). Also
+    /// updates `npm_major` when the version starts with a positive integer major.
+    pub fn with_npm_version(mut self, version: impl Into<String>) -> Self {
+        let ver = version.into();
+        if let Some((major, _, _)) = parse_npm_semver_str(&ver) {
+            self = self.with_npm_major(Some(major));
+        }
+        self.npm_version = Some(ver);
+        self
+    }
+
+    /// Overrides the `devEngines` capability probe (for tests without an installed npm directory).
+    pub fn with_dev_engines(mut self, supported: bool) -> Self {
+        self.supports_dev_engines = Some(supported);
+        self
+    }
+
+    /// Whether the active npm runtime enforces root `devEngines` (and skips root `engines` when
+    /// root `devEngines` is present). Probes `npm_dir` lazily so installs without `devEngines`
+    /// pay zero filesystem I/O.
+    pub(crate) fn supports_dev_engines(&self) -> bool {
+        if let Some(explicit) = self.supports_dev_engines {
+            return explicit;
+        }
+        if let Some(npm_dir) = &self.npm_dir {
+            return NpmRuntime {
+                node_exec_path: PathBuf::new(),
+                npm_dir: npm_dir.clone(),
+                node_version: None,
+            }
+            .supports_dev_engines();
+        }
+        if let Some(ver) = &self.npm_version {
+            return parse_npm_semver_str(ver)
+                .is_some_and(|(major, minor, _)| major >= 11 || (major == 10 && minor >= 9));
+        }
+        self.npm_major.is_some_and(|major| major >= 11)
+    }
+
+    /// Resolves the active Node.js version string, querying `<node_exec_path> -v` lazily only
+    /// when `node_version` was not supplied by the caller.
+    pub(crate) fn resolve_node_version(&self) -> Option<String> {
+        if let Some(ver) = &self.node_version {
+            return Some(ver.clone());
+        }
+        let node = self
+            .node_exec_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())?;
+        let out = std::process::Command::new(node).arg("-v").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 
     /// How the active npm runtime forwards root `overrides` through workspace links.
@@ -678,6 +784,7 @@ impl NpmConfig {
         NpmRuntime {
             node_exec_path: PathBuf::new(),
             npm_dir: npm_dir.clone(),
+            node_version: None,
         }
         .workspace_override_mode()
     }
@@ -701,6 +808,7 @@ impl NpmConfig {
         NpmRuntime {
             node_exec_path: PathBuf::new(),
             npm_dir: npm_dir.clone(),
+            node_version: None,
         }
         .supports_modern_linked_layout()
     }
@@ -764,11 +872,15 @@ impl NpmConfig {
             project,
             env: env_layer,
             npm_major: None,
+            npm_version: None,
+            node_version: None,
+            node_exec_path: None,
             override_conflict_mode: crate::overrides::OverrideConflictMode::Semantic,
             override_matches_raw_spec: false,
             workspace_override_mode: None,
             npm_dir: None,
             supports_modern_linked_layout: None,
+            supports_dev_engines: None,
         }
     }
 
@@ -841,6 +953,12 @@ impl NpmConfig {
             });
         let global = load_npmrc_file(&global_path, env);
 
+        let npm_version = runtime.npm_version();
+        let npm_major = npm_version
+            .as_deref()
+            .and_then(parse_npm_semver_str)
+            .map(|(major, _, _)| major);
+
         Self {
             platform,
             node_env_production,
@@ -849,12 +967,16 @@ impl NpmConfig {
             user,
             project,
             env: env_layer,
-            npm_major: runtime.npm_major(),
+            npm_major,
+            npm_version,
+            node_version: runtime.node_version.clone(),
+            node_exec_path: Some(runtime.node_exec_path.clone()),
             override_conflict_mode: runtime.override_conflict_mode(),
             override_matches_raw_spec: runtime.override_matches_raw_spec(),
             workspace_override_mode: None,
             npm_dir: Some(runtime.npm_dir.clone()),
             supports_modern_linked_layout: None,
+            supports_dev_engines: None,
         }
     }
 
@@ -1551,6 +1673,14 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    IncompatibleEngine {
+        path: String,
+        detail: String,
+    },
+    IncompatibleDevEngine {
+        engine: String,
+        detail: String,
+    },
     NonRegistryResolved {
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1709,6 +1839,29 @@ impl fmt::Display for IneligibleReason {
                     "required package `{path}` is incompatible with platform: {detail}"
                 )
             }
+            Self::IncompatibleEngine { path, detail } => {
+                if path.is_empty() {
+                    write!(
+                        f,
+                        "root package is incompatible with active Node/npm engines: {detail}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "package `{path}` is incompatible with active Node/npm engines: {detail}"
+                    )
+                }
+            }
+            Self::IncompatibleDevEngine { engine, detail } => {
+                if engine.is_empty() {
+                    write!(f, "root `devEngines` requires vanilla npm: {detail}")
+                } else {
+                    write!(
+                        f,
+                        "root `devEngines.{engine}` requires vanilla npm: {detail}"
+                    )
+                }
+            }
             Self::NonRegistryResolved {
                 path,
                 resolved,
@@ -1753,7 +1906,12 @@ impl IneligibleReason {
             | Self::NonWorkspaceLink { path, .. }
             | Self::MissingLinkTarget { path, .. }
             | Self::IncompatiblePlatform { path, .. }
-            | Self::NonRegistryResolved { path, .. }
+            | Self::IncompatibleEngine { path, .. }
+                if !path.is_empty() =>
+            {
+                Some(path)
+            }
+            Self::NonRegistryResolved { path, .. }
             | Self::MissingIntegrity { path, .. }
             | Self::UnsupportedIntegrity { path, .. }
             | Self::ScriptPolicy {
@@ -1784,6 +1942,9 @@ impl IneligibleReason {
             Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
             Self::IncompatiblePlatform { .. } => {
                 "required package is incompatible with the platform".to_owned()
+            }
+            Self::IncompatibleEngine { path, .. } if !path.is_empty() => {
+                "package is incompatible with active Node/npm engines".to_owned()
             }
             Self::NonRegistryResolved { detail, .. } => format!("non-registry resolved: {detail}"),
             Self::MissingIntegrity { detail, .. } => format!("missing integrity: {detail}"),
@@ -2545,6 +2706,8 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
             | "--no-rebuild-bundle"
             | "--legacy-peer-deps"
             | "--no-legacy-peer-deps"
+            | "--engine-strict"
+            | "--no-engine-strict"
             | "--no-audit"
             | "--audit"
             | "--no-fund"
@@ -2664,6 +2827,25 @@ fn evaluate_inner<S: ReasonSink>(
         || fallback_workspace_paths(packages, root_lock, manifests),
     )?;
 
+    let host_libc = if platform.os == "linux" {
+        platform.libc.as_deref()
+    } else {
+        None
+    };
+
+    let mut engine_eval = EngineEvaluator::new(config);
+
+    // 6a. Root `devEngines` check (`lib/npm.js#L291-L294`, `lib/base-cmd.js#L202-L256`,
+    // `npm-install-checks/lib/dev-engines.js`). npm checks root `devEngines` on every non-global
+    // install regardless of `engine-strict`.
+    let supports_dev_engines =
+        manifests.root.dev_engines.is_some() && config.supports_dev_engines();
+    if let Some(dev_engines) = &manifests.root.dev_engines
+        && supports_dev_engines
+    {
+        check_dev_engines_in(sink, dev_engines, platform, host_libc, &mut engine_eval)?;
+    }
+
     // 6b. Root `overrides` must keep every locked edge valid: `npm ci` rebuilds the ideal tree
     // with overrides applied and rejects a lockfile that changes (`lib/commands/ci.js#L67-L80`).
     let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
@@ -2700,7 +2882,7 @@ fn evaluate_inner<S: ReasonSink>(
     // 7. Build lockfile edge graph for optionalSet pruning and incoming spec checks.
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
-    // 8. Platform filtering for optional packages and optionalSet propagation
+    // 8. Platform and engine filtering for optional packages and optionalSet propagation
     // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L192-L229`,
     // `workspaces/arborist/lib/optional-set.js#L12-L30`,
     // `workspaces/arborist/lib/gather-dep-set.js#L10-L41`).
@@ -2712,23 +2894,69 @@ fn evaluate_inner<S: ReasonSink>(
         None => None,
     };
 
-    let host_libc = if platform.os == "linux" {
-        platform.libc.as_deref()
-    } else {
-        None
-    };
-
     let mut inert: BTreeSet<&str> = BTreeSet::new();
     for (loc, entry) in packages {
         if loc.is_empty() || entry.link || workspace_paths.contains(loc.as_ref()) {
             continue;
         }
-        if entry.optional
-            && !inert.contains(loc.as_ref())
-            && !check_platform_entry(entry, opt_os, opt_cpu, opt_libc)
-        {
-            let set = compute_optional_set(loc.as_ref(), &graph, &inert, &workspace_paths);
-            inert.extend(set);
+        if entry.optional && !inert.contains(loc.as_ref()) {
+            let platform_ok = check_platform_entry(entry, opt_os, opt_cpu, opt_libc);
+            let engine_ok = if platform_ok {
+                match engine_eval.check(entry.engines.as_ref()) {
+                    EngineCheck::Pass => true,
+                    EngineCheck::Mismatch(_) => false,
+                    EngineCheck::Indeterminate(detail) => {
+                        sink.report(IneligibleReason::IncompatibleEngine {
+                            path: loc.to_string(),
+                            detail,
+                        })?;
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if !platform_ok || !engine_ok {
+                let set = compute_optional_set(loc.as_ref(), &graph, &inert, &workspace_paths);
+                inert.extend(set);
+            }
+        }
+    }
+
+    // 8b. Root and workspace `engines` enforcement when `engine-strict=true`
+    // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L196-L206`,
+    // `workspaces/arborist/lib/arborist/load-virtual.js#L52, L228`).
+    if effective.engine_strict {
+        if !(supports_dev_engines && manifests.root.dev_engines.is_some()) {
+            match engine_eval.check(manifests.root.engines.as_ref()) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    sink.report(IneligibleReason::IncompatibleEngine {
+                        path: String::new(),
+                        detail,
+                    })?;
+                }
+            }
+        }
+        for ws_rel in &workspace_paths {
+            let ws_engines = manifests
+                .workspaces
+                .get(ws_rel)
+                .map(|m| m.engines.as_ref())
+                .unwrap_or_else(|| {
+                    packages
+                        .get(ws_rel.as_str())
+                        .and_then(|e| e.engines.as_ref())
+                });
+            match engine_eval.check(ws_engines) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    sink.report(IneligibleReason::IncompatibleEngine {
+                        path: ws_rel.clone(),
+                        detail,
+                    })?;
+                }
+            }
         }
     }
 
@@ -2993,8 +3221,8 @@ fn evaluate_inner<S: ReasonSink>(
             blocked = true;
         }
 
-        // Required (non-optional) platform check against host platform
-        // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L197, L213`).
+        // Required (non-optional) platform and strict engine checks against active host/runtime
+        // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L197-L214`).
         if !entry.optional && !check_platform_entry(entry, &platform.os, &platform.cpu, host_libc) {
             sink.report(IneligibleReason::IncompatiblePlatform {
                 path: loc_str.to_owned(),
@@ -3004,6 +3232,18 @@ fn evaluate_inner<S: ReasonSink>(
                 ),
             })?;
             blocked = true;
+        }
+        if effective.engine_strict && !entry.optional {
+            match engine_eval.check(entry.engines.as_ref()) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    sink.report(IneligibleReason::IncompatibleEngine {
+                        path: loc_str.to_owned(),
+                        detail,
+                    })?;
+                    blocked = true;
+                }
+            }
         }
 
         let folder_name = name_from_folder(loc_str).unwrap_or_default();
@@ -3772,6 +4012,21 @@ fn apply_cli_flag<'a>(
             reject_eq_val(flag, eq_val)?;
             state.layer.legacy_peer_deps = Some(ConfigValue::Valid(false));
         }
+        "--engine-strict" => {
+            if matches!(eq_val, Some("")) {
+                return Err(IneligibleReason::InvalidFlagValue {
+                    flag: flag.to_owned(),
+                    value: String::new(),
+                    detail: "expected `true` or `false`".to_owned(),
+                });
+            }
+            let val = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.engine_strict = Some(ConfigValue::Valid(val));
+        }
+        "--no-engine-strict" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.engine_strict = Some(ConfigValue::Valid(false));
+        }
         "--no-audit" => {
             reject_eq_val(flag, eq_val)?;
         }
@@ -3975,6 +4230,7 @@ struct EffectiveConfig {
     ignore_scripts: bool,
     rebuild_bundle: bool,
     legacy_peer_deps: bool,
+    engine_strict: bool,
     foreground_scripts: bool,
     strict_allow_scripts: bool,
     dangerously_allow_all_scripts: bool,
@@ -4181,21 +4437,13 @@ fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
-    if resolve_bool_in(
+    let engine_strict = resolve_bool_in(
         sink,
         &layers,
         "engine-strict",
         |l| l.engine_strict.as_ref(),
         false,
-    )? {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "engine-strict".to_owned(),
-            value: "true".to_owned(),
-            detail: "`engine-strict` requires semver engine enforcement against active Node/npm"
-                .to_owned(),
-            path: None,
-        })?;
-    }
+    )?;
 
     // `package-lock` / deprecated `shrinkwrap` (`definitions.js#L1715-L1729, L2327-L2340`).
     // `npm ci` forces `packageLock: true` (`lib/commands/ci.js#L54`), whereas `npm install`
@@ -4400,6 +4648,7 @@ fn flatten_config_in<S: ReasonSink>(
         ignore_scripts,
         rebuild_bundle,
         legacy_peer_deps,
+        engine_strict,
         foreground_scripts,
         strict_allow_scripts,
         dangerously_allow_all_scripts,
@@ -6422,6 +6671,400 @@ fn check_platform_list(value: &str, list: &StringOrList<'_>) -> bool {
         }
     }
     matched || negated == items.len()
+}
+
+// ============================================================================
+// Engine & devEngines Checks
+// ============================================================================
+
+enum EngineCheck {
+    Pass,
+    Mismatch(String),
+    Indeterminate(String),
+}
+
+/// Evaluates `engines.node` and `engines.npm` constraints against the active Node and npm
+/// versions, memoizing parsed semver checks per unique range string so lockfiles with thousands
+/// of `engines` entries pay negligible overhead.
+struct EngineEvaluator<'a> {
+    config: &'a NpmConfig,
+    /// `None` = not yet resolved; `Some(None)` = unavailable; `Some(Some((raw, parsed)))`.
+    node_version: Option<Option<(String, Option<npm_semver::Version>)>>,
+    npm_version: Option<Option<(String, Option<npm_semver::Version>)>>,
+    /// Cached `includePrerelease: true` satisfaction results for `engines.node`.
+    node_cache: BTreeMap<String, Option<bool>>,
+    /// Cached `includePrerelease: true` satisfaction results for `engines.npm`.
+    npm_cache: BTreeMap<String, Option<bool>>,
+}
+
+impl<'a> EngineEvaluator<'a> {
+    fn new(config: &'a NpmConfig) -> Self {
+        Self {
+            config,
+            node_version: None,
+            npm_version: None,
+            node_cache: BTreeMap::new(),
+            npm_cache: BTreeMap::new(),
+        }
+    }
+
+    fn node_version(&mut self) -> Option<(&str, Option<&npm_semver::Version>)> {
+        let slot = self.node_version.get_or_insert_with(|| {
+            self.config.resolve_node_version().map(|raw| {
+                let parsed = npm_semver::Version::parse(&raw);
+                (raw, parsed)
+            })
+        });
+        slot.as_ref()
+            .map(|(raw, parsed)| (raw.as_str(), parsed.as_ref()))
+    }
+
+    fn npm_version(&mut self) -> Option<(&str, Option<&npm_semver::Version>)> {
+        let slot = self.npm_version.get_or_insert_with(|| {
+            self.config.npm_version.as_ref().map(|raw| {
+                let parsed = npm_semver::Version::parse(raw);
+                (raw.clone(), parsed)
+            })
+        });
+        slot.as_ref()
+            .map(|(raw, parsed)| (raw.as_str(), parsed.as_ref()))
+    }
+
+    /// Mirrors `npm-install-checks/lib/index.js#L5-L23` (`checkEngine` with `force = false` and
+    /// `{ includePrerelease: true }`).
+    fn check(&mut self, engines: Option<&EnginesField<'_>>) -> EngineCheck {
+        let Some(engines) = engines else {
+            return EngineCheck::Pass;
+        };
+        match engines {
+            EnginesField::Map(map) => {
+                if let Some(range) = map.get("node").map(Cow::as_ref).filter(|s| !s.is_empty()) {
+                    match self.check_node_range(range) {
+                        EngineCheck::Pass => {}
+                        other => return other,
+                    }
+                }
+                if let Some(range) = map.get("npm").map(Cow::as_ref).filter(|s| !s.is_empty()) {
+                    match self.check_npm_range(range) {
+                        EngineCheck::Pass => {}
+                        other => return other,
+                    }
+                }
+                EngineCheck::Pass
+            }
+            // Legacy array `engines` (`["node >= 0.8"]`) has `eng.node === undefined` and
+            // `eng.npm === undefined` in `npm-install-checks`, so `checkEngine` ignores it.
+            EnginesField::List(_) => EngineCheck::Pass,
+            EnginesField::Raw(serde_json::Value::Object(map)) => {
+                if let Some(val) = map.get("node") {
+                    match self.check_raw_constraint("node", val) {
+                        EngineCheck::Pass => {}
+                        other => return other,
+                    }
+                }
+                if let Some(val) = map.get("npm") {
+                    match self.check_raw_constraint("npm", val) {
+                        EngineCheck::Pass => {}
+                        other => return other,
+                    }
+                }
+                EngineCheck::Pass
+            }
+            EnginesField::Raw(_) => EngineCheck::Pass,
+        }
+    }
+
+    fn check_raw_constraint(
+        &mut self,
+        engine: &'static str,
+        val: &serde_json::Value,
+    ) -> EngineCheck {
+        if !is_js_truthy(val) {
+            return EngineCheck::Pass;
+        }
+        if let Some(range) = val.as_str() {
+            return if engine == "node" {
+                self.check_node_range(range)
+            } else {
+                self.check_npm_range(range)
+            };
+        }
+        // Truthy non-string constraint: in JS `semver.satisfies(ver, val, opt)` returns `false`
+        // whenever `ver` is truthy.
+        let current = if engine == "node" {
+            self.node_version().map(|(raw, _)| raw.to_owned())
+        } else {
+            self.npm_version().map(|(raw, _)| raw.to_owned())
+        };
+        match current {
+            Some(cur) => EngineCheck::Mismatch(format!(
+                "active {engine} `{cur}` does not satisfy non-string `engines.{engine}` `{val}`"
+            )),
+            None => EngineCheck::Indeterminate(format!(
+                "active {engine} version is unknown for `engines.{engine}`"
+            )),
+        }
+    }
+
+    fn check_node_range(&mut self, range: &str) -> EngineCheck {
+        let Some((raw_ver, parsed_ver)) = self
+            .node_version()
+            .map(|(raw, parsed)| (raw.to_owned(), parsed.cloned()))
+        else {
+            return EngineCheck::Indeterminate(format!(
+                "active node version is unknown for `engines.node` (`{range}`)"
+            ));
+        };
+        let Some(ver) = parsed_ver else {
+            return EngineCheck::Indeterminate(format!(
+                "active node version `{raw_ver}` is outside the supported semver subset"
+            ));
+        };
+        let satisfied = if let Some(&cached) = self.node_cache.get(range) {
+            cached
+        } else {
+            let res = npm_semver::Range::parse_include_prerelease(range).map(|r| r.test(&ver));
+            self.node_cache.insert(range.to_owned(), res);
+            res
+        };
+        match satisfied {
+            Some(true) => EngineCheck::Pass,
+            Some(false) => EngineCheck::Mismatch(format!(
+                "active node `{raw_ver}` does not satisfy `engines.node` `{range}`"
+            )),
+            None => EngineCheck::Indeterminate(format!(
+                "`engines.node` range `{range}` is outside the supported semver subset"
+            )),
+        }
+    }
+
+    fn check_npm_range(&mut self, range: &str) -> EngineCheck {
+        let Some((raw_ver, parsed_ver)) = self
+            .npm_version()
+            .map(|(raw, parsed)| (raw.to_owned(), parsed.cloned()))
+        else {
+            return EngineCheck::Indeterminate(format!(
+                "active npm version is unknown for `engines.npm` (`{range}`)"
+            ));
+        };
+        let Some(ver) = parsed_ver else {
+            return EngineCheck::Indeterminate(format!(
+                "active npm version `{raw_ver}` is outside the supported semver subset"
+            ));
+        };
+        let satisfied = if let Some(&cached) = self.npm_cache.get(range) {
+            cached
+        } else {
+            let res = npm_semver::Range::parse_include_prerelease(range).map(|r| r.test(&ver));
+            self.npm_cache.insert(range.to_owned(), res);
+            res
+        };
+        match satisfied {
+            Some(true) => EngineCheck::Pass,
+            Some(false) => EngineCheck::Mismatch(format!(
+                "active npm `{raw_ver}` does not satisfy `engines.npm` `{range}`"
+            )),
+            None => EngineCheck::Indeterminate(format!(
+                "`engines.npm` range `{range}` is outside the supported semver subset"
+            )),
+        }
+    }
+}
+
+fn is_js_truthy(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+const DEV_ENGINES_RECOGNIZED_ENGINES: &[&str] = &["packageManager", "runtime", "cpu", "libc", "os"];
+const DEV_ENGINES_RECOGNIZED_PROPS: &[&str] = &["name", "version", "onFail"];
+const DEV_ENGINES_RECOGNIZED_ON_FAIL: &[&str] = &["ignore", "warn", "error", "download"];
+
+/// Mirrors `npm-install-checks/lib/dev-engines.js` and `lib/base-cmd.js#L202-L256`
+/// (`checkDevEngines`). Reports `IncompatibleDevEngine` on any invalid shape, warning, or error
+/// so vanilla npm emits its exact `EBADDEVENGINES` diagnostic and exit code.
+fn check_dev_engines_in<S: ReasonSink>(
+    sink: &mut S,
+    wanted: &serde_json::Value,
+    platform: &Platform,
+    host_libc: Option<&str>,
+    engine_eval: &mut EngineEvaluator<'_>,
+) -> Result<(), IneligibleReason> {
+    let Some(root_map) = wanted.as_object() else {
+        return sink.report(IneligibleReason::IncompatibleDevEngine {
+            engine: String::new(),
+            detail: "invalid non-object value for `devEngines`".to_owned(),
+        });
+    };
+
+    for (engine, raw_entry) in root_map {
+        if !DEV_ENGINES_RECOGNIZED_ENGINES.contains(&engine.as_str()) {
+            sink.report(IneligibleReason::IncompatibleDevEngine {
+                engine: engine.clone(),
+                detail: format!("invalid property `devEngines.{engine}`"),
+            })?;
+            continue;
+        }
+
+        let deps: Vec<&serde_json::Value> = match raw_entry.as_array() {
+            Some(arr) => arr.iter().collect(),
+            None => vec![raw_entry],
+        };
+        if deps.is_empty() {
+            continue;
+        }
+
+        let (current_name, current_ver): (
+            Option<&str>,
+            Option<(String, Option<npm_semver::Version>)>,
+        ) = match engine.as_str() {
+            "cpu" => (Some(platform.cpu.as_str()), None),
+            "libc" => (host_libc, None),
+            "os" => (Some(platform.os.as_str()), None),
+            "packageManager" => (
+                Some("npm"),
+                engine_eval
+                    .npm_version()
+                    .map(|(raw, parsed)| (raw.to_owned(), parsed.cloned())),
+            ),
+            "runtime" => (
+                Some("node"),
+                engine_eval
+                    .node_version()
+                    .map(|(raw, parsed)| (raw.to_owned(), parsed.cloned())),
+            ),
+            _ => (None, None),
+        };
+
+        let mut dep_errors = 0usize;
+        let mut first_error_detail: Option<String> = None;
+        let mut threw: Option<String> = None;
+
+        for dep in &deps {
+            let Some(dep_obj) = dep.as_object() else {
+                threw = Some(format!("invalid non-object value for `{engine}`"));
+                break;
+            };
+            if let Some(bad_prop) = dep_obj
+                .keys()
+                .find(|k| !DEV_ENGINES_RECOGNIZED_PROPS.contains(&k.as_str()))
+            {
+                threw = Some(format!("invalid property `{bad_prop}` for `{engine}`"));
+                break;
+            }
+            let Some(name_val) = dep_obj.get("name") else {
+                threw = Some(format!("missing `name` property for `{engine}`"));
+                break;
+            };
+            let Some(wanted_name) = name_val.as_str() else {
+                threw = Some(format!(
+                    "invalid non-string value for `name` within `{engine}`"
+                ));
+                break;
+            };
+            let Some(cur_name) = current_name.filter(|s| !s.is_empty()) else {
+                threw = Some(format!("unable to determine `name` for `{engine}`"));
+                break;
+            };
+            if let Some(on_fail_val) = dep_obj.get("onFail") {
+                let Some(on_fail) = on_fail_val.as_str() else {
+                    threw = Some(format!(
+                        "invalid non-string value for `onFail` within `{engine}`"
+                    ));
+                    break;
+                };
+                if !DEV_ENGINES_RECOGNIZED_ON_FAIL.contains(&on_fail) {
+                    threw = Some(format!("invalid onFail value `{on_fail}` for `{engine}`"));
+                    break;
+                }
+            }
+            if wanted_name != cur_name {
+                dep_errors += 1;
+                if first_error_detail.is_none() {
+                    first_error_detail =
+                        Some(format!("required `{wanted_name}`, active `{cur_name}`"));
+                }
+                continue;
+            }
+            if let Some(ver_val) = dep_obj.get("version") {
+                let Some(wanted_ver) = ver_val.as_str() else {
+                    threw = Some(format!(
+                        "invalid non-string value for `version` within `{engine}`"
+                    ));
+                    break;
+                };
+                if engine == "os" {
+                    threw = Some(
+                        "`devEngines.os.version` requires checking host OS release in npm"
+                            .to_owned(),
+                    );
+                    break;
+                }
+                let Some((cur_ver_raw, cur_ver_parsed)) =
+                    current_ver.as_ref().filter(|(raw, _)| !raw.is_empty())
+                else {
+                    threw = Some(format!(
+                        "unable to determine `version` for `{engine}` `{wanted_name}`"
+                    ));
+                    break;
+                };
+                if let Some(range) = npm_semver::Range::parse(wanted_ver) {
+                    let Some(parsed_cur) = cur_ver_parsed else {
+                        threw = Some(format!(
+                            "active {engine} version `{cur_ver_raw}` is outside the supported semver subset"
+                        ));
+                        break;
+                    };
+                    if !range.test(parsed_cur) {
+                        dep_errors += 1;
+                        if first_error_detail.is_none() {
+                            first_error_detail = Some(format!(
+                                "active `{cur_ver_raw}` does not satisfy `{wanted_ver}`"
+                            ));
+                        }
+                    }
+                } else if wanted_ver != cur_ver_raw {
+                    dep_errors += 1;
+                    if first_error_detail.is_none() {
+                        first_error_detail = Some(format!(
+                            "active `{cur_ver_raw}` does not match `{wanted_ver}`"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(detail) = threw {
+            sink.report(IneligibleReason::IncompatibleDevEngine {
+                engine: engine.clone(),
+                detail,
+            })?;
+            continue;
+        }
+
+        if dep_errors == deps.len() {
+            let on_fail = deps
+                .last()
+                .and_then(|d| d.get("onFail"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("error");
+            if on_fail != "ignore" {
+                let reason_detail =
+                    first_error_detail.unwrap_or_else(|| format!("invalid `devEngines.{engine}`"));
+                sink.report(IneligibleReason::IncompatibleDevEngine {
+                    engine: engine.clone(),
+                    detail: format!("{reason_detail} (onFail={on_fail})"),
+                })?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================

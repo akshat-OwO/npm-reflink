@@ -392,6 +392,7 @@ fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
         Some(NpmRuntime {
             node_exec_path: npm.node.clone()?,
             npm_dir: npm.dir.clone()?,
+            node_version: None,
         })
     });
     let config = match &runtime {

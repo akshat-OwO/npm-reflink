@@ -4700,7 +4700,7 @@ fn hook_debug_fallback_lists_every_reason() {
     assert!(
         stderr.contains(
             "[npm-reflink] hook fallback: status=fallback reason=unsupported config \
-             `engine-strict=true`"
+             `bin-links=false`"
         ),
         "{stderr}"
     );
@@ -7692,6 +7692,545 @@ fn real_npm_workspace_overrides_fast_path_and_fallback_parity() {
                 h_nested_stderr.contains("nested-dep@2.0.4"),
                 "expected nested-dep@2.0.4 mismatch reason for link resolved={link_resolved}, got: {h_nested_stderr}"
             );
+        }
+    }
+}
+
+#[test]
+fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+
+    let (ok_tgz, ok_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"ok-eng","version":"1.0.0","engines":{"node":">=v12.0.0","npm":">=6.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'ok';\n", 0o644),
+    ]);
+    let (arr_tgz, arr_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"legacy-arr-eng","version":"1.0.0","engines":["node >= 999.0.0"]}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'arr';\n", 0o644),
+    ]);
+    let (bad_tgz, bad_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"bad-eng","version":"1.0.0","engines":{"node":">=999.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'bad';\n", 0o644),
+    ]);
+    let (opt_parent_tgz, opt_parent_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"opt-eng-parent","version":"1.0.0","engines":{"node":">=999.0.0"},"dependencies":{"opt-eng-child":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'opt-parent';\n", 0o644),
+    ]);
+    let (opt_child_tgz, opt_child_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"opt-eng-child","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'opt-child';\n", 0o644),
+    ]);
+
+    let reg = LocalTarballRegistry::start_with(|_base| {
+        BTreeMap::from([
+            ("/ok-eng/-/ok-eng-1.0.0.tgz".to_owned(), ok_tgz.clone()),
+            (
+                "/legacy-arr-eng/-/legacy-arr-eng-1.0.0.tgz".to_owned(),
+                arr_tgz.clone(),
+            ),
+            ("/bad-eng/-/bad-eng-1.0.0.tgz".to_owned(), bad_tgz.clone()),
+            (
+                "/opt-eng-parent/-/opt-eng-parent-1.0.0.tgz".to_owned(),
+                opt_parent_tgz.clone(),
+            ),
+            (
+                "/opt-eng-child/-/opt-eng-child-1.0.0.tgz".to_owned(),
+                opt_child_tgz.clone(),
+            ),
+        ])
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // Pre-populate cacache so both plain npm and the Cacache Bridge / Fast-Path run offline.
+    for (tgz, int) in [
+        (&ok_tgz, &ok_int),
+        (&arr_tgz, &arr_int),
+        (&bad_tgz, &bad_int),
+        (&opt_parent_tgz, &opt_parent_int),
+        (&opt_child_tgz, &opt_child_int),
+    ] {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let registry_line = format!("registry={}/\n", reg.url(""));
+
+    // 1. Passing `engine-strict = true` + optional package pruned by `engines.node` + legacy
+    //    array-form `engines`: `npm ci` takes Fast-Path (`status=done`), repeat `npm install`
+    //    reports `status=noop`, and `node_modules` matches plain npm.
+    let root_ok = serde_json::json!({
+        "name": "engine-strict-app",
+        "version": "1.0.0",
+        "engines": { "node": ">=12.0.0", "npm": ">=6.0.0" },
+        "dependencies": {
+            "ok-eng": "1.0.0",
+            "legacy-arr-eng": "1.0.0"
+        },
+        "optionalDependencies": {
+            "opt-eng-parent": "1.0.0"
+        }
+    })
+    .to_string();
+    let lock_ok = serde_json::json!({
+        "name": "engine-strict-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "engine-strict-app",
+                "version": "1.0.0",
+                "engines": { "node": ">=12.0.0", "npm": ">=6.0.0" },
+                "dependencies": {
+                    "ok-eng": "1.0.0",
+                    "legacy-arr-eng": "1.0.0"
+                },
+                "optionalDependencies": {
+                    "opt-eng-parent": "1.0.0"
+                }
+            },
+            "node_modules/ok-eng": {
+                "version": "1.0.0",
+                "resolved": reg.url("/ok-eng/-/ok-eng-1.0.0.tgz"),
+                "integrity": ok_int.to_sri(),
+                "engines": { "node": ">=v12.0.0", "npm": ">=6.0.0" }
+            },
+            "node_modules/legacy-arr-eng": {
+                "version": "1.0.0",
+                "resolved": reg.url("/legacy-arr-eng/-/legacy-arr-eng-1.0.0.tgz"),
+                "integrity": arr_int.to_sri(),
+                "engines": ["node >= 999.0.0"]
+            },
+            "node_modules/opt-eng-parent": {
+                "version": "1.0.0",
+                "optional": true,
+                "resolved": reg.url("/opt-eng-parent/-/opt-eng-parent-1.0.0.tgz"),
+                "integrity": opt_parent_int.to_sri(),
+                "engines": { "node": ">=999.0.0" },
+                "dependencies": {
+                    "opt-eng-child": "^1.0.0"
+                }
+            },
+            "node_modules/opt-eng-child": {
+                "version": "1.0.0",
+                "optional": true,
+                "resolved": reg.url("/opt-eng-child/-/opt-eng-child-1.0.0.tgz"),
+                "integrity": opt_child_int.to_sri()
+            }
+        }
+    })
+    .to_string();
+
+    let v_ok = TempDir::new().unwrap();
+    let h_ok = TempDir::new().unwrap();
+    for dir in [v_ok.path(), h_ok.path()] {
+        fs::write(dir.join("package.json"), &root_ok).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_ok).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("{registry_line}engine-strict = true\n"),
+        )
+        .unwrap();
+    }
+    let v_ok_out = isolated_npm_cmd(v_ok.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        v_ok_out.status.success(),
+        "vanilla npm ci failed: {}",
+        String::from_utf8_lossy(&v_ok_out.stderr)
+    );
+    let h_ok_out = hooked_npm_cmd(
+        h_ok.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_ok_stderr = String::from_utf8_lossy(&h_ok_out.stderr);
+    assert!(
+        h_ok_out.status.success(),
+        "hooked npm ci failed: {h_ok_stderr}"
+    );
+    assert!(
+        h_ok_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done for passing engine-strict=true, got: {h_ok_stderr}"
+    );
+    assert!(!h_ok.path().join("node_modules/opt-eng-parent").exists());
+    assert!(!h_ok.path().join("node_modules/opt-eng-child").exists());
+    assert_trees_match_npm(
+        &snapshot_tree(&v_ok.path().join("node_modules")),
+        &snapshot_tree(&h_ok.path().join("node_modules")),
+        npm_major < 11,
+    );
+
+    // Repeat `npm install` takes the Fast-Path no-op path.
+    let h_repeat = hooked_npm_cmd(
+        h_ok.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "install",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_repeat_stderr = String::from_utf8_lossy(&h_repeat.stderr);
+    assert!(
+        h_repeat.status.success(),
+        "repeat install failed: {h_repeat_stderr}"
+    );
+    assert!(
+        h_repeat_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop on repeat install with engine-strict=true, got: {h_repeat_stderr}"
+    );
+
+    // 2. Failing `engine-strict = true` falls back before touching `node_modules` and matches
+    //    plain npm's `EBADENGINE` failure; `--no-engine-strict` overrides it back onto Fast-Path.
+    let root_bad = serde_json::json!({
+        "name": "engine-strict-bad",
+        "version": "1.0.0",
+        "dependencies": { "bad-eng": "1.0.0" }
+    })
+    .to_string();
+    let lock_bad = serde_json::json!({
+        "name": "engine-strict-bad",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "engine-strict-bad",
+                "version": "1.0.0",
+                "dependencies": { "bad-eng": "1.0.0" }
+            },
+            "node_modules/bad-eng": {
+                "version": "1.0.0",
+                "resolved": reg.url("/bad-eng/-/bad-eng-1.0.0.tgz"),
+                "integrity": bad_int.to_sri(),
+                "engines": { "node": ">=999.0.0" }
+            }
+        }
+    })
+    .to_string();
+
+    let v_bad = TempDir::new().unwrap();
+    let h_bad = TempDir::new().unwrap();
+    for dir in [v_bad.path(), h_bad.path()] {
+        fs::write(dir.join("package.json"), &root_bad).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_bad).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("{registry_line}engine-strict = true\n"),
+        )
+        .unwrap();
+    }
+    let v_bad_out = isolated_npm_cmd(v_bad.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_bad_out = hooked_npm_cmd(
+        h_bad.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let v_bad_stderr = String::from_utf8_lossy(&v_bad_out.stderr);
+    let h_bad_stderr = String::from_utf8_lossy(&h_bad_out.stderr);
+    assert!(!v_bad_out.status.success(), "expected vanilla EBADENGINE");
+    assert_eq!(
+        h_bad_out.status.code(),
+        v_bad_out.status.code(),
+        "exit code mismatch\nvanilla: {v_bad_stderr}\nhooked: {h_bad_stderr}"
+    );
+    assert!(
+        h_bad_stderr.contains("fast-path status=fallback") && h_bad_stderr.contains("EBADENGINE"),
+        "expected Fast-Path fallback + EBADENGINE, got: {h_bad_stderr}"
+    );
+    assert!(
+        !h_bad.path().join("node_modules/bad-eng").exists(),
+        "node_modules must not be materialized on EBADENGINE failure"
+    );
+
+    // `--no-engine-strict` turns strict enforcement off and takes Fast-Path.
+    let h_nostrict = hooked_npm_cmd(
+        h_bad.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--no-engine-strict",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_nostrict_stderr = String::from_utf8_lossy(&h_nostrict.stderr);
+    assert!(
+        h_nostrict.status.success(),
+        "expected success with --no-engine-strict: {h_nostrict_stderr}"
+    );
+    assert!(
+        h_nostrict_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done with --no-engine-strict, got: {h_nostrict_stderr}"
+    );
+
+    // 3. Root `devEngines` parity (on npm 10.9+ / 11+ / 12+ where npm enforces `devEngines`).
+    if common::active_npm_supports_dev_engines() {
+        // (a) Passing `devEngines` + failing root `engines` under `engine-strict = true` stays on
+        //     Fast-Path (Arborist skips root `engines` when root `devEngines` is present).
+        let dev_pass_dir = TempDir::new().unwrap();
+        let dev_pass_pkg = serde_json::json!({
+            "name": "dev-engines-pass",
+            "version": "1.0.0",
+            "engines": { "node": ">=999.0.0" },
+            "devEngines": {
+                "runtime": { "name": "node", "version": ">=12.0.0" },
+                "packageManager": { "name": "npm", "version": ">=6.0.0", "onFail": "error" }
+            },
+            "dependencies": { "ok-eng": "1.0.0" }
+        })
+        .to_string();
+        let dev_pass_lock = serde_json::json!({
+            "name": "dev-engines-pass",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dev-engines-pass",
+                    "version": "1.0.0",
+                    "engines": { "node": ">=999.0.0" },
+                    "dependencies": { "ok-eng": "1.0.0" }
+                },
+                "node_modules/ok-eng": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/ok-eng/-/ok-eng-1.0.0.tgz"),
+                    "integrity": ok_int.to_sri()
+                }
+            }
+        })
+        .to_string();
+        fs::write(dev_pass_dir.path().join("package.json"), &dev_pass_pkg).unwrap();
+        fs::write(
+            dev_pass_dir.path().join("package-lock.json"),
+            &dev_pass_lock,
+        )
+        .unwrap();
+        fs::write(
+            dev_pass_dir.path().join(".npmrc"),
+            format!("{registry_line}engine-strict = true\n"),
+        )
+        .unwrap();
+        let h_dev_pass = hooked_npm_cmd(
+            dev_pass_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args([
+            "ci",
+            "--offline",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+        let h_dev_pass_stderr = String::from_utf8_lossy(&h_dev_pass.stderr);
+        assert!(
+            h_dev_pass.status.success(),
+            "devEngines pass failed: {h_dev_pass_stderr}"
+        );
+        assert!(
+            h_dev_pass_stderr.contains("fast-path status=done"),
+            "expected Fast-Path done when devEngines passes and overrides root engines: {h_dev_pass_stderr}"
+        );
+
+        // (b) Failing `devEngines` (even without `engine-strict`) falls back cleanly to npm for
+        //     exact `EBADDEVENGINES` parity.
+        let v_dev_fail = TempDir::new().unwrap();
+        let h_dev_fail = TempDir::new().unwrap();
+        let dev_fail_pkg = serde_json::json!({
+            "name": "dev-engines-fail",
+            "version": "1.0.0",
+            "devEngines": {
+                "cpu": { "name": "nonexistent-cpu", "onFail": "error" }
+            },
+            "dependencies": { "ok-eng": "1.0.0" }
+        })
+        .to_string();
+        let dev_fail_lock = serde_json::json!({
+            "name": "dev-engines-fail",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dev-engines-fail",
+                    "version": "1.0.0",
+                    "dependencies": { "ok-eng": "1.0.0" }
+                },
+                "node_modules/ok-eng": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/ok-eng/-/ok-eng-1.0.0.tgz"),
+                    "integrity": ok_int.to_sri()
+                }
+            }
+        })
+        .to_string();
+        for dir in [v_dev_fail.path(), h_dev_fail.path()] {
+            fs::write(dir.join("package.json"), &dev_fail_pkg).unwrap();
+            fs::write(dir.join("package-lock.json"), &dev_fail_lock).unwrap();
+            fs::write(dir.join(".npmrc"), &registry_line).unwrap();
+        }
+        let v_df_out = isolated_npm_cmd(v_dev_fail.path(), scratch.path(), cache.path())
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let h_df_out = hooked_npm_cmd(
+            h_dev_fail.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        let h_df_stderr = String::from_utf8_lossy(&h_df_out.stderr);
+        assert!(
+            !v_df_out.status.success(),
+            "expected vanilla EBADDEVENGINES"
+        );
+        assert_eq!(h_df_out.status.code(), v_df_out.status.code());
+        assert!(
+            h_df_stderr.contains("fast-path status=fallback")
+                && h_df_stderr.contains("EBADDEVENGINES"),
+            "expected Fast-Path fallback + EBADDEVENGINES, got: {h_df_stderr}"
+        );
+
+        // (c) Failing `devEngines` with `onFail: "ignore"` stays on Fast-Path; `onFail: "warn"`
+        //     falls back so npm emits its `EBADDEVENGINES` warning.
+        for (on_fail, expect_fast_path) in [("ignore", true), ("warn", false)] {
+            let dir = TempDir::new().unwrap();
+            let pkg = serde_json::json!({
+                "name": "dev-engines-mode",
+                "version": "1.0.0",
+                "devEngines": {
+                    "cpu": { "name": "nonexistent-cpu", "onFail": on_fail }
+                },
+                "dependencies": { "ok-eng": "1.0.0" }
+            })
+            .to_string();
+            let lock = serde_json::json!({
+                "name": "dev-engines-mode",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "dev-engines-mode",
+                        "version": "1.0.0",
+                        "dependencies": { "ok-eng": "1.0.0" }
+                    },
+                    "node_modules/ok-eng": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/ok-eng/-/ok-eng-1.0.0.tgz"),
+                        "integrity": ok_int.to_sri()
+                    }
+                }
+            })
+            .to_string();
+            fs::write(dir.path().join("package.json"), &pkg).unwrap();
+            fs::write(dir.path().join("package-lock.json"), &lock).unwrap();
+            fs::write(dir.path().join(".npmrc"), &registry_line).unwrap();
+            let out = hooked_npm_cmd(
+                dir.path(),
+                scratch.path(),
+                cache.path(),
+                store_dir.path(),
+                &hook_path,
+                true,
+            )
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "devEngines onFail={on_fail} failed: {stderr}"
+            );
+            if expect_fast_path {
+                assert!(
+                    stderr.contains("fast-path status=done"),
+                    "expected Fast-Path done for onFail={on_fail}, got: {stderr}"
+                );
+            } else {
+                assert!(
+                    stderr.contains("fast-path status=fallback")
+                        && stderr.contains("EBADDEVENGINES"),
+                    "expected Fast-Path fallback + EBADDEVENGINES warn for onFail={on_fail}, got: {stderr}"
+                );
+            }
         }
     }
 }

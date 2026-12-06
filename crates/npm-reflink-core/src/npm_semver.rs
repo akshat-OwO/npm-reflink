@@ -1,5 +1,6 @@
-//! The subset of node-semver that root `overrides` verification needs: `satisfies` and
-//! `intersects` with npm range semantics (`includePrerelease: false`).
+//! The subset of node-semver that root `overrides`, `engines`, and `devEngines` verification
+//! needs: `satisfies` (both `includePrerelease: false` and `includePrerelease: true`) and
+//! `intersects` (`includePrerelease: false`).
 //!
 //! Ports `semver@7.8.5` (bundled with npm `v11.20.0`): `classes/range.js`, `classes/comparator.js`,
 //! `classes/semver.js`, and `internal/identifiers.js`. node-semver's regexes accept more input
@@ -215,7 +216,7 @@ impl Comparator {
             Self::Cmp {
                 op: Op::Eq,
                 version,
-            } => return test_set(std::slice::from_ref(other), version),
+            } => return test_set(std::slice::from_ref(other), version, false),
             Self::Cmp { op, version } => (*op, version),
         };
         let (b_op, b_ver) = match other {
@@ -223,7 +224,7 @@ impl Comparator {
             Self::Cmp {
                 op: Op::Eq,
                 version,
-            } => return test_set(std::slice::from_ref(self), version),
+            } => return test_set(std::slice::from_ref(self), version, false),
             Self::Cmp { op, version } => (*op, version),
         };
         if self.value().starts_with("<0.0.0") || other.value().starts_with("<0.0.0") {
@@ -245,6 +246,7 @@ impl Comparator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Range {
     set: Vec<Vec<Comparator>>,
+    include_prerelease: bool,
 }
 
 impl Range {
@@ -252,12 +254,23 @@ impl Range {
     pub(crate) fn any() -> Self {
         Self {
             set: vec![vec![Comparator::Any]],
+            include_prerelease: false,
         }
     }
 
-    /// Parses a range. Returns `None` for syntax outside the supported subset (or that npm itself
-    /// rejects).
+    /// Parses a range with `includePrerelease: false` (used by `overrides` and `devEngines`).
+    /// Returns `None` for syntax outside the supported subset (or that npm itself rejects).
     pub(crate) fn parse(raw: &str) -> Option<Self> {
+        Self::parse_with_options(raw, false)
+    }
+
+    /// Parses a range with `includePrerelease: true` (used by `npm-install-checks` `checkEngine`).
+    /// Returns `None` for syntax outside the supported subset (or that npm itself rejects).
+    pub(crate) fn parse_include_prerelease(raw: &str) -> Option<Self> {
+        Self::parse_with_options(raw, true)
+    }
+
+    fn parse_with_options(raw: &str, include_prerelease: bool) -> Option<Self> {
         if !raw.is_ascii() {
             return None;
         }
@@ -269,7 +282,10 @@ impl Range {
             .join(" ");
         let mut set = Vec::new();
         for part in normalized.split("||") {
-            set.push(parse_comparator_set(part.trim_matches(' '))?);
+            set.push(parse_comparator_set(
+                part.trim_matches(' '),
+                include_prerelease,
+            )?);
         }
         if set.len() > 1 {
             let first = set[0].clone();
@@ -285,12 +301,17 @@ impl Range {
                 set = vec![any];
             }
         }
-        Some(Self { set })
+        Some(Self {
+            set,
+            include_prerelease,
+        })
     }
 
     /// Mirrors `Range#test` (and `semver.satisfies`).
     pub(crate) fn test(&self, v: &Version) -> bool {
-        self.set.iter().any(|comparators| test_set(comparators, v))
+        self.set
+            .iter()
+            .any(|comparators| test_set(comparators, v, self.include_prerelease))
     }
 
     /// Mirrors `Range#intersects` (and `semver.intersects`).
@@ -305,13 +326,13 @@ impl Range {
     }
 }
 
-/// Mirrors `testSet` in `classes/range.js`: a prerelease version only matches a set that names a
-/// prerelease of the same `MAJOR.MINOR.PATCH`.
-fn test_set(set: &[Comparator], v: &Version) -> bool {
+/// Mirrors `testSet` in `classes/range.js`: with `include_prerelease: false`, a prerelease
+/// version only matches a set that names a prerelease of the same `MAJOR.MINOR.PATCH`.
+fn test_set(set: &[Comparator], v: &Version, include_prerelease: bool) -> bool {
     if !set.iter().all(|c| c.test(v)) {
         return false;
     }
-    if v.pre.is_empty() {
+    if v.pre.is_empty() || include_prerelease {
         return true;
     }
     set.iter().any(|c| match c {
@@ -335,7 +356,7 @@ fn is_satisfiable(comparators: &[Comparator]) -> bool {
 }
 
 /// Mirrors `Range#parseRange` for one `||`-separated part (already whitespace-collapsed).
-fn parse_comparator_set(part: &str) -> Option<Vec<Comparator>> {
+fn parse_comparator_set(part: &str, include_prerelease: bool) -> Option<Vec<Comparator>> {
     let mut comparators = Vec::new();
     let tokens: Vec<&str> = if part.is_empty() {
         Vec::new()
@@ -346,7 +367,7 @@ fn parse_comparator_set(part: &str) -> Option<Vec<Comparator>> {
         // `HYPHENRANGE` and `hyphenReplace`.
         let from = parse_partial(strip_v(tokens[0]))?;
         let to = parse_partial(strip_v(tokens[2]))?;
-        hyphen(&from, &to, &mut comparators)?;
+        hyphen(&from, &to, include_prerelease, &mut comparators)?;
     } else {
         let mut i = 0;
         while i < tokens.len() {
@@ -360,7 +381,7 @@ fn parse_comparator_set(part: &str) -> Option<Vec<Comparator>> {
                 token.push_str(next);
                 i += 1;
             }
-            desugar(&token, &mut comparators)?;
+            desugar(&token, include_prerelease, &mut comparators)?;
             i += 1;
         }
     }
@@ -368,14 +389,20 @@ fn parse_comparator_set(part: &str) -> Option<Vec<Comparator>> {
         comparators.push(Comparator::Any);
     }
 
-    // `replaceGTE0`, then the null-set short circuit and de-duplication by value.
+    // `replaceGTE0` (`GTE0PRE` when `includePrerelease: true`, `GTE0` otherwise), then the
+    // null-set short circuit and de-duplication by value.
+    let gte0 = if include_prerelease {
+        Version::lowest_pre(0, 0, 0)
+    } else {
+        Version::new(0, 0, 0, Vec::new())
+    };
     let mut out: Vec<Comparator> = Vec::new();
     for comp in comparators {
         let comp = match comp {
             Comparator::Cmp {
                 op: Op::Ge,
                 ref version,
-            } if *version == Version::new(0, 0, 0, Vec::new()) => Comparator::Any,
+            } if *version == gte0 => Comparator::Any,
             other => other,
         };
         if comp.is_null_set() {
@@ -401,16 +428,16 @@ fn strip_v(s: &str) -> &str {
 
 /// Desugars one comparator token (`replaceCarets`, `replaceTildes`, `replaceXRanges`,
 /// `replaceStars`) into primitive comparators.
-fn desugar(token: &str, out: &mut Vec<Comparator>) -> Option<()> {
+fn desugar(token: &str, include_prerelease: bool, out: &mut Vec<Comparator>) -> Option<()> {
     let (op, rest) = ["<=", ">=", "~>", "<", ">", "=", "~", "^"]
         .iter()
         .find_map(|op| token.strip_prefix(op).map(|rest| (*op, rest)))
         .unwrap_or(("", token));
     let p = parse_partial(strip_v(rest))?;
     match op {
-        "^" => caret(&p, out),
-        "~" | "~>" => tilde(&p, out),
-        _ => xrange(op, &p, out),
+        "^" => caret(&p, include_prerelease, out),
+        "~" | "~>" => tilde(&p, include_prerelease, out),
+        _ => xrange(op, &p, include_prerelease, out),
     }
 }
 
@@ -418,15 +445,23 @@ fn inc(n: u64) -> Option<u64> {
     n.checked_add(1).filter(|n| *n <= MAX_SAFE_INTEGER)
 }
 
+fn lower_bound(major: u64, minor: u64, patch: u64, include_prerelease: bool) -> Version {
+    if include_prerelease {
+        Version::lowest_pre(major, minor, patch)
+    } else {
+        Version::new(major, minor, patch, Vec::new())
+    }
+}
+
 /// Mirrors `replaceCaret`.
-fn caret(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
+fn caret(p: &Partial, include_prerelease: bool, out: &mut Vec<Comparator>) -> Option<()> {
     let Some(major) = p.major else {
         return Some(());
     };
     let Some(minor) = p.minor else {
         out.push(Comparator::cmp(
             Op::Ge,
-            Version::new(major, 0, 0, Vec::new()),
+            lower_bound(major, 0, 0, include_prerelease),
         ));
         out.push(Comparator::cmp(
             Op::Lt,
@@ -437,7 +472,7 @@ fn caret(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
     let Some(patch) = p.patch else {
         out.push(Comparator::cmp(
             Op::Ge,
-            Version::new(major, minor, 0, Vec::new()),
+            lower_bound(major, minor, 0, include_prerelease),
         ));
         let upper = if major == 0 {
             Version::lowest_pre(0, inc(minor)?, 0)
@@ -461,14 +496,14 @@ fn caret(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
 }
 
 /// Mirrors `replaceTilde`.
-fn tilde(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
+fn tilde(p: &Partial, include_prerelease: bool, out: &mut Vec<Comparator>) -> Option<()> {
     let Some(major) = p.major else {
         return Some(());
     };
     let Some(minor) = p.minor else {
         out.push(Comparator::cmp(
             Op::Ge,
-            Version::new(major, 0, 0, Vec::new()),
+            lower_bound(major, 0, 0, include_prerelease),
         ));
         out.push(Comparator::cmp(
             Op::Lt,
@@ -476,7 +511,17 @@ fn tilde(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
         ));
         return Some(());
     };
-    let patch = p.patch.unwrap_or(0);
+    let Some(patch) = p.patch else {
+        out.push(Comparator::cmp(
+            Op::Ge,
+            lower_bound(major, minor, 0, include_prerelease),
+        ));
+        out.push(Comparator::cmp(
+            Op::Lt,
+            Version::lowest_pre(major, inc(minor)?, 0),
+        ));
+        return Some(());
+    };
     out.push(Comparator::cmp(
         Op::Ge,
         Version::new(major, minor, patch, p.pre.clone()),
@@ -489,7 +534,12 @@ fn tilde(p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
 }
 
 /// Mirrors `replaceXRange` and `replaceStars`.
-fn xrange(op: &str, p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
+fn xrange(
+    op: &str,
+    p: &Partial,
+    include_prerelease: bool,
+    out: &mut Vec<Comparator>,
+) -> Option<()> {
     let any_x = p.patch.is_none();
     let op = if op == "=" && any_x { "" } else { op };
     let Some(major) = p.major else {
@@ -536,7 +586,7 @@ fn xrange(op: &str, p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
             ">=" => Op::Ge,
             _ => return None,
         };
-        let version = if op == Op::Lt {
+        let version = if op == Op::Lt || include_prerelease {
             Version::lowest_pre(maj, min, 0)
         } else {
             Version::new(maj, min, 0, Vec::new())
@@ -548,7 +598,7 @@ fn xrange(op: &str, p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
         None => {
             out.push(Comparator::cmp(
                 Op::Ge,
-                Version::new(major, 0, 0, Vec::new()),
+                lower_bound(major, 0, 0, include_prerelease),
             ));
             out.push(Comparator::cmp(
                 Op::Lt,
@@ -558,7 +608,7 @@ fn xrange(op: &str, p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
         Some(minor) => {
             out.push(Comparator::cmp(
                 Op::Ge,
-                Version::new(major, minor, 0, Vec::new()),
+                lower_bound(major, minor, 0, include_prerelease),
             ));
             out.push(Comparator::cmp(
                 Op::Lt,
@@ -569,27 +619,34 @@ fn xrange(op: &str, p: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
     Some(())
 }
 
-/// Mirrors `hyphenReplace` with `includePrerelease: false`.
-fn hyphen(from: &Partial, to: &Partial, out: &mut Vec<Comparator>) -> Option<()> {
+/// Mirrors `hyphenReplace`.
+fn hyphen(
+    from: &Partial,
+    to: &Partial,
+    include_prerelease: bool,
+    out: &mut Vec<Comparator>,
+) -> Option<()> {
     match (from.major, from.minor, from.patch) {
         (None, _, _) => {}
         (Some(major), None, _) => {
             out.push(Comparator::cmp(
                 Op::Ge,
-                Version::new(major, 0, 0, Vec::new()),
+                lower_bound(major, 0, 0, include_prerelease),
             ));
         }
         (Some(major), Some(minor), None) => {
             out.push(Comparator::cmp(
                 Op::Ge,
-                Version::new(major, minor, 0, Vec::new()),
+                lower_bound(major, minor, 0, include_prerelease),
             ));
         }
         (Some(major), Some(minor), Some(patch)) => {
-            out.push(Comparator::cmp(
-                Op::Ge,
-                Version::new(major, minor, patch, from.pre.clone()),
-            ));
+            let ver = if !from.pre.is_empty() {
+                Version::new(major, minor, patch, from.pre.clone())
+            } else {
+                lower_bound(major, minor, patch, include_prerelease)
+            };
+            out.push(Comparator::cmp(Op::Ge, ver));
         }
     }
     match (to.major, to.minor, to.patch) {
@@ -607,10 +664,22 @@ fn hyphen(from: &Partial, to: &Partial, out: &mut Vec<Comparator>) -> Option<()>
             ));
         }
         (Some(major), Some(minor), Some(patch)) => {
-            out.push(Comparator::cmp(
-                Op::Le,
-                Version::new(major, minor, patch, to.pre.clone()),
-            ));
+            if !to.pre.is_empty() {
+                out.push(Comparator::cmp(
+                    Op::Le,
+                    Version::new(major, minor, patch, to.pre.clone()),
+                ));
+            } else if include_prerelease {
+                out.push(Comparator::cmp(
+                    Op::Lt,
+                    Version::lowest_pre(major, minor, inc(patch)?),
+                ));
+            } else {
+                out.push(Comparator::cmp(
+                    Op::Le,
+                    Version::new(major, minor, patch, Vec::new()),
+                ));
+            }
         }
     }
     Some(())
@@ -803,6 +872,62 @@ mod tests {
                 satisfies(version, range),
                 expected,
                 "satisfies({version:?}, {range:?})"
+            );
+        }
+    }
+
+    /// Expected values from npm's bundled `semver@7.8.5`
+    /// (`semver.satisfies(v, r, { includePrerelease: true })`), checked with `node -e`.
+    #[test]
+    fn satisfies_include_prerelease_matches_node_semver() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("1.0.0-beta.1", "*", true),
+            ("1.0.0-beta.1", "", true),
+            ("1.0.0-beta.1", "x", true),
+            ("1.0.0-beta.1", ">=0.0.0", true),
+            ("0.0.0-alpha.1", ">=0.0.0", false),
+            ("0.0.0-alpha.1", ">=0.0.0-0", true),
+            ("0.0.0-alpha.1", "*", true),
+            ("1.0.0-alpha.1", "^1", true),
+            ("1.0.0-alpha.1", "^1.0", true),
+            ("1.0.0-alpha.1", "^1.0.0", false),
+            ("1.0.1-alpha.1", "^1.0.0", true),
+            ("2.0.0-alpha.1", "^1.0.0", false),
+            ("1.2.0-alpha.1", "~1.2", true),
+            ("1.2.0-alpha.1", "~1.2.0", false),
+            ("1.2.1-alpha.1", "~1.2.0", true),
+            ("1.3.0-alpha.1", "~1.2.0", false),
+            ("2.0.0-alpha.1", ">1", true),
+            ("1.9.9-alpha.1", ">1", false),
+            ("1.0.0-alpha.1", ">=1", true),
+            ("1.0.0-alpha.1", ">=1.0.0", false),
+            ("1.0.0-alpha.1", "1.x", true),
+            ("2.0.0-alpha.1", "1.x", false),
+            ("1.2.0-alpha.1", "1.2.x", true),
+            ("1.3.0-alpha.1", "1.2.x", false),
+            ("1.2.3-alpha.1", "1.2.3 - 2.3.4", true),
+            ("2.3.4-alpha.1", "1.2.3 - 2.3.4", true),
+            ("2.3.5-alpha.1", "1.2.3 - 2.3.4", false),
+            ("2.3.4", "1.2.3 - 2.3.4", true),
+            ("2.3.5", "1.2.3 - 2.3.4", false),
+            ("1.2.3-alpha.1", "1.2.3-beta - 2.3.4", false),
+            ("1.2.3-rc.1", "1.2.3-beta - 2.3.4", true),
+            ("24.18.0-nightly20260101", ">=24.18.0", false),
+            ("24.18.1-nightly20260101", ">=24.18.0", true),
+            ("26.14.0-rc.1", ">=24.18.0", true),
+            ("12.0.0-alpha.0", ">=11.18.0", true),
+            ("12.0.0-alpha.0", ">=12.0.0", false),
+            ("12.0.0-alpha.0", ">=12", true),
+            ("22.0.0", ">=v12.22.7", true),
+            ("12.22.6", ">=v12.22.7", false),
+            ("1.2.8000", "1.2.8000 || >= 1.4.16", true),
+        ];
+        for &(version, range, expected) in cases {
+            let v = Version::parse(version).unwrap();
+            let actual = Range::parse_include_prerelease(range).unwrap().test(&v);
+            assert_eq!(
+                actual, expected,
+                "satisfies({version:?}, {range:?}, includePrerelease=true)"
             );
         }
     }

@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>npm-reflink — engine-strict=true &amp; devEngines Fast-Path (#99) A/B Benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #ffffff;
+    --foreground: #191919;
+    --muted: #f3f4f6;
+    --muted-foreground: #666666;
+    --card: #ffffff;
+    --border: #e2e2e2;
+    --ring: #257de0;
+    --popover: #ffffff;
+    --popover-foreground: #191919;
+    --fast: #2370cd;
+    --base-bar: #94a3b8;
+    --npm-bar: #cbd5e1;
+    --slow: #dc3c3d;
+    --good: #15803d;
+    --good-bg: #dcfce7;
+    --bad: #c62828;
+    --neutral-bg: #f1f5f9;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: #171717;
+      --foreground: #efefef;
+      --muted: #262626;
+      --muted-foreground: #a3a3a3;
+      --card: #1d1d1d;
+      --border: #333333;
+      --ring: #338ced;
+      --popover: #242424;
+      --popover-foreground: #efefef;
+      --fast: #3b93f7;
+      --base-bar: #64748b;
+      --npm-bar: #475569;
+      --slow: #eb6263;
+      --good: #4ade80;
+      --good-bg: #14532d;
+      --bad: #f87171;
+      --neutral-bg: #262626;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .viz { max-width: 1040px; margin: 0 auto; padding: 26px 18px 48px; }
+  .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--fast) 14%, transparent);
+    color: var(--fast);
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 30px 0 4px; letter-spacing: -0.005em; }
+  h3 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .tile {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+  }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .v { font-size: 24px; font-weight: 700; margin: 3px 0; font-variant-numeric: tabular-nums; }
+  .tile .v.good { color: var(--good); }
+  .tile .v.fast { color: var(--fast); }
+  .tile .d { font-size: 12px; color: var(--muted-foreground); }
+
+  .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  @media (max-width: 820px) { .charts-grid { grid-template-columns: 1fr; } }
+  .panel {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted-foreground); margin: -4px 0 12px; }
+  .chart-svg { width: 100%; height: auto; display: block; font-variant-numeric: tabular-nums; }
+
+  .legend {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 10px 0 0;
+  }
+  .legend .sw {
+    display: inline-block;
+    width: 13px;
+    height: 10px;
+    border-radius: 3px;
+    vertical-align: -1px;
+    margin-right: 5px;
+  }
+
+  .seg { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 10px; }
+  .seg button {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--foreground);
+    color: var(--background);
+    border-color: var(--foreground);
+  }
+
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .badge.faster { background: color-mix(in oklab, var(--fast) 16%, transparent); color: var(--fast); }
+  .badge.same { background: var(--neutral-bg); color: var(--muted-foreground); }
+  td.good { color: var(--good); font-weight: 650; }
+  td.dim { color: var(--muted-foreground); }
+
+  .callout {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--fast);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 11px 14px;
+    margin-top: 16px;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+  .callout strong { color: var(--foreground); }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<div class="viz">
+  <span class="eyebrow">A/B Benchmark · Issue #99 · engine-strict=true &amp; devEngines</span>
+  <h1><code>engine-strict=true</code> Fast-Path vs. <code>origin/main</code> (Extract Hook)</h1>
+  <p class="sub">
+    Interleaved same-machine APFS A/B runs on <code>microsoft/TypeScript</code> (337 materialized packages, both unmodified control and with <code>engine-strict = true</code>) plus <code>WordPress/gutenberg</code> eligibility planning (3,413 packages, 2,171 <code>engines</code> entries, root <code>devEngines</code>, and <code>engine-strict = true</code>) comparing this branch against <code>origin/main</code> (<code>ff08cd1</code>) and plain <code>npm 11.21.3</code> on macOS 27.0.1 APFS (arm64, Node <code>v26.14.0</code>).
+    Extends <a href="benchmark_2026-12-05_1850.html" style="color:var(--fast)">benchmark_2026-12-05_1850.html</a> and <a href="workspace_overrides_benchmark_2026-12-06_1540.html" style="color:var(--fast)">workspace_overrides_benchmark_2026-12-06_1540.html</a>.
+  </p>
+
+  <div class="tiles">
+    <div class="tile">
+      <div class="k"><code>engine-strict=true</code> warm <code>npm ci</code></div>
+      <div class="v fast">2.52× faster</div>
+      <div class="d"><code>368.5 → 146.2 ms</code> mean (<code>5.70×</code> vs plain <code>npm ci</code> <code>834.0 ms</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k"><code>engine-strict=true</code> repeat <code>npm install</code></div>
+      <div class="v fast">5.76× faster</div>
+      <div class="d"><code>198.3 → 34.4 ms</code> mean via Fast-Path <code>noop</code> (<code>5.31×</code> vs plain <code>npm</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k">Unmodified <code>typescript</code> control</div>
+      <div class="v good">0 regression</div>
+      <div class="d"><code>146.3 → 143.3 ms</code> warm <code>ci</code> &amp; <code>34.7 → 34.0 ms</code> repeat (within σ)</div>
+    </div>
+    <div class="tile">
+      <div class="k">Gutenberg <code>plan</code> (2,171 <code>engines</code> + <code>devEngines</code>)</div>
+      <div class="v good">+0.0 ms median</div>
+      <div class="d"><code>41.4 → 41.4 ms</code> median (<code>41.3 ± 0.5</code> vs <code>41.4 ± 0.5 ms</code>, n=9)</div>
+    </div>
+  </div>
+
+  <h2>What unlocked for <code>engine-strict=true</code> projects</h2>
+  <p class="sub">
+    Previously, <code>flatten_config_in</code> unconditionally rejected <code>engine-strict=true</code>, forcing every project with <code>engine-strict = true</code> in <code>.npmrc</code> onto npm + Extract Hook even when active Node and npm versions satisfied every package. Evaluating <code>engines</code> with memoized <code>includePrerelease: true</code> semver checks (plus root <code>devEngines</code> and optional-dep engine pruning) moves passing installs onto the Fast-Path Install while adding negligible eligibility overhead. Shorter bars are better.
+  </p>
+
+  <div class="charts-grid">
+    <div class="panel">
+      <h3><code>engine-strict=true</code> wall time on <code>typescript</code> (ms)</h3>
+      <p class="panel-sub">Plain <code>npm</code> vs. <code>origin/main</code> (fallback to Extract Hook) vs. Fast-Path Install</p>
+      <svg class="chart-svg" id="chart-strict" viewBox="0 0 470 210"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--npm-bar)"></span>plain npm</span>
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main (fallback)</span>
+        <span><span class="sw" style="background:var(--fast)"></span>Fast-Path (#99)</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Regression check — unmodified control &amp; Gutenberg <code>plan</code> (ms)</h3>
+      <p class="panel-sub"><code>origin/main</code> vs. Branch (#99) — flat within σ across all control paths</p>
+      <svg class="chart-svg" id="chart-control" viewBox="0 0 470 210"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main</span>
+        <span><span class="sw" style="background:var(--good)"></span>Branch (#99)</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>Detailed A/B measurements</h2>
+  <p class="sub">Interleaved runs with alternating order, canonical <code>/private/tmp</code> paths, and isolated Package Stores and npm caches (<code>n = 5</code> for installs; <code>n = 9</code> for Gutenberg <code>plan --all-reasons</code>). Means ± σ (with medians in tooltips/notes).</p>
+  <div class="seg" id="filters"></div>
+  <div class="scroll">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>Suite</th>
+          <th>Scenario</th>
+          <th>Command</th>
+          <th>Plain npm</th>
+          <th>origin/main</th>
+          <th>Branch (#99)</th>
+          <th>vs main</th>
+          <th>Speedup</th>
+          <th>Verdict</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <strong>Environment &amp; verification notes:</strong>
+    Measured on macOS 27.0.1 APFS (arm64, Node <code>v26.14.0</code>, npm <code>11.21.3</code>, load average <code>4.29 → 4.49</code>) with isolated per-tool Package Stores and npm caches.
+    Debug logs confirm <code>origin/main</code> (<code>ff08cd1</code>) fell back on <code>typescript + engine-strict=true</code> (<code>fast-path status=fallback reason="unsupported config `engine-strict=true`"</code>), whereas this branch took <code>fast-path status=done</code> (<code>plan=2.40 ms</code>, total <code>115.71 ms</code>) on warm <code>npm ci</code> and <code>fast-path status=noop</code> (<code>plan=2.40 ms</code>, <code>noop_check=2.33 ms</code>) on repeat <code>npm install</code>.
+    On unmodified <code>typescript</code>, both builds took <code>fast-path status=done</code> (<code>plan=2.28 ms</code> vs <code>2.28 ms</code>) and <code>fast-path status=noop</code> (<code>plan=2.21 ms</code> vs <code>2.26 ms</code>).
+    <strong>Gutenberg status:</strong> <code>WordPress/gutenberg</code> now passes all <code>engine-strict=true</code>, <code>engines</code> (2,171 entries / 189 unique ranges), and root <code>devEngines</code> checks on Node 26.14 + npm 11.21.3 / 12.2.3; only <a href="https://github.com/akshat-OwO/npm-reflink/issues/101" style="color:var(--fast)">#101</a> (<code>extraneous: true</code> lockfile entries) remains before unmodified Gutenberg moves onto the Linked Fast-Path.
+  </div>
+</div>
+
+<script>
+const ROWS = [
+  { suite: "ts-engine-strict", sc: "warm-worktree", cmd: "npm ci",              npmRef: 834.0, base: 368.5, baseSd: 11.7, head: 146.2, headSd: 4.0, runs: 5 },
+  { suite: "ts-engine-strict", sc: "repeat",        cmd: "npm install",         npmRef: 182.6, base: 198.3, baseSd: 3.8,  head: 34.4,  headSd: 0.7, runs: 5 },
+  { suite: "ts-control",       sc: "warm-worktree", cmd: "npm ci",              npmRef: 839.3, base: 146.3, baseSd: 4.4,  head: 143.3, headSd: 3.4, runs: 5 },
+  { suite: "ts-control",       sc: "repeat",        cmd: "npm install",         npmRef: 184.1, base: 34.7,  baseSd: 1.5,  head: 34.0,  headSd: 0.9, runs: 5 },
+  { suite: "gutenberg",        sc: "eligibility",   cmd: "plan --all-reasons",  npmRef: null,  base: 41.3,  baseSd: 0.5,  head: 41.4,  headSd: 0.5, runs: 9 },
+];
+
+const fmtMs = (ms) => ms == null ? "–" : `${ms.toFixed(1)} ms`;
+const fmtPct = (d) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${Math.abs(d * 100).toFixed(1)}%`;
+const delta = (r) => (r.head - r.base) / r.base;
+const verdict = (r) => {
+  const d = delta(r);
+  const fasterSep = (r.head + r.headSd) < (r.base - r.baseSd);
+  const slowerSep = (r.head - r.headSd) > (r.base + r.baseSd);
+  if (d <= -0.05 && fasterSep) return "faster";
+  if (d >= 0.05 && slowerSep) return "slower";
+  return "same";
+};
+
+(function renderStrictChart() {
+  const svg = document.getElementById("chart-strict");
+  const items = ROWS.filter((r) => r.suite === "ts-engine-strict");
+  const axisMax = 900;
+  const left = 112, right = 88, top = 12, barH = 14, gapBar = 4, gapGroup = 22;
+  const chartW = 470 - left - right;
+  const groupH = barH * 3 + gapBar * 2;
+  const totalH = top + items.length * (groupH + gapGroup) + 12;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (const t of [0, 300, 600, 900]) {
+    const x = left + (t / axisMax) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t} ms</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    html += `<text x="${left - 8}" y="${y0 + 18}" text-anchor="end" fill="var(--foreground)" font-size="11" font-weight="600">${r.sc}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 32}" text-anchor="end" fill="var(--muted-foreground)" font-size="10">${r.cmd}</text>`;
+    const bars = [
+      { val: r.npmRef, color: "var(--npm-bar)", txt: fmtMs(r.npmRef) },
+      { val: r.base, color: "var(--base-bar)", txt: fmtMs(r.base) },
+      { val: r.head, color: "var(--fast)", txt: `${fmtMs(r.head)} (${(r.base / r.head).toFixed(1)}×)` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / axisMax) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 10.5}" fill="${j === 2 ? "var(--fast)" : "var(--muted-foreground)"}" font-size="10" font-weight="${j === 2 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+(function renderControlChart() {
+  const svg = document.getElementById("chart-control");
+  const items = ROWS.filter((r) => r.suite !== "ts-engine-strict");
+  const axisMax = 180;
+  const left = 112, right = 88, top = 12, barH = 13, gapBar = 4, gapGroup = 18;
+  const chartW = 470 - left - right;
+  const groupH = barH * 2 + gapBar;
+  const totalH = top + items.length * (groupH + gapGroup) + 12;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (const t of [0, 60, 120, 180]) {
+    const x = left + (t / axisMax) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t} ms</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    const label = r.suite === "gutenberg" ? "gutenberg" : `ts · ${r.sc}`;
+    html += `<text x="${left - 8}" y="${y0 + 12}" text-anchor="end" fill="var(--foreground)" font-size="11" font-weight="600">${label}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 25}" text-anchor="end" fill="var(--muted-foreground)" font-size="10">${r.cmd}</text>`;
+    const bars = [
+      { val: r.base, color: "var(--base-bar)", txt: fmtMs(r.base) },
+      { val: r.head, color: "var(--good)", txt: `${fmtMs(r.head)} (${fmtPct(delta(r))})` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / axisMax) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 10}" fill="${j === 1 ? "var(--good)" : "var(--muted-foreground)"}" font-size="10" font-weight="${j === 1 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+const FILTERS = ["All", "ts-engine-strict", "ts-control", "gutenberg"];
+let activeFilter = "All";
+const filtersEl = document.getElementById("filters");
+const tbody = document.querySelector("#tbl tbody");
+
+function renderTable() {
+  const list = ROWS.filter((r) => activeFilter === "All" || r.suite === activeFilter);
+  tbody.innerHTML = list.map((r) => {
+    const d = delta(r);
+    const v = verdict(r);
+    const sp = (r.base / r.head).toFixed(2) + "×";
+    return `<tr>
+      <td><code>${r.suite}</code></td>
+      <td><code>${r.sc}</code></td>
+      <td><code>${r.cmd}</code></td>
+      <td class="dim">${fmtMs(r.npmRef)}</td>
+      <td>${fmtMs(r.base)} <span class="dim">± ${fmtMs(r.baseSd)}</span></td>
+      <td><b>${fmtMs(r.head)}</b> <span class="dim">± ${fmtMs(r.headSd)}</span></td>
+      <td class="${v === "faster" ? "good" : "dim"}">${fmtPct(d)}</td>
+      <td class="${v === "faster" ? "good" : "dim"}">${sp}</td>
+      <td><span class="badge ${v}">${v}</span></td>
+    </tr>`;
+  }).join("");
+}
+
+FILTERS.forEach((name) => {
+  const btn = document.createElement("button");
+  btn.textContent = name;
+  btn.setAttribute("aria-pressed", String(name === activeFilter));
+  btn.onclick = () => {
+    activeFilter = name;
+    filtersEl.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === activeFilter)));
+    renderTable();
+  };
+  filtersEl.appendChild(btn);
+});
+renderTable();
+</script>
+</body>
+</html>
