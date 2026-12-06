@@ -657,7 +657,7 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
             .lines()
             .filter(|l| l.starts_with("npm "))
             .collect::<Vec<_>>(),
-        "npm stderr lines (including deprecation warnings) must match plain npm"
+        "npm stderr lines (including deprecation warnings) must match plain npm:\n{h_err2}"
     );
     assert!(
         h_err2.contains("old-dep@1.0.0: use new-dep instead"),
