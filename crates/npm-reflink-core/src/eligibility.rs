@@ -413,6 +413,24 @@ impl NpmRuntime {
         )
     }
 
+    /// Whether the active npm's Arborist skips omitted dependencies (`--omit=...`) during
+    /// `#checkEngineAndPlatform` (npm 11+ and 12+; npm 10 checks engines on omitted non-optional
+    /// dependencies as well).
+    pub fn skips_omitted_engine_checks(&self) -> bool {
+        let build_ideal = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js");
+        if let Ok(content) = fs::read_to_string(build_ideal) {
+            let Some(start) = content.find("async #checkEngineAndPlatform") else {
+                return false;
+            };
+            let tail = &content[start..];
+            let body = tail.find("\n  }").map_or(tail, |end| &tail[..end]);
+            return body.contains("shouldOmit");
+        }
+        self.npm_semver().is_some_and(|(major, _, _)| major >= 11)
+    }
+
     /// Whether the active npm's Arborist implements the modern `install-strategy=linked` layout:
     /// isolated Hidden Lockfile serialization (`#saveLinkedHiddenLockfile`), unmaterialized
     /// undeclared workspace links (`isUndeclaredWorkspaceLink`), `peerDependenciesMeta` optional
@@ -672,6 +690,10 @@ pub struct NpmConfig {
     /// Optional explicit override for `devEngines` support (used in tests; `None` probes
     /// `npm_dir` lazily when root `devEngines` is present).
     supports_dev_engines: Option<bool>,
+    /// Optional explicit override for whether Arborist skips omitted dependencies during
+    /// `#checkEngineAndPlatform` (used in tests; `None` probes `npm_dir` lazily when engine checks
+    /// and `--omit` are both active).
+    skips_omitted_engine_checks: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -705,6 +727,7 @@ impl NpmConfig {
             npm_dir: None,
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
+            skips_omitted_engine_checks: None,
         }
     }
 
@@ -729,6 +752,34 @@ impl NpmConfig {
     pub fn with_dev_engines(mut self, supported: bool) -> Self {
         self.supports_dev_engines = Some(supported);
         self
+    }
+
+    /// Overrides the omitted-dependency engine-check probe (for tests without an installed npm
+    /// directory).
+    pub fn with_skips_omitted_engine_checks(mut self, skips: bool) -> Self {
+        self.skips_omitted_engine_checks = Some(skips);
+        self
+    }
+
+    /// Whether the active npm's Arborist skips omitted dependencies during
+    /// `#checkEngineAndPlatform`. Probes `npm_dir` lazily only when both engine checks and
+    /// `--omit` are active.
+    pub(crate) fn skips_omitted_engine_checks(&self) -> bool {
+        if let Some(explicit) = self.skips_omitted_engine_checks {
+            return explicit;
+        }
+        if let Some(npm_dir) = &self.npm_dir {
+            return NpmRuntime {
+                node_exec_path: PathBuf::new(),
+                npm_dir: npm_dir.clone(),
+                node_version: None,
+            }
+            .skips_omitted_engine_checks();
+        }
+        if let Some(ver) = &self.npm_version {
+            return parse_npm_semver_str(ver).is_some_and(|(major, _, _)| major >= 11);
+        }
+        self.npm_major.is_some_and(|major| major >= 11)
     }
 
     /// Whether the active npm runtime enforces root `devEngines` (and skips root `engines` when
@@ -881,6 +932,7 @@ impl NpmConfig {
             npm_dir: None,
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
+            skips_omitted_engine_checks: None,
         }
     }
 
@@ -977,6 +1029,7 @@ impl NpmConfig {
             npm_dir: Some(runtime.npm_dir.clone()),
             supports_modern_linked_layout: None,
             supports_dev_engines: None,
+            skips_omitted_engine_checks: None,
         }
     }
 
@@ -2923,10 +2976,18 @@ fn evaluate_inner<S: ReasonSink>(
         }
     }
 
-    // 8b. Root and workspace `engines` enforcement when `engine-strict=true`
-    // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L196-L206`,
+    // 8b. Root and workspace `engines` check when `engine-strict` is enabled or explicitly
+    // configured (including `--no-engine-strict` / `engine-strict=false`, so any warn-worthy
+    // mismatch falls back to npm for `EBADENGINE` warning parity)
+    // (`workspaces/arborist/lib/arborist/build-ideal-tree.js#L196-L212`,
     // `workspaces/arborist/lib/arborist/load-virtual.js#L52, L228`).
-    if effective.engine_strict {
+    let check_required_engines = effective.engine_strict || effective.engine_strict_configured;
+    let skips_omitted_engines = if check_required_engines && !effective.omit.is_empty() {
+        config.skips_omitted_engine_checks()
+    } else {
+        true
+    };
+    if check_required_engines {
         if !(supports_dev_engines && manifests.root.dev_engines.is_some()) {
             match engine_eval.check(manifests.root.engines.as_ref()) {
                 EngineCheck::Pass => {}
@@ -3124,6 +3185,19 @@ fn evaluate_inner<S: ReasonSink>(
 
         // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
         if should_omit(entry, &effective.omit) {
+            // npm 10's `#checkEngineAndPlatform` checks non-optional omitted dependencies too
+            // (`npm/cli@v10.9.4` `build-ideal-tree.js#L193-L213`).
+            if check_required_engines && !skips_omitted_engines && !entry.optional && !entry.link {
+                match engine_eval.check(entry.engines.as_ref()) {
+                    EngineCheck::Pass => {}
+                    EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                        sink.report(IneligibleReason::IncompatibleEngine {
+                            path: loc_str.to_owned(),
+                            detail,
+                        })?;
+                    }
+                }
+            }
             omitted.insert(loc_str.to_owned());
             continue;
         }
@@ -3233,7 +3307,7 @@ fn evaluate_inner<S: ReasonSink>(
             })?;
             blocked = true;
         }
-        if effective.engine_strict && !entry.optional {
+        if check_required_engines && !entry.optional {
             match engine_eval.check(entry.engines.as_ref()) {
                 EngineCheck::Pass => {}
                 EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
@@ -4231,6 +4305,10 @@ struct EffectiveConfig {
     rebuild_bundle: bool,
     legacy_peer_deps: bool,
     engine_strict: bool,
+    /// Whether any config layer (`.npmrc`, env, or CLI flags such as `--no-engine-strict`)
+    /// explicitly set `engine-strict`. When `true` with `engine_strict == false`, mismatches fall
+    /// back to npm so `EBADENGINE` warnings are preserved.
+    engine_strict_configured: bool,
     foreground_scripts: bool,
     strict_allow_scripts: bool,
     dangerously_allow_all_scripts: bool,
@@ -4437,6 +4515,7 @@ fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
+    let engine_strict_configured = layers.iter().any(|(_, l)| l.engine_strict.is_some());
     let engine_strict = resolve_bool_in(
         sink,
         &layers,
@@ -4649,6 +4728,7 @@ fn flatten_config_in<S: ReasonSink>(
         rebuild_bundle,
         legacy_peer_deps,
         engine_strict,
+        engine_strict_configured,
         foreground_scripts,
         strict_allow_scripts,
         dangerously_allow_all_scripts,
@@ -6823,7 +6903,7 @@ impl<'a> EngineEvaluator<'a> {
         let satisfied = if let Some(&cached) = self.node_cache.get(range) {
             cached
         } else {
-            let res = npm_semver::Range::parse_include_prerelease(range).map(|r| r.test(&ver));
+            let res = npm_semver::Range::satisfies_include_prerelease_portable(&ver, range);
             self.node_cache.insert(range.to_owned(), res);
             res
         };
@@ -6855,7 +6935,7 @@ impl<'a> EngineEvaluator<'a> {
         let satisfied = if let Some(&cached) = self.npm_cache.get(range) {
             cached
         } else {
-            let res = npm_semver::Range::parse_include_prerelease(range).map(|r| r.test(&ver));
+            let res = npm_semver::Range::satisfies_include_prerelease_portable(&ver, range);
             self.npm_cache.insert(range.to_owned(), res);
             res
         };

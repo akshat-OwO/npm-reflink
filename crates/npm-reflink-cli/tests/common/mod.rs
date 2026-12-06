@@ -183,6 +183,19 @@ pub fn active_npm_supports_dev_engines() -> bool {
     })
 }
 
+/// Whether the active npm's Arborist skips omitted dependencies during `#checkEngineAndPlatform`
+/// (npm 11+ / 12+; npm 10 checks engines on omitted non-optional dependencies too).
+pub fn active_npm_skips_omitted_engine_checks() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .skips_omitted_engine_checks()
+    })
+}
+
 /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins
 /// (`packageManager`/`volta`).
 pub fn typescript_copy() -> TempDir {

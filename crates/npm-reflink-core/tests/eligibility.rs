@@ -5137,17 +5137,29 @@ fn engine_strict_enforces_root_workspace_and_dependency_engines() {
         Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
             if path == "node_modules/shared-tool"
     ));
-    // `--no-engine-strict` turns it off.
+    // `--no-engine-strict` stays eligible when engines match, and falls back when a package's
+    // engines fail so npm emits its `EBADENGINE` warning.
     assert!(
+        Eligibility::evaluate(
+            "ci",
+            &["--no-engine-strict"],
+            &base_cfg(),
+            &lock,
+            &manifests
+        )
+        .is_eligible()
+    );
+    assert!(matches!(
         Eligibility::evaluate(
             "ci",
             &["--no-engine-strict"],
             &base_cfg(),
             &mod_lock,
             &mod_manifests,
-        )
-        .is_eligible()
-    );
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
     // `--engine-strict` turns it on when `.npmrc` doesn't set it.
     let non_strict_cfg = NpmConfig::new(platform.clone())
         .with_node_version("v24.18.0")
@@ -5166,17 +5178,30 @@ fn engine_strict_enforces_root_workspace_and_dependency_engines() {
         Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
             if path == "node_modules/shared-tool"
     ));
-    // `--omit=dev` skips checking the omitted devDependency `shared-tool`.
+    // `--omit=dev` skips the omitted devDependency `shared-tool` on npm 11+ (where Arborist
+    // gates `#checkEngineAndPlatform` on `!node.shouldOmit(omitSet)`), but rejects it on npm 10
+    // (which checks engines on omitted non-optional dependencies too).
     assert!(
         Eligibility::evaluate(
             "ci",
             &["--omit=dev"],
-            &base_cfg(),
+            &base_cfg().with_skips_omitted_engine_checks(true),
             &mod_lock,
             &mod_manifests,
         )
         .is_eligible()
     );
+    assert!(matches!(
+        Eligibility::evaluate(
+            "ci",
+            &["--omit=dev"],
+            &base_cfg().with_skips_omitted_engine_checks(false),
+            &mod_lock,
+            &mod_manifests,
+        ),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
 
     // Pre-command `--engine-strict` and `--no-engine-strict` parse via `split_npm_argv`.
     assert!(
@@ -5229,6 +5254,21 @@ fn engine_strict_enforces_root_workspace_and_dependency_engines() {
     assert!(
         Eligibility::evaluate("ci", &[], &cfg_pre, &npm_eng_lock2, &mod_manifests).is_eligible()
     );
+    // Partial tilde `~12.0` with prerelease `12.0.0-alpha.0` differs between `semver@7.6.x` and
+    // `semver@7.7+`, so eligibility falls back conservatively to the active npm.
+    set_lock_entry_field(
+        &tmp.path().join("package-lock.json"),
+        "node_modules/shared-tool",
+        "engines",
+        serde_json::json!({ "npm": "~12.0" }),
+    );
+    let npm_eng_tilde_raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let npm_eng_tilde_lock = Lockfile::parse(&npm_eng_tilde_raw).unwrap();
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_pre, &npm_eng_tilde_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
 
     // Legacy array-form `engines` and falsy map values are ignored like `checkEngine`;
     // truthy non-strings and unsupported semver syntax fail closed.

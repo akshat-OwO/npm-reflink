@@ -261,16 +261,46 @@ impl Range {
     /// Parses a range with `includePrerelease: false` (used by `overrides` and `devEngines`).
     /// Returns `None` for syntax outside the supported subset (or that npm itself rejects).
     pub(crate) fn parse(raw: &str) -> Option<Self> {
-        Self::parse_with_options(raw, false)
+        Self::parse_with_options(raw, false, false)
     }
 
     /// Parses a range with `includePrerelease: true` (used by `npm-install-checks` `checkEngine`).
     /// Returns `None` for syntax outside the supported subset (or that npm itself rejects).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "used by unit tests and portable engine helper")
+    )]
     pub(crate) fn parse_include_prerelease(raw: &str) -> Option<Self> {
-        Self::parse_with_options(raw, true)
+        Self::parse_with_options(raw, true, true)
     }
 
-    fn parse_with_options(raw: &str, include_prerelease: bool) -> Option<Self> {
+    /// Evaluates `semver.satisfies(version, raw, { includePrerelease: true })` portably across
+    /// npm's bundled semver versions (`semver@7.6.x` in npm 10 / early npm 11 vs `semver@7.7+` in
+    /// newer npm 11 / 12).
+    ///
+    /// `semver@7.6.3` expanded partial tilde ranges (`~11`, `~11.0`) to `>=11.0.0`, while
+    /// `semver@7.7+` added `-0` to the lower bound (`>=11.0.0-0`) under `includePrerelease: true`.
+    /// When `version` is a prerelease and `raw` contains `~`, returns `None` if those two
+    /// expansions disagree so callers fall back cleanly to the active npm.
+    pub(crate) fn satisfies_include_prerelease_portable(
+        version: &Version,
+        raw: &str,
+    ) -> Option<bool> {
+        let modern = Self::parse_with_options(raw, true, true)?.test(version);
+        if !version.pre.is_empty() && raw.contains('~') {
+            let legacy = Self::parse_with_options(raw, true, false)?.test(version);
+            if modern != legacy {
+                return None;
+            }
+        }
+        Some(modern)
+    }
+
+    fn parse_with_options(
+        raw: &str,
+        include_prerelease: bool,
+        tilde_lower_pre: bool,
+    ) -> Option<Self> {
         if !raw.is_ascii() {
             return None;
         }
@@ -285,6 +315,7 @@ impl Range {
             set.push(parse_comparator_set(
                 part.trim_matches(' '),
                 include_prerelease,
+                tilde_lower_pre,
             )?);
         }
         if set.len() > 1 {
@@ -356,7 +387,11 @@ fn is_satisfiable(comparators: &[Comparator]) -> bool {
 }
 
 /// Mirrors `Range#parseRange` for one `||`-separated part (already whitespace-collapsed).
-fn parse_comparator_set(part: &str, include_prerelease: bool) -> Option<Vec<Comparator>> {
+fn parse_comparator_set(
+    part: &str,
+    include_prerelease: bool,
+    tilde_lower_pre: bool,
+) -> Option<Vec<Comparator>> {
     let mut comparators = Vec::new();
     let tokens: Vec<&str> = if part.is_empty() {
         Vec::new()
@@ -381,7 +416,12 @@ fn parse_comparator_set(part: &str, include_prerelease: bool) -> Option<Vec<Comp
                 token.push_str(next);
                 i += 1;
             }
-            desugar(&token, include_prerelease, &mut comparators)?;
+            desugar(
+                &token,
+                include_prerelease,
+                tilde_lower_pre,
+                &mut comparators,
+            )?;
             i += 1;
         }
     }
@@ -428,7 +468,12 @@ fn strip_v(s: &str) -> &str {
 
 /// Desugars one comparator token (`replaceCarets`, `replaceTildes`, `replaceXRanges`,
 /// `replaceStars`) into primitive comparators.
-fn desugar(token: &str, include_prerelease: bool, out: &mut Vec<Comparator>) -> Option<()> {
+fn desugar(
+    token: &str,
+    include_prerelease: bool,
+    tilde_lower_pre: bool,
+    out: &mut Vec<Comparator>,
+) -> Option<()> {
     let (op, rest) = ["<=", ">=", "~>", "<", ">", "=", "~", "^"]
         .iter()
         .find_map(|op| token.strip_prefix(op).map(|rest| (*op, rest)))
@@ -436,7 +481,7 @@ fn desugar(token: &str, include_prerelease: bool, out: &mut Vec<Comparator>) -> 
     let p = parse_partial(strip_v(rest))?;
     match op {
         "^" => caret(&p, include_prerelease, out),
-        "~" | "~>" => tilde(&p, include_prerelease, out),
+        "~" | "~>" => tilde(&p, tilde_lower_pre, out),
         _ => xrange(op, &p, include_prerelease, out),
     }
 }
@@ -930,6 +975,44 @@ mod tests {
                 "satisfies({version:?}, {range:?}, includePrerelease=true)"
             );
         }
+
+        // Portable check returns `None` when `semver@7.6.x` and `semver@7.7+` disagree on a
+        // partial tilde lower bound for a prerelease version, and `Some` otherwise.
+        assert_eq!(
+            Range::satisfies_include_prerelease_portable(
+                &Version::parse("11.0.0-pre.0").unwrap(),
+                "~11.0",
+            ),
+            None
+        );
+        assert_eq!(
+            Range::satisfies_include_prerelease_portable(
+                &Version::parse("11.0.0-pre.0").unwrap(),
+                "~11",
+            ),
+            None
+        );
+        assert_eq!(
+            Range::satisfies_include_prerelease_portable(
+                &Version::parse("11.0.0").unwrap(),
+                "~11.0",
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            Range::satisfies_include_prerelease_portable(
+                &Version::parse("11.0.1-pre.0").unwrap(),
+                "~11.0",
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            Range::satisfies_include_prerelease_portable(
+                &Version::parse("10.9.9-pre.0").unwrap(),
+                "~11.0",
+            ),
+            Some(false)
+        );
     }
 
     /// Expected values from npm's bundled `semver@7.8.5` (`semver.intersects(a, b)`).

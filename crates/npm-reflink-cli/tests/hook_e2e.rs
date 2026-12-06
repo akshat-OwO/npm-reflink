@@ -8001,7 +8001,19 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
         "node_modules must not be materialized on EBADENGINE failure"
     );
 
-    // `--no-engine-strict` turns strict enforcement off and takes Fast-Path.
+    // `--no-engine-strict` on an incompatible package falls back so npm emits its `EBADENGINE`
+    // warning (matching vanilla npm's exit 0 + warning), while `--no-engine-strict` on a
+    // compatible package stays on the Fast-Path.
+    let v_nostrict = isolated_npm_cmd(v_bad.path(), scratch.path(), cache.path())
+        .args([
+            "ci",
+            "--no-engine-strict",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
     let h_nostrict = hooked_npm_cmd(
         h_bad.path(),
         scratch.path(),
@@ -8021,14 +8033,142 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
     .output()
     .unwrap();
     let h_nostrict_stderr = String::from_utf8_lossy(&h_nostrict.stderr);
+    assert!(v_nostrict.status.success());
     assert!(
         h_nostrict.status.success(),
         "expected success with --no-engine-strict: {h_nostrict_stderr}"
     );
     assert!(
-        h_nostrict_stderr.contains("fast-path status=done"),
-        "expected Fast-Path done with --no-engine-strict, got: {h_nostrict_stderr}"
+        h_nostrict_stderr.contains("fast-path status=fallback")
+            && h_nostrict_stderr.contains("EBADENGINE"),
+        "expected fallback + EBADENGINE warning with --no-engine-strict on incompatible package, got: {h_nostrict_stderr}"
     );
+    let h_nostrict_ok = hooked_npm_cmd(
+        h_ok.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--no-engine-strict",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_nostrict_ok_stderr = String::from_utf8_lossy(&h_nostrict_ok.stderr);
+    assert!(
+        h_nostrict_ok.status.success() && h_nostrict_ok_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done with --no-engine-strict on compatible package, got: {h_nostrict_ok_stderr}"
+    );
+
+    // 2b. `--engine-strict --omit=dev` with an incompatible devDependency: npm 10 rejects it
+    //     with `EBADENGINE` (so Fast-Path must fall back), whereas npm 11+ skips omitted
+    //     dependencies (so Fast-Path takes `status=done`).
+    let root_omit = serde_json::json!({
+        "name": "engine-strict-omit-dev",
+        "version": "1.0.0",
+        "dependencies": { "ok-eng": "1.0.0" },
+        "devDependencies": { "bad-eng": "1.0.0" }
+    })
+    .to_string();
+    let lock_omit = serde_json::json!({
+        "name": "engine-strict-omit-dev",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "engine-strict-omit-dev",
+                "version": "1.0.0",
+                "dependencies": { "ok-eng": "1.0.0" },
+                "devDependencies": { "bad-eng": "1.0.0" }
+            },
+            "node_modules/ok-eng": {
+                "version": "1.0.0",
+                "resolved": reg.url("/ok-eng/-/ok-eng-1.0.0.tgz"),
+                "integrity": ok_int.to_sri(),
+                "engines": { "node": ">=v12.0.0", "npm": ">=6.0.0" }
+            },
+            "node_modules/bad-eng": {
+                "version": "1.0.0",
+                "dev": true,
+                "resolved": reg.url("/bad-eng/-/bad-eng-1.0.0.tgz"),
+                "integrity": bad_int.to_sri(),
+                "engines": { "node": ">=999.0.0" }
+            }
+        }
+    })
+    .to_string();
+    let v_omit = TempDir::new().unwrap();
+    let h_omit = TempDir::new().unwrap();
+    for dir in [v_omit.path(), h_omit.path()] {
+        fs::write(dir.join("package.json"), &root_omit).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_omit).unwrap();
+        fs::write(dir.join(".npmrc"), &registry_line).unwrap();
+    }
+    let v_omit_out = isolated_npm_cmd(v_omit.path(), scratch.path(), cache.path())
+        .args([
+            "ci",
+            "--engine-strict",
+            "--omit=dev",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .output()
+        .unwrap();
+    let h_omit_out = hooked_npm_cmd(
+        h_omit.path(),
+        scratch.path(),
+        cache.path(),
+        store_dir.path(),
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--offline",
+        "--engine-strict",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .output()
+    .unwrap();
+    let h_omit_stderr = String::from_utf8_lossy(&h_omit_out.stderr);
+    assert_eq!(
+        h_omit_out.status.code(),
+        v_omit_out.status.code(),
+        "exit code mismatch for --engine-strict --omit=dev\nvanilla: {}\nhooked: {h_omit_stderr}",
+        String::from_utf8_lossy(&v_omit_out.stderr)
+    );
+    if common::active_npm_skips_omitted_engine_checks() {
+        assert!(v_omit_out.status.success());
+        assert!(
+            h_omit_stderr.contains("fast-path status=done"),
+            "expected Fast-Path done for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&v_omit.path().join("node_modules")),
+            &snapshot_tree(&h_omit.path().join("node_modules")),
+            npm_major < 11,
+        );
+    } else {
+        assert!(!v_omit_out.status.success());
+        assert!(
+            h_omit_stderr.contains("fast-path status=fallback")
+                && h_omit_stderr.contains("EBADENGINE"),
+            "expected Fast-Path fallback + EBADENGINE for --engine-strict --omit=dev on npm {npm_major}, got: {h_omit_stderr}"
+        );
+        assert!(!h_omit.path().join("node_modules/ok-eng").exists());
+    }
 
     // 3. Root `devEngines` parity (on npm 10.9+ / 11+ / 12+ where npm enforces `devEngines`).
     if common::active_npm_supports_dev_engines() {
