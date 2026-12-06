@@ -313,7 +313,8 @@ fn js_truthy(val: &Value) -> bool {
 /// `package.json` as Arborist reads the root and the workspaces: `PackageJson.normalize` with its
 /// `normalizeSteps` (`@npmcli/package-json/lib/normalize.js`, the same steps in npm 10, 11 and 12
 /// for the fields a lockfile entry copies). `None` when a `directories.bin` without `bin` would
-/// expand into bins from the files on disk (the `binDir` step, npm 11 and 12 only).
+/// expand into bins from the files on disk (the `binDir` step, npm 11 and 12 only), or when
+/// `bundleDependencies` expands into several names in `package.json` key order.
 fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Value>> {
     // `_attributes`
     data.retain(|key, _| !key.starts_with('_'));
@@ -328,16 +329,24 @@ fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Va
         Some(Value::Bool(false)) => {
             data.insert("bundleDependencies".to_owned(), Value::Array(Vec::new()));
         }
+        // npm lists the names in `package.json` key order, which `serde_json` doesn't keep:
+        // only zero or one name has a known order.
         Some(Value::Bool(true)) => {
-            let names = data
+            let names: Vec<Value> = data
                 .get("dependencies")
                 .and_then(Value::as_object)
                 .map(|deps| deps.keys().cloned().map(Value::String).collect())
                 .unwrap_or_default();
+            if names.len() > 1 {
+                return None;
+            }
             data.insert("bundleDependencies".to_owned(), Value::Array(names));
         }
         Some(Value::Array(_)) => {}
         Some(Value::Object(obj)) => {
+            if obj.len() > 1 {
+                return None;
+            }
             let names = obj.keys().cloned().map(Value::String).collect();
             data.insert("bundleDependencies".to_owned(), Value::Array(names));
         }

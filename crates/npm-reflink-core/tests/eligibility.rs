@@ -6024,6 +6024,46 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
     let decision = evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"]);
     assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
 
+    // `bundleDependencies: true` expands into the dependency names in `package.json` key order,
+    // which the check can't see.
+    let bundle_all = TempDir::new().unwrap();
+    write_extraneous_project(bundle_all.path(), "");
+    fs::write(
+        bundle_all.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/a"],"bundleDependencies":true,"dependencies":{"is-number":"7.0.0","kind-of":"6.0.3"}}"#,
+    )
+    .unwrap();
+    let lock_path = bundle_all.path().join("package-lock.json");
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "dependencies",
+        serde_json::json!({ "is-number": "7.0.0", "kind-of": "6.0.3" }),
+    );
+    set_lock_entry_field(
+        &lock_path,
+        "",
+        "bundleDependencies",
+        serde_json::json!(["is-number", "kind-of"]),
+    );
+    let (_install, runtime) = npm_runtime_with_version("12.2.3");
+    let (reasons, _) = evaluate_dir_all_reasons(
+        bundle_all.path(),
+        None,
+        &["install".to_owned()],
+        Platform::new("linux", "x64", Some("glibc")),
+        &empty_env(),
+        None,
+        Some(&runtime),
+    );
+    assert!(
+        reasons.iter().any(|r| matches!(
+            r,
+            IneligibleReason::ExtraneousPackage { detail, .. } if detail.contains("at the root")
+        )),
+        "{reasons:?}"
+    );
+
     // Normalizations npm applies before comparing: a `funding` string becomes `{ url }`, and a
     // dependency also listed in `optionalDependencies` leaves `dependencies`.
     let normalized = TempDir::new().unwrap();
