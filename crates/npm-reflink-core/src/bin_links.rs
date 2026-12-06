@@ -599,6 +599,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         }
     }
 

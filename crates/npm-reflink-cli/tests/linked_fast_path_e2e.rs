@@ -152,6 +152,45 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
             }),
             files: vec![("index.js", b"module.exports = 'scripted';\n", 0o644)],
         },
+        // A retained package with a platform-compatible transitive optional dependency and a
+        // platform-incompatible (inert) one: under `--omit=optional`, npm skips `opt-leaf` but
+        // still hashes it into `opt-host`'s `node_modules/.store` key; `opt-inert` never counts.
+        LinkedPkg {
+            name: "opt-leaf",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'opt-leaf';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "opt-inert",
+            version: "1.0.0",
+            manifest: json!({ "os": ["aix"] }),
+            files: vec![("index.js", b"module.exports = 'opt-inert';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "opt-host",
+            version: "1.0.0",
+            manifest: json!({
+                "optionalDependencies": { "opt-leaf": "^1.0.0", "opt-inert": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'opt-host';\n", 0o644)],
+        },
+        // A retained package whose peer is reachable only through it: under `--omit=peer`, npm
+        // skips `peer-leaf` but still hashes it into `peer-host`'s key.
+        LinkedPkg {
+            name: "peer-leaf",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'peer-leaf';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "peer-host",
+            version: "1.0.0",
+            manifest: json!({
+                "peerDependencies": { "peer-leaf": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'peer-host';\n", 0o644)],
+        },
         // Package with `bundleDependencies` to verify clean pre-touch fallback under `linked`.
         LinkedPkg {
             name: "bundled-host",
@@ -503,6 +542,73 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
         "packages/ws-undeclared",
         "linked ci --omit=dev",
     );
+}
+
+/// Arborist omits only root and workspace edges; a retained package keeps its edges to omitted
+/// (but not inert) packages in its `node_modules/.store` key (`isolated-reifier.js#L225-L292`).
+#[test]
+fn linked_omit_keeps_omitted_transitive_deps_in_store_keys() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("omit-template");
+    fs::create_dir_all(&template).unwrap();
+    h.write_npmrc(&template, "install-strategy=linked\n");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-omit",
+            "version": "1.0.0",
+            "dependencies": {
+                "opt-host": "^1.0.0",
+                "peer-host": "^1.0.0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    for flag in ["--omit=optional", "--omit=peer"] {
+        let label = format!("linked ci {flag}");
+        let tag = flag.trim_start_matches("--omit=");
+        let vanilla = h.path(&format!("omit-{tag}-vanilla"));
+        let hooked = h.path(&format!("omit-{tag}-hooked"));
+        copy_dir_recursive(&template, &vanilla);
+        copy_dir_recursive(&template, &hooked);
+        h.vanilla(&vanilla, &["ci", flag, "--no-audit", "--no-fund"]);
+        let out = h.hooked(&hooked, &["ci", flag, "--no-audit", "--no-fund"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if modern {
+            assert!(
+                err.contains("fast-path status=done"),
+                "expected {label} Fast-Path done:\n{err}"
+            );
+        }
+        assert_dir_parity(&vanilla, &hooked, &label);
+
+        // A hooked repeat install with the same flag recognizes the tree plain npm built.
+        let over_npm = vanilla.clone();
+        let repeat = h.hooked(&over_npm, &["install", flag, "--no-audit", "--no-fund"]);
+        let repeat_err = String::from_utf8_lossy(&repeat.stderr);
+        if modern {
+            assert!(
+                repeat_err.contains("fast-path status=noop"),
+                "expected repeat {label} over npm's tree to be a no-op:\n{repeat_err}"
+            );
+        }
+        assert_dir_parity(
+            &hooked,
+            &over_npm,
+            &format!("repeat {label} over npm's tree"),
+        );
+    }
 }
 
 #[test]

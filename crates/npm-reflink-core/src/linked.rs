@@ -466,6 +466,65 @@ pub(crate) fn build_linked_plan(
         node_id_by_loc.insert(pnode.path.clone(), id);
     }
 
+    // Packages `omit` left out of the plan stay in Arborist's ideal tree, so a retained package's
+    // edges to them still feed its store key (`isolated-reifier.js#L225-L292` omits edges only for
+    // the root and workspaces). They are never materialized or linked: `makeIdealGraph` skips
+    // them (`shouldOmit`), and `#processDeps` then finds no store child to link.
+    let mut omitted_link_targets: BTreeMap<&str, String> = BTreeMap::new();
+    for loc in &hoisted.omitted {
+        let Some(entry) = packages.get(loc.as_str()) else {
+            continue;
+        };
+        if entry.in_bundle || entry.has_bundle_dependencies() {
+            return Err(IneligibleReason::BundledDependency {
+                path: loc.clone(),
+                detail:
+                    "omitted `bundleDependencies` with `install-strategy=linked` falls back to npm"
+                        .to_owned(),
+            });
+        }
+        if entry.link {
+            // A non-workspace link target is a local proxy in `makeIdealGraph`, omitted or not.
+            let target = entry
+                .resolved
+                .as_deref()
+                .map(crate::eligibility::normalize_relpath)
+                .unwrap_or_default();
+            if !manifests.workspaces.contains_key(&target) {
+                return Err(IneligibleReason::NonWorkspaceLink {
+                    path: loc.clone(),
+                    target,
+                });
+            }
+            omitted_link_targets.insert(loc.as_str(), target);
+            continue;
+        }
+        let folder_name = crate::lockfile::name_from_folder(loc).unwrap_or_default();
+        let package_name = name_from_folder(
+            entry
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&folder_name),
+        );
+        let id = nodes.len();
+        nodes.push(GraphNode {
+            logical_loc: loc.clone(),
+            name: folder_name,
+            package_name,
+            version: entry.version.as_deref().map(str::to_owned),
+            resolved: entry.resolved.as_deref().map(str::to_owned),
+            is_project_root: false,
+            is_workspace: false,
+            local_dependencies: Vec::new(),
+            external_dependencies: Vec::new(),
+            external_optional_dependencies: Vec::new(),
+            dependencies: Vec::new(),
+            hoisted_plan_idx: None,
+        });
+        node_id_by_loc.insert(loc.clone(), id);
+    }
+
     // Helper: resolve `dep_name` from `from_loc` in the logical hoisted tree, following workspace
     // links to their target workspace node (`node.resolve(name)?.target`).
     let resolve_logical = |from_loc: &str, dep_name: &str| -> Option<usize> {
@@ -478,6 +537,9 @@ pub(crate) fn build_linked_plan(
             };
             if let Some(&target_ws) = link_target_by_path.get(candidate.as_str()) {
                 return node_id_by_loc.get(target_ws).copied();
+            }
+            if let Some(target_ws) = omitted_link_targets.get(candidate.as_str()) {
+                return node_id_by_loc.get(target_ws.as_str()).copied();
             }
             if let Some(&id) = node_id_by_loc.get(&candidate) {
                 return Some(id);
@@ -653,6 +715,13 @@ pub(crate) fn build_linked_plan(
         queue.extend(workspace_ids.iter().copied());
         while let Some(next) = queue.pop() {
             if !processed.insert(next) {
+                continue;
+            }
+            // An omitted package (`edge.to.shouldOmit(omit)`) is never queued, nor its edges.
+            if !nodes[next].is_project_root
+                && !nodes[next].is_workspace
+                && nodes[next].hoisted_plan_idx.is_none()
+            {
                 continue;
             }
             // Push all resolved `edgesOut` targets in edge order (matching `next.edgesOut.forEach`).

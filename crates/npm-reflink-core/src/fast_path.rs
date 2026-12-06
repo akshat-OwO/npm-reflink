@@ -4992,6 +4992,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            omitted: Default::default(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -5136,6 +5137,7 @@ mod tests {
             ],
             linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -5450,6 +5452,7 @@ mod tests {
             ],
             linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         };
 
         let isolator = CopyIsolator {
@@ -5715,6 +5718,7 @@ mod tests {
                 },
             ],
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         };
 
         let mut entry_by_path = BTreeMap::new();

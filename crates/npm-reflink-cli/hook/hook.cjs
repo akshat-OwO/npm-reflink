@@ -2438,6 +2438,8 @@ function utf8Compare(a, b) {
 //   bundler>]` for a bundled dependency, or `null` when it has neither (no digest).
 // - `runs(node)`: whether npm runs the node's own install scripts.
 // - `depNames(node)`: its `dependencies`, `optionalDependencies`, and `peerDependencies` names.
+// - `metaPeerNames(node)`: optional peers it declares only in `peerDependenciesMeta`, which
+//   count only when installed (a linked store package; see `subtree_digest`).
 // - `resolve(node, name)`: the installed node `name` resolves to from `node` as Node's `require`
 //   finds it, `null` when none is installed, or `undefined` when it is a link (no digest).
 // Returns `{ digest, nodes }`, with every node the graph reaches, or `null`.
@@ -2451,7 +2453,9 @@ function subtreeDigest(crypto, root, graph) {
     if (content === null || content === undefined) {
       return null;
     }
-    const names = [...new Set(graph.depNames(node))].sort(utf8Compare);
+    const declared = new Set(graph.depNames(node));
+    const metaPeers = new Set(graph.metaPeerNames(node).filter((name) => !declared.has(name)));
+    const names = [...new Set([...declared, ...metaPeers])].sort(utf8Compare);
     const edges = [];
     for (const name of names) {
       const target = graph.resolve(node, name);
@@ -2459,7 +2463,9 @@ function subtreeDigest(crypto, root, graph) {
         return null;
       }
       if (target === null) {
-        edges.push([name, null]);
+        if (!metaPeers.has(name)) {
+          edges.push([name, null]);
+        }
         continue;
       }
       let number = index.get(target);
@@ -2777,6 +2783,15 @@ function planExtractHookBuild(arb, nodes, ctx) {
       return ['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) =>
         pkg[field] && typeof pkg[field] === 'object' ? Object.keys(pkg[field]) : [],
       );
+    },
+    // `isolated-reifier.js#L277-L289` links an optional peer declared only in
+    // `peerDependenciesMeta` into a store package's `node_modules` when the tree provides it.
+    metaPeerNames(node) {
+      const meta = node.isInStore && node.package && node.package.peerDependenciesMeta;
+      if (!meta || typeof meta !== 'object') {
+        return [];
+      }
+      return Object.keys(meta).filter((name) => meta[name] && meta[name].optional === true);
     },
     resolve(node, name) {
       if (node.isInStore) {

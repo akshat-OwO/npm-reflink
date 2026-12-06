@@ -1189,6 +1189,11 @@ pub struct Plan {
     /// by lockfile location (see [`PrefetchSpec`]). Never serialized.
     #[serde(skip)]
     pub prefetch: BTreeMap<String, PrefetchSpec>,
+    /// Lockfile locations left out of `nodes` by `omit` alone (neither inert nor extraneous).
+    /// Arborist keeps these in the ideal tree, so a retained package's `install-strategy=linked`
+    /// store key still hashes them. Never serialized.
+    #[serde(skip)]
+    pub omitted: BTreeSet<String>,
 }
 
 impl Plan {
@@ -2784,6 +2789,7 @@ fn evaluate_inner<S: ReasonSink>(
 
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
+    let mut omitted: BTreeSet<String> = BTreeSet::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -2803,6 +2809,7 @@ fn evaluate_inner<S: ReasonSink>(
 
         // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
         if should_omit(entry, &effective.omit) {
+            omitted.insert(loc_str.to_owned());
             continue;
         }
 
@@ -3235,6 +3242,7 @@ fn evaluate_inner<S: ReasonSink>(
         nodes,
         linked: None,
         prefetch,
+        omitted,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {

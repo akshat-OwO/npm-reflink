@@ -444,9 +444,24 @@ fn subtree_digest(
             .chain(pkg.peer_dependencies.keys())
             .map(AsRef::as_ref)
             .collect();
-        let mut edges = Vec::with_capacity(names.len());
-        for name in names {
+        // Under `install-strategy=linked`, Arborist also links an optional peer declared only in
+        // `peerDependenciesMeta` when the tree provides it (`isolated-reifier.js#L277-L289`), so
+        // a script can see it. It joins the digest only when present, so a build without the peer
+        // keeps the key it had before and a build with it never matches that key.
+        let meta_peers: BTreeSet<&str> = if plan.is_linked() {
+            pkg.peer_dependencies_meta
+                .iter()
+                .filter(|(name, meta)| meta.optional && !names.contains(name.as_ref()))
+                .map(|(name, _)| name.as_ref())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let all_names: BTreeSet<&str> = names.union(&meta_peers).copied().collect();
+        let mut edges = Vec::with_capacity(all_names.len());
+        for name in all_names {
             let target = match resolve_dependency(plan, path, name, nodes) {
+                ResolveOutcome::Missing if meta_peers.contains(name) => continue,
                 ResolveOutcome::Missing => Value::Null,
                 ResolveOutcome::Unknown => return None,
                 ResolveOutcome::Found(target) => {
@@ -1393,6 +1408,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            omitted: Default::default(),
         }
     }
 
