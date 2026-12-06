@@ -1,0 +1,804 @@
+//! End-to-end parity tests for `install-strategy=linked` on the Fast-Path Install across
+//! modern npm 11 and npm 12+ (and clean Extract Hook fallback on npm 10).
+
+#[cfg(test)]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+use common::*;
+use serde_json::{Value, json};
+
+#[cfg(test)]
+struct LinkedPkg {
+    name: &'static str,
+    version: &'static str,
+    manifest: Value,
+    files: Vec<(&'static str, &'static [u8], u32)>,
+}
+
+#[cfg(test)]
+fn linked_fixture_packages() -> Vec<LinkedPkg> {
+    vec![
+        LinkedPkg {
+            name: "@scope/cli",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "scope-cli": "bin/cli.js" }
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'scope-cli';\n", 0o644),
+                (
+                    "bin/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log('scope-cli');\n",
+                    0o644,
+                ),
+            ],
+        },
+        LinkedPkg {
+            name: "@scope/lib",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "@scope/cli": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'scope-lib';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "shared-leaf",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'shared';\n", 0o644)],
+        },
+        // Non-alphabetical dependency key order (`z-branch` before `a-branch`) to test exact
+        // `treeverse.depth` diamond traversal order in `.store/<key>` hashing.
+        LinkedPkg {
+            name: "z-branch",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "shared-leaf": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'z';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "a-branch",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "shared-leaf": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'a';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "diamond-top",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": {
+                    "z-branch": "^1.0.0",
+                    "a-branch": "^1.0.0"
+                }
+            }),
+            files: vec![("index.js", b"module.exports = 'diamond';\n", 0o644)],
+        },
+        // Mutual dependency cycle: `cyc-a <-> cyc-b`.
+        LinkedPkg {
+            name: "cyc-a",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "cyc-b": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'cyc-a';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "cyc-b",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "cyc-a": "^1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'cyc-b';\n", 0o644)],
+        },
+        // Optional peer declared only in `peerDependenciesMeta`.
+        LinkedPkg {
+            name: "opt-peer",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'opt-peer';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "opt-consumer",
+            version: "1.0.0",
+            manifest: json!({
+                "peerDependenciesMeta": {
+                    "opt-peer": { "optional": true }
+                }
+            }),
+            files: vec![("index.js", b"module.exports = 'opt-consumer';\n", 0o644)],
+        },
+        // Real target of an `npm:` alias dependency.
+        LinkedPkg {
+            name: "real-pkg",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "real-bin": "bin.js" }
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'real';\n", 0o644),
+                (
+                    "bin.js",
+                    b"#!/usr/bin/env node\nconsole.log('real');\n",
+                    0o644,
+                ),
+            ],
+        },
+        // Dev-only package to verify `--omit=dev`.
+        LinkedPkg {
+            name: "dev-tool",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![("index.js", b"module.exports = 'dev';\n", 0o644)],
+        },
+        // Package whose postinstall script requires its sibling dependency and checks NODE_PATH.
+        LinkedPkg {
+            name: "scripted-consumer",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "shared-leaf": "^1.0.0" },
+                "scripts": {
+                    "postinstall": "node -e \"const fs = require('fs'); const leaf = require('shared-leaf'); const hasNodePath = Boolean(process.env.NODE_PATH && process.env.NODE_PATH.includes('.store')); fs.writeFileSync('built.json', JSON.stringify({ leaf, hasNodePath, integrity: process.env.npm_package_integrity }));\""
+                }
+            }),
+            files: vec![("index.js", b"module.exports = 'scripted';\n", 0o644)],
+        },
+        // Package with `bundleDependencies` to verify clean pre-touch fallback under `linked`.
+        LinkedPkg {
+            name: "bundled-host",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "inner-bundled": "1.0.0" },
+                "bundleDependencies": ["inner-bundled"]
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'bundled-host';\n", 0o644),
+                (
+                    "node_modules/inner-bundled/package.json",
+                    b"{\"name\":\"inner-bundled\",\"version\":\"1.0.0\"}\n",
+                    0o644,
+                ),
+                (
+                    "node_modules/inner-bundled/index.js",
+                    b"module.exports = 'inner';\n",
+                    0o644,
+                ),
+            ],
+        },
+    ]
+}
+
+#[cfg(test)]
+fn start_linked_registry() -> LocalTarballRegistry {
+    LocalTarballRegistry::start_with(|base| {
+        let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut packuments: BTreeMap<&'static str, Value> = BTreeMap::new();
+
+        for pkg in linked_fixture_packages() {
+            let mut manifest = pkg.manifest.clone();
+            let obj = manifest.as_object_mut().unwrap();
+            obj.insert("name".to_owned(), json!(pkg.name));
+            obj.insert("version".to_owned(), json!(pkg.version));
+            let pkg_json = serde_json::to_vec(&manifest).unwrap();
+
+            let mut entries: Vec<(&str, &[u8], u32)> =
+                vec![("package.json", pkg_json.as_slice(), 0o644)];
+            entries.extend(pkg.files.iter().copied());
+            let (tgz, integrity) = build_tgz(&entries);
+
+            let basename = pkg.name.rsplit('/').next().unwrap();
+            let tarball_path = format!("/{}/-/{basename}-{}.tgz", pkg.name, pkg.version);
+            manifest["dist"] = json!({
+                "tarball": format!("{base}{tarball_path}"),
+                "integrity": integrity.to_sri(),
+            });
+            if manifest.get("scripts").is_some() {
+                manifest["hasInstallScript"] = json!(true);
+            }
+            routes.insert(tarball_path, tgz);
+
+            let packument = packuments
+                .entry(pkg.name)
+                .or_insert_with(|| json!({"name": pkg.name, "dist-tags": {}, "versions": {}}));
+            packument["versions"][pkg.version] = manifest;
+            packument["dist-tags"]["latest"] = json!(pkg.version);
+        }
+
+        for (name, packument) in packuments {
+            routes.insert(
+                format!("/{}", name.replace('/', "%2f")),
+                serde_json::to_vec(&packument).unwrap(),
+            );
+        }
+        routes
+    })
+}
+
+#[cfg(test)]
+struct LinkedHarness {
+    tmp: tempfile::TempDir,
+    registry: LocalTarballRegistry,
+    hook: PathBuf,
+    store: PathBuf,
+}
+
+#[cfg(test)]
+impl LinkedHarness {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = start_linked_registry();
+        let hook = write_isolated_hook(&tmp.path().join("home"));
+        let store = tmp.path().join("store");
+        Self {
+            tmp,
+            registry,
+            hook,
+            store,
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.tmp.path().join(rel)
+    }
+
+    fn write_npmrc(&self, dir: &Path, extra: &str) {
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n{extra}", self.registry.url("")),
+        )
+        .unwrap();
+    }
+
+    fn vanilla(&self, dir: &Path, args: &[&str]) -> Output {
+        let cache = dir.with_extension("vanilla-cache");
+        let out = isolated_npm_cmd(dir, self.tmp.path(), &cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "vanilla npm {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
+        let cache = self.path("shared-hook-cache");
+        let out = hooked_npm_cmd(dir, self.tmp.path(), &cache, &self.store, &self.hook, true)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "hooked npm {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+fn assert_dir_parity(vanilla: &Path, hooked: &Path, label: &str) {
+    let v_nm = vanilla.join("node_modules");
+    let h_nm = hooked.join("node_modules");
+    assert_eq!(
+        v_nm.exists(),
+        h_nm.exists(),
+        "{label}: node_modules existence"
+    );
+    if v_nm.exists() {
+        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm), false);
+    }
+    let v_lock = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
+    let h_lock = fs::read_to_string(hooked.join("package-lock.json")).unwrap();
+    assert_eq!(v_lock, h_lock, "{label}: package-lock.json");
+}
+
+#[cfg(test)]
+fn assert_ws_nm_parity(vanilla: &Path, hooked: &Path, ws_rel: &str, label: &str) {
+    let v_nm = vanilla.join(ws_rel).join("node_modules");
+    let h_nm = hooked.join(ws_rel).join("node_modules");
+    assert_eq!(
+        v_nm.exists(),
+        h_nm.exists(),
+        "{label}: {ws_rel}/node_modules existence"
+    );
+    if v_nm.exists() {
+        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm), false);
+    }
+}
+
+#[test]
+fn linked_fast_path_matches_vanilla_across_complex_graph() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("template");
+    fs::create_dir_all(template.join("packages/ws-declared/bin")).unwrap();
+    fs::create_dir_all(template.join("packages/ws-undeclared")).unwrap();
+    h.write_npmrc(&template, "install-strategy=linked\n");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-monorepo",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "@scope/lib": "^1.0.0",
+                "diamond-top": "^1.0.0",
+                "cyc-a": "^1.0.0",
+                "opt-consumer": "^1.0.0",
+                "opt-peer": "^1.0.0",
+                "my-alias": "npm:real-pkg@^1.0.0",
+                "scripted-consumer": "^1.0.0",
+                "ws-declared": "*"
+            },
+            "devDependencies": {
+                "dev-tool": "^1.0.0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        template.join("packages/ws-declared/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "ws-declared",
+            "version": "1.0.0",
+            "bin": { "ws-bin": "bin/run.js" },
+            "dependencies": { "@scope/cli": "^1.0.0" },
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('ws-declared.ok', '1')\""
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        template.join("packages/ws-declared/bin/run.js"),
+        "#!/usr/bin/env node\nconsole.log('ws');\n",
+    )
+    .unwrap();
+    fs::write(
+        template.join("packages/ws-undeclared/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "ws-undeclared",
+            "version": "1.0.0",
+            "dependencies": {
+                "@scope/cli": "^1.0.0",
+                "ws-declared": "*"
+            },
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('ws-undeclared.ok', '1')\""
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Generate lockfile with vanilla npm.
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    // Vanilla `npm ci`.
+    let vanilla = h.path("vanilla");
+    copy_dir_recursive(&template, &vanilla);
+    let v_out = h.vanilla(&vanilla, &["ci", "--no-audit", "--no-fund"]);
+    assert!(
+        vanilla.join("node_modules/.store").is_dir(),
+        "vanilla npm must create node_modules/.store"
+    );
+
+    // Hooked `npm ci` (cold Package Store: prefetch + done on modern npm; fallback on npm 10).
+    let cold = h.path("cold");
+    copy_dir_recursive(&template, &cold);
+    let cold_out = h.hooked(&cold, &["ci", "--no-audit", "--no-fund"]);
+    let cold_err = String::from_utf8_lossy(&cold_out.stderr);
+    if modern {
+        assert!(
+            cold_err.contains("fast-path status=prefetch")
+                && cold_err.contains("fast-path status=done"),
+            "expected cold linked Fast-Path prefetch+done:\n{cold_err}"
+        );
+        // Check summary `added N packages` matches vanilla npm.
+        let v_first = String::from_utf8_lossy(&v_out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added "))
+            .map(|l| l.split(" in ").next().unwrap_or(l).to_owned());
+        let c_first = String::from_utf8_lossy(&cold_out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added "))
+            .map(|l| l.split(" in ").next().unwrap_or(l).to_owned());
+        assert_eq!(c_first, v_first, "added summary count mismatch");
+    } else {
+        assert!(
+            cold_err.contains("fast-path status=fallback")
+                && cold_err.contains("unsupported install-strategy"),
+            "expected npm 10 fallback:\n{cold_err}"
+        );
+    }
+    assert_dir_parity(&vanilla, &cold, "cold linked ci");
+    assert_ws_nm_parity(&vanilla, &cold, "packages/ws-declared", "cold linked ci");
+    assert_ws_nm_parity(&vanilla, &cold, "packages/ws-undeclared", "cold linked ci");
+    assert!(cold.join("packages/ws-declared/ws-declared.ok").is_file());
+    assert!(
+        cold.join("packages/ws-undeclared/ws-undeclared.ok")
+            .is_file()
+    );
+
+    // Warm worktree `npm ci`: direct Fast-Path `done` on modern npm.
+    let warm = h.path("warm");
+    copy_dir_recursive(&template, &warm);
+    let warm_out = h.hooked(&warm, &["ci", "--no-audit", "--no-fund"]);
+    let warm_err = String::from_utf8_lossy(&warm_out.stderr);
+    if modern {
+        assert!(
+            warm_err.contains("fast-path status=done")
+                && !warm_err.contains("fast-path status=prefetch"),
+            "expected warm linked Fast-Path done without prefetch:\n{warm_err}"
+        );
+    }
+    assert_dir_parity(&vanilla, &warm, "warm linked ci");
+    assert_ws_nm_parity(&vanilla, &warm, "packages/ws-declared", "warm linked ci");
+    assert_ws_nm_parity(&vanilla, &warm, "packages/ws-undeclared", "warm linked ci");
+
+    // Repeat `npm install` on the warm tree: `fast-path status=noop` on modern npm.
+    let noop_out = h.hooked(&warm, &["install", "--no-audit", "--no-fund"]);
+    let noop_err = String::from_utf8_lossy(&noop_out.stderr);
+    if modern {
+        assert!(
+            noop_err.contains("fast-path status=noop"),
+            "expected repeat linked npm install noop:\n{noop_err}"
+        );
+    }
+    assert_dir_parity(&vanilla, &warm, "repeat linked install noop");
+
+    // `--omit=dev` parity.
+    let omit_vanilla = h.path("omit-vanilla");
+    let omit_hooked = h.path("omit-hooked");
+    copy_dir_recursive(&template, &omit_vanilla);
+    copy_dir_recursive(&template, &omit_hooked);
+    h.vanilla(
+        &omit_vanilla,
+        &["ci", "--omit=dev", "--no-audit", "--no-fund"],
+    );
+    let omit_out = h.hooked(
+        &omit_hooked,
+        &["ci", "--omit=dev", "--no-audit", "--no-fund"],
+    );
+    let omit_err = String::from_utf8_lossy(&omit_out.stderr);
+    if modern {
+        assert!(
+            omit_err.contains("fast-path status=done"),
+            "expected linked --omit=dev Fast-Path done:\n{omit_err}"
+        );
+    }
+    assert_dir_parity(&omit_vanilla, &omit_hooked, "linked ci --omit=dev");
+    assert_ws_nm_parity(
+        &omit_vanilla,
+        &omit_hooked,
+        "packages/ws-declared",
+        "linked ci --omit=dev",
+    );
+    assert_ws_nm_parity(
+        &omit_vanilla,
+        &omit_hooked,
+        "packages/ws-undeclared",
+        "linked ci --omit=dev",
+    );
+}
+
+#[test]
+fn linked_and_hoisted_strategy_switching_matches_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("switch-template");
+    fs::create_dir_all(&template).unwrap();
+    h.write_npmrc(&template, "");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "switch-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "@scope/lib": "^1.0.0",
+                "shared-leaf": "^1.0.0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    // 1. Start hoisted, then switch to linked via CLI flag `--install-strategy=linked`.
+    let proj = h.path("switch-proj");
+    copy_dir_recursive(&template, &proj);
+    let out = h.hooked(&proj, &["ci", "--no-audit", "--no-fund"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("fast-path status=done"),
+        "initial hoisted ci should take Fast-Path"
+    );
+    assert!(!proj.join("node_modules/.store").exists());
+
+    // `npm install --install-strategy=linked` over a hoisted tree must NOT return `noop`; it must
+    // detect the mismatch (`existing-tree`) and hand off cleanly to npm.
+    let sw_install = h.hooked(
+        &proj,
+        &[
+            "install",
+            "--install-strategy=linked",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+    let sw_err = String::from_utf8_lossy(&sw_install.stderr);
+    assert!(
+        !sw_err.contains("fast-path status=noop"),
+        "switching hoisted -> linked via npm install must not noop:\n{sw_err}"
+    );
+    assert!(
+        proj.join("node_modules/.store").is_dir(),
+        "switched tree must now have node_modules/.store"
+    );
+
+    // `npm ci --install-strategy=linked` replaces hoisted tree via Fast-Path `done` on modern npm.
+    let proj2 = h.path("switch-ci");
+    copy_dir_recursive(&template, &proj2);
+    h.hooked(&proj2, &["ci", "--no-audit", "--no-fund"]);
+    let ci_linked = h.hooked(
+        &proj2,
+        &["ci", "--install-strategy=linked", "--no-audit", "--no-fund"],
+    );
+    let ci_err = String::from_utf8_lossy(&ci_linked.stderr);
+    if modern {
+        assert!(
+            ci_err.contains("fast-path status=done"),
+            "npm ci --install-strategy=linked should take Fast-Path:\n{ci_err}"
+        );
+    }
+
+    let vanilla_linked = h.path("vanilla-linked");
+    copy_dir_recursive(&template, &vanilla_linked);
+    h.vanilla(
+        &vanilla_linked,
+        &["ci", "--install-strategy=linked", "--no-audit", "--no-fund"],
+    );
+    assert_dir_parity(&vanilla_linked, &proj2, "ci --install-strategy=linked");
+
+    // 2. Switch linked -> hoisted via `npm install`: must detect mismatch and not `noop`.
+    let back_install = h.hooked(&proj2, &["install", "--no-audit", "--no-fund"]);
+    let back_err = String::from_utf8_lossy(&back_install.stderr);
+    assert!(
+        !back_err.contains("fast-path status=noop"),
+        "switching linked -> hoisted via npm install must not noop:\n{back_err}"
+    );
+    // npm 11+ removes stale `node_modules/.store` when switching back to hoisted; npm 10 leaves
+    // it behind in vanilla npm too.
+    if modern {
+        assert!(
+            !proj2.join("node_modules/.store").exists(),
+            "switched hoisted tree must not retain .store"
+        );
+    }
+
+    // 3. Stale/orphaned `.store` entry invalidates linked `noop`.
+    if modern {
+        let stale = h.path("stale-store");
+        copy_dir_recursive(&template, &stale);
+        h.write_npmrc(&stale, "install-strategy=linked\n");
+        h.hooked(&stale, &["ci", "--no-audit", "--no-fund"]);
+        fs::create_dir_all(stale.join("node_modules/.store/orphan@1.0.0-abc/node_modules/orphan"))
+            .unwrap();
+        let after = h.hooked(&stale, &["install", "--no-audit", "--no-fund"]);
+        let after_err = String::from_utf8_lossy(&after.stderr);
+        assert!(
+            after_err.contains("fast-path status=fallback"),
+            "orphaned .store dir must invalidate linked noop:\n{after_err}"
+        );
+        assert!(
+            !stale.join("node_modules/.store/orphan@1.0.0-abc").exists(),
+            "npm reconciliation should remove orphaned .store dir"
+        );
+    }
+}
+
+#[test]
+fn linked_unsupported_cases_fall_back_cleanly_with_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+
+    // Case 1: `bundleDependencies` under `install-strategy=linked` falls back cleanly.
+    let bundled_tpl = h.path("bundled-tpl");
+    fs::create_dir_all(&bundled_tpl).unwrap();
+    h.write_npmrc(&bundled_tpl, "install-strategy=linked\nallow-remote=all\n");
+    fs::write(
+        bundled_tpl.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-bundled",
+            "version": "1.0.0",
+            "dependencies": { "bundled-host": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &bundled_tpl,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    let bv = h.path("bundled-vanilla");
+    let bh = h.path("bundled-hooked");
+    copy_dir_recursive(&bundled_tpl, &bv);
+    copy_dir_recursive(&bundled_tpl, &bh);
+    h.vanilla(&bv, &["ci", "--no-audit", "--no-fund"]);
+    let bh_out = h.hooked(&bh, &["ci", "--no-audit", "--no-fund"]);
+    let bh_err = String::from_utf8_lossy(&bh_out.stderr);
+    assert!(
+        bh_err.contains("fast-path status=fallback"),
+        "bundleDependencies under linked must fall back:\n{bh_err}"
+    );
+    assert_dir_parity(&bv, &bh, "linked bundleDependencies fallback");
+
+    // Case 2: `--legacy-peer-deps` under `install-strategy=linked` falls back cleanly.
+    let lpd_tpl = h.path("lpd-tpl");
+    fs::create_dir_all(&lpd_tpl).unwrap();
+    h.write_npmrc(&lpd_tpl, "install-strategy=linked\n");
+    fs::write(
+        lpd_tpl.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-lpd",
+            "version": "1.0.0",
+            "dependencies": { "shared-leaf": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &lpd_tpl,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    let lv = h.path("lpd-vanilla");
+    let lh = h.path("lpd-hooked");
+    copy_dir_recursive(&lpd_tpl, &lv);
+    copy_dir_recursive(&lpd_tpl, &lh);
+    h.vanilla(
+        &lv,
+        &["ci", "--legacy-peer-deps", "--no-audit", "--no-fund"],
+    );
+    let lh_out = h.hooked(
+        &lh,
+        &["ci", "--legacy-peer-deps", "--no-audit", "--no-fund"],
+    );
+    let lh_err = String::from_utf8_lossy(&lh_out.stderr);
+    assert!(
+        lh_err.contains("fast-path status=fallback"),
+        "legacy-peer-deps under linked must fall back:\n{lh_err}"
+    );
+    assert_dir_parity(&lv, &lh, "linked legacy-peer-deps fallback");
+}
+
+#[test]
+fn linked_git_dependency_uses_fast_path_and_matches_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    // Create a local Git repository dependency.
+    let git_repo = h.path("git-dep-repo");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::write(
+        git_repo.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-git-dep",
+            "version": "1.0.0",
+            "main": "index.js"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(git_repo.join("index.js"), "module.exports = 'from-git';\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&git_repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    let git_url = format!(
+        "git+file://{}#{sha}",
+        git_repo.canonicalize().unwrap().display()
+    );
+
+    let tpl = h.path("git-tpl");
+    fs::create_dir_all(&tpl).unwrap();
+    h.write_npmrc(&tpl, "install-strategy=linked\nallow-git=all\n");
+    fs::write(
+        tpl.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-git-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "linked-git-dep": git_url,
+                "shared-leaf": "^1.0.0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &tpl,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+
+    let vanilla = h.path("git-vanilla");
+    let first = h.path("git-first");
+    let second = h.path("git-second");
+    for d in [&vanilla, &first, &second] {
+        copy_dir_recursive(&tpl, d);
+    }
+
+    h.vanilla(&vanilla, &["ci", "--no-audit", "--no-fund"]);
+    let first_out = h.hooked(&first, &["ci", "--no-audit", "--no-fund"]);
+    let first_err = String::from_utf8_lossy(&first_out.stderr);
+    if modern {
+        assert!(
+            first_err.contains("fast-path status=done"),
+            "expected linked Git dep first install to finish on Fast-Path:\n{first_err}"
+        );
+    }
+    assert_dir_parity(&vanilla, &first, "linked git dep first ci");
+
+    let second_out = h.hooked(&second, &["ci", "--no-audit", "--no-fund"]);
+    let second_err = String::from_utf8_lossy(&second_out.stderr);
+    if modern {
+        assert!(
+            second_err.contains("fast-path status=done")
+                && !second_err.contains("fast-path status=prefetch"),
+            "expected linked Git dep warm install to hit Git Memo without prefetch:\n{second_err}"
+        );
+    }
+    assert_dir_parity(&vanilla, &second, "linked git dep warm ci");
+}

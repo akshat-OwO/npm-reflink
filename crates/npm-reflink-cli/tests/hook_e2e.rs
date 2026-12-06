@@ -6002,8 +6002,8 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
         "Fast-Path root postinstall patch must never modify the Package Store"
     );
 
-    // 2. Extract Hook (`install-strategy=linked`) with root `postinstall` patching in place.
-    let eh_proj = make_project(true, "install-strategy=linked\n");
+    // 2. Extract Hook (`install-strategy=nested`) with root `postinstall` patching in place.
+    let eh_proj = make_project(true, "install-strategy=nested\n");
     let eh_out = hooked_npm_cmd(
         eh_proj.path(),
         scratch.path(),
@@ -6022,7 +6022,7 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
     );
     assert!(
         eh_stderr.contains("fast-path status=fallback"),
-        "expected Extract Hook fallback for install-strategy=linked: {eh_stderr}"
+        "expected Extract Hook fallback for install-strategy=nested: {eh_stderr}"
     );
     assert!(
         eh_stderr.contains("extract hit"),
@@ -6261,8 +6261,8 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
     assert_eq!(van_idx_after.permissions().mode() & 0o777, 0o444);
 
     // 4. Root `predependencies`-only script (without `dependencies`) under Extract Hook
-    //    (`--install-strategy=linked`) must also receive private writable dependency files.
-    let predeps_proj = make_project(false, "install-strategy=linked\n");
+    //    (`--install-strategy=nested`) must also receive private writable dependency files.
+    let predeps_proj = make_project(false, "install-strategy=nested\n");
     fs::write(predeps_proj.path().join("patch.js"), &patch_js).unwrap();
     fs::write(
         predeps_proj.path().join("package.json"),
@@ -6313,7 +6313,7 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
     //    Hook even when no root script is present.
     for (label, extra_npmrc, expect_line) in [
         ("fast-path", "", "fast-path status=done"),
-        ("extract-hook", "install-strategy=linked\n", "extract hit"),
+        ("extract-hook", "install-strategy=nested\n", "extract hit"),
     ] {
         let opt_proj = make_project(false, extra_npmrc);
         let opt_out = hooked_npm_cmd(

@@ -572,8 +572,8 @@ fn extract_hook_serves_linked_install_strategy_and_matches_vanilla() {
     assert_project_matches(&vanilla, &first);
     assert_project_matches(&vanilla, &second);
 
-    // `npm ci` from the lockfile is ineligible for the Fast-Path under `linked` and is served
-    // by the Extract Hook.
+    // `npm ci` from the lockfile takes the Fast-Path on modern npm 11/12+, and falls back to the
+    // Extract Hook on npm 10 (or when `NPM_REFLINK_FAST_PATH=0`).
     let ci_hooked = h.project("ci-hooked", linked);
     let ci_vanilla = h.project("ci-vanilla", linked);
     for dir in [&ci_hooked, &ci_vanilla] {
@@ -582,12 +582,33 @@ fn extract_hook_serves_linked_install_strategy_and_matches_vanilla() {
         }
     }
     let log = stderr(&h.hooked(&ci_hooked, &["ci"]));
-    assert!(
-        log.contains("hook extract hook: hits=3 misses=0 bypassed=0"),
-        "{log}"
-    );
+    if common::active_npm_supports_modern_linked_layout() {
+        assert!(log.contains("fast-path status=done"), "{log}");
+    } else {
+        assert!(
+            log.contains("hook extract hook: hits=3 misses=0 bypassed=0"),
+            "{log}"
+        );
+    }
     h.vanilla(&ci_vanilla, &["ci"]);
     assert_project_matches(&ci_vanilla, &ci_hooked);
+
+    if common::active_npm_supports_modern_linked_layout() {
+        let ci_extract = h.project("ci-extract-only", linked);
+        for file in ["package.json", "package-lock.json"] {
+            fs::copy(vanilla.join(file), ci_extract.join(file)).unwrap();
+        }
+        let log = stderr(&h.hooked_with(
+            &ci_extract,
+            &["ci"],
+            &[("NPM_REFLINK_FAST_PATH", Path::new("0"))],
+        ));
+        assert!(
+            log.contains("hook extract hook: hits=3 misses=0 bypassed=0"),
+            "{log}"
+        );
+        assert_project_matches(&ci_vanilla, &ci_extract);
+    }
 
     assert_store_pristine(&h.store);
 }

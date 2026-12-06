@@ -461,6 +461,14 @@ pub struct PlannedScript {
     /// For `optional: true` nodes, `.bin` symlink paths relative to `cwd` to delete on failure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_remove_bins: Vec<String>,
+    /// Enclosing `node_modules/.store/<key>/node_modules` directory exposed via `NODE_PATH` when
+    /// running lifecycle scripts on linked store packages (`rebuild.js#L336-L339`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_path: Option<String>,
+    /// Additional store-link paths pointing to this store package whose `.bin` links must be
+    /// refreshed after `preinstall` creates a bin target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bin_link_paths: Vec<String>,
 }
 
 /// Single `(event, command)` pair rendered in npm's unreviewed/blocked scripts summary.
@@ -501,7 +509,7 @@ pub fn plan_deprecations(plan: &Plan, lockfile_raw: &str) -> Vec<Deprecation> {
         })
         .filter_map(|node| {
             let message = packages
-                .get(&node.path)?
+                .get(plan.source_lockfile_path(&node.path))?
                 .get("deprecated")?
                 .as_str()
                 .filter(|m| !m.is_empty())?;
@@ -1654,7 +1662,15 @@ fn run_fast_path_inner(
     let root_nm_abs = opts.cwd.join("node_modules");
 
     // Handle 0-node projects cleanly under the project-level publication lock with rollback.
-    if plan.nodes.is_empty() {
+    // Under `install-strategy=linked`, if undeclared workspaces exist, npm still writes
+    // `node_modules/.package-lock.json` with those workspace entries, so keep staging when
+    // `linked.workspaces` is non-empty.
+    if plan.nodes.is_empty()
+        && plan
+            .linked
+            .as_ref()
+            .is_none_or(|linked| linked.workspaces.is_empty())
+    {
         let t_swap = Instant::now();
         let _project_lock = match acquire_project_lock_or_fallback(
             materializer,
@@ -1960,11 +1976,24 @@ fn run_fast_path_inner(
         materializer.umask(),
         &opts.cwd,
     );
-    let added = plan
-        .nodes
-        .iter()
-        .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-        .count();
+    let added = if plan.is_linked() {
+        // Mirrors `reify-output.js#L75`: under `linked`, only materialized store package nodes
+        // (`isInStore && !isLink`) increment `summary.added`.
+        plan.nodes
+            .iter()
+            .filter(|node| {
+                !matches!(
+                    node.kind,
+                    PlannedNodeKind::Link { .. } | PlannedNodeKind::Bundled { .. }
+                )
+            })
+            .count()
+    } else {
+        plan.nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .count()
+    };
     let mut result = FastPathResult::done(
         &plan,
         added,
@@ -2238,9 +2267,11 @@ enum ScriptPlanOutcome {
 }
 
 struct NodeScriptInfo<'a> {
-    node: &'a PlannedNode,
+    location: String,
+    node: Option<&'a PlannedNode>,
     cwd_rel: String,
     is_workspace: bool,
+    has_bins: bool,
     events: Vec<(LifecycleEvent, String)>,
 }
 
@@ -2978,9 +3009,11 @@ fn resolve_plan_scripts(
                         }
                         if !events.is_empty() {
                             dep_runs.push(NodeScriptInfo {
-                                node,
+                                location: node.path.clone(),
+                                node: Some(node),
                                 cwd_rel: node.path.clone(),
                                 is_workspace: false,
+                                has_bins: !node.bins.is_empty(),
                                 events,
                             });
                         }
@@ -3025,9 +3058,11 @@ fn resolve_plan_scripts(
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         dep_runs.push(NodeScriptInfo {
-                            node,
+                            location: node.path.clone(),
+                            node: Some(node),
                             cwd_rel: node.path.clone(),
                             is_workspace: false,
+                            has_bins: !node.bins.is_empty(),
                             events,
                         });
                     }
@@ -3036,6 +3071,12 @@ fn resolve_plan_scripts(
             }
             PlannedNodeKind::Git { .. } => return Err(unresolved_git_node(&node.path)),
             PlannedNodeKind::Link { link_target } => {
+                // Under `linked`, workspaces are collected once from `linked.workspaces` below
+                // (covering both declared and undeclared workspaces without duplicating via
+                // store links).
+                if plan.is_linked() {
+                    continue;
+                }
                 let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
                     continue;
                 };
@@ -3052,14 +3093,57 @@ fn resolve_plan_scripts(
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         link_runs.push(NodeScriptInfo {
-                            node,
+                            location: node.path.clone(),
+                            node: Some(node),
                             cwd_rel: link_target.clone(),
                             is_workspace: true,
+                            has_bins: !node.bins.is_empty(),
                             events,
                         });
                     }
                     Decision::Skip(_) => {}
                 }
+            }
+        }
+    }
+
+    if let Some(linked) = plan.linked.as_ref() {
+        for (ws_rel, ws_meta) in &linked.workspaces {
+            let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
+                continue;
+            };
+            let events: Vec<(LifecycleEvent, String)> = ws_manifest
+                .resolve_install_scripts(&cwd.join(ws_rel), true)
+                .into_iter()
+                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                .collect();
+            if events.is_empty() {
+                continue;
+            }
+            let script_pkg = ScriptPackage {
+                path: &ws_meta.rebuild_link_location,
+                name: &ws_meta.name,
+                version: ws_meta.version.as_deref(),
+                resolved: None,
+                is_workspace: true,
+                in_bundle: false,
+                has_install_script: true,
+            };
+            match policy.decide(&script_pkg) {
+                Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
+                Decision::Run => {
+                    let has_bins = ws_meta.declared_at_root
+                        && !ws_manifest.normalized_bins(Some(&ws_meta.name)).is_empty();
+                    link_runs.push(NodeScriptInfo {
+                        location: ws_meta.rebuild_link_location.clone(),
+                        node: None,
+                        cwd_rel: ws_rel.clone(),
+                        is_workspace: true,
+                        has_bins,
+                        events,
+                    });
+                }
+                Decision::Skip(_) => {}
             }
         }
     }
@@ -3108,6 +3192,9 @@ fn build_noop_or_fallback(
         for node in &plan.nodes {
             match &node.kind {
                 PlannedNodeKind::Link { link_target } => {
+                    if plan.is_linked() {
+                        continue;
+                    }
                     let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
                         continue;
                     };
@@ -3136,9 +3223,11 @@ fn build_noop_or_fallback(
                         }
                         Decision::Run => {
                             link_runs.push(NodeScriptInfo {
-                                node,
+                                location: node.path.clone(),
+                                node: Some(node),
                                 cwd_rel: link_target.clone(),
                                 is_workspace: true,
+                                has_bins: !node.bins.is_empty(),
                                 events,
                             });
                         }
@@ -3185,6 +3274,52 @@ fn build_noop_or_fallback(
                 PlannedNodeKind::Package { .. }
                 | PlannedNodeKind::Git { .. }
                 | PlannedNodeKind::Bundled { .. } => {}
+            }
+        }
+        if let Some(linked) = plan.linked.as_ref() {
+            for (ws_rel, ws_meta) in &linked.workspaces {
+                let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
+                    continue;
+                };
+                let events: Vec<(LifecycleEvent, String)> = ws_manifest
+                    .resolve_install_scripts(&opts.cwd.join(ws_rel), true)
+                    .into_iter()
+                    .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                    .collect();
+                if events.is_empty() {
+                    continue;
+                }
+                let script_pkg = ScriptPackage {
+                    path: &ws_meta.rebuild_link_location,
+                    name: &ws_meta.name,
+                    version: ws_meta.version.as_deref(),
+                    resolved: None,
+                    is_workspace: true,
+                    in_bundle: false,
+                    has_install_script: true,
+                };
+                match policy.decide(&script_pkg) {
+                    Decision::Fallback(reason) => {
+                        let elapsed = total_start.elapsed();
+                        if opts.debug {
+                            timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
+                        }
+                        return FastPathResult::fallback(reason, elapsed);
+                    }
+                    Decision::Run => {
+                        let has_bins = ws_meta.declared_at_root
+                            && !ws_manifest.normalized_bins(Some(&ws_meta.name)).is_empty();
+                        link_runs.push(NodeScriptInfo {
+                            location: ws_meta.rebuild_link_location.clone(),
+                            node: None,
+                            cwd_rel: ws_rel.clone(),
+                            is_workspace: true,
+                            has_bins,
+                            events,
+                        });
+                    }
+                    Decision::Skip(_) => {}
+                }
             }
         }
     }
@@ -3260,17 +3395,20 @@ fn assemble_rebuild_ordered_scripts(
     planned_bins: &[PlannedBinLink],
 ) -> (Vec<String>, Vec<PlannedScript>) {
     let cmp_info = |a: &NodeScriptInfo<'_>, b: &NodeScriptInfo<'_>| {
-        node_modules_depth(&a.node.path)
-            .cmp(&node_modules_depth(&b.node.path))
-            .then_with(|| en_locale_cmp(&a.node.path, &b.node.path))
+        node_modules_depth(&a.location)
+            .cmp(&node_modules_depth(&b.location))
+            .then_with(|| en_locale_cmp(&a.location, &b.location))
     };
     dep_runs.sort_by(cmp_info);
     link_runs.sort_by(cmp_info);
 
-    let bundled_paths: BTreeSet<&str> = plan
+    let uncounted_paths: BTreeSet<&str> = plan
         .nodes
         .iter()
-        .filter(|n| matches!(n.kind, PlannedNodeKind::Bundled { .. }))
+        .filter(|n| {
+            matches!(n.kind, PlannedNodeKind::Bundled { .. })
+                || (plan.is_linked() && matches!(n.kind, PlannedNodeKind::Link { .. }))
+        })
         .map(|n| n.path.as_str())
         .collect();
 
@@ -3283,43 +3421,69 @@ fn assemble_rebuild_ordered_scripts(
     }
 
     let make_planned = |info: &NodeScriptInfo<'_>, event: LifecycleEvent| -> PlannedScript {
-        let (resolved, integrity) = match &info.node.kind {
-            // npm sets `npm_package_integrity` from the lockfile, so an entry whose SHA-512 was
-            // found locally keeps its own value (none, or `sha1-`).
-            PlannedNodeKind::Package {
-                resolved,
-                integrity,
-                derived,
-            } => (
-                resolved.clone(),
-                match derived {
-                    Some(derived) => derived.lockfile.clone(),
-                    None => Some(integrity.clone()),
-                },
-            ),
-            // npm never records an integrity for a Git dependency.
-            PlannedNodeKind::Git {
-                resolved,
-                integrity,
-                ..
-            } => (Some(resolved.clone()), integrity.clone()),
-            PlannedNodeKind::Bundled {
-                resolved,
-                integrity,
-                ..
-            } => (resolved.clone(), integrity.clone()),
-            PlannedNodeKind::Link { .. } => (None, None),
+        let (resolved, integrity, optional, dev, peer, dev_optional, optional_set) = match info.node
+        {
+            Some(node) => {
+                let (resolved, integrity) = match &node.kind {
+                    // npm sets `npm_package_integrity` from `node.integrity`; under `linked`,
+                    // `IsolatedNode.integrity` is always `null`.
+                    PlannedNodeKind::Package {
+                        resolved,
+                        integrity,
+                        derived,
+                    } => (
+                        resolved.clone(),
+                        if plan.is_linked() {
+                            None
+                        } else {
+                            match derived {
+                                Some(derived) => derived.lockfile.clone(),
+                                None => Some(integrity.clone()),
+                            }
+                        },
+                    ),
+                    // npm never records an integrity for a Git dependency (or linked store node).
+                    PlannedNodeKind::Git {
+                        resolved,
+                        integrity,
+                        ..
+                    } => (
+                        Some(resolved.clone()),
+                        if plan.is_linked() {
+                            None
+                        } else {
+                            integrity.clone()
+                        },
+                    ),
+                    PlannedNodeKind::Bundled {
+                        resolved,
+                        integrity,
+                        ..
+                    } => (resolved.clone(), integrity.clone()),
+                    PlannedNodeKind::Link { .. } => (None, None),
+                };
+                (
+                    resolved,
+                    integrity,
+                    node.optional,
+                    node.dev,
+                    node.peer,
+                    node.dev_optional,
+                    node.optional_set.as_slice(),
+                )
+            }
+            None => (None, None, false, false, false, false, &[][..]),
         };
         let (optional_remove_paths, optional_remove_uncounted_paths, optional_remove_bins) =
-            if info.node.optional {
-                let paths = if info.node.optional_set.is_empty() {
-                    vec![info.node.path.clone()]
+            if optional {
+                let paths = if optional_set.is_empty() {
+                    vec![info.location.clone()]
                 } else {
-                    info.node.optional_set.clone()
+                    optional_set.to_vec()
                 };
                 let uncounted: Vec<String> = paths
                     .iter()
-                    .filter(|p| bundled_paths.contains(p.as_str()))
+                    .filter(|p| uncounted_paths.contains(p.as_str()))
                     .cloned()
                     .collect();
                 let mut bin_set: BTreeSet<String> = BTreeSet::new();
@@ -3335,27 +3499,45 @@ fn assemble_rebuild_ordered_scripts(
                 (Vec::new(), Vec::new(), Vec::new())
             };
 
+        let node_path = if !info.is_workspace {
+            plan.store_node_modules_dir(&info.location)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let bin_link_paths = if !info.is_workspace && info.has_bins {
+            plan.linked
+                .as_ref()
+                .and_then(|l| l.store_package_link_paths.get(&info.location))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         PlannedScript {
-            location: info.node.path.clone(),
+            location: info.location.clone(),
             cwd_rel: info.cwd_rel.clone(),
             event,
             is_workspace: info.is_workspace,
-            has_bins: !info.node.bins.is_empty(),
+            has_bins: info.has_bins,
             resolved,
             integrity,
-            optional: info.node.optional,
-            dev: info.node.dev,
-            peer: info.node.peer,
-            dev_optional: info.node.dev_optional,
+            optional,
+            dev,
+            peer,
+            dev_optional,
             optional_remove_paths,
             optional_remove_uncounted_paths,
             optional_remove_bins,
+            node_path,
+            bin_link_paths,
         }
     };
 
     let mut scripts: Vec<String> = Vec::with_capacity(dep_runs.len() + link_runs.len());
     for info in dep_runs.iter().chain(link_runs.iter()) {
-        scripts.push(info.node.path.clone());
+        scripts.push(info.location.clone());
     }
 
     let mut script_plan: Vec<PlannedScript> = Vec::new();
@@ -4784,6 +4966,7 @@ mod tests {
         let plan_with = |nodes: Vec<PlannedNode>, fetchable: &[(&str, bool)]| Plan {
             command: InstallCommand::Ci,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: true,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -4797,6 +4980,7 @@ mod tests {
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
+            linked: None,
             prefetch: fetchable
                 .iter()
                 .map(|(path, all)| {
@@ -4930,6 +5114,7 @@ mod tests {
         let plan = Plan {
             command: InstallCommand::Ci,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -4949,6 +5134,7 @@ mod tests {
                 pkg("node_modules-tools/pkg-b/node_modules/left-pad/node_modules/deep"),
                 pkg("packages/pkg-c/node_modules/foo"),
             ],
+            linked: None,
             prefetch: BTreeMap::new(),
         };
 
@@ -5240,6 +5426,7 @@ mod tests {
         let plan = Plan {
             command: InstallCommand::Install,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -5261,6 +5448,7 @@ mod tests {
                 make_git("node_modules/unmarked-git-pkg"),
                 make_git("node_modules/user-git-pkg"),
             ],
+            linked: None,
             prefetch: BTreeMap::new(),
         };
 
@@ -5470,6 +5658,7 @@ mod tests {
         let make_plan = |child_version: &str| Plan {
             command: InstallCommand::Ci,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -5482,6 +5671,7 @@ mod tests {
             legacy_peer_deps: false,
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
+            linked: None,
             nodes: vec![
                 PlannedNode {
                     path: "node_modules/host".to_owned(),

@@ -2639,15 +2639,17 @@ fn outer_pkg() -> Pkg {
     )
 }
 
-/// `install-strategy=linked` puts each package in a store inside `node_modules` and links its
-/// dependencies next to it. The Fast-Path leaves it to npm, which serves and saves builds keyed
-/// on the graph those links resolve.
+/// `install-strategy=linked` puts each package in `node_modules/.store` and links its dependencies
+/// next to it. On modern npm 11 and 12+, the Fast-Path Install handles it directly and shares
+/// Built Store Entries with the Extract Hook (`NPM_REFLINK_FAST_PATH=0`). On npm 10, it falls back
+/// to npm + Extract Hook and still saves and serves Built Store Entries.
 #[test]
 fn linked_install_strategy_uses_the_build_cache() {
     let test = "linked_install_strategy_uses_the_build_cache";
     if !assert_npm_available() {
         return;
     }
+    let modern_linked = common::active_npm_supports_modern_linked_layout();
     let inner = simple_pkg("fixture-inner", "postinstall");
     let outer = outer_pkg();
     let early = bin_pkg("fixture-early-bin", "early-bin", true);
@@ -2678,10 +2680,17 @@ fn linked_install_strategy_uses_the_build_cache() {
     let out = env.hooked(dir);
     assert_ok(&out, "cold hooked npm ci");
     let err = stderr(&out);
-    assert!(
-        err.contains("install-strategy"),
-        "{test}: must fall back:\n{err}"
-    );
+    if modern_linked {
+        assert!(
+            err.contains("fast-path status=done"),
+            "{test}: expected Fast-Path Install on modern linked npm:\n{err}"
+        );
+    } else {
+        assert!(
+            err.contains("install-strategy"),
+            "{test}: must fall back on npm without modern linked layout:\n{err}"
+        );
+    }
     assert_eq!(saved(&err), 3, "{test}: every build is saved:\n{err}");
     assert_eq!(
         env.log_lines().len(),
@@ -2695,6 +2704,12 @@ fn linked_install_strategy_uses_the_build_cache() {
     let out = env.hooked(dir);
     assert_ok(&out, "warm hooked npm ci");
     let err = stderr(&out);
+    if modern_linked {
+        assert!(
+            err.contains("fast-path status=done"),
+            "{test}: expected Fast-Path Install on warm linked npm ci:\n{err}"
+        );
+    }
     assert_eq!(hits(&err), 3, "{test}: every build hits:\n{err}");
     assert!(!err.contains("without its scripts"), "{err}");
     assert_eq!(env.log_lines().len(), 6, "a hit runs no install script");
@@ -2709,6 +2724,29 @@ fn linked_install_strategy_uses_the_build_cache() {
     assert_eq!(hits(&stderr(&out)), 3, "{}", stderr(&out));
     assert_eq!(env.log_lines().len(), 6);
     env.parity(&vanilla, other.path());
+
+    // Extract Hook (`NPM_REFLINK_FAST_PATH=0`) shares the exact same Built Store Entries saved by
+    // the Fast-Path Install.
+    if modern_linked {
+        let extract_only = TempDir::new().unwrap();
+        linked(extract_only.path());
+        let out = env
+            .hooked_cmd(extract_only.path())
+            .env("NPM_REFLINK_FAST_PATH", "0")
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_ok(&out, "extract-hook linked npm ci sharing fast-path builds");
+        let err = stderr(&out);
+        assert_eq!(
+            hits(&err),
+            3,
+            "{test}: Extract Hook must hit all 3 Built Store Entries saved by Fast-Path:\n{err}"
+        );
+        assert_eq!(env.log_lines().len(), 6, "shared build hits run no scripts");
+        env.parity(&vanilla, extract_only.path());
+        assert_eq!(hidden_lockfile(extract_only.path()), vanilla_lock);
+    }
 }
 
 /// A dependency kept from an earlier install was never built by this one, and may never have

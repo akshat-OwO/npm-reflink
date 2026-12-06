@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>npm-reflink — Linked Install-Strategy Fast-Path (#95) A/B Benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #ffffff;
+    --foreground: #191919;
+    --muted: #f3f4f6;
+    --muted-foreground: #666666;
+    --card: #ffffff;
+    --border: #e2e2e2;
+    --ring: #257de0;
+    --popover: #ffffff;
+    --popover-foreground: #191919;
+    --fast: #2370cd;
+    --base-bar: #94a3b8;
+    --npm-bar: #cbd5e1;
+    --slow: #dc3c3d;
+    --good: #15803d;
+    --good-bg: #dcfce7;
+    --bad: #c62828;
+    --neutral-bg: #f1f5f9;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: #171717;
+      --foreground: #efefef;
+      --muted: #262626;
+      --muted-foreground: #a3a3a3;
+      --card: #1d1d1d;
+      --border: #333333;
+      --ring: #338ced;
+      --popover: #242424;
+      --popover-foreground: #efefef;
+      --fast: #3b93f7;
+      --base-bar: #64748b;
+      --npm-bar: #475569;
+      --slow: #eb6263;
+      --good: #4ade80;
+      --good-bg: #14532d;
+      --bad: #f87171;
+      --neutral-bg: #262626;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .viz { max-width: 1040px; margin: 0 auto; padding: 26px 18px 48px; }
+  .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--fast) 14%, transparent);
+    color: var(--fast);
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 30px 0 4px; letter-spacing: -0.005em; }
+  h3 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .tile {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+  }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .v { font-size: 24px; font-weight: 700; margin: 3px 0; font-variant-numeric: tabular-nums; }
+  .tile .v.good { color: var(--good); }
+  .tile .v.fast { color: var(--fast); }
+  .tile .d { font-size: 12px; color: var(--muted-foreground); }
+
+  .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  @media (max-width: 820px) { .charts-grid { grid-template-columns: 1fr; } }
+  .panel {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted-foreground); margin: -4px 0 12px; }
+  .chart-svg { width: 100%; height: auto; display: block; font-variant-numeric: tabular-nums; }
+
+  .legend {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 10px 0 0;
+  }
+  .legend .sw {
+    display: inline-block;
+    width: 13px;
+    height: 10px;
+    border-radius: 3px;
+    vertical-align: -1px;
+    margin-right: 5px;
+  }
+
+  .heat { display: grid; gap: 3px; font-variant-numeric: tabular-nums; min-width: 560px; }
+  .heat .h { font-size: 11px; color: var(--muted-foreground); text-align: center; padding: 3px 0; }
+  .heat .env { border-bottom: 1px solid var(--border); font-weight: 600; color: var(--foreground); }
+  .heat .rl { font-size: 12px; padding: 6px 8px 6px 0; white-space: nowrap; }
+  .cell {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: center;
+    padding: 7px 4px;
+    border-radius: 4px;
+    cursor: default;
+  }
+  .cell.na {
+    font-weight: 400;
+    color: var(--muted-foreground);
+    background: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in oklab, var(--muted-foreground) 15%, transparent) 3px 4px);
+  }
+  .cell[data-tip]:hover { outline: 2px solid var(--ring); }
+
+  .seg { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 10px; }
+  .seg button {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--foreground);
+    color: var(--background);
+    border-color: var(--foreground);
+  }
+
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .badge.faster { background: color-mix(in oklab, var(--fast) 16%, transparent); color: var(--fast); }
+  .badge.same { background: var(--neutral-bg); color: var(--muted-foreground); }
+  td.good { color: var(--good); font-weight: 650; }
+  td.dim { color: var(--muted-foreground); }
+
+  .callout {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--fast);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 11px 14px;
+    margin-top: 16px;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+  .callout strong { color: var(--foreground); }
+  .scroll { overflow-x: auto; }
+  #tip {
+    position: fixed;
+    pointer-events: none;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / .16);
+    display: none;
+    z-index: 20;
+    max-width: 310px;
+  }
+</style>
+</head>
+<body>
+<div class="viz">
+  <span class="eyebrow">A/B Benchmark · Issue #95 · install-strategy=linked</span>
+  <h1>Linked Fast-Path Install vs. <code>origin/main</code> (Extract Hook)</h1>
+  <p class="sub">
+    Same-machine A/B runs on <code>typescript</code> (310 packages, macOS APFS, recorded registry mirror at <code>50 ms</code> RTT / <code>200 Mbit/s</code>, <code>npm 11.21.3</code>, 5 warm / 3 cold hyperfine 2.0.0 runs) comparing this branch against <code>origin/main</code> (<code>d86e6e3</code>) and plain <code>npm</code>.
+    Extends <a href="benchmark_2026-12-05_1850.html" style="color:var(--fast)">benchmark_2026-12-05_1850.html</a>.
+  </p>
+
+  <div class="tiles">
+    <div class="tile">
+      <div class="k">linked warm-worktree</div>
+      <div class="v fast">2.3× – 2.5×</div>
+      <div class="d"><code>433 → 189 ms</code> (<code>npm ci</code>, 5.1× vs npm) &amp; <code>487 → 191 ms</code> (<code>npm install</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k">linked repeat (<code>npm install</code>)</div>
+      <div class="v fast">6.9× faster</div>
+      <div class="d"><code>352 → 51 ms</code> (−85.5% vs main, 6.0× vs plain npm via Fast-Path <code>noop</code>)</div>
+    </div>
+    <div class="tile">
+      <div class="k">Peak RSS (linked warm &amp; repeat)</div>
+      <div class="v good">−65% to −68%</div>
+      <div class="d"><code>159–175 → 55–56 MiB</code> vs main (<code>388–391 → 56 MiB</code>, −86% vs npm)</div>
+    </div>
+    <div class="tile">
+      <div class="k">hoisted &amp; cold parity</div>
+      <div class="v">No regressions</div>
+      <div class="d">All 9 hoisted rows &amp; both linked cold rows flat within noise</div>
+    </div>
+  </div>
+
+  <h2>What improved under <code>install-strategy=linked</code></h2>
+  <p class="sub">
+    Previously, <code>install-strategy=linked</code> fell back to npm Arborist + Extract Hook on every install. The Fast-Path now computes npm 11/12's exact <code>SHAKE256</code> store keys, materializes <code>node_modules/.store</code> via APFS clones, links binaries, and writes the linked Hidden Lockfile directly in Rust. Shorter bars are better.
+  </p>
+
+  <div class="charts-grid">
+    <div class="panel">
+      <h3>Linked wall time — warm &amp; repeat (ms)</h3>
+      <p class="panel-sub">Plain <code>npm</code> vs. <code>origin/main</code> (Extract Hook) vs. Linked Fast-Path</p>
+      <svg class="chart-svg" id="chart-warm" viewBox="0 0 470 265"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--npm-bar)"></span>plain npm</span>
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main (Extract Hook)</span>
+        <span><span class="sw" style="background:var(--fast)"></span>Linked Fast-Path</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Peak resident memory (MiB, APFS)</h3>
+      <p class="panel-sub">Skipping npm's Arborist avoids the ~160–390 MiB JS heap on warm &amp; repeat installs</p>
+      <svg class="chart-svg" id="chart-rss" viewBox="0 0 470 265"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--npm-bar)"></span>plain npm</span>
+        <span><span class="sw" style="background:var(--base-bar)"></span>origin/main</span>
+        <span><span class="sw" style="background:var(--good)"></span>Linked Fast-Path</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>Change heatmap vs. <code>origin/main</code></h2>
+  <p class="sub">Every measured scenario against <code>origin/main</code> (<code>d86e6e3</code>) on the same host and mirror. Blue is faster; gray is within ±3% (or overlapping σ). Hover any cell for exact means and spread.</p>
+  <div class="scroll"><div class="heat" id="heat"></div></div>
+  <div class="legend">
+    <span><span class="sw" style="background:color-mix(in oklab,var(--fast) 78%,var(--card))"></span>faster (&gt;3% drop)</span>
+    <span><span class="sw" style="background:var(--muted)"></span>within ±3% / noise</span>
+    <span><span class="sw cell na" style="padding:0"></span>not applicable / not run</span>
+  </div>
+
+  <h2>Detailed A/B measurements</h2>
+  <p class="sub">All numbers are hyperfine 2.0.0 means ± σ (5 runs + 1 warmup for warm/repeat/update; 3 runs, 0 warmup for cold). Filter by strategy or scenario.</p>
+  <div class="seg" id="filters"></div>
+  <div class="scroll">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>Strategy</th>
+          <th>Scenario</th>
+          <th>Command</th>
+          <th>Plain npm</th>
+          <th>origin/main</th>
+          <th>Linked Fast-Path</th>
+          <th>vs main</th>
+          <th>Speedup</th>
+          <th>Peak RSS</th>
+          <th>Verdict</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <strong>Environment &amp; scope notes:</strong>
+    Measured on Apple M5 (10 cores, 24 GiB, macOS Darwin 27.0.0 APFS, Node v26.14.0, npm 11.21.3, hyperfine 2.0.0) against a recorded registry mirror (50 ms RTT, 200 Mbit/s) for <code>typescript</code> (310 packages).
+    Debug logs confirm <code>origin/main</code> fell back on <code>linked</code> (<code>status=fallback reason="unsupported install-strategy 'linked'"</code>), whereas this branch took <code>fast-path status=done</code> (<code>plan=6.36ms materialize=139.41ms bin_links=11.25ms hidden_lockfile=1.67ms</code>) on warm installs and <code>fast-path status=noop</code> (<code>total=17.76ms</code>) on repeat <code>npm install</code>.
+    <strong>Hoisted zero-regression:</strong> the modern linked capability probe is lazy (only runs when <code>install-strategy=linked</code>), adding zero I/O or CPU overhead to default <code>hoisted</code> installs.
+    <strong>Follow-up work for <code>WordPress/gutenberg</code>:</strong> Gutenberg uses <code>install-strategy=linked</code> alongside three orthogonal Fast-Path blockers split into <a href="https://github.com/akshat-OwO/npm-reflink/issues/99" style="color:var(--fast)">#99</a> (<code>engine-strict=true</code>), <a href="https://github.com/akshat-OwO/npm-reflink/issues/100" style="color:var(--fast)">#100</a> (workspace overrides), and <a href="https://github.com/akshat-OwO/npm-reflink/issues/101" style="color:var(--fast)">#101</a> (extraneous lockfile entries); once all four land, Gutenberg warm/repeat installs will hit the same Linked Fast-Path.
+  </div>
+</div>
+<div id="tip"></div>
+
+<script>
+const ROWS = [
+  // install-strategy=linked (typescript, macOS APFS)
+  { strat: "linked", sc: "warm-worktree", cmd: "npm ci",      npmRef: 0.968, npmRss: 388, base: 0.433, baseSd: 0.004, baseRss: 162, head: 0.189, headSd: 0.008, headRss: 56, runs: 5 },
+  { strat: "linked", sc: "warm-worktree", cmd: "npm install", npmRef: 0.968, npmRss: 388, base: 0.487, baseSd: 0.092, baseRss: 165, head: 0.191, headSd: 0.005, headRss: 56, runs: 5 },
+  { strat: "linked", sc: "repeat",        cmd: "npm ci",      npmRef: 1.808, npmRss: 391, base: 0.835, baseSd: 0.082, baseRss: 175, head: 0.388, headSd: 0.093, headRss: 56, runs: 5 },
+  { strat: "linked", sc: "repeat",        cmd: "npm install", npmRef: 0.308, npmRss: 164, base: 0.352, baseSd: 0.011, baseRss: 159, head: 0.051, headSd: 0.000, headRss: 55, runs: 5 },
+  { strat: "linked", sc: "cold",          cmd: "npm ci",      npmRef: 1.902, npmRss: 308, base: 1.835, baseSd: 0.001, baseRss: 228, head: 1.865, headSd: 0.032, headRss: 225, runs: 3 },
+  { strat: "linked", sc: "cold",          cmd: "npm install", npmRef: 1.943, npmRss: 302, base: 1.912, baseSd: 0.022, baseRss: 227, head: 1.927, headSd: 0.001, headRss: 227, runs: 3 },
+
+  // install-strategy=hoisted (typescript, full bench-ab.sh --scenario all)
+  { strat: "hoisted", sc: "warm-worktree", cmd: "npm ci",      npmRef: 0.880, npmRss: 394, base: 0.161, baseSd: 0.022, baseRss: 56,  head: 0.147, headSd: 0.025, headRss: 56,  runs: 5 },
+  { strat: "hoisted", sc: "warm-worktree", cmd: "npm install", npmRef: 0.866, npmRss: 394, base: 0.142, baseSd: 0.007, baseRss: 56,  head: 0.139, headSd: 0.005, headRss: 56,  runs: 5 },
+  { strat: "hoisted", sc: "repeat",        cmd: "npm ci",      npmRef: 1.404, npmRss: 393, base: 0.410, baseSd: 0.138, baseRss: 56,  head: 0.348, headSd: 0.119, headRss: 56,  runs: 5 },
+  { strat: "hoisted", sc: "repeat",        cmd: "npm install", npmRef: 0.233, npmRss: 136, base: 0.038, baseSd: 0.001, baseRss: 55,  head: 0.039, headSd: 0.001, headRss: 55,  runs: 5 },
+  { strat: "hoisted", sc: "cold",          cmd: "npm ci",      npmRef: 2.068, npmRss: 302, base: 1.799, baseSd: 0.031, baseRss: 190, head: 1.779, headSd: 0.018, headRss: 177, runs: 3 },
+  { strat: "hoisted", sc: "cold",          cmd: "npm install", npmRef: 2.086, npmRss: 304, base: 1.796, baseSd: 0.022, baseRss: 156, head: 1.765, headSd: 0.007, headRss: 156, runs: 3 },
+  { strat: "hoisted", sc: "warm-nolock",   cmd: "npm install", npmRef: 1.998, npmRss: 904, base: 0.714, baseSd: 0.010, baseRss: 237, head: 0.723, headSd: 0.015, headRss: 237, runs: 5 },
+  { strat: "hoisted", sc: "cold-nolock",   cmd: "npm install", npmRef: 10.535, npmRss: 733, base: 3.907, baseSd: 0.057, baseRss: 887, head: 3.901, headSd: 0.032, headRss: 892, runs: 3 },
+  { strat: "hoisted", sc: "update",        cmd: "npm install", npmRef: 0.988, npmRss: 258, base: 0.327, baseSd: 0.009, baseRss: 138, head: 0.326, headSd: 0.005, headRss: 138, runs: 5 },
+];
+
+const fmtTime = (s) => s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(3)} s`;
+const fmtPct = (d) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${Math.abs(d * 100).toFixed(1)}%`;
+const delta = (r) => (r.head - r.base) / r.base;
+const verdict = (r) => {
+  const d = delta(r);
+  const separated = (r.head + r.headSd) < (r.base - r.baseSd);
+  if (d <= -0.05 && separated) return "faster";
+  if (d >= 0.05 && (r.head - r.headSd) > (r.base + r.baseSd)) return "slower";
+  return "same";
+};
+
+const tip = document.getElementById("tip");
+function showTip(ev, html) {
+  tip.innerHTML = html;
+  tip.style.display = "block";
+  const rect = tip.getBoundingClientRect();
+  let x = ev.clientX + 12, y = ev.clientY + 12;
+  if (x + rect.width > window.innerWidth - 6) x = ev.clientX - rect.width - 12;
+  if (y + rect.height > window.innerHeight - 6) y = ev.clientY - rect.height - 12;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+
+// 1. Linked warm & repeat wall time bar chart
+(function renderWarmChart() {
+  const svg = document.getElementById("chart-warm");
+  const items = ROWS.filter((r) => r.strat === "linked" && r.sc !== "cold");
+  const axisMax = 2.0;
+  const left = 104, right = 78, top = 10, barH = 12, gapBar = 3, gapGroup = 18;
+  const chartW = 470 - left - right;
+  const groupH = barH * 3 + gapBar * 2;
+  const totalH = top + items.length * (groupH + gapGroup) + 12;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (const t of [0, 0.5, 1.0, 1.5, 2.0]) {
+    const x = left + (t / axisMax) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t === 0 ? "0" : t < 1 ? `${t*1000}ms` : `${t.toFixed(1)}s`}</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    html += `<text x="${left - 8}" y="${y0 + 15}" text-anchor="end" fill="var(--foreground)" font-size="11.5" font-weight="600">${r.sc}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 29}" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5">${r.cmd}</text>`;
+
+    const bars = [
+      { val: r.npmRef, color: "var(--npm-bar)", txt: fmtTime(r.npmRef) },
+      { val: r.base, color: "var(--base-bar)", txt: fmtTime(r.base) },
+      { val: r.head, color: "var(--fast)", txt: `${fmtTime(r.head)} (${(r.base / r.head).toFixed(1)}×)` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / axisMax) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 9.5}" fill="${j === 2 ? "var(--fast)" : "var(--muted-foreground)"}" font-size="10.5" font-weight="${j === 2 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+// 2. Peak RSS bar chart
+(function renderRssChart() {
+  const svg = document.getElementById("chart-rss");
+  const items = ROWS.filter((r) => r.strat === "linked" && r.sc !== "cold");
+  const maxVal = 420;
+  const left = 104, right = 88, top = 10, barH = 12, gapBar = 3, gapGroup = 18;
+  const chartW = 470 - left - right;
+  const groupH = barH * 3 + gapBar * 2;
+  const totalH = top + items.length * (groupH + gapGroup) + 12;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (const t of [0, 100, 200, 300, 400]) {
+    const x = left + (t / maxVal) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t} MiB</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    html += `<text x="${left - 8}" y="${y0 + 15}" text-anchor="end" fill="var(--foreground)" font-size="11.5" font-weight="600">${r.sc}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 29}" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5">${r.cmd}</text>`;
+
+    const drop = Math.round(((r.headRss - r.baseRss) / r.baseRss) * 100);
+    const bars = [
+      { val: r.npmRss, color: "var(--npm-bar)", txt: `${r.npmRss} MiB` },
+      { val: r.baseRss, color: "var(--base-bar)", txt: `${r.baseRss} MiB` },
+      { val: r.headRss, color: "var(--good)", txt: `${r.headRss} MiB (${drop}%)` },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(3, (b.val / maxVal) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 9.5}" fill="${j === 2 ? "var(--good)" : "var(--muted-foreground)"}" font-size="10.5" font-weight="${j === 2 ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+// 3. Heatmap vs origin/main
+(function renderHeat() {
+  const heat = document.getElementById("heat");
+  const cols = [
+    { strat: "linked",  cmd: "npm ci",      label: "npm ci" },
+    { strat: "linked",  cmd: "npm install", label: "npm install" },
+    { strat: "hoisted", cmd: "npm ci",      label: "npm ci" },
+    { strat: "hoisted", cmd: "npm install", label: "npm install" },
+  ];
+  const scenarios = ["warm-worktree", "repeat", "cold", "warm-nolock", "cold-nolock", "update"];
+  heat.style.gridTemplateColumns = `145px repeat(${cols.length}, minmax(105px, 1fr))`;
+
+  let html = `<div></div>`;
+  html += `<div class="h env" style="grid-column: 2 / span 2">install-strategy=linked</div>`;
+  html += `<div class="h env" style="grid-column: 4 / span 2">install-strategy=hoisted</div>`;
+  html += `<div></div>`;
+  for (const c of cols) html += `<div class="h"><code>${c.label}</code></div>`;
+
+  for (const sc of scenarios) {
+    html += `<div class="rl"><code>${sc}</code></div>`;
+    for (const c of cols) {
+      const row = ROWS.find((r) => r.strat === c.strat && r.cmd === c.cmd && r.sc === sc);
+      if (!row) {
+        html += `<div class="cell na">–</div>`;
+        continue;
+      }
+      const d = delta(row);
+      const v = verdict(row);
+      let bg = "var(--muted)", fg = "var(--foreground)";
+      if (v === "faster") {
+        const strength = Math.min(88, Math.round(24 + Math.abs(d) * 75));
+        bg = `color-mix(in oklab, var(--fast) ${strength}%, var(--card))`;
+        if (strength > 50) fg = "#ffffff";
+      } else if (v === "slower") {
+        const strength = Math.min(80, Math.round(18 + d * 110));
+        bg = `color-mix(in oklab, var(--slow) ${strength}%, var(--card))`;
+      }
+      const tipHtml = `<b>${c.strat} · ${sc} · ${c.cmd}</b><br>Plain npm: ${fmtTime(row.npmRef)} (${row.npmRss} MiB)<br>origin/main: ${fmtTime(row.base)} ± ${fmtTime(row.baseSd)} (${row.baseRss} MiB)<br>Linked Fast-Path: <b>${fmtTime(row.head)} ± ${fmtTime(row.headSd)} (${row.headRss} MiB)</b><br>vs main: ${fmtPct(d)} (${(row.base / row.head).toFixed(2)}×) · vs npm: ${(row.npmRef / row.head).toFixed(2)}×`;
+      html += `<div class="cell" style="background:${bg};color:${fg}" data-tip="${tipHtml.replace(/"/g, "&quot;")}">${fmtPct(d)}</div>`;
+    }
+  }
+  heat.innerHTML = html;
+  heat.querySelectorAll("[data-tip]").forEach((el) => {
+    el.addEventListener("mousemove", (ev) => showTip(ev, el.getAttribute("data-tip")));
+    el.addEventListener("mouseleave", hideTip);
+  });
+})();
+
+// 4. Filterable detailed table
+const FILTERS = ["All", "linked", "hoisted", "warm & repeat", "cold & resolving"];
+let activeFilter = "All";
+const filtersEl = document.getElementById("filters");
+const tbody = document.querySelector("#tbl tbody");
+
+function renderTable() {
+  const list = ROWS.filter((r) => {
+    if (activeFilter === "linked" || activeFilter === "hoisted") return r.strat === activeFilter;
+    if (activeFilter === "warm & repeat") return ["warm-worktree", "repeat"].includes(r.sc);
+    if (activeFilter === "cold & resolving") return ["cold", "cold-nolock", "warm-nolock", "update"].includes(r.sc);
+    return true;
+  });
+  tbody.innerHTML = list.map((r) => {
+    const d = delta(r);
+    const v = verdict(r);
+    const sp = (r.base / r.head).toFixed(2) + "×";
+    const rss = r.headRss < r.baseRss * 0.9
+      ? `${r.baseRss} → <b>${r.headRss} MiB</b>`
+      : `${r.headRss} MiB`;
+    return `<tr>
+      <td><code>${r.strat}</code></td>
+      <td><code>${r.sc}</code></td>
+      <td><code>${r.cmd}</code></td>
+      <td class="dim">${fmtTime(r.npmRef)}</td>
+      <td>${fmtTime(r.base)} <span class="dim">± ${fmtTime(r.baseSd)}</span></td>
+      <td><b>${fmtTime(r.head)}</b> <span class="dim">± ${fmtTime(r.headSd)}</span></td>
+      <td class="${v === "faster" ? "good" : "dim"}">${fmtPct(d)}</td>
+      <td class="${v === "faster" ? "good" : "dim"}">${sp}</td>
+      <td>${rss}</td>
+      <td><span class="badge ${v}">${v}</span></td>
+    </tr>`;
+  }).join("");
+}
+
+FILTERS.forEach((name) => {
+  const btn = document.createElement("button");
+  btn.textContent = name;
+  btn.setAttribute("aria-pressed", String(name === activeFilter));
+  btn.onclick = () => {
+    activeFilter = name;
+    filtersEl.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === activeFilter)));
+    renderTable();
+  };
+  filtersEl.appendChild(btn);
+});
+renderTable();
+</script>
+</body>
+</html>

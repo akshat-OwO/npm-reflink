@@ -365,7 +365,7 @@ pub fn plan_build_candidates(
         else {
             continue;
         };
-        let Some(subtree) = subtree_digest(location, &nodes, packages, &runs) else {
+        let Some(subtree) = subtree_digest(plan, location, &nodes, packages, &runs) else {
             continue;
         };
         let bin_target_missing = planned_bins.iter().any(|bin| {
@@ -379,9 +379,15 @@ pub fn plan_build_candidates(
             location: location.to_owned(),
             key: BuildPackageKey {
                 integrity: integrity.clone(),
-                lockfile_integrity: match derived {
-                    Some(derived) => derived.lockfile.clone(),
-                    None => Some(integrity.clone()),
+                // Matches `hook.cjs` (`lockfileIntegrity`): linked store nodes carry no `integrity`
+                // on `IsolatedNode`, so the build key uses the resolved SHA-512 `integrity` itself.
+                lockfile_integrity: if plan.is_linked() {
+                    Some(integrity.clone())
+                } else {
+                    match derived {
+                        Some(derived) => derived.lockfile.clone(),
+                        None => Some(integrity.clone()),
+                    }
                 },
                 resolved: resolved.clone(),
                 optional: node.optional,
@@ -405,6 +411,7 @@ pub fn plan_build_candidates(
 
 /// See [`plan_build_candidates`].
 fn subtree_digest(
+    plan: &Plan,
     root: &str,
     nodes: &BTreeMap<&str, &PlannedNode>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
@@ -429,7 +436,7 @@ fn subtree_digest(
             }
             PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => return None,
         };
-        let pkg = packages.get(path)?;
+        let pkg = packages.get(plan.source_lockfile_path(path))?;
         let names: BTreeSet<&str> = pkg
             .dependencies
             .keys()
@@ -439,9 +446,10 @@ fn subtree_digest(
             .collect();
         let mut edges = Vec::with_capacity(names.len());
         for name in names {
-            let target = match resolve_dependency(path, name, nodes) {
-                None => Value::Null,
-                Some(target) => {
+            let target = match resolve_dependency(plan, path, name, nodes) {
+                ResolveOutcome::Missing => Value::Null,
+                ResolveOutcome::Unknown => return None,
+                ResolveOutcome::Found(target) => {
                     if !matches!(
                         nodes.get(target)?.kind,
                         PlannedNodeKind::Package { .. } | PlannedNodeKind::Bundled { .. }
@@ -463,14 +471,26 @@ fn subtree_digest(
     Some(hex_lower(&Sha256::digest(&bytes)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveOutcome<'a> {
+    Found(&'a str),
+    Missing,
+    Unknown,
+}
+
 /// The planned node `name` resolves to from the package at `from`, as Node's `require` looks it
 /// up: `<dir>/node_modules/<name>` for the package folder and each ancestor directory not itself
 /// named `node_modules`, up to the project root.
+///
+/// Under `install-strategy=linked`, matches `hook.cjs`'s `linkedResolve`: a store link
+/// (`isStoreLink` targeting a `node_modules/.store/...` package) resolves to its target store
+/// package, while a workspace link or non-store link yields [`ResolveOutcome::Unknown`].
 fn resolve_dependency<'a>(
+    plan: &Plan,
     from: &str,
     name: &str,
     nodes: &BTreeMap<&'a str, &PlannedNode>,
-) -> Option<&'a str> {
+) -> ResolveOutcome<'a> {
     let parent = |dir: &str| -> String { dir.rsplit_once('/').map_or("", |(p, _)| p).to_owned() };
     let mut dir = from.to_owned();
     loop {
@@ -479,11 +499,27 @@ fn resolve_dependency<'a>(
         } else {
             format!("{dir}/node_modules/{name}")
         };
-        if let Some((&found, _)) = nodes.get_key_value(candidate.as_str()) {
-            return Some(found);
+        if let Some((&found, node)) = nodes.get_key_value(candidate.as_str()) {
+            if !plan.is_linked() {
+                return ResolveOutcome::Found(found);
+            }
+            match &node.kind {
+                PlannedNodeKind::Link { link_target } => {
+                    if !plan.is_store_link(found)
+                        || !link_target.starts_with("node_modules/.store/")
+                    {
+                        return ResolveOutcome::Unknown;
+                    }
+                    if let Some((&target, _)) = nodes.get_key_value(link_target.as_str()) {
+                        return ResolveOutcome::Found(target);
+                    }
+                    return ResolveOutcome::Unknown;
+                }
+                _ => return ResolveOutcome::Found(found),
+            }
         }
         if dir.is_empty() {
-            return None;
+            return ResolveOutcome::Missing;
         }
         dir = parent(&dir);
         while dir.rsplit('/').next() == Some("node_modules") {
@@ -1341,6 +1377,7 @@ mod tests {
         Plan {
             command: InstallCommand::Ci,
             lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
             ignore_scripts: false,
             rebuild_bundle: true,
             foreground_scripts: false,
@@ -1354,6 +1391,7 @@ mod tests {
             omit: BTreeSet::new(),
             platform: Platform::new("darwin", "arm64", None::<String>),
             nodes,
+            linked: None,
             prefetch: BTreeMap::new(),
         }
     }
@@ -1397,6 +1435,8 @@ mod tests {
             optional_remove_paths: Vec::new(),
             optional_remove_uncounted_paths: Vec::new(),
             optional_remove_bins: Vec::new(),
+            node_path: None,
+            bin_link_paths: Vec::new(),
         }
     }
 
@@ -1545,7 +1585,11 @@ mod tests {
         for n in &owned {
             nodes.insert(n.path.as_str(), n);
         }
-        let resolve = |from, name| resolve_dependency(from, name, &nodes);
+        let empty_plan = plan(Vec::new());
+        let resolve = |from, name| match resolve_dependency(&empty_plan, from, name, &nodes) {
+            ResolveOutcome::Found(found) => Some(found),
+            ResolveOutcome::Missing | ResolveOutcome::Unknown => None,
+        };
         assert_eq!(
             resolve("node_modules/a", "b"),
             Some("node_modules/a/node_modules/b")
@@ -1587,6 +1631,7 @@ mod tests {
             node_path: "node_modules/p/node_modules/a".to_owned(),
             target_rel_in_pkg: "cli.js".to_owned(),
             workspace_target: None,
+            store_target: None,
         }];
         let candidates = plan_build_candidates(
             &plan,
@@ -1624,6 +1669,7 @@ mod tests {
             node_path: "node_modules/p".to_owned(),
             target_rel_in_pkg: "bin/cli.js".to_owned(),
             workspace_target: None,
+            store_target: None,
         }];
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("node_modules/p")).unwrap();

@@ -144,6 +144,19 @@ pub fn active_npm_has_lifecycle_api() -> bool {
     })
 }
 
+/// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
+/// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
+/// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).
+pub fn active_npm_supports_modern_linked_layout() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+        }
+        .supports_modern_linked_layout()
+    })
+}
+
 /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins
 /// (`packageManager`/`volta`).
 pub fn typescript_copy() -> TempDir {
