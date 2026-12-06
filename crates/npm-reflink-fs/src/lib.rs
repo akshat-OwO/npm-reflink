@@ -1366,13 +1366,13 @@ impl Materializer {
 
         if is_first_for_pair && is_debug_enabled() {
             use std::io::Write as _;
-            // A debug line must never panic, so a closed stderr is ignored.
-            let _ = writeln!(
-                io::stderr().lock(),
-                "npm-reflink: copy-on-write fallback for devices ({}, {}): {reason}",
-                pair.src_dev,
-                pair.dst_dev
+            // Format in memory so one write_all reaches a shared stderr pipe without interleaving,
+            // and ignore a closed stderr instead of panicking.
+            let line = format!(
+                "npm-reflink: copy-on-write fallback for devices ({}, {}): {reason}\n",
+                pair.src_dev, pair.dst_dev
             );
+            let _ = io::stderr().lock().write_all(line.as_bytes());
         }
     }
 
