@@ -72,6 +72,11 @@
 //!   with `sync:false` (default), queues building the Packument Index for `integrity` after stdin
 //!   closes and replies `{"id":11,"ok":true,"queued":true}`; with `sync:true`, builds it
 //!   immediately and replies `{"id":11,"ok":true,"indexed":"built"|"present"|"not-cached"}`.
+//! - `{"id":12,"op":"ingest-packument","src":"/abs","encoding":"gzip","cachePath":"/abs","deleteSrc":true}` →
+//!   decompresses `src` (when `encoding` is `"gzip"` or `"x-gzip"`), hashes it with SHA-512,
+//!   atomically publishes the uncompressed body into `_cacache`, builds and atomically publishes
+//!   the Packument Index in memory, removes `src` when `deleteSrc` is true (default), and replies
+//!   `{"id":12,"ok":true,"integrity":"sha512-…","size":123,"bodyPath":"/abs","indexPath":"/abs","indexed":true}`.
 //! - `{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
@@ -99,7 +104,7 @@ use npm_reflink_core::{
     integrity_lookup::{
         FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
     },
-    packument_index::PackumentIndexStore,
+    packument_index::{PackumentIndexError, PackumentIndexStore},
     store::{Integrity, Store},
     umask::Umask,
 };
@@ -614,6 +619,48 @@ fn handle_request(
                     })
                     .or_insert((cache_dir, force));
                 json!({ "id": id, "ok": true, "queued": true })
+            }
+        }
+        "ingest-packument" => {
+            let src = match absolute_path(request, "src") {
+                Ok(path) => path,
+                Err(msg) => return error_response(id.clone(), &msg),
+            };
+            let cache_dir = match request.get("cachePath") {
+                None | Some(Value::Null) => service.bridge().cacache_dir().to_path_buf(),
+                Some(_) => match absolute_path(request, "cachePath") {
+                    Ok(path) => path,
+                    Err(msg) => return error_response(id.clone(), &msg),
+                },
+            };
+            let encoding = match request.get("encoding") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return error_response(id.clone(), "`encoding` must be a string"),
+            };
+            let delete_src = match request.get("deleteSrc") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return error_response(id.clone(), "`deleteSrc` must be a boolean"),
+            };
+            let store = PackumentIndexStore::new(service.bridge().store().root());
+            match store.ingest_raw_packument(&src, encoding, &cache_dir, delete_src) {
+                Ok(out) => json!({
+                    "id": id,
+                    "ok": true,
+                    "integrity": out.integrity.to_sri(),
+                    "size": out.size,
+                    "bodyPath": out.body_path,
+                    "indexPath": out.index_path,
+                    "indexed": out.indexed,
+                }),
+                Err(PackumentIndexError::Decompress { source, .. }) => json!({
+                    "id": id,
+                    "ok": false,
+                    "code": "EDECOMPRESS",
+                    "error": source.to_string(),
+                }),
+                Err(err) => error_response(id.clone(), &err.to_string()),
             }
         }
         other => error_response(id.clone(), &format!("unknown op `{other}`")),

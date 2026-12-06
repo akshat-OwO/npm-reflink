@@ -1382,3 +1382,872 @@ fn off_switch_disables_packument_index() {
         "off switch must not create v2/packument"
     );
 }
+
+#[cfg(test)]
+#[derive(Clone)]
+struct EncodedRoute {
+    status_line: &'static str,
+    body: Vec<u8>,
+    etag: String,
+    content_type: &'static str,
+    content_encoding: Option<&'static str>,
+    cache_control: &'static str,
+}
+
+#[cfg(test)]
+impl EncodedRoute {
+    fn ok(
+        body: Vec<u8>,
+        etag: impl Into<String>,
+        content_type: &'static str,
+        content_encoding: Option<&'static str>,
+        cache_control: &'static str,
+    ) -> Self {
+        Self {
+            status_line: "200 OK",
+            body,
+            etag: etag.into(),
+            content_type,
+            content_encoding,
+            cache_control,
+        }
+    }
+}
+
+#[cfg(test)]
+struct EncodedRegistry {
+    base_url: String,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl EncodedRegistry {
+    fn start(build: impl FnOnce(&str) -> BTreeMap<String, EncodedRoute>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let routes = Arc::new(build(&base_url));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let routes_bg = Arc::clone(&routes);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut buf = [0u8; 8192];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                let accept_encoding = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("accept-encoding") {
+                            Some(v.trim().to_ascii_lowercase())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+
+                match routes_bg.get(&path) {
+                    Some(entry) => {
+                        let mut header = format!(
+                            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: {}\r\n",
+                            entry.status_line,
+                            entry.content_type,
+                            entry.body.len(),
+                            entry.etag,
+                            entry.cache_control,
+                        );
+                        if let Some(enc) = entry.content_encoding {
+                            // Sanity check: client requested compressed transfer for gzip/deflate.
+                            if enc == "gzip"
+                                || enc == "x-gzip"
+                                || enc == "deflate"
+                                || enc == "x-deflate"
+                            {
+                                assert!(
+                                    accept_encoding.contains("gzip")
+                                        || accept_encoding.contains("deflate"),
+                                    "client omitted Accept-Encoding on {path}: {accept_encoding:?}"
+                                );
+                            }
+                            header.push_str(&format!("Content-Encoding: {enc}\r\n"));
+                        }
+                        header.push_str("Connection: close\r\n\r\n");
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&entry.body);
+                    }
+                    None => {
+                        let msg = b"{\"error\":\"not found\"}";
+                        let header = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            msg.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(msg);
+                    }
+                }
+            }
+        });
+
+        Self {
+            base_url,
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EncodedRegistry {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+fn gzip_payload(bytes: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+#[cfg(test)]
+fn deflate_payload(bytes: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::ZlibEncoder};
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+#[cfg(test)]
+fn parse_ingested_count(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .find(|l| l.contains("packument index: hits="))
+        .and_then(|line| line.split("ingested=").nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_npm() {
+    let tmp = TempDir::new().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+
+    let registry = EncodedRegistry::start(|base| {
+        let (beta_tgz, beta_int, mut beta_mani) = make_pkg_tarball(
+            "beta",
+            "1.1.0",
+            &json!({}),
+            &[("index.js", b"module.exports = 'beta-1.1.0';\n", 0o644)],
+        );
+        beta_mani["dist"] = json!({
+            "tarball": format!("{base}/beta/-/beta-1.1.0.tgz"),
+            "integrity": beta_int.to_sri(),
+        });
+        let (alpha_tgz, alpha_int, mut alpha_mani) = make_pkg_tarball(
+            "alpha",
+            "1.0.0",
+            &json!({ "dependencies": { "beta": "^1.0.0" } }),
+            &[("index.js", b"module.exports = require('beta');\n", 0o644)],
+        );
+        alpha_mani["dist"] = json!({
+            "tarball": format!("{base}/alpha/-/alpha-1.0.0.tgz"),
+            "integrity": alpha_int.to_sri(),
+        });
+
+        let alpha_pack = serde_json::to_vec(&json!({
+            "_id": "alpha",
+            "name": "alpha",
+            "dist-tags": { "latest": "1.0.0" },
+            "time": { "1.0.0": "2024-01-01T00:00:00.000Z" },
+            "versions": { "1.0.0": alpha_mani },
+        }))
+        .unwrap();
+        let beta_pack = serde_json::to_vec(&json!({
+            "_id": "beta",
+            "name": "beta",
+            "dist-tags": { "latest": "1.1.0" },
+            "time": { "1.1.0": "2024-01-01T00:00:00.000Z" },
+            "versions": { "1.1.0": beta_mani },
+        }))
+        .unwrap();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/alpha".to_owned(),
+            EncodedRoute::ok(
+                gzip_payload(&alpha_pack),
+                "\"alpha-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/beta".to_owned(),
+            EncodedRoute::ok(
+                gzip_payload(&beta_pack),
+                "\"beta-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/alpha/-/alpha-1.0.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                alpha_tgz,
+                "\"alpha-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/beta/-/beta-1.1.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                beta_tgz,
+                "\"beta-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
+        );
+        routes
+    });
+
+    let make_proj = |label: &str| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "cold-gzip-fixture",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": { "alpha": "^1.0.0" },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    let v_cache = tmp.path().join("v-cache");
+    let h_cache = tmp.path().join("h-cache");
+    let store = tmp.path().join("store");
+
+    let v_dir = make_proj("v-cold");
+    let v_out = isolated_npm_cmd(&v_dir, tmp.path(), &v_cache)
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&v_out, "vanilla cold gzip");
+
+    let h_dir = make_proj("h-cold");
+    let h_out = hooked_npm_cmd(&h_dir, tmp.path(), &h_cache, &store, &hook, true)
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&h_out, "hooked cold gzip");
+
+    let h_err = String::from_utf8_lossy(&h_out.stderr);
+    assert_eq!(
+        parse_ingested_count(&h_err),
+        2,
+        "expected both cold gzipped packuments ingested via Rust worker:\n{h_err}"
+    );
+    // Indexes must already exist immediately on exit (no deferred wait needed).
+    assert_eq!(packument_index_files(&store).len(), 2);
+
+    // Byte-for-byte lockfile, Hidden Lockfile, and tree parity.
+    assert_eq!(
+        fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(h_dir.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read_to_string(v_dir.join("node_modules/.package-lock.json")).unwrap(),
+    );
+
+    // Unhooked plain `npm install --offline` succeeds against the Rust-populated `_cacache`.
+    let offline_dir = make_proj("offline-plain");
+    let offline_out = isolated_npm_cmd(&offline_dir, tmp.path(), &h_cache)
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--offline", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(
+        &offline_out,
+        "offline plain npm with rust-populated cacache",
+    );
+    assert_eq!(
+        fs::read_to_string(offline_dir.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
+    );
+
+    // Follow-up hooked warm unlocked install hits 2/2 Packument Indexes immediately.
+    let warm_dir = make_proj("h-warm");
+    let warm_out = hooked_npm_cmd(&warm_dir, tmp.path(), &h_cache, &store, &hook, true)
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&warm_out, "hooked warm after cold gzip ingest");
+    let warm_err = String::from_utf8_lossy(&warm_out.stderr);
+    assert_eq!(
+        parse_packument_stats(&warm_err),
+        Some((2, 0, 0)),
+        "expected 2 index hits on warm follow-up:\n{warm_err}"
+    );
+
+    // No temp files left behind in `_cacache/tmp`.
+    let tmp_dir = h_cache.join("_cacache").join("tmp");
+    if tmp_dir.is_dir() {
+        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("npm-reflink-pk-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover packument tmp files: {leftovers:?}"
+        );
+    }
+}
+
+#[test]
+fn cold_packument_fallbacks_handle_nostore_deflate_invalid_json_and_corrupt_gzip() {
+    let tmp = TempDir::new().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+
+    let registry = EncodedRegistry::start(|base| {
+        let (ns_tgz, ns_int, mut ns_mani) = make_pkg_tarball(
+            "nostore-pkg",
+            "1.0.0",
+            &json!({}),
+            &[("index.js", b"module.exports = 'ns';\n", 0o644)],
+        );
+        ns_mani["dist"] = json!({
+            "tarball": format!("{base}/nostore-pkg/-/nostore-pkg-1.0.0.tgz"),
+            "integrity": ns_int.to_sri(),
+        });
+        let ns_pack = serde_json::to_vec(&json!({
+            "_id": "nostore-pkg",
+            "name": "nostore-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": ns_mani },
+        }))
+        .unwrap();
+
+        let (def_tgz, def_int, mut def_mani) = make_pkg_tarball(
+            "deflate-pkg",
+            "1.0.0",
+            &json!({}),
+            &[("index.js", b"module.exports = 'def';\n", 0o644)],
+        );
+        def_mani["dist"] = json!({
+            "tarball": format!("{base}/deflate-pkg/-/deflate-pkg-1.0.0.tgz"),
+            "integrity": def_int.to_sri(),
+        });
+        let def_pack = serde_json::to_vec(&json!({
+            "_id": "deflate-pkg",
+            "name": "deflate-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": def_mani },
+        }))
+        .unwrap();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/nostore-pkg".to_owned(),
+            EncodedRoute::ok(
+                gzip_payload(&ns_pack),
+                "\"ns\"",
+                "application/json",
+                Some("gzip"),
+                "no-store",
+            ),
+        );
+        routes.insert(
+            "/nostore-pkg/-/nostore-pkg-1.0.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                ns_tgz,
+                "\"ns-tgz\"",
+                "application/octet-stream",
+                None,
+                "no-store",
+            ),
+        );
+        routes.insert(
+            "/deflate-pkg".to_owned(),
+            EncodedRoute::ok(
+                deflate_payload(&def_pack),
+                "\"def\"",
+                "application/json",
+                Some("deflate"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/deflate-pkg/-/deflate-pkg-1.0.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                def_tgz,
+                "\"def-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/bad-json".to_owned(),
+            EncodedRoute::ok(
+                gzip_payload(b"<html>not json</html>"),
+                "\"bad-json\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/corrupt-gz".to_owned(),
+            EncodedRoute::ok(
+                b"\x1f\x8b\x08\x00corrupt-payload".to_vec(),
+                "\"corrupt-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes
+    });
+
+    let make_proj = |label: &str, deps: Value| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "cold-fallback-fixture",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": deps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    // 1. `Cache-Control: no-store` gzipped packument succeeds with lockfile parity and 0 indexes.
+    let v_ns = make_proj("v-ns", json!({ "nostore-pkg": "^1.0.0" }));
+    let h_ns = make_proj("h-ns", json!({ "nostore-pkg": "^1.0.0" }));
+    let store_ns = tmp.path().join("store-ns");
+    let v_ns_out = isolated_npm_cmd(&v_ns, tmp.path(), &tmp.path().join("vc-ns"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&v_ns_out, "vanilla no-store");
+    let h_ns_out = hooked_npm_cmd(
+        &h_ns,
+        tmp.path(),
+        &tmp.path().join("hc-ns"),
+        &store_ns,
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_ok(&h_ns_out, "hooked no-store");
+    assert_eq!(
+        fs::read_to_string(h_ns.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_ns.join("package-lock.json")).unwrap(),
+    );
+    assert_eq!(
+        parse_ingested_count(&String::from_utf8_lossy(&h_ns_out.stderr)),
+        0
+    );
+    assert!(packument_index_files(&store_ns).is_empty());
+
+    // 2. `Content-Encoding: deflate` packument falls back cleanly and matches vanilla.
+    let v_def = make_proj("v-def", json!({ "deflate-pkg": "^1.0.0" }));
+    let h_def = make_proj("h-def", json!({ "deflate-pkg": "^1.0.0" }));
+    let v_def_out = isolated_npm_cmd(&v_def, tmp.path(), &tmp.path().join("vc-def"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&v_def_out, "vanilla deflate");
+    let h_def_out = hooked_npm_cmd(
+        &h_def,
+        tmp.path(),
+        &tmp.path().join("hc-def"),
+        &tmp.path().join("store-def"),
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_ok(&h_def_out, "hooked deflate");
+    assert_eq!(
+        fs::read_to_string(h_def.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_def.join("package-lock.json")).unwrap(),
+    );
+
+    // 3. Invalid JSON 200 OK fails with non-zero exit and invalid-json error, matching vanilla.
+    let v_bad = make_proj("v-bad-json", json!({ "bad-json": "^1.0.0" }));
+    let h_bad = make_proj("h-bad-json", json!({ "bad-json": "^1.0.0" }));
+    let store_bad = tmp.path().join("store-bad-json");
+    let cache_bad = tmp.path().join("hc-bad-json");
+    let v_bad_out = isolated_npm_cmd(&v_bad, tmp.path(), &tmp.path().join("vc-bad-json"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(!v_bad_out.status.success(), "vanilla bad-json must fail");
+    let h_bad_out = hooked_npm_cmd(&h_bad, tmp.path(), &cache_bad, &store_bad, &hook, true)
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(!h_bad_out.status.success(), "hooked bad-json must fail");
+    let h_bad_err = String::from_utf8_lossy(&h_bad_out.stderr);
+    assert!(
+        h_bad_err.to_ascii_lowercase().contains("invalid json") || h_bad_err.contains("EJSONPARSE"),
+        "expected invalid-json error:\n{h_bad_err}"
+    );
+    assert!(packument_index_files(&store_bad).is_empty());
+
+    // 4. Corrupt gzip 200 OK fails cleanly like vanilla, leaving no index or tmp files.
+    let h_gz = make_proj("h-corrupt-gz", json!({ "corrupt-gz": "^1.0.0" }));
+    let store_gz = tmp.path().join("store-corrupt-gz");
+    let cache_gz = tmp.path().join("hc-corrupt-gz");
+    let h_gz_out = hooked_npm_cmd(&h_gz, tmp.path(), &cache_gz, &store_gz, &hook, true)
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(!h_gz_out.status.success(), "hooked corrupt-gz must fail");
+    assert!(packument_index_files(&store_gz).is_empty());
+    let tmp_dir = cache_gz.join("_cacache").join("tmp");
+    if tmp_dir.is_dir() {
+        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("npm-reflink-pk-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+}
+
+#[cfg(test)]
+fn brotli_payload(bytes: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("node")
+        .args([
+            "-e",
+            "const fs=require('fs'),z=require('zlib');process.stdout.write(z.brotliCompressSync(fs.readFileSync(0)));",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "node brotliCompressSync failed");
+    out.stdout
+}
+
+#[test]
+fn cold_packument_compressed_errors_and_truncated_gzip_match_vanilla() {
+    let tmp = TempDir::new().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+
+    let gzip_403_msg = "blocked by gzip registry policy";
+    let deflate_403_msg = "blocked by deflate registry policy";
+    let br_403_msg = "blocked by brotli registry policy";
+
+    let registry = EncodedRegistry::start(|base| {
+        let (trunc_tgz, trunc_int, mut trunc_mani) = make_pkg_tarball(
+            "trunc-gz-pkg",
+            "1.0.0",
+            &json!({}),
+            &[("index.js", b"module.exports = 'trunc';\n", 0o644)],
+        );
+        trunc_mani["dist"] = json!({
+            "tarball": format!("{base}/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz"),
+            "integrity": trunc_int.to_sri(),
+        });
+        let trunc_pack = serde_json::to_vec(&json!({
+            "_id": "trunc-gz-pkg",
+            "name": "trunc-gz-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": trunc_mani },
+        }))
+        .unwrap();
+        let full_gz = gzip_payload(&trunc_pack);
+        // Strip the 8-byte gzip CRC32+ISIZE trailer; minipass-fetch accepts
+        // this via Z_SYNC_FLUSH while strict decoders reject it.
+        let truncated_gz = full_gz[..full_gz.len() - 8].to_vec();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/denied-gzip".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: gzip_payload(&serde_json::to_vec(&json!({ "error": gzip_403_msg })).unwrap()),
+                etag: "\"denied-gzip\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("gzip"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/denied-deflate".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: deflate_payload(
+                    &serde_json::to_vec(&json!({ "error": deflate_403_msg })).unwrap(),
+                ),
+                etag: "\"denied-deflate\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("deflate"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/denied-br".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: brotli_payload(&serde_json::to_vec(&json!({ "error": br_403_msg })).unwrap()),
+                etag: "\"denied-br\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("br"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/empty-204".to_owned(),
+            EncodedRoute {
+                status_line: "204 No Content",
+                body: Vec::new(),
+                etag: "\"empty-204\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("gzip"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/trunc-gz-pkg".to_owned(),
+            EncodedRoute::ok(
+                truncated_gz,
+                "\"trunc-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                trunc_tgz,
+                "\"trunc-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
+        );
+        routes
+    });
+
+    let make_proj = |label: &str, deps: Value| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "cold-error-parity-fixture",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": deps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    // 1. Compressed 403 JSON responses (gzip, deflate, br) preserve the decoded
+    //    registry error message in both vanilla and hooked npm.
+    for (pkg, expected_msg) in [
+        ("denied-gzip", gzip_403_msg),
+        ("denied-deflate", deflate_403_msg),
+        ("denied-br", br_403_msg),
+    ] {
+        let v_dir = make_proj(&format!("v-{pkg}"), json!({ pkg: "^1.0.0" }));
+        let h_dir = make_proj(&format!("h-{pkg}"), json!({ pkg: "^1.0.0" }));
+        let v_out = isolated_npm_cmd(&v_dir, tmp.path(), &tmp.path().join(format!("vc-{pkg}")))
+            .env("npm_config_registry", &registry.base_url)
+            .args(["install", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(!v_out.status.success(), "vanilla {pkg} must fail");
+        let v_err = String::from_utf8_lossy(&v_out.stderr);
+        assert!(
+            v_err.contains(expected_msg),
+            "vanilla {pkg} stderr missing registry error {expected_msg:?}:\n{v_err}"
+        );
+
+        let h_out = hooked_npm_cmd(
+            &h_dir,
+            tmp.path(),
+            &tmp.path().join(format!("hc-{pkg}")),
+            &tmp.path().join(format!("store-{pkg}")),
+            &hook,
+            true,
+        )
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(!h_out.status.success(), "hooked {pkg} must fail");
+        assert_eq!(
+            h_out.status.code(),
+            v_out.status.code(),
+            "exit code mismatch on {pkg}"
+        );
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            h_err.contains(expected_msg),
+            "hooked {pkg} stderr lost registry error {expected_msg:?}:\n{h_err}"
+        );
+    }
+
+    // 2. 204 No Content with Content-Encoding: gzip does not try to decompress
+    //    the empty body and fails with the same exit code as vanilla npm.
+    let v_204 = make_proj("v-204", json!({ "empty-204": "^1.0.0" }));
+    let h_204 = make_proj("h-204", json!({ "empty-204": "^1.0.0" }));
+    let v_204_out = isolated_npm_cmd(&v_204, tmp.path(), &tmp.path().join("vc-204"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_204_out = hooked_npm_cmd(
+        &h_204,
+        tmp.path(),
+        &tmp.path().join("hc-204"),
+        &tmp.path().join("store-204"),
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(!v_204_out.status.success(), "vanilla 204 must fail");
+    assert_eq!(
+        h_204_out.status.code(),
+        v_204_out.status.code(),
+        "204 exit code mismatch:\nvanilla: {}\nhooked: {}",
+        String::from_utf8_lossy(&v_204_out.stderr),
+        String::from_utf8_lossy(&h_204_out.stderr),
+    );
+
+    // 3. A gzipped 200 packument missing its 8-byte gzip footer is accepted by
+    //    vanilla npm via Z_SYNC_FLUSH; the hook must fall back to npm's decoder
+    //    and match vanilla's install output and lockfile byte-for-byte.
+    let v_trunc = make_proj("v-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
+    let h_trunc = make_proj("h-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
+    let v_trunc_out = isolated_npm_cmd(&v_trunc, tmp.path(), &tmp.path().join("vc-trunc"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&v_trunc_out, "vanilla truncated gzip footer");
+
+    let h_trunc_out = hooked_npm_cmd(
+        &h_trunc,
+        tmp.path(),
+        &tmp.path().join("hc-trunc"),
+        &tmp.path().join("store-trunc"),
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_ok(&h_trunc_out, "hooked truncated gzip footer");
+    assert_eq!(
+        fs::read_to_string(h_trunc.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_trunc.join("package-lock.json")).unwrap(),
+        "truncated gzip footer lockfile mismatch"
+    );
+}

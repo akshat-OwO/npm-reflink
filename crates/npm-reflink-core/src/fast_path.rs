@@ -1188,11 +1188,13 @@ struct PhaseTimings {
     touch: Duration,
 }
 
-/// Writes one `NPM_REFLINK_DEBUG` line to stderr. Unlike `eprintln!`, a closed stderr is
-/// ignored instead of panicking.
+/// Writes one `NPM_REFLINK_DEBUG` line to stderr in a single `write_all` call so it does not
+/// interleave with concurrent `hook.cjs` debug lines sharing the same stderr pipe. Unlike
+/// `eprintln!`, a closed stderr is ignored instead of panicking.
 fn debug_log(args: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
-    let _ = writeln!(io::stderr().lock(), "{args}");
+    let line = format!("{args}\n");
+    let _ = io::stderr().lock().write_all(line.as_bytes());
 }
 
 impl PhaseTimings {

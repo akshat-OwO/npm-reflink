@@ -818,6 +818,7 @@ fn extract_hook_falls_back_when_the_worker_crashes_or_hangs() {
             let mut cmd = hooked_npm_cmd(&project, h.tmp.path(), &cache, &h.store, &h.hook, true);
             cmd.args(INSTALL_ARGS)
                 .env("NPM_REFLINK_RESOLVE_PREFETCH", "0")
+                .env("NPM_REFLINK_PACKUMENT_INDEX", "0")
                 .env("NPM_REFLINK_BIN", &wrapper)
                 .env("FAKE_WORKER_LOG", &fake_log);
             // Only `hang` tests the worker timeout; `crash` keeps the default timeout so CPU
