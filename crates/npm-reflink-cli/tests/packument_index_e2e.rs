@@ -1386,11 +1386,32 @@ fn off_switch_disables_packument_index() {
 #[cfg(test)]
 #[derive(Clone)]
 struct EncodedRoute {
+    status_line: &'static str,
     body: Vec<u8>,
     etag: String,
     content_type: &'static str,
     content_encoding: Option<&'static str>,
     cache_control: &'static str,
+}
+
+#[cfg(test)]
+impl EncodedRoute {
+    fn ok(
+        body: Vec<u8>,
+        etag: impl Into<String>,
+        content_type: &'static str,
+        content_encoding: Option<&'static str>,
+        cache_control: &'static str,
+    ) -> Self {
+        Self {
+            status_line: "200 OK",
+            body,
+            etag: etag.into(),
+            content_type,
+            content_encoding,
+            cache_control,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1446,7 +1467,8 @@ impl EncodedRegistry {
                 match routes_bg.get(&path) {
                     Some(entry) => {
                         let mut header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: {}\r\n",
+                            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: {}\r\n",
+                            entry.status_line,
                             entry.content_type,
                             entry.body.len(),
                             entry.etag,
@@ -1454,11 +1476,17 @@ impl EncodedRegistry {
                         );
                         if let Some(enc) = entry.content_encoding {
                             // Sanity check: client requested compressed transfer for gzip/deflate.
-                            assert!(
-                                accept_encoding.contains("gzip")
-                                    || accept_encoding.contains("deflate"),
-                                "client omitted Accept-Encoding on {path}: {accept_encoding:?}"
-                            );
+                            if enc == "gzip"
+                                || enc == "x-gzip"
+                                || enc == "deflate"
+                                || enc == "x-deflate"
+                            {
+                                assert!(
+                                    accept_encoding.contains("gzip")
+                                        || accept_encoding.contains("deflate"),
+                                    "client omitted Accept-Encoding on {path}: {accept_encoding:?}"
+                                );
+                            }
                             header.push_str(&format!("Content-Encoding: {enc}\r\n"));
                         }
                         header.push_str("Connection: close\r\n\r\n");
@@ -1572,43 +1600,43 @@ fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_
         let mut routes = BTreeMap::new();
         routes.insert(
             "/alpha".to_owned(),
-            EncodedRoute {
-                body: gzip_payload(&alpha_pack),
-                etag: "\"alpha-gz\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                gzip_payload(&alpha_pack),
+                "\"alpha-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/beta".to_owned(),
-            EncodedRoute {
-                body: gzip_payload(&beta_pack),
-                etag: "\"beta-gz\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                gzip_payload(&beta_pack),
+                "\"beta-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/alpha/-/alpha-1.0.0.tgz".to_owned(),
-            EncodedRoute {
-                body: alpha_tgz,
-                etag: "\"alpha-tgz\"".to_owned(),
-                content_type: "application/octet-stream",
-                content_encoding: None,
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                alpha_tgz,
+                "\"alpha-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/beta/-/beta-1.1.0.tgz".to_owned(),
-            EncodedRoute {
-                body: beta_tgz,
-                etag: "\"beta-tgz\"".to_owned(),
-                content_type: "application/octet-stream",
-                content_encoding: None,
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                beta_tgz,
+                "\"beta-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
         );
         routes
     });
@@ -1770,63 +1798,63 @@ fn cold_packument_fallbacks_handle_nostore_deflate_invalid_json_and_corrupt_gzip
         let mut routes = BTreeMap::new();
         routes.insert(
             "/nostore-pkg".to_owned(),
-            EncodedRoute {
-                body: gzip_payload(&ns_pack),
-                etag: "\"ns\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "no-store",
-            },
+            EncodedRoute::ok(
+                gzip_payload(&ns_pack),
+                "\"ns\"",
+                "application/json",
+                Some("gzip"),
+                "no-store",
+            ),
         );
         routes.insert(
             "/nostore-pkg/-/nostore-pkg-1.0.0.tgz".to_owned(),
-            EncodedRoute {
-                body: ns_tgz,
-                etag: "\"ns-tgz\"".to_owned(),
-                content_type: "application/octet-stream",
-                content_encoding: None,
-                cache_control: "no-store",
-            },
+            EncodedRoute::ok(
+                ns_tgz,
+                "\"ns-tgz\"",
+                "application/octet-stream",
+                None,
+                "no-store",
+            ),
         );
         routes.insert(
             "/deflate-pkg".to_owned(),
-            EncodedRoute {
-                body: deflate_payload(&def_pack),
-                etag: "\"def\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("deflate"),
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                deflate_payload(&def_pack),
+                "\"def\"",
+                "application/json",
+                Some("deflate"),
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/deflate-pkg/-/deflate-pkg-1.0.0.tgz".to_owned(),
-            EncodedRoute {
-                body: def_tgz,
-                etag: "\"def-tgz\"".to_owned(),
-                content_type: "application/octet-stream",
-                content_encoding: None,
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                def_tgz,
+                "\"def-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/bad-json".to_owned(),
-            EncodedRoute {
-                body: gzip_payload(b"<html>not json</html>"),
-                etag: "\"bad-json\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                gzip_payload(b"<html>not json</html>"),
+                "\"bad-json\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
         );
         routes.insert(
             "/corrupt-gz".to_owned(),
-            EncodedRoute {
-                body: b"\x1f\x8b\x08\x00corrupt-payload".to_vec(),
-                etag: "\"corrupt-gz\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "public, max-age=300",
-            },
+            EncodedRoute::ok(
+                b"\x1f\x8b\x08\x00corrupt-payload".to_vec(),
+                "\"corrupt-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
         );
         routes
     });
@@ -1968,4 +1996,258 @@ fn cold_packument_fallbacks_handle_nostore_deflate_invalid_json_and_corrupt_gzip
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
+}
+
+#[cfg(test)]
+fn brotli_payload(bytes: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("node")
+        .args([
+            "-e",
+            "const fs=require('fs'),z=require('zlib');process.stdout.write(z.brotliCompressSync(fs.readFileSync(0)));",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "node brotliCompressSync failed");
+    out.stdout
+}
+
+#[test]
+fn cold_packument_compressed_errors_and_truncated_gzip_match_vanilla() {
+    let tmp = TempDir::new().unwrap();
+    let hook = write_isolated_hook(&tmp.path().join("home"));
+
+    let gzip_403_msg = "blocked by gzip registry policy";
+    let deflate_403_msg = "blocked by deflate registry policy";
+    let br_403_msg = "blocked by brotli registry policy";
+
+    let registry = EncodedRegistry::start(|base| {
+        let (trunc_tgz, trunc_int, mut trunc_mani) = make_pkg_tarball(
+            "trunc-gz-pkg",
+            "1.0.0",
+            &json!({}),
+            &[("index.js", b"module.exports = 'trunc';\n", 0o644)],
+        );
+        trunc_mani["dist"] = json!({
+            "tarball": format!("{base}/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz"),
+            "integrity": trunc_int.to_sri(),
+        });
+        let trunc_pack = serde_json::to_vec(&json!({
+            "_id": "trunc-gz-pkg",
+            "name": "trunc-gz-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": trunc_mani },
+        }))
+        .unwrap();
+        let full_gz = gzip_payload(&trunc_pack);
+        // Strip the 8-byte gzip CRC32+ISIZE trailer; minipass-fetch accepts
+        // this via Z_SYNC_FLUSH while strict decoders reject it.
+        let truncated_gz = full_gz[..full_gz.len() - 8].to_vec();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/denied-gzip".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: gzip_payload(&serde_json::to_vec(&json!({ "error": gzip_403_msg })).unwrap()),
+                etag: "\"denied-gzip\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("gzip"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/denied-deflate".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: deflate_payload(
+                    &serde_json::to_vec(&json!({ "error": deflate_403_msg })).unwrap(),
+                ),
+                etag: "\"denied-deflate\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("deflate"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/denied-br".to_owned(),
+            EncodedRoute {
+                status_line: "403 Forbidden",
+                body: brotli_payload(&serde_json::to_vec(&json!({ "error": br_403_msg })).unwrap()),
+                etag: "\"denied-br\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("br"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/empty-204".to_owned(),
+            EncodedRoute {
+                status_line: "204 No Content",
+                body: Vec::new(),
+                etag: "\"empty-204\"".to_owned(),
+                content_type: "application/json",
+                content_encoding: Some("gzip"),
+                cache_control: "no-store",
+            },
+        );
+        routes.insert(
+            "/trunc-gz-pkg".to_owned(),
+            EncodedRoute::ok(
+                truncated_gz,
+                "\"trunc-gz\"",
+                "application/json",
+                Some("gzip"),
+                "public, max-age=300",
+            ),
+        );
+        routes.insert(
+            "/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz".to_owned(),
+            EncodedRoute::ok(
+                trunc_tgz,
+                "\"trunc-tgz\"",
+                "application/octet-stream",
+                None,
+                "public, max-age=300",
+            ),
+        );
+        routes
+    });
+
+    let make_proj = |label: &str, deps: Value| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "cold-error-parity-fixture",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": deps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    // 1. Compressed 403 JSON responses (gzip, deflate, br) preserve the decoded
+    //    registry error message in both vanilla and hooked npm.
+    for (pkg, expected_msg) in [
+        ("denied-gzip", gzip_403_msg),
+        ("denied-deflate", deflate_403_msg),
+        ("denied-br", br_403_msg),
+    ] {
+        let v_dir = make_proj(&format!("v-{pkg}"), json!({ pkg: "^1.0.0" }));
+        let h_dir = make_proj(&format!("h-{pkg}"), json!({ pkg: "^1.0.0" }));
+        let v_out = isolated_npm_cmd(&v_dir, tmp.path(), &tmp.path().join(format!("vc-{pkg}")))
+            .env("npm_config_registry", &registry.base_url)
+            .args(["install", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(!v_out.status.success(), "vanilla {pkg} must fail");
+        let v_err = String::from_utf8_lossy(&v_out.stderr);
+        assert!(
+            v_err.contains(expected_msg),
+            "vanilla {pkg} stderr missing registry error {expected_msg:?}:\n{v_err}"
+        );
+
+        let h_out = hooked_npm_cmd(
+            &h_dir,
+            tmp.path(),
+            &tmp.path().join(format!("hc-{pkg}")),
+            &tmp.path().join(format!("store-{pkg}")),
+            &hook,
+            true,
+        )
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(!h_out.status.success(), "hooked {pkg} must fail");
+        assert_eq!(
+            h_out.status.code(),
+            v_out.status.code(),
+            "exit code mismatch on {pkg}"
+        );
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            h_err.contains(expected_msg),
+            "hooked {pkg} stderr lost registry error {expected_msg:?}:\n{h_err}"
+        );
+    }
+
+    // 2. 204 No Content with Content-Encoding: gzip does not try to decompress
+    //    the empty body and fails with the same exit code as vanilla npm.
+    let v_204 = make_proj("v-204", json!({ "empty-204": "^1.0.0" }));
+    let h_204 = make_proj("h-204", json!({ "empty-204": "^1.0.0" }));
+    let v_204_out = isolated_npm_cmd(&v_204, tmp.path(), &tmp.path().join("vc-204"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_204_out = hooked_npm_cmd(
+        &h_204,
+        tmp.path(),
+        &tmp.path().join("hc-204"),
+        &tmp.path().join("store-204"),
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(!v_204_out.status.success(), "vanilla 204 must fail");
+    assert_eq!(
+        h_204_out.status.code(),
+        v_204_out.status.code(),
+        "204 exit code mismatch:\nvanilla: {}\nhooked: {}",
+        String::from_utf8_lossy(&v_204_out.stderr),
+        String::from_utf8_lossy(&h_204_out.stderr),
+    );
+
+    // 3. A gzipped 200 packument missing its 8-byte gzip footer is accepted by
+    //    vanilla npm via Z_SYNC_FLUSH; the hook must fall back to npm's decoder
+    //    and match vanilla's install output and lockfile byte-for-byte.
+    let v_trunc = make_proj("v-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
+    let h_trunc = make_proj("h-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
+    let v_trunc_out = isolated_npm_cmd(&v_trunc, tmp.path(), &tmp.path().join("vc-trunc"))
+        .env("npm_config_registry", &registry.base_url)
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert_ok(&v_trunc_out, "vanilla truncated gzip footer");
+
+    let h_trunc_out = hooked_npm_cmd(
+        &h_trunc,
+        tmp.path(),
+        &tmp.path().join("hc-trunc"),
+        &tmp.path().join("store-trunc"),
+        &hook,
+        true,
+    )
+    .env_remove("NPM_REFLINK_PREFETCH")
+    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+    .env("npm_config_registry", &registry.base_url)
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert_ok(&h_trunc_out, "hooked truncated gzip footer");
+    assert_eq!(
+        fs::read_to_string(h_trunc.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_trunc.join("package-lock.json")).unwrap(),
+        "truncated gzip footer lockfile mismatch"
+    );
 }

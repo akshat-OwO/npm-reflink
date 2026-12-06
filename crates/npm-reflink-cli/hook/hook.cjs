@@ -5215,21 +5215,85 @@ function installPackumentIndexHook(fs, path, npmDir) {
   let coldSeq = 0;
   const createdTmpDirs = new Set();
 
+  const responseInitFrom = (res) => ({
+    url: res.url,
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+    size: res.size,
+    timeout: res.timeout,
+    counter: res.redirected ? 1 : 0,
+    trailer: res.trailer,
+  });
+
+  // Restore minipass-fetch's exact content-encoding decompression for any
+  // response excluded from the Rust packument path (non-200 error bodies,
+  // deflate/br bodies, or non-storable responses), preserving its 204/304
+  // no-decode exceptions.
+  const decodeMinipassResponse = (res, helpers) => {
+    if (!res || !res.body || !helpers || res.status === 204 || res.status === 304) {
+      return res;
+    }
+    const codings = res.headers ? res.headers.get('content-encoding') : null;
+    if (codings === null) {
+      return res;
+    }
+    if (codings === 'gzip' || codings === 'x-gzip') {
+      const unzip = new helpers.minizlib.Gunzip({
+        flush: helpers.minizlib.constants.Z_SYNC_FLUSH,
+        finishFlush: helpers.minizlib.constants.Z_SYNC_FLUSH,
+      });
+      res.body.on('error', (er) => unzip.emit('error', er));
+      return new helpers.origMpFetch.Response(res.body.pipe(unzip), responseInitFrom(res));
+    }
+    if (codings === 'deflate' || codings === 'x-deflate') {
+      return new Promise((resolve) => {
+        let settled = false;
+        res.body.once('data', (chunk) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          const dec =
+            (chunk[0] & 0x0f) === 0x08
+              ? new helpers.minizlib.Inflate()
+              : new helpers.minizlib.InflateRaw();
+          res.body.on('error', (er) => dec.emit('error', er));
+          dec.write(chunk);
+          res.body.pipe(dec);
+          resolve(new helpers.origMpFetch.Response(dec, responseInitFrom(res)));
+        });
+        res.body.once('end', () => {
+          if (!settled) {
+            settled = true;
+            resolve(res);
+          }
+        });
+        res.body.once('error', (er) => {
+          if (!settled) {
+            settled = true;
+            const errBody = new helpers.Minipass();
+            errBody.once('resume', () => errBody.emit('error', er));
+            resolve(new helpers.origMpFetch.Response(errBody, responseInitFrom(res)));
+          }
+        });
+      });
+    }
+    if (codings === 'br') {
+      const dec = new helpers.minizlib.BrotliDecompress();
+      res.body.on('error', (er) => dec.emit('error', er));
+      return new helpers.origMpFetch.Response(res.body.pipe(dec), responseInitFrom(res));
+    }
+    return res;
+  };
+
   const restoreCompressedResponse = (res, helpers) => {
     const rawInfo = res && res[RAW_PACKUMENT];
     if (!rawInfo || !helpers) {
       return res;
     }
     delete res[RAW_PACKUMENT];
-    if (rawInfo.encoding === 'gzip' || rawInfo.encoding === 'x-gzip') {
-      const unzip = new helpers.minizlib.Gunzip({
-        flush: helpers.minizlib.constants.Z_SYNC_FLUSH,
-        finishFlush: helpers.minizlib.constants.Z_SYNC_FLUSH,
-      });
-      rawInfo.rawBody.on('error', (er) => unzip.emit('error', er));
-      return new helpers.origMpFetch.Response(rawInfo.rawBody.pipe(unzip), res);
-    }
-    return res;
+    return decodeMinipassResponse(res, helpers);
   };
 
   try {
@@ -5307,55 +5371,25 @@ function installPackumentIndexHook(fs, path, npmDir) {
           }
           const nextOpts = { ...opts, headers: nextHeaders, compress: false };
           return origMpFetch.call(this, req, nextOpts).then((res) => {
-            if (!res || res.status !== 200 || !res.body) {
+            if (!res || !res.body) {
               return res;
             }
-            const rawEnc = res.headers ? res.headers.get('content-encoding') : null;
-            const enc = typeof rawEnc === 'string' ? rawEnc.trim().toLowerCase() : null;
-            if (enc === null || enc === '' || enc === 'identity' || enc === 'gzip' || enc === 'x-gzip') {
-              res[RAW_PACKUMENT] = {
-                encoding: enc === 'gzip' || enc === 'x-gzip' ? enc : 'identity',
-                rawBody: res.body,
-              };
-              return res;
+            if (res.status === 200) {
+              const codings = res.headers ? res.headers.get('content-encoding') : null;
+              if (
+                codings === null ||
+                codings === 'gzip' ||
+                codings === 'x-gzip' ||
+                (codings !== 'deflate' && codings !== 'x-deflate' && codings !== 'br')
+              ) {
+                res[RAW_PACKUMENT] = {
+                  encoding: codings === 'gzip' || codings === 'x-gzip' ? codings : 'identity',
+                  rawBody: res.body,
+                };
+                return res;
+              }
             }
-            if (enc === 'br') {
-              const dec = new minizlibMod.BrotliDecompress();
-              res.body.on('error', (er) => dec.emit('error', er));
-              return new origMpFetch.Response(res.body.pipe(dec), res);
-            }
-            if (enc === 'deflate' || enc === 'x-deflate') {
-              return new Promise((resolve) => {
-                let settled = false;
-                res.body.once('data', (chunk) => {
-                  if (settled) {
-                    return;
-                  }
-                  settled = true;
-                  const dec =
-                    (chunk[0] & 0x0f) === 0x08
-                      ? new minizlibMod.Inflate()
-                      : new minizlibMod.InflateRaw();
-                  res.body.on('error', (er) => dec.emit('error', er));
-                  dec.write(chunk);
-                  res.body.pipe(dec);
-                  resolve(new origMpFetch.Response(dec, res));
-                });
-                res.body.once('end', () => {
-                  if (!settled) {
-                    settled = true;
-                    resolve(res);
-                  }
-                });
-                res.body.once('error', () => {
-                  if (!settled) {
-                    settled = true;
-                    resolve(res);
-                  }
-                });
-              });
-            }
-            return res;
+            return decodeMinipassResponse(res, helpers);
           });
         };
         Object.assign(wrappedMpFetch, origMpFetch);
@@ -5641,11 +5675,12 @@ function installPackumentIndexHook(fs, path, npmDir) {
                 return parseJsonOrThrow(rawJson);
               }
               if (out && out.code === 'EDECOMPRESS') {
+                // Rust's gzip decoder validates trailers strictly, while
+                // minipass-fetch uses Z_SYNC_FLUSH and accepts some truncated
+                // streams. Let npm's own Gunzip decoder decide parity.
                 wroteTmp = false;
-                throw new origMpFetch.FetchError(
-                  `Invalid response body while trying to fetch ${respUrl}: ${out.error}`,
-                  'system',
-                );
+                state.stats.fallback += 1;
+                debugLog(`cold packument rust decode fallback: ${out.error}`);
               }
             } catch (err) {
               if (err && (err.name === 'FetchError' || err.name === 'AbortError')) {
