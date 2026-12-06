@@ -414,21 +414,24 @@ impl NpmRuntime {
     }
 
     /// Whether the active npm's Arborist skips omitted dependencies (`--omit=...`) during
-    /// `#checkEngineAndPlatform` (npm 11+ and 12+; npm 10 checks engines on omitted non-optional
-    /// dependencies as well).
+    /// `#checkEngineAndPlatform`.
+    ///
+    /// Probes the bundled Arborist source directly and returns `false` whenever the file cannot be
+    /// read (e.g. when Arborist is resolved from a sibling `node_modules` directory, or on npm 10
+    /// and npm 11.0.0 where omitted required dependencies are still engine-checked).
     pub fn skips_omitted_engine_checks(&self) -> bool {
         let build_ideal = self
             .npm_dir
             .join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js");
-        if let Ok(content) = fs::read_to_string(build_ideal) {
-            let Some(start) = content.find("async #checkEngineAndPlatform") else {
-                return false;
-            };
-            let tail = &content[start..];
-            let body = tail.find("\n  }").map_or(tail, |end| &tail[..end]);
-            return body.contains("shouldOmit");
-        }
-        self.npm_semver().is_some_and(|(major, _, _)| major >= 11)
+        let Ok(content) = fs::read_to_string(build_ideal) else {
+            return false;
+        };
+        let Some(start) = content.find("async #checkEngineAndPlatform") else {
+            return false;
+        };
+        let tail = &content[start..];
+        let body = tail.find("\n  }").map_or(tail, |end| &tail[..end]);
+        body.contains("shouldOmit")
     }
 
     /// Whether the active npm's Arborist implements the modern `install-strategy=linked` layout:
@@ -763,23 +766,20 @@ impl NpmConfig {
 
     /// Whether the active npm's Arborist skips omitted dependencies during
     /// `#checkEngineAndPlatform`. Probes `npm_dir` lazily only when both engine checks and
-    /// `--omit` are active.
+    /// `--omit` are active, and stays conservative (`false`) when Arborist cannot be inspected.
     pub(crate) fn skips_omitted_engine_checks(&self) -> bool {
         if let Some(explicit) = self.skips_omitted_engine_checks {
             return explicit;
         }
-        if let Some(npm_dir) = &self.npm_dir {
-            return NpmRuntime {
-                node_exec_path: PathBuf::new(),
-                npm_dir: npm_dir.clone(),
-                node_version: None,
-            }
-            .skips_omitted_engine_checks();
+        let Some(npm_dir) = &self.npm_dir else {
+            return false;
+        };
+        NpmRuntime {
+            node_exec_path: PathBuf::new(),
+            npm_dir: npm_dir.clone(),
+            node_version: None,
         }
-        if let Some(ver) = &self.npm_version {
-            return parse_npm_semver_str(ver).is_some_and(|(major, _, _)| major >= 11);
-        }
-        self.npm_major.is_some_and(|major| major >= 11)
+        .skips_omitted_engine_checks()
     }
 
     /// Whether the active npm runtime enforces root `devEngines` (and skips root `engines` when

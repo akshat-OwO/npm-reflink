@@ -5202,6 +5202,16 @@ fn engine_strict_enforces_root_workspace_and_dependency_engines() {
         Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
             if path == "node_modules/shared-tool"
     ));
+    // Without a readable bundled Arborist `build-ideal-tree.js` (e.g. npm 11.0.0 or Arborist
+    // hoisted into a sibling `node_modules`), the probe stays conservative and still checks
+    // omitted required dependencies.
+    let (_d_11_0, rt_11_0) = npm_runtime_with_version("11.0.0");
+    assert!(!rt_11_0.skips_omitted_engine_checks());
+    assert!(matches!(
+        Eligibility::evaluate("ci", &["--omit=dev"], &base_cfg(), &mod_lock, &mod_manifests),
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "node_modules/shared-tool"
+    ));
 
     // Pre-command `--engine-strict` and `--no-engine-strict` parse via `split_npm_argv`.
     assert!(
