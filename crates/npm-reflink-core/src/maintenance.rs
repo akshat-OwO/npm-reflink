@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::{
     fs_ops::rename_managed,
+    packument_index::PACKUMENT_INDEX_DIR,
     store::{
         EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store,
         StoreError, TRASH_ENTRY_PREFIX, ensure_dir_owner_writable, remove_tree_force,
@@ -162,12 +163,16 @@ pub struct GcOptions {
 pub struct GcReport {
     /// Store Entries deleted (or, for a dry run, that would be deleted), oldest first.
     pub removed: Vec<EntryInfo>,
-    /// Total logical size of `removed`.
+    /// Packument Index records deleted (or, for a dry run, that would be deleted), oldest first.
+    pub removed_packument_indexes: Vec<PathBuf>,
+    /// Total logical size of `removed` and `removed_packument_indexes`.
     pub removed_bytes: u64,
-    /// Abandoned staging directories deleted (or that would be deleted).
+    /// Abandoned staging directories or files deleted (or that would be deleted).
     pub stale_staging: Vec<PathBuf>,
     /// Store Entries kept, including any used again while the collection ran.
     pub kept: u64,
+    /// Packument Index records kept.
+    pub kept_packument_indexes: u64,
     /// Per-item failures. The collection carries on past them.
     pub failures: Vec<MaintenanceError>,
 }
@@ -282,6 +287,31 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
             }
         }
     }
+    let mut expired_indexes: Vec<PackumentIndexFile> = Vec::new();
+    for record in layout.packument_indexes {
+        if record.last_used < entry_cutoff {
+            expired_indexes.push(record);
+        } else {
+            report.kept_packument_indexes += 1;
+        }
+    }
+    expired_indexes.sort_by(|a, b| a.last_used.cmp(&b.last_used).then(a.path.cmp(&b.path)));
+    for record in expired_indexes {
+        if !opts.dry_run
+            && let Err(source) = fs::remove_file(&record.path)
+            && source.kind() != io::ErrorKind::NotFound
+        {
+            report.kept_packument_indexes += 1;
+            report.failures.push(MaintenanceError::Remove {
+                path: record.path,
+                source,
+            });
+            continue;
+        }
+        report.removed_bytes += record.size;
+        report.removed_packument_indexes.push(record.path);
+    }
+
     // Retired entries are invisible to lookups, so they can be deleted without blocking installs.
     drop(evict_guard);
 
@@ -404,16 +434,24 @@ impl StagingDir {
     }
 }
 
+struct PackumentIndexFile {
+    path: PathBuf,
+    size: u64,
+    last_used: SystemTime,
+}
+
 #[derive(Default)]
 struct Layout {
     entries: Vec<EntryInfo>,
+    packument_indexes: Vec<PackumentIndexFile>,
     staging: Vec<StagingDir>,
 }
 
-/// Walks `<root>/v2/entries` and `<root>/v2/writable-entries` in sorted order without following
-/// symlinks. Anything that is not a shard directory, a Store Entry directory, or a staging
-/// directory is ignored. Staging directories directly inside either entries directory (such as a
-/// killed writable-entry probe's) count too.
+/// Walks `<root>/v2/entries`, `<root>/v2/writable-entries`, `<root>/v2/packument`, and
+/// `<root>/v2/trash` in sorted order without following symlinks. Anything that is not a shard
+/// directory, a Store Entry directory, a Packument Index file, or a staging path is ignored.
+/// Staging directories directly inside either entries directory (such as a killed writable-entry
+/// probe's) count too.
 fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     let mut layout = Layout::default();
     let version_dir = store.root().join(STORE_VERSION_DIR);
@@ -425,6 +463,10 @@ fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
         if real_dir_or_missing(&entries_dir)? {
             scan_entries_dir(&entries_dir, kind, &mut layout)?;
         }
+    }
+    let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
+    if real_dir_or_missing(&packument_dir)? {
+        scan_packument_dir(&packument_dir, &mut layout)?;
     }
     let trash_dir = store.trash_dir();
     if real_dir_or_missing(&trash_dir)? {
@@ -501,6 +543,64 @@ fn scan_entries_dir(
                 integrity,
                 path,
                 kind,
+                last_used,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), MaintenanceError> {
+    for (shard_name, shard_path) in sorted_real_dirs(packument_dir)? {
+        let Some(shard_name) = shard_name.to_str() else {
+            continue;
+        };
+        if !is_lower_hex(shard_name, SHARD_LEN) {
+            continue;
+        }
+        let read_err = |source| MaintenanceError::Read {
+            path: shard_path.clone(),
+            source,
+        };
+        let iter = match fs::read_dir(&shard_path) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(read_err(err)),
+        };
+        let mut children: Vec<(OsString, PathBuf)> = Vec::new();
+        for entry in iter {
+            let entry = entry.map_err(read_err)?;
+            // `DirEntry::file_type` does not follow symlinks.
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                children.push((entry.file_name(), entry.path()));
+            }
+        }
+        children.sort();
+        for (name, path) in children {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(STAGING_PREFIX) {
+                if let Some(staging) = staging_dir(path)? {
+                    layout.staging.push(staging);
+                }
+                continue;
+            }
+            if integrity_from_hex(shard_name, name).is_none() {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(MaintenanceError::Read { path, source }),
+            };
+            let last_used = meta.modified().map_err(|source| MaintenanceError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            layout.packument_indexes.push(PackumentIndexFile {
+                path,
+                size: meta.len(),
                 last_used,
             });
         }
@@ -1289,6 +1389,78 @@ mod tests {
             assert!(
                 matches!(err, MaintenanceError::UnsafeLayout { .. }),
                 "expected UnsafeLayout for symlinked v2/trash, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_cleans_expired_packument_indexes_and_rejects_symlink() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        let now = SystemTime::now();
+        let old_integrity = integrity(1);
+        let fresh_integrity = integrity(2);
+        let pstore = crate::packument_index::PackumentIndexStore::new(store.root());
+        let old_path = pstore.index_path(&old_integrity);
+        let fresh_path = pstore.index_path(&fresh_integrity);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"{\"v\":1}").unwrap();
+        fs::write(&fresh_path, b"{\"v\":1}").unwrap();
+        let tmp_file = old_path
+            .parent()
+            .unwrap()
+            .join(format!("{STAGING_PREFIX}leftover"));
+        fs::write(&tmp_file, b"partial").unwrap();
+
+        let old_time = now - Duration::from_secs(45 * 86_400);
+        fs::File::open(&old_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let later = now + Duration::from_secs(2 * 3600);
+
+        let dry = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: Duration::from_secs(30 * 86_400),
+                now: later,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.removed_packument_indexes, vec![old_path.clone()]);
+        assert_eq!(dry.kept_packument_indexes, 1);
+        assert_eq!(dry.stale_staging, vec![tmp_file.clone()]);
+        assert!(old_path.exists() && fresh_path.exists() && tmp_file.exists());
+
+        let real = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: Duration::from_secs(30 * 86_400),
+                now: later,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(real.removed_packument_indexes, vec![old_path.clone()]);
+        assert_eq!(real.kept_packument_indexes, 1);
+        assert_eq!(real.stale_staging, vec![tmp_file.clone()]);
+        assert!(!old_path.exists() && !tmp_file.exists());
+        assert!(fresh_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside-pack");
+            fs::create_dir_all(&outside).unwrap();
+            fs::remove_dir_all(pstore.dir()).unwrap();
+            symlink(&outside, pstore.dir()).unwrap();
+            let err = usage(&store).unwrap_err();
+            assert!(
+                matches!(err, MaintenanceError::UnsafeLayout { .. }),
+                "expected UnsafeLayout for symlinked v2/packument, got {err:?}"
             );
         }
     }

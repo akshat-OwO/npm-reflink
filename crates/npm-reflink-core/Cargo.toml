@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 base64.workspace = true
+blake3.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 rayon.workspace = true

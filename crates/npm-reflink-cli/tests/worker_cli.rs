@@ -549,3 +549,64 @@ fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
 
     worker.finish();
 }
+
+#[test]
+fn worker_builds_packument_index_sync_and_deferred() {
+    use npm_reflink_core::{cacache::content_path, packument_index::PackumentIndexStore};
+    use sha2::{Digest as _, Sha512};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let cacache = tmp.path().join("_cacache");
+
+    let body1 = br#"{"name":"sync-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"sync-pkg","version":"1.0.0"}}}"#;
+    let body2 = br#"{"name":"deferred-pkg","dist-tags":{"latest":"2.0.0"},"versions":{"2.0.0":{"name":"deferred-pkg","version":"2.0.0"}}}"#;
+    let write_blob = |bytes: &[u8]| -> Integrity {
+        let digest: [u8; 64] = Sha512::digest(bytes).into();
+        let integrity = Integrity::from_sha512_bytes(digest);
+        let path = content_path(&cacache, &integrity);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        integrity
+    };
+    let int1 = write_blob(body1);
+    let int2 = write_blob(body2);
+    let pstore = PackumentIndexStore::new(&store);
+
+    let mut worker = Worker::spawn(&store, &cacache);
+
+    // Synchronous build returns `built`, then `present`.
+    let resp = worker.call(&json!({
+        "id": 1,
+        "op": "packument-index",
+        "integrity": int1.to_sri(),
+        "cachePath": cacache,
+        "sync": true,
+    }));
+    assert_eq!(resp, json!({ "id": 1, "ok": true, "indexed": "built" }));
+    assert!(pstore.index_path(&int1).is_file());
+
+    let resp = worker.call(&json!({
+        "id": 2,
+        "op": "packument-index",
+        "integrity": int1.to_sri(),
+        "cachePath": cacache,
+        "sync": true,
+    }));
+    assert_eq!(resp, json!({ "id": 2, "ok": true, "indexed": "present" }));
+
+    // Deferred build acknowledges immediately and completes once stdin closes.
+    let resp = worker.call(&json!({
+        "id": 3,
+        "op": "packument-index",
+        "integrity": int2.to_sri(),
+        "cachePath": cacache,
+    }));
+    assert_eq!(resp, json!({ "id": 3, "ok": true, "queued": true }));
+
+    worker.finish();
+    assert!(pstore.index_path(&int2).is_file());
+    let parsed: Value =
+        serde_json::from_slice(&fs::read(pstore.index_path(&int2)).unwrap()).unwrap();
+    assert_eq!(parsed["name"], "deferred-pkg");
+}

@@ -990,7 +990,7 @@ function keyToolchain(npmVersion, env = process.env) {
 }
 
 // Worker requests npm need not wait for, which may finish after npm exits.
-const BACKGROUND_OPS = new Set(['memo', 'git-ingest', 'bridge']);
+const BACKGROUND_OPS = new Set(['memo', 'git-ingest', 'bridge', 'packument-index']);
 
 // Wraps `@npmcli/git`'s `clone` as pacote's `GitFetcher` calls it, adding the npa spec of every
 // clone to `clonedSpecs`. That tells a hosted Git dependency's clone fallback apart from the
@@ -1353,6 +1353,9 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
 // (`flat`), the options Arborist passes to `pacote.extract` (`opts`: `npm.flatOptions` and
 // Arborist's defaults), and npm's pacote. Throws when any of it isn't where npm 10 to 12 keep it.
 async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
+  // Ensure the Packument Index wrappers are in `require.cache` before `pacote` binds
+  // `npm-pick-manifest` and `npm-registry-fetch`, in case this run falls back to Arborist.
+  installPackumentIndexHook(fs, path, npmDir);
   const pacotePath = require.resolve('pacote', { paths: [npmDir] });
   const pacote = require(pacotePath);
   const getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;
@@ -1534,6 +1537,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   let closed = false;
   let nextId = 1;
   let buffered = '';
+  let hasDeferredWork = false;
 
   const client = { dead: false, request };
 
@@ -1653,9 +1657,18 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         entry.resolve(res);
       }
     }
-    if (pending.size === 0) {
+    if (!hasForegroundPending()) {
       setRef(false);
     }
+  }
+
+  function hasForegroundPending() {
+    for (const entry of pending.values()) {
+      if (!BACKGROUND_OPS.has(entry.msg.op)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function start() {
@@ -1690,8 +1703,9 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         // closes, which the OS does as npm exits, so leave it running to record them. Anything
         // else is killed.
         const backgroundOnly =
-          pending.size > 0 &&
-          [...pending.values()].every((entry) => BACKGROUND_OPS.has(entry.msg.op));
+          (pending.size > 0 &&
+            [...pending.values()].every((entry) => BACKGROUND_OPS.has(entry.msg.op))) ||
+          (pending.size === 0 && hasDeferredWork);
         if (!exited && !backgroundOnly) {
           child.kill();
         }
@@ -1723,7 +1737,14 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         timer.unref();
       }
       pending.set(id, { resolve, timer, msg, local });
-      setRef(true);
+      if (msg.op === 'packument-index') {
+        hasDeferredWork = true;
+      }
+      if (!BACKGROUND_OPS.has(msg.op)) {
+        setRef(true);
+      } else if (!hasForegroundPending()) {
+        setRef(false);
+      }
       try {
         child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
       } catch (err) {
@@ -4146,6 +4167,1152 @@ function startResolutionPrefetch(ctx, arb, options) {
   };
 }
 
+// Packument Index: serves cached packuments from `<store>/v2/packument/<hh>/<rest>` without
+// reading or parsing the full `_cacache` body (ADR 0006).
+//
+// Installed before `pacote` loads so its top-level bindings to `npm-registry-fetch` and
+// `npm-pick-manifest` see the wrappers. `installExtractHook` later attaches the worker queueing
+// callback and debug stats via `attachPackumentIndexRuntime`.
+const PACKUMENT_INDEX_VERSION = 1;
+const PACKUMENT_LRU_TOUCH_MS = 3_600_000;
+const PACKUMENT_HYDRATE_THRESHOLD = 16;
+const STANDIN_META = Symbol('npmReflinkStandInMeta');
+const indexedPackuments = new WeakMap();
+let packumentIndexState = null;
+
+// Zero-allocation pure-JS BLAKE3 (32-byte digest, standard base64) matching Rust's `blake3` crate.
+const BLAKE3_IV = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+const B3_OUT = new Uint32Array(8);
+const B3_CV = new Uint32Array(8);
+const B3_M = new Uint32Array(16);
+const B3_PB = new Uint32Array(16);
+const B3_STACK = new Uint32Array(54 * 8);
+
+function blake3Compress(cv, cvOff, m, counterLo, counterHi, blockLen, flags, out, outOff) {
+  let s0 = cv[cvOff];
+  let s1 = cv[cvOff + 1];
+  let s2 = cv[cvOff + 2];
+  let s3 = cv[cvOff + 3];
+  let s4 = cv[cvOff + 4];
+  let s5 = cv[cvOff + 5];
+  let s6 = cv[cvOff + 6];
+  let s7 = cv[cvOff + 7];
+  let s8 = 0x6a09e667;
+  let s9 = 0xbb67ae85;
+  let s10 = 0x3c6ef372;
+  let s11 = 0xa54ff53a;
+  let s12 = counterLo;
+  let s13 = counterHi;
+  let s14 = blockLen;
+  let s15 = flags;
+  let m0 = m[0];
+  let m1 = m[1];
+  let m2 = m[2];
+  let m3 = m[3];
+  let m4 = m[4];
+  let m5 = m[5];
+  let m6 = m[6];
+  let m7 = m[7];
+  let m8 = m[8];
+  let m9 = m[9];
+  let m10 = m[10];
+  let m11 = m[11];
+  let m12 = m[12];
+  let m13 = m[13];
+  let m14 = m[14];
+  let m15 = m[15];
+
+  for (let round = 0; round < 7; round += 1) {
+    s0 = (s0 + s4 + m0) | 0; s12 ^= s0; s12 = (s12 >>> 16) | (s12 << 16);
+    s8 = (s8 + s12) | 0; s4 ^= s8; s4 = (s4 >>> 12) | (s4 << 20);
+    s0 = (s0 + s4 + m1) | 0; s12 ^= s0; s12 = (s12 >>> 8) | (s12 << 24);
+    s8 = (s8 + s12) | 0; s4 ^= s8; s4 = (s4 >>> 7) | (s4 << 25);
+
+    s1 = (s1 + s5 + m2) | 0; s13 ^= s1; s13 = (s13 >>> 16) | (s13 << 16);
+    s9 = (s9 + s13) | 0; s5 ^= s9; s5 = (s5 >>> 12) | (s5 << 20);
+    s1 = (s1 + s5 + m3) | 0; s13 ^= s1; s13 = (s13 >>> 8) | (s13 << 24);
+    s9 = (s9 + s13) | 0; s5 ^= s9; s5 = (s5 >>> 7) | (s5 << 25);
+
+    s2 = (s2 + s6 + m4) | 0; s14 ^= s2; s14 = (s14 >>> 16) | (s14 << 16);
+    s10 = (s10 + s14) | 0; s6 ^= s10; s6 = (s6 >>> 12) | (s6 << 20);
+    s2 = (s2 + s6 + m5) | 0; s14 ^= s2; s14 = (s14 >>> 8) | (s14 << 24);
+    s10 = (s10 + s14) | 0; s6 ^= s10; s6 = (s6 >>> 7) | (s6 << 25);
+
+    s3 = (s3 + s7 + m6) | 0; s15 ^= s3; s15 = (s15 >>> 16) | (s15 << 16);
+    s11 = (s11 + s15) | 0; s7 ^= s11; s7 = (s7 >>> 12) | (s7 << 20);
+    s3 = (s3 + s7 + m7) | 0; s15 ^= s3; s15 = (s15 >>> 8) | (s15 << 24);
+    s11 = (s11 + s15) | 0; s7 ^= s11; s7 = (s7 >>> 7) | (s7 << 25);
+
+    s0 = (s0 + s5 + m8) | 0; s15 ^= s0; s15 = (s15 >>> 16) | (s15 << 16);
+    s10 = (s10 + s15) | 0; s5 ^= s10; s5 = (s5 >>> 12) | (s5 << 20);
+    s0 = (s0 + s5 + m9) | 0; s15 ^= s0; s15 = (s15 >>> 8) | (s15 << 24);
+    s10 = (s10 + s15) | 0; s5 ^= s10; s5 = (s5 >>> 7) | (s5 << 25);
+
+    s1 = (s1 + s6 + m10) | 0; s12 ^= s1; s12 = (s12 >>> 16) | (s12 << 16);
+    s11 = (s11 + s12) | 0; s6 ^= s11; s6 = (s6 >>> 12) | (s6 << 20);
+    s1 = (s1 + s6 + m11) | 0; s12 ^= s1; s12 = (s12 >>> 8) | (s12 << 24);
+    s11 = (s11 + s12) | 0; s6 ^= s11; s6 = (s6 >>> 7) | (s6 << 25);
+
+    s2 = (s2 + s7 + m12) | 0; s13 ^= s2; s13 = (s13 >>> 16) | (s13 << 16);
+    s8 = (s8 + s13) | 0; s7 ^= s8; s7 = (s7 >>> 12) | (s7 << 20);
+    s2 = (s2 + s7 + m13) | 0; s13 ^= s2; s13 = (s13 >>> 8) | (s13 << 24);
+    s8 = (s8 + s13) | 0; s7 ^= s8; s7 = (s7 >>> 7) | (s7 << 25);
+
+    s3 = (s3 + s4 + m14) | 0; s14 ^= s3; s14 = (s14 >>> 16) | (s14 << 16);
+    s9 = (s9 + s14) | 0; s4 ^= s9; s4 = (s4 >>> 12) | (s4 << 20);
+    s3 = (s3 + s4 + m15) | 0; s14 ^= s3; s14 = (s14 >>> 8) | (s14 << 24);
+    s9 = (s9 + s14) | 0; s4 ^= s9; s4 = (s4 >>> 7) | (s4 << 25);
+
+    if (round < 6) {
+      const t0 = m0; const t1 = m1; const t2 = m2; const t3 = m3;
+      const t4 = m4; const t5 = m5; const t6 = m6; const t7 = m7;
+      const t8 = m8; const t9 = m9; const t10 = m10; const t11 = m11;
+      const t12 = m12; const t13 = m13; const t14 = m14; const t15 = m15;
+      m0 = t2; m1 = t6; m2 = t3; m3 = t10; m4 = t7; m5 = t0; m6 = t4; m7 = t13;
+      m8 = t1; m9 = t11; m10 = t12; m11 = t5; m12 = t9; m13 = t14; m14 = t15; m15 = t8;
+    }
+  }
+  out[outOff] = s0 ^ s8;
+  out[outOff + 1] = s1 ^ s9;
+  out[outOff + 2] = s2 ^ s10;
+  out[outOff + 3] = s3 ^ s11;
+  out[outOff + 4] = s4 ^ s12;
+  out[outOff + 5] = s5 ^ s13;
+  out[outOff + 6] = s6 ^ s14;
+  out[outOff + 7] = s7 ^ s15;
+}
+
+function blake3Base64(buf) {
+  const len = buf.length;
+  const compressChunk = (chunkOffset, chunkLen, chunkIndex, isRoot, out, outOff) => {
+    B3_CV.set(BLAKE3_IV);
+    const counterLo = chunkIndex >>> 0;
+    const counterHi = Math.floor(chunkIndex / 0x100000000) >>> 0;
+    const blocks = chunkLen === 0 ? 1 : (chunkLen + 63) >>> 6;
+    for (let b = 0; b < blocks; b += 1) {
+      const bOff = chunkOffset + (b << 6);
+      const bLen = Math.min(64, chunkLen - (b << 6));
+      B3_M.fill(0);
+      const fullWords = bLen >>> 2;
+      for (let w = 0; w < fullWords; w += 1) {
+        const p = bOff + (w << 2);
+        B3_M[w] = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24);
+      }
+      for (let i = fullWords << 2; i < bLen; i += 1) {
+        B3_M[i >>> 2] |= buf[bOff + i] << ((i & 3) << 3);
+      }
+      let flags = 0;
+      if (b === 0) flags |= 1;
+      if (b === blocks - 1) {
+        flags |= 2;
+        if (isRoot) flags |= 8;
+      }
+      const isLastBlock = b === blocks - 1;
+      blake3Compress(
+        B3_CV,
+        0,
+        B3_M,
+        counterLo,
+        counterHi,
+        bLen,
+        flags,
+        isLastBlock ? out : B3_CV,
+        isLastBlock ? outOff : 0,
+      );
+    }
+  };
+
+  if (len <= 1024) {
+    compressChunk(0, len, 0, true, B3_OUT, 0);
+  } else {
+    let stackLen = 0;
+    let offset = 0;
+    let chunkIndex = 0;
+    while (offset < len) {
+      const chunkLen = Math.min(1024, len - offset);
+      const isLast = offset + chunkLen === len;
+      compressChunk(offset, chunkLen, chunkIndex, false, B3_OUT, 0);
+      offset += chunkLen;
+      chunkIndex += 1;
+      if (!isLast) {
+        let total = chunkIndex;
+        while ((total & 1) === 0) {
+          stackLen -= 1;
+          const off = stackLen * 8;
+          for (let i = 0; i < 8; i += 1) {
+            B3_PB[i] = B3_STACK[off + i];
+            B3_PB[8 + i] = B3_OUT[i];
+          }
+          blake3Compress(BLAKE3_IV, 0, B3_PB, 0, 0, 64, 4, B3_OUT, 0);
+          total >>>= 1;
+        }
+        B3_STACK.set(B3_OUT, stackLen * 8);
+        stackLen += 1;
+      } else {
+        while (stackLen > 0) {
+          stackLen -= 1;
+          const off = stackLen * 8;
+          for (let i = 0; i < 8; i += 1) {
+            B3_PB[i] = B3_STACK[off + i];
+            B3_PB[8 + i] = B3_OUT[i];
+          }
+          blake3Compress(BLAKE3_IV, 0, B3_PB, 0, 0, 64, stackLen === 0 ? 12 : 4, B3_OUT, 0);
+        }
+      }
+    }
+  }
+  const out = Buffer.allocUnsafe(32);
+  for (let i = 0; i < 8; i += 1) {
+    out.writeUInt32LE(B3_OUT[i] >>> 0, i * 4);
+  }
+  return out.toString('base64');
+}
+
+// Decodes a `sha512-<base64>` SRI token into 128 lowercase hex characters, or `null`.
+function sha512HexOf(sri) {
+  if (typeof sri !== 'string' || !sri.startsWith('sha512-')) {
+    return null;
+  }
+  try {
+    const buf = Buffer.from(sri.slice(7), 'base64');
+    if (buf.length !== 64) {
+      return null;
+    }
+    return buf.toString('hex');
+  } catch {
+    return null;
+  }
+}
+
+function isValidSliceRef(ref, bodySize) {
+  return (
+    Array.isArray(ref) &&
+    ref.length === 3 &&
+    Number.isInteger(ref[0]) &&
+    Number.isInteger(ref[1]) &&
+    ref[0] >= 0 &&
+    ref[1] > 0 &&
+    ref[0] + ref[1] <= bodySize &&
+    typeof ref[2] === 'string'
+  );
+}
+
+function isValidVersionTuple(entry, bodySize, enginesLen) {
+  if (!Array.isArray(entry) || entry.length < 4 || entry.length > 7) {
+    return false;
+  }
+  if (typeof entry[0] !== 'string') {
+    return false;
+  }
+  if (
+    !Number.isInteger(entry[1]) ||
+    !Number.isInteger(entry[2]) ||
+    entry[1] < 0 ||
+    entry[2] <= 0 ||
+    entry[1] + entry[2] > bodySize ||
+    typeof entry[3] !== 'string'
+  ) {
+    return false;
+  }
+  if (entry.length >= 5 && entry[4] !== 0 && entry[4] !== 1) {
+    return false;
+  }
+  if (
+    entry.length >= 6 &&
+    (!Number.isInteger(entry[5]) || entry[5] < -1 || entry[5] >= enginesLen)
+  ) {
+    return false;
+  }
+  if (entry.length >= 7 && (!Array.isArray(entry[6]) || entry[6].length > 1)) {
+    return false;
+  }
+  return true;
+}
+
+function isValidOtherMap(other, bodySize) {
+  if (other === undefined) {
+    return true;
+  }
+  if (!other || typeof other !== 'object' || Array.isArray(other)) {
+    return false;
+  }
+  for (const key of Object.keys(other)) {
+    if (!isValidSliceRef(other[key], bodySize)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidSubVersions(sub, bodySize, enginesLen) {
+  if (sub === undefined) {
+    return true;
+  }
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) {
+    return false;
+  }
+  if (!Array.isArray(sub.keys) || !sub.keys.every((k) => typeof k === 'string')) {
+    return false;
+  }
+  if (sub.versions !== undefined) {
+    if (!Array.isArray(sub.versions)) {
+      return false;
+    }
+    for (const entry of sub.versions) {
+      if (!isValidVersionTuple(entry, bodySize, enginesLen)) {
+        return false;
+      }
+    }
+  }
+  if (!isValidOtherMap(sub.other, bodySize)) {
+    return false;
+  }
+  return true;
+}
+
+function validatePackumentIndex(data, sha512, bodySize) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return false;
+  }
+  if (data.v !== PACKUMENT_INDEX_VERSION) {
+    return false;
+  }
+  if (data.integrity !== sha512) {
+    return false;
+  }
+  if (!Number.isInteger(data.bodySize) || data.bodySize !== bodySize) {
+    return false;
+  }
+  if (!Array.isArray(data.keys) || !data.keys.every((k) => typeof k === 'string')) {
+    return false;
+  }
+  if (data.engines !== undefined && !Array.isArray(data.engines)) {
+    return false;
+  }
+  const enginesLen = Array.isArray(data.engines) ? data.engines.length : 0;
+  if (data.versions !== undefined) {
+    if (!Array.isArray(data.versions)) {
+      return false;
+    }
+    for (const entry of data.versions) {
+      if (!isValidVersionTuple(entry, bodySize, enginesLen)) {
+        return false;
+      }
+    }
+  }
+  if (!isValidOtherMap(data.other, bodySize)) {
+    return false;
+  }
+  if (!isValidSubVersions(data.stagedVersions, bodySize, enginesLen)) {
+    return false;
+  }
+  if (!isValidSubVersions(data.policyRestrictions, bodySize, enginesLen)) {
+    return false;
+  }
+  return true;
+}
+
+async function readPackumentIndexFile(fs, indexPath) {
+  let handle;
+  try {
+    handle = await fs.promises.open(indexPath, 'r');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { kind: 'missing' };
+    }
+    return { kind: 'corrupt' };
+  }
+  try {
+    const [stat, raw] = await Promise.all([handle.stat(), handle.readFile('utf8')]);
+    if (!stat.isFile()) {
+      return { kind: 'corrupt' };
+    }
+    return { kind: 'ok', data: JSON.parse(raw), mtimeMs: stat.mtimeMs };
+  } catch {
+    return { kind: 'corrupt' };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function readSliceSync(fs, bodyPath, bodySize, start, len, expectedHash) {
+  if (
+    !Number.isInteger(start) ||
+    !Number.isInteger(len) ||
+    start < 0 ||
+    len <= 0 ||
+    start + len > bodySize ||
+    typeof expectedHash !== 'string'
+  ) {
+    return { ok: false };
+  }
+  let fd;
+  try {
+    fd = fs.openSync(bodyPath, 'r');
+    const buf = Buffer.allocUnsafe(len);
+    let offset = 0;
+    while (offset < len) {
+      const n = fs.readSync(fd, buf, offset, len - offset, start + offset);
+      if (n <= 0) {
+        return { ok: false };
+      }
+      offset += n;
+    }
+    if (blake3Base64(buf) !== expectedHash) {
+      return { ok: false };
+    }
+    return { ok: true, value: JSON.parse(buf.toString('utf8')) };
+  } catch {
+    return { ok: false };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close failures on read-only fd.
+      }
+    }
+  }
+}
+
+function buildVersionMapLookup(entries) {
+  const map = new Map();
+  if (Array.isArray(entries)) {
+    for (const entry of entries) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string') {
+        map.set(entry[0], entry);
+      }
+    }
+  }
+  return map;
+}
+
+function createIndexedPackument({
+  fs,
+  crypto,
+  index,
+  sha512,
+  bodyPath,
+  indexPath,
+  contentLength,
+  onFallback,
+  onCorruptBody,
+}) {
+  const packument = {};
+  const engines = Array.isArray(index.engines) ? index.engines : [];
+  const versionLookups = {
+    versions: buildVersionMapLookup(index.versions),
+    staged: buildVersionMapLookup(index.stagedVersions && index.stagedVersions.versions),
+    restricted: buildVersionMapLookup(
+      index.policyRestrictions && index.policyRestrictions.versions,
+    ),
+  };
+  const loadedVersions = {
+    versions: new Map(),
+    staged: new Map(),
+    restricted: new Map(),
+  };
+  let fullPackument = null;
+  let standIn = null;
+  let sliceReads = 0;
+
+  function hydrateFullSync(isErrorFallback) {
+    if (fullPackument !== null) {
+      return fullPackument;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(bodyPath);
+    } catch (err) {
+      onCorruptBody(err && err.code);
+      throw err;
+    }
+    const actualSha512 = `sha512-${crypto.createHash('sha512').update(raw).digest('base64')}`;
+    if (actualSha512 !== sha512) {
+      onCorruptBody('EINTEGRITY');
+      try {
+        fs.unlinkSync(bodyPath);
+      } catch {
+        // Best-effort cleanup of corrupt blob, matching cacache.
+      }
+      const err = new Error(
+        `${sha512} integrity checksum failed when using sha512: wanted ${sha512} but got ${actualSha512}`,
+      );
+      err.code = 'EINTEGRITY';
+      throw err;
+    }
+    const parsed = JSON.parse(raw.toString('utf8'));
+    if (isErrorFallback) {
+      onFallback();
+    }
+    // Keep object identity for any version manifest already returned to callers.
+    const preserve = (target, map) => {
+      if (!target || typeof target !== 'object') {
+        return;
+      }
+      for (const [ver, existing] of map) {
+        if (Object.hasOwn(target, ver)) {
+          target[ver] = existing;
+        }
+      }
+    };
+    preserve(parsed.versions, loadedVersions.versions);
+    preserve(parsed.stagedVersions && parsed.stagedVersions.versions, loadedVersions.staged);
+    preserve(
+      parsed.policyRestrictions && parsed.policyRestrictions.versions,
+      loadedVersions.restricted,
+    );
+
+    const savedContentLength = Object.hasOwn(packument, '_contentLength')
+      ? packument._contentLength
+      : undefined;
+    for (const k of Object.keys(packument)) {
+      delete packument[k];
+    }
+    for (const k of Object.keys(parsed)) {
+      Object.defineProperty(packument, k, {
+        value: parsed[k],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (savedContentLength !== undefined) {
+      packument._contentLength = savedContentLength;
+    }
+    fullPackument = parsed;
+    indexedPackuments.delete(packument);
+    return parsed;
+  }
+
+  function fullCollectionOf(parsed, col) {
+    if (col === 'versions') {
+      return parsed.versions;
+    }
+    if (col === 'staged') {
+      return parsed.stagedVersions && parsed.stagedVersions.versions;
+    }
+    if (col === 'restricted') {
+      return parsed.policyRestrictions && parsed.policyRestrictions.versions;
+    }
+    return null;
+  }
+
+  function loadVersion(col, ver) {
+    const cache = loadedVersions[col];
+    if (cache.has(ver)) {
+      return cache.get(ver);
+    }
+    if (fullPackument !== null) {
+      const target = fullCollectionOf(fullPackument, col);
+      return target ? target[ver] : undefined;
+    }
+    const entry = versionLookups[col].get(ver);
+    if (!entry) {
+      return undefined;
+    }
+    // If a consumer is walking many versions (e.g. signature identity verification),
+    // upgrade once to a full verified read instead of issuing thousands of separate preads.
+    if (sliceReads >= PACKUMENT_HYDRATE_THRESHOLD) {
+      const parsed = hydrateFullSync(false);
+      const target = fullCollectionOf(parsed, col);
+      return target ? target[ver] : undefined;
+    }
+    sliceReads += 1;
+    const res = readSliceSync(fs, bodyPath, index.bodySize, entry[1], entry[2], entry[3]);
+    if (!res.ok) {
+      const parsed = hydrateFullSync(true);
+      const target = fullCollectionOf(parsed, col);
+      return target ? target[ver] : undefined;
+    }
+    cache.set(ver, res.value);
+    return res.value;
+  }
+
+  function buildLazyVersionsObj(entries, col) {
+    const obj = {};
+    for (const entry of entries) {
+      const ver = entry[0];
+      Object.defineProperty(obj, ver, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const val = loadVersion(col, ver);
+          Object.defineProperty(obj, ver, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+          return val;
+        },
+        set(val) {
+          Object.defineProperty(obj, ver, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+    }
+    return obj;
+  }
+
+  function defineLazySlice(target, prop, sliceRef, fullGetter) {
+    Object.defineProperty(target, prop, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        let val;
+        if (fullPackument !== null) {
+          val = fullGetter(fullPackument);
+        } else {
+          const res = readSliceSync(
+            fs,
+            bodyPath,
+            index.bodySize,
+            sliceRef[0],
+            sliceRef[1],
+            sliceRef[2],
+          );
+          if (!res.ok) {
+            const parsed = hydrateFullSync(true);
+            val = fullGetter(parsed);
+          } else {
+            val = res.value;
+          }
+        }
+        Object.defineProperty(target, prop, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        return val;
+      },
+      set(val) {
+        Object.defineProperty(target, prop, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
+  }
+
+  function buildLazySubVersionsObj(subIndex, col, topKey) {
+    const sub = {};
+    const subKeys = Array.isArray(subIndex.keys) ? subIndex.keys : [];
+    const subOther = subIndex.other || {};
+    for (const k of subKeys) {
+      if (k === 'versions' && Array.isArray(subIndex.versions)) {
+        Object.defineProperty(sub, 'versions', {
+          enumerable: true,
+          configurable: true,
+          get() {
+            const val = buildLazyVersionsObj(subIndex.versions, col);
+            Object.defineProperty(sub, 'versions', {
+              value: val,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+            return val;
+          },
+          set(val) {
+            Object.defineProperty(sub, 'versions', {
+              value: val,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          },
+        });
+      } else if (k === 'message' && Object.hasOwn(subIndex, 'message')) {
+        sub.message = subIndex.message;
+      } else if (Object.hasOwn(subOther, k)) {
+        defineLazySlice(sub, k, subOther[k], (parsed) => parsed[topKey] && parsed[topKey][k]);
+      }
+    }
+    return sub;
+  }
+
+  function buildStandInVersions(entries, col) {
+    const out = {};
+    for (const entry of entries) {
+      const ver = entry[0];
+      const deprecated = entry.length >= 5 && entry[4] === 1;
+      const engIdx = entry.length >= 6 ? entry[5] : -1;
+      const hasAlt = entry.length >= 7;
+      const stub = {};
+      if (!hasAlt) {
+        stub.version = ver;
+      } else if (Array.isArray(entry[6]) && entry[6].length === 1) {
+        stub.version = entry[6][0];
+      }
+      if (deprecated) {
+        stub.deprecated = true;
+      }
+      if (engIdx >= 0 && engIdx < engines.length) {
+        stub.engines = engines[engIdx];
+      }
+      stub[STANDIN_META] = { col, key: ver, orig: stub };
+      out[ver] = stub;
+    }
+    return out;
+  }
+
+  function getStandIn() {
+    if (standIn !== null) {
+      return standIn;
+    }
+    const obj = {};
+    if (Object.hasOwn(index, 'name')) {
+      obj.name = index.name;
+    }
+    if (Object.hasOwn(index, 'distTags')) {
+      obj['dist-tags'] = index.distTags;
+    }
+    if (Object.hasOwn(index, 'time')) {
+      obj.time = index.time;
+    }
+    if (Array.isArray(index.versions)) {
+      obj.versions = buildStandInVersions(index.versions, 'versions');
+    }
+    if (index.stagedVersions && Array.isArray(index.stagedVersions.versions)) {
+      obj.stagedVersions = {
+        versions: buildStandInVersions(index.stagedVersions.versions, 'staged'),
+      };
+    }
+    if (index.policyRestrictions) {
+      const pr = {};
+      if (Object.hasOwn(index.policyRestrictions, 'message')) {
+        pr.message = index.policyRestrictions.message;
+      }
+      if (Array.isArray(index.policyRestrictions.versions)) {
+        pr.versions = buildStandInVersions(index.policyRestrictions.versions, 'restricted');
+      }
+      obj.policyRestrictions = pr;
+    }
+    standIn = obj;
+    return standIn;
+  }
+
+  const other = index.other || {};
+  for (const key of index.keys) {
+    if (key === 'name' && Object.hasOwn(index, 'name')) {
+      packument.name = index.name;
+    } else if (key === 'dist-tags' && Object.hasOwn(index, 'distTags')) {
+      packument['dist-tags'] = index.distTags;
+    } else if (key === 'time' && Object.hasOwn(index, 'time')) {
+      packument.time = index.time;
+    } else if (key === 'versions' && Array.isArray(index.versions)) {
+      Object.defineProperty(packument, 'versions', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const val = buildLazyVersionsObj(index.versions, 'versions');
+          Object.defineProperty(packument, 'versions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+          return val;
+        },
+        set(val) {
+          Object.defineProperty(packument, 'versions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+    } else if (key === 'stagedVersions' && index.stagedVersions) {
+      Object.defineProperty(packument, 'stagedVersions', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const val = buildLazySubVersionsObj(index.stagedVersions, 'staged', 'stagedVersions');
+          Object.defineProperty(packument, 'stagedVersions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+          return val;
+        },
+        set(val) {
+          Object.defineProperty(packument, 'stagedVersions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+    } else if (key === 'policyRestrictions' && index.policyRestrictions) {
+      Object.defineProperty(packument, 'policyRestrictions', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const val = buildLazySubVersionsObj(
+            index.policyRestrictions,
+            'restricted',
+            'policyRestrictions',
+          );
+          Object.defineProperty(packument, 'policyRestrictions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+          return val;
+        },
+        set(val) {
+          Object.defineProperty(packument, 'policyRestrictions', {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+      });
+    } else if (Object.hasOwn(other, key)) {
+      defineLazySlice(packument, key, other[key], (parsed) => parsed[key]);
+    }
+  }
+
+  if (contentLength !== null && Number.isFinite(contentLength)) {
+    packument._contentLength = contentLength;
+  }
+
+  indexedPackuments.set(packument, {
+    getStandIn,
+    loadVersion,
+    hydrateFullSync,
+    isHydrated: () => fullPackument !== null,
+  });
+  return packument;
+}
+
+// Wraps `npm-pick-manifest` and `npm-registry-fetch` in `require.cache` before `pacote` loads.
+// Idempotent across calls; `attachPackumentIndexRuntime` wires up the worker queue and debug stats
+// once `installExtractHook` starts.
+function installPackumentIndexHook(fs, path, npmDir) {
+  if (process.env.NPM_REFLINK_PACKUMENT_INDEX === '0') {
+    return null;
+  }
+  if (packumentIndexState) {
+    return packumentIndexState;
+  }
+  const storeRoot = storeRootOf(path);
+  if (!storeRoot) {
+    return null;
+  }
+  let pacoteDir;
+  try {
+    pacoteDir = path.dirname(require.resolve('pacote', { paths: [npmDir] }));
+  } catch {
+    return null;
+  }
+  const searchPaths = [pacoteDir, npmDir];
+  const resolveAll = (modName) => {
+    const out = new Set();
+    for (const base of searchPaths) {
+      try {
+        out.add(require.resolve(modName, { paths: [base] }));
+      } catch {
+        // Try next search path.
+      }
+    }
+    return [...out];
+  };
+
+  const pickPaths = resolveAll('npm-pick-manifest');
+  const fetchPaths = resolveAll('npm-registry-fetch');
+  if (pickPaths.length === 0 || fetchPaths.length === 0) {
+    return null;
+  }
+  let normalizeBin = null;
+  try {
+    normalizeBin = require(
+      require.resolve('npm-normalize-package-bin', {
+        paths: [path.dirname(pickPaths[0]), npmDir],
+      }),
+    );
+  } catch {
+    return null;
+  }
+  if (typeof normalizeBin !== 'function') {
+    return null;
+  }
+
+  const crypto = require('node:crypto');
+  const state = {
+    stats: { hit: 0, miss: 0, fallback: 0 },
+    queueIndex: null,
+    queued: new Map(),
+    pendingQueue: [],
+  };
+
+  const enqueueIndex = (sha512, cachePath, force) => {
+    const prev = state.queued.get(sha512);
+    if (prev === true || (prev === false && !force)) {
+      return;
+    }
+    state.queued.set(sha512, Boolean(force));
+    if (state.queueIndex) {
+      state.queueIndex(sha512, cachePath, Boolean(force));
+    } else {
+      state.pendingQueue.push([sha512, cachePath, Boolean(force)]);
+    }
+  };
+
+  let pickWrapped = false;
+  for (const pickPath of pickPaths) {
+    let origPick;
+    try {
+      origPick = require(pickPath);
+    } catch {
+      continue;
+    }
+    if (typeof origPick !== 'function') {
+      continue;
+    }
+    if (origPick.npmReflinkPackumentIndex) {
+      pickWrapped = true;
+      continue;
+    }
+    const wrappedPick = function npmReflinkPickManifest(packument, wanted, opts = {}) {
+      const idxState = packument && typeof packument === 'object' ? indexedPackuments.get(packument) : null;
+      if (!idxState) {
+        return origPick(packument, wanted, opts);
+      }
+      const pickedStandIn = origPick(idxState.getStandIn(), wanted, opts);
+      const meta = pickedStandIn && pickedStandIn[STANDIN_META];
+      if (!meta) {
+        idxState.hydrateFullSync(true);
+        return origPick(packument, wanted, opts);
+      }
+      const realManifest = idxState.loadVersion(meta.col, meta.key);
+      if (idxState.isHydrated()) {
+        return origPick(packument, wanted, opts);
+      }
+      if (pickedStandIn !== meta.orig) {
+        const copy = { ...realManifest };
+        for (const k of Object.keys(pickedStandIn)) {
+          if (!Object.hasOwn(meta.orig, k)) {
+            copy[k] = pickedStandIn[k];
+          }
+        }
+        return normalizeBin(copy);
+      }
+      return normalizeBin(realManifest);
+    };
+    Object.assign(wrappedPick, origPick);
+    wrappedPick.npmReflinkPackumentIndex = true;
+    if (require.cache[pickPath]) {
+      require.cache[pickPath].exports = wrappedPick;
+      pickWrapped = true;
+    }
+  }
+  if (!pickWrapped) {
+    return null;
+  }
+
+  let fetchWrapped = false;
+  for (const fetchPath of fetchPaths) {
+    let origFetch;
+    try {
+      origFetch = require(fetchPath);
+    } catch {
+      continue;
+    }
+    if (typeof origFetch !== 'function') {
+      continue;
+    }
+    if (origFetch.npmReflinkPackumentIndex) {
+      fetchWrapped = true;
+      continue;
+    }
+    const wrappedFetch = function npmReflinkRegFetch(uri, opts) {
+      const promise = origFetch.apply(this, arguments);
+      const isPackument = Boolean(
+        opts && opts.headers && opts.headers['pacote-req-type'] === 'packument',
+      );
+      if (!isPackument) {
+        return promise;
+      }
+      return promise.then((res) => {
+        if (!res || !res.headers || typeof res.json !== 'function') {
+          return res;
+        }
+        const status = res.headers.get('x-local-cache-status');
+        const rawCache = res.headers.get('x-local-cache');
+        if (!rawCache) {
+          return res;
+        }
+        let cachePath;
+        try {
+          cachePath = decodeURIComponent(rawCache);
+        } catch {
+          return res;
+        }
+        if (status === 'hit' || status === 'stale' || status === 'revalidated') {
+          const rawHash = res.headers.get('x-local-cache-hash');
+          const rawKey = res.headers.get('x-local-cache-key');
+          let cacheHash = null;
+          let cacheKey = null;
+          try {
+            cacheHash = rawHash ? decodeURIComponent(rawHash) : null;
+          } catch {
+            cacheHash = null;
+          }
+          try {
+            cacheKey = rawKey ? decodeURIComponent(rawKey) : null;
+          } catch {
+            cacheKey = null;
+          }
+          const sha512 = pickSha512(cacheHash);
+          const hex = sha512HexOf(sha512);
+          if (!sha512 || !hex) {
+            return res;
+          }
+          const indexPath = path.join(storeRoot, 'v2', 'packument', hex.slice(0, 2), hex.slice(2));
+          const bodyPath = path.join(
+            cachePath,
+            'content-v2',
+            'sha512',
+            hex.slice(0, 2),
+            hex.slice(2, 4),
+            hex.slice(4),
+          );
+          const origJson = res.json.bind(res);
+          res.json = async function npmReflinkPackumentJson() {
+            const [indexResult, bodyStat] = await Promise.all([
+              readPackumentIndexFile(fs, indexPath),
+              fs.promises.stat(bodyPath).catch(() => null),
+            ]);
+            if (indexResult.kind === 'missing') {
+              state.stats.miss += 1;
+              const full = await origJson();
+              enqueueIndex(sha512, cachePath, false);
+              return full;
+            }
+            if (
+              indexResult.kind !== 'ok' ||
+              !bodyStat ||
+              !bodyStat.isFile() ||
+              !validatePackumentIndex(indexResult.data, sha512, bodyStat.size)
+            ) {
+              state.stats.fallback += 1;
+              const full = await origJson();
+              enqueueIndex(sha512, cachePath, true);
+              return full;
+            }
+            if (
+              typeof indexResult.mtimeMs === 'number' &&
+              Date.now() - indexResult.mtimeMs > PACKUMENT_LRU_TOUCH_MS
+            ) {
+              const now = new Date();
+              fs.promises.utimes(indexPath, now, now).catch(() => {});
+            }
+            state.stats.hit += 1;
+            const rawLen = res.headers.get('content-length');
+            return createIndexedPackument({
+              fs,
+              crypto,
+              index: indexResult.data,
+              sha512,
+              bodyPath,
+              indexPath,
+              contentLength: rawLen ? Number(rawLen) : null,
+              onFallback: () => {
+                state.stats.fallback += 1;
+                enqueueIndex(sha512, cachePath, true);
+              },
+              onCorruptBody: (errCode) => {
+                state.stats.fallback += 1;
+                try {
+                  fs.unlinkSync(indexPath);
+                } catch {
+                  // Best-effort cleanup of stale index.
+                }
+                if ((errCode === 'ENOENT' || errCode === 'EINTEGRITY') && cacheKey) {
+                  try {
+                    const keyHash = crypto.createHash('sha256').update(cacheKey).digest('hex');
+                    const bucketPath = path.join(
+                      cachePath,
+                      'index-v5',
+                      keyHash.slice(0, 2),
+                      keyHash.slice(2, 4),
+                      keyHash.slice(4),
+                    );
+                    fs.rmSync(bucketPath, { recursive: true, force: true });
+                  } catch {
+                    // Best-effort HTTP cache invalidation, matching make-fetch-happen.
+                  }
+                }
+              },
+            });
+          };
+        } else if (
+          (status === 'miss' || status === 'updated') &&
+          res.body &&
+          typeof res.body.once === 'function'
+        ) {
+          let writtenIntegrity = null;
+          res.body.once('integrity', (i) => {
+            writtenIntegrity = pickSha512(String(i));
+          });
+          const origJson = res.json.bind(res);
+          res.json = async function npmReflinkPackumentMissJson() {
+            const full = await origJson();
+            if (writtenIntegrity) {
+              enqueueIndex(writtenIntegrity, cachePath, false);
+            }
+            return full;
+          };
+        }
+        return res;
+      });
+    };
+    Object.assign(wrappedFetch, origFetch);
+    wrappedFetch.npmReflinkPackumentIndex = true;
+    if (require.cache[fetchPath]) {
+      require.cache[fetchPath].exports = wrappedFetch;
+      fetchWrapped = true;
+    }
+  }
+  if (!fetchWrapped) {
+    return null;
+  }
+
+  packumentIndexState = state;
+  debugLog('packument index hook installed');
+  return state;
+}
+
+function attachPackumentIndexRuntime(state, queueIndex) {
+  if (!state) {
+    return;
+  }
+  state.queueIndex = queueIndex;
+  if (state.pendingQueue.length > 0) {
+    const queued = state.pendingQueue.splice(0);
+    for (const [sha512, cachePath, force] of queued) {
+      queueIndex(sha512, cachePath, force);
+    }
+  }
+}
+
 function installExtractHook(
   fs,
   path,
@@ -4155,6 +5322,7 @@ function installExtractHook(
   probedSources = new Map(),
   startedAt = Date.now(),
 ) {
+  const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   let pacote;
   let getFetcher;
   let pacotePath;
@@ -4945,6 +6113,15 @@ function installExtractHook(
     return client;
   }
 
+  attachPackumentIndexRuntime(packumentIndex, (sha512, cachePath, force) => {
+    const worker = ensureClient({ cache: cachePath });
+    if (worker && !worker.dead) {
+      worker
+        .request({ op: 'packument-index', integrity: sha512, cachePath, force })
+        .catch(() => {});
+    }
+  });
+
   // Serves a Git dependency from the Package Store when an earlier install recorded what npm
   // prepared for the same key. On a miss npm clones (or downloads), prepares, and packs as usual,
   // and the worker then ingests the packed tarball pacote cached in `_cacache` without delaying
@@ -5164,6 +6341,14 @@ function installExtractHook(
     debugLog(
       `extract hook: hits=${stats.hit}${stats.prefetched ? ` (${stats.prefetched} prefetched)` : ''} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.bridge ? ` bridged=${stats.bridge}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
     );
+    if (
+      packumentIndex &&
+      (packumentIndex.stats.hit || packumentIndex.stats.miss || packumentIndex.stats.fallback)
+    ) {
+      debugLog(
+        `packument index: hits=${packumentIndex.stats.hit} misses=${packumentIndex.stats.miss} fallbacks=${packumentIndex.stats.fallback}`,
+      );
+    }
   });
   debugLog('extract hook installed');
   return stats;

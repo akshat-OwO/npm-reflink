@@ -44,6 +44,10 @@ _Avoid_: cached package, store folder, package blob
 The record in the Package Store (`<store>/v2/integrity`) of SHA-512 integrities that npm verified for lockfile entries that have no `integrity` or only a `sha1-` one, keyed by the tarball URL npm fetches, the packument URL and version, or the SHA-1.
 _Avoid_: integrity cache, sha cache
 
+**Packument Index**:
+The record in the Package Store of what version selection reads from a packument npm cached (its dist-tags, publish times, and each version's deprecation and engines), keyed by the integrity of the cached packument body, so a warm resolving install picks versions without parsing the whole packument.
+_Avoid_: packument cache, metadata cache, packument digest
+
 **Git Memo**:
 The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
 _Avoid_: git cache, prepared cache, git index
