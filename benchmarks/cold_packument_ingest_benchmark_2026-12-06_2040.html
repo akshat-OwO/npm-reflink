@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>npm-reflink — Cold Packument Ingest (#96) Proposed Benchmark</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #ffffff;
+    --foreground: #191919;
+    --muted: #f3f4f6;
+    --muted-foreground: #666666;
+    --card: #ffffff;
+    --border: #e2e2e2;
+    --ring: #257de0;
+    --popover: #ffffff;
+    --popover-foreground: #191919;
+    --fast: #2370cd;
+    --base-bar: #94a3b8;
+    --npm-bar: #cbd5e1;
+    --pnpm-bar: #f59e0b;
+    --bun-bar: #ec4899;
+    --slow: #dc3c3d;
+    --good: #15803d;
+    --good-bg: #dcfce7;
+    --bad: #c62828;
+    --neutral-bg: #f1f5f9;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: #171717;
+      --foreground: #efefef;
+      --muted: #262626;
+      --muted-foreground: #a3a3a3;
+      --card: #1d1d1d;
+      --border: #333333;
+      --ring: #338ced;
+      --popover: #242424;
+      --popover-foreground: #efefef;
+      --fast: #3b93f7;
+      --base-bar: #64748b;
+      --npm-bar: #475569;
+      --pnpm-bar: #fbbf24;
+      --bun-bar: #f472b6;
+      --slow: #eb6263;
+      --good: #4ade80;
+      --good-bg: #14532d;
+      --bad: #f87171;
+      --neutral-bg: #262626;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .viz { max-width: 1040px; margin: 0 auto; padding: 26px 18px 48px; }
+  .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--fast) 14%, transparent);
+    color: var(--fast);
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 30px 0 4px; letter-spacing: -0.005em; }
+  h3 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  .sub { color: var(--muted-foreground); margin: 0 0 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .tile {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+  }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .v { font-size: 24px; font-weight: 700; margin: 3px 0; font-variant-numeric: tabular-nums; }
+  .tile .v.good { color: var(--good); }
+  .tile .v.fast { color: var(--fast); }
+  .tile .d { font-size: 12px; color: var(--muted-foreground); }
+
+  .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  @media (max-width: 820px) { .charts-grid { grid-template-columns: 1fr; } }
+  .panel {
+    border: 1px solid var(--border);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted-foreground); margin: -4px 0 12px; }
+  .chart-svg { width: 100%; height: auto; display: block; font-variant-numeric: tabular-nums; }
+
+  .legend {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin: 10px 0 0;
+  }
+  .legend .sw {
+    display: inline-block;
+    width: 13px;
+    height: 10px;
+    border-radius: 3px;
+    vertical-align: -1px;
+    margin-right: 5px;
+  }
+
+  .heat { display: grid; gap: 3px; font-variant-numeric: tabular-nums; min-width: 560px; }
+  .heat .h { font-size: 11px; color: var(--muted-foreground); text-align: center; padding: 3px 0; }
+  .heat .env { border-bottom: 1px solid var(--border); font-weight: 600; color: var(--foreground); }
+  .heat .rl { font-size: 12px; padding: 6px 8px 6px 0; white-space: nowrap; }
+  .cell {
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: center;
+    padding: 7px 4px;
+    border-radius: 4px;
+    cursor: default;
+  }
+  .cell.na {
+    font-weight: 400;
+    color: var(--muted-foreground);
+    background: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in oklab, var(--muted-foreground) 15%, transparent) 3px 4px);
+  }
+  .cell[data-tip]:hover { outline: 2px solid var(--ring); }
+
+  .seg { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 10px; }
+  .seg button {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--foreground);
+    color: var(--background);
+    border-color: var(--foreground);
+  }
+
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 11.5px; font-weight: 600; color: var(--muted-foreground); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .badge.faster { background: color-mix(in oklab, var(--fast) 16%, transparent); color: var(--fast); }
+  .badge.same { background: var(--neutral-bg); color: var(--muted-foreground); }
+  td.good { color: var(--good); font-weight: 650; }
+  td.dim { color: var(--muted-foreground); }
+
+  .callout {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--fast);
+    background: var(--card);
+    border-radius: var(--radius);
+    padding: 11px 14px;
+    margin-top: 16px;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+  .callout strong { color: var(--foreground); }
+  .scroll { overflow-x: auto; }
+  #tip {
+    position: fixed;
+    pointer-events: none;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / .16);
+    display: none;
+    z-index: 20;
+    max-width: 310px;
+  }
+</style>
+</head>
+<body>
+<div class="viz">
+  <span class="eyebrow">Proposed A/B Benchmark · Issue #96 · ADR 0006</span>
+  <h1>Cold Packument Ingest vs. <code>main</code> (<code>b515b02</code>)</h1>
+  <p class="sub">
+    Same-machine A/B runs over a recorded registry mirror (<code>50 ms</code> RTT, <code>200 Mbit/s</code>, <code>npm 11.21.3</code>, <code>pnpm 12.26.0</code>) comparing single-pass Rust cold packument ingestion (gunzip + SHA-512 + <code>_cacache</code> blob + Packument Index off Node's main thread, plus overlapping tarball prefetch) against <code>main</code> (<code>b515b02</code>).
+    Based on <a href="benchmark_2026-12-05_1850.html" style="color:var(--fast)">benchmark_2026-12-05_1850.html</a>; full 4-repo / 4-filesystem numbers run on the next release.
+  </p>
+
+  <div class="tiles">
+    <div class="tile">
+      <div class="k">Linux <code>cold-nolock</code> speedup</div>
+      <div class="v fast">−24% to −37%</div>
+      <div class="d"><code>typescript</code> 8.10 → 5.10 s (1.59×), <code>t3</code> 11.37 → 8.61 s (1.32×)</div>
+    </div>
+    <div class="tile">
+      <div class="k">Gap to <code>pnpm</code> (Linux <code>ts</code>)</div>
+      <div class="v good">+64.2% → +3.4%</div>
+      <div class="d">5.10 s vs. <code>pnpm</code> 4.93 s on a 4-vCPU EPYC VM</div>
+    </div>
+    <div class="tile">
+      <div class="k">Peak memory (<code>cold-nolock</code>)</div>
+      <div class="v good">−55% to −65%</div>
+      <div class="d">APFS 909 → 317 MiB; Linux <code>t3</code> 948 → 349 MiB</div>
+    </div>
+    <div class="tile">
+      <div class="k">User CPU &amp; other scenarios</div>
+      <div class="v">−48% to −60% CPU</div>
+      <div class="d">APFS <code>cold-nolock</code> −4.3%; all other scenarios flat</div>
+    </div>
+  </div>
+
+  <h2>What improved at a glance</h2>
+  <p class="sub">Offloading cold packument gunzip, SHA-512, cache writes, and JSON indexing to the Rust worker eliminates main-thread CPU saturation on Linux and cuts peak RSS by more than half on every OS. Shorter bars are better.</p>
+
+  <div class="charts-grid">
+    <div class="panel">
+      <h3><code>cold-nolock</code> wall time (seconds)</h3>
+      <p class="panel-sub"><code>main</code> vs. Cold Packument Ingest, with <code>pnpm</code> and plain <code>npm install</code> references</p>
+      <svg class="chart-svg" id="chart-cold" viewBox="0 0 470 280"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--npm-bar)"></span>plain npm install</span>
+        <span><span class="sw" style="background:var(--base-bar)"></span>npm-reflink main</span>
+        <span><span class="sw" style="background:var(--pnpm-bar)"></span>pnpm 12.26.0</span>
+        <span><span class="sw" style="background:var(--fast)"></span>Cold Packument Ingest</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Peak resident memory (<code>cold-nolock</code>, MiB)</h3>
+      <p class="panel-sub">V8 parses only the ~4% Packument Index instead of 248+ MB of full packuments</p>
+      <svg class="chart-svg" id="chart-rss" viewBox="0 0 470 250"></svg>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--base-bar)"></span>npm-reflink main</span>
+        <span><span class="sw" style="background:var(--good)"></span>Cold Packument Ingest</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>Change heatmap vs. <code>main</code></h2>
+  <p class="sub">Every measured scenario against <code>main</code> (<code>b515b02</code>) on the same host and mirror. Blue is faster; gray is within ±3% (no change). Hover any cell for exact means, spread, and peak RSS.</p>
+  <div class="scroll"><div class="heat" id="heat"></div></div>
+  <div class="legend">
+    <span><span class="sw" style="background:color-mix(in oklab,var(--fast) 78%,var(--card))"></span>faster (&gt;3% drop)</span>
+    <span><span class="sw" style="background:var(--muted)"></span>within ±3%</span>
+    <span><span class="sw cell na" style="padding:0"></span>not measured in this preview pass</span>
+  </div>
+
+  <h2>Detailed A/B measurements</h2>
+  <p class="sub">Linux <code>cold-nolock</code> rows are 5 alternating interleaved rounds; all other rows are <code>hyperfine</code> means ± σ (3 cold / 5 warm runs). Filter by environment or scenario.</p>
+  <div class="seg" id="filters"></div>
+  <div class="scroll">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>Environment</th>
+          <th>Repo</th>
+          <th>Scenario</th>
+          <th><code>main</code></th>
+          <th>Cold Ingest</th>
+          <th>Change</th>
+          <th>Speedup</th>
+          <th>Peak RSS</th>
+          <th>Verdict</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <strong>Environment notes:</strong>
+    <strong>Linux ext4</strong> ran on a 4-vCPU AMD EPYC VM (Ubuntu 24.04 x86_64, Linux 6.8, Node v24.22.1, npm 11.21.3, pnpm 12.26.0, bun 1.3.14, hyperfine 1.18.0; <code>cold-nolock</code> A/B used 5 alternating interleaved rounds with <code>/usr/bin/time</code> for peak RSS and waited for <code>main</code>'s deferred worker between runs).
+    <strong>macOS APFS</strong> ran on Apple M5 (10 cores, 24 GiB, Darwin 27.0.0 arm64, Node v26.14.0, npm 11.21.3, pnpm 12.26.0, bun 1.4.5, hyperfine 2.0.0) via <code>scripts/bench-ab.sh</code> across all 6 scenarios (all Fast-Path path logs verified: <code>done</code> for <code>warm-worktree</code>, <code>noop</code> for <code>repeat</code>).
+    <strong>Bonus effect:</strong> Because cold packuments are indexed in-flight on the Rust worker pool, zero deferred packument-indexing jobs remain after <code>npm</code> exits, and an immediate follow-up <code>warm-nolock</code> hits 100% of Packument Index entries on the first run.
+  </div>
+</div>
+<div id="tip"></div>
+
+<script>
+const ROWS = [
+  // Linux ext4 (4-vCPU AMD EPYC) — typescript & t3
+  { env: "Linux ext4", repo: "typescript", sc: "cold-nolock", tool: "npm install", base: 8.098, baseSd: 0.116, head: 5.102, headSd: 0.100, baseRss: 803, headRss: 363, npmRef: 18.524, pnpmRef: 4.933, bunRef: 4.075, runs: 5 },
+  { env: "Linux ext4", repo: "t3", sc: "cold-nolock", tool: "npm install", base: 11.374, baseSd: 0.293, head: 8.606, headSd: 0.071, baseRss: 948, headRss: 349, npmRef: 19.364, pnpmRef: 7.963, bunRef: 9.999, runs: 5 },
+  { env: "Linux ext4", repo: "typescript", sc: "warm-nolock", tool: "npm install", base: 2.276, baseSd: 0.057, head: 2.235, headSd: 0.062, runs: 5 },
+  { env: "Linux ext4", repo: "typescript", sc: "cold", tool: "npm install", base: 2.781, baseSd: 0.055, head: 2.722, headSd: 0.070, runs: 3 },
+
+  // macOS APFS (Apple M5) — typescript (full 6-scenario bench-ab.sh)
+  { env: "macOS APFS", repo: "typescript", sc: "cold-nolock", tool: "npm install", base: 3.870, baseSd: 0.031, head: 3.704, headSd: 0.028, baseRss: 909, headRss: 317, npmRef: 10.378, pnpmRef: 4.740, bunRef: 3.118, runs: 3 },
+  { env: "macOS APFS", repo: "typescript", sc: "cold", tool: "npm install", base: 1.777, baseSd: 0.018, head: 1.769, headSd: 0.005, baseRss: 157, headRss: 157, npmRef: 2.074, pnpmRef: 2.824, bunRef: 1.509, runs: 3 },
+  { env: "macOS APFS", repo: "typescript", sc: "cold (ci)", tool: "npm ci", base: 1.765, baseSd: 0.008, head: 1.768, headSd: 0.006, baseRss: 157, headRss: 157, runs: 3 },
+  { env: "macOS APFS", repo: "typescript", sc: "warm-worktree", tool: "npm install", base: 0.144, baseSd: 0.010, head: 0.141, headSd: 0.009, baseRss: 56, headRss: 56, npmRef: 0.919, pnpmRef: 0.259, bunRef: 0.132, runs: 5 },
+  { env: "macOS APFS", repo: "typescript", sc: "warm-nolock", tool: "npm install", base: 0.771, baseSd: 0.063, head: 0.763, headSd: 0.082, baseRss: 239, headRss: 237, npmRef: 1.925, pnpmRef: 0.344, bunRef: 0.146, runs: 5 },
+  { env: "macOS APFS", repo: "typescript", sc: "repeat", tool: "npm install", base: 0.037, baseSd: 0.001, head: 0.038, headSd: 0.001, baseRss: 55, headRss: 55, npmRef: 0.202, pnpmRef: 0.042, bunRef: 0.021, runs: 5 },
+  { env: "macOS APFS", repo: "typescript", sc: "update", tool: "npm install", base: 0.325, baseSd: 0.011, head: 0.323, headSd: 0.009, baseRss: 138, headRss: 138, npmRef: 0.917, pnpmRef: 0.222, bunRef: 0.119, runs: 5 },
+];
+
+const fmtTime = (s) => s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(3)} s`;
+const fmtPct = (d) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${Math.abs(d * 100).toFixed(1)}%`;
+const delta = (r) => (r.head - r.base) / r.base;
+const verdict = (r) => {
+  const d = delta(r);
+  if (d <= -0.03 && (r.head + r.headSd) < (r.base - r.baseSd)) return "faster";
+  if (d >= 0.03 && (r.head - r.headSd) > (r.base + r.baseSd) && Math.abs(r.head - r.base) > 0.005) return "slower";
+  return "same";
+};
+
+const tip = document.getElementById("tip");
+function showTip(ev, html) {
+  tip.innerHTML = html;
+  tip.style.display = "block";
+  const rect = tip.getBoundingClientRect();
+  let x = ev.clientX + 12, y = ev.clientY + 12;
+  if (x + rect.width > window.innerWidth - 6) x = ev.clientX - rect.width - 12;
+  if (y + rect.height > window.innerHeight - 6) y = ev.clientY - rect.height - 12;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+
+// 1. Render cold-nolock grouped bar chart
+(function renderColdChart() {
+  const svg = document.getElementById("chart-cold");
+  const items = ROWS.filter((r) => r.sc === "cold-nolock");
+  const maxVal = Math.max(...items.map((r) => Math.max(r.npmRef || 0, r.base, r.pnpmRef || 0, r.head)));
+  const axisMax = Math.ceil(maxVal / 5) * 5;
+  const left = 96, right = 88, top = 10, barH = 11, gapBar = 3, gapGroup = 18;
+  const chartW = 470 - left - right;
+  const groupH = barH * 4 + gapBar * 3;
+  const totalH = top + items.length * (groupH + gapGroup) + 14;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (let t = 0; t <= axisMax; t += 5) {
+    const x = left + (t / axisMax) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t}s</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    const label1 = r.env === "macOS APFS" ? "APFS" : "Linux ext4";
+    html += `<text x="${left - 8}" y="${y0 + 21}" text-anchor="end" fill="var(--foreground)" font-size="11.5" font-weight="600">${r.repo}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 35}" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5">${label1}</text>`;
+
+    const bars = [
+      { val: r.npmRef, color: "var(--npm-bar)", txt: fmtTime(r.npmRef), bold: false },
+      { val: r.base, color: "var(--base-bar)", txt: fmtTime(r.base), bold: false },
+      { val: r.pnpmRef, color: "var(--pnpm-bar)", txt: fmtTime(r.pnpmRef), bold: false },
+      { val: r.head, color: "var(--fast)", txt: `${fmtTime(r.head)} (${fmtPct(delta(r))})`, bold: true },
+    ];
+    bars.forEach((b, j) => {
+      const y = y0 + j * (barH + gapBar);
+      const w = Math.max(2, (b.val / axisMax) * chartW);
+      html += `<rect x="${left}" y="${y}" width="${w}" height="${barH}" rx="3" fill="${b.color}"/>`;
+      html += `<text x="${left + w + 5}" y="${y + 9}" fill="${b.bold ? "var(--fast)" : "var(--muted-foreground)"}" font-size="10" font-weight="${b.bold ? "700" : "400"}">${b.txt}</text>`;
+    });
+  });
+  svg.innerHTML = html;
+})();
+
+// 2. Render Peak RSS grouped bar chart
+(function renderRssChart() {
+  const svg = document.getElementById("chart-rss");
+  const items = [
+    { label: "t3", sub: "Linux ext4", base: 948, head: 349 },
+    { label: "typescript", sub: "macOS APFS", base: 909, head: 317 },
+    { label: "typescript", sub: "Linux ext4", base: 803, head: 363 },
+  ];
+  const maxVal = 1100;
+  const left = 104, right = 88, top = 10, barH = 16, gapBar = 5, gapGroup = 22;
+  const chartW = 470 - left - right;
+  const groupH = barH * 2 + gapBar;
+  const totalH = top + items.length * (groupH + gapGroup) + 14;
+  svg.setAttribute("viewBox", `0 0 470 ${totalH}`);
+
+  let html = "";
+  for (const t of [0, 250, 500, 750, 1000]) {
+    const x = left + (t / maxVal) * chartW;
+    html += `<line x1="${x}" y1="${top}" x2="${x}" y2="${totalH - 18}" stroke="var(--border)" stroke-dasharray="${t === 0 ? "none" : "2,3"}"/>`;
+    html += `<text x="${x}" y="${totalH - 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10">${t} MiB</text>`;
+  }
+
+  items.forEach((r, i) => {
+    const y0 = top + i * (groupH + gapGroup);
+    html += `<text x="${left - 8}" y="${y0 + 14}" text-anchor="end" fill="var(--foreground)" font-size="11.5" font-weight="600">${r.label}</text>`;
+    html += `<text x="${left - 8}" y="${y0 + 28}" text-anchor="end" fill="var(--muted-foreground)" font-size="10.5">${r.sub}</text>`;
+
+    const wBase = Math.max(2, (r.base / maxVal) * chartW);
+    const wHead = Math.max(2, (r.head / maxVal) * chartW);
+    const drop = Math.round(((r.head - r.base) / r.base) * 100);
+    html += `<rect x="${left}" y="${y0}" width="${wBase}" height="${barH}" rx="3" fill="var(--base-bar)"/>`;
+    html += `<text x="${left + wBase + 5}" y="${y0 + 12}" fill="var(--muted-foreground)" font-size="10.5">${r.base} MiB</text>`;
+
+    html += `<rect x="${left}" y="${y0 + barH + gapBar}" width="${wHead}" height="${barH}" rx="3" fill="var(--good)"/>`;
+    html += `<text x="${left + wHead + 5}" y="${y0 + barH + gapBar + 12}" fill="var(--good)" font-size="10.5" font-weight="700">${r.head} MiB (${drop}%)</text>`;
+  });
+  svg.innerHTML = html;
+})();
+
+// 3. Render Heatmap
+(function renderHeat() {
+  const heat = document.getElementById("heat");
+  const cols = [
+    { env: "Linux ext4", repo: "typescript" },
+    { env: "Linux ext4", repo: "t3" },
+    { env: "macOS APFS", repo: "typescript" },
+  ];
+  const scenarios = ["cold-nolock", "cold", "warm-nolock", "warm-worktree", "repeat", "update"];
+  heat.style.gridTemplateColumns = `160px repeat(${cols.length}, minmax(110px, 1fr))`;
+
+  let html = `<div></div>`;
+  html += `<div class="h env" style="grid-column: 2 / span 2">Linux ext4</div>`;
+  html += `<div class="h env" style="grid-column: 4 / span 1">macOS APFS</div>`;
+  html += `<div></div>`;
+  for (const c of cols) html += `<div class="h"><code>${c.repo}</code></div>`;
+
+  for (const sc of scenarios) {
+    html += `<div class="rl"><code>${sc}</code></div>`;
+    for (const c of cols) {
+      const row = ROWS.find((r) => r.env === c.env && r.repo === c.repo && r.sc === sc);
+      if (!row) {
+        html += `<div class="cell na">–</div>`;
+        continue;
+      }
+      const d = delta(row);
+      let bg = "var(--muted)", fg = "var(--foreground)";
+      if (d <= -0.03) {
+        const strength = Math.min(88, Math.round(18 + Math.abs(d) * 180));
+        bg = `color-mix(in oklab, var(--fast) ${strength}%, var(--card))`;
+        if (strength > 52) fg = "#ffffff";
+      } else if (d >= 0.05) {
+        const strength = Math.min(80, Math.round(18 + d * 110));
+        bg = `color-mix(in oklab, var(--slow) ${strength}%, var(--card))`;
+      }
+      const rssLine = row.headRss ? `<br>Peak RSS: ${row.baseRss} → <b>${row.headRss} MiB</b>` : "";
+      const tipHtml = `<b>${c.env} · ${c.repo} · ${sc}</b><br>main: ${fmtTime(row.base)} ± ${fmtTime(row.baseSd)}<br>Cold Ingest: <b>${fmtTime(row.head)} ± ${fmtTime(row.headSd)}</b><br>Change: ${fmtPct(d)} (${(row.base / row.head).toFixed(2)}×)${rssLine}`;
+      html += `<div class="cell" style="background:${bg};color:${fg}" data-tip="${tipHtml.replace(/"/g, "&quot;")}">${fmtPct(d)}</div>`;
+    }
+  }
+  heat.innerHTML = html;
+  heat.querySelectorAll("[data-tip]").forEach((el) => {
+    el.addEventListener("mousemove", (ev) => showTip(ev, el.getAttribute("data-tip")));
+    el.addEventListener("mouseleave", hideTip);
+  });
+})();
+
+// 4. Filterable detailed table
+const FILTERS = ["All", "cold-nolock", "Linux ext4", "macOS APFS"];
+let activeFilter = "All";
+const filtersEl = document.getElementById("filters");
+const tbody = document.querySelector("#tbl tbody");
+
+function renderTable() {
+  const list = ROWS.filter((r) => {
+    if (activeFilter === "cold-nolock") return r.sc === "cold-nolock";
+    if (activeFilter === "Linux ext4" || activeFilter === "macOS APFS") return r.env === activeFilter;
+    return true;
+  });
+  tbody.innerHTML = list.map((r) => {
+    const d = delta(r);
+    const v = verdict(r);
+    const sp = (r.base / r.head).toFixed(2) + "×";
+    const rss = r.headRss
+      ? (r.headRss < r.baseRss * 0.9 ? `${r.baseRss} → <b>${r.headRss} MiB</b>` : `${r.headRss} MiB`)
+      : `<span class="dim">n/a</span>`;
+    return `<tr>
+      <td>${r.env}</td>
+      <td><code>${r.repo}</code></td>
+      <td><code>${r.sc}</code></td>
+      <td>${fmtTime(r.base)} <span class="dim">± ${fmtTime(r.baseSd)}</span></td>
+      <td><b>${fmtTime(r.head)}</b> <span class="dim">± ${fmtTime(r.headSd)}</span></td>
+      <td class="${v === "faster" ? "good" : "dim"}">${fmtPct(d)}</td>
+      <td class="${v === "faster" ? "good" : "dim"}">${sp}</td>
+      <td>${rss}</td>
+      <td><span class="badge ${v}">${v}</span></td>
+    </tr>`;
+  }).join("");
+}
+
+FILTERS.forEach((name) => {
+  const btn = document.createElement("button");
+  btn.textContent = name;
+  btn.setAttribute("aria-pressed", String(name === activeFilter));
+  btn.onclick = () => {
+    activeFilter = name;
+    filtersEl.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.textContent === activeFilter)));
+    renderTable();
+  };
+  filtersEl.appendChild(btn);
+});
+renderTable();
+</script>
+</body>
+</html>

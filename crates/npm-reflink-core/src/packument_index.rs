@@ -18,18 +18,20 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use flate2::read::MultiGzDecoder;
 use serde::{Serialize, Serializer, ser::SerializeSeq as _};
 use serde_json::Value;
+use sha2::{Digest as _, Sha512};
 use thiserror::Error;
 
 use crate::{
-    cacache::read_verified_content,
+    cacache::{content_path, read_verified_content},
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
 };
 
@@ -41,6 +43,9 @@ pub const PACKUMENT_INDEX_FORMAT_VERSION: u32 = 1;
 
 /// Maximum JSON nesting depth accepted while scanning a packument.
 const MAX_JSON_DEPTH: usize = 128;
+
+/// Upper bound on uncompressed packument size accepted during raw ingestion (512 MiB).
+const MAX_PACKUMENT_BYTES: u64 = 512 * 1024 * 1024;
 
 static INDEX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -69,6 +74,33 @@ pub enum PackumentIndexError {
         #[source]
         source: serde_json::Error,
     },
+
+    /// The HTTP `Content-Encoding` on a raw packument response is not supported by Rust ingestion.
+    #[error("unsupported packument content encoding `{encoding}`")]
+    UnsupportedEncoding { encoding: String },
+
+    /// Decompressing a gzipped raw packument failed or exceeded the safety limit.
+    #[error("failed to decompress packument `{path}`: {source}")]
+    Decompress {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Outcome of [`PackumentIndexStore::ingest_raw_packument`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestRawOutcome {
+    /// Verified SHA-512 integrity of the uncompressed packument body.
+    pub integrity: Integrity,
+    /// Uncompressed byte length of the packument body.
+    pub size: u64,
+    /// Path to the published `_cacache` content blob.
+    pub body_path: PathBuf,
+    /// Path to the Packument Index file in `<store>/v2/packument`.
+    pub index_path: PathBuf,
+    /// Whether a valid Packument Index was built (or already existed) for this body.
+    pub indexed: bool,
 }
 
 /// Outcome of [`PackumentIndexStore::build_from_cacache`].
@@ -151,6 +183,120 @@ impl PackumentIndexStore {
             })?;
         write_atomic(&target, &encoded)?;
         Ok(BuildOutcome::Built)
+    }
+
+    /// Decompresses a raw HTTP packument body (if `gzip`/`x-gzip`), hashes it with SHA-512,
+    /// atomically publishes the uncompressed body into `_cacache`, and builds + atomically
+    /// publishes its Packument Index in a single pass.
+    ///
+    /// When `delete_src` is `true`, `src_path` is removed on every exit path once validated as a
+    /// regular file. Non-indexable bodies (e.g. invalid JSON) still publish their `_cacache` blob
+    /// and return `indexed: false` so the caller can reproduce npm's exact parse error.
+    pub fn ingest_raw_packument(
+        &self,
+        src_path: &Path,
+        encoding: Option<&str>,
+        cacache_dir: &Path,
+        delete_src: bool,
+    ) -> Result<IngestRawOutcome, PackumentIndexError> {
+        struct CleanupFile(Option<PathBuf>);
+        impl Drop for CleanupFile {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        let meta = fs::symlink_metadata(src_path).map_err(|source| PackumentIndexError::Io {
+            path: src_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(PackumentIndexError::Io {
+                path: src_path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "raw packument source must be a regular file",
+                ),
+            });
+        }
+        let _cleanup = CleanupFile(delete_src.then(|| src_path.to_path_buf()));
+
+        let normalized_encoding = encoding.map(|enc| enc.trim().to_ascii_lowercase());
+        let is_gzip = match normalized_encoding.as_deref() {
+            None | Some("" | "identity") => false,
+            Some("gzip" | "x-gzip") => true,
+            Some(other) => {
+                return Err(PackumentIndexError::UnsupportedEncoding {
+                    encoding: other.to_owned(),
+                });
+            }
+        };
+
+        let raw = fs::read(src_path).map_err(|source| PackumentIndexError::Io {
+            path: src_path.to_path_buf(),
+            source,
+        })?;
+
+        let uncompressed = if is_gzip {
+            let mut decoder = MultiGzDecoder::new(&raw[..]).take(MAX_PACKUMENT_BYTES + 1);
+            let mut out = Vec::with_capacity(raw.len().saturating_mul(5).min(16 * 1024 * 1024));
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|source| PackumentIndexError::Decompress {
+                    path: src_path.to_path_buf(),
+                    source,
+                })?;
+            if out.len() as u64 > MAX_PACKUMENT_BYTES {
+                return Err(PackumentIndexError::Decompress {
+                    path: src_path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("decompressed packument exceeds {MAX_PACKUMENT_BYTES} byte limit"),
+                    ),
+                });
+            }
+            out
+        } else {
+            if raw.len() as u64 > MAX_PACKUMENT_BYTES {
+                return Err(PackumentIndexError::Decompress {
+                    path: src_path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("packument exceeds {MAX_PACKUMENT_BYTES} byte limit"),
+                    ),
+                });
+            }
+            raw
+        };
+
+        let digest: [u8; 64] = Sha512::digest(&uncompressed).into();
+        let integrity = Integrity::from_sha512_bytes(digest);
+        let body_path = content_path(cacache_dir, &integrity);
+        if !body_path.is_file() {
+            write_cacache_content_atomic(&body_path, &uncompressed)?;
+        }
+
+        let index_path = self.index_path(&integrity);
+        let indexed = if index_path.is_file() {
+            true
+        } else if let Ok(index) = build_from_bytes(integrity, &uncompressed) {
+            let encoded = serde_json::to_vec(&index)
+                .map_err(|source| PackumentIndexError::Serialize { integrity, source })?;
+            write_atomic(&index_path, &encoded)?;
+            true
+        } else {
+            false
+        };
+
+        Ok(IngestRawOutcome {
+            integrity,
+            size: uncompressed.len() as u64,
+            body_path,
+            index_path,
+            indexed,
+        })
     }
 }
 
@@ -951,13 +1097,60 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> 
     Ok(())
 }
 
+/// Atomically publishes an uncompressed `_cacache` content blob at `target` without overwriting an
+/// existing content-addressed entry.
+fn write_cacache_content_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(PackumentIndexError::Io {
+            path: target.to_path_buf(),
+            source: io::Error::other("cacache content path has no parent"),
+        });
+    };
+    fs::create_dir_all(parent).map_err(|source| PackumentIndexError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let tmp = parent.join(format!(
+        "{STAGING_PREFIX}{}-{}-{}",
+        std::process::id(),
+        INDEX_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        name.to_string_lossy()
+    ));
+    let write = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        match fs::hard_link(&tmp, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Ok(())
+            }
+            Err(_) => fs::rename(&tmp, target),
+        }
+    })();
+    if let Err(source) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(PackumentIndexError::Io {
+            path: target.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest as _, Sha512};
+    use flate2::{Compression, write::GzEncoder};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cacache::content_path;
 
     fn sha512_integrity(bytes: &[u8]) -> Integrity {
         let digest: [u8; 64] = Sha512::digest(bytes).into();
@@ -1274,5 +1467,132 @@ mod tests {
             0o600,
             "rebuilt packument index file must still be owner-only (0600)"
         );
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn ingest_raw_packument_handles_uncompressed_and_multi_member_gzip() {
+        let tmp = TempDir::new().unwrap();
+        let store = PackumentIndexStore::new(&tmp.path().join("store"));
+        let cacache_dir = tmp.path().join("_cacache");
+        let body = br#"{"name":"cold-pkg","dist-tags":{"latest":"1.0.0"},"time":{"1.0.0":"2026-01-01T00:00:00.000Z"},"versions":{"1.0.0":{"name":"cold-pkg","version":"1.0.0","dist":{"tarball":"https://example.test/cold-1.0.0.tgz"}}}}"#;
+        let expected_integrity = sha512_integrity(body);
+
+        // 1. Uncompressed with delete_src=false keeps staging file and writes blob + index.
+        let raw_path = tmp.path().join("raw.json");
+        fs::write(&raw_path, body).unwrap();
+        let out = store
+            .ingest_raw_packument(&raw_path, None, &cacache_dir, false)
+            .unwrap();
+        assert_eq!(out.integrity, expected_integrity);
+        assert_eq!(out.size, body.len() as u64);
+        assert!(out.indexed);
+        assert!(raw_path.is_file(), "delete_src=false must preserve source");
+        assert_eq!(fs::read(&out.body_path).unwrap(), body);
+        let parsed: Value = serde_json::from_slice(&fs::read(&out.index_path).unwrap()).unwrap();
+        assert_eq!(parsed["name"], "cold-pkg");
+
+        // 2. Multi-member gzip (`x-gzip`) with delete_src=true into a fresh cache/store.
+        let store2 = PackumentIndexStore::new(&tmp.path().join("store2"));
+        let cacache2 = tmp.path().join("_cacache2");
+        let mid = body.len() / 2;
+        let mut multi = gzip_bytes(&body[..mid]);
+        multi.extend_from_slice(&gzip_bytes(&body[mid..]));
+        let gz_path = tmp.path().join("raw.gz");
+        fs::write(&gz_path, &multi).unwrap();
+        let out2 = store2
+            .ingest_raw_packument(&gz_path, Some("X-Gzip"), &cacache2, true)
+            .unwrap();
+        assert_eq!(out2.integrity, expected_integrity);
+        assert_eq!(out2.size, body.len() as u64);
+        assert!(out2.indexed);
+        assert!(!gz_path.exists(), "delete_src=true must remove source");
+        assert_eq!(fs::read(&out2.body_path).unwrap(), body);
+        assert!(out2.index_path.is_file());
+    }
+
+    #[test]
+    fn ingest_raw_packument_handles_corrupt_gzip_invalid_json_bad_encoding_and_races() {
+        let tmp = TempDir::new().unwrap();
+        let store = PackumentIndexStore::new(&tmp.path().join("store"));
+        let cacache_dir = tmp.path().join("_cacache");
+
+        // 1. Corrupt gzip returns Decompress, cleans up source, writes no blob/index.
+        let bad_gz = tmp.path().join("bad.gz");
+        fs::write(&bad_gz, b"\x1f\x8b\x08\x00not-valid-gzip").unwrap();
+        let err = store
+            .ingest_raw_packument(&bad_gz, Some("gzip"), &cacache_dir, true)
+            .unwrap_err();
+        assert!(
+            matches!(err, PackumentIndexError::Decompress { .. }),
+            "{err}"
+        );
+        assert!(
+            !bad_gz.exists(),
+            "corrupt gzip source must still be deleted"
+        );
+        assert!(!store.dir().exists());
+
+        // 2. Unsupported encoding returns UnsupportedEncoding and cleans up source.
+        let br_src = tmp.path().join("body.br");
+        fs::write(&br_src, b"brotli-bytes").unwrap();
+        let err = store
+            .ingest_raw_packument(&br_src, Some("br"), &cacache_dir, true)
+            .unwrap_err();
+        assert!(
+            matches!(err, PackumentIndexError::UnsupportedEncoding { ref encoding } if encoding == "br"),
+            "{err}"
+        );
+        assert!(!br_src.exists());
+
+        // 3. Invalid JSON publishes `_cacache` blob (so caller gets npm's exact parse error)
+        //    but writes NO Packument Index (`indexed: false`).
+        let html_src = tmp.path().join("error.html");
+        let html = b"<html>gateway error</html>";
+        fs::write(&html_src, html).unwrap();
+        let out = store
+            .ingest_raw_packument(&html_src, Some("identity"), &cacache_dir, true)
+            .unwrap();
+        assert!(!html_src.exists());
+        assert!(!out.indexed);
+        assert_eq!(fs::read(&out.body_path).unwrap(), html);
+        assert!(!out.index_path.exists());
+
+        // 4. Pre-existing `_cacache` content blob (race) succeeds and builds index cleanly.
+        let body = br#"{"name":"race-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"race-pkg","version":"1.0.0"}}}"#;
+        let expected = write_cacache_blob(&cacache_dir, body);
+        let race_src = tmp.path().join("race.gz");
+        fs::write(&race_src, gzip_bytes(body)).unwrap();
+        let out = store
+            .ingest_raw_packument(&race_src, Some("gzip"), &cacache_dir, true)
+            .unwrap();
+        assert_eq!(out.integrity, expected);
+        assert!(out.indexed);
+        assert!(out.index_path.is_file());
+        assert!(!race_src.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ingest_raw_packument_refuses_symlink_source() {
+        let tmp = TempDir::new().unwrap();
+        let store = PackumentIndexStore::new(&tmp.path().join("store"));
+        let cacache_dir = tmp.path().join("_cacache");
+        let real = tmp.path().join("real.json");
+        let link = tmp.path().join("link.json");
+        fs::write(&real, b"{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = store
+            .ingest_raw_packument(&link, None, &cacache_dir, true)
+            .unwrap_err();
+        assert!(matches!(err, PackumentIndexError::Io { .. }), "{err}");
+        assert!(real.is_file(), "target of refused symlink must stay intact");
+        assert!(link.symlink_metadata().is_ok());
     }
 }

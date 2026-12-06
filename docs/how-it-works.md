@@ -84,6 +84,7 @@ When npm runs its normal install, the hook replaces npm's `pacote.extract` for t
 When npm has to resolve the dependency graph, Arborist fetches packuments a few at a time. This happens with no lockfile, with `npm install <pkg>`, with `npm update`, or when `package.json` changed.
 
 - While Arborist resolves, the hook walks the same graph and requests every packument at once, through npm's own pacote with npm's options.
+- For eligible packument misses, the worker decompresses, hashes, caches, and indexes each packument off Node's main thread into the Packument Index so npm picks versions without parsing the full document on its main thread.
 - It downloads the tarballs it expects npm to install into the Package Store. It skips packages that `omit` or the platform rules exclude.
 - With a lockfile, it starts downloading the locked tarballs right away.
 - A wrong guess costs one request. Arborist still resolves on its own and writes the same `package-lock.json`.

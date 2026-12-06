@@ -610,3 +610,112 @@ fn worker_builds_packument_index_sync_and_deferred() {
         serde_json::from_slice(&fs::read(pstore.index_path(&int2)).unwrap()).unwrap();
     assert_eq!(parsed["name"], "deferred-pkg");
 }
+
+#[test]
+fn worker_ingest_packument_handles_gzip_invalid_json_corrupt_gzip_and_bad_args() {
+    use flate2::{Compression, write::GzEncoder};
+    use npm_reflink_core::packument_index::PackumentIndexStore;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let cacache = tmp.path().join("_cacache");
+    let pstore = PackumentIndexStore::new(&store);
+
+    let gzip = |data: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let mut worker = Worker::spawn(&store, &cacache);
+
+    // 1. Gzipped valid packument -> ok: true, indexed: true, blob + index written, src deleted.
+    let body = br#"{"name":"ingested-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"ingested-pkg","version":"1.0.0"}}}"#;
+    let src_gz = tmp.path().join("valid.gz");
+    fs::write(&src_gz, gzip(body)).unwrap();
+    let resp = worker.call(&json!({
+        "id": 1,
+        "op": "ingest-packument",
+        "src": src_gz,
+        "encoding": "gzip",
+        "cachePath": cacache,
+        "deleteSrc": true,
+    }));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["indexed"], true, "{resp}");
+    assert_eq!(resp["size"], body.len() as u64, "{resp}");
+    assert!(!src_gz.exists(), "deleteSrc=true must delete source file");
+    let integrity = Integrity::parse(resp["integrity"].as_str().unwrap()).unwrap();
+    assert_eq!(fs::read(resp["bodyPath"].as_str().unwrap()).unwrap(), body);
+    assert!(pstore.index_path(&integrity).is_file());
+
+    // 2. Non-indexable JSON -> ok: true, indexed: false, blob written, no index written.
+    let src_bad_json = tmp.path().join("bad.json");
+    fs::write(&src_bad_json, b"not-json").unwrap();
+    let resp = worker.call(&json!({
+        "id": 2,
+        "op": "ingest-packument",
+        "src": src_bad_json,
+        "encoding": "identity",
+        "cachePath": cacache,
+        "deleteSrc": true,
+    }));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["indexed"], false, "{resp}");
+    assert!(!src_bad_json.exists());
+    assert_eq!(
+        fs::read(resp["bodyPath"].as_str().unwrap()).unwrap(),
+        b"not-json"
+    );
+    assert!(!Path::new(resp["indexPath"].as_str().unwrap()).exists());
+
+    // 3. Corrupt gzip -> ok: false with code EDECOMPRESS, src deleted.
+    let src_corrupt = tmp.path().join("corrupt.gz");
+    fs::write(&src_corrupt, b"\x1f\x8b\x08\x00corrupt").unwrap();
+    let resp = worker.call(&json!({
+        "id": 3,
+        "op": "ingest-packument",
+        "src": src_corrupt,
+        "encoding": "gzip",
+        "cachePath": cacache,
+        "deleteSrc": true,
+    }));
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert_eq!(resp["code"], "EDECOMPRESS", "{resp}");
+    assert!(!src_corrupt.exists());
+
+    // 4. Unsupported encoding -> ok: false, src deleted.
+    let src_br = tmp.path().join("unsupported.br");
+    fs::write(&src_br, b"brotli").unwrap();
+    let resp = worker.call(&json!({
+        "id": 4,
+        "op": "ingest-packument",
+        "src": src_br,
+        "encoding": "br",
+        "cachePath": cacache,
+        "deleteSrc": true,
+    }));
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert!(!src_br.exists());
+
+    // 5. Missing source and relative path -> ok: false.
+    let resp = worker.call(&json!({
+        "id": 5,
+        "op": "ingest-packument",
+        "src": tmp.path().join("does-not-exist.gz"),
+        "encoding": "gzip",
+        "cachePath": cacache,
+    }));
+    assert_eq!(resp["ok"], false, "{resp}");
+
+    let resp = worker.call(&json!({
+        "id": 6,
+        "op": "ingest-packument",
+        "src": "relative/path.gz",
+        "encoding": "gzip",
+        "cachePath": cacache,
+    }));
+    assert_eq!(resp["ok"], false, "{resp}");
+
+    worker.finish();
+}
