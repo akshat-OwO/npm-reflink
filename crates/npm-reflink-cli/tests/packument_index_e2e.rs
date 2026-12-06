@@ -709,6 +709,12 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
     assert_eq!(
         fs::read_to_string(h_nolock.join("package-lock.json")).unwrap(),
         fs::read_to_string(v_nolock.join("package-lock.json")).unwrap(),
+        "package-lock.json after add must match plain npm"
+    );
+    assert_eq!(
+        fs::read_to_string(h_nolock.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read_to_string(v_nolock.join("node_modules/.package-lock.json")).unwrap(),
+        "Hidden Lockfile after add must match plain npm"
     );
     assert_trees_match_npm(
         &snapshot_tree(&v_nolock.join("node_modules")),
@@ -780,6 +786,12 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
     assert_eq!(
         fs::read_to_string(h_upd.join("package-lock.json")).unwrap(),
         fs::read_to_string(v_upd.join("package-lock.json")).unwrap(),
+        "package-lock.json after update must match plain npm"
+    );
+    assert_eq!(
+        fs::read_to_string(h_upd.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read_to_string(v_upd.join("node_modules/.package-lock.json")).unwrap(),
+        "Hidden Lockfile after update must match plain npm"
     );
     assert_trees_match_npm(
         &snapshot_tree(&v_upd.join("node_modules")),
