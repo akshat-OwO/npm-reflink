@@ -4833,3 +4833,256 @@ fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
         "expected BundledDependency, got: {reasons:?}"
     );
 }
+
+#[test]
+fn workspace_override_forwarding_tracks_arborist_runtime_and_clears_gutenberg_overrides() {
+    let sri_plugin = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let sri_eslint = "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==";
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("packages/eslint-plugin")).unwrap();
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::json!({
+            "name": "ws-override-fixture",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "devDependencies": { "eslint": "^10.0.0" },
+            "overrides": {
+                "eslint-plugin-import": { "eslint": "^10.0.0" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("packages/eslint-plugin/package.json"),
+        serde_json::json!({
+            "name": "@demo/eslint-plugin",
+            "version": "1.0.0",
+            "dependencies": { "eslint-plugin-import": "^2.32.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::json!({
+            "name": "ws-override-fixture",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ws-override-fixture",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "devDependencies": { "eslint": "^10.0.0" }
+                },
+                "packages/eslint-plugin": {
+                    "name": "@demo/eslint-plugin",
+                    "version": "1.0.0",
+                    "dependencies": { "eslint-plugin-import": "^2.32.0" }
+                },
+                "node_modules/@demo/eslint-plugin": {
+                    "resolved": "packages/eslint-plugin",
+                    "link": true
+                },
+                "node_modules/eslint-plugin-import": {
+                    "version": "2.32.0",
+                    "resolved": "https://registry.npmjs.org/eslint-plugin-import/-/eslint-plugin-import-2.32.0.tgz",
+                    "integrity": sri_plugin,
+                    "peerDependencies": {
+                        "eslint": "^2 || ^3 || ^4 || ^5 || ^6 || ^7.2.0 || ^8 || ^9"
+                    }
+                },
+                "node_modules/eslint": {
+                    "version": "10.10.0",
+                    "resolved": "https://registry.npmjs.org/eslint/-/eslint-10.10.0.tgz",
+                    "integrity": sri_eslint
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let eval = |runtime: &NpmRuntime| {
+        evaluate_dir(
+            tmp.path(),
+            &["ci".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(runtime),
+        )
+    };
+
+    // Semver fallback: npm 10, 11.0–11.13, 11.15–11.17, and unknown runtimes stay conservative.
+    for ver in ["10.9.11", "11.0.0", "11.13.0", "11.15.0", "11.17.0"] {
+        let (_d, rt) = npm_runtime_with_version(ver);
+        assert!(!rt.forwards_workspace_overrides(), "npm {ver}");
+        assert!(
+            matches!(
+                eval(&rt),
+                Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { ref from, .. })
+                    if from == "node_modules/eslint-plugin-import"
+            ),
+            "expected conservative override rejection on npm {ver}, got {:?}",
+            eval(&rt)
+        );
+    }
+    assert!(matches!(
+        eval(&no_npm_runtime()),
+        Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { .. })
+    ));
+
+    // npm 11.14.x falls back due to npm/cli#9357.
+    for ver in ["11.14.0", "11.14.1"] {
+        let (_d, rt) = npm_runtime_with_version(ver);
+        assert!(!rt.forwards_workspace_overrides(), "npm {ver}");
+        assert!(
+            matches!(
+                eval(&rt),
+                Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { ref detail })
+                    if detail.contains("npm 11.14.x")
+            ),
+            "expected npm 11.14.x fallback on npm {ver}, got {:?}",
+            eval(&rt)
+        );
+    }
+
+    // npm 11.18+ and 12+ forward root overrides across workspace links.
+    for ver in ["11.18.0", "11.21.3", "12.0.0", "12.2.3"] {
+        let (_d, rt) = npm_runtime_with_version(ver);
+        assert!(rt.forwards_workspace_overrides(), "npm {ver}");
+        assert!(
+            eval(&rt).is_eligible(),
+            "expected Eligible on npm {ver}, got {:?}",
+            eval(&rt)
+        );
+    }
+
+    // Arborist file probes take precedence over package.json semver.
+    let make_arborist = |ver: &str, link_js: &str, build_ideal_tree_js: Option<&str>| {
+        let (dir, rt) = npm_runtime_with_version(ver);
+        let lib = rt.npm_dir.join("node_modules/@npmcli/arborist/lib");
+        fs::create_dir_all(lib.join("arborist")).unwrap();
+        fs::write(lib.join("link.js"), link_js).unwrap();
+        if let Some(bit) = build_ideal_tree_js {
+            fs::write(lib.join("arborist/build-ideal-tree.js"), bit).unwrap();
+        }
+        (dir, rt)
+    };
+
+    let (_d_no_fwd, rt_no_fwd) = make_arborist("11.21.3", "class Link extends Node {}", None);
+    assert!(matches!(
+        eval(&rt_no_fwd),
+        Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { .. })
+    ));
+
+    let (_d_1114, rt_1114) = make_arborist(
+        "11.21.3",
+        "recalculateOutEdgesOverrides () { if (this.target) { this.target.updateOverridesEdgeInAdded(this.overrides) } }",
+        None,
+    );
+    assert!(matches!(
+        eval(&rt_1114),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { ref detail })
+            if detail.contains("npm 11.14.x")
+    ));
+
+    let (_d_direct_only, rt_direct_only) = make_arborist(
+        "11.21.3",
+        "recalculateOutEdgesOverrides () { for (const rule of this.overrides.ruleset.values()) { if (this.target.edgesOut.has(rule.name)) {} } }",
+        None,
+    );
+    assert!(matches!(
+        eval(&rt_direct_only),
+        Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { .. })
+    ));
+
+    let (_d_missing_bit, rt_missing_bit) = make_arborist(
+        "11.21.3",
+        "recalculateOutEdgesOverrides () { if (!overrideMatchesSubtree(this.overrides, this.target)) return }",
+        Some("class IdealTreeBuilder { #resolveLinks () {} }"),
+    );
+    assert!(matches!(
+        eval(&rt_missing_bit),
+        Eligibility::Ineligible(IneligibleReason::OverrideNotSatisfied { .. })
+    ));
+
+    let (_d_full, rt_full) = make_arborist(
+        "10.9.11",
+        "recalculateOutEdgesOverrides () { if (!overrideMatchesSubtree(this.overrides, this.target)) return }",
+        Some("if (link.overrides) { link.target.updateOverridesEdgeInAdded(link.overrides) }"),
+    );
+    assert!(eval(&rt_full).is_eligible());
+
+    // Major-only `with_npm_major`: `Some(12)` forwards; `Some(11)` and `Some(10)` stay conservative.
+    let lock_raw = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let lock = Lockfile::parse(&lock_raw).unwrap();
+    let manifests = ProjectManifests::load_from_dir(tmp.path()).unwrap();
+    for (major, expect_ok) in [
+        (None, false),
+        (Some(10), false),
+        (Some(11), false),
+        (Some(12), true),
+    ] {
+        let cfg = NpmConfig::new(platform.clone()).with_npm_major(major);
+        let decision = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert_eq!(
+            decision.is_eligible(),
+            expect_ok,
+            "with_npm_major({major:?}) gave {decision:?}"
+        );
+    }
+
+    // Real WordPress/gutenberg fixture: override verification passes on npm 11.18+ / 12+ and
+    // fails with `OverrideNotSatisfied` on npm 10 / conservative runtimes.
+    let gutenberg_dir = fixtures_dir().join("gutenberg");
+    let has_override_reason = |reasons: &[IneligibleReason]| {
+        reasons.iter().any(|r| {
+            matches!(
+                r,
+                IneligibleReason::OverrideNotSatisfied { .. }
+                    | IneligibleReason::OverrideConflict { .. }
+                    | IneligibleReason::UnsupportedOverride { .. }
+            )
+        })
+    };
+    let (_d_g10, rt_g10) = npm_runtime_with_version("10.9.11");
+    let (g10_reasons, _) = evaluate_dir_all_reasons(
+        &gutenberg_dir,
+        None,
+        &["ci".to_owned()],
+        platform.clone(),
+        &empty_env(),
+        None,
+        Some(&rt_g10),
+    );
+    assert!(
+        g10_reasons.iter().any(|r| matches!(
+            r,
+            IneligibleReason::OverrideNotSatisfied { from, .. }
+                if from == "node_modules/eslint-plugin-import"
+        )),
+        "expected eslint-plugin-import override failure on npm 10, got {g10_reasons:?}"
+    );
+    for ver in ["11.21.3", "12.2.3"] {
+        let (_d_g, rt_g) = npm_runtime_with_version(ver);
+        let (reasons, _) = evaluate_dir_all_reasons(
+            &gutenberg_dir,
+            None,
+            &["ci".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&rt_g),
+        );
+        assert!(
+            !has_override_reason(&reasons),
+            "expected no override errors on gutenberg with npm {ver}, got {reasons:?}"
+        );
+    }
+}

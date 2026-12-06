@@ -9,9 +9,12 @@
 //!
 //! Each package's override context is a set of candidates rather than the single set Arborist
 //! settles on, and an overridden edge must hold under every candidate. That way the verdict also
-//! holds for npm 10, which assigns contexts differently (last incoming edge wins, no forwarding
-//! through workspace links, and `name@range` rules that stop matching once applied). Whatever
-//! falls outside the verified subset is ineligible.
+//! holds on runtimes whose Arborist assigns contexts differently (npm 10's last-incoming-edge
+//! rule and `name@range` rules that stop matching once applied; npm 10 and npm 11.0–11.17 not
+//! forwarding root overrides across every workspace link). On npm 11.18+ and 12+, Arborist
+//! forwards root overrides through workspace links (`Link#recalculateOutEdgesOverrides` with
+//! `overrideMatchesSubtree` and `buildIdealTree#resolveLinks`), so workspaces receive only
+//! `Some(ROOT)`. Whatever falls outside the verified subset is ineligible.
 //!
 //! `override-set.js` in npm 11.6.4+ and 12 resolves incomparable override sets on a shared
 //! package via `haveConflictingRules` (and `findCommonAncestor` in 11.12+) and checks
@@ -30,7 +33,7 @@ use std::{
 };
 
 use crate::{
-    eligibility::{IneligibleReason, edge_specs, resolve_dep_location},
+    eligibility::{IneligibleReason, edge_specs, resolve_dep_location, resolve_link_target},
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{Range, Version},
 };
@@ -125,14 +128,34 @@ pub(crate) enum OverrideConflictMode {
     UnsupportedRuntime,
 }
 
+/// How the installed npm's Arborist forwards root `overrides` through workspace links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceOverrideMode {
+    /// npm 11.18.0+ and npm 12.0.0+: `Link#recalculateOutEdgesOverrides` checks
+    /// `overrideMatchesSubtree` and `buildIdealTree#resolveLinks` forwards `link.overrides` to
+    /// `link.target` before resolving workspace edges. Workspaces receive `Some(ROOT)` only.
+    Forwarded,
+    /// npm 10.x, npm 11.0.0–11.13.x, npm 11.15.0–11.17.x, or an unknown runtime: workspace links
+    /// do not forward root overrides (or only forward when a rule names a direct dependency of the
+    /// workspace, dropping transitive overrides). Workspaces are seeded with both `Some(ROOT)` and
+    /// `None` so overridden edges must satisfy `rawSpec` too.
+    Conservative,
+    /// npm 11.14.0–11.14.1 (`npm/cli#9198` / `#9357`): `Link#recalculateOutEdgesOverrides`
+    /// forwards overrides unconditionally during `loadVirtual`, causing `npm ci` to spuriously
+    /// re-resolve unrelated workspace dependencies when root `overrides` are present; fall back
+    /// whenever both workspaces and non-empty root `overrides` are present.
+    UnsupportedRuntime,
+}
+
 /// Runtime override behavior detected from the installed npm's Arborist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OverrideRuntime {
     pub conflict_mode: OverrideConflictMode,
-    /// `true` on npm 11 and 12 (`OverrideSet#getEdgeRule` matches `edge.rawSpec || edge.spec`),
-    /// `false` on npm 10 and unknown runtimes (`getEdgeRule` matches the already overridden
-    /// `edge.spec`).
+    /// `true` on npm 11.2+ and 12+ (`OverrideSet#getEdgeRule` matches `edge.rawSpec || edge.spec`),
+    /// `false` on npm 10, npm 11.0–11.1, and unknown runtimes (`getEdgeRule` matches the already
+    /// overridden `edge.spec`).
     pub matches_raw_spec: bool,
+    pub workspace_mode: WorkspaceOverrideMode,
 }
 
 /// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
@@ -158,7 +181,18 @@ pub(crate) fn verify_root_overrides<'a>(
                 .to_owned(),
         ));
     }
+    if !workspace_paths.is_empty()
+        && runtime.workspace_mode == WorkspaceOverrideMode::UnsupportedRuntime
+    {
+        return Err(unsupported(
+            "installed npm's Arborist forwards link overrides unconditionally during \
+             `loadVirtual` (npm 11.14.x, npm/cli#9357)"
+                .to_owned(),
+        ));
+    }
     let semantic_conflicts = runtime.conflict_mode == OverrideConflictMode::Semantic;
+    let inject_empty_workspace_context =
+        runtime.workspace_mode == WorkspaceOverrideMode::Conservative;
 
     // An override naming a workspace replaces a `file:` workspace edge, which npm either rejects
     // (`EOVERRIDE` at the root) or resolves outside the locked tree.
@@ -188,6 +222,7 @@ pub(crate) fn verify_root_overrides<'a>(
         legacy_peer_deps,
         semantic_conflicts,
         runtime.matches_raw_spec,
+        inject_empty_workspace_context,
     )?;
     check_context_chains(
         &tree,
@@ -269,8 +304,11 @@ type PropagatedContexts<'a> = (
 /// package with dependencies under `semantic_conflicts`, npm 11.12+ and 12 settle it on their
 /// nearest common ancestor (`findSpecificOverrideSet` / `findCommonAncestor`) while npm 10 and
 /// npm 11.6.4–11.11 keep an incoming edge's set; we keep both the incoming contexts and their
-/// common ancestor so every outgoing overridden edge is verified under all of them. npm 10 also
-/// does not forward contexts through links, so workspaces get the empty context as well.
+/// common ancestor so every outgoing overridden edge is verified under all of them. On runtimes
+/// that do not reliably forward overrides across workspace links (npm 10, npm 11.0–11.17, or
+/// unknown runtimes; `inject_empty_workspace_context = true`), workspaces get the empty context as
+/// well.
+#[allow(clippy::too_many_arguments)]
 fn propagate_contexts<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
@@ -278,6 +316,7 @@ fn propagate_contexts<'a>(
     legacy_peer_deps: bool,
     semantic_conflicts: bool,
     matches_raw_spec: bool,
+    inject_empty_workspace_context: bool,
 ) -> Result<PropagatedContexts<'a>, IneligibleReason> {
     let mut contexts: BTreeMap<&'a str, BTreeSet<Context>> = BTreeMap::new();
     let mut lca_sets: BTreeMap<&'a str, Vec<SetId>> = BTreeMap::new();
@@ -340,7 +379,9 @@ fn propagate_contexts<'a>(
                 &mut lca_sets,
                 &mut queue,
             );
-            insert_context(loc.as_ref(), None, &mut contexts, &mut lca_sets, &mut queue);
+            if inject_empty_workspace_context {
+                insert_context(loc.as_ref(), None, &mut contexts, &mut lca_sets, &mut queue);
+            }
         }
     }
 
@@ -349,6 +390,9 @@ fn propagate_contexts<'a>(
             continue;
         };
         if entry.link {
+            if let Some(target_key) = resolve_link_target(packages, entry) {
+                insert_context(target_key, ctx, &mut contexts, &mut lca_sets, &mut queue);
+            }
             continue;
         }
         let is_top = loc.is_empty() || workspace_paths.contains(loc);
@@ -617,11 +661,10 @@ fn tainted_by_name_override<'a>(
             continue;
         };
         if pkg.link {
-            if let Some(resolved) = pkg.resolved.as_deref()
-                && let Some((target_key, _)) = packages.get_key_value(resolved)
-                && tainted.insert(target_key.as_ref())
+            if let Some(target_key) = resolve_link_target(packages, pkg)
+                && tainted.insert(target_key)
             {
-                queue.push_back(target_key.as_ref());
+                queue.push_back(target_key);
             }
             continue;
         }
@@ -1485,6 +1528,7 @@ mod tests {
             OverrideRuntime {
                 conflict_mode,
                 matches_raw_spec: false,
+                workspace_mode: WorkspaceOverrideMode::Conservative,
             },
         )
     }
@@ -1553,6 +1597,7 @@ mod tests {
                 OverrideRuntime {
                     conflict_mode: OverrideConflictMode::Semantic,
                     matches_raw_spec: false,
+                    workspace_mode: WorkspaceOverrideMode::Conservative,
                 },
             )),
             ("node_modules/z".to_owned(), "c@^1".to_owned())
@@ -1565,6 +1610,7 @@ mod tests {
                 OverrideRuntime {
                     conflict_mode: OverrideConflictMode::Semantic,
                     matches_raw_spec: true,
+                    workspace_mode: WorkspaceOverrideMode::Conservative,
                 },
             ),
             Ok(())
@@ -2063,6 +2109,7 @@ mod tests {
                 OverrideRuntime {
                     conflict_mode: OverrideConflictMode::Semantic,
                     matches_raw_spec: true,
+                    workspace_mode: WorkspaceOverrideMode::Conservative,
                 },
             ),
             Ok(())
@@ -2074,10 +2121,12 @@ mod tests {
         let npm10 = OverrideRuntime {
             conflict_mode: OverrideConflictMode::Semantic,
             matches_raw_spec: false,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
         };
         let npm11 = OverrideRuntime {
             conflict_mode: OverrideConflictMode::Semantic,
             matches_raw_spec: true,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
         };
 
         // Nested child after parent (`glob`, `rimraf`, `rimraf/nm/glob`): 2 reloads (even) on npm 10.
@@ -2195,6 +2244,7 @@ mod tests {
         let npm11_0 = OverrideRuntime {
             conflict_mode: OverrideConflictMode::Structural,
             matches_raw_spec: false,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
         };
 
         // Inherited same-name override from a physical ancestor (`pkg-c` -> `pkg-c/nm/pkg-a` ->
@@ -2389,5 +2439,177 @@ mod tests {
             verify_with(&tree, json!({ "*": "1.0.0" }), &[]),
             "override `*` would apply to a dependency named `*`",
         );
+    }
+
+    #[test]
+    fn workspace_overrides_respect_runtime_forwarding_mode() {
+        let forwarded = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: true,
+            workspace_mode: WorkspaceOverrideMode::Forwarded,
+        };
+        let conservative = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: false,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
+        };
+        let unsupported_1114 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: true,
+            workspace_mode: WorkspaceOverrideMode::UnsupportedRuntime,
+        };
+
+        // 1. Direct workspace dependency overridden outside its `rawSpec` (`^1` -> `2.0.0`).
+        let direct_ws = |c_version: &str| {
+            json!({
+                "": { "name": "root", "workspaces": ["packages/*"] },
+                "packages/w": { "name": "w", "version": "1.0.0", "dependencies": { "c": "^1" } },
+                "node_modules/w": { "resolved": "packages/w", "link": true },
+                "node_modules/c": { "version": c_version },
+            })
+            .to_string()
+        };
+        let ws = ["packages/w"];
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                &direct_ws("2.0.0"),
+                r#"{ "c": "2.0.0" }"#,
+                &ws,
+                conservative,
+            )),
+            ("packages/w".to_owned(), "c@^1".to_owned())
+        );
+        assert_eq!(
+            verify_raw_with_runtime(&direct_ws("2.0.0"), r#"{ "c": "2.0.0" }"#, &ws, forwarded),
+            Ok(())
+        );
+        // Under Forwarded, a locked version violating the override itself is still rejected.
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                &direct_ws("1.5.0"),
+                r#"{ "c": "2.0.0" }"#,
+                &ws,
+                forwarded,
+            )),
+            ("packages/w".to_owned(), "c@2.0.0".to_owned())
+        );
+        // npm 11.14.x falls back when both workspaces and non-empty overrides are present,
+        // while non-workspace trees remain unaffected.
+        assert_unsupported(
+            verify_raw_with_runtime(
+                &direct_ws("2.0.0"),
+                r#"{ "c": "2.0.0" }"#,
+                &ws,
+                unsupported_1114,
+            ),
+            "npm 11.14.x",
+        );
+        assert_eq!(
+            verify_raw_with_runtime(
+                &hoisted_tree().to_string(),
+                r#"{ "c": "1.5.0" }"#,
+                &[],
+                unsupported_1114,
+            ),
+            Ok(())
+        );
+
+        // 2. Transitive workspace peer dependency overridden via nested root override
+        //    (the WordPress/gutenberg `packages/eslint-plugin` -> `eslint-plugin-import` -> `eslint` shape).
+        let transitive_peer_ws = |eslint_version: &str| {
+            json!({
+                "": { "name": "gutenberg", "workspaces": ["packages/*"], "devDependencies": { "eslint": "^10.0.0" } },
+                "packages/eslint-plugin": {
+                    "name": "@wordpress/eslint-plugin",
+                    "version": "28.2.0",
+                    "dependencies": { "eslint-plugin-import": "^2.32.0" }
+                },
+                "node_modules/@wordpress/eslint-plugin": {
+                    "resolved": "packages/eslint-plugin",
+                    "link": true
+                },
+                "node_modules/eslint-plugin-import": {
+                    "version": "2.32.0",
+                    "peerDependencies": { "eslint": "^2 || ^3 || ^4 || ^5 || ^6 || ^7.2.0 || ^8 || ^9" }
+                },
+                "node_modules/eslint": { "version": eslint_version },
+            })
+            .to_string()
+        };
+        let gutenberg_override = r#"{ "eslint-plugin-import": { "eslint": "^10.0.0" } }"#;
+        let gws = ["packages/eslint-plugin"];
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                &transitive_peer_ws("10.10.0"),
+                gutenberg_override,
+                &gws,
+                conservative,
+            )),
+            (
+                "node_modules/eslint-plugin-import".to_owned(),
+                "eslint@^2 || ^3 || ^4 || ^5 || ^6 || ^7.2.0 || ^8 || ^9".to_owned()
+            )
+        );
+        assert_eq!(
+            verify_raw_with_runtime(
+                &transitive_peer_ws("10.10.0"),
+                gutenberg_override,
+                &gws,
+                forwarded,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            not_satisfied_at(verify_raw_with_runtime(
+                &transitive_peer_ws("9.0.0"),
+                gutenberg_override,
+                &gws,
+                forwarded,
+            )),
+            (
+                "node_modules/eslint-plugin-import".to_owned(),
+                "eslint@^10.0.0".to_owned()
+            )
+        );
+
+        // 3. A nested override reaching a workspace through a package link propagates both ROOT
+        //    and the nested context to the workspace target, whether the link's `resolved` path is
+        //    canonical (`"packages/w"`) or dot-prefixed (`"./packages/w"`).
+        for link_resolved in ["packages/w", "./packages/w"] {
+            let nested_into_ws = json!({
+                "": { "name": "root", "workspaces": ["packages/*"], "dependencies": { "pkg-x": "^1" } },
+                "packages/w": {
+                    "name": "w",
+                    "version": "1.0.0",
+                    "dependencies": { "c": "^1", "is-buffer": "^2.0.0", "isarray": "^1.0.0" }
+                },
+                "node_modules/w": { "resolved": link_resolved, "link": true },
+                "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "w": "^1" } },
+                "node_modules/c": { "version": "2.0.0" },
+                "node_modules/is-buffer": { "version": "2.0.5" },
+                "node_modules/isarray": { "version": "2.0.5" },
+            })
+            .to_string();
+            assert_eq!(
+                not_satisfied_at(verify_raw_with_runtime(
+                    &nested_into_ws,
+                    r#"{ "pkg-x": { "c": "2.0.0" }, "isarray": "2.0.5" }"#,
+                    &ws,
+                    forwarded,
+                )),
+                ("packages/w".to_owned(), "c@^1".to_owned()),
+                "link resolved={link_resolved}"
+            );
+            assert_eq!(
+                not_satisfied_at(verify_raw_with_runtime(
+                    &nested_into_ws,
+                    r#"{ "pkg-x": { "is-buffer": "2.0.4" }, "isarray": "2.0.5" }"#,
+                    &ws,
+                    forwarded,
+                )),
+                ("packages/w".to_owned(), "is-buffer@2.0.4".to_owned()),
+                "link resolved={link_resolved}"
+            );
+        }
     }
 }

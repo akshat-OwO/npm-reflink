@@ -157,6 +157,18 @@ pub fn active_npm_supports_modern_linked_layout() -> bool {
     })
 }
 
+/// Whether the active npm's Arborist forwards root `overrides` across workspace links
+/// (npm 11.18.0+ and npm 12.0.0+).
+pub fn active_npm_forwards_workspace_overrides() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+        }
+        .forwards_workspace_overrides()
+    })
+}
+
 /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins
 /// (`packageManager`/`volta`).
 pub fn typescript_copy() -> TempDir {
