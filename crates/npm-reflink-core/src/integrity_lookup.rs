@@ -21,15 +21,20 @@
 //! network; a miss sends the install to npm, as before.
 
 use std::{
+    collections::BTreeSet,
     fmt, fs, io,
     io::{Read as _, Write as _},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{
+    Deserialize as _,
+    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha512};
 
@@ -38,6 +43,7 @@ use crate::{
         REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, content_path, hash_blob, open_content_blob,
         read_index_entry, read_request_cache_entries, read_verified_content, sha1_content_path,
     },
+    lockfile::{BinField, normalize_bin_field},
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
 };
 
@@ -277,6 +283,50 @@ pub fn read_packument_dist(
     packument_url: &str,
     version: &str,
 ) -> Result<PackumentDist, PackumentMiss> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        dist: Option<PackumentDist>,
+    }
+    read_packument_version::<Manifest>(cacache_dir, packument_url, version)?
+        .dist
+        .ok_or(PackumentMiss::VersionMissing)
+}
+
+/// Reads the bin targets of the manifest for `version` in the packument npm cached for
+/// `packument_url`, read as [`read_packument_dist`] reads `dist`.
+///
+/// These are the files pacote marks executable when it extracts a package by manifest
+/// (`RegistryFetcher`, for a lockfile entry without `resolved`): `fetcher.js` `#entryMode` asks
+/// `util/is-package-bin.js` whether a tarball path equals a bin target of the manifest, which
+/// `RegistryFetcher#manifest` normalizes with `npm-normalize-package-bin`. A published version's
+/// manifest does not change on the registry.
+pub fn read_packument_bin_targets(
+    cacache_dir: &Path,
+    packument_url: &str,
+    version: &str,
+) -> Result<BTreeSet<String>, PackumentMiss> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: Option<String>,
+        bin: Option<serde_json::Value>,
+    }
+    let manifest = read_packument_version::<Manifest>(cacache_dir, packument_url, version)?;
+    let Some(raw) = manifest.bin.as_ref() else {
+        return Ok(BTreeSet::new());
+    };
+    let bin = BinField::deserialize(raw).map_err(|_| PackumentMiss::Unparseable)?;
+    Ok(normalize_bin_field(&bin, manifest.name.as_deref())
+        .into_values()
+        .collect())
+}
+
+/// Reads `versions[<version>]` from the packument npm cached for `packument_url` as `T`, parsing
+/// nothing else.
+fn read_packument_version<T: DeserializeOwned>(
+    cacache_dir: &Path,
+    packument_url: &str,
+    version: &str,
+) -> Result<T, PackumentMiss> {
     let key = format!("{REQUEST_CACHE_KEY_PREFIX}{packument_url}");
     let entry = read_index_entry(cacache_dir, &key)
         .ok()
@@ -292,19 +342,23 @@ pub fn read_packument_dist(
         .flatten()
         .ok_or(PackumentMiss::ContentMissing)?;
     let mut de = serde_json::Deserializer::from_slice(&bytes);
-    let dist = PackumentSeed { version }
-        .deserialize(&mut de)
-        .map_err(|_| PackumentMiss::Unparseable)?;
-    dist.ok_or(PackumentMiss::VersionMissing)
+    let manifest = PackumentSeed::<T> {
+        version,
+        manifest: PhantomData,
+    }
+    .deserialize(&mut de)
+    .map_err(|_| PackumentMiss::Unparseable)?;
+    manifest.ok_or(PackumentMiss::VersionMissing)
 }
 
-/// Deserializes only `versions[<version>].dist` from a packument, skipping everything else.
-struct PackumentSeed<'v> {
+/// Deserializes only `versions[<version>]` from a packument, skipping everything else.
+struct PackumentSeed<'v, T> {
     version: &'v str,
+    manifest: PhantomData<T>,
 }
 
-impl<'de> DeserializeSeed<'de> for PackumentSeed<'_> {
-    type Value = Option<PackumentDist>;
+impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for PackumentSeed<'_, T> {
+    type Value = Option<T>;
 
     fn deserialize<D: de::Deserializer<'de>>(
         self,
@@ -314,8 +368,8 @@ impl<'de> DeserializeSeed<'de> for PackumentSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for PackumentSeed<'_> {
-    type Value = Option<PackumentDist>;
+impl<'de, T: DeserializeOwned> Visitor<'de> for PackumentSeed<'_, T> {
+    type Value = Option<T>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a packument object")
@@ -325,8 +379,9 @@ impl<'de> Visitor<'de> for PackumentSeed<'_> {
         let mut found = None;
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
             if key == "versions" {
-                found = map.next_value_seed(VersionsSeed {
+                found = map.next_value_seed(VersionsSeed::<T> {
                     version: self.version,
+                    manifest: PhantomData,
                 })?;
             } else {
                 map.next_value::<IgnoredAny>()?;
@@ -336,12 +391,13 @@ impl<'de> Visitor<'de> for PackumentSeed<'_> {
     }
 }
 
-struct VersionsSeed<'v> {
+struct VersionsSeed<'v, T> {
     version: &'v str,
+    manifest: PhantomData<T>,
 }
 
-impl<'de> DeserializeSeed<'de> for VersionsSeed<'_> {
-    type Value = Option<PackumentDist>;
+impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for VersionsSeed<'_, T> {
+    type Value = Option<T>;
 
     fn deserialize<D: de::Deserializer<'de>>(
         self,
@@ -351,22 +407,18 @@ impl<'de> DeserializeSeed<'de> for VersionsSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for VersionsSeed<'_> {
-    type Value = Option<PackumentDist>;
+impl<'de, T: DeserializeOwned> Visitor<'de> for VersionsSeed<'_, T> {
+    type Value = Option<T>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a packument `versions` object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        #[derive(serde::Deserialize)]
-        struct Manifest {
-            dist: Option<PackumentDist>,
-        }
         let mut found = None;
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
             if key == self.version {
-                found = map.next_value::<Manifest>()?.dist;
+                found = Some(map.next_value::<T>()?);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -1122,6 +1174,52 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn packument_bin_targets_are_the_normalized_manifest_bins_of_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let cacache = dir.path();
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{URL}");
+        assert_eq!(
+            read_packument_bin_targets(cacache, URL, "1.0.0"),
+            Err(PackumentMiss::NotCached)
+        );
+        let manifest = |extra: serde_json::Value| {
+            let mut m = serde_json::json!({ "name": "pkg", "dist": {} });
+            m.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            m
+        };
+        let body = serde_json::json!({
+            "name": "pkg",
+            "versions": {
+                "1.0.0": manifest(serde_json::json!({
+                    "bin": { "a": "./bin/a.js", "b": "bin\\b.js", "c": 7, "..": "skip.js" }
+                })),
+                "1.1.0": manifest(serde_json::json!({ "bin": "cli.js" })),
+                "1.2.0": manifest(serde_json::json!({ "bin": "cli.js", "name": null })),
+                "1.3.0": manifest(serde_json::json!({ "bin": null })),
+                "1.4.0": manifest(serde_json::json!({ "directories": { "bin": "bin" } })),
+            }
+        });
+        put_cacache(cacache, &key, &serde_json::to_vec(&body).unwrap());
+        let targets = |version| {
+            read_packument_bin_targets(cacache, URL, version)
+                .map(|t| t.into_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            targets("1.0.0"),
+            Ok(vec!["bin/a.js".to_owned(), "bin/b.js".to_owned()])
+        );
+        assert_eq!(targets("1.1.0"), Ok(vec!["cli.js".to_owned()]));
+        // `npm-normalize-package-bin` drops a string `bin` without a name.
+        assert_eq!(targets("1.2.0"), Ok(Vec::new()));
+        assert_eq!(targets("1.3.0"), Ok(Vec::new()));
+        // pacote's manifest has no path to expand `directories.bin` from.
+        assert_eq!(targets("1.4.0"), Ok(Vec::new()));
+        assert_eq!(targets("2.0.0"), Err(PackumentMiss::VersionMissing));
     }
 
     #[test]

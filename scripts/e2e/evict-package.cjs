@@ -52,7 +52,7 @@ const entries = Object.entries(lock.packages || {})
 
 for (const [loc, entry] of entries) {
   const hex = Buffer.from(entry.integrity.slice('sha512-'.length), 'base64').toString('hex');
-  const storeEntries = ['entries', 'writable-entries'].map((dir) =>
+  const storeEntries = ['packages', 'writable-packages'].map((dir) =>
     path.join(storeDir, 'v2', dir, hex.slice(0, 2), hex.slice(2)),
   );
   if (!storeEntries.some((p) => fs.existsSync(p))) {

@@ -282,34 +282,36 @@ pub fn materialize_bin_links(
     Ok(())
 }
 
-/// Marks the declared bins of each package without a lockfile `resolved` executable, as npm's
-/// extraction does for them, before any `.bin` link exists.
+/// Marks the registry manifest's bins of each package without a lockfile `resolved` executable,
+/// as npm's extraction does for them, before any `.bin` link exists.
 ///
 /// npm extracts such a package by manifest (`<name>@<version>`, pacote's `RegistryFetcher`), and
-/// pacote marks every tarball file the manifest names as a bin executable
+/// pacote marks every tarball file the registry manifest names as a bin executable
 /// (`pacote/lib/fetcher.js` `#entryMode`, `util/is-package-bin.js`). A package with a `resolved`
 /// URL is extracted without a manifest and keeps the tarball's modes, so its bins become
 /// executable only where they win a `.bin` link ([`materialize_bin_links`]). Store Entries keep
 /// the tarball's modes for both.
 ///
-/// `umask` is the process umask together with npm's `umask` config. A target hardlinked to the
-/// Package Store is replaced by a private executable copy rather than `chmod`ed.
+/// `manifest_bins` maps each such node's path to its registry manifest's bin targets, which
+/// neither the lockfile nor the tarball's `package.json` need match. `umask` is the process umask
+/// together with npm's `umask` config. A target hardlinked to the Package Store is replaced by a
+/// private executable copy rather than `chmod`ed.
 pub fn mark_manifest_bins_executable(
     cwd: &Path,
     plan: &Plan,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
+    manifest_bins: &BTreeMap<String, BTreeSet<String>>,
     umask: Umask,
 ) -> Result<(), BinLinksError> {
     for node in &plan.nodes {
         let PlannedNodeKind::Package { resolved: None, .. } = &node.kind else {
             continue;
         };
-        if node.bins.is_empty() {
+        let Some(targets) = manifest_bins.get(&node.path).filter(|t| !t.is_empty()) else {
             continue;
-        }
+        };
         let pkg_root = resolve_in_staged(staged_nm_roots, &node.path)
             .ok_or_else(|| missing_staged_root_err(cwd, &node.path))?;
-        let targets: BTreeSet<&str> = node.bins.values().map(String::as_str).collect();
         for target_rel in targets {
             // pacote matches tarball entry paths, which a Store Entry holds as regular files in
             // real directories.
@@ -323,7 +325,7 @@ pub fn mark_manifest_bins_executable(
 
 /// Returns `pkg_root/target_rel` when every component of the relative POSIX path `target_rel`
 /// exists, none is a symlink, and the last is a regular file.
-fn regular_file_in_package(pkg_root: &Path, target_rel: &str) -> Option<PathBuf> {
+pub(crate) fn regular_file_in_package(pkg_root: &Path, target_rel: &str) -> Option<PathBuf> {
     let mut cur = pkg_root.to_path_buf();
     let mut parts = target_rel.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -819,6 +821,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -1134,6 +1137,10 @@ mod tests {
             fs::write(dir.join("bin/own.js"), "#!/usr/bin/env node\n").unwrap();
             fs::set_permissions(dir.join("bin/own.js"), fs::Permissions::from_mode(0o644)).unwrap();
             symlink(&store_file, dir.join("link.js")).unwrap();
+            for own in ["own-only.js", "lockfile-only.js"] {
+                fs::write(dir.join(own), "#!/usr/bin/env node\n").unwrap();
+                fs::set_permissions(dir.join(own), fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
         let node = |name: &str, resolved: Option<&str>| PlannedNode {
             path: format!("node_modules/{name}"),
@@ -1156,7 +1163,7 @@ mod tests {
                 ("a".to_owned(), "cli.js".to_owned()),
                 ("b".to_owned(), "bin/own.js".to_owned()),
                 ("c".to_owned(), "link.js".to_owned()),
-                ("d".to_owned(), "missing.js".to_owned()),
+                ("d".to_owned(), "lockfile-only.js".to_owned()),
             ]),
         };
         let plan = make_plan(vec![
@@ -1168,7 +1175,26 @@ mod tests {
         ]);
         let roots = BTreeMap::from([("node_modules".to_owned(), staged_nm.clone())]);
 
-        mark_manifest_bins_executable(tmp.path(), &plan, &roots, Umask::new(0o022)).unwrap();
+        // The registry manifest's bins, which leave out `lockfile-only.js` that the lockfile
+        // declares and add `own-only.js` that it does not.
+        let manifest_bins: BTreeMap<String, BTreeSet<String>> = ["by-manifest", "by-url"]
+            .into_iter()
+            .map(|name| {
+                let targets = [
+                    "cli.js",
+                    "bin/own.js",
+                    "link.js",
+                    "own-only.js",
+                    "missing.js",
+                ];
+                (
+                    format!("node_modules/{name}"),
+                    targets.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .collect();
+        mark_manifest_bins_executable(tmp.path(), &plan, &roots, &manifest_bins, Umask::new(0o022))
+            .unwrap();
 
         let meta = |p: PathBuf| fs::symlink_metadata(p).unwrap();
         let mode = |p: PathBuf| meta(p).permissions().mode() & 0o7777;
@@ -1177,11 +1203,14 @@ mod tests {
         assert_eq!(meta(manifest.join("cli.js")).nlink(), 1, "a private copy");
         assert_eq!(mode(manifest.join("bin/own.js")), 0o755);
         assert!(meta(manifest.join("link.js")).file_type().is_symlink());
+        assert_eq!(mode(manifest.join("own-only.js")), 0o755);
+        assert_eq!(mode(manifest.join("lockfile-only.js")), 0o644);
 
         let url = staged_nm.join("by-url");
         assert_eq!(mode(url.join("cli.js")), 0o444);
         assert_eq!(meta(url.join("cli.js")).nlink(), 2, "still the Store file");
         assert_eq!(mode(url.join("bin/own.js")), 0o644);
+        assert_eq!(mode(url.join("own-only.js")), 0o644);
 
         assert_eq!(mode(store_file), 0o444, "the Store file keeps its mode");
     }

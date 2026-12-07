@@ -224,7 +224,7 @@ fn unterminated_block_is_reported_and_left_alone() {
 fn status_and_gc_use_npm_reflink_dir() {
     let sb = Sandbox::new();
     let store = sb.home.join("store");
-    let shard = store.join("v2/entries/ab");
+    let shard = store.join("v2/packages/ab");
     let entry = shard.join("c".repeat(126));
     fs::create_dir_all(&entry).unwrap();
     fs::write(
@@ -260,10 +260,10 @@ fn status_and_gc_use_npm_reflink_dir() {
     assert!(!bad.status.success());
 }
 
-/// Creates an entry under `<store>/v2/entries` last used 60 days ago.
+/// Creates an entry under `<store>/v2/packages` last used 60 days ago.
 #[cfg(test)]
 fn old_entry(store: &Path, shard: &str) -> PathBuf {
-    let entry = store.join("v2/entries").join(shard).join("c".repeat(126));
+    let entry = store.join("v2/packages").join(shard).join("c".repeat(126));
     fs::create_dir_all(&entry).unwrap();
     fs::File::open(&entry)
         .unwrap()

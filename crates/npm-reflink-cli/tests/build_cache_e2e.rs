@@ -428,7 +428,7 @@ impl Env {
     /// Store Entries that are not a fixture tarball: the built ones.
     fn built_entries(&self) -> usize {
         let mut built = std::collections::BTreeSet::new();
-        for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        for dir_rel in ["v2/packages", "v2/writable-packages"] {
             let Ok(shards) = fs::read_dir(self.store.path().join(dir_rel)) else {
                 continue;
             };
@@ -550,8 +550,8 @@ impl Env {
         let node_modules = dir.join("node_modules");
         assert_trees_match_npm(vanilla, &snapshot_tree(&node_modules), npm_major < 11);
         assert_store_links_read_only(self.store.path(), &node_modules);
-        if self.store.path().join("v2/entries").is_dir()
-            || self.store.path().join("v2/writable-entries").is_dir()
+        if self.store.path().join("v2/packages").is_dir()
+            || self.store.path().join("v2/writable-packages").is_dir()
         {
             assert_store_entries_published(self.store.path());
         }

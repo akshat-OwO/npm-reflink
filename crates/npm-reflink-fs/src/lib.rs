@@ -2979,7 +2979,7 @@ mod tests {
     #[test]
     fn supports_writable_entries_probes_directory_tree_and_refuses_symlinks() {
         let temp = ForceCleanDir::new();
-        let writable_dir = temp.path().join("v2/writable-entries");
+        let writable_dir = temp.path().join("v2/writable-packages");
         let mat = Materializer::new();
         let caps = mat.probe(temp.path(), temp.path()).unwrap();
         assert_eq!(

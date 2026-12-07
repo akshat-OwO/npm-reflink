@@ -8,6 +8,7 @@
 //! lifecycle script runs.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -186,9 +187,10 @@ impl<M: PackageMaterializer> ExtractService<M> {
     /// any bin target that ends up hardlinked into the store is replaced by a private copy,
     /// because npm's `bin-links` `chmod`s bin targets in place.
     ///
-    /// `manifest_bins` is set when npm extracts the package by manifest (pacote's
-    /// `RegistryFetcher`), which marks every file the package declares as a bin executable.
-    /// Otherwise each file keeps the tarball's execute bits, as the Store Entry records them.
+    /// `manifest_bins` holds the bin targets of the registry manifest when npm extracts the
+    /// package by manifest (pacote's `RegistryFetcher`), which marks each tarball file they name
+    /// executable. Otherwise each file keeps the tarball's execute bits, as the Store Entry
+    /// records them.
     ///
     /// `npm_umask` is npm's `umask` config (pacote's `opts.umask`). It applies to the package's
     /// files and directories together with the process umask. One that clears execute bits
@@ -198,7 +200,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         integrity: &Integrity,
         dest: &Path,
         mutable: bool,
-        manifest_bins: bool,
+        manifest_bins: Option<&BTreeSet<String>>,
         staging_tag: &str,
         npm_umask: Umask,
     ) -> Result<ExtractOutcome, ExtractError> {
@@ -245,7 +247,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
                 source,
             })?;
         #[cfg(unix)]
-        if !mutable || manifest_bins {
+        if !mutable || manifest_bins.is_some_and(|bins| !bins.is_empty()) {
             prepare_bin_targets(
                 &staging,
                 self.materializer.umask().union(npm_umask),
@@ -612,34 +614,44 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
 /// copy with npm's mode under `umask`, so `bin-links`' in-place `chmod` never changes a Store
 /// Entry.
 ///
-/// With `manifest_bins`, every bin target also gets the mode pacote gives a package bin when it
-/// extracts by manifest (`fetcher.js` `#entryMode`): npm's mode under `umask` with every execute
-/// bit.
+/// Each file `manifest_bins` names, the bin targets of the registry manifest, also gets the mode
+/// pacote gives a package bin when it extracts by manifest (`fetcher.js` `#entryMode`): npm's
+/// mode under `umask` with every execute bit. pacote compares each tarball path with them as
+/// strings, so only a target that is a plain relative path to a regular file names one.
 #[cfg(unix)]
 fn prepare_bin_targets(
     package_dir: &Path,
     umask: crate::umask::Umask,
-    manifest_bins: bool,
+    manifest_bins: Option<&BTreeSet<String>>,
 ) -> Result<(), ExtractError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    for rel in bin_targets(package_dir) {
-        let path = package_dir.join(&rel);
+    let manifest_paths: BTreeSet<PathBuf> = manifest_bins
+        .into_iter()
+        .flatten()
+        .filter_map(|target| crate::bin_links::regular_file_in_package(package_dir, target))
+        .collect();
+    let declared = bin_targets(package_dir)
+        .into_iter()
+        .map(|rel| package_dir.join(rel));
+    let targets: BTreeSet<PathBuf> = declared.chain(manifest_paths.iter().cloned()).collect();
+    for path in targets {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
+        let manifest_bin = manifest_paths.contains(&path);
         let io_err = |action, source| ExtractError::Io {
             action,
             path: path.clone(),
             source,
         };
         let current = meta.permissions().mode() & 0o7777;
-        let mode = umask.file_mode(if manifest_bins { 0o111 } else { current });
+        let mode = umask.file_mode(if manifest_bin { 0o111 } else { current });
         if meta.nlink() <= 1 {
-            if manifest_bins && current != mode {
+            if manifest_bin && current != mode {
                 fs::set_permissions(&path, fs::Permissions::from_mode(mode))
                     .map_err(|e| io_err("chmod", e))?;
             }
@@ -909,7 +921,7 @@ mod tests {
         fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
         write(&pkg.join("own.js"), "#!/usr/bin/env node\n");
 
-        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o002), false).unwrap();
+        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o002), None).unwrap();
 
         let cli = fs::metadata(pkg.join("cli.js")).unwrap();
         assert_eq!(cli.nlink(), 1);
@@ -944,18 +956,26 @@ mod tests {
             r#"{"name":"a","bin":{"a":"cli.js","b":"./bin/own.js"}}"#,
         );
         fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
-        write(&pkg.join("bin/own.js"), "#!/usr/bin/env node\n");
-        fs::set_permissions(pkg.join("bin/own.js"), fs::Permissions::from_mode(0o644)).unwrap();
-        write(&pkg.join("lib.js"), "");
-        fs::set_permissions(pkg.join("lib.js"), fs::Permissions::from_mode(0o644)).unwrap();
+        for file in ["bin/own.js", "lib.js", "dotted.js", "other.js"] {
+            write(&pkg.join(file), "");
+            fs::set_permissions(pkg.join(file), fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
-        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o022), true).unwrap();
+        // The registry manifest's bins: `bin/own.js`, which the tarball declares, is not one, and
+        // pacote never matches a tarball path against `./dotted.js`.
+        let manifest_bins: BTreeSet<String> = ["cli.js", "lib.js", "./dotted.js", "missing.js"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o022), Some(&manifest_bins)).unwrap();
 
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(fs::metadata(pkg.join("cli.js")).unwrap().nlink(), 1);
         assert_eq!(mode(&pkg.join("cli.js")), 0o755);
-        assert_eq!(mode(&pkg.join("bin/own.js")), 0o755);
-        assert_eq!(mode(&pkg.join("lib.js")), 0o644, "only bins change");
+        assert_eq!(mode(&pkg.join("lib.js")), 0o755);
+        assert_eq!(mode(&pkg.join("bin/own.js")), 0o644);
+        assert_eq!(mode(&pkg.join("dotted.js")), 0o644);
+        assert_eq!(mode(&pkg.join("other.js")), 0o644, "only bins change");
         assert_eq!(fs::metadata(&store_file).unwrap().nlink(), 1);
         assert_eq!(mode(&store_file), 0o444, "the Store file keeps its mode");
     }
@@ -1102,7 +1122,7 @@ mod tests {
         let service = ExtractService::new(bridge, TestMaterializer);
         let dest = dir.path().join("node_modules/demo");
         let outcome = service
-            .extract(&integrity, &dest, false, false, "1-1", Umask::default())
+            .extract(&integrity, &dest, false, None, "1-1", Umask::default())
             .unwrap();
         assert_eq!(
             outcome,

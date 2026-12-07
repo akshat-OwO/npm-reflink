@@ -1,10 +1,11 @@
 //! Package Store maintenance: usage statistics and garbage collection of Store Entries.
 //!
-//! Both operations walk only the store's own layout (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`
-//! for read-only Store Entries, `<root>/v2/writable-entries/<hex[0..2]>/<hex[2..]>` for writable
-//! ones, `<root>/v2/trash/.tmp-del-*` for displaced `node_modules` trees parked for detached
-//! deletion, plus [`STAGING_PREFIX`] staging directories beside entries or directly inside either
-//! entries directory) and never follow symlinks.
+//! Both operations walk only the store's own layout (`<root>/v2/packages/<hex[0..2]>/<hex[2..]>`
+//! for read-only Store Entries, `<root>/v2/writable-packages/<hex[0..2]>/<hex[2..]>` for writable
+//! ones, the same layout under `<root>/v2/entries` and `<root>/v2/writable-entries` for entries
+//! older builds left, `<root>/v2/trash/.tmp-del-*` for displaced `node_modules` trees parked for
+//! detached deletion, plus [`STAGING_PREFIX`] staging directories beside entries or directly
+//! inside any entries directory) and never follow symlinks.
 
 use std::{
     ffi::OsString,
@@ -40,8 +41,8 @@ static TOMBSTONE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Errors returned by Package Store maintenance operations.
 #[derive(Debug, Error)]
 pub enum MaintenanceError {
-    /// `v2`, `v2/entries`, or `v2/writable-entries` is a symlink or not a directory, so walking it
-    /// could leave the store.
+    /// `v2` or one of its entries directories is a symlink or not a directory, so walking it could
+    /// leave the store.
     #[error("Package Store layout directory `{path}` is a symlink or not a directory")]
     UnsafeLayout {
         /// Offending layout directory.
@@ -101,8 +102,12 @@ pub struct EntryInfo {
     pub integrity: Integrity,
     /// Store Entry root directory.
     pub path: PathBuf,
-    /// Which entries directory the Store Entry is in.
+    /// Which kind of entries directory the Store Entry is in.
     pub kind: EntryKind,
+    /// Whether the Store Entry is in a legacy entries directory, left by an older build. This
+    /// build adopts such an entry on use when its modes allow, and `gc` evicts the rest once
+    /// they age out (see [`Store::lookup`]).
+    pub legacy: bool,
     /// Entry directory mtime, which installs bump on use (LRU). It can lag the real last use by
     /// up to [`crate::store::LRU_TOUCH_INTERVAL`], because a use inside that window skips the
     /// write.
@@ -130,6 +135,8 @@ pub struct StoreUsage {
     pub entries: u64,
     /// How many of [`StoreUsage::entries`] are writable Store Entries.
     pub writable_entries: u64,
+    /// How many of [`StoreUsage::entries`] an older build left in a legacy entries directory.
+    pub legacy_entries: u64,
     /// Sum of the apparent sizes of every regular file in every Store Entry.
     pub logical_bytes: u64,
     /// Blocks allocated to the Store Entries (inodes counted once), when the platform reports
@@ -187,6 +194,7 @@ pub fn usage(store: &Store) -> Result<StoreUsage, MaintenanceError> {
             .iter()
             .filter(|entry| entry.kind == EntryKind::Writable)
             .count() as u64,
+        legacy_entries: layout.entries.iter().filter(|entry| entry.legacy).count() as u64,
         staging_dirs: layout.staging.len() as u64,
         ..StoreUsage::default()
     };
@@ -447,7 +455,8 @@ struct Layout {
     staging: Vec<StagingDir>,
 }
 
-/// Walks `<root>/v2/entries`, `<root>/v2/writable-entries`, `<root>/v2/packument`, and
+/// Walks the entries directories (`<root>/v2/packages`, `<root>/v2/writable-packages`, and the
+/// legacy `<root>/v2/entries` and `<root>/v2/writable-entries`), `<root>/v2/packument`, and
 /// `<root>/v2/trash` in sorted order without following symlinks. Anything that is not a shard
 /// directory, a Store Entry directory, a Packument Index file, or a staging path is ignored.
 /// Staging directories directly inside either entries directory (such as a killed writable-entry
@@ -459,9 +468,13 @@ fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
         return Ok(layout);
     }
     for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
-        let entries_dir = store.entries_dir_of(kind);
-        if real_dir_or_missing(&entries_dir)? {
-            scan_entries_dir(&entries_dir, kind, &mut layout)?;
+        for (entries_dir, legacy) in [
+            (store.entries_dir_of(kind), false),
+            (store.legacy_entries_dir_of(kind), true),
+        ] {
+            if real_dir_or_missing(&entries_dir)? {
+                scan_entries_dir(&entries_dir, kind, legacy, &mut layout)?;
+            }
         }
     }
     let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
@@ -502,6 +515,7 @@ fn real_dir_or_missing(dir: &Path) -> Result<bool, MaintenanceError> {
 fn scan_entries_dir(
     entries_dir: &Path,
     kind: EntryKind,
+    legacy: bool,
     layout: &mut Layout,
 ) -> Result<(), MaintenanceError> {
     for (shard_name, shard_path) in sorted_real_dirs(entries_dir)? {
@@ -543,6 +557,7 @@ fn scan_entries_dir(
                 integrity,
                 path,
                 kind,
+                legacy,
                 last_used,
             });
         }
@@ -859,6 +874,49 @@ mod tests {
     }
 
     #[test]
+    fn usage_and_gc_cover_entries_older_builds_left() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        let now = SystemTime::now();
+        let old = ingest(&store, 1, "old");
+        let recent = ingest(&store, 2, "recent");
+        fs::rename(
+            store.entries_dir(),
+            store.legacy_entries_dir_of(EntryKind::ReadOnly),
+        )
+        .unwrap();
+        let current = ingest(&store, 3, "current");
+        let old_path = store.legacy_entry_path(old.integrity());
+        let recent_path = store.legacy_entry_path(recent.integrity());
+        set_mtime(&old_path, now - days(40));
+        set_mtime(&recent_path, now - days(5));
+        set_mtime(current.path(), now - days(40));
+
+        let before = usage(&store).unwrap();
+        assert_eq!((before.entries, before.legacy_entries), (3, 2));
+
+        let report = collect_garbage(
+            &store,
+            &GcOptions {
+                older_than: days(30),
+                now,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        let removed: Vec<(Integrity, bool)> = report
+            .removed
+            .iter()
+            .map(|entry| (entry.integrity, entry.legacy))
+            .collect();
+        assert_eq!(removed, vec![(integrity(1), true), (integrity(3), false)]);
+        assert!(!old_path.exists() && !current.path().exists());
+        assert!(recent_path.is_dir());
+        assert_eq!(usage(&store).unwrap().legacy_entries, 1);
+    }
+
+    #[test]
     fn gc_older_than_reads_the_throttled_last_use() {
         let tmp = TempDir::new().unwrap();
         let store = Store::new(tmp.path());
@@ -1135,6 +1193,7 @@ mod tests {
             integrity: *entry.integrity(),
             path: entry.path().to_path_buf(),
             kind: entry.kind(),
+            legacy: false,
             last_used: old_time,
         };
         let cutoff = now - days(30);
@@ -1201,6 +1260,7 @@ mod tests {
                 integrity: *entry.integrity(),
                 path: entry.path().to_path_buf(),
                 kind: entry.kind(),
+                legacy: false,
                 last_used: old_time,
             };
             let cutoff = now - days(30);
@@ -1274,7 +1334,7 @@ mod tests {
         set_mtime(migrated_rw.path(), now - days(1));
 
         // Abandoned staging directories in both entries directories, including a killed
-        // writable-entry probe's directly inside `v2/writable-entries`.
+        // writable-entry probe's directly inside `v2/writable-packages`.
         let stale = [
             ro_store.entries_dir().join("61").join(".tmp-killed-ingest"),
             rw_store

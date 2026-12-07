@@ -163,8 +163,8 @@ fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
     }
     assert!(!project.join("node_modules").exists());
     assert!(
-        !store.path().join("v2/entries").exists()
-            || fs::read_dir(store.path().join("v2/entries"))
+        !store.path().join("v2/packages").exists()
+            || fs::read_dir(store.path().join("v2/packages"))
                 .unwrap()
                 .next()
                 .is_none()
@@ -2865,7 +2865,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     );
     let dest = scratch.path().join("extract/node_modules/left-pad");
     let outcome = extract
-        .extract(&integrity, &dest, false, false, "t1", Default::default())
+        .extract(&integrity, &dest, false, None, "t1", Default::default())
         .unwrap();
     assert!(
         matches!(

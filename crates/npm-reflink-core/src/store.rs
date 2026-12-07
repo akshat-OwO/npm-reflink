@@ -1,6 +1,7 @@
 //! Package Store, Store Entry, and atomic Ingestion abstractions.
 
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fmt, fs, io,
     path::{Component, Path, PathBuf},
@@ -36,16 +37,28 @@ pub const STAGING_PREFIX: &str = ".tmp-";
 pub const STORE_VERSION_DIR: &str = "v2";
 
 /// Directory under [`STORE_VERSION_DIR`] holding read-only Store Entries
-/// (`<root>/v2/entries/<hex[0..2]>/<hex[2..]>`). Every build reads it, including builds from
-/// before writable entries, so nothing in it is ever writable.
-pub const ENTRIES_DIR: &str = "entries";
+/// (`<root>/v2/packages/<hex[0..2]>/<hex[2..]>`). Nothing in it is ever writable.
+///
+/// Every file keeps the tarball's execute bits, bins included. Builds before that marked every
+/// declared bin executable at Ingestion and kept their entries in [`LEGACY_ENTRIES_DIR`] (see
+/// `docs/adr/0007-store-entries-keep-tarball-bin-modes.md`).
+pub const ENTRIES_DIR: &str = "packages";
 
 /// Directory under [`STORE_VERSION_DIR`] holding writable Store Entries
-/// (`<root>/v2/writable-entries/<hex[0..2]>/<hex[2..]>`). Builds from before writable entries
+/// (`<root>/v2/writable-packages/<hex[0..2]>/<hex[2..]>`). Builds from before writable entries
 /// never open it, so they can never hardlink a writable file into a project. Membership in this
 /// directory is what makes a Store Entry writable. See
 /// `docs/adr/0004-writable-store-entries-on-cow-stores.md`.
-pub const WRITABLE_ENTRIES_DIR: &str = "writable-entries";
+pub const WRITABLE_ENTRIES_DIR: &str = "writable-packages";
+
+/// Read-only entries directory of builds that marked every declared bin executable at Ingestion
+/// (`<root>/v2/entries`). This build reads an entry there only to adopt it
+/// ([`Store::lookup`]), and `gc` evicts the rest.
+pub const LEGACY_ENTRIES_DIR: &str = "entries";
+
+/// Writable entries directory of builds that marked every declared bin executable at Ingestion
+/// (`<root>/v2/writable-entries`). See [`LEGACY_ENTRIES_DIR`].
+pub const LEGACY_WRITABLE_ENTRIES_DIR: &str = "writable-entries";
 
 /// Directory under [`STORE_VERSION_DIR`] holding displaced `node_modules` trees parked for
 /// detached deletion (`<root>/v2/trash/.tmp-del-<pid>-<rand>`). Moving a displaced tree here
@@ -81,6 +94,15 @@ impl EntryKind {
         match self {
             Self::ReadOnly => ENTRIES_DIR,
             Self::Writable => WRITABLE_ENTRIES_DIR,
+        }
+    }
+
+    /// Name of the legacy directory under [`STORE_VERSION_DIR`] holding entries of this kind
+    /// that older builds published ([`LEGACY_ENTRIES_DIR`], [`LEGACY_WRITABLE_ENTRIES_DIR`]).
+    pub const fn legacy_dir_name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => LEGACY_ENTRIES_DIR,
+            Self::Writable => LEGACY_WRITABLE_ENTRIES_DIR,
         }
     }
 }
@@ -646,6 +668,9 @@ pub struct Store {
     copier: Arc<dyn TreeCopier>,
     /// Whether Ingestion publishes writable Store Entries, asked of the copier once.
     writable_entries: Arc<OnceLock<bool>>,
+    /// The integrities the Git Memo names, read once, and only when a legacy entry with an
+    /// executable file is up for adoption ([`Store::lookup`]).
+    git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
     /// The shared store lock while any [`crate::store_lock::StoreReadGuard`] from this store (or a
     /// clone) is alive, so overlapping readers share one OS lock instead of each taking their own.
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
@@ -674,6 +699,7 @@ impl Store {
             root: root.into(),
             copier,
             writable_entries: Arc::default(),
+            git_memo_integrities: Arc::default(),
             held_read_lock: Arc::default(),
         }
     }
@@ -695,12 +721,12 @@ impl Store {
         &self.root
     }
 
-    /// Returns the read-only Store Entries directory (`<root>/v2/entries`).
+    /// Returns the read-only Store Entries directory (`<root>/v2/packages`).
     pub fn entries_dir(&self) -> PathBuf {
         self.entries_dir_of(EntryKind::ReadOnly)
     }
 
-    /// Returns the writable Store Entries directory (`<root>/v2/writable-entries`).
+    /// Returns the writable Store Entries directory (`<root>/v2/writable-packages`).
     pub fn writable_entries_dir(&self) -> PathBuf {
         self.entries_dir_of(EntryKind::Writable)
     }
@@ -710,6 +736,14 @@ impl Store {
         self.root.join(STORE_VERSION_DIR).join(kind.dir_name())
     }
 
+    /// Returns the legacy directory holding Store Entries of `kind` that older builds published
+    /// (`<root>/v2/entries` or `<root>/v2/writable-entries`).
+    pub fn legacy_entries_dir_of(&self, kind: EntryKind) -> PathBuf {
+        self.root
+            .join(STORE_VERSION_DIR)
+            .join(kind.legacy_dir_name())
+    }
+
     /// Returns the trash directory holding displaced `node_modules` trees parked for detached
     /// deletion (`<root>/v2/trash`).
     pub fn trash_dir(&self) -> PathBuf {
@@ -717,7 +751,7 @@ impl Store {
     }
 
     /// Computes the content-addressed path of the read-only Store Entry for `integrity`:
-    /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`.
+    /// `<root>/v2/packages/<hex[0..2]>/<hex[2..]>`.
     pub fn entry_path(&self, integrity: &Integrity) -> PathBuf {
         self.entry_path_of(integrity, EntryKind::ReadOnly)
     }
@@ -729,27 +763,58 @@ impl Store {
         self.entries_dir_of(kind).join(&hex[..2]).join(&hex[2..])
     }
 
+    /// Computes where an older build kept the read-only Store Entry for `integrity`:
+    /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`. Files a project hardlinks there are Store files
+    /// too, until `gc` evicts the entry or [`Store::lookup`] adopts it (keeping its inodes).
+    pub fn legacy_entry_path(&self, integrity: &Integrity) -> PathBuf {
+        let hex = integrity.hex();
+        self.legacy_entries_dir_of(EntryKind::ReadOnly)
+            .join(&hex[..2])
+            .join(&hex[2..])
+    }
+
     /// Looks up an existing Store Entry by its [`Integrity`]: the writable entry first, then the
-    /// read-only one.
+    /// read-only one, then the entry an older build left in a legacy entries directory, which it
+    /// adopts when it can.
     ///
     /// A read-only entry is returned only when its root is sealed (`0o555` on Unix). If a prior
     /// publication or GC retirement was interrupted while the root was temporarily
     /// owner-writable, this attempts to re-seal the root before returning it; if sealing fails,
     /// it returns `None` so readers never consume an unsealed read-only Store Entry. Lookup never
-    /// moves an entry between the two directories (see [`Store::migrate`]).
+    /// moves an entry between the two kinds (see [`Store::migrate`]).
+    ///
+    /// Builds before this one marked every bin a package declares executable at Ingestion, so
+    /// their entries' execute bits are not always the tarball's. On a miss, a legacy entry is
+    /// moved into this build's directory of the same kind with one `rename(2)`, keeping its
+    /// inodes, only when its modes are provably the tarball's: no regular file in it has an
+    /// execute bit, or it holds a Git dependency, whose packed tarball already marks every bin
+    /// executable (`pacote` `tar-create-options.js`). Any other legacy entry reads as a miss, so
+    /// the package is ingested again. A warm lookup never reaches the legacy directories.
     pub fn lookup(&self, integrity: &Integrity) -> Option<StoreEntry> {
         self.lookup_kind(integrity, EntryKind::Writable)
             .or_else(|| self.lookup_kind(integrity, EntryKind::ReadOnly))
+            .or_else(|| self.adopt_legacy(integrity))
     }
 
     fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
+        self.lookup_in(integrity, kind, kind.dir_name())
+    }
+
+    /// Looks up the entry of `kind` for `integrity` in `<root>/v2/<dir_name>`.
+    fn lookup_in(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        dir_name: &str,
+    ) -> Option<StoreEntry> {
         let version_dir = self.root.join(STORE_VERSION_DIR);
-        let entries_dir = self.entries_dir_of(kind);
-        let shard_dir = self.shard_dir(integrity, kind);
+        let entries_dir = version_dir.join(dir_name);
+        let hex = integrity.hex();
+        let shard_dir = entries_dir.join(&hex[..2]);
         if !is_real_dir(&version_dir) || !is_real_dir(&entries_dir) || !is_real_dir(&shard_dir) {
             return None;
         }
-        let path = self.entry_path_of(integrity, kind);
+        let path = shard_dir.join(&hex[2..]);
         let meta = fs::symlink_metadata(&path).ok()?;
         if !meta.is_dir() {
             return None;
@@ -766,6 +831,50 @@ impl Store {
             kind,
             last_used: meta.modified().ok(),
         })
+    }
+
+    /// Adopts the legacy entry for `integrity`, when there is one whose modes are provably the
+    /// tarball's (see [`Store::lookup`]).
+    fn adopt_legacy(&self, integrity: &Integrity) -> Option<StoreEntry> {
+        [EntryKind::Writable, EntryKind::ReadOnly]
+            .into_iter()
+            .find_map(|kind| {
+                let legacy = self.lookup_in(integrity, kind, kind.legacy_dir_name())?;
+                if !self.legacy_modes_are_exact(&legacy) {
+                    return None;
+                }
+                self.adopt(&legacy)
+            })
+    }
+
+    /// Whether the legacy entry `legacy` has the tarball's execute bits, which older builds
+    /// changed only by adding them to declared bins.
+    fn legacy_modes_are_exact(&self, legacy: &StoreEntry) -> bool {
+        !tree_has_executable_file(&legacy.path)
+            || self
+                .git_memo_integrities
+                .get_or_init(|| crate::git_cache::GitMemo::new(&self.root).recorded_integrities())
+                .contains(&legacy.integrity)
+    }
+
+    /// Moves the legacy entry `legacy` into this build's entries directory of its kind and
+    /// returns it there. A concurrent adoption or Ingestion that got there first wins, and its
+    /// entry is returned.
+    fn adopt(&self, legacy: &StoreEntry) -> Option<StoreEntry> {
+        let integrity = legacy.integrity;
+        let kind = legacy.kind;
+        self.ensure_shard_dir(&integrity, kind).ok()?;
+        // macOS <= 15 needs owner write permission on a directory that `rename(2)` moves to
+        // another parent, and a read-only entry's root is `0o555`.
+        if ensure_dir_owner_writable(&legacy.path).is_ok()
+            && crate::fs_ops::rename_managed(&legacy.path, &self.entry_path_of(&integrity, kind))
+                .is_err()
+        {
+            // Lost a race, or the rename is impossible: leave the legacy entry as it was.
+            let _ = seal_entry_root(&legacy.path, kind);
+        }
+        // Seals an adopted read-only root again.
+        self.lookup_kind(&integrity, kind)
     }
 
     /// Whether Ingestion publishes writable Store Entries into this store, asked of the copier
@@ -792,8 +901,8 @@ impl Store {
     /// staged tree into place.
     ///
     /// When the store [publishes writable entries](Store::publishes_writable_entries), the entry
-    /// goes to `v2/writable-entries/<hex[0..2]>/<hex[2..]>` with npm's modes under
-    /// [`WRITABLE_ENTRY_UMASK`]. Otherwise it goes to `v2/entries/<hex[0..2]>/<hex[2..]>` with
+    /// goes to `v2/writable-packages/<hex[0..2]>/<hex[2..]>` with npm's modes under
+    /// [`WRITABLE_ENTRY_UMASK`]. Otherwise it goes to `v2/packages/<hex[0..2]>/<hex[2..]>` with
     /// read-only contents (files `0o444` plus their own execute bits, subdirectories `0o555`);
     /// the staging root stays owner-writable through the rename, and the published root is
     /// sealed to `0o555`. An existing entry of either kind is returned as it is. Concurrent
@@ -905,21 +1014,17 @@ impl Store {
         })
     }
 
-    /// Stages a Store Entry of `kind` with `stage`, checks it and gives it its modes, and
-    /// atomically publishes it.
-    fn publish_staged(
+    /// Creates the shard directory of the entry of `kind` for `integrity` and returns it, after
+    /// checking that no managed layout directory (`v2`, `v2/<entries>`, `<shard>`) is a symlink,
+    /// as `lookup_kind` and `maintenance::scan` do.
+    fn ensure_shard_dir(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
-        phase: Phase,
-        stage: impl FnOnce(&Path) -> Result<(), StoreError>,
-    ) -> Result<StoreEntry, StoreError> {
-        let final_path = self.entry_path_of(integrity, kind);
+    ) -> Result<PathBuf, StoreError> {
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let entries_dir = self.entries_dir_of(kind);
         let shard_dir = self.shard_dir(integrity, kind);
-        // Reject symlinks anywhere in the managed layout (`v2`, `v2/<entries>`, `<shard>`),
-        // matching `lookup_kind` and `maintenance::scan`.
         let ensure_not_symlink = |dir: &Path| -> Result<(), StoreError> {
             match fs::symlink_metadata(dir) {
                 Ok(meta) if meta.is_dir() => Ok(()),
@@ -950,6 +1055,20 @@ impl Store {
         for dir in [&version_dir, &entries_dir, &shard_dir] {
             ensure_not_symlink(dir)?;
         }
+        Ok(shard_dir)
+    }
+
+    /// Stages a Store Entry of `kind` with `stage`, checks it and gives it its modes, and
+    /// atomically publishes it.
+    fn publish_staged(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        phase: Phase,
+        stage: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<StoreEntry, StoreError> {
+        let final_path = self.entry_path_of(integrity, kind);
+        self.ensure_shard_dir(integrity, kind)?;
 
         let staging_path = self.unique_staging_path(integrity, kind);
         let mut guard = StagingGuard::new(staging_path.clone());
@@ -1245,6 +1364,44 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or(false)
+}
+
+/// Whether any regular file under `dir` has an execute bit, without following symlinks. A tree
+/// that cannot be read in full counts as having one.
+#[cfg(unix)]
+fn tree_has_executable_file(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return true;
+        };
+        let found = if file_type.is_dir() {
+            tree_has_executable_file(&entry.path())
+        } else if file_type.is_file() {
+            entry
+                .metadata()
+                .map_or(true, |meta| meta.permissions().mode() & 0o111 != 0)
+        } else {
+            false
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Execute bits exist only on Unix, so a legacy entry elsewhere always has the tarball's modes.
+#[cfg(not(unix))]
+fn tree_has_executable_file(_dir: &Path) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -1852,11 +2009,11 @@ mod tests {
         let hex = integrity.hex();
         assert_eq!(
             store.entries_dir(),
-            PathBuf::from("/tmp/pkg-store/v2/entries")
+            PathBuf::from("/tmp/pkg-store/v2/packages")
         );
         assert_eq!(
             store.entry_path(&integrity),
-            PathBuf::from("/tmp/pkg-store/v2/entries")
+            PathBuf::from("/tmp/pkg-store/v2/packages")
                 .join(&hex[..2])
                 .join(&hex[2..])
         );
@@ -2292,6 +2449,133 @@ mod tests {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    /// Moves every entry `store` published into the legacy entries directories, as an older
+    /// build would have left them.
+    fn demote_to_legacy(store: &Store) {
+        for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+            if store.entries_dir_of(kind).exists() {
+                fs::rename(
+                    store.entries_dir_of(kind),
+                    store.legacy_entries_dir_of(kind),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_adopts_legacy_entries_without_execute_bits_and_keeps_their_inodes() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        for writable in [false, true] {
+            let test_store = if writable {
+                TestStore::with_copier(WritableCopier)
+            } else {
+                TestStore::new()
+            };
+            let store = &test_store.store;
+            let src_dir = TempDir::new().unwrap();
+            create_sample_package(src_dir.path(), "plain");
+            let bin = src_dir.path().join("bin/cli.js");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+            let integrity = sample_integrity(0x71);
+            let entry = store.ingest_dir(&integrity, src_dir.path()).unwrap();
+            let kind = entry.kind();
+            assert_eq!(kind == EntryKind::Writable, writable);
+            demote_to_legacy(store);
+            let legacy = store
+                .legacy_entries_dir_of(kind)
+                .join(&integrity.hex()[..2])
+                .join(&integrity.hex()[2..]);
+            let ino = fs::metadata(legacy.join("lib/index.js")).unwrap().ino();
+
+            let adopted = store.lookup(&integrity).expect("adopted");
+            assert_eq!(adopted.kind(), kind);
+            assert_eq!(adopted.path(), store.entry_path_of(&integrity, kind));
+            assert!(!legacy.exists(), "moved, not copied");
+            assert_eq!(
+                fs::metadata(adopted.path().join("lib/index.js"))
+                    .unwrap()
+                    .ino(),
+                ino
+            );
+            assert_eq!(
+                mode_of(adopted.path()),
+                if writable { 0o755 } else { 0o555 }
+            );
+            assert_eq!(
+                mode_of(&adopted.path().join("bin/cli.js")),
+                if writable { 0o644 } else { 0o444 }
+            );
+            assert_eq!(store.lookup(&integrity), Some(adopted));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_ignores_legacy_entries_with_execute_bits_unless_the_git_memo_names_them() {
+        let test_store = TestStore::new();
+        let store = &test_store.store;
+        let src_dir = TempDir::new().unwrap();
+        // `bin/cli.js` is `0o755`: an older build may have made it executable itself.
+        create_sample_package(src_dir.path(), "exe");
+        let (bin, git) = (sample_integrity(0x72), sample_integrity(0x73));
+        store.ingest_dir(&bin, src_dir.path()).unwrap();
+        store.ingest_dir(&git, src_dir.path()).unwrap();
+        demote_to_legacy(store);
+        crate::integrity_lookup::write_record(
+            &store.root().join(STORE_VERSION_DIR).join("git"),
+            "git-key",
+            &git.to_sri(),
+        )
+        .unwrap();
+
+        assert!(store.lookup(&bin).is_none());
+        assert!(store.legacy_entry_path(&bin).is_dir(), "left for gc");
+        // Ingestion publishes a fresh entry beside it.
+        let fresh = store.ingest_dir(&bin, src_dir.path()).unwrap();
+        assert_eq!(fresh.path(), store.entry_path(&bin));
+        assert!(store.legacy_entry_path(&bin).is_dir());
+
+        // A Git dependency's packed tarball already marks its bins executable.
+        let adopted = store.lookup(&git).expect("adopted");
+        assert_eq!(adopted.path(), store.entry_path(&git));
+        assert_eq!(mode_of(&adopted.path().join("bin/cli.js")), 0o555);
+        assert!(!store.legacy_entry_path(&git).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_never_adopts_through_a_symlinked_legacy_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let test_store = TestStore::new();
+        let store = &test_store.store;
+        let outside = TempDir::new().unwrap();
+        let src_dir = TempDir::new().unwrap();
+        create_sample_package(src_dir.path(), "outside");
+        fs::set_permissions(
+            src_dir.path().join("bin/cli.js"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let integrity = sample_integrity(0x74);
+        let hex = integrity.hex();
+        let target = outside.path().join(&hex[..2]).join(&hex[2..]);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        PlainCopier.copy_tree(src_dir.path(), &target).unwrap();
+        fs::create_dir_all(store.root().join(STORE_VERSION_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            store.legacy_entries_dir_of(EntryKind::ReadOnly),
+        )
+        .unwrap();
+
+        assert!(store.lookup(&integrity).is_none());
+        assert!(target.is_dir());
+    }
+
     #[cfg(unix)]
     #[test]
     fn writable_entries_record_npm_modes_under_umask_022() {
@@ -2451,8 +2735,8 @@ mod tests {
         }
     }
 
-    /// Lookup and publication refuse symlinked layout directories (`v2`, `v2/writable-entries`,
-    /// `v2/entries`, and their shards), matching `maintenance::scan`.
+    /// Lookup and publication refuse symlinked layout directories (`v2`, `v2/writable-packages`,
+    /// `v2/packages`, and their shards), matching `maintenance::scan`.
     #[cfg(unix)]
     #[test]
     fn lookup_and_publication_reject_symlinked_layout_directories() {
@@ -2464,7 +2748,7 @@ mod tests {
         let shard = &hex[..2];
         let rest = &hex[2..];
 
-        // 1. Symlinked shard under `v2/writable-entries`.
+        // 1. Symlinked shard under `v2/writable-packages`.
         let outside_shard = outside.path().join("shard-target");
         fs::create_dir_all(outside_shard.join(rest)).unwrap();
         PlainCopier
@@ -2484,7 +2768,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::CreateDir { .. }), "{err}");
 
-        // 2. Symlinked `v2/writable-entries` directory.
+        // 2. Symlinked `v2/writable-packages` directory.
         let outside_ns = outside.path().join("ns-target");
         fs::create_dir_all(outside_ns.join(shard)).unwrap();
         PlainCopier

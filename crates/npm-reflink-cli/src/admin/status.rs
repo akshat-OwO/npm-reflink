@@ -50,7 +50,11 @@ pub fn render(env: &AdminEnv, status: &Status) -> String {
             1 => " (+1 staging dir)".to_owned(),
             n => format!(" (+{n} staging dirs)"),
         };
-        let _ = writeln!(out, "Entries:  {}{staging}", u.entries);
+        let legacy = match u.legacy_entries {
+            0 => String::new(),
+            n => format!(" ({n} from an older release, removed by `gc` once unused)"),
+        };
+        let _ = writeln!(out, "Entries:  {}{legacy}{staging}", u.entries);
         let on_disk = u
             .allocated_bytes
             .map_or_else(String::new, |b| format!(", {} on disk", format_bytes(b)));
@@ -98,7 +102,7 @@ mod tests {
         time::{Duration, UNIX_EPOCH},
     };
 
-    use npm_reflink_core::store::{Integrity, Store};
+    use npm_reflink_core::store::{EntryKind, Integrity, Store};
     use tempfile::TempDir;
 
     use super::{gather, render};
@@ -175,6 +179,18 @@ mod tests {
         assert_eq!(
             lines[5],
             "Hook:     active (NODE_OPTIONS loads ~/.npm-reflink/hook.cjs)"
+        );
+
+        // Entries an older release left in the legacy directory.
+        fs::rename(
+            store.entries_dir(),
+            store.legacy_entries_dir_of(EntryKind::ReadOnly),
+        )
+        .unwrap();
+        let rendered = render(&env, &gather(&env).unwrap());
+        assert_eq!(
+            rendered.lines().nth(1),
+            Some("Entries:  2 (2 from an older release, removed by `gc` once unused)")
         );
     }
 

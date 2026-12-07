@@ -743,6 +743,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),

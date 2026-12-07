@@ -979,6 +979,17 @@ function armInterruptRollback(rollback, report = () => {}) {
   return disarm;
 }
 
+// The bin targets pacote's `util/is-package-bin.js` matches tarball paths against: the values of
+// the manifest's `bin`, a string `bin` keyed by the package name.
+function packageBinTargets(manifest) {
+  if (!manifest || !manifest.bin) {
+    return [];
+  }
+  const bin =
+    typeof manifest.bin === 'string' ? { [manifest.name]: manifest.bin } : manifest.bin;
+  return Object.values(bin).filter((target) => typeof target === 'string');
+}
+
 // Picks the single SHA-512 digest from an SRI string (`sha512-... sha1-...`). Returns `null` when
 // there is none or more than one distinct SHA-512 digest.
 function pickSha512(integrity) {
@@ -7018,15 +7029,15 @@ function installExtractHook(
     // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
     // rejected spec throws exactly as it would without the hook.
     const fetcher = getFetcher(spec, opts);
-    // pacote marks the files a package declares as bins executable only when it extracts by
-    // manifest (`fetcher.js` `#entryMode`). A `RegistryFetcher` without `resolved`, which
-    // Arborist uses for a lockfile entry without one, always loads the manifest first; a
+    // pacote marks the files the registry manifest names as bins executable only when it
+    // extracts by manifest (`fetcher.js` `#entryMode`). A `RegistryFetcher` without `resolved`,
+    // which Arborist uses for a lockfile entry without one, always loads the manifest first; a
     // `RemoteFetcher` never does. A `RegistryFetcher` with `resolved` loads it only when the
     // tarball is not cached, so only npm can tell which modes it gives.
-    const manifestBins = fetcher instanceof pacote.RegistryFetcher;
+    const byManifest = fetcher instanceof pacote.RegistryFetcher;
     if (
-      (!manifestBins && !(fetcher instanceof pacote.RemoteFetcher)) ||
-      (manifestBins && fetcher.resolved)
+      (!byManifest && !(fetcher instanceof pacote.RemoteFetcher)) ||
+      (byManifest && fetcher.resolved)
     ) {
       stats.bypass += 1;
       return originalExtract.apply(this, arguments);
@@ -7040,6 +7051,20 @@ function installExtractHook(
     // umask (`fetcher.js` `#entryMode`). JSON drops it when unset, and the worker then uses 0.
     const umask = opts.umask;
     return (async () => {
+      let manifestBins;
+      if (byManifest) {
+        // Loads the manifest as pacote's `RegistryFetcher#resolve` does before it extracts. Only
+        // the registry manifest's bins count, whatever the lockfile or the tarball declares.
+        let manifest;
+        try {
+          manifest = await fetcher.manifest();
+        } catch {
+          // pacote loads it again and reports the error as npm would.
+          stats.bypass += 1;
+          return originalExtract.apply(self, args);
+        }
+        manifestBins = packageBinTargets(manifest);
+      }
       const mutable = await needsMutableForProjectScripts(opts);
       // Resolution Prefetch may still be downloading this tarball into the Package Store.
       const prefetching = resolveInflight.get(integrity);
@@ -7052,7 +7077,7 @@ function installExtractHook(
         dest,
         mutable,
         umask,
-        ...(manifestBins ? { manifestBins } : {}),
+        ...(byManifest ? { manifestBins } : {}),
       });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
@@ -7077,7 +7102,7 @@ function installExtractHook(
       // such a package is stored only from `_cacache`.
       if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
         const ingested = await client.request(
-          manifestBins
+          byManifest
             ? { op: 'ingest-cached', integrity }
             : { op: 'ingest', integrity, src: dest, umask },
         );

@@ -39,7 +39,7 @@ use crate::{
         format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
         is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
     },
-    integrity_lookup::Sha1Digest,
+    integrity_lookup::{Sha1Digest, read_packument_bin_targets},
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
@@ -1724,6 +1724,16 @@ fn run_fast_path_inner(
     if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
         return Ok(emit_fallback(NO_ROLLBACK_IDENTITY_REASON, &timings));
     }
+    // 4c. npm extracts a registry package without `resolved` by its registry manifest, whose bins
+    //     pacote marks executable: read them from npm's cached packument, or leave it to npm.
+    let manifest_bins = match registry_manifest_bins(
+        &plan,
+        &entries,
+        bridge.as_ref().map(CacacheBridge::cacache_dir),
+    ) {
+        Ok(bins) => bins,
+        Err(reason) => return Ok(emit_fallback(&reason, &timings)),
+    };
 
     let preserve_dots = plan.command == InstallCommand::Install;
     let root_nm_abs = opts.cwd.join("node_modules");
@@ -1864,6 +1874,7 @@ fn run_fast_path_inner(
         &opts.cwd,
         &plan,
         &staged_nm_roots,
+        &manifest_bins,
         materializer.umask().union(Umask::new(plan.npm_umask)),
     )?;
     materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots, materializer.umask())?;
@@ -4173,7 +4184,7 @@ fn isolate_hardlinked_packages(
 
         let mut lockfile_digests: Option<LockfileDigests> = None;
         let mut git_entries: Option<Vec<PathBuf>> = None;
-        let pkg_dirs: Vec<(&str, PathBuf, Option<PathBuf>, bool)> = plan
+        let pkg_dirs: Vec<(&str, PathBuf, Vec<PathBuf>, bool)> = plan
             .nodes
             .iter()
             .filter(|node| {
@@ -4186,10 +4197,10 @@ fn isolate_hardlinked_packages(
             .map(|node| {
                 let dir = cwd.join(&node.path);
                 let has_marker = materializer.has_hardlink_marker(&dir);
-                let store_dir = if has_marker {
-                    None
+                let store_dirs = if has_marker {
+                    Vec::new()
                 } else {
-                    store.and_then(|s| {
+                    store.map_or_else(Vec::new, |s| {
                         let direct = match &node.kind {
                             PlannedNodeKind::Package { integrity, .. } => {
                                 Integrity::parse(integrity).ok()
@@ -4203,7 +4214,7 @@ fn isolate_hardlinked_packages(
                                 .get(&node.path)
                                 .copied()
                         });
-                        let entry = integrity.map(|i| s.entry_path(&i));
+                        let entry = integrity.map_or_else(Vec::new, |i| entry_paths(s, &i));
                         if !matches!(node.kind, PlannedNodeKind::Git { .. }) {
                             return entry;
                         }
@@ -4216,20 +4227,16 @@ fn isolate_hardlinked_packages(
                             .chain(memo.iter())
                             .map(PathBuf::as_path)
                             .collect();
-                        find_aliased_store_entry(&dir, &candidates).or(entry)
+                        find_aliased_store_entry(&dir, &candidates)
+                            .map_or(entry, |found| vec![found])
                     })
                 };
-                (node.path.as_str(), dir, store_dir, has_marker)
+                (node.path.as_str(), dir, store_dirs, has_marker)
             })
             .collect();
 
-        let needs_work = pkg_dirs.par_iter().any(|(_, dir, store_dir, has_marker)| {
-            dir_needs_isolation(
-                dir,
-                store_dir.as_deref(),
-                *has_marker,
-                owner_writable_under_umask,
-            )
+        let needs_work = pkg_dirs.par_iter().any(|(_, dir, store_dirs, has_marker)| {
+            dir_needs_isolation(dir, store_dirs, *has_marker, owner_writable_under_umask)
         });
         if !needs_work {
             return Ok(());
@@ -4254,14 +4261,14 @@ fn isolate_hardlinked_packages(
 
         pkg_dirs
             .par_iter()
-            .try_for_each(|(rel, dir, store_dir, has_marker)| {
+            .try_for_each(|(rel, dir, store_dirs, has_marker)| {
                 // Re-verify under lock that no component became a symlink since discovery.
                 if !is_real_dir_under(cwd, rel) {
                     return Ok(());
                 }
                 isolate_hardlinked_files_in_dir(
                     dir,
-                    store_dir.as_deref(),
+                    store_dirs,
                     materializer,
                     contents_umask,
                     *has_marker,
@@ -4353,56 +4360,50 @@ pub fn isolate_hardlinked_tree_in_cwd(
         }
         let mut lockfile_digests: Option<LockfileDigests> = None;
         let mut git_entries: Option<Vec<PathBuf>> = None;
-        let pkg_dirs: Vec<(PathBuf, Option<PathBuf>, bool)> = raw_pkg_dirs
+        let pkg_dirs: Vec<(PathBuf, Vec<PathBuf>, bool)> = raw_pkg_dirs
             .into_iter()
             .map(|dir| {
                 let has_marker = materializer.has_hardlink_marker(&dir);
-                let store_dir = if has_marker {
-                    None
+                let store_dirs = if has_marker {
+                    Vec::new()
                 } else {
                     let digests =
                         lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
                     let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
                     let lockfile_entry = rel
                         .and_then(|rel| digests.integrities.get(rel))
-                        .map(|i| store.entry_path(i));
+                        .map(|i| entry_paths(store, i));
                     let trusted_registry = rel.is_some_and(|rel| {
                         !digests.git.contains(rel) && digests.actual.contains(rel)
                     });
                     match lockfile_entry {
                         // A registry digest the hidden lockfile confirms names the Store Entry
                         // directly.
-                        Some(entry) if trusted_registry => Some(entry),
+                        Some(entry) if trusted_registry => entry,
                         // A Git dependency's digest (the tarball npm packed), or one known only
                         // from a possibly stale root lockfile, need not name the Store Entry the
                         // package aliases, so keep it only on an inode match.
-                        Some(entry)
-                            if find_aliased_store_entry(&dir, &[entry.as_path()]).is_some() =>
-                        {
-                            Some(entry)
-                        }
-                        // No lockfile digest, or an unconfirmed digest naming another entry:
-                        // confirm the alias by inode against every Git Memo entry.
-                        lockfile_entry => {
-                            let memo =
-                                git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
+                        Some(entry) => {
                             let candidates: Vec<&Path> =
-                                memo.iter().map(PathBuf::as_path).collect();
-                            find_aliased_store_entry(&dir, &candidates).or(lockfile_entry)
+                                entry.iter().map(PathBuf::as_path).collect();
+                            match find_aliased_store_entry(&dir, &candidates) {
+                                Some(found) => vec![found],
+                                None => git_memo_alias(&dir, store, &mut git_entries)
+                                    .map_or(entry, |found| vec![found]),
+                            }
                         }
+                        // No lockfile digest: confirm the alias by inode against every Git Memo
+                        // entry.
+                        None => git_memo_alias(&dir, store, &mut git_entries)
+                            .map_or_else(Vec::new, |found| vec![found]),
                     }
                 };
-                (dir, store_dir, has_marker)
+                (dir, store_dirs, has_marker)
             })
             .collect();
 
-        let needs_work = pkg_dirs.par_iter().any(|(dir, store_dir, has_marker)| {
-            dir_needs_isolation(
-                dir,
-                store_dir.as_deref(),
-                *has_marker,
-                owner_writable_under_umask,
-            )
+        let needs_work = pkg_dirs.par_iter().any(|(dir, store_dirs, has_marker)| {
+            dir_needs_isolation(dir, store_dirs, *has_marker, owner_writable_under_umask)
         });
         if !needs_work {
             return Ok(());
@@ -4422,7 +4423,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
 
         pkg_dirs
             .par_iter()
-            .try_for_each(|(dir, store_dir, has_marker)| {
+            .try_for_each(|(dir, store_dirs, has_marker)| {
                 let Some(rel) = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str()) else {
                     return Ok(());
                 };
@@ -4431,7 +4432,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 }
                 isolate_hardlinked_files_in_dir(
                     dir,
-                    store_dir.as_deref(),
+                    store_dirs,
                     materializer,
                     contents_umask,
                     *has_marker,
@@ -4445,14 +4446,102 @@ pub fn isolate_hardlinked_tree_in_cwd(
     }
 }
 
-/// Returns the read-only Store Entry paths of every Git Memo record in `store`.
+/// Why a Fast-Path Install leaves a package without `resolved` to npm.
+const MANIFEST_BINS_REASON: &str = "unknown registry manifest bins";
+
+/// Returns the bin targets of the registry manifest of each Package node without `resolved` that
+/// may declare bins, in its lockfile entry or in its Store Entry's `package.json`, keyed by node
+/// path, or why one cannot be read.
+///
+/// npm extracts such a package by manifest, and pacote marks the files that manifest's bins name
+/// executable (`fetcher.js` `#entryMode`). Neither the lockfile nor the tarball shows which those
+/// are, so only npm's cached packument does ([`read_packument_bin_targets`]). A node whose
+/// lockfile entry and Store Entry declare no bin reads no packument.
+fn registry_manifest_bins(
+    plan: &Plan,
+    entries: &BTreeMap<Integrity, StoreEntry>,
+    cacache_dir: Option<&Path>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut read: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for node in &plan.nodes {
+        let PlannedNodeKind::Package {
+            integrity,
+            resolved: None,
+            ..
+        } = &node.kind
+        else {
+            continue;
+        };
+        if node.bins.is_empty() {
+            let entry = Integrity::parse(integrity)
+                .ok()
+                .and_then(|integrity| entries.get(&integrity));
+            if entry.is_some_and(|entry| crate::extract::bin_targets(entry.path()).is_empty()) {
+                continue;
+            }
+        }
+        let miss = |why: &dyn std::fmt::Display| {
+            format!("{MANIFEST_BINS_REASON} for `{}`: {why}", node.path)
+        };
+        let location = plan
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.source_lockfile_paths.get(&node.path))
+            .unwrap_or(&node.path);
+        let manifest = plan
+            .registry_manifests
+            .get(location)
+            .ok_or_else(|| miss(&"no registry manifest source"))?;
+        let url = manifest.packument_url.as_deref().map_err(|why| miss(why))?;
+        let targets = match read.get(&(url, manifest.version.as_str())) {
+            Some(targets) => targets.clone(),
+            None => {
+                let dir = cacache_dir.ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
+                let targets = read_packument_bin_targets(dir, url, &manifest.version)
+                    .map_err(|why| miss(&why))?;
+                read.insert((url, manifest.version.as_str()), targets.clone());
+                targets
+            }
+        };
+        out.insert(node.path.clone(), targets);
+    }
+    Ok(out)
+}
+
+/// Returns the read-only Store Entry paths of every Git Memo record in `store` (see
+/// [`entry_paths`]).
 #[cfg(unix)]
 fn git_memo_entry_paths(store: &Store) -> Vec<PathBuf> {
     GitMemo::new(store.root())
         .recorded_integrities()
         .iter()
-        .map(|integrity| store.entry_path(integrity))
+        .flat_map(|integrity| entry_paths(store, integrity))
         .collect()
+}
+
+/// Returns the Git Memo Store Entry that a file of the package at `dir` aliases, if any, reading
+/// the Git Memo into `git_entries` once.
+#[cfg(unix)]
+fn git_memo_alias(
+    dir: &Path,
+    store: &Store,
+    git_entries: &mut Option<Vec<PathBuf>>,
+) -> Option<PathBuf> {
+    let memo = git_entries.get_or_insert_with(|| git_memo_entry_paths(store));
+    let candidates: Vec<&Path> = memo.iter().map(PathBuf::as_path).collect();
+    find_aliased_store_entry(dir, &candidates)
+}
+
+/// The paths a read-only Store Entry for `integrity` may have, whose files a project can
+/// hardlink: this build's, and the legacy one an older build used until `gc` evicts it or a
+/// lookup adopts it.
+#[cfg(unix)]
+fn entry_paths(store: &Store, integrity: &Integrity) -> Vec<PathBuf> {
+    vec![
+        store.entry_path(integrity),
+        store.legacy_entry_path(integrity),
+    ]
 }
 
 /// Returns the candidate Store Entry directory that shares an inode (`st_dev`, `st_ino`) with a
@@ -4609,7 +4698,7 @@ fn collect_real_package_dirs_in_nm(nm_dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(unix)]
 fn file_needs_isolation(
     meta: &fs::Metadata,
-    store_file: Option<&Path>,
+    store_files: &[PathBuf],
     has_marker: bool,
     owner_writable_under_umask: bool,
 ) -> bool {
@@ -4626,15 +4715,13 @@ fn file_needs_isolation(
         // without user xattrs), verify exact `(st_dev, st_ino)` identity against the Store Entry.
         // Unrelated user hardlinks (both writable and intentionally read-only) have a different
         // inode and are preserved.
-        if let Some(store_path) = store_file
-            && let Ok(store_meta) = fs::symlink_metadata(store_path)
-            && store_meta.file_type().is_file()
-            && store_meta.dev() == meta.dev()
-            && store_meta.ino() == meta.ino()
-        {
-            return true;
-        }
-        return false;
+        return store_files.iter().any(|store_path| {
+            fs::symlink_metadata(store_path).is_ok_and(|store_meta| {
+                store_meta.file_type().is_file()
+                    && store_meta.dev() == meta.dev()
+                    && store_meta.ino() == meta.ino()
+            })
+        });
     }
 
     has_marker
@@ -4645,7 +4732,7 @@ fn file_needs_isolation(
 #[cfg(unix)]
 fn dir_needs_isolation(
     dir: &Path,
-    store_dir: Option<&Path>,
+    store_dirs: &[PathBuf],
     has_marker: bool,
     owner_writable_under_umask: bool,
 ) -> bool {
@@ -4661,24 +4748,14 @@ fn dir_needs_isolation(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let child_store = store_dir.map(|s| s.join(&name));
+        let child_store: Vec<PathBuf> = store_dirs.iter().map(|s| s.join(&name)).collect();
         let ft = meta.file_type();
         if ft.is_file() {
-            if file_needs_isolation(
-                &meta,
-                child_store.as_deref(),
-                has_marker,
-                owner_writable_under_umask,
-            ) {
+            if file_needs_isolation(&meta, &child_store, has_marker, owner_writable_under_umask) {
                 return true;
             }
         } else if ft.is_dir()
-            && dir_needs_isolation(
-                &path,
-                child_store.as_deref(),
-                has_marker,
-                owner_writable_under_umask,
-            )
+            && dir_needs_isolation(&path, &child_store, has_marker, owner_writable_under_umask)
         {
             return true;
         }
@@ -4689,7 +4766,7 @@ fn dir_needs_isolation(
 #[cfg(unix)]
 fn isolate_hardlinked_files_in_dir(
     dir: &Path,
-    store_dir: Option<&Path>,
+    store_dirs: &[PathBuf],
     materializer: &dyn PackageMaterializer,
     contents_umask: Umask,
     has_marker: bool,
@@ -4728,15 +4805,10 @@ fn isolate_hardlinked_files_in_dir(
                 });
             }
         };
-        let child_store = store_dir.map(|s| s.join(&name));
+        let child_store: Vec<PathBuf> = store_dirs.iter().map(|s| s.join(&name)).collect();
         let ft = meta.file_type();
         if ft.is_file() {
-            if file_needs_isolation(
-                &meta,
-                child_store.as_deref(),
-                has_marker,
-                owner_writable_under_umask,
-            ) {
+            if file_needs_isolation(&meta, &child_store, has_marker, owner_writable_under_umask) {
                 materializer
                     .isolate_hardlinked_file(&path, contents_umask)
                     .map_err(|source| FastPathError::Io {
@@ -4748,7 +4820,7 @@ fn isolate_hardlinked_files_in_dir(
         } else if ft.is_dir() {
             isolate_hardlinked_files_in_dir(
                 &path,
-                child_store.as_deref(),
+                &child_store,
                 materializer,
                 contents_umask,
                 has_marker,
@@ -5478,6 +5550,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -5677,6 +5750,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations,
@@ -5760,6 +5834,7 @@ mod tests {
             ],
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -5907,6 +5982,7 @@ mod tests {
             ],
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6231,6 +6307,7 @@ mod tests {
             ],
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6506,6 +6583,7 @@ mod tests {
                 },
             ],
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),

@@ -122,8 +122,9 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 
 | Path | Holds |
 | --- | --- |
-| `v2/entries` | Read-only Store Entries, keyed by SHA-512 integrity. Used where Materialization may hardlink. |
-| `v2/writable-entries` | Store Entries with npm's file modes. Used on macOS APFS, where Materialization clones whole directories ([ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md)). |
+| `v2/packages` | Read-only Store Entries, keyed by SHA-512 integrity. Used where Materialization may hardlink. |
+| `v2/writable-packages` | Store Entries with npm's file modes. Used on macOS APFS, where Materialization clones whole directories ([ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md)). |
+| `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
 | `v2/integrity` | The integrity memo. |
 | `v2/git` | The Git Memo. |
 | `v2/trash` | Replaced `node_modules` trees waiting for deletion. |

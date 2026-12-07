@@ -9,8 +9,9 @@
 //!
 //! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` →
 //!   `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or
-//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`. `"manifestBins":true` marks the
-//!   package's bins executable, as pacote does when it extracts by manifest.
+//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`. `"manifestBins":["bin/cli.js"]`
+//!   holds the bin targets of the registry manifest when pacote extracts by manifest, and marks
+//!   those files executable as pacote does.
 //! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
 //! - `{"id":9,"op":"ingest-cached","integrity":"sha512-…"}` → `{"id":9,"ok":true,"ingested":"cacache"}`,
@@ -82,7 +83,7 @@
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead as _, Write as _},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -379,15 +380,32 @@ fn handle_request(
                     return error_response(id.clone(), &msg);
                 }
             };
-            let flag = |name| request.get(name).and_then(Value::as_bool).unwrap_or(false);
-            let (mutable, manifest_bins) = (flag("mutable"), flag("manifestBins"));
+            let mutable = request
+                .get("mutable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let manifest_bins = match request.get("manifestBins").map(|value| {
+                let targets = value.as_array()?.iter();
+                targets
+                    .map(|target| target.as_str().map(str::to_owned))
+                    .collect::<Option<BTreeSet<String>>>()
+            }) {
+                None => None,
+                Some(Some(targets)) => Some(targets),
+                Some(None) => {
+                    return error_response(
+                        id.clone(),
+                        "`manifestBins` must be an array of strings",
+                    );
+                }
+            };
             extract_response(
                 service,
                 id,
                 &integrity,
                 &dest,
                 mutable,
-                manifest_bins,
+                manifest_bins.as_ref(),
                 npm_umask,
             )
         }
@@ -445,7 +463,7 @@ fn handle_request(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut response =
-                extract_response(service, id, &integrity, &dest, mutable, false, npm_umask);
+                extract_response(service, id, &integrity, &dest, mutable, None, npm_umask);
             if response["hit"] == true {
                 response["integrity"] = Value::String(integrity.to_sri());
             }
@@ -685,7 +703,7 @@ fn extract_response(
     integrity: &Integrity,
     dest: &Path,
     mutable: bool,
-    manifest_bins: bool,
+    manifest_bins: Option<&BTreeSet<String>>,
     npm_umask: Umask,
 ) -> Value {
     let tag = format!("{}-{}", std::process::id(), id_tag(id));

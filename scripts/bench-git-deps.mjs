@@ -579,7 +579,8 @@ async function main() {
       for (const [, entry] of evicted) {
         const hex = Buffer.from(entry.integrity.slice('sha512-'.length), 'base64').toString('hex');
         if (store) {
-          for (const kind of ['entries', 'writable-entries']) {
+          // Current and pre-0007 entries directories, so releases on either side of it compare.
+          for (const kind of ['packages', 'writable-packages', 'entries', 'writable-entries']) {
             removeTree(path.join(store, 'v2', kind, hex.slice(0, 2), hex.slice(2)));
           }
         }
