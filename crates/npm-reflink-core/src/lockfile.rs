@@ -2654,6 +2654,22 @@ mod tests {
                 ])),
             }
         );
+        // JS array-index keys (`0..2^32 - 1`) sort numerically before non-index keys (even
+        // `SW_KEY_ORDER` keys like `version`), while leading-zero `"01"` and `"4294967295"` are
+        // ordinary string keys.
+        assert_eq!(
+            parse_entry(
+                r#"{"0":"z.js","2":"two.js","10":"ten.js","4294967294":"max.js","version":"v.js","01":"zero-one.js","4294967295":"over.js"}"#
+            ),
+            BinNormalization::Normalized
+        );
+        assert!(matches!(
+            parse_entry(r#"{"version":"v.js","10":"ten.js","2":"two.js"}"#),
+            BinNormalization::NeedsNormalization {
+                raw_map_unsorted: Some(_),
+                ..
+            }
+        ));
 
         // Unmodeled shapes fall back cleanly.
         assert!(matches!(

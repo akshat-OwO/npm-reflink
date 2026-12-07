@@ -5084,6 +5084,7 @@ mod tests {
             has_unnormalized_bins: false,
             has_extraneous_prune: false,
             node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
@@ -5235,6 +5236,7 @@ mod tests {
             has_unnormalized_bins: false,
             has_extraneous_prune: false,
             node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
         };
 
@@ -5556,6 +5558,7 @@ mod tests {
             has_unnormalized_bins: false,
             has_extraneous_prune: false,
             node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
         };
 
@@ -5828,6 +5831,7 @@ mod tests {
             has_unnormalized_bins: false,
             has_extraneous_prune: false,
             node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
         };
 

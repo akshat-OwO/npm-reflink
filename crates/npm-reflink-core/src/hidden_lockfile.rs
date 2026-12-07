@@ -508,6 +508,10 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
         }
     }
 
+    if !raw_bin_diff_paths_exist(cwd, &plan.raw_bin_diff_checks, false) {
+        return false;
+    }
+
     true
 }
 
@@ -875,6 +879,10 @@ fn is_linked_tree_up_to_date(
         if fs::metadata(&link_abs).is_err() {
             return false;
         }
+    }
+
+    if !raw_bin_diff_paths_exist(cwd, &plan.raw_bin_diff_checks, true) {
+        return false;
     }
 
     true
@@ -1290,13 +1298,7 @@ fn write_nice_value(
             let mut entries: Vec<(&str, &Value)> =
                 map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             entries.sort_by(|&(ak, av), &(bk, bv)| {
-                let a_is_obj = av.is_object();
-                let b_is_obj = bv.is_object();
-                match (a_is_obj, b_is_obj) {
-                    (false, true) => Ordering::Less,
-                    (true, false) => Ordering::Greater,
-                    _ => compare_keys(ak, bk, pref_keys),
-                }
+                nice_entry_cmp(ak, av.is_object(), bk, bv.is_object(), pref_keys)
             });
 
             out.push_str("{\n");
@@ -1361,9 +1363,129 @@ fn strip_empty_raw_bin(entry: &mut Map<String, Value>) {
     }
 }
 
-/// Key comparator matching `json-stringify-nice` with npm's `swKeyOrder` (`shrinkwrap.js#L56-L65`).
+/// Parses an ECMAScript array index (`ECMA-262 §6.1.7`): a canonical decimal integer in
+/// `0..u32::MAX` (no leading zeros except `"0"`, and excluding `2^32 - 1`).
+///
+/// JavaScript's `OrdinaryOwnPropertyKeys` (used by `JSON.stringify` on the object built by
+/// `json-stringify-nice`) always emits array-index keys first in ascending numeric order, before
+/// any non-index string keys regardless of value type or `pref_keys`.
+pub(crate) fn js_array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&n| n < u32::MAX)
+}
+
+/// Key comparator matching `JSON.stringify` over `json-stringify-nice` with npm's `swKeyOrder`
+/// (`shrinkwrap.js#L56-L65`) for objects whose values are all in the same group (e.g. `bin`).
 pub(crate) fn sw_key_cmp(a: &str, b: &str) -> Ordering {
-    compare_keys(a, b, SW_KEY_ORDER)
+    nice_entry_cmp(a, false, b, false, SW_KEY_ORDER)
+}
+
+/// Entry comparator matching `JSON.stringify` over `json-stringify-nice` with npm's `swKeyOrder`,
+/// accounting for both ECMAScript array-index ordering and non-object-before-object grouping.
+pub(crate) fn sw_entry_cmp(ak: &str, a_is_obj: bool, bk: &str, b_is_obj: bool) -> Ordering {
+    nice_entry_cmp(ak, a_is_obj, bk, b_is_obj, SW_KEY_ORDER)
+}
+
+fn nice_entry_cmp(
+    ak: &str,
+    a_is_obj: bool,
+    bk: &str,
+    b_is_obj: bool,
+    pref_keys: &[&str],
+) -> Ordering {
+    match (js_array_index(ak), js_array_index(bk)) {
+        (Some(ai), Some(bi)) => ai.cmp(&bi),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => match (a_is_obj, b_is_obj) {
+            (false, true) => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            _ => compare_keys(ak, bk, pref_keys),
+        },
+    }
+}
+
+/// Mirrors `arborist/lib/diff.js#L135` (`ideal.binPaths.every(existsSync)`) for npm versions whose
+/// `bin-links/lib/get-paths.js` (<= 6.0.2) or `isolated-reifier.js` inspects raw `pkg.bin` keys
+/// without normalizing first. Returns `false` when any raw key's resolved path is missing on disk,
+/// signalling that Arborist's diff is non-empty and will rebuild the affected packages.
+fn raw_bin_diff_paths_exist(cwd: &Path, checks: &[(String, String)], is_linked: bool) -> bool {
+    for (bin_dir_rel, raw_key) in checks {
+        let base = join_posix(cwd, bin_dir_rel);
+        let resolved = resolve_js_bin_path(&base, raw_key, is_linked);
+        if fs::metadata(&resolved).is_err() {
+            return false;
+        }
+        #[cfg(windows)]
+        if !is_linked {
+            for ext in [".cmd", ".ps1"] {
+                let mut os = resolved.as_os_str().to_os_string();
+                os.push(ext);
+                if fs::metadata(Path::new(&os)).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn resolve_js_bin_path(base: &Path, raw_key: &str, join_only: bool) -> PathBuf {
+    #[cfg(windows)]
+    let is_abs = {
+        let bytes = raw_key.as_bytes();
+        bytes.starts_with(b"/")
+            || bytes.starts_with(b"\\")
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    };
+    #[cfg(not(windows))]
+    let is_abs = raw_key.starts_with('/');
+
+    let mut out = if !join_only && is_abs {
+        #[cfg(windows)]
+        {
+            PathBuf::from(raw_key)
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    } else {
+        base.to_path_buf()
+    };
+
+    #[cfg(windows)]
+    if !join_only && is_abs {
+        return out;
+    }
+
+    let split_sep = |c: char| {
+        if cfg!(windows) {
+            c == '/' || c == '\\'
+        } else {
+            c == '/'
+        }
+    };
+    for seg in raw_key.split(split_sep) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if out.file_name().is_some() {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
@@ -1695,5 +1817,28 @@ mod tests {
                 .get("bin")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stringify_nice_orders_js_array_index_keys_first_numerically() {
+        let mut obj = Map::new();
+        obj.insert("version".to_owned(), Value::String("v.js".to_owned()));
+        obj.insert("10".to_owned(), Value::String("ten.js".to_owned()));
+        obj.insert("2".to_owned(), Value::String("two.js".to_owned()));
+        obj.insert("01".to_owned(), Value::String("zero-one.js".to_owned()));
+        obj.insert("4294967295".to_owned(), Value::String("over.js".to_owned()));
+        obj.insert("4294967294".to_owned(), Value::String("max.js".to_owned()));
+        obj.insert("0".to_owned(), Value::String("zero.js".to_owned()));
+        let text = stringify_nice(&Value::Object(obj), SW_KEY_ORDER).unwrap();
+        let expected = "{\n  \"0\": \"zero.js\",\n  \"2\": \"two.js\",\n  \"10\": \"ten.js\",\n  \"4294967294\": \"max.js\",\n  \"version\": \"v.js\",\n  \"01\": \"zero-one.js\",\n  \"4294967295\": \"over.js\"\n}\n";
+        assert_eq!(text, expected);
+
+        assert_eq!(js_array_index("0"), Some(0));
+        assert_eq!(js_array_index("2"), Some(2));
+        assert_eq!(js_array_index("4294967294"), Some(4_294_967_294));
+        assert_eq!(js_array_index("4294967295"), None);
+        assert_eq!(js_array_index("01"), None);
+        assert_eq!(js_array_index("-1"), None);
+        assert_eq!(js_array_index(""), None);
     }
 }

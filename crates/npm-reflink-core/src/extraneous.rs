@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     eligibility::{normalize_relpath, parent_resolve_dir, resolve_link_target},
-    hidden_lockfile::sw_key_cmp,
+    hidden_lockfile::{sw_entry_cmp, sw_key_cmp},
     lockfile::{LockfilePackage, Manifest, ProjectManifests},
 };
 
@@ -712,7 +712,7 @@ fn apply_entry_bin_edit(
     let insert_at = kept
         .iter()
         .position(|f| {
-            b.get(f.value_start) == Some(&b'{') && sw_key_cmp("bin", &f.key) == Ordering::Less
+            sw_entry_cmp("bin", true, &f.key, b.get(f.value_start) == Some(&b'{')) == Ordering::Less
         })
         .unwrap_or(kept.len());
 
@@ -764,12 +764,7 @@ fn fields_in_nice_order(b: &[u8], fields: &[&Member]) -> bool {
         let c = pair[1];
         let a_obj = b.get(a.value_start) == Some(&b'{');
         let c_obj = b.get(c.value_start) == Some(&b'{');
-        let ord = match (a_obj, c_obj) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            _ => sw_key_cmp(&a.key, &c.key),
-        };
-        if ord != Ordering::Less {
+        if sw_entry_cmp(&a.key, a_obj, &c.key, c_obj) != Ordering::Less {
             return false;
         }
     }
@@ -1325,6 +1320,32 @@ mod tests {
         .unwrap();
         // `version` is in `SW_KEY_ORDER`, and `foo_bar` sorts before `foo-bar` in `en` locale.
         let expected = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/a\": {\r\n\t\t\t\"version\": \"1.0.0\",\r\n\t\t\t\"bin\": {\r\n\t\t\t\t\"version\": \"ver.js\",\r\n\t\t\t\t\"foo_bar\": \"under.js\",\r\n\t\t\t\t\"foo-bar\": \"dash.js\"\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn edit_lockfile_orders_js_array_index_bin_keys_first_numerically() {
+        let raw = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"version\": \"./v.js\",\n        \"10\": \"./ten.js\",\n        \"2\": \"./two.js\",\n        \"01\": \"./zero-one.js\",\n        \"4294967295\": \"./over.js\",\n        \"4294967294\": \"./max.js\"\n      }\n    }\n  }\n}\n";
+        let lock = Lockfile::parse(raw).unwrap();
+        let bin_edits = BTreeMap::from([(
+            "node_modules/num".to_owned(),
+            Some(BTreeMap::from([
+                ("version".to_owned(), "v.js".to_owned()),
+                ("10".to_owned(), "ten.js".to_owned()),
+                ("2".to_owned(), "two.js".to_owned()),
+                ("01".to_owned(), "zero-one.js".to_owned()),
+                ("4294967295".to_owned(), "over.js".to_owned()),
+                ("4294967294".to_owned(), "max.js".to_owned()),
+            ])),
+        )]);
+        let out = edit_lockfile(
+            raw,
+            &BTreeSet::new(),
+            &bin_edits,
+            lock.packages.as_ref().unwrap(),
+        )
+        .unwrap();
+        let expected = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"2\": \"two.js\",\n        \"10\": \"ten.js\",\n        \"4294967294\": \"max.js\",\n        \"version\": \"v.js\",\n        \"01\": \"zero-one.js\",\n        \"4294967295\": \"over.js\"\n      }\n    }\n  }\n}\n";
         assert_eq!(out, expected);
     }
 }

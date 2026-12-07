@@ -535,6 +535,39 @@ impl NpmRuntime {
         self.npm_semver().map(|(major, _, _)| major < 11)
     }
 
+    /// Whether Arborist's `ideal.binPaths` check (`diff.js#L135`) normalizes `pkg.bin` before
+    /// inspecting bin keys (`bin-links` >= 6.0.3 for hoisted, plus `isolated-reifier.js` calling
+    /// `getBinPaths` for `install-strategy=linked`), or `None` when unknown.
+    ///
+    /// On npm 11.0.0–11.19.x (`bin-links` 6.0.2), `get-paths.js` iterates raw `Object.keys(pkg.bin)`
+    /// (and `isolated-reifier.js` iterates `for (const bn in dep.package.bin)`), causing Arborist
+    /// to see a non-empty `'CHANGE'` diff and rebuild packages with string/array/renamed-key/dropped
+    /// `bin` fields on a subsequent `npm install`.
+    pub fn bin_paths_normalizes_bin(&self, linked: bool) -> Option<bool> {
+        let get_paths = self.npm_dir.join("node_modules/bin-links/lib/get-paths.js");
+        let src = fs::read_to_string(get_paths).ok()?;
+        if src.contains("npm-normalize-package-bin") {
+            if !linked {
+                return Some(true);
+            }
+            let iso = self
+                .npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/isolated-reifier.js");
+            let iso_src = fs::read_to_string(iso).ok()?;
+            if iso_src.contains("getBinPaths") {
+                return Some(true);
+            }
+            if iso_src.contains("dep.package.bin") {
+                return Some(false);
+            }
+            None
+        } else if src.contains("Object.keys(pkg.bin)") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Major version from npm's own `package.json`, or `None` when it cannot be read.
     pub fn npm_major(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
@@ -772,6 +805,10 @@ pub struct NpmConfig {
     /// Optional explicit override for whether `npm ci` prunes extraneous lockfile entries (used
     /// in tests; `None` probes `npm_dir` lazily when the lockfile has such entries).
     ci_prunes_extraneous: Option<bool>,
+    /// Optional explicit override for whether `bin-links`'s `get-paths.js` (and
+    /// `isolated-reifier.js` under `linked`) normalizes `pkg.bin` before checking `.bin` paths
+    /// (used in tests; `None` probes `npm_dir` lazily only for unnormalized `bin` entries).
+    bin_paths_normalizes_bin: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -807,6 +844,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -947,6 +985,13 @@ impl NpmConfig {
         self
     }
 
+    /// Overrides whether `bin-links/lib/get-paths.js` normalizes `pkg.bin` before checking `.bin`
+    /// paths (for tests without an installed npm directory).
+    pub fn with_bin_paths_normalizes_bin(mut self, normalizes: bool) -> Self {
+        self.bin_paths_normalizes_bin = Some(normalizes);
+        self
+    }
+
     fn runtime_probe(&self) -> Option<NpmRuntime> {
         self.npm_dir.as_ref().map(|npm_dir| NpmRuntime {
             node_exec_path: PathBuf::new(),
@@ -982,6 +1027,17 @@ impl NpmConfig {
             .as_deref()
             .and_then(parse_npm_semver_str)
             .map(|(major, _, _)| major < 11)
+    }
+
+    /// Whether Arborist's `ideal.binPaths` check normalizes `pkg.bin` before inspecting bin keys
+    /// (see [`NpmRuntime::bin_paths_normalizes_bin`]), or `None` when unknown. Probed lazily so
+    /// already-normalized lockfiles pay zero filesystem I/O.
+    pub(crate) fn bin_paths_normalizes_bin(&self, linked: bool) -> Option<bool> {
+        if let Some(explicit) = self.bin_paths_normalizes_bin {
+            return Some(explicit);
+        }
+        self.runtime_probe()
+            .and_then(|runtime| runtime.bin_paths_normalizes_bin(linked))
     }
 
     /// Every `calcDepFlags` the active npm may run (see [`NpmRuntime::peer_optional_rule`]):
@@ -1079,6 +1135,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -1177,6 +1234,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -1621,6 +1679,12 @@ pub struct Plan {
     /// `orphaned_extraneous` entries get normalized `bin` in the Hidden Lockfile. Never serialized.
     #[serde(skip)]
     pub(crate) node_constructor_normalizes_bin: bool,
+    /// Raw `(bin_dir_rel, raw_bin_key)` pairs that `is_tree_up_to_date` must verify exist on disk
+    /// when the active npm's `bin-links/lib/get-paths.js` (<= 6.0.2) or `isolated-reifier.js`
+    /// inspects raw `pkg.bin` keys without normalizing first. Empty on npm 10, `npm ci`, npm with
+    /// `bin-links` >= 6.0.3, and already-normalized lockfiles. Never serialized.
+    #[serde(skip)]
+    pub(crate) raw_bin_diff_checks: Box<[(String, String)]>,
     /// Extraneous lockfile entries whose parent folder has no entry (see
     /// `crate::extraneous::orphaned`): left out of `nodes`, since no npm installs them, but
     /// listed in a `hoisted` install's Hidden Lockfile as npm lists them. Never serialized.
@@ -3939,6 +4003,14 @@ fn evaluate_inner<S: ReasonSink>(
     let mut resolve_node_norm_bin = || -> Option<bool> {
         *cached_node_norm_bin.get_or_insert_with(|| config.node_constructor_normalizes_bin())
     };
+    let is_linked_strategy = effective.install_strategy == InstallStrategy::Linked;
+    let mut cached_bin_paths_norm: Option<Option<bool>> = None;
+    let mut resolve_bin_paths_norm = || -> Option<bool> {
+        *cached_bin_paths_norm
+            .get_or_insert_with(|| config.bin_paths_normalizes_bin(is_linked_strategy))
+    };
+    let mut raw_bin_diff_checks: Vec<(String, String)> = Vec::new();
+    let mut linked_raw_bin_nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for node in &nodes {
         planned_all_paths.insert(node.path.as_str());
@@ -4000,6 +4072,25 @@ fn evaluate_inner<S: ReasonSink>(
                 let always_norm = eager_norm || is_bundled;
                 if !always_norm && raw_map_unsorted.as_ref() != Some(&normalized) {
                     has_unnormalized_bins = true;
+                }
+                if cmd == InstallCommand::Install
+                    && !always_norm
+                    && resolve_bin_paths_norm() != Some(true)
+                    && let Some(raw_bin) = entry.bin.as_ref()
+                {
+                    let raw_keys = raw_bin_object_keys(raw_bin);
+                    if !raw_keys.is_empty() {
+                        if is_linked_strategy {
+                            linked_raw_bin_nodes.insert(node.path.clone(), raw_keys);
+                        } else if let Some((nm_dir, _)) =
+                            crate::hidden_lockfile::split_nm_dir_and_entry(&node.path)
+                        {
+                            let bin_dir = format!("{nm_dir}/.bin");
+                            for key in raw_keys {
+                                raw_bin_diff_checks.push((bin_dir.clone(), key));
+                            }
+                        }
+                    }
                 }
                 if effective.install_strategy != InstallStrategy::Linked {
                     let target = if normalized.is_empty() {
@@ -4183,11 +4274,40 @@ fn evaluate_inner<S: ReasonSink>(
         has_unnormalized_bins,
         has_extraneous_prune,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
+        raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
-            Ok(linked_plan) => Ok(linked_plan),
+            Ok(mut linked_plan) => {
+                if !linked_raw_bin_nodes.is_empty()
+                    && let Some(linked_meta) = linked_plan.linked.as_ref()
+                {
+                    let mut checks = Vec::new();
+                    for (store_path, source_hoisted) in &linked_meta.source_lockfile_paths {
+                        let Some(raw_keys) = linked_raw_bin_nodes.get(source_hoisted) else {
+                            continue;
+                        };
+                        let Some(link_paths) = linked_meta.store_package_link_paths.get(store_path)
+                        else {
+                            continue;
+                        };
+                        for link_path in link_paths {
+                            let Some((nm_dir, _)) =
+                                crate::hidden_lockfile::split_nm_dir_and_entry(link_path)
+                            else {
+                                continue;
+                            };
+                            let bin_dir = format!("{nm_dir}/.bin");
+                            for key in raw_keys {
+                                checks.push((bin_dir.clone(), key.clone()));
+                            }
+                        }
+                    }
+                    linked_plan.raw_bin_diff_checks = checks.into_boxed_slice();
+                }
+                Ok(linked_plan)
+            }
             Err(reason) => {
                 sink.report(reason.clone())?;
                 Err(reason)
@@ -4195,6 +4315,19 @@ fn evaluate_inner<S: ReasonSink>(
         }
     } else {
         Ok(plan)
+    }
+}
+
+/// Returns JavaScript's `Object.keys(pkg.bin)` for a non-empty raw `bin` field, mirroring
+/// `bin-links` 6.0.2 `get-paths.js` and npm 11.19.1 `isolated-reifier.js#L477`.
+fn raw_bin_object_keys(bin: &BinField<'_>) -> Vec<String> {
+    match bin {
+        BinField::Single(s) => (0..s.encode_utf16().count())
+            .map(|i| i.to_string())
+            .collect(),
+        BinField::Array(items) => (0..items.len()).map(|i| i.to_string()).collect(),
+        BinField::Map(entries) => entries.iter().map(|(k, _)| k.as_ref().to_owned()).collect(),
+        BinField::Other => Vec::new(),
     }
 }
 
