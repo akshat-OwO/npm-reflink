@@ -26,9 +26,9 @@ use crate::{
         Sha1Digest, TarballRewrite,
     },
     lockfile::{
-        EnginesField, Lockfile, LockfilePackage, Manifest, ProjectManifests, StringOrList,
-        matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
-        workspace_pattern_supported,
+        BinField, BinNormalization, EnginesField, Lockfile, LockfilePackage, Manifest,
+        ProjectManifests, StringOrList, matches_workspace_patterns, name_from_folder,
+        parse_workspace_patterns, workspace_pattern_supported,
     },
     nopt, npm_semver,
     store::Integrity,
@@ -517,6 +517,57 @@ impl NpmRuntime {
         })
     }
 
+    /// Whether Arborist's `Node` constructor normalizes `bin` on every loaded lockfile entry
+    /// (`read-package-json-fast` in npm 10) rather than leaving `bin` raw until `bin-links` runs
+    /// (`@npmcli/package-json`'s `syncNormalize` in npm 11 and 12), or `None` when unknown.
+    pub fn node_constructor_normalizes_bin(&self) -> Option<bool> {
+        let node_js = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/node.js");
+        if let Ok(src) = fs::read_to_string(node_js) {
+            if src.contains("read-package-json-fast") {
+                return Some(true);
+            }
+            if src.contains("syncNormalize") {
+                return Some(false);
+            }
+        }
+        self.npm_semver().map(|(major, _, _)| major < 11)
+    }
+
+    /// Whether Arborist's `ideal.binPaths` check (`diff.js#L135`) normalizes `pkg.bin` before
+    /// inspecting bin keys (`bin-links` >= 6.0.3 for hoisted, plus `isolated-reifier.js` calling
+    /// `getBinPaths` for `install-strategy=linked`), or `None` when unknown.
+    ///
+    /// On npm 11.0.0–11.19.x (`bin-links` 6.0.2), `get-paths.js` iterates raw `Object.keys(pkg.bin)`
+    /// (and `isolated-reifier.js` iterates `for (const bn in dep.package.bin)`), causing Arborist
+    /// to see a non-empty `'CHANGE'` diff and rebuild packages with string/array/renamed-key/dropped
+    /// `bin` fields on a subsequent `npm install`.
+    pub fn bin_paths_normalizes_bin(&self, linked: bool) -> Option<bool> {
+        let get_paths = self.npm_dir.join("node_modules/bin-links/lib/get-paths.js");
+        let src = fs::read_to_string(get_paths).ok()?;
+        if src.contains("npm-normalize-package-bin") {
+            if !linked {
+                return Some(true);
+            }
+            let iso = self
+                .npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/isolated-reifier.js");
+            let iso_src = fs::read_to_string(iso).ok()?;
+            if iso_src.contains("getBinPaths") {
+                return Some(true);
+            }
+            if iso_src.contains("dep.package.bin") {
+                return Some(false);
+            }
+            None
+        } else if src.contains("Object.keys(pkg.bin)") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Major version from npm's own `package.json`, or `None` when it cannot be read.
     pub fn npm_major(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
@@ -754,6 +805,10 @@ pub struct NpmConfig {
     /// Optional explicit override for whether `npm ci` prunes extraneous lockfile entries (used
     /// in tests; `None` probes `npm_dir` lazily when the lockfile has such entries).
     ci_prunes_extraneous: Option<bool>,
+    /// Optional explicit override for whether `bin-links`'s `get-paths.js` (and
+    /// `isolated-reifier.js` under `linked`) normalizes `pkg.bin` before checking `.bin` paths
+    /// (used in tests; `None` probes `npm_dir` lazily only for unnormalized `bin` entries).
+    bin_paths_normalizes_bin: Option<bool>,
 }
 
 /// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
@@ -789,6 +844,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -929,6 +985,13 @@ impl NpmConfig {
         self
     }
 
+    /// Overrides whether `bin-links/lib/get-paths.js` normalizes `pkg.bin` before checking `.bin`
+    /// paths (for tests without an installed npm directory).
+    pub fn with_bin_paths_normalizes_bin(mut self, normalizes: bool) -> Self {
+        self.bin_paths_normalizes_bin = Some(normalizes);
+        self
+    }
+
     fn runtime_probe(&self) -> Option<NpmRuntime> {
         self.npm_dir.as_ref().map(|npm_dir| NpmRuntime {
             node_exec_path: PathBuf::new(),
@@ -951,6 +1014,30 @@ impl NpmConfig {
             .as_deref()
             .and_then(parse_npm_semver_str)
             .map(|version| version >= (11, 11, 1))
+    }
+
+    /// Whether Arborist's `Node` constructor normalizes `bin` on every loaded lockfile entry (see
+    /// [`NpmRuntime::node_constructor_normalizes_bin`]), or `None` when unknown. Probed lazily so
+    /// already-normalized lockfiles pay zero filesystem I/O.
+    pub(crate) fn node_constructor_normalizes_bin(&self) -> Option<bool> {
+        if let Some(runtime) = self.runtime_probe() {
+            return runtime.node_constructor_normalizes_bin();
+        }
+        self.npm_version
+            .as_deref()
+            .and_then(parse_npm_semver_str)
+            .map(|(major, _, _)| major < 11)
+    }
+
+    /// Whether Arborist's `ideal.binPaths` check normalizes `pkg.bin` before inspecting bin keys
+    /// (see [`NpmRuntime::bin_paths_normalizes_bin`]), or `None` when unknown. Probed lazily so
+    /// already-normalized lockfiles pay zero filesystem I/O.
+    pub(crate) fn bin_paths_normalizes_bin(&self, linked: bool) -> Option<bool> {
+        if let Some(explicit) = self.bin_paths_normalizes_bin {
+            return Some(explicit);
+        }
+        self.runtime_probe()
+            .and_then(|runtime| runtime.bin_paths_normalizes_bin(linked))
     }
 
     /// Every `calcDepFlags` the active npm may run (see [`NpmRuntime::peer_optional_rule`]):
@@ -1048,6 +1135,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -1146,6 +1234,7 @@ impl NpmConfig {
             supports_dev_engines: None,
             skips_omitted_engine_checks: None,
             ci_prunes_extraneous: None,
+            bin_paths_normalizes_bin: None,
         }
     }
 
@@ -1566,16 +1655,54 @@ pub struct Plan {
     /// store key still hashes them. Never serialized.
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
-    /// With `npm install`, the `package-lock.json` npm saves once dependency scripts succeed:
-    /// the lockfile without the extraneous entries npm pruned. `None` when npm leaves the
-    /// lockfile as it is. Never serialized.
+    /// With `npm install`, the `package-lock.json` npm saves after a fresh materialization once
+    /// dependency scripts succeed (extraneous pruning and/or normalized `bin` entries). `None`
+    /// when npm leaves the lockfile as it is. Never serialized.
     #[serde(skip)]
     pub lockfile_save: Option<Box<LockfileSave>>,
+    /// With `npm install`, the `package-lock.json` npm saves on a no-op install (extraneous
+    /// pruning and `Shrinkwrap.metaFromNode`/`json-stringify-nice` cleanups that do not depend on
+    /// `bin-links` running). `None` when a no-op install leaves the lockfile as it is. Never
+    /// serialized.
+    #[serde(skip)]
+    pub noop_lockfile_save: Option<Box<LockfileSave>>,
+    /// `true` when at least one planned node has a raw lockfile `bin` whose keys, values, or type
+    /// change under `npm-normalize-package-bin`, so a Fast-Path `Noop` `npm install` may need to
+    /// rewrite the Hidden Lockfile back to the raw lockfile `bin`. Never serialized.
+    #[serde(skip)]
+    pub has_unnormalized_bins: bool,
+    /// `true` when extraneous entries were pruned from the lockfile (used to choose the right
+    /// reason variant if the lockfile cannot be written). Never serialized.
+    #[serde(skip)]
+    pub(crate) has_extraneous_prune: bool,
+    /// `true` when the active npm's `Node` constructor normalizes `bin` on load (npm 10), so even
+    /// `orphaned_extraneous` entries get normalized `bin` in the Hidden Lockfile. Never serialized.
+    #[serde(skip)]
+    pub(crate) node_constructor_normalizes_bin: bool,
+    /// Raw `(bin_dir_rel, raw_bin_key)` pairs that `is_tree_up_to_date` must verify exist on disk
+    /// when the active npm's `bin-links/lib/get-paths.js` (<= 6.0.2) or `isolated-reifier.js`
+    /// inspects raw `pkg.bin` keys without normalizing first. Empty on npm 10, `npm ci`, npm with
+    /// `bin-links` >= 6.0.3, and already-normalized lockfiles. Never serialized.
+    #[serde(skip)]
+    pub(crate) raw_bin_diff_checks: Box<[(String, String)]>,
     /// Extraneous lockfile entries whose parent folder has no entry (see
     /// `crate::extraneous::orphaned`): left out of `nodes`, since no npm installs them, but
     /// listed in a `hoisted` install's Hidden Lockfile as npm lists them. Never serialized.
     #[serde(skip)]
     pub orphaned_extraneous: Vec<String>,
+}
+
+/// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
+/// `node.package.bin` on `Package` and `Git` nodes, and `reify`'s `[_loadBundlesAndUpdateTrees]`
+/// reloads `Bundled` nodes from disk through `PackageJson.normalize` (even under
+/// `--no-rebuild-bundle`).
+pub(crate) fn normalizes_bin_on_materialize(node: &PlannedNode) -> bool {
+    matches!(
+        node.kind,
+        PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. }
+    )
 }
 
 /// The lockfile `npm install` saves, relative to the project root.
@@ -1853,6 +1980,12 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    /// A lockfile entry has an unmodeled `bin` field or requires a lockfile rewrite that the
+    /// Fast-Path Install can't reproduce safely.
+    UnnormalizedBin {
+        path: String,
+        detail: String,
+    },
     NonWorkspaceLink {
         path: String,
         target: String,
@@ -2013,6 +2146,9 @@ impl fmt::Display for IneligibleReason {
             Self::ExtraneousPackage { path, detail } => {
                 write!(f, "extraneous lockfile entry at `{path}`: {detail}")
             }
+            Self::UnnormalizedBin { path, detail } => {
+                write!(f, "unnormalized `bin` in lockfile entry `{path}`: {detail}")
+            }
             Self::NonWorkspaceLink { path, target } => {
                 write!(
                     f,
@@ -2095,6 +2231,7 @@ impl IneligibleReason {
             | Self::BundledDependency { path, .. }
             | Self::NestedShrinkwrap { path }
             | Self::ExtraneousPackage { path, .. }
+            | Self::UnnormalizedBin { path, .. }
             | Self::NonWorkspaceLink { path, .. }
             | Self::MissingLinkTarget { path, .. }
             | Self::IncompatiblePlatform { path, .. }
@@ -2130,6 +2267,7 @@ impl IneligibleReason {
             }
             Self::NestedShrinkwrap { .. } => "nested shrinkwrap (not eligible in v1)".to_owned(),
             Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
+            Self::UnnormalizedBin { .. } => "unnormalized `bin` in lockfile entry".to_owned(),
             Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
             Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
             Self::IncompatiblePlatform { .. } => {
@@ -2634,26 +2772,47 @@ fn evaluate_dir_in<S: ReasonSink>(
         sink,
         &mut lookup,
     ) {
-        Ok(mut plan) => match plan.lockfile_save.as_mut() {
-            Some(save) => {
-                if let Some(file) = lock_path.file_name() {
-                    save.file = file.to_string_lossy().into_owned();
+        Ok(mut plan) => {
+            let needs_write = plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some();
+            if let Some(file) = lock_path.file_name() {
+                let file = file.to_string_lossy().into_owned();
+                if let Some(save) = plan.lockfile_save.as_mut() {
+                    save.file = file.clone();
                 }
+                if let Some(save) = plan.noop_lockfile_save.as_mut() {
+                    save.file = file;
+                }
+            }
+            if needs_write {
                 // npm writes the file in place once the tree is built; one it can't write fails
                 // the install, which npm reports itself.
                 match fs::OpenOptions::new().write(true).open(&lock_path) {
                     Ok(_) => Eligibility::Eligible(plan),
-                    Err(err) => Eligibility::Ineligible(IneligibleReason::ExtraneousPackage {
-                        path: lock_path.display().to_string(),
-                        detail: format!(
-                            "`npm install` saves this lockfile without the extraneous entries, \
-                             and it can't be written: {err}"
-                        ),
-                    }),
+                    Err(err) => {
+                        let reason = if plan.has_extraneous_prune {
+                            IneligibleReason::ExtraneousPackage {
+                                path: lock_path.display().to_string(),
+                                detail: format!(
+                                    "`npm install` saves this lockfile without the extraneous \
+                                     entries, and it can't be written: {err}"
+                                ),
+                            }
+                        } else {
+                            IneligibleReason::UnnormalizedBin {
+                                path: lock_path.display().to_string(),
+                                detail: format!(
+                                    "`npm install` saves this lockfile with normalized `bin` \
+                                     entries, and it can't be written: {err}"
+                                ),
+                            }
+                        };
+                        Eligibility::Ineligible(reason)
+                    }
                 }
+            } else {
+                Eligibility::Eligible(plan)
             }
-            None => Eligibility::Eligible(plan),
-        },
+        }
         Err(reason) => Eligibility::Ineligible(reason),
     };
     // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
@@ -3083,8 +3242,9 @@ fn evaluate_inner<S: ReasonSink>(
     // 6c. Lockfile entries marked `extraneous` (see `crate::extraneous`). `npm install`, and
     // `npm ci` since npm 11.11.1, prune them with everything below them, and `npm install` saves
     // `package-lock.json` without them. An older `npm ci` installs them like any other entry.
+    let all_packages = packages;
     let pruned_lockfile: Lockfile<'_>;
-    let mut lockfile_save: Option<Box<LockfileSave>> = None;
+    let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     // The entries left out of the plan: the pruned ones and the orphaned ones.
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
@@ -3116,23 +3276,9 @@ fn evaluate_inner<S: ReasonSink>(
                 sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;
             }
             Ok((pruned, orphans)) => {
-                if cmd == InstallCommand::Install && !pruned.is_empty() {
-                    lockfile_save = saved_lockfile(
-                        sink,
-                        SaveInputs {
-                            raw: lockfile_raw,
-                            lockfile_version,
-                            cwd,
-                            workspace_paths: &workspace_paths,
-                            manifests,
-                        },
-                        &pruned,
-                        packages,
-                        &effective,
-                    )?;
-                }
                 orphaned_extraneous = orphans.iter().map(|o| (*o).to_owned()).collect();
                 left_out = pruned.union(&orphans).copied().collect();
+                pruned_set = pruned;
             }
         }
     }
@@ -3845,6 +3991,264 @@ fn evaluate_inner<S: ReasonSink>(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    // Classify `bin` fields across planned nodes and kept non-planned entries so Fast-Path matches
+    // npm's `Node` constructor (npm 10), `bin-links` (npm 11+), `Shrinkwrap.metaFromNode`, and
+    // `json-stringify-nice` rewrites.
+    let mut fresh_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
+    let mut always_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
+    let mut has_unnormalized_bins = false;
+    let mut planned_linked_bin_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut planned_all_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut cached_node_norm_bin: Option<Option<bool>> = None;
+    let mut resolve_node_norm_bin = || -> Option<bool> {
+        *cached_node_norm_bin.get_or_insert_with(|| config.node_constructor_normalizes_bin())
+    };
+    let is_linked_strategy = effective.install_strategy == InstallStrategy::Linked;
+    let mut cached_bin_paths_norm: Option<Option<bool>> = None;
+    let mut resolve_bin_paths_norm = || -> Option<bool> {
+        *cached_bin_paths_norm
+            .get_or_insert_with(|| config.bin_paths_normalizes_bin(is_linked_strategy))
+    };
+    let mut raw_bin_diff_checks: Vec<(String, String)> = Vec::new();
+    let mut linked_raw_bin_nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for node in &nodes {
+        planned_all_paths.insert(node.path.as_str());
+        if !normalizes_bin_on_materialize(node) {
+            continue;
+        }
+        planned_linked_bin_paths.insert(node.path.as_str());
+        let Some(entry) = packages.get(node.path.as_str()) else {
+            continue;
+        };
+        if entry.bin.is_none() {
+            continue;
+        }
+        match entry.classify_bin(Some(&node.name)) {
+            BinNormalization::Normalized => {}
+            BinNormalization::AlwaysStripped => {
+                always_bin_edits.insert(node.path.clone(), None);
+                fresh_bin_edits.insert(node.path.clone(), None);
+            }
+            BinNormalization::NeedsNormalization {
+                normalized,
+                raw_map_unsorted,
+            } => {
+                if effective.install_strategy == InstallStrategy::Linked
+                    && matches!(entry.bin, Some(BinField::Single(_)))
+                {
+                    sink.report(IneligibleReason::UnnormalizedBin {
+                        path: node.path.clone(),
+                        detail: "string `bin` under `install-strategy=linked` is not linked by \
+                                 npm's isolated reifier"
+                            .to_owned(),
+                    })?;
+                    continue;
+                }
+                let is_bundled = matches!(node.kind, PlannedNodeKind::Bundled { .. });
+                let eager_norm = if cmd == InstallCommand::Install {
+                    match resolve_node_norm_bin() {
+                        Some(v) => v,
+                        None => {
+                            sink.report(IneligibleReason::UnnormalizedBin {
+                                path: node.path.clone(),
+                                detail: "npm's version is unknown: npm 10 normalizes lockfile \
+                                         `bin` entries on load while npm 11+ normalizes them only \
+                                         when linking bins"
+                                    .to_owned(),
+                            })?;
+                            continue;
+                        }
+                    }
+                } else {
+                    false
+                };
+                // On npm 11+, a `Noop` `npm install` skips `bin-links` on `Package`/`Git` nodes
+                // and writes the raw lockfile `bin` into the Hidden Lockfile. On npm 10
+                // (`eager_norm`), `Node`'s constructor normalizes every entry on load; and for
+                // `Bundled` nodes on npm 11+, `diff.js` swaps the already-normalized `actual`
+                // bundled child onto `ideal`. In both cases, both lockfiles stay normalized even
+                // on `Noop`.
+                let always_norm = eager_norm || is_bundled;
+                if !always_norm && raw_map_unsorted.as_ref() != Some(&normalized) {
+                    has_unnormalized_bins = true;
+                }
+                if cmd == InstallCommand::Install
+                    && !always_norm
+                    && resolve_bin_paths_norm() != Some(true)
+                    && let Some(raw_bin) = entry.bin.as_ref()
+                {
+                    let raw_keys = raw_bin_object_keys(raw_bin);
+                    if !raw_keys.is_empty() {
+                        if is_linked_strategy {
+                            linked_raw_bin_nodes.insert(node.path.clone(), raw_keys);
+                        } else if let Some((nm_dir, _)) =
+                            crate::hidden_lockfile::split_nm_dir_and_entry(&node.path)
+                        {
+                            let bin_dir = format!("{nm_dir}/.bin");
+                            for key in raw_keys {
+                                raw_bin_diff_checks.push((bin_dir.clone(), key));
+                            }
+                        }
+                    }
+                }
+                if effective.install_strategy != InstallStrategy::Linked {
+                    let target = if normalized.is_empty() {
+                        None
+                    } else {
+                        Some(normalized)
+                    };
+                    if always_norm {
+                        always_bin_edits.insert(node.path.clone(), target.clone());
+                    }
+                    fresh_bin_edits.insert(node.path.clone(), target);
+                }
+                if let Some(sorted_raw) = raw_map_unsorted {
+                    if effective.install_strategy == InstallStrategy::Linked {
+                        fresh_bin_edits.insert(node.path.clone(), Some(sorted_raw.clone()));
+                    }
+                    if !always_norm {
+                        always_bin_edits.insert(node.path.clone(), Some(sorted_raw));
+                    }
+                }
+            }
+            BinNormalization::Unmodeled { detail } => {
+                sink.report(IneligibleReason::UnnormalizedBin {
+                    path: node.path.clone(),
+                    detail,
+                })?;
+            }
+        }
+    }
+
+    // Check kept entries that `bin-links` does not visit (omitted deps and `orphaned_extraneous`
+    // entries): `Shrinkwrap.metaFromNode` still strips empty `""` / `{}` / `[]`,
+    // `json-stringify-nice` still sorts raw map keys, and npm 10's `Node` constructor also
+    // normalizes `bin` on load for every entry.
+    let orphaned_set: BTreeSet<&str> = orphaned_extraneous.iter().map(String::as_str).collect();
+    for (loc, entry) in all_packages {
+        if entry.bin.is_none()
+            || loc.is_empty()
+            || entry.link
+            || workspace_paths.contains(loc.as_ref())
+            || pruned_set.contains(loc.as_ref())
+            || planned_linked_bin_paths.contains(loc.as_ref())
+        {
+            continue;
+        }
+        let in_hidden =
+            planned_all_paths.contains(loc.as_ref()) || orphaned_set.contains(loc.as_ref());
+        if cmd == InstallCommand::Ci && !in_hidden {
+            continue;
+        }
+        let folder_name = name_from_folder(loc.as_ref());
+        match entry.classify_bin(folder_name.as_deref()) {
+            BinNormalization::Normalized => {}
+            BinNormalization::AlwaysStripped => {
+                always_bin_edits.insert(loc.as_ref().to_owned(), None);
+                fresh_bin_edits.insert(loc.as_ref().to_owned(), None);
+            }
+            BinNormalization::NeedsNormalization {
+                normalized,
+                raw_map_unsorted,
+            } => {
+                let eager_norm = match resolve_node_norm_bin() {
+                    Some(v) => v,
+                    None => {
+                        sink.report(IneligibleReason::UnnormalizedBin {
+                            path: loc.as_ref().to_owned(),
+                            detail: "npm's version is unknown: npm 10 normalizes lockfile `bin` \
+                                     entries on load while npm 11+ leaves unlinked entries raw"
+                                .to_owned(),
+                        })?;
+                        continue;
+                    }
+                };
+                if eager_norm {
+                    if cmd == InstallCommand::Install {
+                        let target = if normalized.is_empty() {
+                            None
+                        } else {
+                            Some(normalized)
+                        };
+                        always_bin_edits.insert(loc.as_ref().to_owned(), target.clone());
+                        fresh_bin_edits.insert(loc.as_ref().to_owned(), target);
+                    }
+                } else if cmd == InstallCommand::Install
+                    && let Some(sorted_raw) = raw_map_unsorted
+                {
+                    always_bin_edits.insert(loc.as_ref().to_owned(), Some(sorted_raw.clone()));
+                    fresh_bin_edits.insert(loc.as_ref().to_owned(), Some(sorted_raw));
+                }
+            }
+            BinNormalization::Unmodeled { detail } => {
+                sink.report(IneligibleReason::UnnormalizedBin {
+                    path: loc.as_ref().to_owned(),
+                    detail,
+                })?;
+            }
+        }
+    }
+
+    // On `npm install` (unless `save=false`), Arborist refreshes the root `""` and every workspace
+    // target entry from its normalized `package.json` on disk (`PackageJson.normalize`). If the
+    // lockfile records an unnormalized `bin` on any of those entries, npm rewrites it even when no
+    // dependency has an unnormalized `bin`.
+    if cmd == InstallCommand::Install && effective.save != Some(false) {
+        let top_locs = std::iter::once("").chain(workspace_paths.iter().map(String::as_str));
+        for loc in top_locs {
+            let Some(entry) = all_packages.get(loc) else {
+                continue;
+            };
+            if entry.bin.is_none() {
+                continue;
+            }
+            let fallback_name = if loc.is_empty() {
+                manifests.root.name.as_deref()
+            } else {
+                manifests
+                    .workspaces
+                    .get(loc)
+                    .and_then(|m| m.name.as_deref())
+                    .or_else(|| loc.rsplit('/').next())
+            };
+            if !matches!(
+                entry.classify_bin(fallback_name),
+                BinNormalization::Normalized
+            ) {
+                sink.report(IneligibleReason::UnnormalizedBin {
+                    path: loc.to_owned(),
+                    detail: "`npm install` normalizes this root/workspace `bin` entry from \
+                             `package.json`"
+                        .to_owned(),
+                })?;
+            }
+        }
+    }
+
+    let has_extraneous_prune = !pruned_set.is_empty();
+    let saves = if cmd == InstallCommand::Install
+        && (has_extraneous_prune || !fresh_bin_edits.is_empty() || !always_bin_edits.is_empty())
+    {
+        saved_lockfile_pair(
+            sink,
+            SaveInputs {
+                raw: lockfile_raw,
+                lockfile_version,
+                cwd,
+                workspace_paths: &workspace_paths,
+                manifests,
+            },
+            &pruned_set,
+            &fresh_bin_edits,
+            &always_bin_edits,
+            all_packages,
+            &effective,
+        )?
+    } else {
+        LockfileSaves::default()
+    };
+
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -3865,12 +4269,45 @@ fn evaluate_inner<S: ReasonSink>(
         linked: None,
         prefetch,
         omitted,
-        lockfile_save,
+        lockfile_save: saves.fresh,
+        noop_lockfile_save: saves.noop,
+        has_unnormalized_bins,
+        has_extraneous_prune,
+        node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
+        raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
-            Ok(linked_plan) => Ok(linked_plan),
+            Ok(mut linked_plan) => {
+                if !linked_raw_bin_nodes.is_empty()
+                    && let Some(linked_meta) = linked_plan.linked.as_ref()
+                {
+                    let mut checks = Vec::new();
+                    for (store_path, source_hoisted) in &linked_meta.source_lockfile_paths {
+                        let Some(raw_keys) = linked_raw_bin_nodes.get(source_hoisted) else {
+                            continue;
+                        };
+                        let Some(link_paths) = linked_meta.store_package_link_paths.get(store_path)
+                        else {
+                            continue;
+                        };
+                        for link_path in link_paths {
+                            let Some((nm_dir, _)) =
+                                crate::hidden_lockfile::split_nm_dir_and_entry(link_path)
+                            else {
+                                continue;
+                            };
+                            let bin_dir = format!("{nm_dir}/.bin");
+                            for key in raw_keys {
+                                checks.push((bin_dir.clone(), key.clone()));
+                            }
+                        }
+                    }
+                    linked_plan.raw_bin_diff_checks = checks.into_boxed_slice();
+                }
+                Ok(linked_plan)
+            }
             Err(reason) => {
                 sink.report(reason.clone())?;
                 Err(reason)
@@ -3878,6 +4315,19 @@ fn evaluate_inner<S: ReasonSink>(
         }
     } else {
         Ok(plan)
+    }
+}
+
+/// Returns JavaScript's `Object.keys(pkg.bin)` for a non-empty raw `bin` field, mirroring
+/// `bin-links` 6.0.2 `get-paths.js` and npm 11.19.1 `isolated-reifier.js#L477`.
+fn raw_bin_object_keys(bin: &BinField<'_>) -> Vec<String> {
+    match bin {
+        BinField::Single(s) => (0..s.encode_utf16().count())
+            .map(|i| i.to_string())
+            .collect(),
+        BinField::Array(items) => (0..items.len()).map(|i| i.to_string()).collect(),
+        BinField::Map(entries) => entries.iter().map(|(k, _)| k.as_ref().to_owned()).collect(),
+        BinField::Other => Vec::new(),
     }
 }
 
@@ -6856,18 +7306,55 @@ struct SaveInputs<'s> {
     manifests: &'s ProjectManifests<'s>,
 }
 
-/// The `package-lock.json` `npm install` saves after pruning `pruned`, or `None` with
-/// `save=false`. Reports a reason when npm would also rewrite something else: convert the
-/// lockfile to another `lockfile-version`, or refresh the root or a workspace entry from its
-/// `package.json` (see [`crate::extraneous::top_entry_rewrite`]).
-fn saved_lockfile<S: ReasonSink>(
+/// The `package-lock.json` contents `npm install` saves for fresh materialization vs. no-op.
+#[derive(Default)]
+struct LockfileSaves {
+    fresh: Option<Box<LockfileSave>>,
+    noop: Option<Box<LockfileSave>>,
+}
+
+/// Builds the [`LockfileSaves`] `npm install` writes after pruning `pruned` and/or applying `bin`
+/// edits, or empty with `save=false`. Reports a reason when npm would also rewrite something else:
+/// convert the lockfile to another `lockfile-version`, or refresh the root or a workspace entry
+/// from its `package.json` (see [`crate::extraneous::top_entry_rewrite`]).
+fn saved_lockfile_pair<S: ReasonSink>(
     sink: &mut S,
     inputs: SaveInputs<'_>,
     pruned: &BTreeSet<&str>,
+    fresh_bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
+    always_bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     effective: &EffectiveConfig,
-) -> Result<Option<Box<LockfileSave>>, IneligibleReason> {
-    let first = pruned.first().copied().unwrap_or_default().to_owned();
+) -> Result<LockfileSaves, IneligibleReason> {
+    let has_pruned = !pruned.is_empty();
+    let first = if has_pruned {
+        pruned.first().copied().unwrap_or_default().to_owned()
+    } else {
+        fresh_bin_edits
+            .keys()
+            .chain(always_bin_edits.keys())
+            .next()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let make_reason = |detail: String| {
+        if has_pruned {
+            IneligibleReason::ExtraneousPackage {
+                path: first.clone(),
+                detail,
+            }
+        } else {
+            IneligibleReason::UnnormalizedBin {
+                path: first.clone(),
+                detail,
+            }
+        }
+    };
+    let action_desc = if has_pruned {
+        "saves `package-lock.json` without it"
+    } else {
+        "saves `package-lock.json` with normalized `bin`"
+    };
     let converts = effective
         .lockfile_version
         .as_deref()
@@ -6883,22 +7370,15 @@ fn saved_lockfile<S: ReasonSink>(
     };
     if effective.save != Some(false) {
         if converts {
-            sink.report(IneligibleReason::ExtraneousPackage {
-                path: first,
-                detail: format!(
-                    "`npm install` saves `package-lock.json` without it and converts the lockfile \
-                     to `lockfile-version={}`",
-                    effective.lockfile_version.as_deref().unwrap_or_default()
-                ),
-            })?;
-            return Ok(None);
+            sink.report(make_reason(format!(
+                "`npm install` {action_desc} and converts the lockfile to `lockfile-version={}`",
+                effective.lockfile_version.as_deref().unwrap_or_default()
+            )))?;
+            return Ok(LockfileSaves::default());
         }
         if inputs.cwd.is_none() {
-            sink.report(IneligibleReason::ExtraneousPackage {
-                path: first,
-                detail: "`npm install` saves `package-lock.json` without it".to_owned(),
-            })?;
-            return Ok(None);
+            sink.report(make_reason(format!("`npm install` {action_desc}")))?;
+            return Ok(LockfileSaves::default());
         }
         if let Some((loc, why)) = rewrite() {
             let shown = if loc.is_empty() {
@@ -6906,36 +7386,67 @@ fn saved_lockfile<S: ReasonSink>(
             } else {
                 loc.as_str()
             };
-            sink.report(IneligibleReason::ExtraneousPackage {
-                path: first,
-                detail: format!(
-                    "`npm install` saves `package-lock.json` without it, and at {shown}: {why}"
-                ),
-            })?;
-            return Ok(None);
+            sink.report(make_reason(format!(
+                "`npm install` {action_desc}, and at {shown}: {why}"
+            )))?;
+            return Ok(LockfileSaves::default());
         }
     }
-    let detail = match (effective.save, inputs.raw) {
-        (Some(false), _) => return Ok(None),
-        (None, _) => "`npm install` may save `package-lock.json` without it, and `save` is not a \
-                      boolean"
-            .to_owned(),
-        (Some(true), None) => "`npm install` saves `package-lock.json` without it".to_owned(),
-        (Some(true), Some(raw)) => match crate::extraneous::remove_entries(raw, pruned, packages) {
-            Ok(contents) => {
-                return Ok(Some(Box::new(LockfileSave {
-                    file: "package-lock.json".to_owned(),
-                    contents,
-                })));
-            }
-            Err(why) => format!("`npm install` saves `package-lock.json` without it, and {why}"),
-        },
+    let raw = match (effective.save, inputs.raw) {
+        (Some(false), _) => return Ok(LockfileSaves::default()),
+        (None, _) => {
+            sink.report(make_reason(format!(
+                "`npm install` may {action_desc}, and `save` is not a boolean"
+            )))?;
+            return Ok(LockfileSaves::default());
+        }
+        (Some(true), None) => {
+            sink.report(make_reason(format!("`npm install` {action_desc}")))?;
+            return Ok(LockfileSaves::default());
+        }
+        (Some(true), Some(raw)) => raw,
     };
-    sink.report(IneligibleReason::ExtraneousPackage {
-        path: first,
-        detail,
-    })?;
-    Ok(None)
+
+    let need_noop = has_pruned || !always_bin_edits.is_empty();
+    let need_fresh = has_pruned || !fresh_bin_edits.is_empty();
+
+    let noop = if need_noop {
+        match crate::extraneous::edit_lockfile(raw, pruned, always_bin_edits, packages) {
+            Ok(contents) => Some(Box::new(LockfileSave {
+                file: "package-lock.json".to_owned(),
+                contents,
+            })),
+            Err(why) => {
+                sink.report(make_reason(format!(
+                    "`npm install` {action_desc}, and {why}"
+                )))?;
+                return Ok(LockfileSaves::default());
+            }
+        }
+    } else {
+        None
+    };
+
+    let fresh = if !need_fresh {
+        None
+    } else if fresh_bin_edits == always_bin_edits {
+        noop.clone()
+    } else {
+        match crate::extraneous::edit_lockfile(raw, pruned, fresh_bin_edits, packages) {
+            Ok(contents) => Some(Box::new(LockfileSave {
+                file: "package-lock.json".to_owned(),
+                contents,
+            })),
+            Err(why) => {
+                sink.report(make_reason(format!(
+                    "`npm install` {action_desc}, and {why}"
+                )))?;
+                return Ok(LockfileSaves::default());
+            }
+        }
+    };
+
+    Ok(LockfileSaves { fresh, noop })
 }
 
 /// `lockfile` without the `pruned` entries of its `packages`.

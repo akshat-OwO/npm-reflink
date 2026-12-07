@@ -7979,20 +7979,29 @@ function installExtractHook(
     // `armInterruptRollback`). `rollbackWhere` becomes npm's prefix once npm loads.
     let rollbackWhere = cwd;
 
-    // `npm install` saves `package-lock.json` once the dependency and workspace scripts succeed
-    // and before the root's lifecycle scripts run (`reify.js` `#saveIdealTree` after `[_build]`,
-    // `Shrinkwrap#save` writing the file in place): the lockfile without the extraneous entries
-    // npm pruned. Absent when npm leaves the lockfile as it is.
+    // `npm install` saves `package-lock.json` (or `npm-shrinkwrap.json`) once the dependency and
+    // workspace scripts succeed and before the root's lifecycle scripts run (`reify.js`
+    // `#saveIdealTree` after `[_build]`, `Shrinkwrap#save` writing the file in place): extraneous
+    // pruning and/or normalized `bin` entries. Absent when npm leaves the lockfile as it is.
     const lockfileSave =
       result.lockfileSave &&
       typeof result.lockfileSave.file === 'string' &&
       typeof result.lockfileSave.contents === 'string'
         ? result.lockfileSave
         : null;
+    const hiddenLockfileSave =
+      typeof result.hiddenLockfileSave === 'string' ? result.hiddenLockfileSave : null;
     const saveLockfile = (where) => {
       if (lockfileSave) {
         fs.writeFileSync(path.join(where, lockfileSave.file), lockfileSave.contents);
-        debugLog(`saved ${lockfileSave.file} without the extraneous entries npm prunes`);
+        debugLog(`saved ${lockfileSave.file}`);
+      }
+      if (hiddenLockfileSave) {
+        fs.writeFileSync(
+          path.join(where, 'node_modules', '.package-lock.json'),
+          hiddenLockfileSave,
+        );
+        debugLog('synced node_modules/.package-lock.json on no-op install');
       }
     };
 

@@ -12,6 +12,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -20,6 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     eligibility::{normalize_relpath, parent_resolve_dir, resolve_link_target},
+    hidden_lockfile::{sw_entry_cmp, sw_key_cmp},
     lockfile::{LockfilePackage, Manifest, ProjectManifests},
 };
 
@@ -522,20 +524,30 @@ struct Member {
 struct Edit {
     start: usize,
     end: usize,
-    with: &'static str,
+    with: Cow<'static, str>,
 }
 
-/// Removes the `pruned` entries from the lockfile text `raw`: from `packages`, and for a
-/// `lockfileVersion` 2 lockfile also from the legacy `dependencies` tree, which lists a link's
-/// target's children under the link (`shrinkwrap.js` `#buildLegacyLockfile`). A legacy
-/// `dependencies` object left empty goes away with its key, and an emptied `packages` object
-/// becomes `{}`, as `JSON.stringify` writes it.
-///
-/// Every other byte stays as it is. npm's rewrite matches this only when it would leave the rest
-/// of the lockfile unchanged, which the Fast-Path Install already relies on for `npm install`.
+/// Removes the `pruned` entries from the lockfile text `raw` (see [`edit_lockfile`]).
+#[cfg(test)]
 pub(crate) fn remove_entries(
     raw: &str,
     pruned: &BTreeSet<&str>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+) -> Result<String, String> {
+    edit_lockfile(raw, pruned, &BTreeMap::new(), packages)
+}
+
+/// Applies surgical byte-level edits to `raw`: removes `pruned` entries (from `packages`, and for
+/// a `lockfileVersion` 2 lockfile also from the legacy `dependencies` tree, which lists a link's
+/// target's children under the link in `shrinkwrap.js` `#buildLegacyLockfile`) and rewrites or
+/// removes `"bin"` in `packages` for every location in `bin_edits`.
+///
+/// Every other byte stays as it is. npm's rewrite matches this only when it would leave the rest
+/// of the lockfile unchanged, which the Fast-Path Install already relies on for `npm install`.
+pub(crate) fn edit_lockfile(
+    raw: &str,
+    pruned: &BTreeSet<&str>,
+    bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
 ) -> Result<String, String> {
     let b = raw.as_bytes();
@@ -561,6 +573,24 @@ pub(crate) fn remove_entries(
     }
     removal_edits(b, packages_member, &entries, &remove, &mut edits);
 
+    if !bin_edits.is_empty() {
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut applied_bins = 0usize;
+        for (idx, entry_member) in entries.iter().enumerate() {
+            if remove[idx] {
+                continue;
+            }
+            let Some(replacement) = bin_edits.get(&entry_member.key) else {
+                continue;
+            };
+            applied_bins += 1;
+            apply_entry_bin_edit(raw, b, entry_member, replacement.as_ref(), nl, &mut edits)?;
+        }
+        if applied_bins != bin_edits.len() {
+            return Err("`packages` lists a `bin` entry twice or misses one".to_owned());
+        }
+    }
+
     if let Some(legacy) = top.iter().find(|m| m.key == "dependencies") {
         let (legacy_edits, emptied) = prune_legacy(b, legacy.value_start, "", pruned, packages)?;
         if emptied {
@@ -585,10 +615,203 @@ pub(crate) fn remove_entries(
             return Err("overlapping lockfile edits".to_owned());
         }
         out.push_str(&raw[at..edit.start]);
-        out.push_str(edit.with);
+        out.push_str(&edit.with);
         at = edit.end;
     }
     out.push_str(&raw[at..]);
+    Ok(out)
+}
+
+/// Emits the byte-range edit that normalizes or removes `"bin"` inside one `packages[loc]` entry.
+fn apply_entry_bin_edit(
+    raw: &str,
+    b: &[u8],
+    entry_member: &Member,
+    replacement: Option<&BTreeMap<String, String>>,
+    nl: &str,
+    edits: &mut Vec<Edit>,
+) -> Result<(), String> {
+    if b.get(entry_member.value_start) != Some(&b'{') {
+        return Err(format!(
+            "lockfile entry `{}` is not an object",
+            entry_member.key
+        ));
+    }
+    let (fields, _) = object_members(b, entry_member.value_start)?;
+    let mut bin_idx: Option<usize> = None;
+    for (i, field) in fields.iter().enumerate() {
+        if field.key == "bin" {
+            if bin_idx.is_some() {
+                return Err(format!(
+                    "lockfile entry `{}` lists `bin` more than once",
+                    entry_member.key
+                ));
+            }
+            bin_idx = Some(i);
+        }
+    }
+    let Some(bin_idx) = bin_idx else {
+        return Err(format!(
+            "lockfile entry `{}` has no `bin` field to update",
+            entry_member.key
+        ));
+    };
+
+    let Some(bins) = replacement.filter(|m| !m.is_empty()) else {
+        let remove_fields: Vec<bool> = fields.iter().map(|f| f.key == "bin").collect();
+        removal_edits(b, entry_member, &fields, &remove_fields, edits);
+        return Ok(());
+    };
+
+    let bin_member = &fields[bin_idx];
+    let entry_indent = line_indent(raw, entry_member.key_start)?;
+    let member_indent = line_indent(raw, bin_member.key_start)?;
+    let unit = member_indent
+        .strip_prefix(entry_indent)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "lockfile entry `{}` uses unexpected `bin` indentation",
+                entry_member.key
+            )
+        })?;
+    let formatted_obj = format_bin_object(bins, member_indent, unit, nl)?;
+
+    // Already an object: `"bin"` stays in its existing slot in `entry_member`. Verify the entry's
+    // own keys are in `json-stringify-nice` order so we match what npm's save writes.
+    if b.get(bin_member.value_start) == Some(&b'{') {
+        let field_refs: Vec<&Member> = fields.iter().collect();
+        if !fields_in_nice_order(b, &field_refs) {
+            return Err(format!(
+                "lockfile entry `{}` keys are not in npm's `json-stringify-nice` order",
+                entry_member.key
+            ));
+        }
+        edits.push(Edit {
+            start: bin_member.value_start,
+            end: bin_member.value_end,
+            with: Cow::Owned(formatted_obj),
+        });
+        return Ok(());
+    }
+
+    // String or array -> object: `json-stringify-nice` sorts object-valued properties after all
+    // non-object properties and by `sw_key_cmp` within each group. Verify the remaining fields are
+    // already in `json-stringify-nice` order, then place `"bin"` in its exact object-group slot.
+    let kept: Vec<&Member> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (i != bin_idx).then_some(f))
+        .collect();
+    if !fields_in_nice_order(b, &kept) {
+        return Err(format!(
+            "lockfile entry `{}` keys are not in npm's `json-stringify-nice` order",
+            entry_member.key
+        ));
+    }
+    let insert_at = kept
+        .iter()
+        .position(|f| {
+            sw_entry_cmp("bin", true, &f.key, b.get(f.value_start) == Some(&b'{')) == Ordering::Less
+        })
+        .unwrap_or(kept.len());
+
+    let bin_text = format!("\"bin\": {formatted_obj}");
+    let mut rebuilt = String::with_capacity(
+        (entry_member.value_end - entry_member.value_start) + bin_text.len() + 32,
+    );
+    rebuilt.push('{');
+    rebuilt.push_str(nl);
+    let total = kept.len() + 1;
+    let mut written = 0usize;
+    for (idx, field) in kept.iter().enumerate() {
+        if idx == insert_at {
+            rebuilt.push_str(member_indent);
+            rebuilt.push_str(&bin_text);
+            written += 1;
+            if written < total {
+                rebuilt.push(',');
+            }
+            rebuilt.push_str(nl);
+        }
+        rebuilt.push_str(member_indent);
+        rebuilt.push_str(&raw[field.key_start..field.value_end]);
+        written += 1;
+        if written < total {
+            rebuilt.push(',');
+        }
+        rebuilt.push_str(nl);
+    }
+    if insert_at == kept.len() {
+        rebuilt.push_str(member_indent);
+        rebuilt.push_str(&bin_text);
+        rebuilt.push_str(nl);
+    }
+    rebuilt.push_str(entry_indent);
+    rebuilt.push('}');
+
+    edits.push(Edit {
+        start: entry_member.value_start,
+        end: entry_member.value_end,
+        with: Cow::Owned(rebuilt),
+    });
+    Ok(())
+}
+
+fn fields_in_nice_order(b: &[u8], fields: &[&Member]) -> bool {
+    for pair in fields.windows(2) {
+        let a = pair[0];
+        let c = pair[1];
+        let a_obj = b.get(a.value_start) == Some(&b'{');
+        let c_obj = b.get(c.value_start) == Some(&b'{');
+        if sw_entry_cmp(&a.key, a_obj, &c.key, c_obj) != Ordering::Less {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_indent(raw: &str, offset: usize) -> Result<&str, String> {
+    let before = &raw[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let indent = &before[line_start..];
+    if indent.bytes().all(|c| matches!(c, b' ' | b'\t')) {
+        Ok(indent)
+    } else {
+        Err("lockfile entry is not on its own indented line".to_owned())
+    }
+}
+
+fn format_bin_object(
+    bins: &BTreeMap<String, String>,
+    member_indent: &str,
+    unit: &str,
+    nl: &str,
+) -> Result<String, String> {
+    let mut entries: Vec<(&str, &str)> =
+        bins.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    entries.sort_by(|&(ak, _), &(bk, _)| sw_key_cmp(ak, bk));
+
+    let mut out = String::new();
+    out.push('{');
+    out.push_str(nl);
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        out.push_str(member_indent);
+        out.push_str(unit);
+        let key_json =
+            serde_json::to_string(k).map_err(|e| format!("failed to serialize bin key: {e}"))?;
+        let val_json =
+            serde_json::to_string(v).map_err(|e| format!("failed to serialize bin value: {e}"))?;
+        out.push_str(&key_json);
+        out.push_str(": ");
+        out.push_str(&val_json);
+        if idx + 1 < entries.len() {
+            out.push(',');
+        }
+        out.push_str(nl);
+    }
+    out.push_str(member_indent);
+    out.push('}');
     Ok(out)
 }
 
@@ -609,7 +832,7 @@ fn removal_edits(
             edits.push(Edit {
                 start: obj.value_start,
                 end,
-                with: "{}",
+                with: Cow::Borrowed("{}"),
             });
         }
         return;
@@ -623,7 +846,7 @@ fn removal_edits(
             edits.push(Edit {
                 start: member.key_start,
                 end: members[i + 1].key_start,
-                with: "",
+                with: Cow::Borrowed(""),
             });
         } else if i == last_kept + 1 {
             // Every member after the last kept one, with the comma that precedes them.
@@ -631,7 +854,7 @@ fn removal_edits(
             edits.push(Edit {
                 start: members[last_kept].value_end,
                 end,
-                with: "",
+                with: Cow::Borrowed(""),
             });
         }
     }
@@ -1053,5 +1276,76 @@ mod tests {
             "node_modules/gone/node_modules/x": { "version": "1.0.0", "extraneous": true },
             "node_modules/gone/node_modules/x/node_modules/z": { "version": "1.0.0", "extraneous": true }
         }))
+    }
+
+    #[test]
+    fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
+        let raw = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"./cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"bin\": \"./run.js\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"bad\": \".\"\n      }\n    },\n    \"node_modules/x\": {\n      \"version\": \"1.0.0\",\n      \"extraneous\": true\n    }\n  }\n}\n";
+        let lock = Lockfile::parse(raw).unwrap();
+        let pruned: BTreeSet<&str> = ["node_modules/x"].into_iter().collect();
+        let mut bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
+        bin_edits.insert(
+            "node_modules/a".to_owned(),
+            Some(BTreeMap::from([("a".to_owned(), "cli.mjs".to_owned())])),
+        );
+        bin_edits.insert(
+            "node_modules/b".to_owned(),
+            Some(BTreeMap::from([("b".to_owned(), "run.js".to_owned())])),
+        );
+        bin_edits.insert("node_modules/c".to_owned(), None);
+
+        let out = edit_lockfile(raw, &pruned, &bin_edits, lock.packages.as_ref().unwrap()).unwrap();
+        let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn edit_lockfile_preserves_crlf_tabs_and_sw_key_order_inside_bin() {
+        let raw = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/a\": {\r\n\t\t\t\"version\": \"1.0.0\",\r\n\t\t\t\"bin\": {\r\n\t\t\t\t\"foo-bar\": \"./dash.js\",\r\n\t\t\t\t\"foo_bar\": \"./under.js\",\r\n\t\t\t\t\"version\": \"./ver.js\"\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
+        let lock = Lockfile::parse(raw).unwrap();
+        let bin_edits = BTreeMap::from([(
+            "node_modules/a".to_owned(),
+            Some(BTreeMap::from([
+                ("foo-bar".to_owned(), "dash.js".to_owned()),
+                ("foo_bar".to_owned(), "under.js".to_owned()),
+                ("version".to_owned(), "ver.js".to_owned()),
+            ])),
+        )]);
+        let out = edit_lockfile(
+            raw,
+            &BTreeSet::new(),
+            &bin_edits,
+            lock.packages.as_ref().unwrap(),
+        )
+        .unwrap();
+        // `version` is in `SW_KEY_ORDER`, and `foo_bar` sorts before `foo-bar` in `en` locale.
+        let expected = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/a\": {\r\n\t\t\t\"version\": \"1.0.0\",\r\n\t\t\t\"bin\": {\r\n\t\t\t\t\"version\": \"ver.js\",\r\n\t\t\t\t\"foo_bar\": \"under.js\",\r\n\t\t\t\t\"foo-bar\": \"dash.js\"\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn edit_lockfile_orders_js_array_index_bin_keys_first_numerically() {
+        let raw = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"version\": \"./v.js\",\n        \"10\": \"./ten.js\",\n        \"2\": \"./two.js\",\n        \"01\": \"./zero-one.js\",\n        \"4294967295\": \"./over.js\",\n        \"4294967294\": \"./max.js\"\n      }\n    }\n  }\n}\n";
+        let lock = Lockfile::parse(raw).unwrap();
+        let bin_edits = BTreeMap::from([(
+            "node_modules/num".to_owned(),
+            Some(BTreeMap::from([
+                ("version".to_owned(), "v.js".to_owned()),
+                ("10".to_owned(), "ten.js".to_owned()),
+                ("2".to_owned(), "two.js".to_owned()),
+                ("01".to_owned(), "zero-one.js".to_owned()),
+                ("4294967295".to_owned(), "over.js".to_owned()),
+                ("4294967294".to_owned(), "max.js".to_owned()),
+            ])),
+        )]);
+        let out = edit_lockfile(
+            raw,
+            &BTreeSet::new(),
+            &bin_edits,
+            lock.packages.as_ref().unwrap(),
+        )
+        .unwrap();
+        let expected = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"2\": \"two.js\",\n        \"10\": \"ten.js\",\n        \"4294967294\": \"max.js\",\n        \"version\": \"v.js\",\n        \"01\": \"zero-one.js\",\n        \"4294967295\": \"over.js\"\n      }\n    }\n  }\n}\n";
+        assert_eq!(out, expected);
     }
 }

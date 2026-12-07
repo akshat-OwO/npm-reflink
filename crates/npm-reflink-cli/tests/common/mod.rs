@@ -185,6 +185,34 @@ pub fn active_npm_ci_prunes_extraneous() -> bool {
     })
 }
 
+/// Whether the active npm's Arborist `Node` constructor normalizes `bin` on load (npm 10, via
+/// `read-package-json-fast`) rather than leaving `bin` raw until `bin-links` runs (npm 11 and 12).
+pub fn active_npm_node_constructor_normalizes_bin() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .node_constructor_normalizes_bin()
+            == Some(true)
+    })
+}
+
+/// Whether the active npm's `bin-links/lib/get-paths.js` (and `isolated-reifier.js` when `linked`
+/// is `true`) normalizes `pkg.bin` before checking `.bin` paths during Arborist diffing.
+pub fn active_npm_bin_paths_normalizes_bin(linked: bool) -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        }
+        .bin_paths_normalizes_bin(linked)
+            == Some(true)
+    })
+}
+
 /// Whether the active npm enforces root `devEngines` (npm 10.9.0+ / 11+ / 12+).
 pub fn active_npm_supports_dev_engines() -> bool {
     detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {

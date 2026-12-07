@@ -8810,3 +8810,668 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
         compare(&["ci", "--install-strategy=linked"], None, "fallback");
     }
 }
+
+/// Lockfile entries with unnormalized `bin` fields (`./vitest.mjs`, backslashes, `.`/`..`,
+/// string/array `bin`, key normalization, unsorted keys, empty `{}`/`""`, and invalid `"."`
+/// targets): verifies byte-for-byte parity with plain npm across `npm ci`, fresh `npm install`
+/// (`hoisted`, `nested`, `linked`, `--no-save`, `--omit=dev`, `--no-rebuild-bundle`, v2,
+/// `npm-shrinkwrap.json`, combined with extraneous pruning), no-op `npm install` after `npm ci`,
+/// and unmodeled-shape fallbacks.
+#[test]
+fn real_npm_ci_and_install_unnormalized_bin_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+
+    let make_bin_pkg =
+        |name: &str, bin: Option<serde_json::Value>, files: &[(&str, &[u8], u32)]| {
+            let mut pkg = serde_json::json!({ "name": name, "version": "1.0.0" });
+            if let Some(bin) = bin {
+                pkg["bin"] = bin;
+            }
+            let mut all = vec![("package.json", pkg.to_string().into_bytes(), 0o644)];
+            let mut refs: Vec<(&str, &[u8], u32)> = Vec::new();
+            for (p, b, m) in files {
+                all.push((*p, b.to_vec(), *m));
+            }
+            for (p, b, m) in &all {
+                refs.push((*p, b.as_slice(), *m));
+            }
+            build_tgz(&refs)
+        };
+
+    let cli_body = b"#!/usr/bin/env node\nconsole.log('ok');\n";
+    let vitest_bin = serde_json::json!({ "vitest": "./vitest.mjs" });
+    let paths_bin =
+        serde_json::json!({ "../z-tool": "bin\\..\\dist/run.js", "a:tool": "./dist/run.js" });
+    let single_bin = serde_json::json!("./cli.mjs");
+    let arr_bin = serde_json::json!(["./bin/arr.js"]);
+    let dot_bin = serde_json::json!({ "bad": "." });
+    let empty_bin = serde_json::json!({});
+    let dev_bin = serde_json::json!({ "dev-bin": "./dev.mjs" });
+    let num_bin = serde_json::json!({
+        "version": "./v.js",
+        "10": "./ten.js",
+        "2": "./two.js",
+        "01": "./zero-one.js"
+    });
+
+    let (vitest_tgz, vitest_int) = make_bin_pkg(
+        "vitest",
+        Some(vitest_bin.clone()),
+        &[("vitest.mjs", cli_body, 0o755)],
+    );
+    let (paths_tgz, paths_int) = make_bin_pkg(
+        "paths-pkg",
+        Some(paths_bin.clone()),
+        &[("dist/run.js", cli_body, 0o755)],
+    );
+    let (single_tgz, single_int) = make_bin_pkg(
+        "single-pkg",
+        Some(single_bin.clone()),
+        &[("cli.mjs", cli_body, 0o755)],
+    );
+    let (arr_tgz, arr_int) = make_bin_pkg(
+        "arr-pkg",
+        Some(arr_bin.clone()),
+        &[("bin/arr.js", cli_body, 0o755)],
+    );
+    let (dot_tgz, dot_int) = make_bin_pkg(
+        "dot-pkg",
+        Some(dot_bin.clone()),
+        &[("index.js", b"module.exports=1;\n", 0o644)],
+    );
+    let (empty_tgz, empty_int) = make_bin_pkg(
+        "empty-pkg",
+        Some(empty_bin.clone()),
+        &[("index.js", b"module.exports=2;\n", 0o644)],
+    );
+    let (dev_tgz, dev_int) = make_bin_pkg(
+        "dev-pkg",
+        Some(dev_bin.clone()),
+        &[("dev.mjs", cli_body, 0o755)],
+    );
+    let (num_tgz, num_int) = make_bin_pkg(
+        "num-pkg",
+        Some(num_bin.clone()),
+        &[
+            ("v.js", cli_body, 0o755),
+            ("ten.js", cli_body, 0o755),
+            ("two.js", cli_body, 0o755),
+            ("zero-one.js", cli_body, 0o755),
+        ],
+    );
+    let (stray_tgz, stray_int) = make_bin_pkg(
+        "stray-pkg",
+        None,
+        &[("index.js", b"module.exports=3;\n", 0o644)],
+    );
+    let (bundler_tgz, bundler_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"bundler-pkg","version":"1.0.0","dependencies":{"inner-bin":"1.0.0"},"bundleDependencies":["inner-bin"]}"#,
+            0o644,
+        ),
+        (
+            "node_modules/inner-bin/package.json",
+            br#"{"name":"inner-bin","version":"1.0.0","bin":{"inner-bin":"./inner.mjs"}}"#,
+            0o644,
+        ),
+        ("node_modules/inner-bin/inner.mjs", cli_body, 0o755),
+    ]);
+
+    let tarballs = [
+        ("vitest", &vitest_tgz, &vitest_int),
+        ("paths-pkg", &paths_tgz, &paths_int),
+        ("single-pkg", &single_tgz, &single_int),
+        ("arr-pkg", &arr_tgz, &arr_int),
+        ("dot-pkg", &dot_tgz, &dot_int),
+        ("empty-pkg", &empty_tgz, &empty_int),
+        ("dev-pkg", &dev_tgz, &dev_int),
+        ("num-pkg", &num_tgz, &num_int),
+        ("stray-pkg", &stray_tgz, &stray_int),
+        ("bundler-pkg", &bundler_tgz, &bundler_int),
+    ];
+    let reg = LocalTarballRegistry::start_with(|_base| {
+        tarballs
+            .iter()
+            .map(|(name, tgz, _)| (format!("/{name}/-/{name}-1.0.0.tgz"), (*tgz).clone()))
+            .collect()
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for (_, tgz, int) in &tarballs {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let entry = |name: &str, int: &npm_reflink_core::store::Integrity| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": reg.url(&format!("/{name}/-/{name}-1.0.0.tgz")),
+            "integrity": int.to_sri(),
+        })
+    };
+    let with_bin = |mut e: serde_json::Value, bin: serde_json::Value| {
+        e["bin"] = bin;
+        e
+    };
+
+    let npmrc = format!("registry={}/\n", reg.url(""));
+
+    // Helper: write a project and compare plain npm vs hooked npm byte-for-byte.
+    let run_compare = |root_pkg: &str,
+                       lock_text: &str,
+                       lock_file: &str,
+                       args: &[&str],
+                       dirs: Option<(&Path, &Path)>,
+                       expect: &str| {
+        let (v_tmp, h_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (v_dir, h_dir) = match dirs {
+            Some(d) => d,
+            None => {
+                for dir in [v_tmp.path(), h_tmp.path()] {
+                    fs::write(dir.join("package.json"), root_pkg).unwrap();
+                    fs::write(dir.join(lock_file), lock_text).unwrap();
+                    fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+                }
+                (v_tmp.path(), h_tmp.path())
+            }
+        };
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--ignore-scripts", "--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir, scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        full.push("--offline");
+        let h_out = hooked_npm_cmd(
+            h_dir,
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr).into_owned();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(v_out.status.success(), "plain npm {args:?} failed: {v_err}");
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        assert!(
+            h_err.contains(&format!("fast-path status={expect}")),
+            "expected fast-path status={expect} for {args:?}, got: {h_err}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&v_dir.join("node_modules")),
+            &snapshot_tree(&h_dir.join("node_modules")),
+            npm_major < 11,
+        );
+        assert_eq!(
+            fs::read_to_string(h_dir.join(lock_file)).unwrap(),
+            fs::read_to_string(v_dir.join(lock_file)).unwrap(),
+            "{lock_file} differs after {args:?}"
+        );
+        (v_tmp, h_tmp)
+    };
+
+    // --- Scenario 1: All unnormalized `bin` forms (hoisted) ---
+    let root_all = r#"{"name":"bin-app","version":"1.0.0","dependencies":{"vitest":"1.0.0","paths-pkg":"1.0.0","single-pkg":"1.0.0","arr-pkg":"1.0.0","dot-pkg":"1.0.0","empty-pkg":"1.0.0","num-pkg":"1.0.0"},"devDependencies":{"dev-pkg":"1.0.0"}}"#;
+    let mut dev_entry = with_bin(entry("dev-pkg", &dev_int), dev_bin);
+    dev_entry["dev"] = serde_json::Value::Bool(true);
+    let lock_all = serde_json::json!({
+        "name": "bin-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "bin-app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "vitest": "1.0.0",
+                    "paths-pkg": "1.0.0",
+                    "single-pkg": "1.0.0",
+                    "arr-pkg": "1.0.0",
+                    "dot-pkg": "1.0.0",
+                    "empty-pkg": "1.0.0",
+                    "num-pkg": "1.0.0"
+                },
+                "devDependencies": { "dev-pkg": "1.0.0" }
+            },
+            "node_modules/arr-pkg": with_bin(entry("arr-pkg", &arr_int), arr_bin.clone()),
+            "node_modules/dev-pkg": dev_entry,
+            "node_modules/dot-pkg": with_bin(entry("dot-pkg", &dot_int), dot_bin.clone()),
+            "node_modules/empty-pkg": with_bin(entry("empty-pkg", &empty_int), empty_bin),
+            "node_modules/num-pkg": with_bin(entry("num-pkg", &num_int), num_bin),
+            "node_modules/paths-pkg": with_bin(entry("paths-pkg", &paths_int), paths_bin),
+            "node_modules/single-pkg": with_bin(entry("single-pkg", &single_int), single_bin),
+            "node_modules/vitest": with_bin(entry("vitest", &vitest_int), vitest_bin.clone()),
+        }
+    });
+    let lock_all_text = npm_lockfile_text(&lock_all);
+    let hoisted_noop_expect = if common::active_npm_node_constructor_normalizes_bin()
+        || common::active_npm_bin_paths_normalizes_bin(false)
+    {
+        "noop"
+    } else {
+        "fallback"
+    };
+
+    // 1a. `npm ci` (hoisted): normalizes Hidden Lockfile, leaves `package-lock.json` untouched.
+    let (v_ci, h_ci) = run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["ci", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    assert_eq!(
+        fs::read_to_string(h_ci.path().join("package-lock.json")).unwrap(),
+        lock_all_text
+    );
+    let ci_hidden =
+        fs::read_to_string(h_ci.path().join("node_modules/.package-lock.json")).unwrap();
+    assert!(
+        ci_hidden.contains(r#""vitest": "vitest.mjs""#),
+        "{ci_hidden}"
+    );
+
+    // 1b. No-op `npm install` immediately after `npm ci`: stays `noop` on npm 10 and npm 11.21+/12
+    //     (`bin-links` >= 6.0.3), and falls back to npm's partial rebuild on npm 11.x with
+    //     `bin-links` 6.0.2 (whose raw `Object.keys` check rebuilds string/array/renamed/dropped
+    //     bins while keeping path-only entries raw).
+    run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        Some((v_ci.path(), h_ci.path())),
+        hoisted_noop_expect,
+    );
+
+    // 1b-path-only: When bin keys are already normalized and only target paths have `./`
+    // (`{"vitest": "./vitest.mjs"}`), `npm ci` -> `npm install` stays `noop` on ALL npm versions,
+    // including `bin-links` 6.0.2 (npm 11.19.1).
+    let root_path_only =
+        r#"{"name":"path-only-bin","version":"1.0.0","dependencies":{"vitest":"1.0.0"}}"#;
+    let lock_path_only = npm_lockfile_text(&serde_json::json!({
+        "name": "path-only-bin",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "path-only-bin",
+                "version": "1.0.0",
+                "dependencies": { "vitest": "1.0.0" }
+            },
+            "node_modules/vitest": with_bin(entry("vitest", &vitest_int), vitest_bin.clone()),
+        }
+    }));
+    let (v_po, h_po) = run_compare(
+        root_path_only,
+        &lock_path_only,
+        "package-lock.json",
+        &["ci", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    run_compare(
+        root_path_only,
+        &lock_path_only,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        Some((v_po.path(), h_po.path())),
+        "noop",
+    );
+
+    // 1c. Fresh `npm install` (`hoisted` and `nested`): normalizes both lockfiles byte-for-byte
+    //     (including numeric array-index bin keys `"2"`, `"10"` before `"version"`, `"01"`).
+    let (_v_inst, h_inst) = run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    let inst_lock = fs::read_to_string(h_inst.path().join("package-lock.json")).unwrap();
+    assert!(
+        inst_lock.contains(r#""vitest": "vitest.mjs""#),
+        "{inst_lock}"
+    );
+    assert!(!inst_lock.contains("./vitest.mjs"), "{inst_lock}");
+    let num_bin_snippet = "\"2\": \"two.js\",\n        \"10\": \"ten.js\",\n        \"version\": \"v.js\",\n        \"01\": \"zero-one.js\"";
+    assert!(inst_lock.contains(num_bin_snippet), "{inst_lock}");
+
+    run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--install-strategy=nested"],
+        None,
+        "fallback",
+    );
+
+    // 1d. Fresh `npm install --no-save`: normalizes Hidden Lockfile, leaves `package-lock.json`
+    //     untouched; subsequent no-op `npm install --no-save` also matches plain npm.
+    let (v_ns, h_ns) = run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--no-save", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    assert_eq!(
+        fs::read_to_string(h_ns.path().join("package-lock.json")).unwrap(),
+        lock_all_text
+    );
+    run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--no-save", "--install-strategy=hoisted"],
+        Some((v_ns.path(), h_ns.path())),
+        hoisted_noop_expect,
+    );
+
+    // 1e. Fresh `npm install --omit=dev`: normalizes installed deps; omitted `dev-pkg`'s
+    //     `"./dev.mjs"` stays untouched on npm 11+ and is normalized on load by npm 10.
+    let (_v_omit, h_omit) = run_compare(
+        root_all,
+        &lock_all_text,
+        "package-lock.json",
+        &["install", "--omit=dev", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    let omit_lock = fs::read_to_string(h_omit.path().join("package-lock.json")).unwrap();
+    if common::active_npm_node_constructor_normalizes_bin() {
+        assert!(omit_lock.contains(r#""dev-bin": "dev.mjs""#), "{omit_lock}");
+    } else {
+        assert!(
+            omit_lock.contains(r#""dev-bin": "./dev.mjs""#),
+            "{omit_lock}"
+        );
+    }
+    assert!(
+        omit_lock.contains(r#""vitest": "vitest.mjs""#),
+        "{omit_lock}"
+    );
+
+    // --- Scenario 2: `install-strategy=linked` (ci, fresh install, ci -> noop install) ---
+    if common::active_npm_supports_modern_linked_layout() {
+        let root_linked = r#"{"name":"linked-bin","version":"1.0.0","dependencies":{"vitest":"1.0.0","arr-pkg":"1.0.0","dot-pkg":"1.0.0"}}"#;
+        let lock_linked = serde_json::json!({
+            "name": "linked-bin",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "linked-bin",
+                    "version": "1.0.0",
+                    "dependencies": { "vitest": "1.0.0", "arr-pkg": "1.0.0", "dot-pkg": "1.0.0" }
+                },
+                "node_modules/arr-pkg": with_bin(entry("arr-pkg", &arr_int), serde_json::json!(["./bin/arr.js"])),
+                "node_modules/dot-pkg": with_bin(entry("dot-pkg", &dot_int), serde_json::json!({ "bad": "." })),
+                "node_modules/vitest": with_bin(entry("vitest", &vitest_int), serde_json::json!({ "vitest": "./vitest.mjs" })),
+            }
+        });
+        let lock_linked_text = npm_lockfile_text(&lock_linked);
+
+        let linked_noop_expect = if common::active_npm_node_constructor_normalizes_bin()
+            || common::active_npm_bin_paths_normalizes_bin(true)
+        {
+            "noop"
+        } else {
+            "fallback"
+        };
+        let (v_lci, h_lci) = run_compare(
+            root_linked,
+            &lock_linked_text,
+            "package-lock.json",
+            &["ci", "--install-strategy=linked"],
+            None,
+            "done",
+        );
+        run_compare(
+            root_linked,
+            &lock_linked_text,
+            "package-lock.json",
+            &["install", "--install-strategy=linked"],
+            Some((v_lci.path(), h_lci.path())),
+            linked_noop_expect,
+        );
+        let (_v_lf, h_lf) = run_compare(
+            root_linked,
+            &lock_linked_text,
+            "package-lock.json",
+            &["install", "--install-strategy=linked"],
+            None,
+            "done",
+        );
+        assert_eq!(
+            fs::read_to_string(h_lf.path().join("package-lock.json")).unwrap(),
+            lock_linked_text
+        );
+    }
+
+    // --- Scenario 3: Bundled dep under `--no-rebuild-bundle` (fresh + ci -> noop) ---
+    // Even with `--no-rebuild-bundle`, npm's `[_loadBundlesAndUpdateTrees]` reloads bundled
+    // manifests through `PackageJson.normalize`, so materialization normalizes `bin` while no-op
+    // `npm install` preserves the raw lockfile `bin`.
+    let root_bundle =
+        r#"{"name":"bundle-bin","version":"1.0.0","dependencies":{"bundler-pkg":"1.0.0"}}"#;
+    let mut bundler_entry = entry("bundler-pkg", &bundler_int);
+    bundler_entry["dependencies"] = serde_json::json!({ "inner-bin": "1.0.0" });
+    bundler_entry["bundleDependencies"] = serde_json::json!(["inner-bin"]);
+    let lock_bundle = serde_json::json!({
+        "name": "bundle-bin",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "bundle-bin", "version": "1.0.0", "dependencies": { "bundler-pkg": "1.0.0" } },
+            "node_modules/bundler-pkg": bundler_entry,
+            "node_modules/bundler-pkg/node_modules/inner-bin": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "bin": { "inner-bin": "./inner.mjs" }
+            }
+        }
+    });
+    let lock_bundle_text = npm_lockfile_text(&lock_bundle);
+    let (_v_nrb, h_nrb) = run_compare(
+        root_bundle,
+        &lock_bundle_text,
+        "package-lock.json",
+        &[
+            "install",
+            "--no-rebuild-bundle",
+            "--install-strategy=hoisted",
+        ],
+        None,
+        "done",
+    );
+    assert!(
+        fs::read_to_string(h_nrb.path().join("package-lock.json"))
+            .unwrap()
+            .contains(r#""inner-bin": "inner.mjs""#)
+    );
+    let (_v_ci_nrb, _h_ci_nrb) = run_compare(
+        root_bundle,
+        &lock_bundle_text,
+        "package-lock.json",
+        &["ci", "--no-rebuild-bundle", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    // Default `--rebuild-bundle`: `ci` normalizes Hidden Lockfile, and no-op `install` swaps the
+    // unchanged `actual` bundled child onto `ideal` (`diff.js`), keeping both lockfiles normalized.
+    let (v_ci_rb, h_ci_rb) = run_compare(
+        root_bundle,
+        &lock_bundle_text,
+        "package-lock.json",
+        &["ci", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    run_compare(
+        root_bundle,
+        &lock_bundle_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        Some((v_ci_rb.path(), h_ci_rb.path())),
+        "noop",
+    );
+    // Fresh `--rebuild-bundle` normalizes both lockfiles and links `.bin/inner-bin`.
+    let (_v_rb, h_rb) = run_compare(
+        root_bundle,
+        &lock_bundle_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    assert!(
+        fs::read_to_string(h_rb.path().join("package-lock.json"))
+            .unwrap()
+            .contains(r#""inner-bin": "inner.mjs""#)
+    );
+
+    // --- Scenario 4: Combined extraneous pruning + unnormalized `bin` (v3 and v2) ---
+    let root_combo = r#"{"name":"combo-bin","version":"1.0.0","dependencies":{"vitest":"1.0.0"}}"#;
+    let mut stray_entry = entry("stray-pkg", &stray_int);
+    stray_entry["extraneous"] = serde_json::Value::Bool(true);
+    let lock_combo = serde_json::json!({
+        "name": "combo-bin",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "combo-bin", "version": "1.0.0", "dependencies": { "vitest": "1.0.0" } },
+            "node_modules/stray-pkg": stray_entry,
+            "node_modules/vitest": with_bin(entry("vitest", &vitest_int), serde_json::json!({ "vitest": "./vitest.mjs" })),
+        }
+    });
+    let lock_combo_text = npm_lockfile_text(&lock_combo);
+    let (_v_c, h_c) = run_compare(
+        root_combo,
+        &lock_combo_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+    let combo_saved = fs::read_to_string(h_c.path().join("package-lock.json")).unwrap();
+    assert!(!combo_saved.contains("stray-pkg"), "{combo_saved}");
+    assert!(
+        combo_saved.contains(r#""vitest": "vitest.mjs""#),
+        "{combo_saved}"
+    );
+
+    // Combined extraneous + unnormalized `bin` on `ci` -> no-op `install` (on npm >= 11.11.1 where
+    // `ci` prunes extraneous): `install` prunes `stray-pkg` from `package-lock.json`, keeps
+    // `"./vitest.mjs"` unnormalized in `package-lock.json`, and reverts Hidden Lockfile to raw.
+    if common::active_npm_ci_prunes_extraneous() {
+        let (v_ci_c, h_ci_c) = run_compare(
+            root_combo,
+            &lock_combo_text,
+            "package-lock.json",
+            &["ci", "--install-strategy=hoisted"],
+            None,
+            "done",
+        );
+        run_compare(
+            root_combo,
+            &lock_combo_text,
+            "package-lock.json",
+            &["install", "--install-strategy=hoisted"],
+            Some((v_ci_c.path(), h_ci_c.path())),
+            "noop",
+        );
+        let noop_saved = fs::read_to_string(h_ci_c.path().join("package-lock.json")).unwrap();
+        assert!(!noop_saved.contains("stray-pkg"), "{noop_saved}");
+        assert!(
+            noop_saved.contains(r#""vitest": "./vitest.mjs""#),
+            "{noop_saved}"
+        );
+    }
+
+    // v2 lockfile combined with extraneous pruning + unnormalized `bin`.
+    let mut lock_combo_v2 = lock_combo.clone();
+    lock_combo_v2["lockfileVersion"] = serde_json::json!(2);
+    lock_combo_v2["dependencies"] = serde_json::json!({
+        "stray-pkg": stray_entry,
+        "vitest": entry("vitest", &vitest_int),
+    });
+    let lock_combo_v2_text = npm_lockfile_text(&lock_combo_v2);
+    run_compare(
+        root_combo,
+        &lock_combo_v2_text,
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        None,
+        "done",
+    );
+
+    // --- Scenario 5: `npm-shrinkwrap.json` on npm 10 and 11 ---
+    if npm_major < 12 {
+        let root_sw = r#"{"name":"sw-bin","version":"1.0.0","dependencies":{"vitest":"1.0.0"}}"#;
+        let lock_sw = serde_json::json!({
+            "name": "sw-bin",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "sw-bin", "version": "1.0.0", "dependencies": { "vitest": "1.0.0" } },
+                "node_modules/vitest": with_bin(entry("vitest", &vitest_int), serde_json::json!({ "vitest": "./vitest.mjs" })),
+            }
+        });
+        let lock_sw_text = npm_lockfile_text(&lock_sw);
+        run_compare(
+            root_sw,
+            &lock_sw_text,
+            "npm-shrinkwrap.json",
+            &["install", "--install-strategy=hoisted"],
+            None,
+            "done",
+        );
+    }
+
+    // --- Scenario 6: Unmodeled `bin` falls back cleanly and matches plain npm ---
+    let root_fb = r#"{"name":"fb-bin","version":"1.0.0","dependencies":{"vitest":"1.0.0"}}"#;
+    let lock_dup = serde_json::json!({
+        "name": "fb-bin",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "fb-bin", "version": "1.0.0", "dependencies": { "vitest": "1.0.0" } },
+            "node_modules/vitest": with_bin(
+                entry("vitest", &vitest_int),
+                serde_json::json!({ "a/vitest": "./vitest.mjs", "b/vitest": "./vitest.mjs" }),
+            ),
+        }
+    });
+    run_compare(
+        root_fb,
+        &npm_lockfile_text(&lock_dup),
+        "package-lock.json",
+        &["install", "--install-strategy=hoisted"],
+        None,
+        "fallback",
+    );
+}

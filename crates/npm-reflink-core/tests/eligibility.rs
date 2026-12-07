@@ -6110,3 +6110,173 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
         }
     }
 }
+
+#[test]
+fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes() {
+    let (_install, runtime) = npm_runtime_with_version("11.21.3");
+    let arborist_dir = runtime
+        .npm_dir
+        .join("node_modules/@npmcli/arborist/lib/arborist");
+    fs::create_dir_all(&arborist_dir).unwrap();
+    fs::write(arborist_dir.join("reify.js"), "#saveLinkedHiddenLockfile").unwrap();
+    fs::write(
+        arborist_dir.join("isolated-reifier.js"),
+        "isUndeclaredWorkspaceLink peerDependenciesMeta",
+    )
+    .unwrap();
+    fs::write(arborist_dir.join("rebuild.js"), "NODE_PATH").unwrap();
+    let make_dir = |bin_json: &str, extra_pkg_json: &str, root_extra: &str| {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            format!(
+                r#"{{"name":"bin-app","version":"1.0.0"{root_extra},"dependencies":{{"vitest":"1.0.0"}}}}"#
+            ),
+        )
+        .unwrap();
+        let lock = format!(
+            r#"{{
+  "name": "bin-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "bin-app",
+      "version": "1.0.0",
+      "dependencies": {{
+        "vitest": "1.0.0"
+      }}
+    }},
+    "node_modules/vitest": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/vitest/-/vitest-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "bin": {bin_json}{extra_pkg_json}
+    }}
+  }}
+}}
+"#
+        );
+        fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+        dir
+    };
+    let eval = |dir: &std::path::Path, args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        evaluate_dir(
+            dir,
+            &owned,
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(&runtime),
+        )
+    };
+
+    // 1. `./vitest.mjs` on fresh `npm install` saves normalized `package-lock.json`, leaves
+    //    `noop_lockfile_save` as `None`, and flags `has_unnormalized_bins`.
+    let d1 = make_dir(r#"{"vitest": "./vitest.mjs"}"#, "", "");
+    let Eligibility::Eligible(plan) = eval(d1.path(), &["install"]) else {
+        panic!("expected eligible for `./vitest.mjs`");
+    };
+    assert!(plan.has_unnormalized_bins);
+    assert!(plan.noop_lockfile_save.is_none());
+    let save = plan
+        .lockfile_save
+        .expect("fresh install saves normalized bin");
+    assert_eq!(save.file, "package-lock.json");
+    assert!(
+        save.contents.contains(r#""vitest": "vitest.mjs""#),
+        "{}",
+        save.contents
+    );
+    assert!(!save.contents.contains("./vitest.mjs"), "{}", save.contents);
+
+    // 2. `--no-save` and `npm ci` produce no lockfile save.
+    let Eligibility::Eligible(plan_ns) = eval(d1.path(), &["install", "--no-save"]) else {
+        panic!("expected eligible for --no-save");
+    };
+    assert!(plan_ns.lockfile_save.is_none());
+    assert!(plan_ns.noop_lockfile_save.is_none());
+    assert!(plan_ns.has_unnormalized_bins);
+
+    let Eligibility::Eligible(plan_ci) = eval(d1.path(), &["ci"]) else {
+        panic!("expected eligible for ci");
+    };
+    assert!(plan_ci.lockfile_save.is_none());
+    assert!(plan_ci.noop_lockfile_save.is_none());
+
+    // 3. `install-strategy=linked` leaves `package-lock.json` untouched for `./vitest.mjs`, but
+    //    falls back for string `bin` (npm's isolated-reifier omits `name` on IsolatedLink).
+    let Eligibility::Eligible(plan_linked) =
+        eval(d1.path(), &["install", "--install-strategy=linked"])
+    else {
+        panic!("expected eligible for linked map bin");
+    };
+    assert!(plan_linked.lockfile_save.is_none());
+    assert!(plan_linked.noop_lockfile_save.is_none());
+    assert!(plan_linked.has_unnormalized_bins);
+
+    let d_str = make_dir(r#""./vitest.mjs""#, "", "");
+    let Eligibility::Eligible(plan_str_hoisted) = eval(d_str.path(), &["install"]) else {
+        panic!("expected eligible for hoisted string bin");
+    };
+    let saved_str = plan_str_hoisted.lockfile_save.unwrap();
+    assert!(
+        saved_str.contents.contains(r#""vitest": "vitest.mjs""#),
+        "{}",
+        saved_str.contents
+    );
+    assert!(matches!(
+        eval(d_str.path(), &["install", "--install-strategy=linked"]),
+        Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
+    ));
+
+    // 4. Empty `{}` is stripped on BOTH fresh and no-op `npm install` (even under `linked`).
+    let d_empty = make_dir(r#"{}"#, "", "");
+    let Eligibility::Eligible(plan_empty) =
+        eval(d_empty.path(), &["install", "--install-strategy=linked"])
+    else {
+        panic!("expected eligible for empty bin");
+    };
+    assert!(!plan_empty.has_unnormalized_bins);
+    assert!(plan_empty.lockfile_save.is_some());
+    assert!(plan_empty.noop_lockfile_save.is_some());
+    assert!(
+        !plan_empty
+            .lockfile_save
+            .unwrap()
+            .contents
+            .contains(r#""bin""#)
+    );
+
+    // 5. Unmodeled shapes (duplicate normalized key, non-string value, null, bool) fall back.
+    for bad in [
+        r#"{"a/x": "./1.js", "b/x": "./2.js"}"#,
+        r#"{"vitest": null}"#,
+        r#"{"vitest": 123}"#,
+        r#"null"#,
+        r#"false"#,
+    ] {
+        let d_bad = make_dir(bad, "", "");
+        assert!(
+            matches!(
+                eval(d_bad.path(), &["ci"]),
+                Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
+            ),
+            "expected UnnormalizedBin fallback for {bad}"
+        );
+    }
+
+    // 6. Lockfile-save guards (`top_entry_rewrite`, `lockfile-version` conversion) fall back.
+    let d_drift = make_dir(r#"{"vitest": "./vitest.mjs"}"#, "", r#","license":"MIT""#);
+    assert!(matches!(
+        eval(d_drift.path(), &["install"]),
+        Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
+    ));
+    fs::write(d1.path().join(".npmrc"), "lockfile-version=2\n").unwrap();
+    assert!(matches!(
+        eval(d1.path(), &["install"]),
+        Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
+    ));
+}
