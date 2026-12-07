@@ -1681,10 +1681,6 @@ pub struct Plan {
     /// rewrite the Hidden Lockfile back to the raw lockfile `bin`. Never serialized.
     #[serde(skip)]
     pub has_unnormalized_bins: bool,
-    /// `true` when extraneous entries were pruned from the lockfile (used to choose the right
-    /// reason variant if the lockfile cannot be written). Never serialized.
-    #[serde(skip)]
-    pub(crate) has_extraneous_prune: bool,
     /// `true` when the active npm's `Node` constructor normalizes `bin` on load (npm 10), so even
     /// `orphaned_extraneous` entries get normalized `bin` in the Hidden Lockfile. Never serialized.
     #[serde(skip)]
@@ -1715,6 +1711,18 @@ pub(crate) fn normalizes_bin_on_materialize(node: &PlannedNode) -> bool {
     )
 }
 
+/// Why `npm install` saves `package-lock.json` (or `npm-shrinkwrap.json`) on the Fast-Path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LockfileSaveReason {
+    /// Extraneous entries were pruned from the lockfile.
+    ExtraneousPrune,
+    /// One or more `bin` entries were normalized or reordered.
+    NormalizedBin,
+    /// Only the lockfile's indent/newline format differed from `package.json`.
+    #[default]
+    FormatMismatch,
+}
+
 /// The lockfile `npm install` saves, relative to the project root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1723,6 +1731,9 @@ pub struct LockfileSave {
     pub file: String,
     /// The whole file.
     pub contents: String,
+    /// Primary reason this save is needed (used for read-only fallback reporting).
+    #[serde(skip)]
+    pub(crate) reason: LockfileSaveReason,
 }
 
 impl Plan {
@@ -1996,6 +2007,11 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    /// `npm install` would re-save `package-lock.json` in `package.json`'s format, and the
+    /// Fast-Path Install can't reproduce that save safely.
+    LockfileFormatMismatch {
+        detail: String,
+    },
     NonWorkspaceLink {
         path: String,
         target: String,
@@ -2158,6 +2174,9 @@ impl fmt::Display for IneligibleReason {
             }
             Self::UnnormalizedBin { path, detail } => {
                 write!(f, "unnormalized `bin` in lockfile entry `{path}`: {detail}")
+            }
+            Self::LockfileFormatMismatch { detail } => {
+                write!(f, "lockfile format differs from `package.json`: {detail}")
             }
             Self::NonWorkspaceLink { path, target } => {
                 write!(
@@ -2799,21 +2818,39 @@ fn evaluate_dir_in<S: ReasonSink>(
                 match fs::OpenOptions::new().write(true).open(&lock_path) {
                     Ok(_) => Eligibility::Eligible(Box::new(plan)),
                     Err(err) => {
-                        let reason = if plan.has_extraneous_prune {
-                            IneligibleReason::ExtraneousPackage {
-                                path: lock_path.display().to_string(),
-                                detail: format!(
-                                    "`npm install` saves this lockfile without the extraneous \
-                                     entries, and it can't be written: {err}"
-                                ),
+                        let save_reason = plan
+                            .lockfile_save
+                            .as_deref()
+                            .or(plan.noop_lockfile_save.as_deref())
+                            .map(|save| save.reason)
+                            .unwrap_or_default();
+                        let reason = match save_reason {
+                            LockfileSaveReason::ExtraneousPrune => {
+                                IneligibleReason::ExtraneousPackage {
+                                    path: lock_path.display().to_string(),
+                                    detail: format!(
+                                        "`npm install` saves this lockfile without the extraneous \
+                                         entries, and it can't be written: {err}"
+                                    ),
+                                }
                             }
-                        } else {
-                            IneligibleReason::UnnormalizedBin {
-                                path: lock_path.display().to_string(),
-                                detail: format!(
-                                    "`npm install` saves this lockfile with normalized `bin` \
-                                     entries, and it can't be written: {err}"
-                                ),
+                            LockfileSaveReason::NormalizedBin => {
+                                IneligibleReason::UnnormalizedBin {
+                                    path: lock_path.display().to_string(),
+                                    detail: format!(
+                                        "`npm install` saves this lockfile with normalized `bin` \
+                                         entries, and it can't be written: {err}"
+                                    ),
+                                }
+                            }
+                            LockfileSaveReason::FormatMismatch => {
+                                IneligibleReason::LockfileFormatMismatch {
+                                    detail: format!(
+                                        "`npm install` re-saves `{}` in `package.json`'s format, \
+                                         and it can't be written: {err}",
+                                        lock_path.display()
+                                    ),
+                                }
                             }
                         };
                         Eligibility::Ineligible(reason)
@@ -4244,8 +4281,13 @@ fn evaluate_inner<S: ReasonSink>(
     }
 
     let has_extraneous_prune = !pruned_set.is_empty();
+    let needs_format = cmd == InstallCommand::Install
+        && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
     let saves = if cmd == InstallCommand::Install
-        && (has_extraneous_prune || !fresh_bin_edits.is_empty() || !always_bin_edits.is_empty())
+        && (has_extraneous_prune
+            || !fresh_bin_edits.is_empty()
+            || !always_bin_edits.is_empty()
+            || needs_format)
     {
         saved_lockfile_pair(
             sink,
@@ -4255,6 +4297,7 @@ fn evaluate_inner<S: ReasonSink>(
                 cwd,
                 workspace_paths: &workspace_paths,
                 manifests,
+                needs_format,
             },
             &pruned_set,
             &fresh_bin_edits,
@@ -4291,7 +4334,6 @@ fn evaluate_inner<S: ReasonSink>(
         lockfile_save: saves.fresh,
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
-        has_extraneous_prune,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
@@ -7323,6 +7365,7 @@ struct SaveInputs<'s> {
     cwd: Option<&'s Path>,
     workspace_paths: &'s BTreeSet<String>,
     manifests: &'s ProjectManifests<'s>,
+    needs_format: bool,
 }
 
 /// The `package-lock.json` contents `npm install` saves for fresh materialization vs. no-op.
@@ -7345,7 +7388,16 @@ fn saved_lockfile_pair<S: ReasonSink>(
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     effective: &EffectiveConfig,
 ) -> Result<LockfileSaves, IneligibleReason> {
+    let needs_format = inputs.needs_format;
     let has_pruned = !pruned.is_empty();
+    let has_bin_edits = !fresh_bin_edits.is_empty() || !always_bin_edits.is_empty();
+    let save_reason = if has_pruned {
+        LockfileSaveReason::ExtraneousPrune
+    } else if has_bin_edits {
+        LockfileSaveReason::NormalizedBin
+    } else {
+        LockfileSaveReason::FormatMismatch
+    };
     let first = if has_pruned {
         pruned.first().copied().unwrap_or_default().to_owned()
     } else {
@@ -7356,36 +7408,63 @@ fn saved_lockfile_pair<S: ReasonSink>(
             .cloned()
             .unwrap_or_default()
     };
-    let make_reason = |detail: String| {
-        if has_pruned {
-            IneligibleReason::ExtraneousPackage {
-                path: first.clone(),
-                detail,
-            }
-        } else {
-            IneligibleReason::UnnormalizedBin {
-                path: first.clone(),
-                detail,
-            }
-        }
+    let make_reason = |detail: String| match save_reason {
+        LockfileSaveReason::ExtraneousPrune => IneligibleReason::ExtraneousPackage {
+            path: first.clone(),
+            detail,
+        },
+        LockfileSaveReason::NormalizedBin => IneligibleReason::UnnormalizedBin {
+            path: first.clone(),
+            detail,
+        },
+        LockfileSaveReason::FormatMismatch => IneligibleReason::LockfileFormatMismatch { detail },
     };
-    let action_desc = if has_pruned {
-        "saves `package-lock.json` without it"
-    } else {
-        "saves `package-lock.json` with normalized `bin`"
+    let action_desc = match save_reason {
+        LockfileSaveReason::ExtraneousPrune => "saves `package-lock.json` without it",
+        LockfileSaveReason::NormalizedBin => "saves `package-lock.json` with normalized `bin`",
+        LockfileSaveReason::FormatMismatch => {
+            "re-saves `package-lock.json` in `package.json`'s format"
+        }
     };
     let converts = effective
         .lockfile_version
         .as_deref()
         .is_some_and(|v| v != inputs.lockfile_version.to_string());
     let rewrite = || -> Option<(String, String)> {
-        let lock: serde_json::Value = serde_json::from_str(inputs.raw?).ok()?;
-        crate::extraneous::top_entry_rewrite(
+        let raw = inputs.raw?;
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let lock: serde_json::Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some((
+                    String::new(),
+                    format!("the lockfile could not be parsed: {err}"),
+                ));
+            }
+        };
+        if let Some(found) = crate::extraneous::top_entry_rewrite(
             &lock,
             inputs.cwd?,
             inputs.workspace_paths,
             inputs.manifests,
-        )
+        ) {
+            return Some(found);
+        }
+        if needs_format {
+            if lock.get("requires") != Some(&serde_json::Value::Bool(true)) {
+                return Some((
+                    String::new(),
+                    "npm adds `\"requires\": true` when re-saving the lockfile".to_owned(),
+                ));
+            }
+            if inputs.lockfile_version >= 3 && lock.get("dependencies").is_some() {
+                return Some((
+                    String::new(),
+                    "npm removes legacy `dependencies` from a v3 lockfile on save".to_owned(),
+                ));
+            }
+        }
+        None
     };
     if effective.save != Some(false) {
         if converts {
@@ -7426,14 +7505,17 @@ fn saved_lockfile_pair<S: ReasonSink>(
         (Some(true), Some(raw)) => raw,
     };
 
-    let need_noop = has_pruned || !always_bin_edits.is_empty();
-    let need_fresh = has_pruned || !fresh_bin_edits.is_empty();
+    let need_noop = has_pruned || !always_bin_edits.is_empty() || needs_format;
+    let need_fresh = has_pruned || !fresh_bin_edits.is_empty() || needs_format;
+    let root_format = &inputs.manifests.root_format;
 
     let noop = if need_noop {
-        match crate::extraneous::edit_lockfile(raw, pruned, always_bin_edits, packages) {
+        match crate::extraneous::edit_lockfile(raw, pruned, always_bin_edits, packages, root_format)
+        {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
+                reason: save_reason,
             })),
             Err(why) => {
                 sink.report(make_reason(format!(
@@ -7451,10 +7533,12 @@ fn saved_lockfile_pair<S: ReasonSink>(
     } else if fresh_bin_edits == always_bin_edits {
         noop.clone()
     } else {
-        match crate::extraneous::edit_lockfile(raw, pruned, fresh_bin_edits, packages) {
+        match crate::extraneous::edit_lockfile(raw, pruned, fresh_bin_edits, packages, root_format)
+        {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
+                reason: save_reason,
             })),
             Err(why) => {
                 sink.report(make_reason(format!(

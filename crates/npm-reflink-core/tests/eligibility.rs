@@ -6865,3 +6865,124 @@ fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
         "no linked plan with store nodes was checked"
     );
 }
+
+#[test]
+fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_unsafe() {
+    let dir = TempDir::new().unwrap();
+    let pkg_2sp = "{\n  \"name\": \"fmt-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"is-number\": \"7.0.0\"\n  }\n}\n";
+    let pkg_tab = pkg_2sp.replace("  ", "\t");
+    let pkg_crlf = pkg_2sp.replace('\n', "\r\n");
+    let lock_2sp = "{\n  \"name\": \"fmt-app\",\n  \"version\": \"1.0.0\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"fmt-app\",\n      \"version\": \"1.0.0\",\n      \"dependencies\": {\n        \"is-number\": \"7.0.0\"\n      }\n    },\n    \"node_modules/is-number\": {\n      \"version\": \"7.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz\",\n      \"integrity\": \"sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==\"\n    }\n  }\n}\n";
+    let lock_tab = lock_2sp.replace("  ", "\t");
+    let lock_crlf = lock_2sp.replace('\n', "\r\n");
+
+    // Matching format: no lockfile save planned on `npm install`.
+    fs::write(dir.path().join("package.json"), pkg_2sp).unwrap();
+    fs::write(dir.path().join("package-lock.json"), lock_2sp).unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible when formats match");
+    };
+    assert!(plan.lockfile_save.is_none());
+    assert!(plan.noop_lockfile_save.is_none());
+
+    // Mismatched indent (`package.json` 2sp, `package-lock.json` tab): both fresh & noop save 2sp.
+    fs::write(dir.path().join("package-lock.json"), &lock_tab).unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible when reformatting tab -> 2sp");
+    };
+    assert_eq!(
+        plan.lockfile_save.as_deref().map(|s| s.contents.as_str()),
+        Some(lock_2sp)
+    );
+    assert_eq!(plan.noop_lockfile_save, plan.lockfile_save);
+
+    // `npm ci` and `npm install --no-save` leave `package-lock.json` alone.
+    for argv in [&["ci"][..], &["install", "--no-save"][..]] {
+        let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), "11.21.3", argv)
+        else {
+            panic!("expected eligible for {argv:?}");
+        };
+        assert!(plan.lockfile_save.is_none(), "{argv:?}");
+        assert!(plan.noop_lockfile_save.is_none(), "{argv:?}");
+    }
+
+    // Mismatched indent (`package.json` tab, `package-lock.json` 2sp) and CRLF vs LF.
+    fs::write(dir.path().join("package.json"), &pkg_tab).unwrap();
+    fs::write(dir.path().join("package-lock.json"), lock_2sp).unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible when reformatting 2sp -> tab");
+    };
+    assert_eq!(
+        plan.lockfile_save.as_deref().map(|s| s.contents.as_str()),
+        Some(lock_tab.as_str())
+    );
+
+    fs::write(dir.path().join("package.json"), &pkg_crlf).unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(dir.path(), "11.21.3", &["install"])
+    else {
+        panic!("expected eligible when reformatting LF -> CRLF");
+    };
+    assert_eq!(
+        plan.lockfile_save.as_deref().map(|s| s.contents.as_str()),
+        Some(lock_crlf.as_str())
+    );
+
+    // Unsafe re-save cases fall back with `LockfileFormatMismatch`.
+    // 1. `lockfile-version=2` conversion.
+    fs::write(dir.path().join(".npmrc"), "lockfile-version=2\n").unwrap();
+    let decision = evaluate_extraneous_project(dir.path(), "11.21.3", &["install"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
+                if detail.contains("lockfile-version=2")
+        ),
+        "{decision:?}"
+    );
+    fs::remove_file(dir.path().join(".npmrc")).unwrap();
+
+    // 2. Root `package.json` metadata drift that npm would also write on save.
+    fs::write(
+        dir.path().join("package.json"),
+        "{\r\n  \"name\": \"fmt-app\",\r\n  \"version\": \"1.0.0\",\r\n  \"license\": \"MIT\",\r\n  \"dependencies\": {\r\n    \"is-number\": \"7.0.0\"\r\n  }\r\n}\r\n",
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(dir.path(), "11.21.3", &["install"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
+                if detail.contains("at the root")
+        ),
+        "{decision:?}"
+    );
+    fs::write(dir.path().join("package.json"), &pkg_crlf).unwrap();
+
+    // 3. Read-only `package-lock.json` falls back so npm reports the write error.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let lock_path = dir.path().join("package-lock.json");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let decision = evaluate_extraneous_project(dir.path(), "11.21.3", &["install"]);
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        // When running as root, chmod 0o444 is still writable.
+        if !matches!(decision, Eligibility::Eligible(_)) {
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
+                        if detail.contains("can't be written")
+                ),
+                "{decision:?}"
+            );
+        }
+    }
+}

@@ -749,7 +749,6 @@ mod tests {
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
-            has_extraneous_prune: false,
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),

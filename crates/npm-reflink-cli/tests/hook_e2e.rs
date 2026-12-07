@@ -124,7 +124,7 @@ fn create_warm_fixtures_shared_registry(
         });
         fs::write(
             project_dir.join("package-lock.json"),
-            serde_json::to_string_pretty(&lock).unwrap(),
+            format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()),
         )
         .unwrap();
     }
@@ -5441,7 +5441,7 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
         "dependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" }
     })
     .to_string();
-    let conflict_lock = serde_json::json!({
+    let conflict_lock = npm_lockfile_text(&serde_json::json!({
         "name": "legacy-conflict",
         "version": "1.0.0",
         "lockfileVersion": 3,
@@ -5464,8 +5464,7 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
                 "integrity": lib_int.to_sri()
             }
         }
-    })
-    .to_string();
+    }));
 
     let vanilla_a = TempDir::new().unwrap();
     let hooked_a = TempDir::new().unwrap();
@@ -5939,7 +5938,7 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
         fs::write(dir.path().join("package.json"), pkg.to_string()).unwrap();
         fs::write(
             dir.path().join("package-lock.json"),
-            serde_json::json!({
+            npm_lockfile_text(&serde_json::json!({
                 "name": "patch-consumer",
                 "version": "1.0.0",
                 "lockfileVersion": 3,
@@ -5956,8 +5955,7 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
                         "integrity": integrity
                     }
                 }
-            })
-            .to_string(),
+            })),
         )
         .unwrap();
         fs::write(
@@ -9601,10 +9599,9 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
     };
 
     // Runs `args` with plain npm in `v_dir` and with the hook in `h_dir`, checks both end the same
-    // way, and returns the Hidden Lockfile the hook wrote. `npm install` saves
-    // `package-lock.json` in the format of `package.json`, which the Fast-Path Install doesn't do
-    // yet, so `same_lock` says whether to compare it.
-    let run = |v_dir: &Path, h_dir: &Path, args: &[&str], label: &str, expect: &str, same_lock| {
+    // way (including `package-lock.json` and Hidden Lockfile byte-for-byte), and returns the
+    // Hidden Lockfile the hook wrote.
+    let run = |v_dir: &Path, h_dir: &Path, args: &[&str], label: &str, expect: &str| {
         let mut full: Vec<&str> = args.to_vec();
         full.extend(["--no-audit", "--no-fund"]);
         let v_out = isolated_npm_cmd(v_dir, scratch.path(), cache.path())
@@ -9642,13 +9639,11 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             h_hidden, v_hidden,
             "Hidden Lockfile bytes differ for {label}"
         );
-        if same_lock {
-            assert_eq!(
-                fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
-                fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
-                "package-lock.json differs for {label}"
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
+            fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
+            "package-lock.json differs for {label}"
+        );
         h_hidden
     };
 
@@ -9663,8 +9658,7 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             fs::write(dir.join("package-lock.json"), &lock_text).unwrap();
             fs::write(dir.join(".npmrc"), &npmrc).unwrap();
         }
-        let same_lock = args[0] == "ci" || pkg_fmt == lock_fmt;
-        let hidden = run(v_dir.path(), h_dir.path(), args, &label, expect, same_lock);
+        let hidden = run(v_dir.path(), h_dir.path(), args, &label, expect);
         (v_dir, h_dir, hidden)
     };
 
@@ -9679,19 +9673,47 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             (TAB, SP2),
             (CRLF, SP2),
         ] {
-            let (_v, _h, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
+            let (_v, h_dir, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
             let (indent, newline) = pkg_fmt;
             assert!(
                 hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
                 "the Hidden Lockfile follows package.json {pkg_fmt:?}: {hidden:?}"
             );
             assert!(hidden.ends_with(&format!("}}{newline}")), "{hidden:?}");
+            let saved_lock = fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap();
+            let (lock_indent, lock_newline) = if command == "install" {
+                pkg_fmt
+            } else {
+                lock_fmt
+            };
+            assert!(
+                saved_lock.starts_with(&format!(
+                    "{{{lock_newline}{lock_indent}\"name\": \"format-app\","
+                )),
+                "package-lock.json for {command} {pkg_fmt:?}/{lock_fmt:?}: {saved_lock:?}"
+            );
+            assert!(
+                saved_lock.ends_with(&format!("}}{lock_newline}")),
+                "{saved_lock:?}"
+            );
         }
     }
 
-    // npm saves the Hidden Lockfile on every install, so a warm `npm install` after only
-    // `package.json` was reformatted (or after an upgrade from a release that always wrote 2
-    // spaces) rewrites it in the new format. The no-op Fast-Path does the same.
+    // `npm install --no-save` leaves `package-lock.json` untouched even when formats differ.
+    let (_v_ns, h_ns, _hidden_ns) = compare(
+        &["install", "--install-strategy=hoisted", "--no-save"],
+        SP2,
+        TAB,
+        "done",
+    );
+    let ns_lock = fs::read_to_string(h_ns.path().join("package-lock.json")).unwrap();
+    assert!(
+        ns_lock.starts_with("{\n\t\"name\": \"format-app\","),
+        "{ns_lock:?}"
+    );
+
+    // npm saves both `package-lock.json` and the Hidden Lockfile on every install, so a warm
+    // `npm install` after only `package.json` was reformatted rewrites both in the new format.
     let install = ["install", "--install-strategy=hoisted"];
     for (from, to) in [(SP2, TAB), (TAB, CRLF), (SP4, SP2)] {
         let (v_dir, h_dir, _) = compare(&install, from, from, "done");
@@ -9699,30 +9721,73 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             write_package_json(dir, to);
         }
         let label = format!("warm npm install, package.json {from:?} -> {to:?}");
-        let hidden = run(v_dir.path(), h_dir.path(), &install, &label, "noop", false);
+        let hidden = run(v_dir.path(), h_dir.path(), &install, &label, "noop");
         let (indent, newline) = to;
         assert!(
             hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
             "{label}: {hidden:?}"
         );
+        let saved_lock = fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap();
+        assert!(
+            saved_lock.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
+            "{label} package-lock.json: {saved_lock:?}"
+        );
         // Nothing changed this time: still a no-op, and still npm's bytes.
         let label = format!("warm npm install again, package.json {to:?}");
-        run(v_dir.path(), h_dir.path(), &install, &label, "noop", false);
+        run(v_dir.path(), h_dir.path(), &install, &label, "noop");
     }
 
-    // `install-strategy=linked` writes a fresh `Shrinkwrap` that never infers a format. npm
-    // supports the modern layout after npm 11.11.1; elsewhere the hook falls back.
-    let linked = ["ci", "--install-strategy=linked"];
+    // `install-strategy=linked` writes a fresh Hidden Lockfile that always uses 2-space LF, while
+    // `npm install` still saves `package-lock.json` in `package.json`'s format.
+    let linked_ci = ["ci", "--install-strategy=linked"];
+    let linked_install = ["install", "--install-strategy=linked"];
     if common::active_npm_supports_modern_linked_layout() {
-        let (_v, _h, hidden) = compare(&linked, TAB_CRLF, TAB_CRLF, "done");
+        let (_v, _h, hidden) = compare(&linked_ci, TAB_CRLF, TAB_CRLF, "done");
         assert!(hidden.starts_with("{\n  \""), "{hidden:?}");
         assert!(
             !hidden.contains('\r') && !hidden.contains('\t'),
             "{hidden:?}"
         );
+        let (_v, h_dir, hidden) = compare(&linked_install, TAB_CRLF, SP2, "done");
+        assert!(hidden.starts_with("{\n  \""), "{hidden:?}");
+        let saved_lock = fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap();
+        assert!(
+            saved_lock.starts_with("{\r\n\t\"name\": \"format-app\","),
+            "{saved_lock:?}"
+        );
     } else {
-        compare(&linked, TAB_CRLF, TAB_CRLF, "fallback");
+        compare(&linked_ci, TAB_CRLF, TAB_CRLF, "fallback");
     }
+
+    // Extraneous lockfile pruning with a mismatched `package.json` format re-saves in
+    // `package.json`'s format (matching plain npm byte-for-byte).
+    let mut lock_with_extraneous = lock.clone();
+    lock_with_extraneous["packages"]["node_modules/stray"] = serde_json::json!({
+        "version": "1.0.0",
+        "resolved": reg.url("/sub/-/sub-1.0.0.tgz"),
+        "integrity": sub_int.to_sri(),
+        "extraneous": true
+    });
+    let (v_ext, h_ext) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let ext_lock_text = npm_json_text(&lock_with_extraneous, TAB.0, TAB.1);
+    for dir in [v_ext.path(), h_ext.path()] {
+        write_package_json(dir, SP2);
+        fs::write(dir.join("package-lock.json"), &ext_lock_text).unwrap();
+        fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    }
+    run(
+        v_ext.path(),
+        h_ext.path(),
+        &install,
+        "extraneous prune with tab lockfile and 2sp package.json",
+        "done",
+    );
+    let pruned_lock = fs::read_to_string(h_ext.path().join("package-lock.json")).unwrap();
+    assert!(
+        pruned_lock.starts_with("{\n  \"name\": \"format-app\","),
+        "{pruned_lock:?}"
+    );
+    assert!(!pruned_lock.contains("stray"), "{pruned_lock:?}");
 }
 
 /// The hook loads npm's redactor to clean deprecation messages only when a Fast-Path result lists

@@ -62,6 +62,32 @@ impl JsonFormat {
     pub fn newline(&self) -> &str {
         &self.newline
     }
+
+    /// Whether a non-empty JSON object file's opening line and trailing newline match this format
+    /// (`{<newline><indent>"...}<newline>`), in O(1) without scanning or allocating in the common
+    /// case.
+    pub(crate) fn matches_text(&self, text: &str) -> bool {
+        let newline = self.newline();
+        let Some(rest) = text.strip_prefix('{') else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(newline) else {
+            return false;
+        };
+        let indent = if self.indent.contains('\n') {
+            std::borrow::Cow::Owned(self.indent.replace('\n', newline))
+        } else {
+            std::borrow::Cow::Borrowed(self.indent.as_str())
+        };
+        let Some(rest) = rest.strip_prefix(indent.as_ref()) else {
+            return false;
+        };
+        if !rest.starts_with('"') {
+            return false;
+        }
+        text.strip_suffix(newline)
+            .is_some_and(|before_nl| before_nl.ends_with('}'))
+    }
 }
 
 /// `EMPTY`: returns `Some(capture 1)` when `text` is `{}` or `[]` followed only by line breaks.
@@ -185,5 +211,32 @@ mod tests {
             detect(&format!("{{\n{}\"a\": 1\n}}", " ".repeat(12))),
             expect(&" ".repeat(10), "\n")
         );
+    }
+
+    #[test]
+    fn matches_text_checks_opening_indent_and_trailing_newline() {
+        let sp2 = JsonFormat::default();
+        let tab = JsonFormat::detect("{\n\t\"a\": 1\n}\n");
+        let crlf = JsonFormat::detect("{\r\n  \"a\": 1\r\n}\r\n");
+        let double_nl = JsonFormat::detect("{\n\n  \"a\": 1\n\n}\n\n");
+
+        assert!(sp2.matches_text("{\n  \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n    \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n\t\"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
+        assert!(!sp2.matches_text("{\"name\":\"a\"}"));
+        assert!(!sp2.matches_text("\u{feff}{\n  \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\r\n"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\n\n"));
+
+        assert!(tab.matches_text("{\n\t\"name\": \"a\"\n}\n"));
+        assert!(!tab.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        assert!(crlf.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
+        assert!(!crlf.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        assert!(double_nl.matches_text("{\n\n  \"name\": \"a\"\n\n}\n\n"));
+        assert!(!double_nl.matches_text("{\n  \"name\": \"a\"\n}\n"));
     }
 }
