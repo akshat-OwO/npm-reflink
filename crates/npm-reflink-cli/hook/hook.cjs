@@ -6314,7 +6314,7 @@ function installExtractHook(
             if (st && st.isFile() && st.nlink > 1) {
               const tmp = path.join(
                 path.dirname(resolved),
-                `.npm-reflink-bin-${process.pid}-${++detachSeq}-${path.basename(resolved)}`,
+                `.npm-reflink-bin-${process.pid}-${++detachSeq}.tmp`,
               );
               try {
                 fs.copyFileSync(resolved, tmp);

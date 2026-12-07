@@ -39,7 +39,7 @@ use crate::{
         format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
         is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
     },
-    integrity_lookup::{ManifestBinsMemo, Sha1Digest, read_packument_bin_targets},
+    integrity_lookup::{ManifestBinsMemo, PackumentMiss, Sha1Digest, read_packument_bin_targets},
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
@@ -4456,9 +4456,10 @@ const MANIFEST_BINS_REASON: &str = "unknown registry manifest bins";
 /// npm extracts such a package by manifest, and pacote marks the files that manifest's bins name
 /// executable (`fetcher.js` `#entryMode`). Neither the lockfile nor the tarball shows which those
 /// are (a registry manifest can declare a bin that both omit, or omit one they declare), so this
-/// checks `<store>/v2/manifest-bins` first (keeping warm-Store installs on the Fast-Path even when
-/// npm's `_cacache` is empty) and falls back to npm's cached packument
-/// ([`read_packument_bin_targets`]), recording any packument hit into the memo.
+/// reads npm's current cached packument ([`read_packument_bin_targets`]) when available (refreshing
+/// `<store>/v2/manifest-bins` if needed), and falls back to `<store>/v2/manifest-bins` when npm's
+/// cache has no packument for that URL (keeping warm-Store installs on the Fast-Path even when
+/// npm's `_cacache` is empty).
 fn registry_manifest_bins(
     plan: &Plan,
     store: &Store,
@@ -4487,16 +4488,25 @@ fn registry_manifest_bins(
         let targets = match read.get(&(url, manifest.version.as_str())) {
             Some(targets) => targets.clone(),
             None => {
-                let targets = match memo.get(url, &manifest.version) {
-                    Some(targets) => targets,
-                    None => {
-                        let dir =
-                            cacache_dir.ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
-                        let targets = read_packument_bin_targets(dir, url, &manifest.version)
-                            .map_err(|why| miss(&why))?;
-                        let _ = memo.put(url, &manifest.version, &targets);
+                let targets = match cacache_dir
+                    .map(|dir| read_packument_bin_targets(dir, url, &manifest.version))
+                {
+                    Some(Ok(targets)) => {
+                        if memo.get(url, &manifest.version).as_ref() != Some(&targets) {
+                            let _ = memo.put(url, &manifest.version, &targets);
+                        }
                         targets
                     }
+                    Some(Err(PackumentMiss::NotCached)) | None => {
+                        if let Some(targets) = memo.get(url, &manifest.version) {
+                            targets
+                        } else if cacache_dir.is_none() {
+                            return Err(miss(&"npm's cache directory is unknown"));
+                        } else {
+                            return Err(miss(&PackumentMiss::NotCached));
+                        }
+                    }
+                    Some(Err(why)) => return Err(miss(&why)),
                 };
                 read.insert((url, manifest.version.as_str()), targets.clone());
                 targets

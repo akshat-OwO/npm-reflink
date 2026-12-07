@@ -4,7 +4,7 @@ Plain `npm ci` gives a registry package's files the tarball's execute bits, exce
 
 Store Entries now keep the tarball's execute bits for every file. Materialization adds execute bits only to the targets the registry manifest's `bin` names, as pacote does:
 
-- **Fast-Path Install** reads them from `<store>/v2/manifest-bins` (keeping warm Package Stores on the Fast-Path even when npm's `_cacache` is empty) or from the version's manifest in the cached packument, recording any packument hit into the memo, for each node whose lockfile entry has no `resolved`. When neither has the manifest, the install falls back to npm.
+- **Fast-Path Install** reads them from the version's manifest in npm's cached packument when present (updating `<store>/v2/manifest-bins` if needed), and falls back to `<store>/v2/manifest-bins` when npm's cache has no packument (keeping warm Package Stores on the Fast-Path even when npm's `_cacache` is empty), for each node whose lockfile entry has no `resolved`. When neither has the manifest, the install falls back to npm.
 - **Extract Hook** awaits `fetcher.manifest()`, sends the worker the manifest's bin targets (recording them in `v2/manifest-bins`), and wraps `bin-links/lib/fix-bin.js` so any hardlink to a read-only Package Store file is detached before `chmod` runs (even for bins declared only in the registry manifest).
 
 ## Decisions

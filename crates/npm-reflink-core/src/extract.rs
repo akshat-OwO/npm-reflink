@@ -657,9 +657,9 @@ fn prepare_bin_targets(
             }
             continue;
         }
-        let mut tmp_name = OsStr::new(".npm-reflink-bin-").to_os_string();
-        tmp_name.push(path.file_name().unwrap_or_default());
-        let tmp = path.with_file_name(tmp_name);
+        static DETACH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = DETACH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".npm-reflink-bin-{}-{seq}.tmp", std::process::id()));
         fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
             .map_err(|e| io_err("chmod", e))?;
