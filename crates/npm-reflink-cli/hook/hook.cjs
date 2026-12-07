@@ -8313,8 +8313,9 @@ function installExtractHook(
               npm_package_dev_optional: boolEnv(item.devOptional && !item.dev && !item.optional),
               // `rebuild.js` passes `node.resolved` and `node.integrity` as they are, and a
               // `null` one (a Git dependency's integrity, a workspace's, or a linked `.store`
-              // package's) reaches the script as the string "null".
-              npm_package_resolved: item.resolved ?? null,
+              // package's) reaches the script as the string "null". A linked workspace's
+              // `IsolatedNode` has no `resolved` at all, and Node leaves an `undefined` one unset.
+              npm_package_resolved: item.resolvedUnset ? undefined : (item.resolved ?? null),
               npm_package_integrity: item.integrity ?? null,
             };
             // Mirrors `rebuild.js#L336-L339`: expose a linked `.store` package's sibling

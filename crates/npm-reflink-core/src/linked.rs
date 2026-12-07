@@ -53,8 +53,9 @@ pub struct LinkedPlanMeta {
     /// directory (used to populate `NODE_PATH` during lifecycle scripts, matching `rebuild.js#L336-L339`).
     pub store_node_modules_dirs: BTreeMap<String, String>,
     /// Symlink locations created as `IsolatedLink` with `isStoreLink = true` (store sibling
-    /// links, root dependency links, and workspace dependency links). Distinct from declared
-    /// workspace links at root `node_modules/<ws>` (`isStoreLink = false`).
+    /// links, root dependency links, and workspace dependency links). A declared workspace's root
+    /// link `node_modules/<ws>` (`isStoreLink = false`) is not one, unless a required root edge
+    /// replaced it with a store link.
     pub store_links: BTreeSet<String>,
     /// Maps each store package location (`node_modules/.store/<key>/node_modules/<pkg>`) to every
     /// `isStoreLink` symlink location pointing to it, so post-`preinstall` `bin-links` refreshes
@@ -1053,41 +1054,37 @@ pub(crate) fn build_linked_plan(
             };
 
             let link_path = format!("{nm_folder}/{}", dep.name);
-            // Declared root workspace link (`node_modules/<ws>`) was already added with
-            // `isStoreLink = false` (not in `store_links`); keep its non-store-link classification
-            // for bin-links pass order and workspace script deduplication.
-            if !(!external
-                && nm_folder == "node_modules"
-                && self.links_by_path.contains_key(&link_path))
-            {
-                self.store_links.insert(link_path.clone());
-                if external {
-                    self.store_package_link_paths
-                        .entry(target_path.clone())
-                        .or_default()
-                        .push(link_path.clone());
-                }
-                self.links_by_path.insert(
-                    link_path.clone(),
-                    PlannedNode {
-                        path: link_path,
-                        name: dep.name.clone(),
-                        version: target_version,
-                        kind: PlannedNodeKind::Link {
-                            link_target: target_path,
-                        },
-                        mutable: false,
-                        in_bundle: false,
-                        has_bundle_dependencies: false,
-                        optional,
-                        dev: false,
-                        peer: false,
-                        dev_optional: false,
-                        optional_set: Vec::new(),
-                        bins: target_bins,
-                    },
-                );
+            // A required root edge to a declared workspace replaces its root workspace link
+            // (`isStoreLink = false`) with a store link at the same path: `createIsolatedTree`
+            // adds this link to `root.children` last, and `diff.js#allChildren` keys children by
+            // path. So npm rebuilds it in the deps pass, as a store link.
+            self.store_links.insert(link_path.clone());
+            if external {
+                self.store_package_link_paths
+                    .entry(target_path.clone())
+                    .or_default()
+                    .push(link_path.clone());
             }
+            self.links_by_path.insert(
+                link_path.clone(),
+                PlannedNode {
+                    path: link_path,
+                    name: dep.name.clone(),
+                    version: target_version,
+                    kind: PlannedNodeKind::Link {
+                        link_target: target_path,
+                    },
+                    mutable: false,
+                    in_bundle: false,
+                    has_bundle_dependencies: false,
+                    optional,
+                    dev: false,
+                    peer: false,
+                    dev_optional: false,
+                    optional_set: Vec::new(),
+                    bins: target_bins,
+                },
+            );
         }
     }
 

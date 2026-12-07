@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::{
     bin_links::{
         BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links, relative_posix_path,
-        resolve_in_staged,
+        relink_rebuilt_link_bins, resolve_in_staged,
     },
     build_cache::{BuildCandidate, plan_build_candidates},
     bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
@@ -444,6 +444,10 @@ pub struct PlannedScript {
     /// Lockfile `resolved` URL for `npm_package_resolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<String>,
+    /// `true` when npm leaves `npm_package_resolved` unset instead of passing `null` (a linked
+    /// workspace, whose `IsolatedNode` has no `resolved`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved_unset: bool,
     /// Lockfile `integrity` SRI for `npm_package_integrity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
@@ -1414,6 +1418,14 @@ fn run_fast_path_inner(
                         true,
                     )?;
                 }
+                // npm's `install` rebuilds every unchanged link, which can re-point a `.bin` link
+                // a package claimed first in `npm ci`.
+                let relinked = relink_rebuilt_link_bins(&opts.cwd, &plan, materializer.umask())?;
+                if opts.debug && relinked > 0 {
+                    debug_log(format_args!(
+                        "[npm-reflink] no-op: re-pointed {relinked} .bin link(s) as npm's rebuild of unchanged links does"
+                    ));
+                }
                 sync_noop_hidden_lockfile(
                     &opts.cwd,
                     &lockfile_raw,
@@ -1987,17 +1999,24 @@ fn run_fast_path_inner(
                 entries: parked,
             })
         };
+        let _ = materializer.sweep_stale_siblings(&root_nm_abs);
+        for ws_rel in manifests.workspaces.keys() {
+            let ws_nm_abs = opts.cwd.join(ws_rel).join("node_modules");
+            let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
+        }
+        // Removing a displaced workspace tree updates its workspace directory's mtime past the
+        // Hidden Lockfile's, and npm's `assertNoNewer` would then find the tree stale. Refresh the
+        // Hidden Lockfile again, as Phase 1b does. On failure, a later `npm install` only falls
+        // back.
+        if staged_hidden_path.is_some() {
+            let _ = touch_file_now(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
+        }
         // Record what this run published while still holding the lock (see `rollback_publication`).
         for tree in &mut published_trees {
             tree.identity = fs_identity(&opts.cwd.join(&tree.path));
             if tree.path == "node_modules" {
                 tree.lockfile = fs_identity(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
             }
-        }
-        let _ = materializer.sweep_stale_siblings(&root_nm_abs);
-        for ws_rel in manifests.workspaces.keys() {
-            let ws_nm_abs = opts.cwd.join(ws_rel).join("node_modules");
-            let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
         }
     }
     timings.swap = t_swap.elapsed();
@@ -3158,45 +3177,19 @@ fn resolve_plan_scripts(
         }
     }
 
-    if let Some(linked) = plan.linked.as_ref() {
-        for (ws_rel, ws_meta) in &linked.workspaces {
-            let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
-                continue;
-            };
-            let events: Vec<(LifecycleEvent, String)> = ws_manifest
-                .resolve_install_scripts(&cwd.join(ws_rel), true)
-                .into_iter()
-                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-                .collect();
-            if events.is_empty() {
-                continue;
-            }
-            let script_pkg = ScriptPackage {
-                path: &ws_meta.rebuild_link_location,
-                name: &ws_meta.name,
-                version: ws_meta.version.as_deref(),
-                resolved: None,
-                is_workspace: true,
-                in_bundle: false,
-                has_install_script: true,
-            };
-            match decide_linked_workspace(policy, npm_major, &script_pkg) {
-                Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
-                Decision::Run => {
-                    let has_bins = ws_meta.declared_at_root
-                        && !ws_manifest.normalized_bins(Some(&ws_meta.name)).is_empty();
-                    link_runs.push(NodeScriptInfo {
-                        location: ws_meta.rebuild_link_location.clone(),
-                        node: None,
-                        cwd_rel: ws_rel.clone(),
-                        is_workspace: true,
-                        has_bins,
-                        events,
-                    });
-                }
-                Decision::Skip(_) => {}
-            }
-        }
+    if let Some(linked) = plan.linked.as_ref()
+        && let Some(reason) = queue_linked_workspace_runs(
+            plan,
+            linked,
+            manifests,
+            cwd,
+            policy,
+            npm_major,
+            &mut dep_runs,
+            &mut link_runs,
+        )
+    {
+        return Ok(ScriptPlanOutcome::Fallback(reason));
     }
 
     if fallback_on_lifecycle_api
@@ -3246,6 +3239,8 @@ fn build_noop_or_fallback(
     lock_with: Option<&dyn PackageMaterializer>,
 ) -> Option<FastPathResult> {
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+    // Linked workspaces' store links: npm rebuilds every unchanged link, in the deps pass.
+    let mut workspace_dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
 
     if !policy.ignore_scripts() {
@@ -3336,56 +3331,30 @@ fn build_noop_or_fallback(
                 | PlannedNodeKind::Bundled { .. } => {}
             }
         }
-        if let Some(linked) = plan.linked.as_ref() {
-            for (ws_rel, ws_meta) in &linked.workspaces {
-                let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
-                    continue;
-                };
-                let events: Vec<(LifecycleEvent, String)> = ws_manifest
-                    .resolve_install_scripts(&opts.cwd.join(ws_rel), true)
-                    .into_iter()
-                    .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-                    .collect();
-                if events.is_empty() {
-                    continue;
-                }
-                let script_pkg = ScriptPackage {
-                    path: &ws_meta.rebuild_link_location,
-                    name: &ws_meta.name,
-                    version: ws_meta.version.as_deref(),
-                    resolved: None,
-                    is_workspace: true,
-                    in_bundle: false,
-                    has_install_script: true,
-                };
-                match decide_linked_workspace(policy, npm_major, &script_pkg) {
-                    Decision::Fallback(reason) => {
-                        let elapsed = total_start.elapsed();
-                        if opts.debug {
-                            timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
-                        }
-                        return Some(FastPathResult::fallback(reason, elapsed));
-                    }
-                    Decision::Run => {
-                        let has_bins = ws_meta.declared_at_root
-                            && !ws_manifest.normalized_bins(Some(&ws_meta.name)).is_empty();
-                        link_runs.push(NodeScriptInfo {
-                            location: ws_meta.rebuild_link_location.clone(),
-                            node: None,
-                            cwd_rel: ws_rel.clone(),
-                            is_workspace: true,
-                            has_bins,
-                            events,
-                        });
-                    }
-                    Decision::Skip(_) => {}
-                }
+        if let Some(linked) = plan.linked.as_ref()
+            && let Some(reason) = queue_linked_workspace_runs(
+                plan,
+                linked,
+                manifests,
+                &opts.cwd,
+                policy,
+                npm_major,
+                &mut workspace_dep_runs,
+                &mut link_runs,
+            )
+        {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
             }
+            return Some(FastPathResult::fallback(reason, elapsed));
         }
     }
 
     if opts.fallback_on_root_scripts
-        && (!link_runs.is_empty() || (npm_major >= 12 && !unreviewed_scripts.is_empty()))
+        && (!link_runs.is_empty()
+            || !workspace_dep_runs.is_empty()
+            || (npm_major >= 12 && !unreviewed_scripts.is_empty()))
     {
         let elapsed = total_start.elapsed();
         if opts.debug {
@@ -3401,10 +3370,13 @@ fn build_noop_or_fallback(
         ));
     }
 
-    let mut empty_deps: Vec<NodeScriptInfo<'_>> = Vec::new();
     let planned_bins = plan_bin_links(plan).unwrap_or_default();
-    let (scripts, script_plan) =
-        assemble_rebuild_ordered_scripts(plan, &mut empty_deps, &mut link_runs, &planned_bins);
+    let (scripts, script_plan) = assemble_rebuild_ordered_scripts(
+        plan,
+        &mut workspace_dep_runs,
+        &mut link_runs,
+        &planned_bins,
+    );
     unreviewed_scripts.sort_by(|a, b| {
         node_modules_depth(&a.location)
             .cmp(&node_modules_depth(&b.location))
@@ -3520,21 +3492,140 @@ fn decide_linked_workspace(policy: &Policy, npm_major: u32, pkg: &ScriptPackage<
     }
 }
 
+/// Queues the lifecycle runs npm's `rebuild.js` makes for workspaces under
+/// `install-strategy=linked`, or returns the reason to fall back.
+///
+/// npm reaches a linked workspace only through the links to it, and runs its scripts once per
+/// link:
+/// - Every store link to it (`isolated-reifier.js#processDeps`, `isStoreLink`) joins the deps
+///   pass (`#retrieveNodesByType`), which runs `preinstall`, `install` and `postinstall` but not
+///   `prepare`. `#runScripts` skips only links into the store. A workspace the root declares as a
+///   required dependency has a store link at `node_modules/<ws>`, which replaces its root link.
+/// - A root workspace link that no store link replaced (the root declares the workspace only as
+///   an optional dependency) and an undeclared workspace's link (`isUndeclaredWorkspaceLink`, at
+///   `<ws>/node_modules/<ws>`, never on disk) join the links pass, which runs `prepare` too.
+///
+/// Every run gets the workspace's environment, since `#runScripts` reads `node.target`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the workspace runs need the plan, manifests, policy and both run queues"
+)]
+fn queue_linked_workspace_runs<'a>(
+    plan: &'a Plan,
+    linked: &crate::linked::LinkedPlanMeta,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    cwd: &Path,
+    policy: &Policy,
+    npm_major: u32,
+    dep_runs: &mut Vec<NodeScriptInfo<'a>>,
+    link_runs: &mut Vec<NodeScriptInfo<'a>>,
+) -> Option<String> {
+    let mut events_by_ws: BTreeMap<&str, Vec<(LifecycleEvent, String)>> = BTreeMap::new();
+    for ws_rel in linked.workspaces.keys() {
+        let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
+            continue;
+        };
+        let events: Vec<(LifecycleEvent, String)> = ws_manifest
+            .resolve_install_scripts(&cwd.join(ws_rel), true)
+            .into_iter()
+            .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+            .collect();
+        if !events.is_empty() {
+            events_by_ws.insert(ws_rel, events);
+        }
+    }
+    if events_by_ws.is_empty() {
+        return None;
+    }
+
+    let mut queue = |location: &str, ws_rel: &str, store_link: bool, has_bins: bool| {
+        let ws_meta = linked.workspaces.get(ws_rel)?;
+        let events: Vec<(LifecycleEvent, String)> = events_by_ws
+            .get(ws_rel)?
+            .iter()
+            .filter(|(event, _)| !store_link || *event != LifecycleEvent::Prepare)
+            .cloned()
+            .collect();
+        if events.is_empty() {
+            return None;
+        }
+        let script_pkg = ScriptPackage {
+            path: location,
+            name: &ws_meta.name,
+            version: ws_meta.version.as_deref(),
+            resolved: None,
+            is_workspace: true,
+            in_bundle: false,
+            has_install_script: true,
+        };
+        match decide_linked_workspace(policy, npm_major, &script_pkg) {
+            Decision::Fallback(reason) => return Some(reason),
+            Decision::Run => {
+                let info = NodeScriptInfo {
+                    location: location.to_owned(),
+                    node: None,
+                    cwd_rel: ws_rel.to_owned(),
+                    is_workspace: true,
+                    has_bins,
+                    events,
+                };
+                if store_link {
+                    dep_runs.push(info);
+                } else {
+                    link_runs.push(info);
+                }
+            }
+            Decision::Skip(_) => {}
+        }
+        None
+    };
+
+    for node in &plan.nodes {
+        let PlannedNodeKind::Link { link_target } = &node.kind else {
+            continue;
+        };
+        if !events_by_ws.contains_key(link_target.as_str()) {
+            continue;
+        }
+        let store_link = plan.is_store_link(&node.path);
+        if let Some(reason) = queue(&node.path, link_target, store_link, !node.bins.is_empty()) {
+            return Some(reason);
+        }
+    }
+    for (ws_rel, ws_meta) in &linked.workspaces {
+        if ws_meta.declared_at_root || !events_by_ws.contains_key(ws_rel.as_str()) {
+            continue;
+        }
+        // The link is never materialized, so `bin-links` finds no bin target through it.
+        if let Some(reason) = queue(&ws_meta.rebuild_link_location, ws_rel, false, false) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 /// Assembles `scripts` and `script_plan` in exact `@npmcli/arborist/lib/arborist/rebuild.js` order:
 /// 1. Regular dependencies sorted by `(depth, en_locale_cmp(path))`: `preinstall`, then `install`,
 ///    then `postinstall` (`rebuild.js#L18, L62, L147-L164`).
 /// 2. Workspace links sorted by `(depth, en_locale_cmp(path))`: `preinstall`, then `prepare`,
 ///    then `install`, then `postinstall` (`rebuild.js#L65-L74, L147-L164`).
+///
+/// Under `install-strategy=linked`, Arborist's `IsolatedNode` has no `depth`, so `sortNodes`
+/// compares `NaN` and falls through to the path alone.
 fn assemble_rebuild_ordered_scripts(
     plan: &Plan,
     dep_runs: &mut [NodeScriptInfo<'_>],
     link_runs: &mut [NodeScriptInfo<'_>],
     planned_bins: &[PlannedBinLink],
 ) -> (Vec<String>, Vec<PlannedScript>) {
+    let linked = plan.is_linked();
     let cmp_info = |a: &NodeScriptInfo<'_>, b: &NodeScriptInfo<'_>| {
-        node_modules_depth(&a.location)
-            .cmp(&node_modules_depth(&b.location))
-            .then_with(|| en_locale_cmp(&a.location, &b.location))
+        let by_depth = if linked {
+            std::cmp::Ordering::Equal
+        } else {
+            node_modules_depth(&a.location).cmp(&node_modules_depth(&b.location))
+        };
+        by_depth.then_with(|| en_locale_cmp(&a.location, &b.location))
     };
     dep_runs.sort_by(cmp_info);
     link_runs.sort_by(cmp_info);
@@ -3659,6 +3750,9 @@ fn assemble_rebuild_ordered_scripts(
             is_workspace: info.is_workspace,
             has_bins: info.has_bins,
             resolved,
+            // A linked workspace's `IsolatedNode` has no `resolved`, so npm leaves
+            // `npm_package_resolved` unset.
+            resolved_unset: info.node.is_none(),
             integrity,
             optional,
             dev,
