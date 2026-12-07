@@ -573,7 +573,14 @@ pub(crate) fn remove_entries(
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     format: &JsonFormat,
 ) -> Result<String, String> {
-    edit_lockfile(raw, pruned, &BTreeMap::new(), packages, format)
+    edit_lockfile(
+        raw,
+        pruned,
+        &BTreeMap::new(),
+        packages,
+        format,
+        format.matches_text(raw),
+    )
 }
 
 /// Applies edits to `raw` so it matches what `npm install` saves: removes `pruned` entries (from
@@ -582,17 +589,18 @@ pub(crate) fn remove_entries(
 /// `#buildLegacyLockfile`), rewrites or removes `"bin"` in `packages` for every location in
 /// `bin_edits`, and renders in `format` (the root `package.json`'s indent and newline).
 ///
-/// When `raw` already matches `format`, applies surgical byte-level edits so every untouched byte
-/// stays as it is. When `raw` is in a different format, applies the edits and re-renders the
-/// lockfile with `json-stringify-nice` (`SW_KEY_ORDER`) in `format`.
+/// `matches_format` is the caller's precomputed `format.matches_text(raw)` result, so callers
+/// that already checked `raw` don't scan it twice. When `matches_format` holds, applies surgical
+/// byte-level edits so every untouched byte stays as it is. Otherwise, applies the edits and
+/// re-renders the lockfile with `json-stringify-nice` (`SW_KEY_ORDER`) in `format`.
 pub(crate) fn edit_lockfile(
     raw: &str,
     pruned: &BTreeSet<&str>,
     bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     format: &JsonFormat,
+    matches_format: bool,
 ) -> Result<String, String> {
-    let matches_format = format.matches_text(raw);
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let b = raw.as_bytes();
     let start = skip_ws(b, 0);
@@ -1405,12 +1413,14 @@ mod tests {
         );
         bin_edits.insert("node_modules/c".to_owned(), None);
 
+        let sp2 = JsonFormat::default();
         let out = edit_lockfile(
             raw,
             &pruned,
             &bin_edits,
             lock.packages.as_ref().unwrap(),
-            &JsonFormat::default(),
+            &sp2,
+            sp2.matches_text(raw),
         )
         .unwrap();
         let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
@@ -1436,6 +1446,7 @@ mod tests {
             &bin_edits,
             lock.packages.as_ref().unwrap(),
             &crlf_tab,
+            crlf_tab.matches_text(raw),
         )
         .unwrap();
         // `version` is in `SW_KEY_ORDER`, and `foo_bar` sorts before `foo-bar` in `en` locale.
@@ -1443,12 +1454,14 @@ mod tests {
         assert_eq!(out, expected);
 
         // When `package.json` uses 2 spaces + LF, `edit_lockfile` reformats the output to match.
+        let sp2 = JsonFormat::default();
         let reformatted = edit_lockfile(
             raw,
             &BTreeSet::new(),
             &bin_edits,
             lock.packages.as_ref().unwrap(),
-            &JsonFormat::default(),
+            &sp2,
+            sp2.matches_text(raw),
         )
         .unwrap();
         assert_eq!(
@@ -1472,12 +1485,14 @@ mod tests {
                 ("4294967294".to_owned(), "max.js".to_owned()),
             ])),
         )]);
+        let sp2 = JsonFormat::default();
         let out = edit_lockfile(
             raw,
             &BTreeSet::new(),
             &bin_edits,
             lock.packages.as_ref().unwrap(),
-            &JsonFormat::default(),
+            &sp2,
+            sp2.matches_text(raw),
         )
         .unwrap();
         let expected = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"2\": \"two.js\",\n        \"10\": \"ten.js\",\n        \"4294967294\": \"max.js\",\n        \"version\": \"v.js\",\n        \"01\": \"zero-one.js\",\n        \"4294967295\": \"over.js\"\n      }\n    }\n  }\n}\n";
@@ -1497,6 +1512,7 @@ mod tests {
             &BTreeMap::new(),
             lock.packages.as_ref().unwrap(),
             &tab,
+            tab.matches_text(raw),
         )
         .unwrap();
         assert_eq!(tab_out, raw.replace("  ", "\t"));
@@ -1507,6 +1523,7 @@ mod tests {
             &BTreeMap::new(),
             lock.packages.as_ref().unwrap(),
             &crlf,
+            crlf.matches_text(raw),
         )
         .unwrap();
         assert_eq!(crlf_out, raw.replace('\n', "\r\n"));

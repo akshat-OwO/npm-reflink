@@ -4282,6 +4282,7 @@ fn evaluate_inner<S: ReasonSink>(
 
     let has_extraneous_prune = !pruned_set.is_empty();
     let needs_format = cmd == InstallCommand::Install
+        && effective.save != Some(false)
         && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
     let saves = if cmd == InstallCommand::Install
         && (has_extraneous_prune
@@ -7527,8 +7528,14 @@ fn saved_lockfile_pair<S: ReasonSink>(
     let root_format = &inputs.manifests.root_format;
 
     let noop = if need_noop {
-        match crate::extraneous::edit_lockfile(raw, pruned, always_bin_edits, packages, root_format)
-        {
+        match crate::extraneous::edit_lockfile(
+            raw,
+            pruned,
+            always_bin_edits,
+            packages,
+            root_format,
+            !needs_format,
+        ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
@@ -7550,8 +7557,14 @@ fn saved_lockfile_pair<S: ReasonSink>(
     } else if fresh_bin_edits == always_bin_edits {
         noop.clone()
     } else {
-        match crate::extraneous::edit_lockfile(raw, pruned, fresh_bin_edits, packages, root_format)
-        {
+        match crate::extraneous::edit_lockfile(
+            raw,
+            pruned,
+            fresh_bin_edits,
+            packages,
+            root_format,
+            !needs_format,
+        ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
