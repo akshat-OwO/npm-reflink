@@ -4497,13 +4497,18 @@ fn registry_manifest_bins(
                         }
                         targets
                     }
-                    Some(Err(PackumentMiss::NotCached)) | None => {
+                    Some(Err(why @ (PackumentMiss::NotCached | PackumentMiss::ContentMissing))) => {
                         if let Some(targets) = memo.get(url, &manifest.version) {
                             targets
-                        } else if cacache_dir.is_none() {
-                            return Err(miss(&"npm's cache directory is unknown"));
                         } else {
-                            return Err(miss(&PackumentMiss::NotCached));
+                            return Err(miss(&why));
+                        }
+                    }
+                    None => {
+                        if let Some(targets) = memo.get(url, &manifest.version) {
+                            targets
+                        } else {
+                            return Err(miss(&"npm's cache directory is unknown"));
                         }
                     }
                     Some(Err(why)) => return Err(miss(&why)),
@@ -6653,5 +6658,115 @@ mod tests {
             meta_mismatch.starts_with(BUNDLED_MISMATCH_REASON),
             "unexpected metadata mismatch reason: {meta_mismatch}"
         );
+    }
+
+    #[test]
+    fn registry_manifest_bins_uses_memo_on_missing_blob_but_rejects_corrupt_blob() {
+        use sha1::{Digest as _, Sha1};
+        use sha2::{Sha256, Sha512};
+
+        use crate::{
+            cacache::{REQUEST_CACHE_KEY_PREFIX, content_path},
+            eligibility::{InstallCommand, InstallStrategy, Platform, RegistryManifest},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("store"));
+        let cacache = tmp.path().join("cacache");
+        let url = "https://registry.example.test/demo";
+        let version = "1.0.0";
+
+        let packument = br#"{"versions":{"1.0.0":{"name":"demo","bin":{"demo":"cli.js"}}}}"#;
+        let integrity = Integrity::from_sha512_bytes(Sha512::digest(packument).into());
+        let blob_path = content_path(&cacache, &integrity);
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(&blob_path, packument).unwrap();
+
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{url}");
+        let key_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let bucket = cacache
+            .join("index-v5")
+            .join(&key_hash[0..2])
+            .join(&key_hash[2..4])
+            .join(&key_hash[4..]);
+        fs::create_dir_all(bucket.parent().unwrap()).unwrap();
+        let line_json = format!(r#"{{"key":"{key}","integrity":"{integrity}"}}"#);
+        let line_hash = format!("{:x}", Sha1::digest(line_json.as_bytes()));
+        fs::write(&bucket, format!("{line_hash}\t{line_json}\n")).unwrap();
+
+        let mut registry_manifests = BTreeMap::new();
+        registry_manifests.insert(
+            "node_modules/demo".to_owned(),
+            RegistryManifest {
+                packument_url: Ok(url.to_owned()),
+                version: version.to_owned(),
+            },
+        );
+        let plan = Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            install_strategy: InstallStrategy::Hoisted,
+            ignore_scripts: false,
+            rebuild_bundle: true,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            color: true,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
+            npm_umask: 0o022,
+            legacy_peer_deps: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            linked: None,
+            nodes: vec![PlannedNode {
+                path: "node_modules/demo".to_owned(),
+                name: "demo".to_owned(),
+                version: Some(version.to_owned()),
+                kind: PlannedNodeKind::Package {
+                    resolved: None,
+                    integrity: integrity.to_sri(),
+                    derived: None,
+                },
+                optional: false,
+                dev: false,
+                peer: false,
+                dev_optional: false,
+                optional_set: Vec::new(),
+                mutable: false,
+                in_bundle: false,
+                has_bundle_dependencies: false,
+                bins: BTreeMap::new(),
+            }],
+            prefetch: BTreeMap::new(),
+            registry_manifests,
+            omitted: Default::default(),
+            inert: Default::default(),
+            deprecations: BTreeMap::new(),
+            lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
+            orphaned_extraneous: Vec::new(),
+        };
+
+        let expected: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();
+
+        // 1. Live cached packument populates the memo and returns its bin targets.
+        let found = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap();
+        assert_eq!(found.get("node_modules/demo"), Some(&expected));
+
+        // 2. If the index entry remains after the content blob disappears, the memo still keeps
+        //    the warm Store on the Fast-Path.
+        fs::remove_file(&blob_path).unwrap();
+        let from_memo = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap();
+        assert_eq!(from_memo.get("node_modules/demo"), Some(&expected));
+
+        // 3. A corrupt blob fails over to npm instead of silently trusting the memo.
+        fs::write(&blob_path, b"corrupt").unwrap();
+        let err = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap_err();
+        assert!(err.contains("corrupt"), "unexpected error: {err}");
     }
 }

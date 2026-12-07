@@ -376,27 +376,48 @@ fn for_each_index_line(
     Ok(())
 }
 
+/// Result of reading and verifying a `_cacache` content blob.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifiedContent {
+    Found(Vec<u8>),
+    Missing,
+    Corrupt,
+}
+
+/// Reads a `_cacache` blob addressed by a SHA-512 [`Integrity`] and verifies its digest, as
+/// `cacache.get` does, distinguishing a missing blob from one that is not a regular file or fails
+/// digest verification.
+pub fn read_verified_content_status(
+    cacache_dir: &Path,
+    integrity: &Integrity,
+) -> io::Result<VerifiedContent> {
+    let path = content_path(cacache_dir, integrity);
+    let mut file = match open_content_blob(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(VerifiedContent::Missing),
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(VerifiedContent::Corrupt);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if verify_digest_bytes(&bytes, *integrity, &path).is_err() {
+        return Ok(VerifiedContent::Corrupt);
+    }
+    Ok(VerifiedContent::Found(bytes))
+}
+
 /// Reads a `_cacache` blob addressed by a SHA-512 [`Integrity`] and verifies its digest, as
 /// `cacache.get` does. Returns `Ok(None)` when the blob is missing or does not match.
 pub fn read_verified_content(
     cacache_dir: &Path,
     integrity: &Integrity,
 ) -> io::Result<Option<Vec<u8>>> {
-    let path = content_path(cacache_dir, integrity);
-    let mut file = match open_content_blob(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if !file.metadata()?.is_file() {
-        return Ok(None);
+    match read_verified_content_status(cacache_dir, integrity)? {
+        VerifiedContent::Found(bytes) => Ok(Some(bytes)),
+        VerifiedContent::Missing | VerifiedContent::Corrupt => Ok(None),
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if verify_digest_bytes(&bytes, *integrity, &path).is_err() {
-        return Ok(None);
-    }
-    Ok(Some(bytes))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

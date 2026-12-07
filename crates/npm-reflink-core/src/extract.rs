@@ -657,18 +657,72 @@ fn prepare_bin_targets(
             }
             continue;
         }
-        static DETACH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = DETACH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".npm-reflink-bin-{}-{seq}.tmp", std::process::id()));
-        fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-            .map_err(|e| io_err("chmod", e))?;
-        if let Err(err) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err("replace", err));
-        }
+        detach_hardlinked_bin(&path, mode)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+static DETACH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replaces a hardlinked bin file at `path` with a private copy carrying `mode`, reserving a
+/// sibling temporary file exclusively (`O_CREAT | O_EXCL`) so an existing sibling is never
+/// overwritten or deleted on failure.
+#[cfg(unix)]
+fn detach_hardlinked_bin(path: &Path, mode: u32) -> Result<(), ExtractError> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let io_err = |action, source| ExtractError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let (tmp, mut dst) = {
+        let mut created = None;
+        for _ in 0..10_000 {
+            let seq = DETACH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!(".npm-reflink-bin-{}-{seq}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io_err("create", err)),
+            }
+        }
+        created.ok_or_else(|| {
+            io_err(
+                "create",
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "exhausted temporary names while detaching hardlinked bin",
+                ),
+            )
+        })?
+    };
+
+    let detach = (|| -> Result<(), ExtractError> {
+        let mut src = fs::File::open(path).map_err(|e| io_err("open", e))?;
+        io::copy(&mut src, &mut dst).map_err(|e| io_err("copy", e))?;
+        dst.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| io_err("chmod", e))?;
+        drop(src);
+        drop(dst);
+        fs::rename(&tmp, path).map_err(|e| io_err("replace", e))
+    })();
+
+    if detach.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    detach
 }
 
 /// Returns `true` when `dest` is absent or a directory holding nothing but `node_modules`.
@@ -978,6 +1032,62 @@ mod tests {
         assert_eq!(mode(&pkg.join("other.js")), 0o644, "only bins change");
         assert_eq!(fs::metadata(&store_file).unwrap().nlink(), 1);
         assert_eq!(mode(&store_file), 0o444, "the Store file keeps its mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_hardlinked_bin_skips_colliding_sibling_without_overwriting() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store-cli.js");
+        write(&store_file, "#!/usr/bin/env node\nconsole.log('bin');\n");
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let pkg = dir.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let bin_path = pkg.join("cli.js");
+        fs::hard_link(&store_file, &bin_path).unwrap();
+
+        // Pre-create siblings matching the next few candidate temp names so exclusive creation must
+        // skip past them without overwriting or removing any existing file.
+        let base_seq = DETACH_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sentinels = Vec::new();
+        for offset in 0..8 {
+            let name = format!(
+                ".npm-reflink-bin-{}-{}.tmp",
+                std::process::id(),
+                base_seq + offset
+            );
+            let sentinel = pkg.join(name);
+            write(&sentinel, "do-not-overwrite");
+            sentinels.push(sentinel);
+        }
+
+        detach_hardlinked_bin(&bin_path, 0o755).unwrap();
+
+        assert_eq!(fs::metadata(&bin_path).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::metadata(&bin_path).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&bin_path).unwrap(),
+            "#!/usr/bin/env node\nconsole.log('bin');\n"
+        );
+        assert_eq!(fs::metadata(&store_file).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::metadata(&store_file).unwrap().permissions().mode() & 0o7777,
+            0o444
+        );
+        for sentinel in sentinels {
+            assert_eq!(
+                fs::read_to_string(&sentinel).unwrap(),
+                "do-not-overwrite",
+                "existing sibling {} must not be touched",
+                sentinel.display()
+            );
+        }
     }
 
     #[test]

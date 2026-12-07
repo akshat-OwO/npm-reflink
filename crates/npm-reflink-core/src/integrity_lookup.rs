@@ -40,8 +40,9 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::{
     cacache::{
-        REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, content_path, hash_blob, open_content_blob,
-        read_index_entry, read_request_cache_entries, read_verified_content, sha1_content_path,
+        REQUEST_CACHE_KEY_PREFIX, RequestCacheEntry, VerifiedContent, content_path, hash_blob,
+        open_content_blob, read_index_entry, read_request_cache_entries, read_verified_content,
+        read_verified_content_status, sha1_content_path,
     },
     lockfile::{BinField, normalize_bin_field},
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
@@ -305,11 +306,12 @@ pub struct PackumentDist {
     pub tarball: Option<String>,
 }
 
-/// Why a cached packument could not supply an integrity.
+/// Why a cached packument could not supply an integrity or manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackumentMiss {
     NotCached,
     ContentMissing,
+    ContentCorrupt,
     Unparseable,
     VersionMissing,
 }
@@ -318,7 +320,8 @@ impl fmt::Display for PackumentMiss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotCached => "no cached packument",
-            Self::ContentMissing => "the cached packument's content is missing or corrupt",
+            Self::ContentMissing => "the cached packument's content is missing",
+            Self::ContentCorrupt => "the cached packument's content is corrupt",
             Self::Unparseable => "the cached packument is not valid JSON",
             Self::VersionMissing => "the cached packument does not list this version",
         })
@@ -392,10 +395,11 @@ fn read_packument_version<T: DeserializeOwned>(
         .as_deref()
         .and_then(|raw| Integrity::parse(raw).ok())
         .ok_or(PackumentMiss::NotCached)?;
-    let bytes = read_verified_content(cacache_dir, &integrity)
-        .ok()
-        .flatten()
-        .ok_or(PackumentMiss::ContentMissing)?;
+    let bytes = match read_verified_content_status(cacache_dir, &integrity) {
+        Ok(VerifiedContent::Found(bytes)) => bytes,
+        Ok(VerifiedContent::Missing) => return Err(PackumentMiss::ContentMissing),
+        Ok(VerifiedContent::Corrupt) | Err(_) => return Err(PackumentMiss::ContentCorrupt),
+    };
     let mut de = serde_json::Deserializer::from_slice(&bytes);
     let manifest = PackumentSeed::<T> {
         version,
@@ -1344,6 +1348,11 @@ mod tests {
             Err(PackumentMiss::Unparseable)
         );
         fs::write(content_path(cacache, &integrity), b"tampered").unwrap();
+        assert_eq!(
+            read_packument_dist(cacache, "https://registry.npmjs.org/other", "1.0.0"),
+            Err(PackumentMiss::ContentCorrupt)
+        );
+        fs::remove_file(content_path(cacache, &integrity)).unwrap();
         assert_eq!(
             read_packument_dist(cacache, "https://registry.npmjs.org/other", "1.0.0"),
             Err(PackumentMiss::ContentMissing)

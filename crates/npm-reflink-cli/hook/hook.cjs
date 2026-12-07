@@ -6312,18 +6312,69 @@ function installExtractHook(
               // Let `origFixBin` report missing or unreadable targets as npm does.
             }
             if (st && st.isFile() && st.nlink > 1) {
-              const tmp = path.join(
-                path.dirname(resolved),
-                `.npm-reflink-bin-${process.pid}-${++detachSeq}.tmp`,
-              );
+              const dir = path.dirname(resolved);
+              let tmp = null;
+              let dstFd = null;
+              let srcFd = null;
               try {
-                fs.copyFileSync(resolved, tmp);
+                for (let attempt = 0; attempt < 10000; attempt += 1) {
+                  const candidate = path.join(
+                    dir,
+                    `.npm-reflink-bin-${process.pid}-${++detachSeq}.tmp`,
+                  );
+                  try {
+                    dstFd = fs.openSync(candidate, 'wx', 0o600);
+                    tmp = candidate;
+                    break;
+                  } catch (openErr) {
+                    if (openErr && openErr.code === 'EEXIST') {
+                      continue;
+                    }
+                    throw openErr;
+                  }
+                }
+                if (dstFd === null) {
+                  throw new Error('Could not allocate temporary file to detach hardlinked bin');
+                }
+                srcFd = fs.openSync(resolved, 'r');
+                const buf = Buffer.allocUnsafe(64 * 1024);
+                let bytesRead;
+                while ((bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null)) > 0) {
+                  let offset = 0;
+                  while (offset < bytesRead) {
+                    offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+                  }
+                }
+                if (process.platform !== 'win32' && typeof st.mode === 'number') {
+                  fs.fchmodSync(dstFd, st.mode & 0o777);
+                }
+                fs.closeSync(srcFd);
+                srcFd = null;
+                fs.closeSync(dstFd);
+                dstFd = null;
                 fs.renameSync(tmp, resolved);
+                tmp = null;
               } catch (err) {
-                try {
-                  fs.unlinkSync(tmp);
-                } catch {
-                  // Best-effort cleanup of temp file.
+                if (srcFd !== null) {
+                  try {
+                    fs.closeSync(srcFd);
+                  } catch {
+                    // Best-effort close on error.
+                  }
+                }
+                if (dstFd !== null) {
+                  try {
+                    fs.closeSync(dstFd);
+                  } catch {
+                    // Best-effort close on error.
+                  }
+                }
+                if (tmp !== null) {
+                  try {
+                    fs.unlinkSync(tmp);
+                  } catch {
+                    // Best-effort cleanup of temp file created by this detachment.
+                  }
                 }
                 return Promise.reject(err);
               }

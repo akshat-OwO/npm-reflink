@@ -731,15 +731,51 @@ fn atomic_replace_executable_file(
     })?;
     #[cfg(not(unix))]
     let _ = umask;
-    let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
+    let (tmp, mut file) = {
+        let mut created = None;
+        for _ in 0..10_000 {
+            let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(BinLinksError::Io {
+                        operation: "atomic_replace",
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        created.ok_or_else(|| BinLinksError::Io {
+            operation: "atomic_replace",
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary names while replacing bin",
+            ),
+        })?
+    };
     let write_res = (|| -> io::Result<()> {
-        fs::write(&tmp, bytes)?;
+        use std::io::Write as _;
+        file.write_all(bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(umask.exec_mode()))?;
+            file.set_permissions(fs::Permissions::from_mode(umask.exec_mode()))?;
         }
+        drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
     })();
