@@ -1807,10 +1807,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createWorkerClient } = require(process.argv[1]);
 const scenario = process.argv[2];
-// Answers each request after its `delay` ms; `die` exits instead.
+// Answers each request after its `delay` ms; `die` exits instead. A request with `wait: true`
+// stays held until a `release` request arrives, then answers after `release`'s `delay` ms.
 const FAKE = `
 process.stdout.on('error', () => {});
 let buf = '';
+const held = [];
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buf += chunk;
@@ -1818,6 +1820,20 @@ process.stdin.on('data', (chunk) => {
   while ((i = buf.indexOf('\\n')) !== -1) {
     const req = JSON.parse(buf.slice(0, i));
     buf = buf.slice(i + 1);
+    if (req.wait) {
+      held.push(req);
+      continue;
+    }
+    if (req.op === 'release') {
+      const toSend = held.splice(0, held.length);
+      setTimeout(() => {
+        for (const h of toSend) {
+          process.stdout.write(JSON.stringify({ id: h.id, ok: true, op: h.op }) + '\\n');
+        }
+        process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
+      }, req.delay);
+      continue;
+    }
     setTimeout(() => {
       if (req.op === 'die') process.exit(1);
       process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
@@ -1884,6 +1900,34 @@ const bg = { background: true };
       log(`held ${all.map(ok).join(',')}`);
       break;
     }
+    case 'foreground-behind-background': {
+      // Queue background work first (a slow request that must not keep the process alive after
+      // the foreground request settles, plus a fast one that finishes in its own chunk), then a
+      // held foreground request behind them. Only after the parent observes the fast background
+      // reply does it send a background `release` so the worker answers the foreground request
+      // later: this guarantees `onData` checks liveness between replies and exits once the
+      // foreground request resolves without waiting for the slow background reply.
+      client.request({ op: 'bridge', delay: 5000 }, bg).then((res) => log(`slow ${ok(res)}`));
+      const fastBg = client.request({ op: 'bridge', delay: 20 }, bg);
+      const fg = client.request({ op: 'extract', wait: true });
+      await fastBg;
+      client.request({ op: 'release', delay: 100 }, bg);
+      log(`answered ${ok(await fg)}`);
+      break;
+    }
+    case 'foreground-worker-dies': {
+      const watchdog = setTimeout(() => {
+        log('hung');
+        process.exit(2);
+      }, 10_000);
+      const all = await Promise.all([
+        client.request({ op: 'die', delay: 80 }),
+        client.request({ op: 'git-ingest', delay: 1000 }),
+      ]);
+      clearTimeout(watchdog);
+      log(`settled ${all.map(ok).join(',')}`);
+      break;
+    }
     default:
       throw new Error(`unknown scenario ${scenario}`);
   }
@@ -1909,6 +1953,14 @@ fn worker_client_keeps_npm_alive_only_while_a_request_is_awaited() {
         ("hold-new", &["warm extract", "held bridge"]),
         ("hold-released", &["warm extract", "rejected work failed"]),
         ("hold-worker-dies", &["warm extract", "held null,null"]),
+        (
+            "foreground-behind-background",
+            &["warm extract", "answered extract"],
+        ),
+        (
+            "foreground-worker-dies",
+            &["warm extract", "settled null,null"],
+        ),
     ];
     for (scenario, want) in cases {
         let out = std::process::Command::new("node")

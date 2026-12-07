@@ -1623,6 +1623,9 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   let nextId = 1;
   let buffered = '';
   let hasDeferredWork = false;
+  // How many pending requests are foreground (`!entry.local.background`), kept in sync with
+  // `pending` so enqueue, reply, and exit checks stay O(1) even behind a large background backlog.
+  let foregroundPending = 0;
   // How many `hold()` calls are running: while any is, every pending request is awaited.
   let holds = 0;
 
@@ -1649,7 +1652,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   // beside its destination. An interrupted `build-extract` is recovered instead (see
   // `recoverBuildExtract`) and may resolve as a hit.
   function settlePending() {
-    for (const [id, entry] of pending) {
+    const entries = [...pending.entries()];
+    pending.clear();
+    foregroundPending = 0;
+    for (const [id, entry] of entries) {
       clearTimeout(entry.timer);
       let res = null;
       if ((entry.msg.op === 'extract' || entry.msg.op === 'git-extract') && child && child.pid) {
@@ -1667,7 +1673,6 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       }
       entry.resolve(res);
     }
-    pending.clear();
   }
 
   // A signal stopped npm's reify and npm exits now (`interruptReifyAtOnce`): the worker stops, and
@@ -1740,6 +1745,9 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       }
       if (entry) {
         pending.delete(res.id);
+        if (!entry.local.background) {
+          foregroundPending -= 1;
+        }
         clearTimeout(entry.timer);
         entry.resolve(res);
       }
@@ -1751,15 +1759,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
 
   // Whether a caller awaits a pending request, so the worker must keep npm alive.
   function hasForegroundPending() {
-    if (holds > 0 && pending.size > 0) {
-      return true;
-    }
-    for (const entry of pending.values()) {
-      if (!entry.local.background) {
-        return true;
-      }
-    }
-    return false;
+    return foregroundPending > 0 || (holds > 0 && pending.size > 0);
   }
 
   // Keeps the worker, and so npm, alive while `work` awaits background requests, including ones
@@ -1811,9 +1811,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         // request it has read and exits once its stdin closes, which the OS does as npm exits, so
         // leave it running to record them. Anything else, or anything a hold awaits, is killed.
         const backgroundOnly =
-          holds === 0 &&
-          ((pending.size > 0 && [...pending.values()].every((entry) => entry.local.background)) ||
-            (pending.size === 0 && hasDeferredWork));
+          holds === 0 && foregroundPending === 0 && (pending.size > 0 || hasDeferredWork);
         if (!exited && !backgroundOnly) {
           child.kill();
         }
@@ -1845,7 +1843,11 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       if (typeof timer.unref === 'function') {
         timer.unref();
       }
-      pending.set(id, { resolve, timer, msg, local });
+      const background = Boolean(local && local.background);
+      pending.set(id, { resolve, timer, msg, local: { ...local, background } });
+      if (!background) {
+        foregroundPending += 1;
+      }
       if (msg.op === 'packument-index') {
         hasDeferredWork = true;
       }
