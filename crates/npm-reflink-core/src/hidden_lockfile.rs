@@ -78,6 +78,23 @@ pub enum HiddenLockfileError {
         #[source]
         source: serde_json::Error,
     },
+
+    /// Failed to read or write the existing Hidden Lockfile.
+    #[error("failed to {operation} `{path}`: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// The existing Hidden Lockfile isn't valid JSON.
+    #[error("failed to parse `{path}`: {source}")]
+    ParseExisting {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 /// How [`format_hidden_lockfile_with_mode`] serializes package `bin` fields.
@@ -244,6 +261,74 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+}
+
+/// The format npm renders the Hidden Lockfile of `plan` with: the root `package.json`'s on a
+/// hoisted install, and the default on `install-strategy=linked`, whose `Shrinkwrap` never
+/// infers one.
+pub fn hidden_lockfile_format<'m>(
+    plan: &Plan,
+    manifests: &'m ProjectManifests<'_>,
+) -> std::borrow::Cow<'m, JsonFormat> {
+    // The same test `format_hidden_lockfile` renders the linked file by.
+    if plan.linked.is_some() {
+        std::borrow::Cow::Owned(JsonFormat::default())
+    } else {
+        std::borrow::Cow::Borrowed(&manifests.root_format)
+    }
+}
+
+/// Puts the Hidden Lockfile of an up-to-date tree into the format npm would write it in now.
+///
+/// npm saves the Hidden Lockfile on every install, even when nothing changed, so a warm
+/// `npm install` leaves it in the format of the current root `package.json`. The no-op Fast-Path
+/// writes nothing, so after `package.json` is reformatted, or after an upgrade from a release
+/// that always wrote 2 spaces, the file would keep the old format. This reads only the first few
+/// bytes. When they don't match, it reformats the existing file in place. The content is the one
+/// [`is_tree_up_to_date`] just accepted, and it writes the file over the old one the way npm's
+/// `writeFile` does, so the `node_modules` mtime stays put. Returns whether it rewrote the file.
+pub fn refresh_hidden_lockfile_format(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> Result<bool, HiddenLockfileError> {
+    let format = hidden_lockfile_format(plan, manifests);
+    let path = cwd.join(HIDDEN_LOCKFILE_REL);
+    let io_err = |operation, source| HiddenLockfileError::Io {
+        operation,
+        path: path.clone(),
+        source,
+    };
+    match starts_in_format(&path, &format) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(io_err("read", err)),
+    }
+    let text = fs::read_to_string(&path).map_err(|err| io_err("read", err))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|source| HiddenLockfileError::ParseExisting {
+            path: path.clone(),
+            source,
+        })?;
+    let rendered = stringify_nice(&value, SW_KEY_ORDER, &format)?;
+    fs::write(&path, rendered).map_err(|err| io_err("write", err))?;
+    Ok(true)
+}
+
+/// Whether the file at `path` starts with `{`, a line break, one indent and a key, as `format`
+/// renders every Hidden Lockfile. Reads only those bytes.
+fn starts_in_format(path: &Path, format: &JsonFormat) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let newline = format.newline();
+    let expected = format!("{{{newline}{}\"", format.indent().replace('\n', newline));
+    let mut head = vec![0; expected.len()];
+    match fs::File::open(path)?.read_exact(&mut head) {
+        Ok(()) => Ok(head == expected.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Checks whether the existing `node_modules` tree at `cwd` already matches `plan` so `npm install`
@@ -1755,7 +1840,8 @@ mod tests {
             "same JSON, with tabs and CRLF"
         );
 
-        // The no-op check reads the formatted file back.
+        // A no-op `npm install` puts an existing 2-space file into the current format, and the
+        // no-op check accepts the file before and after.
         let tmp = tempfile::TempDir::new().unwrap();
         let nm = tmp.path().join("node_modules");
         fs::create_dir_all(nm.join("ms")).unwrap();
@@ -1767,9 +1853,31 @@ mod tests {
         fs::create_dir_all(nm.join(".bin")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
-        fs::write(nm.join(HIDDEN_LOCKFILE_NAME), &rendered).unwrap();
+        let hidden = nm.join(HIDDEN_LOCKFILE_NAME);
+        assert!(
+            !refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap(),
+            "no Hidden Lockfile: nothing to rewrite"
+        );
+        fs::write(&hidden, &default).unwrap();
         #[cfg(unix)]
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+        assert!(refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap());
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), rendered);
+        assert!(!refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap());
+        #[cfg(unix)]
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+
+        // Back to the defaults, and to an indent that holds a line break, which npm expands with
+        // the rest: `{\r\n \r\n\t"` in `package.json` renders as `{\r\n \r\r\n\t"`.
+        manifests.root_format = JsonFormat::default();
+        assert!(refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap());
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
+        manifests.root_format =
+            JsonFormat::detect(&package_json.replacen("{\r\n", "{\r\n \r\n", 1));
+        assert!(refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap());
+        let odd = fs::read_to_string(&hidden).unwrap();
+        assert!(odd.starts_with("{\r\n \r\r\n\t\"name\""), "{odd:?}");
+        assert!(!refresh_hidden_lockfile_format(tmp.path(), &plan, &manifests).unwrap());
     }
 
     #[test]

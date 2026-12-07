@@ -6,11 +6,14 @@
 //! (`build-ideal-tree.js` `#initTree`: `root.meta.inferFormattingOptions(root.package)`), and
 //! `Shrinkwrap#toString` renders with `indent || 2` and `.replace(/\n/g, newline || '\n')`.
 
+use serde::{Deserialize, Serialize};
+
 /// The longest indent `JSON.stringify` uses: it keeps the first 10 characters of a string `space`.
 const MAX_INDENT_CHARS: usize = 10;
 
-/// The indent and newline a lockfile is rendered with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The indent and newline a lockfile is rendered with. It serializes as `{ indent, newline }`, the
+/// values `hook.cjs` passes to `JSON.stringify` and substitutes for `\n`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonFormat {
     indent: String,
     newline: String,

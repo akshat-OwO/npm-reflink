@@ -35,9 +35,10 @@ use crate::{
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError,
         en_locale_cmp, format_hidden_lockfile, format_hidden_lockfile_with_mode,
-        is_tree_up_to_date, join_posix,
+        hidden_lockfile_format, is_tree_up_to_date, join_posix, refresh_hidden_lockfile_format,
     },
     integrity_lookup::Sha1Digest,
+    json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
     store::{EntryKind, Integrity, PlainCopier, Store, StoreEntry, StoreError, TreeCopier},
@@ -74,6 +75,10 @@ pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
 /// private lifecycle API `hook.cjs` loads) and at least one dependency or workspace lifecycle
 /// script would run (or npm 12+ unreviewed-script reporting is required).
 pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
+
+/// Reason string returned when a no-op `npm install` can't put the existing Hidden Lockfile into
+/// the format npm would write it in. npm then saves it, as it does on every install.
+pub const HIDDEN_LOCKFILE_FORMAT_REASON: &str = "hidden-lockfile-format";
 
 /// Reason string returned on platforms without stable file identities (see [`FsIdentity`]) when a
 /// required dependency or workspace lifecycle script would run: rollback after a failure could not
@@ -769,6 +774,10 @@ pub struct FastPathResult {
     /// Hidden Lockfile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_lockfile_save: Option<String>,
+    /// With [`FastPathStatus::Done`], the format the Hidden Lockfile was rendered with, which the
+    /// hook keeps when it prunes failed optional dependencies from the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_lockfile_format: Option<JsonFormat>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -895,6 +904,7 @@ impl FastPathResult {
             deferred_trash: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
         }
     }
 
@@ -932,6 +942,7 @@ impl FastPathResult {
             deferred_trash: None,
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
         }
     }
 
@@ -963,6 +974,7 @@ impl FastPathResult {
             deferred_trash: None,
             lockfile_save: None,
             hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
         }
     }
 
@@ -2039,6 +2051,7 @@ fn run_fast_path_inner(
         resolved_scripts.unreviewed_scripts,
     );
     result.published_trees = published_trees;
+    result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
     result.deprecations = plan_deprecations(&plan, &lockfile_raw);
     result.build_candidates = build_candidates;
     result.deferred_trash = deferred_trash;
@@ -3383,6 +3396,21 @@ fn build_noop_or_fallback(
             .cmp(&node_modules_depth(&b.location))
             .then_with(|| en_locale_cmp(&a.location, &b.location))
     });
+
+    // npm saves the Hidden Lockfile on every install. When only its format is stale, rewrite it
+    // so it matches what npm leaves; a read of its first bytes when it doesn't.
+    if let Err(err) = refresh_hidden_lockfile_format(&opts.cwd, plan, manifests) {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            debug_log(format_args!("[npm-reflink] hidden lockfile: {err}"));
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                elapsed,
+            );
+        }
+        return FastPathResult::fallback(HIDDEN_LOCKFILE_FORMAT_REASON, elapsed);
+    }
 
     let elapsed = total_start.elapsed();
     if opts.debug {
