@@ -22,6 +22,16 @@ struct LinkedPkg {
     files: Vec<(&'static str, &'static [u8], u32)>,
 }
 
+/// A lifecycle script that appends one JSON line to `$INIT_CWD/scripts.log`: the event, the
+/// package, and the environment npm gives the script, with paths relative to `INIT_CWD`.
+#[cfg(test)]
+const SCRIPT_ENV_LOGGER: &str = r#"node -e "const e = process.env, p = require('path'), rel = (v) => v === undefined ? '<unset>' : v.split(p.delimiter).map((s) => s.startsWith(e.INIT_CWD) ? p.relative(e.INIT_CWD, s) : s).join(p.delimiter); require('fs').appendFileSync(p.join(e.INIT_CWD, 'scripts.log'), JSON.stringify([e.npm_lifecycle_event, e.npm_package_name, rel(process.cwd()), rel(e.npm_package_json), rel(e.npm_package_resolved), rel(e.npm_package_integrity), e.npm_package_optional, e.npm_package_dev, e.npm_package_peer, e.npm_package_dev_optional, rel(e.NODE_PATH)]) + '\n')""#;
+
+/// A lifecycle script that appends one JSON line to `$INIT_CWD/bins.log`: the event, the package,
+/// and where the `tool` bin points at the root and in `bin-host`'s store folder.
+#[cfg(test)]
+const BIN_OBSERVER: &str = r#"node -e "const fs = require('fs'), p = require('path'), nm = p.join(process.env.INIT_CWD, 'node_modules'), read = (f) => { try { return fs.readlinkSync(f); } catch { return null; } }; let store = []; try { store = fs.readdirSync(p.join(nm, '.store')).filter((d) => d.startsWith('bin-host@')).sort().map((d) => read(p.join(nm, '.store', d, 'node_modules/.bin/tool'))); } catch {} fs.appendFileSync(p.join(process.env.INIT_CWD, 'bins.log'), JSON.stringify([process.env.npm_lifecycle_event, process.env.npm_package_name, read(p.join(nm, '.bin/tool')), store]) + '\n')""#;
+
 #[cfg(test)]
 fn linked_fixture_packages() -> Vec<LinkedPkg> {
     vec![
@@ -224,6 +234,76 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
             files: vec![("index.js", b"module.exports = 'sw-host';\n", 0o644)],
         },
         // Package with `bundleDependencies` to verify clean pre-touch fallback under `linked`.
+        // A registry package whose dependencies resolve to workspace links: a required one and an
+        // optional one (`linked_optional_workspace_dependencies_match_vanilla`).
+        LinkedPkg {
+            name: "ws-needer",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "ws-plain": "^1.0.0" },
+                "optionalDependencies": { "ws-opt": "^2.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'ws-needer';\n", 0o644)],
+        },
+        // A package and its dependency declaring the same bin, the package sorting first (as
+        // `@playwright/test` and `playwright` do). Their bins are executable in the tarball, as
+        // `npm pack` writes them (#122).
+        LinkedPkg {
+            name: "pw-core",
+            version: "1.0.0",
+            manifest: json!({ "bin": { "pw": "cli.js" } }),
+            files: vec![("cli.js", b"#!/usr/bin/env node\nconsole.log('pw-core');\n", 0o755)],
+        },
+        LinkedPkg {
+            name: "a-pw-test",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "pw": "cli.js" },
+                "dependencies": { "pw-core": "1.0.0" }
+            }),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('a-pw-test');\n",
+                0o755,
+            )],
+        },
+        // Sorts after the `ws-tool` workspace, which declares the same bin.
+        LinkedPkg {
+            name: "zz-tool",
+            version: "1.0.0",
+            manifest: json!({ "bin": { "tool": "cli.js" } }),
+            files: vec![("cli.js", b"#!/usr/bin/env node\nconsole.log('zz-tool');\n", 0o755)],
+        },
+        // A store package with a script that depends on the `ws-scripted` workspace, so a store
+        // link inside its `.store` folder targets the workspace.
+        LinkedPkg {
+            name: "ws-scripted-user",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "ws-scripted": "^1.0.0" },
+                "scripts": { "postinstall": SCRIPT_ENV_LOGGER }
+            }),
+            files: vec![(
+                "index.js",
+                b"module.exports = 'ws-scripted-user';\n",
+                0o644,
+            )],
+        },
+        // Declares the `ws-tool` workspace's bin and depends on the workspace, so under `linked`
+        // a store link inside its store folder targets the workspace.
+        LinkedPkg {
+            name: "bin-host",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "tool": "cli.js" },
+                "dependencies": { "ws-tool": "^1.0.0" }
+            }),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('bin-host');\n",
+                0o755,
+            )],
+        },
         LinkedPkg {
             name: "bundled-host",
             version: "1.0.0",
@@ -321,6 +401,11 @@ impl LinkedHarness {
         self.tmp.path().join(rel)
     }
 
+    fn write_npmrc_at(&self, dir: &Path, extra: &str) {
+        fs::create_dir_all(dir).unwrap();
+        self.write_npmrc(dir, extra);
+    }
+
     fn write_npmrc(&self, dir: &Path, extra: &str) {
         fs::write(
             dir.join(".npmrc"),
@@ -329,12 +414,17 @@ impl LinkedHarness {
         .unwrap();
     }
 
-    fn vanilla(&self, dir: &Path, args: &[&str]) -> Output {
+    /// Runs plain npm, which may fail.
+    fn vanilla_output(&self, dir: &Path, args: &[&str]) -> Output {
         let cache = dir.with_extension("vanilla-cache");
-        let out = isolated_npm_cmd(dir, self.tmp.path(), &cache)
+        isolated_npm_cmd(dir, self.tmp.path(), &cache)
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn vanilla(&self, dir: &Path, args: &[&str]) -> Output {
+        let out = self.vanilla_output(dir, args);
         assert!(
             out.status.success(),
             "vanilla npm {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -344,12 +434,17 @@ impl LinkedHarness {
         out
     }
 
-    fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
+    /// Runs npm with the hook, which may fail.
+    fn hooked_output(&self, dir: &Path, args: &[&str]) -> Output {
         let cache = self.path("shared-hook-cache");
-        let out = hooked_npm_cmd(dir, self.tmp.path(), &cache, &self.store, &self.hook, true)
+        hooked_npm_cmd(dir, self.tmp.path(), &cache, &self.store, &self.hook, true)
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
+        let out = self.hooked_output(dir, args);
         assert!(
             out.status.success(),
             "hooked npm {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -508,11 +603,17 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
     assert_dir_parity(&vanilla, &cold, "cold linked ci");
     assert_ws_nm_parity(&vanilla, &cold, "packages/ws-declared", "cold linked ci");
     assert_ws_nm_parity(&vanilla, &cold, "packages/ws-undeclared", "cold linked ci");
-    assert!(cold.join("packages/ws-declared/ws-declared.ok").is_file());
-    assert!(
-        cold.join("packages/ws-undeclared/ws-undeclared.ok")
-            .is_file()
-    );
+    // npm 11 runs both workspaces' scripts; npm 12 skips them under `linked`.
+    for marker in [
+        "packages/ws-declared/ws-declared.ok",
+        "packages/ws-undeclared/ws-undeclared.ok",
+    ] {
+        assert_eq!(
+            cold.join(marker).is_file(),
+            vanilla.join(marker).is_file(),
+            "cold linked ci: {marker}"
+        );
+    }
 
     // Warm worktree `npm ci`: direct Fast-Path `done` on modern npm.
     let warm = h.path("warm");
@@ -987,4 +1088,925 @@ fn linked_git_dependency_uses_fast_path_and_matches_vanilla() {
         );
     }
     assert_dir_parity(&vanilla, &second, "linked git dep warm ci");
+}
+
+/// Arborist turns an optional edge to a workspace (an `optionalDependencies` entry or an optional
+/// peer, on the root, a workspace or a registry package) into an external proxy with no store
+/// entry, so npm links nothing for it, while the proxy still feeds the parent's store key.
+#[test]
+fn linked_optional_workspace_dependencies_match_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("optws-template");
+    h.write_npmrc_at(&template, "install-strategy=linked\n");
+    // Each script appends its package name to `scripts.log` in the project root.
+    let log_script = |name: &str| {
+        format!(
+            "node -e \"require('fs').appendFileSync(require('path').join(process.env.INIT_CWD, 'scripts.log'), '{name}\\n')\""
+        )
+    };
+    let write_json = |rel: &str, value: Value| {
+        let path = template.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    };
+    write_json(
+        "package.json",
+        json!({
+            "name": "linked-optional-workspaces",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "ws-needer": "^1.0.0" },
+            "optionalDependencies": { "ws-opt": "*" }
+        }),
+    );
+    write_json(
+        "packages/ws-opt/package.json",
+        json!({
+            "name": "ws-opt",
+            "version": "2.0.0",
+            "bin": { "ws-opt": "bin/run.js" },
+            "scripts": { "postinstall": log_script("ws-opt") }
+        }),
+    );
+    fs::create_dir_all(template.join("packages/ws-opt/bin")).unwrap();
+    fs::write(
+        template.join("packages/ws-opt/bin/run.js"),
+        "#!/usr/bin/env node\nconsole.log('ws-opt');\n",
+    )
+    .unwrap();
+    // `ws-needer`'s store link targets this workspace, so npm runs its script through that link.
+    write_json(
+        "packages/ws-plain/package.json",
+        json!({
+            "name": "ws-plain",
+            "version": "1.0.0",
+            "scripts": { "postinstall": log_script("ws-plain") }
+        }),
+    );
+    write_json(
+        "packages/ws-optional-consumer/package.json",
+        json!({
+            "name": "ws-optional-consumer",
+            "version": "1.0.0",
+            "optionalDependencies": { "ws-opt": "*" },
+            "scripts": { "postinstall": log_script("ws-optional-consumer") }
+        }),
+    );
+    write_json(
+        "packages/ws-peer-consumer/package.json",
+        json!({
+            "name": "ws-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "ws-opt": "^2.0.0" },
+            "peerDependenciesMeta": { "ws-opt": { "optional": true } },
+            "scripts": { "postinstall": log_script("ws-peer-consumer") }
+        }),
+    );
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let lock: Value =
+        serde_json::from_str(&fs::read_to_string(template.join("package-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        lock["packages"]["node_modules/ws-needer"]["optionalDependencies"]["ws-opt"],
+        json!("^2.0.0"),
+        "ws-needer's optional dependency must resolve to the workspace link"
+    );
+    assert!(
+        lock["packages"]
+            .get("node_modules/ws-needer/node_modules/ws-opt")
+            .is_none()
+    );
+
+    let workspaces = [
+        "packages/ws-opt",
+        "packages/ws-plain",
+        "packages/ws-optional-consumer",
+        "packages/ws-peer-consumer",
+    ];
+    let assert_parity = |vanilla: &Path, hooked: &Path, label: &str| {
+        assert_dir_parity(vanilla, hooked, label);
+        for ws in workspaces {
+            assert_ws_nm_parity(vanilla, hooked, ws, label);
+        }
+        assert_eq!(
+            fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).ok(),
+            fs::read_to_string(hooked.join("node_modules/.package-lock.json")).ok(),
+            "{label}: Hidden Lockfile"
+        );
+        let scripts = |dir: &Path| {
+            let log = fs::read_to_string(dir.join("scripts.log")).unwrap_or_default();
+            let mut lines: Vec<String> = log.lines().map(str::to_owned).collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(scripts(vanilla), scripts(hooked), "{label}: scripts run");
+    };
+    let added = |out: &Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added ") || l.starts_with("up to date"))
+            .map(|l| l.split(" in ").next().unwrap_or(l).to_owned())
+    };
+
+    for flags in [&[][..], &["--omit=optional"]] {
+        let tag = if flags.is_empty() {
+            "all"
+        } else {
+            "omit-optional"
+        };
+        let label = format!("linked optional workspace deps ({tag})");
+        let ci: Vec<&str> = ["ci"]
+            .iter()
+            .chain(flags)
+            .chain(&["--no-audit", "--no-fund"])
+            .copied()
+            .collect();
+
+        let vanilla = h.path(&format!("optws-{tag}-vanilla"));
+        copy_dir_recursive(&template, &vanilla);
+        let v_out = h.vanilla(&vanilla, &ci);
+        // The optional edges link nothing; `ws-needer`'s required edge and the root's declared
+        // workspace are linked.
+        let store_siblings = vanilla.join("node_modules/ws-needer/..");
+        assert!(store_siblings.join("ws-plain").is_symlink(), "{label}");
+        assert_eq!(
+            vanilla.join("node_modules/ws-opt").is_symlink(),
+            flags.is_empty(),
+            "{label}"
+        );
+        for unlinked in [
+            store_siblings.join("ws-opt"),
+            vanilla.join("packages/ws-optional-consumer/node_modules/ws-opt"),
+            vanilla.join("packages/ws-peer-consumer/node_modules/ws-opt"),
+        ] {
+            assert!(!unlinked.exists(), "{label}: {}", unlinked.display());
+        }
+
+        // Cold, then warm, Package Store.
+        for run in ["cold", "warm"] {
+            let hooked = h.path(&format!("optws-{tag}-{run}"));
+            copy_dir_recursive(&template, &hooked);
+            let out = h.hooked(&hooked, &ci);
+            let err = String::from_utf8_lossy(&out.stderr);
+            if modern {
+                assert!(
+                    err.contains("fast-path status=done"),
+                    "{label} {run}: expected Fast-Path done:\n{err}"
+                );
+                assert_eq!(added(&out), added(&v_out), "{label} {run}: summary");
+            }
+            assert_eq!(
+                out.status.code(),
+                v_out.status.code(),
+                "{label} {run}: exit code"
+            );
+            assert_parity(&vanilla, &hooked, &format!("{label} {run}"));
+        }
+
+        // A repeat `npm install` over the tree plain npm built is a no-op.
+        let mut install: Vec<&str> = vec!["install"];
+        install.extend(flags);
+        install.extend(["--no-audit", "--no-fund"]);
+        let npm_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let repeat = h.hooked(&vanilla, &install);
+        let repeat_err = String::from_utf8_lossy(&repeat.stderr);
+        if modern {
+            assert!(
+                repeat_err.contains("fast-path status=noop"),
+                "{label}: expected repeat install no-op:\n{repeat_err}"
+            );
+        }
+        assert_eq!(
+            snapshot_tree(&vanilla.join("node_modules")),
+            npm_tree,
+            "{label}: repeat install must leave npm's tree unchanged"
+        );
+    }
+}
+
+#[cfg(test)]
+fn write_json_at(dir: &Path, rel: &str, value: &Value) {
+    let path = dir.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+fn read_scripts_log(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("scripts.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+fn sorted(mut lines: Vec<String>) -> Vec<String> {
+    lines.sort();
+    lines
+}
+
+/// npm runs a linked workspace's scripts once per link to it (#119): each store link to it runs
+/// `preinstall`, `install` and `postinstall` in the deps pass, without `prepare`, and only a
+/// workspace link that no store link replaced runs `prepare` too, in the links pass. A workspace
+/// the root declares as a required dependency therefore never runs `prepare`.
+#[test]
+fn linked_store_linked_workspace_scripts_match_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("wsscripts-template");
+    h.write_npmrc_at(&template, "install-strategy=linked\n");
+    let all_scripts = json!({
+        "preinstall": SCRIPT_ENV_LOGGER,
+        "prepare": SCRIPT_ENV_LOGGER,
+        "install": SCRIPT_ENV_LOGGER,
+        "postinstall": SCRIPT_ENV_LOGGER,
+    });
+    write_json_at(
+        &template,
+        "package.json",
+        &json!({
+            "name": "linked-workspace-scripts",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "ws-scripted": "*", "ws-scripted-user": "^1.0.0" }
+        }),
+    );
+    write_json_at(
+        &template,
+        "packages/ws-scripted/package.json",
+        &json!({
+            "name": "ws-scripted",
+            "version": "1.0.0",
+            "bin": { "ws-scripted": "cli.js" },
+            "scripts": all_scripts,
+        }),
+    );
+    fs::write(
+        template.join("packages/ws-scripted/cli.js"),
+        "#!/usr/bin/env node\nconsole.log('ws-scripted');\n",
+    )
+    .unwrap();
+    write_json_at(
+        &template,
+        "packages/ws-required-consumer/package.json",
+        &json!({
+            "name": "ws-required-consumer",
+            "version": "1.0.0",
+            "dependencies": { "ws-scripted": "*" }
+        }),
+    );
+    write_json_at(
+        &template,
+        "packages/ws-optional-consumer/package.json",
+        &json!({
+            "name": "ws-optional-consumer",
+            "version": "1.0.0",
+            "optionalDependencies": { "ws-scripted": "*" }
+        }),
+    );
+    write_json_at(
+        &template,
+        "packages/ws-undeclared-scripted/package.json",
+        &json!({
+            "name": "ws-undeclared-scripted",
+            "version": "1.0.0",
+            "scripts": { "prepare": SCRIPT_ENV_LOGGER, "postinstall": SCRIPT_ENV_LOGGER }
+        }),
+    );
+    h.vanilla(
+        &template,
+        &[
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+
+    let workspaces = [
+        "packages/ws-scripted",
+        "packages/ws-required-consumer",
+        "packages/ws-optional-consumer",
+        "packages/ws-undeclared-scripted",
+    ];
+    let assert_parity = |vanilla: &Path, hooked: &Path, label: &str| {
+        assert_dir_parity(vanilla, hooked, label);
+        for ws in workspaces {
+            assert_ws_nm_parity(vanilla, hooked, ws, label);
+        }
+    };
+    let status = |out: &Output| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        ["done", "noop", "fallback"]
+            .into_iter()
+            .find(|s| err.contains(&format!("fast-path status={s}")))
+            .map(str::to_owned)
+    };
+
+    // npm 12 runs a linked workspace's scripts only with `--dangerously-allow-all-scripts`.
+    for (tag, extra) in [
+        ("default", &[][..]),
+        ("allow-all", &["--dangerously-allow-all-scripts"][..]),
+    ] {
+        let label = format!("linked workspace scripts ({tag})");
+        let with = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter()
+                .chain(extra)
+                .chain(&["--no-audit", "--no-fund"])
+                .copied()
+                .collect()
+        };
+        // `--foreground-scripts` runs one script at a time, so the order is npm's queue order.
+        let ci = with(&["ci", "--foreground-scripts"]);
+
+        let vanilla = h.path(&format!("wsscripts-{tag}-vanilla"));
+        copy_dir_recursive(&template, &vanilla);
+        let v_out = h.vanilla(&vanilla, &ci);
+        let v_log = read_scripts_log(&vanilla);
+        if modern && !extra.is_empty() {
+            let events = |name: &str| -> Vec<String> {
+                v_log
+                    .iter()
+                    .filter_map(|line| {
+                        let entry: Value = serde_json::from_str(line).unwrap();
+                        (entry[1] == name).then(|| entry[0].as_str().unwrap().to_owned())
+                    })
+                    .collect()
+            };
+            // Three store links reach `ws-scripted`: the root's, the required consumer's and the
+            // one in `ws-scripted-user`'s store folder. The optional consumer's edge links
+            // nothing.
+            assert_eq!(
+                events("ws-scripted"),
+                ["preinstall", "install", "postinstall"]
+                    .iter()
+                    .flat_map(|event| [*event; 3])
+                    .collect::<Vec<_>>(),
+                "{label}: npm's runs of a store-linked workspace"
+            );
+            assert_eq!(
+                events("ws-undeclared-scripted"),
+                ["prepare", "postinstall"],
+                "{label}: npm's runs of an undeclared workspace"
+            );
+        }
+
+        for run in ["cold", "warm"] {
+            let hooked = h.path(&format!("wsscripts-{tag}-{run}"));
+            copy_dir_recursive(&template, &hooked);
+            let out = h.hooked(&hooked, &ci);
+            if modern {
+                assert_eq!(
+                    status(&out).as_deref(),
+                    Some("done"),
+                    "{label} {run}: expected Fast-Path done:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert_eq!(out.status.code(), v_out.status.code(), "{label} {run}");
+            assert_parity(&vanilla, &hooked, &format!("{label} {run}"));
+            assert_eq!(
+                read_scripts_log(&hooked),
+                v_log,
+                "{label} {run}: scripts run, their order and environment"
+            );
+        }
+
+        // A repeat `npm install` rebuilds every link again, so the same scripts run. npm runs
+        // them in parallel here, so compare them sorted.
+        for args in [&["install"][..], &["install", "--ignore-scripts"]] {
+            let install = with(args);
+            let v_repeat = h.path(&format!("wsscripts-{tag}-{}-vanilla", args.len()));
+            let h_repeat = h.path(&format!("wsscripts-{tag}-{}-hooked", args.len()));
+            for dir in [&v_repeat, &h_repeat] {
+                copy_dir_recursive(&template, dir);
+                h.vanilla(dir, &ci);
+                fs::remove_file(dir.join("scripts.log")).ok();
+            }
+            h.vanilla(&v_repeat, &install);
+            let out = h.hooked(&h_repeat, &install);
+            if modern {
+                assert_eq!(
+                    status(&out).as_deref(),
+                    Some("noop"),
+                    "{label} {args:?}: expected a no-op:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert_parity(&v_repeat, &h_repeat, &format!("{label} {args:?}"));
+            assert_eq!(
+                sorted(read_scripts_log(&h_repeat)),
+                sorted(read_scripts_log(&v_repeat)),
+                "{label} {args:?}: scripts run"
+            );
+        }
+    }
+}
+
+/// A repeat `npm install` rebuilds every unchanged link the project manages, and `bin-links`
+/// links a non-top node's bins with `force`, so a link can re-point a `.bin` entry that a package
+/// claimed first in `npm ci` (#120). Under `linked`, `a-pw-test`'s store folder gets `pw-core`'s
+/// `pw` through its store link. Under `hoisted`, workspace links re-point root `.bin` entries.
+#[test]
+fn repeat_install_relinks_competing_bins_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    for strategy in ["linked", "hoisted"] {
+        let label = format!("competing bins ({strategy})");
+        let template = h.path(&format!("bins-{strategy}-template"));
+        h.write_npmrc_at(&template, &format!("install-strategy={strategy}\n"));
+        write_json_at(
+            &template,
+            "package.json",
+            &json!({
+                "name": "competing-bins",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "a-pw-test": "1.0.0", "zz-tool": "1.0.0", "ws-tool": "*" },
+                "optionalDependencies": { "ws-pw-opt": "*" }
+            }),
+        );
+        // Under `linked`, `ws-tool`'s dependency gives it a `node_modules` tree.
+        for (ws, bin, deps) in [
+            ("ws-tool", "tool", json!({ "zz-tool": "1.0.0" })),
+            ("ws-pw-opt", "pw", json!({})),
+        ] {
+            write_json_at(
+                &template,
+                &format!("packages/{ws}/package.json"),
+                &json!({
+                    "name": ws,
+                    "version": "1.0.0",
+                    "bin": { bin: "cli.js" },
+                    "dependencies": deps
+                }),
+            );
+            fs::write(
+                template.join(format!("packages/{ws}/cli.js")),
+                format!("#!/usr/bin/env node\nconsole.log('{ws}');\n"),
+            )
+            .unwrap();
+        }
+        h.vanilla(
+            &template,
+            &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+        );
+        let fast = modern || strategy == "hoisted";
+        let expect = |out: &Output, status: &str, what: &str| {
+            if fast {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    err.contains(&format!("fast-path status={status}")),
+                    "{label} {what}: expected Fast-Path {status}:\n{err}"
+                );
+            }
+        };
+        let ci = ["ci", "--no-audit", "--no-fund"];
+
+        let vanilla = h.path(&format!("bins-{strategy}-vanilla"));
+        copy_dir_recursive(&template, &vanilla);
+        h.vanilla(&vanilla, &ci);
+        let hooked = h.path(&format!("bins-{strategy}-hooked"));
+        copy_dir_recursive(&template, &hooked);
+        let out = h.hooked(&hooked, &ci);
+        expect(&out, "done", "ci");
+        assert_dir_parity(&vanilla, &hooked, &format!("{label} ci"));
+        let ci_tree = snapshot_tree(&vanilla.join("node_modules"));
+
+        // A Fast-Path `npm ci` over an existing tree removes the workspace trees it replaced,
+        // which updates their workspace directories. A later `npm install` must still find the
+        // tree up to date, so no workspace directory may be newer than the Hidden Lockfile (npm
+        // allows 10 ms, which removing a large tree can exceed).
+        let mtime = |rel: &str| fs::metadata(hooked.join(rel)).unwrap().modified().unwrap();
+        for (args, status) in [
+            (&ci[..], "done"),
+            (&["install", "--no-audit", "--no-fund"], "noop"),
+        ] {
+            let out = h.hooked(&hooked, args);
+            expect(&out, status, &format!("{args:?} over an existing tree"));
+            if status == "done" {
+                assert_dir_parity(
+                    &vanilla,
+                    &hooked,
+                    &format!("{label} ci over an existing tree"),
+                );
+            }
+            let lockfile = mtime("node_modules/.package-lock.json");
+            for ws in ["packages/ws-tool", "packages/ws-pw-opt"] {
+                assert!(
+                    mtime(ws) <= lockfile,
+                    "{label} {args:?}: {ws} is newer than the Hidden Lockfile"
+                );
+            }
+        }
+
+        // The hooked repeat installs run over the tree plain npm built.
+        let v_repeat = h.path(&format!("bins-{strategy}-vanilla-repeat"));
+        copy_dir_recursive(&template, &v_repeat);
+        h.vanilla(&v_repeat, &ci);
+        for args in [
+            &["install"][..],
+            &["install", "--ignore-scripts"],
+            &["install"],
+        ] {
+            let install: Vec<&str> = args
+                .iter()
+                .chain(&["--no-audit", "--no-fund"])
+                .copied()
+                .collect();
+            h.vanilla(&v_repeat, &install);
+            let out = h.hooked(&vanilla, &install);
+            expect(&out, "noop", &format!("{args:?}"));
+            assert_dir_parity(&v_repeat, &vanilla, &format!("{label} {args:?}"));
+        }
+        // The fixture reaches the case: npm's repeat install re-pointed a `.bin` link.
+        assert_ne!(
+            snapshot_tree(&v_repeat.join("node_modules")),
+            ci_tree,
+            "{label}: npm's repeat install should re-point a .bin link"
+        );
+    }
+}
+
+/// npm links each `rebuild.js` pass's bins after the pass's `preinstall` scripts (and, in the
+/// links pass, `prepare`), and before its `install` and `postinstall` (`#build`). A repeat
+/// `npm install` rebuilds every unchanged link, so the `ws-tool` workspace link re-points the
+/// `tool` bin that `bin-host` claimed first in `npm ci`: its `preinstall` and `prepare` still see
+/// `bin-host`'s, and its `install` and `postinstall` its own. Under `hoisted` that is the root
+/// `.bin` in the links pass. Under `linked`, it is the store link in `bin-host`'s store folder,
+/// in the deps pass, where the workspace's scripts run for each store link to it. A pass whose
+/// only scripts run before its bin phase still links it, and a failing `preinstall` stops the
+/// install before it.
+#[test]
+fn repeat_install_relinks_bins_between_scripts_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+    let fail = format!("{BIN_OBSERVER} && node -e \"process.exit(1)\"");
+
+    for strategy in ["hoisted", "linked"] {
+        let fast = modern || strategy == "hoisted";
+        for (variant, scripts) in [
+            (
+                "all",
+                json!({
+                    "preinstall": BIN_OBSERVER,
+                    "prepare": BIN_OBSERVER,
+                    "install": BIN_OBSERVER,
+                    "postinstall": BIN_OBSERVER,
+                }),
+            ),
+            ("preinstall-only", json!({ "preinstall": BIN_OBSERVER })),
+            (
+                "failing-preinstall",
+                json!({ "preinstall": fail, "install": BIN_OBSERVER }),
+            ),
+        ] {
+            let name = format!("binphase-{strategy}-{variant}");
+            let template = h.path(&format!("{name}-template"));
+            h.write_npmrc_at(&template, &format!("install-strategy={strategy}\n"));
+            write_json_at(
+                &template,
+                "package.json",
+                &json!({
+                    "name": "bin-phase",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": { "bin-host": "1.0.0", "ws-tool": "*" }
+                }),
+            );
+            write_json_at(
+                &template,
+                "packages/ws-tool/package.json",
+                &json!({
+                    "name": "ws-tool",
+                    "version": "1.0.0",
+                    "bin": { "tool": "cli.js" },
+                    "scripts": scripts,
+                }),
+            );
+            // Not executable, so linking the bin has to fix its mode as `bin-links` does.
+            let cli = template.join("packages/ws-tool/cli.js");
+            fs::write(&cli, "#!/usr/bin/env node\nconsole.log('ws-tool');\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            h.vanilla(
+                &template,
+                &[
+                    "install",
+                    "--package-lock-only",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                ],
+            );
+
+            // npm 12 runs a linked workspace's scripts only with `--dangerously-allow-all-scripts`.
+            let tags: &[(&str, &[&'static str])] = if strategy == "linked" {
+                &[
+                    ("default", &[]),
+                    ("allow-all", &["--dangerously-allow-all-scripts"]),
+                ]
+            } else {
+                &[("default", &[])]
+            };
+            for (tag, extra) in tags {
+                let label = format!("bin phase ({strategy}, {variant}, {tag})");
+                // `--foreground-scripts` runs one script at a time, in npm's queue order.
+                let with = |command: &'static str| -> Vec<&'static str> {
+                    [command, "--foreground-scripts"]
+                        .iter()
+                        .chain(extra.iter())
+                        .chain(&["--no-audit", "--no-fund"])
+                        .copied()
+                        .collect()
+                };
+                let vanilla = h.path(&format!("{name}-{tag}-vanilla"));
+                let hooked = h.path(&format!("{name}-{tag}-hooked"));
+                let mut ci = with("ci");
+                if variant == "failing-preinstall" {
+                    ci.push("--ignore-scripts");
+                }
+                for dir in [&vanilla, &hooked] {
+                    copy_dir_recursive(&template, dir);
+                    h.vanilla(dir, &ci);
+                    fs::remove_file(dir.join("bins.log")).ok();
+                }
+                let v_out = h.vanilla_output(&vanilla, &with("install"));
+                let out = h.hooked_output(&hooked, &with("install"));
+                if fast {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        err.contains("fast-path status=noop"),
+                        "{label}: expected a no-op:\n{err}"
+                    );
+                }
+                assert_eq!(
+                    out.status.code(),
+                    v_out.status.code(),
+                    "{label}: exit code\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_dir_parity(&vanilla, &hooked, &label);
+                assert_ws_nm_parity(&vanilla, &hooked, "packages/ws-tool", &label);
+                let v_log = fs::read_to_string(vanilla.join("bins.log")).unwrap_or_default();
+                assert_eq!(
+                    fs::read_to_string(hooked.join("bins.log")).unwrap_or_default(),
+                    v_log,
+                    "{label}: what each script saw"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = |dir: &Path| {
+                        fs::metadata(dir.join("packages/ws-tool/cli.js"))
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o777
+                    };
+                    assert_eq!(mode(&hooked), mode(&vanilla), "{label}: bin target mode");
+                }
+
+                // The fixture reaches the case: npm's scripts saw `tool` switch providers. npm 12
+                // skips a linked workspace's scripts by default.
+                if fast && variant == "all" && (strategy == "hoisted" || !extra.is_empty()) {
+                    let seen: Vec<(String, Value)> = v_log
+                        .lines()
+                        .map(|line| {
+                            let entry: Value = serde_json::from_str(line).unwrap();
+                            let at = if strategy == "linked" {
+                                entry[3].clone()
+                            } else {
+                                entry[2].clone()
+                            };
+                            (entry[0].as_str().unwrap().to_owned(), at)
+                        })
+                        .collect();
+                    let target = |event: &str| {
+                        seen.iter()
+                            .find(|(ev, _)| ev == event)
+                            .map(|(_, at)| at.to_string())
+                            .unwrap_or_default()
+                    };
+                    assert!(
+                        target("preinstall").contains("bin-host")
+                            && target("install").contains("ws-tool"),
+                        "{label}: npm's scripts should see the bin phase re-point `tool`: {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A Fast-Path Install links every bin before any script runs, except one whose target is still
+/// missing, as `bin-links` skips those. npm links a pass's bins after its `preinstall` scripts
+/// (and, in the links pass, `prepare`), so a bin target a `preinstall` creates is linked, and made
+/// executable, before `install` runs. Under `hoisted` the workspace link is in the links pass,
+/// and under `linked` the store link to it in the deps pass.
+#[test]
+fn preinstall_created_bins_link_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+    let observe = r#"node -e "const fs = require('fs'), p = require('path'), link = p.join(process.env.INIT_CWD, 'node_modules/.bin/made'); let seen = null; try { seen = fs.readlinkSync(link); } catch {} fs.appendFileSync(p.join(process.env.INIT_CWD, 'bins.log'), JSON.stringify([process.env.npm_lifecycle_event, seen]) + '\n')""#;
+    let create = format!(
+        "{observe} && node -e \"require('fs').writeFileSync('made.js', '#!/usr/bin/env node\\n', {{ mode: 0o644 }})\""
+    );
+
+    for strategy in ["hoisted", "linked"] {
+        let label = format!("preinstall-created bin ({strategy})");
+        let template = h.path(&format!("made-{strategy}-template"));
+        h.write_npmrc_at(&template, &format!("install-strategy={strategy}\n"));
+        write_json_at(
+            &template,
+            "package.json",
+            &json!({
+                "name": "made-bins",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "ws-made": "*" }
+            }),
+        );
+        write_json_at(
+            &template,
+            "packages/ws-made/package.json",
+            &json!({
+                "name": "ws-made",
+                "version": "1.0.0",
+                "bin": { "made": "made.js" },
+                "scripts": { "preinstall": create, "install": observe }
+            }),
+        );
+        h.vanilla(
+            &template,
+            &[
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ],
+        );
+        let ci = [
+            "ci",
+            "--foreground-scripts",
+            "--dangerously-allow-all-scripts",
+            "--no-audit",
+            "--no-fund",
+        ];
+        let vanilla = h.path(&format!("made-{strategy}-vanilla"));
+        copy_dir_recursive(&template, &vanilla);
+        h.vanilla(&vanilla, &ci);
+        let hooked = h.path(&format!("made-{strategy}-hooked"));
+        copy_dir_recursive(&template, &hooked);
+        let out = h.hooked(&hooked, &ci);
+        if modern || strategy == "hoisted" {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("fast-path status=done"),
+                "{label}: expected Fast-Path done:\n{err}"
+            );
+        }
+        assert_dir_parity(&vanilla, &hooked, &label);
+        let v_log = fs::read_to_string(vanilla.join("bins.log")).unwrap_or_default();
+        assert_eq!(
+            fs::read_to_string(hooked.join("bins.log")).unwrap_or_default(),
+            v_log,
+            "{label}: what each script saw"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |dir: &Path| {
+                fs::metadata(dir.join("packages/ws-made/made.js"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&hooked), mode(&vanilla), "{label}: bin target mode");
+        }
+        if modern || strategy == "hoisted" {
+            assert!(
+                v_log.contains(r#"["install","../ws-made/made.js"]"#),
+                "{label}: npm should link the bin before `install`: {v_log}"
+            );
+        }
+    }
+}
+
+/// On a repeat `npm install`, a workspace's `prepare` script can delete a `.bin` symlink that was
+/// already pointing at the expected target before scripts ran. npm's links-pass bin phase re-links
+/// it before `install` runs, so `install` can invoke the bin and succeed; the Fast-Path must keep
+/// deferred bin candidates so `linkBinPhase` restores the link on disk too.
+#[test]
+fn repeat_install_restores_bin_removed_by_prepare_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("prepare-removed-bin-template");
+    h.write_npmrc_at(&template, "install-strategy=hoisted\n");
+    write_json_at(
+        &template,
+        "package.json",
+        &json!({
+            "name": "prepare-removed-bin",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+        }),
+    );
+    write_json_at(
+        &template,
+        "packages/ws-tool/package.json",
+        &json!({
+            "name": "ws-tool",
+            "version": "1.0.0",
+            "bin": { "tool": "cli.js" },
+            "scripts": {
+                "prepare": "node -e \"require('fs').rmSync(require('path').join(process.env.INIT_CWD, 'node_modules/.bin/tool'), { force: true })\"",
+                "install": "tool"
+            },
+        }),
+    );
+    let cli = template.join("packages/ws-tool/cli.js");
+    fs::write(
+        &cli,
+        "#!/usr/bin/env node\nrequire('fs').appendFileSync(require('path').join(process.env.INIT_CWD, 'ran.log'), 'ok\\n');\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    h.vanilla(
+        &template,
+        &[
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+
+    let vanilla = h.path("prepare-removed-bin-vanilla");
+    let hooked = h.path("prepare-removed-bin-hooked");
+    for dir in [&vanilla, &hooked] {
+        copy_dir_recursive(&template, dir);
+        h.vanilla(dir, &["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+    }
+
+    let v_out = h.vanilla_output(&vanilla, &["install", "--no-audit", "--no-fund"]);
+    let out = h.hooked_output(&hooked, &["install", "--no-audit", "--no-fund"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("fast-path status=noop"),
+        "expected no-op:\n{err}"
+    );
+    assert_eq!(
+        out.status.code(),
+        v_out.status.code(),
+        "exit code mismatch:\nvanilla: {}\nhooked: {err}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    assert!(
+        v_out.status.success(),
+        "vanilla should succeed:\n{}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(hooked.join("ran.log")).unwrap_or_default(),
+        fs::read_to_string(vanilla.join("ran.log")).unwrap_or_default(),
+        "tool execution log"
+    );
+    assert_dir_parity(&vanilla, &hooked, "prepare-removed-bin");
 }

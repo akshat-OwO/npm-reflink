@@ -7,11 +7,13 @@ use std::{
 
 use npm_reflink_core::{
     eligibility::{
-        Eligibility, IneligibleReason, InstallCommand, NpmConfig, NpmRuntime, OmitType,
-        PlannedNodeKind, Platform, evaluate_dir, evaluate_dir_all_reasons, group_reasons,
+        Eligibility, IneligibleReason, InstallCommand, IntegrityDirs, NpmConfig, NpmRuntime,
+        OmitType, PlannedNodeKind, Platform, evaluate_dir, evaluate_dir_all_reasons,
+        evaluate_dir_with_integrity_dirs, group_reasons,
     },
     lockfile::{Lockfile, ProjectManifests},
 };
+use serde_json::json;
 use tempfile::TempDir;
 
 #[cfg(test)]
@@ -250,6 +252,26 @@ fn npm_runtime_with_version(version: &str) -> (TempDir, NpmRuntime) {
     (install, runtime)
 }
 
+/// [`npm_runtime_with_version`] on Node 26.14 whose Arborist has the modern linked layout that
+/// `NpmRuntime::supports_modern_linked_layout` probes for, as npm 11.21+ and 12 do.
+#[cfg(test)]
+fn modern_linked_npm_runtime(version: &str) -> (TempDir, NpmRuntime) {
+    let (install, mut runtime) = npm_runtime_with_version(version);
+    runtime.node_version = Some("v26.14.0".to_owned());
+    let arborist_dir = runtime
+        .npm_dir
+        .join("node_modules/@npmcli/arborist/lib/arborist");
+    fs::create_dir_all(&arborist_dir).unwrap();
+    fs::write(arborist_dir.join("reify.js"), "#saveLinkedHiddenLockfile").unwrap();
+    fs::write(
+        arborist_dir.join("isolated-reifier.js"),
+        "isUndeclaredWorkspaceLink peerDependenciesMeta",
+    )
+    .unwrap();
+    fs::write(arborist_dir.join("rebuild.js"), "NODE_PATH").unwrap();
+    (install, runtime)
+}
+
 /// Sets (or replaces) a field on one `packages` entry of a `package-lock.json`.
 #[cfg(test)]
 fn set_lock_entry_field(
@@ -355,7 +377,8 @@ fn golden_typescript_is_eligible_and_filters_platforms_deterministically() {
 }
 
 #[test]
-fn golden_gutenberg_is_ineligible_due_to_install_strategy_linked() {
+fn golden_gutenberg_falls_back_without_modern_linked_layout() {
+    // `no_npm_runtime()` has no Arborist to probe, as on npm 10 and older npm 11.
     let dir = fixtures_dir().join("gutenberg");
     let platform = Platform::new("darwin", "arm64", None::<String>);
     let decision = evaluate_dir(
@@ -371,6 +394,372 @@ fn golden_gutenberg_is_ineligible_due_to_install_strategy_linked() {
         Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
             strategy: "linked".to_owned(),
         })
+    );
+}
+
+/// A checkout of the Gutenberg fixture: the root files plus every workspace's `package.json`,
+/// written from its lockfile entry. Returns the checkout and the lockfile entries.
+#[cfg(test)]
+fn gutenberg_checkout() -> (TempDir, serde_json::Map<String, serde_json::Value>) {
+    let src = fixtures_dir().join("gutenberg");
+    let checkout = TempDir::new().unwrap();
+    copy_dir_recursive(&src, checkout.path());
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(src.join("package-lock.json")).unwrap()).unwrap();
+    let packages = lock["packages"].as_object().unwrap().clone();
+    for (loc, entry) in &packages {
+        if loc.is_empty() || loc.starts_with("node_modules/") || loc.contains("/node_modules/") {
+            continue;
+        }
+        let mut manifest = entry.as_object().unwrap().clone();
+        for lock_only in ["hasInstallScript", "dev", "optional", "devOptional", "peer"] {
+            manifest.remove(lock_only);
+        }
+        let ws_dir = checkout.path().join(loc);
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    (checkout, packages)
+}
+
+#[test]
+fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
+    use npm_reflink_core::integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest};
+
+    let (checkout, packages) = gutenberg_checkout();
+    // `packages/scripts` has an optional peer on the `@wordpress/env` workspace, which Arborist
+    // resolves to an external proxy with no link. `packages/wp-build` also lists its optional peer
+    // `@wordpress/theme` in `devDependencies`, and the dev edge replaces the peer edge.
+    assert_eq!(
+        packages["packages/scripts"]["peerDependenciesMeta"]["@wordpress/env"]["optional"],
+        true
+    );
+    assert_eq!(packages["node_modules/@wordpress/env"]["link"], true);
+    assert!(packages["packages/wp-build"]["devDependencies"]["@wordpress/theme"].is_string());
+
+    // A warm machine has the SHA-512 of the lockfile's sha1-only tarballs in the integrity memo.
+    let store = checkout.path().join(".store");
+    let memo = IntegrityMemo::new(&store);
+    for entry in packages.values() {
+        let Some(sha1) = entry["integrity"]
+            .as_str()
+            .and_then(Sha1Digest::parse_sri_only)
+        else {
+            continue;
+        };
+        memo.put(
+            &MemoKey::Sha1(sha1),
+            FoundIntegrity {
+                sha512: npm_reflink_core::store::Integrity::from_sha512_bytes([7; 64]),
+                sha1: Some(sha1),
+            },
+        )
+        .unwrap();
+    }
+    let dirs = IntegrityDirs {
+        store_dir: Some(store),
+        cacache_dir: None,
+    };
+
+    for version in ["11.21.3", "12.2.3"] {
+        let (_npm, runtime) = modern_linked_npm_runtime(version);
+        for argv in [&["ci"][..], &["install"], &["ci", "--omit=optional"]] {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            let decision = evaluate_dir_with_integrity_dirs(
+                checkout.path(),
+                None,
+                &argv,
+                Platform::new("darwin", "arm64", None::<String>),
+                &empty_env(),
+                None,
+                Some(&runtime),
+                &dirs,
+            )
+            .decision;
+            let Eligibility::Eligible(plan) = decision else {
+                panic!(
+                    "npm {version} {argv:?}: expected Gutenberg to be eligible, got {decision:?}"
+                );
+            };
+            let linked = plan.linked.as_deref().expect("a linked plan");
+            assert!(!linked.store_containers.is_empty());
+            let paths: BTreeSet<&str> = plan.nodes.iter().map(|n| n.path.as_str()).collect();
+            assert!(
+                paths.contains("node_modules/@wordpress/scripts"),
+                "npm {version} {argv:?}"
+            );
+            assert!(
+                !paths.contains("packages/scripts/node_modules/@wordpress/env"),
+                "npm {version} {argv:?}"
+            );
+            assert!(
+                paths.contains("packages/wp-build/node_modules/@wordpress/theme"),
+                "npm {version} {argv:?}"
+            );
+        }
+    }
+}
+
+/// A linked project whose optional edges target workspaces: the root's and `ws-a`'s
+/// `optionalDependencies`, `ws-d`'s optional peer, and the registry package `ext`'s
+/// `optionalDependencies` all name the `ws-b` workspace, which `ext` and `ws-c` also need.
+#[cfg(test)]
+fn write_optional_workspace_project(dir: &std::path::Path) {
+    let write = |rel: &str, value: serde_json::Value| {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    };
+    let ws = [
+        (
+            "ws-a",
+            json!({"version": "1.0.0", "optionalDependencies": {"ws-b": "*"}}),
+        ),
+        (
+            "ws-b",
+            json!({"version": "2.0.0", "bin": {"wsb": "bin/run.js"}}),
+        ),
+        (
+            "ws-c",
+            json!({"version": "1.0.0", "dependencies": {"ws-b": "*"}}),
+        ),
+        (
+            "ws-d",
+            json!({
+                "version": "1.0.0",
+                "peerDependencies": {"ws-b": "^2.0.0"},
+                "peerDependenciesMeta": {"ws-b": {"optional": true}}
+            }),
+        ),
+    ];
+    let root = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": {"ext": "1.0.0"},
+        "optionalDependencies": {"ws-b": "*"}
+    });
+    write("package.json", root.clone());
+    let mut packages = serde_json::Map::new();
+    packages.insert(String::new(), root);
+    packages.insert(
+        "node_modules/ext".to_owned(),
+        json!({
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/ext/-/ext-1.0.0.tgz",
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+            "dependencies": {"ws-c": "^1.0.0"},
+            "optionalDependencies": {"ws-b": "^2.0.0"}
+        }),
+    );
+    for (name, entry) in ws {
+        let mut manifest = entry.clone();
+        manifest["name"] = json!(name);
+        write(&format!("packages/{name}/package.json"), manifest);
+        packages.insert(
+            format!("node_modules/{name}"),
+            json!({"resolved": format!("packages/{name}"), "link": true}),
+        );
+        packages.insert(format!("packages/{name}"), entry);
+    }
+    write(
+        "package-lock.json",
+        json!({"name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    fs::write(dir.join(".npmrc"), "install-strategy=linked\n").unwrap();
+}
+
+#[test]
+fn linked_optional_edges_to_workspaces_match_arborist() {
+    let dir = TempDir::new().unwrap();
+    write_optional_workspace_project(dir.path());
+
+    // `node_modules/.store` and link layout from `IsolatedReifier#createIsolatedTree` on npm
+    // 11.21.3 and 12.2.3. An optional edge to a workspace gets no link, but its target still feeds
+    // `ext`'s store key as `ws-b@2.0.0::null`, and `ext`'s edge to `ws-c` as `ws-c@undefined::null`.
+    let store = "node_modules/.store/ext@1.0.0-jE81bCUe7ign6nbGUNWrSw/node_modules";
+    let layout = |omit_optional: bool| {
+        let mut nodes = vec![
+            (format!("{store}/ext"), None),
+            (format!("{store}/ws-c"), Some("packages/ws-c".to_owned())),
+            ("node_modules/ext".to_owned(), Some(format!("{store}/ext"))),
+            (
+                "packages/ws-c/node_modules/ws-b".to_owned(),
+                Some("packages/ws-b".to_owned()),
+            ),
+        ];
+        if !omit_optional {
+            nodes.push((
+                "node_modules/ws-b".to_owned(),
+                Some("packages/ws-b".to_owned()),
+            ));
+        }
+        nodes.sort();
+        nodes
+    };
+
+    for version in ["11.21.3", "12.2.3"] {
+        let (_npm, runtime) = modern_linked_npm_runtime(version);
+        for (argv, omit_optional) in [
+            (&["ci"][..], false),
+            (&["install"], false),
+            (&["ci", "--omit=optional"], true),
+        ] {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            let decision = evaluate_dir(
+                dir.path(),
+                &argv,
+                Platform::new("darwin", "arm64", None::<String>),
+                &empty_env(),
+                None,
+                Some(&runtime),
+            );
+            let Eligibility::Eligible(plan) = decision else {
+                panic!("npm {version} {argv:?}: expected eligible, got {decision:?}");
+            };
+            let mut nodes: Vec<(String, Option<String>)> = plan
+                .nodes
+                .iter()
+                .map(|n| {
+                    let target = match &n.kind {
+                        PlannedNodeKind::Link { link_target } => Some(link_target.clone()),
+                        _ => None,
+                    };
+                    (n.path.clone(), target)
+                })
+                .collect();
+            nodes.sort();
+            assert_eq!(nodes, layout(omit_optional), "npm {version} {argv:?}");
+
+            let linked = plan.linked.as_deref().expect("a linked plan");
+            let declared: Vec<(&str, bool)> = linked
+                .workspaces
+                .values()
+                .map(|w| (w.name.as_str(), w.declared_at_root))
+                .collect();
+            assert_eq!(
+                declared,
+                [
+                    ("ws-a", false),
+                    ("ws-b", !omit_optional),
+                    ("ws-c", false),
+                    ("ws-d", false)
+                ],
+                "npm {version} {argv:?}"
+            );
+        }
+    }
+}
+
+/// When several lockfile entries share a `node_modules/.store` key, npm takes the one
+/// `makeIdealGraph` reaches first (`isolated-reifier.js#L108-L130`, `L393-L401`).
+#[test]
+fn linked_store_entry_source_follows_arborist_traversal() {
+    let entry = |name: &str, version: &str, extra: serde_json::Value| {
+        let mut e = json!({
+            "version": version,
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+        });
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        e
+    };
+    // `x` and `y` each nest `leaf@1.0.0` under the same store key.
+    let shared = || {
+        serde_json::Map::from_iter([
+            (
+                "node_modules/leaf".to_owned(),
+                entry("leaf", "2.0.0", json!({})),
+            ),
+            (
+                "node_modules/x".to_owned(),
+                entry("x", "1.0.0", json!({"dependencies": {"leaf": "1.0.0"}})),
+            ),
+            (
+                "node_modules/x/node_modules/leaf".to_owned(),
+                entry("leaf", "1.0.0", json!({})),
+            ),
+            (
+                "node_modules/y".to_owned(),
+                entry("y", "1.0.0", json!({"dependencies": {"leaf": "1.0.0"}})),
+            ),
+            (
+                "node_modules/y/node_modules/leaf".to_owned(),
+                entry("leaf", "1.0.0", json!({})),
+            ),
+        ])
+    };
+    let source_of_leaf =
+        |root: serde_json::Value, extra: serde_json::Map<String, serde_json::Value>| {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("package.json"), root.to_string()).unwrap();
+            fs::write(dir.path().join(".npmrc"), "install-strategy=linked\n").unwrap();
+            let mut packages = serde_json::Map::new();
+            packages.insert(String::new(), root);
+            packages.extend(shared());
+            packages.extend(extra);
+            let lock = json!({"lockfileVersion": 3, "requires": true, "packages": packages});
+            fs::write(dir.path().join("package-lock.json"), lock.to_string()).unwrap();
+            let (_npm, runtime) = modern_linked_npm_runtime("11.21.3");
+            let decision = evaluate_dir(
+                dir.path(),
+                &["ci".to_owned()],
+                Platform::new("darwin", "arm64", None::<String>),
+                &empty_env(),
+                None,
+                Some(&runtime),
+            );
+            let Eligibility::Eligible(plan) = decision else {
+                panic!("expected eligible, got {decision:?}");
+            };
+            let linked = plan.linked.expect("a linked plan");
+            linked.source_lockfile_paths
+            ["node_modules/.store/leaf@1.0.0-1JP792VP3kzaDVTxkyOKzw/node_modules/leaf"]
+            .clone()
+        };
+
+    // `host` lists `y` as a peer, then `x` and `y` as dependencies: the `y` edge replaces the
+    // peer edge and moves after `x` (`edge.js#L99`), so the LIFO walk reaches `y` first.
+    assert_eq!(
+        source_of_leaf(
+            json!({"name": "ra", "version": "1.0.0", "dependencies": {"host": "1.0.0"}}),
+            serde_json::Map::from_iter([(
+                "node_modules/host".to_owned(),
+                entry(
+                    "host",
+                    "1.0.0",
+                    json!({"dependencies": {"x": "1.0.0", "y": "1.0.0"}, "peerDependencies": {"y": "1.0.0"}}),
+                ),
+            )]),
+        ),
+        "node_modules/y/node_modules/leaf"
+    );
+    // `plat` fails the platform check, so it is inert, but the walk still follows its edge to `x`
+    // before the root's edge to `y`.
+    assert_eq!(
+        source_of_leaf(
+            json!({
+                "name": "rb",
+                "version": "1.0.0",
+                "dependencies": {"x": "1.0.0", "y": "1.0.0", "leaf": "2.0.0"},
+                "optionalDependencies": {"plat": "1.0.0"}
+            }),
+            serde_json::Map::from_iter([(
+                "node_modules/plat".to_owned(),
+                entry(
+                    "plat",
+                    "1.0.0",
+                    json!({"optional": true, "os": ["none"], "dependencies": {"x": "1.0.0"}}),
+                ),
+            )]),
+        ),
+        "node_modules/x/node_modules/leaf"
     );
 }
 

@@ -8,6 +8,8 @@
 //! - Within each pass, nodes are sorted by `(depth, Intl.Collator('en').compare(a.path, b.path))`
 //!   (`rebuild.js#L6, L18, L389`, `@isaacs/string-locale-compare` `index.js#L5-L8`).
 //! - First package claiming a `.bin/<name>` destination wins (`bin-links/lib/link-gently.js#L30-L39`).
+//! - An `npm install` over an up-to-date tree rebuilds only links (`reify.js` `[_build]`), which
+//!   claim their `.bin` entries again with `force` (see [`plan_rebuilt_link_bins`]).
 //! - Bin targets are relative symlinks from `<nm>/.bin/<name>` to `<node_path>/<target>`
 //!   (`bin-links/lib/link-bins.js#L12-L17`, `bin-links/lib/bin-target.js`).
 //! - Targets escaping their package root are rejected.
@@ -24,6 +26,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -57,7 +60,8 @@ pub enum BinLinksError {
 }
 
 /// Deterministic specification of a single `.bin` symlink to create.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlannedBinLink {
     /// POSIX relative path of the symlink from the project root (e.g. `node_modules/.bin/tsc`).
     pub link_rel_path: String,
@@ -70,10 +74,37 @@ pub struct PlannedBinLink {
     /// Normalized target file path relative to the package root (e.g. `bin/cli.js`).
     pub target_rel_in_pkg: String,
     /// When the owning node is a workspace link, its workspace target directory relative to `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_target: Option<String>,
     /// When the owning node is a linked-strategy store link (`isStoreLink`), the materialized
     /// store package path inside `node_modules/.store/...` relative to `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_target: Option<String>,
+}
+
+impl PlannedBinLink {
+    /// The package folder the bin target lives in, relative to `cwd`: a link's target, or the
+    /// owning node itself.
+    pub fn package_rel(&self) -> &str {
+        match (&self.workspace_target, &self.store_target) {
+            (Some(ws_rel), _) => ws_rel,
+            (None, Some(store_rel)) => store_rel,
+            (None, None) => &self.node_path,
+        }
+    }
+
+    /// Whether npm links this bin in the links pass (a workspace link that isn't a store link,
+    /// `rebuild.js` `linkNodes`) rather than the deps pass (packages and store links, including
+    /// a store link to a workspace).
+    pub fn in_links_pass(&self, plan: &Plan) -> bool {
+        self.workspace_target.is_some() && !plan.is_store_link(&self.node_path)
+    }
+
+    /// Whether the `.bin` entry at `cwd` already points where this link would.
+    pub fn is_in_place(&self, cwd: &Path) -> bool {
+        fs::read_link(join_posix(cwd, &self.link_rel_path))
+            .is_ok_and(|current| current == Path::new(&self.symlink_target))
+    }
 }
 
 /// Computes the deterministic, conflict-resolved list of `.bin` symlinks for `plan`.
@@ -81,6 +112,23 @@ pub struct PlannedBinLink {
 /// Mirrors `rebuild.js#L18, L56-L74, L103-L140, L379-L396` and
 /// `bin-links/lib/link-gently.js#L30-L39`.
 pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError> {
+    plan_bins_of(plan, false)
+}
+
+/// Computes the `.bin` links an `npm install` over an up-to-date tree leaves.
+///
+/// With nothing to add or change, `reify.js` `[_build]` rebuilds only the unchanged links the
+/// project manages (`linkedFromRoot`): every workspace link, and under `install-strategy=linked`
+/// every store link. It doesn't rebuild packages. `bin-links` links a non-top node's bins with
+/// `force` (`index.js`), so these links claim their `.bin` entries again, in `rebuild.js` order
+/// with the first claimant winning, and replace what a package claimed first in `npm ci`. For
+/// example, a store package and its dependency both declaring a bin: `npm ci` links the package
+/// that sorts first, and a repeat `npm install` the dependency, through its store link.
+pub fn plan_rebuilt_link_bins(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError> {
+    plan_bins_of(plan, true)
+}
+
+fn plan_bins_of(plan: &Plan, links_only: bool) -> Result<Vec<PlannedBinLink>, BinLinksError> {
     let mut dep_nodes: Vec<&PlannedNode> = Vec::new();
     let mut link_nodes: Vec<&PlannedNode> = Vec::new();
 
@@ -89,11 +137,15 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
             continue;
         }
         match node.kind {
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => dep_nodes.push(node),
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {
+                if !links_only {
+                    dep_nodes.push(node);
+                }
+            }
             // Mirrors `rebuild.js#L178`: `--no-rebuild-bundle` skips adding `inDepBundle`
             // descendants to the build queue, so neither their `.bin` links nor their scripts run.
             PlannedNodeKind::Bundled { .. } => {
-                if plan.rebuild_bundle {
+                if plan.rebuild_bundle && !links_only {
                     dep_nodes.push(node);
                 }
             }
@@ -209,51 +261,8 @@ pub fn materialize_bin_links(
         };
 
         // Mirrors `bin-links/lib/link-gently.js#L46-L52`: missing target file is skipped silently.
-        match fs::symlink_metadata(&target_abs) {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(BinLinksError::Io {
-                    operation: "symlink_metadata",
-                    path: target_abs,
-                    source,
-                });
-            }
-        }
-
-        // Reject any target that escapes its package root via symlinks.
-        let canonical_pkg = fs::canonicalize(&pkg_root).map_err(|source| BinLinksError::Io {
-            operation: "canonicalize",
-            path: pkg_root.clone(),
-            source,
-        })?;
-        let canonical_target = match fs::canonicalize(&target_abs) {
-            Ok(path) => path,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(BinLinksError::Io {
-                    operation: "canonicalize",
-                    path: target_abs,
-                    source,
-                });
-            }
-        };
-        if !canonical_target.starts_with(&canonical_pkg) {
-            return Err(BinLinksError::UnsafeTarget {
-                package: bin.node_path,
-                bin_name: bin
-                    .link_rel_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-                target: bin.target_rel_in_pkg,
-                reason: format!(
-                    "resolved target `{}` escapes package root `{}`",
-                    canonical_target.display(),
-                    canonical_pkg.display()
-                ),
-            });
+        if !bin_target_exists(&pkg_root, &target_abs, &bin)? {
+            continue;
         }
 
         // Create `.bin` directory lazily only when at least one valid bin is linked into it.
@@ -271,6 +280,155 @@ pub fn materialize_bin_links(
     }
 
     Ok(())
+}
+
+/// Re-points `bins` in the live tree at `cwd`, as `bin-links` does with `force` at a rebuild's bin
+/// phase, and returns how many changed. Mirrors `bin-links/lib/link-gently.js`: a link already
+/// pointing at its target stays, anything else at its path is replaced, and a missing target file
+/// is skipped. A replaced link's target is fixed as in [`materialize_bin_links`]. Each
+/// replacement is an atomic rename, so the `.bin` entry never goes missing.
+///
+/// `bins` may come from the hook (`npm-reflink relink-bins`), so each one must be what
+/// [`plan_bin_links`] would plan: a safe bin name and target, and the symlink text derived from
+/// them.
+pub fn relink_bins(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    umask: Umask,
+) -> Result<usize, BinLinksError> {
+    let mut relinked = 0;
+    for bin in bins {
+        validate_relink(bin)?;
+        let pkg_root = join_posix(cwd, bin.package_rel());
+        let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+        if !bin_target_exists(&pkg_root, &target_abs, bin)? {
+            continue;
+        }
+        if bin.is_in_place(cwd) {
+            continue;
+        }
+        let link_abs = join_posix(cwd, &bin.link_rel_path);
+        let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
+        if fs::symlink_metadata(&bin_dir).is_err() {
+            fs::create_dir_all(&bin_dir).map_err(|source| BinLinksError::Io {
+                operation: "create_dir_all",
+                path: bin_dir.clone(),
+                source,
+            })?;
+            set_dir_mode(&bin_dir, umask)?;
+        }
+        let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = bin_dir.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
+        create_file_symlink(Path::new(&bin.symlink_target), &tmp)?;
+        if let Err(err) = fs::rename(&tmp, &link_abs) {
+            // `rename` can't replace a directory; `link-gently` removes whatever is there.
+            let replaced = fs::remove_dir_all(&link_abs).and_then(|()| fs::rename(&tmp, &link_abs));
+            if replaced.is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(BinLinksError::Io {
+                    operation: "rename",
+                    path: link_abs,
+                    source: err,
+                });
+            }
+        }
+        fix_bin_target(&target_abs, umask)?;
+        relinked += 1;
+    }
+    Ok(relinked)
+}
+
+/// Rejects a bin link [`plan_bin_links`] would never plan: one whose paths leave `cwd`, whose
+/// `.bin` entry isn't in its `.bin` directory, or whose symlink text isn't derived from its owner
+/// and target.
+fn validate_relink(bin: &PlannedBinLink) -> Result<(), BinLinksError> {
+    let bin_name = bin
+        .link_rel_path
+        .strip_prefix(&bin.bin_dir_rel)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or_default();
+    validate_bin_name(&bin.node_path, bin_name, &bin.target_rel_in_pkg)?;
+    validate_bin_rel_target(&bin.node_path, bin_name, &bin.target_rel_in_pkg)?;
+    let inside_cwd = |rel: &str| {
+        !rel.is_empty()
+            && Path::new(rel)
+                .components()
+                .all(|comp| matches!(comp, Component::Normal(_)))
+    };
+    let expected_target = relative_posix_path(
+        &bin.bin_dir_rel,
+        &format!("{}/{}", bin.node_path, bin.target_rel_in_pkg),
+    );
+    if !inside_cwd(&bin.bin_dir_rel)
+        || !inside_cwd(&bin.node_path)
+        || !inside_cwd(bin.package_rel())
+        || bin.symlink_target != expected_target
+    {
+        return Err(BinLinksError::UnsafeTarget {
+            package: bin.node_path.clone(),
+            bin_name: bin_name.to_owned(),
+            target: bin.target_rel_in_pkg.clone(),
+            reason: format!(
+                "`{}` -> `{}` is not a planned bin link",
+                bin.link_rel_path, bin.symlink_target
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Whether `target_abs` exists (`bin-links` skips a bin whose target is missing), rejecting a
+/// target that escapes `pkg_root` through symlinks.
+fn bin_target_exists(
+    pkg_root: &Path,
+    target_abs: &Path,
+    bin: &PlannedBinLink,
+) -> Result<bool, BinLinksError> {
+    match fs::symlink_metadata(target_abs) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(BinLinksError::Io {
+                operation: "symlink_metadata",
+                path: target_abs.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let canonical_pkg = fs::canonicalize(pkg_root).map_err(|source| BinLinksError::Io {
+        operation: "canonicalize",
+        path: pkg_root.to_path_buf(),
+        source,
+    })?;
+    let canonical_target = match fs::canonicalize(target_abs) {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(BinLinksError::Io {
+                operation: "canonicalize",
+                path: target_abs.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !canonical_target.starts_with(&canonical_pkg) {
+        return Err(BinLinksError::UnsafeTarget {
+            package: bin.node_path.clone(),
+            bin_name: bin
+                .link_rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            target: bin.target_rel_in_pkg.clone(),
+            reason: format!(
+                "resolved target `{}` escapes package root `{}`",
+                canonical_target.display(),
+                canonical_pkg.display()
+            ),
+        });
+    }
+    Ok(true)
 }
 
 /// Maps a logical POSIX path relative to `cwd` into the matching staged `node_modules` directory.
@@ -600,6 +758,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -709,6 +868,132 @@ mod tests {
         assert_eq!(planned[0].symlink_target, "../alpha/bin/a.js");
         assert_eq!(planned[1].link_rel_path, "node_modules/.bin/ws-only");
         assert_eq!(planned[1].symlink_target, "../@aaa/ws/bin/only.js");
+    }
+
+    /// `npm ci` links `alpha`'s `tool`, and a repeat `npm install` rebuilds only the workspace
+    /// link, which re-points it. Once it points there, a repeat install changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn repeat_install_relinks_bins_the_rebuilt_links_claim() {
+        let node = |path: &str, kind: PlannedNodeKind, bin: &str| PlannedNode {
+            path: path.to_owned(),
+            name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind,
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::from([("tool".to_owned(), bin.to_owned())]),
+        };
+        let plan = make_plan(vec![
+            node(
+                "node_modules/ws",
+                PlannedNodeKind::Link {
+                    link_target: "packages/ws".to_owned(),
+                },
+                "ws.js",
+            ),
+            node(
+                "node_modules/alpha",
+                PlannedNodeKind::Package {
+                    integrity: "sha512-y".to_owned(),
+                    resolved: None,
+                    derived: None,
+                },
+                "a.js",
+            ),
+        ]);
+        let ci = plan_bin_links(&plan).unwrap();
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].symlink_target, "../alpha/a.js");
+        let rebuilt = plan_rebuilt_link_bins(&plan).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].link_rel_path, "node_modules/.bin/tool");
+        assert_eq!(rebuilt[0].symlink_target, "../ws/ws.js");
+
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        fs::create_dir_all(cwd.join("packages/ws")).unwrap();
+        fs::write(cwd.join("packages/ws/ws.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::create_dir_all(cwd.join("node_modules/alpha")).unwrap();
+        fs::write(cwd.join("node_modules/alpha/a.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink("../../packages/ws", cwd.join("node_modules/ws")).unwrap();
+        std::os::unix::fs::symlink("../alpha/a.js", cwd.join("node_modules/.bin/tool")).unwrap();
+
+        let umask = Umask::new(0o022);
+        assert_eq!(relink_bins(cwd, &rebuilt, umask).unwrap(), 1);
+        assert_eq!(
+            fs::read_link(cwd.join("node_modules/.bin/tool")).unwrap(),
+            Path::new("../ws/ws.js")
+        );
+        assert!(rebuilt[0].is_in_place(cwd));
+        assert_eq!(relink_bins(cwd, &rebuilt, umask).unwrap(), 0);
+        let leftovers: Vec<_> = fs::read_dir(cwd.join("node_modules/.bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, ["tool"]);
+    }
+
+    /// `relink-bins` takes its links from the hook, so it links only what `plan_bin_links` could
+    /// have planned.
+    #[test]
+    fn relink_bins_rejects_links_it_would_never_plan() {
+        let tmp = TempDir::new().unwrap();
+        let planned = PlannedBinLink {
+            link_rel_path: "node_modules/.bin/tool".to_owned(),
+            bin_dir_rel: "node_modules/.bin".to_owned(),
+            symlink_target: "../ws/cli.js".to_owned(),
+            node_path: "node_modules/ws".to_owned(),
+            target_rel_in_pkg: "cli.js".to_owned(),
+            workspace_target: Some("packages/ws".to_owned()),
+            store_target: None,
+        };
+        let umask = Umask::new(0o022);
+        // Nothing on disk: the target is missing, so nothing is linked.
+        assert_eq!(
+            relink_bins(tmp.path(), std::slice::from_ref(&planned), umask).unwrap(),
+            0
+        );
+        for forged in [
+            PlannedBinLink {
+                symlink_target: "../../../etc/passwd".to_owned(),
+                ..planned.clone()
+            },
+            PlannedBinLink {
+                link_rel_path: "node_modules/.bin/../../outside".to_owned(),
+                ..planned.clone()
+            },
+            PlannedBinLink {
+                bin_dir_rel: "../node_modules/.bin".to_owned(),
+                link_rel_path: "../node_modules/.bin/tool".to_owned(),
+                symlink_target: "../../node_modules/ws/cli.js".to_owned(),
+                ..planned.clone()
+            },
+            PlannedBinLink {
+                workspace_target: Some("/tmp".to_owned()),
+                ..planned.clone()
+            },
+            PlannedBinLink {
+                target_rel_in_pkg: "../cli.js".to_owned(),
+                symlink_target: "../cli.js".to_owned(),
+                ..planned.clone()
+            },
+        ] {
+            assert!(
+                matches!(
+                    relink_bins(tmp.path(), std::slice::from_ref(&forged), umask),
+                    Err(BinLinksError::UnsafeTarget { .. })
+                ),
+                "{forged:?}"
+            );
+        }
     }
 
     #[test]

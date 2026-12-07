@@ -345,9 +345,22 @@ pub fn plan_build_candidates(
         .filter(|script| !script.is_workspace)
         .map(|script| script.location.as_str())
         .collect();
+    // Under `install-strategy=linked`, a workspace's scripts run in the deps pass once per store
+    // link to it, so a dependency's script can run after one and see what it changed. The hook
+    // saves built folders before the first workspace script, and such a dependency's build is
+    // neither served nor saved.
+    let after_workspace: BTreeSet<&str> = script_plan
+        .iter()
+        .skip_while(|script| !script.is_workspace)
+        .filter(|script| !script.is_workspace)
+        .map(|script| script.location.as_str())
+        .collect();
 
     let mut candidates = Vec::with_capacity(runs.len());
     for &location in &runs {
+        if after_workspace.contains(location) {
+            continue;
+        }
         let Some(node) = nodes.get(location) else {
             continue;
         };
@@ -1409,6 +1422,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -1449,8 +1463,8 @@ mod tests {
             cwd_rel: location.to_owned(),
             event: LifecycleEvent::Install,
             is_workspace: false,
-            has_bins: false,
             resolved: None,
+            resolved_unset: false,
             integrity: None,
             optional: false,
             dev: false,
@@ -1460,7 +1474,6 @@ mod tests {
             optional_remove_uncounted_paths: Vec::new(),
             optional_remove_bins: Vec::new(),
             node_path: None,
-            bin_link_paths: Vec::new(),
         }
     }
 
@@ -1680,6 +1693,43 @@ mod tests {
         );
         assert_eq!(candidates[0].key.integrity, sri(1));
         assert_eq!(candidates[0].key.lockfile_integrity, Some(sri(1)));
+    }
+
+    /// A dependency whose script runs after a workspace's (a linked workspace's scripts run in
+    /// the deps pass) may see what that script changed, so the build cache leaves it out.
+    #[test]
+    fn candidates_skip_dependencies_scripted_after_a_workspace() {
+        let plan = plan(vec![
+            node("node_modules/p", sri(1)),
+            node("node_modules/q", sri(2)),
+        ]);
+        let packages = packages(&[("node_modules/p", &[], &[]), ("node_modules/q", &[], &[])]);
+        let workspace = PlannedScript {
+            is_workspace: true,
+            ..script("node_modules/ws")
+        };
+        let postinstall = |location: &str| PlannedScript {
+            event: LifecycleEvent::Postinstall,
+            ..script(location)
+        };
+        let scripts = [
+            script("node_modules/p"),
+            workspace,
+            script("node_modules/q"),
+            postinstall("node_modules/p"),
+        ];
+        let candidates =
+            plan_build_candidates(&plan, &packages, &scripts, &[], Path::new("/nonexistent"));
+        assert!(candidates.is_empty(), "{candidates:?}");
+        let candidates = plan_build_candidates(
+            &plan,
+            &packages,
+            &scripts[..3],
+            &[],
+            Path::new("/nonexistent"),
+        );
+        let listed: Vec<_> = candidates.iter().map(|c| c.location.as_str()).collect();
+        assert_eq!(listed, ["node_modules/p"]);
     }
 
     #[test]
