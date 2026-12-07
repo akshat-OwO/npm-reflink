@@ -499,6 +499,7 @@ const FALLBACK_REASONS = {
   'git-key': "a Git dependency's cache key is unknown",
   'bundled-mismatch': "bundled dependencies don't match the lockfile",
   'workspace-allow-scripts': 'a workspace sets allowScripts',
+  'hidden-lockfile-format': "node_modules/.package-lock.json can't be rewritten",
 };
 function fallbackNote(fallback) {
   const status = /^status=\S+ reason=([\s\S]*)$/.exec(fallback);
@@ -760,7 +761,28 @@ function boolEnv(b) {
   return b ? '1' : '';
 }
 
-function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins) {
+// The indent and newline npm infers from JSON text: `json-parse-even-better-errors` matches these
+// two patterns after stripping a BOM, and `Shrinkwrap#toString` falls back to `indent || 2` and
+// `newline || '\n'`. The Rust side detects the same way (`npm_reflink_core::json_format`). Only
+// for a result without `hiddenLockfileFormat`: detecting from a rendered file can't recover an
+// indent that itself holds a line break.
+function jsonFormatOf(text) {
+  const txt = text.replace(/^\uFEFF/, '');
+  const match = txt.match(/^(?:\{\}|\[\])((?:\r?\n)+)?$/) ||
+    txt.match(/^\s*[{[]((?:\r?\n)+)([\s\t]*)/) || [null, '', ''];
+  const newline = match[1] === undefined ? '\n' : match[1];
+  const indent = match[2] === undefined ? '  ' : match[2];
+  return { indent: indent || 2, newline: newline || '\n' };
+}
+
+// Renders `value` the way `Shrinkwrap#toString` does with `format`. `JSON.stringify` keeps the key
+// order the file was read with.
+function stringifyLikeShrinkwrap(value, format) {
+  return `${JSON.stringify(value, null, format.indent)}\n`.replace(/\n/g, format.newline);
+}
+
+// `format` is the `{ indent, newline }` the Fast-Path rendered the Hidden Lockfile with.
+function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins, format) {
   for (const binRel of trashedBins) {
     try {
       fs.rmSync(path.resolve(where, binRel), { recursive: true, force: true });
@@ -790,12 +812,17 @@ function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins
 
   const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
   try {
-    const hidden = JSON.parse(fs.readFileSync(hiddenLockPath, 'utf8'));
+    const text = fs.readFileSync(hiddenLockPath, 'utf8');
+    const hidden = JSON.parse(text);
     if (hidden && hidden.packages && typeof hidden.packages === 'object') {
       for (const loc of trashedLocations) {
         delete hidden.packages[loc];
       }
-      fs.writeFileSync(hiddenLockPath, `${JSON.stringify(hidden, null, 2)}\n`);
+      const keep =
+        format && typeof format.indent === 'string' && typeof format.newline === 'string'
+          ? format
+          : jsonFormatOf(text);
+      fs.writeFileSync(hiddenLockPath, stringifyLikeShrinkwrap(hidden, keep));
     }
   } catch (err) {
     debugLog(`failed to update hidden lockfile after optional failure: ${err && err.message}`);
@@ -8362,7 +8389,14 @@ function installExtractHook(
 
           let effectiveAdded = added;
           if (trashedLocations.size > 0) {
-            pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins);
+            pruneTrashedOptionalDeps(
+              fs,
+              path,
+              where,
+              trashedLocations,
+              trashedBins,
+              result.hiddenLockfileFormat,
+            );
             let trashedCounted = 0;
             for (const loc of trashedLocations) {
               if (!trashedUncountedLocations.has(loc)) {

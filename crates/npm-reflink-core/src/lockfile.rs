@@ -19,6 +19,8 @@ use serde::{
 };
 use thiserror::Error;
 
+use crate::json_format::JsonFormat;
+
 /// Errors returned when reading or parsing a lockfile or package manifest.
 #[derive(Debug, Error)]
 pub enum LockfileError {
@@ -1480,6 +1482,9 @@ fn own_cow_map(
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProjectManifests<'a> {
     pub root: Manifest<'a>,
+    /// The indent and newline npm infers from the root `package.json` text and renders the
+    /// Hidden Lockfile with.
+    pub root_format: JsonFormat,
     pub workspaces: BTreeMap<String, Manifest<'a>>,
 }
 
@@ -1493,6 +1498,7 @@ impl ProjectManifests<'static> {
             source,
         })?;
         let root = Manifest::parse_with_path(&root_raw, &root_path)?.into_owned();
+        let root_format = JsonFormat::detect(&root_raw);
 
         let mut workspaces = BTreeMap::new();
         if let Some(ws_field) = &root.workspaces {
@@ -1547,7 +1553,11 @@ impl ProjectManifests<'static> {
             }
         }
 
-        Ok(Self { root, workspaces })
+        Ok(Self {
+            root,
+            root_format,
+            workspaces,
+        })
     }
 }
 

@@ -1217,6 +1217,7 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
         serde_json::json!({ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } })
             .to_string();
     let scoped_pub_manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&scoped_pub_manifest).unwrap(),
         workspaces: BTreeMap::new(),
     };
@@ -1282,6 +1283,7 @@ fn npm12_install_config_keys_fall_back_via_cli_rc_and_env() {
     //    npm (`edgesIn.size === 0`), so restrictive `allow-remote` must fall back.
     let orphan_manifest = serde_json::json!({ "name": "app", "version": "1.0.0" }).to_string();
     let orphan_manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(&orphan_manifest).unwrap(),
         workspaces: BTreeMap::new(),
     };
@@ -1575,6 +1577,7 @@ fn optional_set_prunes_transitive_optional_deps_and_preserves_shared_deps() {
 
     let lock = Lockfile::parse(lock_json).unwrap();
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
         workspaces: BTreeMap::new(),
     };
@@ -1655,6 +1658,7 @@ fn required_incompatible_platform_and_dev_optional_omit_rules() {
 
     let lock = Lockfile::parse(lock_json).unwrap();
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(pkg_json).unwrap(),
         workspaces: BTreeMap::new(),
     };
@@ -1703,6 +1707,7 @@ fn rejects_file_tarball_remote_url_missing_integrity_sha1_and_accepts_custom_reg
     let base_pkg =
         r#"{ "name": "app", "version": "1.0.0", "dependencies": { "@corp/foo": "1.0.0" } }"#;
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(base_pkg).unwrap(),
         workspaces: BTreeMap::new(),
     };
@@ -2826,6 +2831,7 @@ fn version_qualified_major_overrides_match_real_npm_and_runtime_detection() {
         // must stay conservative, whereas `Some(12)` unambiguously matches `edge.rawSpec`.
         let lockfile = Lockfile::parse(&lock).unwrap();
         let manifests = ProjectManifests {
+            root_format: Default::default(),
             root: npm_reflink_core::lockfile::Manifest::parse(pkg).unwrap(),
             workspaces: BTreeMap::new(),
         };
@@ -4216,6 +4222,7 @@ fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
         let root = npm_reflink_core::lockfile::Manifest::parse(&pkg_s).unwrap();
         let parsed_lock = Lockfile::parse(&lock_s).unwrap();
         let manifests = ProjectManifests {
+            root_format: Default::default(),
             root,
             workspaces: BTreeMap::new(),
         };
@@ -4463,6 +4470,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
 
     const SHA: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(
             r#"{ "name": "app", "version": "1.0.0",
                  "dependencies": { "foo": "1.0.0", "alias": "npm:bar@1.0.0" } }"#,
@@ -4540,6 +4548,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
         .replace("node_modules/alias", "node_modules/@corp/alias");
     let scoped_alias = Lockfile::parse(&scoped_alias_raw).unwrap();
     let scoped_manifests = ProjectManifests {
+        root_format: Default::default(),
         root: npm_reflink_core::lockfile::Manifest::parse(
             r#"{ "name": "app", "version": "1.0.0",
                  "dependencies": { "foo": "1.0.0", "@corp/alias": "npm:bar@1.0.0" } }"#,
@@ -4665,6 +4674,7 @@ fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
     .to_string();
     let lockfile = Lockfile::parse(&lock_json).unwrap();
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: Manifest::parse(
             r#"{
                 "name": "app",
@@ -5616,6 +5626,7 @@ fn optional_dependency_engine_mismatch_prunes_optional_set() {
     .to_string();
     let lock = Lockfile::parse(&lock_json).unwrap();
     let manifests = ProjectManifests {
+        root_format: Default::default(),
         root: root_manifest,
         workspaces: BTreeMap::new(),
     };

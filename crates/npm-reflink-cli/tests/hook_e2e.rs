@@ -2762,20 +2762,28 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     );
     let reg = LocalTarballRegistry::start(routes);
 
-    let setup_opt_proj = |dir: &Path| {
+    let setup_opt_proj = |dir: &Path, blank_line: bool| {
         fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
+        // Tabs and CRLF, which npm renders the Hidden Lockfile with, and which the prune step
+        // after the optional failure must keep. With `blank_line`, a whitespace-only line after
+        // the `{` puts a line break into the indent npm infers, which npm expands with the rest.
+        let package_json = npm_json_text(
+            &serde_json::json!({
                 "name": "opt-fail-fixture",
                 "version": "1.0.0",
                 "dependencies": { "good-dep": "^1.0.0" },
                 "optionalDependencies": { "optional-bad": "^1.0.0" },
                 "allowScripts": { "good-dep": true, "optional-bad": true }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            }),
+            "\t",
+            "\r\n",
+        );
+        let package_json = if blank_line {
+            package_json.replacen("{\r\n", "{\r\n \r\n", 1)
+        } else {
+            package_json
+        };
+        fs::write(dir.join("package.json"), package_json).unwrap();
         fs::write(
             dir.join("package-lock.json"),
             serde_json::to_string_pretty(&serde_json::json!({
@@ -2821,54 +2829,67 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         .unwrap();
     };
 
-    let v_opt = TempDir::new().unwrap();
-    let h_opt = TempDir::new().unwrap();
-    setup_opt_proj(v_opt.path());
-    setup_opt_proj(h_opt.path());
+    for (blank_line, hidden_head) in [
+        (false, "{\r\n\t\"name\": \"opt-fail-fixture\","),
+        (true, "{\r\n \r\r\n\t\"name\": \"opt-fail-fixture\","),
+    ] {
+        let v_opt = TempDir::new().unwrap();
+        let h_opt = TempDir::new().unwrap();
+        setup_opt_proj(v_opt.path(), blank_line);
+        setup_opt_proj(h_opt.path(), blank_line);
 
-    let v_out = isolated_npm_cmd(v_opt.path(), scratch.path(), cache.path())
+        let v_out = isolated_npm_cmd(v_opt.path(), scratch.path(), cache.path())
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(
+            v_out.status.success(),
+            "vanilla optional failure should exit 0: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+
+        let h_out = hooked_npm_cmd(
+            h_opt.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        )
         .args(["ci", "--no-audit", "--no-fund"])
         .output()
         .unwrap();
-    assert!(
-        v_out.status.success(),
-        "vanilla optional failure should exit 0: {}",
-        String::from_utf8_lossy(&v_out.stderr)
-    );
+        assert!(
+            h_out.status.success(),
+            "hooked optional failure must exit 0: {}",
+            String::from_utf8_lossy(&h_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&h_out.stderr).contains("[npm-reflink] fast-path status=done"),
+            "expected Fast-Path done: {}",
+            String::from_utf8_lossy(&h_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(h_opt.path().join("node_modules/good-dep/ok.txt")).unwrap(),
+            "good"
+        );
+        assert!(!h_opt.path().join("node_modules/optional-bad").exists());
+        assert!(!h_opt.path().join("node_modules/optional-child").exists());
+        assert!(!h_opt.path().join("node_modules/.bin/opt-tool").exists());
 
-    let h_out = hooked_npm_cmd(
-        h_opt.path(),
-        scratch.path(),
-        cache.path(),
-        store.path(),
-        &hook_path,
-        true,
-    )
-    .args(["ci", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(
-        h_out.status.success(),
-        "hooked optional failure must exit 0: {}",
-        String::from_utf8_lossy(&h_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&h_out.stderr).contains("[npm-reflink] fast-path status=done"),
-        "expected Fast-Path done: {}",
-        String::from_utf8_lossy(&h_out.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(h_opt.path().join("node_modules/good-dep/ok.txt")).unwrap(),
-        "good"
-    );
-    assert!(!h_opt.path().join("node_modules/optional-bad").exists());
-    assert!(!h_opt.path().join("node_modules/optional-child").exists());
-    assert!(!h_opt.path().join("node_modules/.bin/opt-tool").exists());
-
-    // Exact tree parity (including `.package-lock.json` keys) with vanilla npm!
-    let v_tree = snapshot_tree(&v_opt.path().join("node_modules"));
-    let h_tree = snapshot_tree(&h_opt.path().join("node_modules"));
-    assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+        // Exact tree parity (including `.package-lock.json` keys) with vanilla npm!
+        let v_tree = snapshot_tree(&v_opt.path().join("node_modules"));
+        let h_tree = snapshot_tree(&h_opt.path().join("node_modules"));
+        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+        let h_hidden =
+            fs::read_to_string(h_opt.path().join("node_modules/.package-lock.json")).unwrap();
+        assert!(h_hidden.starts_with(hidden_head), "{h_hidden:?}");
+        assert_eq!(
+            h_hidden,
+            fs::read_to_string(v_opt.path().join("node_modules/.package-lock.json")).unwrap(),
+            "Hidden Lockfile bytes differ after the optional failure (blank line: {blank_line})"
+        );
+    }
 
     // Part B: Failing required dep exits non-zero with exact exit code and no summary line.
     let v_req = TempDir::new().unwrap();
@@ -8389,6 +8410,13 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
 /// `swKeyOrder`, 2-space indent): scalars and arrays before objects, preferred keys first, then
 /// the rest by name.
 fn npm_lockfile_text(value: &serde_json::Value) -> String {
+    npm_json_text(value, "  ", "\n")
+}
+
+#[cfg(test)]
+/// [`npm_lockfile_text`] with `indent` for each level and `newline` for every line break, as
+/// `Shrinkwrap#toString` renders a lockfile in the format of the root `package.json`.
+fn npm_json_text(value: &serde_json::Value, indent: &str, newline: &str) -> String {
     const PREFERRED: [&str; 8] = [
         "name",
         "version",
@@ -8399,48 +8427,51 @@ fn npm_lockfile_text(value: &serde_json::Value) -> String {
         "packages",
         "dependencies",
     ];
-    fn write(value: &serde_json::Value, depth: usize, out: &mut String) {
-        let Some(obj) = value.as_object() else {
-            out.push_str(
-                &serde_json::to_string_pretty(value)
-                    .unwrap()
-                    .replace('\n', &format!("\n{}", "  ".repeat(depth))),
-            );
-            return;
-        };
-        if obj.is_empty() {
-            out.push_str("{}");
-            return;
-        }
-        let mut keys: Vec<&String> = obj.keys().collect();
-        keys.sort_by(|a, b| {
-            let (ao, bo) = (obj[*a].is_object(), obj[*b].is_object());
-            let rank = |k: &str| PREFERRED.iter().position(|p| *p == k);
-            ao.cmp(&bo).then_with(|| match (rank(a), rank(b)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.cmp(b),
-            })
-        });
-        out.push_str("{\n");
-        for (i, key) in keys.iter().enumerate() {
-            out.push_str(&"  ".repeat(depth + 1));
-            out.push_str(&serde_json::to_string(key).unwrap());
-            out.push_str(": ");
-            write(&obj[*key], depth + 1, out);
-            if i + 1 < keys.len() {
-                out.push(',');
-            }
+    fn write(value: &serde_json::Value, indent: &str, depth: usize, out: &mut String) {
+        let close = |out: &mut String, end: char| {
             out.push('\n');
+            out.push_str(&indent.repeat(depth));
+            out.push(end);
+        };
+        match value {
+            serde_json::Value::Array(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    out.push_str(&indent.repeat(depth + 1));
+                    write(item, indent, depth + 1, out);
+                }
+                close(out, ']');
+            }
+            serde_json::Value::Object(obj) if !obj.is_empty() => {
+                let mut keys: Vec<&String> = obj.keys().collect();
+                keys.sort_by(|a, b| {
+                    let (ao, bo) = (obj[*a].is_object(), obj[*b].is_object());
+                    let rank = |k: &str| PREFERRED.iter().position(|p| *p == k);
+                    ao.cmp(&bo).then_with(|| match (rank(a), rank(b)) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    })
+                });
+                out.push('{');
+                for (i, key) in keys.iter().enumerate() {
+                    out.push_str(if i == 0 { "\n" } else { ",\n" });
+                    out.push_str(&indent.repeat(depth + 1));
+                    out.push_str(&serde_json::to_string(key).unwrap());
+                    out.push_str(": ");
+                    write(&obj[*key], indent, depth + 1, out);
+                }
+                close(out, '}');
+            }
+            _ => out.push_str(&serde_json::to_string(value).unwrap()),
         }
-        out.push_str(&"  ".repeat(depth));
-        out.push('}');
     }
     let mut out = String::new();
-    write(value, 0, &mut out);
+    write(value, indent, 0, &mut out);
     out.push('\n');
-    out
+    out.replace('\n', newline)
 }
 
 /// Lockfile entries marked `extraneous` (one under a dependency, with a bin and an install
@@ -9474,4 +9505,222 @@ fn real_npm_ci_and_install_unnormalized_bin_parity() {
         None,
         "fallback",
     );
+}
+
+/// npm renders the Hidden Lockfile with the indent and newline of the root `package.json`, not of
+/// `package-lock.json`, and the Fast-Path Install writes the same bytes, also on a warm no-op
+/// `npm install` after `package.json` was reformatted. `install-strategy=linked` always writes a
+/// 2-space indent and `\n`.
+#[test]
+fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0","license":"MIT","bin":{"dep-cli":"cli.js"},"engines":{"node":">=8"},"dependencies":{"sub":"1.0.0"}}"#,
+            0o644,
+        ),
+        ("cli.js", b"#!/usr/bin/env node\nconsole.log('dep');\n", 0o755),
+    ]);
+    let (sub_tgz, sub_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"sub","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'sub';\n", 0o644),
+    ]);
+    let tarballs = [("dep", &dep_tgz, &dep_int), ("sub", &sub_tgz, &sub_int)];
+    let reg = LocalTarballRegistry::start_with(|_base| {
+        tarballs
+            .iter()
+            .map(|(name, tgz, _)| (format!("/{name}/-/{name}-1.0.0.tgz"), (*tgz).clone()))
+            .collect()
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for (_, tgz, int) in &tarballs {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+
+    let root_pkg = serde_json::json!({
+        "name": "format-app",
+        "version": "1.0.0",
+        "keywords": ["fixture", "format"],
+        "dependencies": { "dep": "1.0.0" }
+    });
+    let lock = serde_json::json!({
+        "name": "format-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "format-app",
+                "version": "1.0.0",
+                "dependencies": { "dep": "1.0.0" }
+            },
+            "node_modules/dep": {
+                "version": "1.0.0",
+                "resolved": reg.url("/dep/-/dep-1.0.0.tgz"),
+                "integrity": dep_int.to_sri(),
+                "license": "MIT",
+                "dependencies": { "sub": "1.0.0" },
+                "bin": { "dep-cli": "cli.js" },
+                "engines": { "node": ">=8" }
+            },
+            "node_modules/sub": {
+                "version": "1.0.0",
+                "resolved": reg.url("/sub/-/sub-1.0.0.tgz"),
+                "integrity": sub_int.to_sri(),
+                "license": "MIT"
+            }
+        }
+    });
+    let npmrc = format!("registry={}/\n", reg.url(""));
+
+    const TAB: (&str, &str) = ("\t", "\n");
+    const SP2: (&str, &str) = ("  ", "\n");
+    const SP4: (&str, &str) = ("    ", "\n");
+    const CRLF: (&str, &str) = ("  ", "\r\n");
+    const TAB_CRLF: (&str, &str) = ("\t", "\r\n");
+
+    let write_package_json = |dir: &Path, fmt: (&str, &str)| {
+        fs::write(
+            dir.join("package.json"),
+            npm_json_text(&root_pkg, fmt.0, fmt.1),
+        )
+        .unwrap();
+    };
+
+    // Runs `args` with plain npm in `v_dir` and with the hook in `h_dir`, checks both end the same
+    // way, and returns the Hidden Lockfile the hook wrote. `npm install` saves
+    // `package-lock.json` in the format of `package.json`, which the Fast-Path Install doesn't do
+    // yet, so `same_lock` says whether to compare it.
+    let run = |v_dir: &Path, h_dir: &Path, args: &[&str], label: &str, expect: &str, same_lock| {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir, scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        full.push("--offline");
+        let h_out = hooked_npm_cmd(
+            h_dir,
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr).into_owned();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(v_out.status.success(), "plain npm {label} failed: {v_err}");
+        assert!(h_out.status.success(), "hooked npm {label} failed: {h_err}");
+        assert!(
+            h_err.contains(&format!("fast-path status={expect}")),
+            "expected fast-path status={expect} for {label}, got: {h_err}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&v_dir.join("node_modules")),
+            &snapshot_tree(&h_dir.join("node_modules")),
+            npm_major < 11,
+        );
+        let v_hidden = fs::read_to_string(v_dir.join("node_modules/.package-lock.json")).unwrap();
+        let h_hidden = fs::read_to_string(h_dir.join("node_modules/.package-lock.json")).unwrap();
+        assert_eq!(
+            h_hidden, v_hidden,
+            "Hidden Lockfile bytes differ for {label}"
+        );
+        if same_lock {
+            assert_eq!(
+                fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
+                fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
+                "package-lock.json differs for {label}"
+            );
+        }
+        h_hidden
+    };
+
+    // Runs `args` in fresh projects whose `package.json` and `package-lock.json` use `pkg_fmt`
+    // and `lock_fmt`.
+    let compare = |args: &[&str], pkg_fmt: (&str, &str), lock_fmt: (&str, &str), expect: &str| {
+        let label = format!("{args:?} package.json={pkg_fmt:?} lockfile={lock_fmt:?}");
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let lock_text = npm_json_text(&lock, lock_fmt.0, lock_fmt.1);
+        for dir in [v_dir.path(), h_dir.path()] {
+            write_package_json(dir, pkg_fmt);
+            fs::write(dir.join("package-lock.json"), &lock_text).unwrap();
+            fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+        }
+        let same_lock = args[0] == "ci" || pkg_fmt == lock_fmt;
+        let hidden = run(v_dir.path(), h_dir.path(), args, &label, expect, same_lock);
+        (v_dir, h_dir, hidden)
+    };
+
+    for command in ["ci", "install"] {
+        let args = [command, "--install-strategy=hoisted"];
+        for (pkg_fmt, lock_fmt) in [
+            (TAB, TAB),
+            (SP2, SP2),
+            (SP4, SP4),
+            (CRLF, CRLF),
+            (SP2, TAB),
+            (TAB, SP2),
+            (CRLF, SP2),
+        ] {
+            let (_v, _h, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
+            let (indent, newline) = pkg_fmt;
+            assert!(
+                hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
+                "the Hidden Lockfile follows package.json {pkg_fmt:?}: {hidden:?}"
+            );
+            assert!(hidden.ends_with(&format!("}}{newline}")), "{hidden:?}");
+        }
+    }
+
+    // npm saves the Hidden Lockfile on every install, so a warm `npm install` after only
+    // `package.json` was reformatted (or after an upgrade from a release that always wrote 2
+    // spaces) rewrites it in the new format. The no-op Fast-Path does the same.
+    let install = ["install", "--install-strategy=hoisted"];
+    for (from, to) in [(SP2, TAB), (TAB, CRLF), (SP4, SP2)] {
+        let (v_dir, h_dir, _) = compare(&install, from, from, "done");
+        for dir in [v_dir.path(), h_dir.path()] {
+            write_package_json(dir, to);
+        }
+        let label = format!("warm npm install, package.json {from:?} -> {to:?}");
+        let hidden = run(v_dir.path(), h_dir.path(), &install, &label, "noop", false);
+        let (indent, newline) = to;
+        assert!(
+            hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
+            "{label}: {hidden:?}"
+        );
+        // Nothing changed this time: still a no-op, and still npm's bytes.
+        let label = format!("warm npm install again, package.json {to:?}");
+        run(v_dir.path(), h_dir.path(), &install, &label, "noop", false);
+    }
+
+    // `install-strategy=linked` writes a fresh `Shrinkwrap` that never infers a format. npm
+    // supports the modern layout after npm 11.11.1; elsewhere the hook falls back.
+    let linked = ["ci", "--install-strategy=linked"];
+    if common::active_npm_supports_modern_linked_layout() {
+        let (_v, _h, hidden) = compare(&linked, TAB_CRLF, TAB_CRLF, "done");
+        assert!(hidden.starts_with("{\n  \""), "{hidden:?}");
+        assert!(
+            !hidden.contains('\r') && !hidden.contains('\t'),
+            "{hidden:?}"
+        );
+    } else {
+        compare(&linked, TAB_CRLF, TAB_CRLF, "fallback");
+    }
 }

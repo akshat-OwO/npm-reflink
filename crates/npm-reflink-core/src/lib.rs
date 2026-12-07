@@ -15,6 +15,7 @@ pub mod fs_ops;
 pub mod git_cache;
 pub mod hidden_lockfile;
 pub mod integrity_lookup;
+pub mod json_format;
 pub mod linked;
 pub mod lockfile;
 pub mod maintenance;
