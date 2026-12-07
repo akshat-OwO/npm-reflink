@@ -1884,6 +1884,31 @@ const bg = { background: true };
       log(`held ${all.map(ok).join(',')}`);
       break;
     }
+    case 'foreground-behind-background': {
+      // Queue background work first (a slow request that must not keep the process alive after
+      // the foreground request settles, plus a fast one that finishes first), then a foreground
+      // request behind them: the process must stay alive across the fast background reply and
+      // exit once the foreground request resolves without waiting for the slow background reply.
+      client.request({ op: 'bridge', delay: 5000 }, bg).then((res) => log(`slow ${ok(res)}`));
+      const fastBg = client.request({ op: 'bridge', delay: 40 }, bg);
+      const fg = client.request({ op: 'extract', delay: 150 });
+      await fastBg;
+      log(`answered ${ok(await fg)}`);
+      break;
+    }
+    case 'foreground-worker-dies': {
+      const watchdog = setTimeout(() => {
+        log('hung');
+        process.exit(2);
+      }, 10_000);
+      const all = await Promise.all([
+        client.request({ op: 'die', delay: 80 }),
+        client.request({ op: 'git-ingest', delay: 1000 }),
+      ]);
+      clearTimeout(watchdog);
+      log(`settled ${all.map(ok).join(',')}`);
+      break;
+    }
     default:
       throw new Error(`unknown scenario ${scenario}`);
   }
@@ -1909,6 +1934,14 @@ fn worker_client_keeps_npm_alive_only_while_a_request_is_awaited() {
         ("hold-new", &["warm extract", "held bridge"]),
         ("hold-released", &["warm extract", "rejected work failed"]),
         ("hold-worker-dies", &["warm extract", "held null,null"]),
+        (
+            "foreground-behind-background",
+            &["warm extract", "answered extract"],
+        ),
+        (
+            "foreground-worker-dies",
+            &["warm extract", "settled null,null"],
+        ),
     ];
     for (scenario, want) in cases {
         let out = std::process::Command::new("node")

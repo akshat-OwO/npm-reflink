@@ -504,6 +504,107 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
     }
 }
 
+/// Regression guard: every golden real-world fixture must stay on the Fast-Path Install across
+/// both macOS (`darwin/arm64`) and Linux (`linux/x64`) for both `npm ci` and `npm install`, with
+/// single-pass deprecation planning working directly on the resulting `Plan`.
+#[test]
+fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
+    use npm_reflink_core::{
+        fast_path::plan_deprecations,
+        integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
+    };
+
+    let platforms = [
+        Platform::new("darwin", "arm64", None::<String>),
+        Platform::new("linux", "x64", None::<String>),
+    ];
+    let commands = [&["ci"][..], &["install"]];
+
+    for fixture in ["typescript", "workspace-monorepo"] {
+        let dir = fixtures_dir().join(fixture);
+        for platform in &platforms {
+            for argv in commands {
+                let argv_owned: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+                let decision = evaluate_dir(
+                    &dir,
+                    &argv_owned,
+                    platform.clone(),
+                    &empty_env(),
+                    None,
+                    Some(&no_npm_runtime()),
+                );
+                let Eligibility::Eligible(plan) = decision else {
+                    panic!(
+                        "{fixture} ({}/{} {argv:?}): regressed off Fast-Path: {decision:?}",
+                        platform.os, platform.cpu
+                    );
+                };
+                assert!(
+                    !plan.nodes.is_empty(),
+                    "{fixture} ({}/{} {argv:?}): expected non-empty plan",
+                    platform.os,
+                    platform.cpu
+                );
+                let _ = plan_deprecations(&plan);
+            }
+        }
+    }
+
+    let (checkout, packages) = gutenberg_checkout();
+    let store = checkout.path().join(".store");
+    let memo = IntegrityMemo::new(&store);
+    for entry in packages.values() {
+        let Some(sha1) = entry["integrity"]
+            .as_str()
+            .and_then(Sha1Digest::parse_sri_only)
+        else {
+            continue;
+        };
+        memo.put(
+            &MemoKey::Sha1(sha1),
+            FoundIntegrity {
+                sha512: npm_reflink_core::store::Integrity::from_sha512_bytes([7; 64]),
+                sha1: Some(sha1),
+            },
+        )
+        .unwrap();
+    }
+    let dirs = IntegrityDirs {
+        store_dir: Some(store),
+        cacache_dir: None,
+    };
+    let (_npm, runtime) = modern_linked_npm_runtime("12.2.3");
+    for platform in &platforms {
+        for argv in commands {
+            let argv_owned: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            let decision = evaluate_dir_with_integrity_dirs(
+                checkout.path(),
+                None,
+                &argv_owned,
+                platform.clone(),
+                &empty_env(),
+                None,
+                Some(&runtime),
+                &dirs,
+            )
+            .decision;
+            let Eligibility::Eligible(plan) = decision else {
+                panic!(
+                    "gutenberg ({}/{} {argv:?}): regressed off Fast-Path: {decision:?}",
+                    platform.os, platform.cpu
+                );
+            };
+            assert!(
+                plan.linked.is_some() && !plan.nodes.is_empty(),
+                "gutenberg ({}/{} {argv:?}): expected non-empty linked plan",
+                platform.os,
+                platform.cpu
+            );
+            let _ = plan_deprecations(&plan);
+        }
+    }
+}
+
 /// A linked project whose optional edges target workspaces: the root's and `ws-a`'s
 /// `optionalDependencies`, `ws-d`'s optional peer, and the registry package `ext`'s
 /// `optionalDependencies` all name the `ws-b` workspace, which `ext` and `ws-c` also need.
