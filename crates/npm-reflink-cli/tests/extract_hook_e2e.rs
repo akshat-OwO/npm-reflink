@@ -1798,6 +1798,136 @@ process.stdout.write(JSON.stringify({ values, same, refused }));
     }
 }
 
+/// Drives `createWorkerClient` against a fake worker in its own Node process, which exits once
+/// nothing keeps its event loop alive. Prints one line per settled step.
+#[cfg(test)]
+const WORKER_CLIENT_SCRIPT: &str = r#"
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createWorkerClient } = require(process.argv[1]);
+const scenario = process.argv[2];
+// Answers each request after its `delay` ms; `die` exits instead.
+const FAKE = `
+process.stdout.on('error', () => {});
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\\n')) !== -1) {
+    const req = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    setTimeout(() => {
+      if (req.op === 'die') process.exit(1);
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
+    }, req.delay);
+  }
+});
+`;
+const spawn = (_bin, _args, opts) => childProcess.spawn(process.execPath, ['-e', FAKE], opts);
+const client = createWorkerClient({ spawn, fs, path, bin: 'unused', cacheDir: null });
+const log = (line) => process.stdout.write(`${line}\n`);
+const ok = (res) => (res ? res.op : 'null');
+const bg = { background: true };
+
+(async () => {
+  // An answered request leaves the worker idle and unref'd before each scenario.
+  log(`warm ${ok(await client.request({ op: 'extract', delay: 0 }))}`);
+  switch (scenario) {
+    case 'foreground': {
+      // `git-ingest` once counted as background by its name, even when awaited.
+      log(`answered ${ok(await client.request({ op: 'git-ingest', delay: 150 }))}`);
+      break;
+    }
+    case 'background': {
+      client.request({ op: 'bridge', delay: 500 }, bg).then((res) => log(`answered ${ok(res)}`));
+      log('started');
+      break;
+    }
+    case 'hold-in-flight': {
+      const started = [100, 200, 300].map((delay) => client.request({ op: 'bridge', delay }, bg));
+      const all = await client.hold(() => Promise.all(started));
+      log(`held ${all.map(ok).join(',')}`);
+      break;
+    }
+    case 'hold-new': {
+      const res = await client.hold(() => client.request({ op: 'bridge', delay: 150 }, bg));
+      log(`held ${ok(res)}`);
+      break;
+    }
+    case 'hold-released': {
+      try {
+        await client.hold(async () => {
+          await client.request({ op: 'bridge', delay: 50 }, bg);
+          throw new Error('work failed');
+        });
+      } catch (err) {
+        log(`rejected ${err.message}`);
+      }
+      // The hold is over, so this request must not keep the process alive.
+      client.request({ op: 'bridge', delay: 500 }, bg).then((res) => log(`answered ${ok(res)}`));
+      break;
+    }
+    case 'hold-worker-dies': {
+      const watchdog = setTimeout(() => {
+        log('hung');
+        process.exit(2);
+      }, 10_000);
+      const all = await client.hold(() =>
+        Promise.all([
+          client.request({ op: 'die', delay: 100 }, bg),
+          client.request({ op: 'bridge', delay: 1000 }, bg),
+        ]),
+      );
+      clearTimeout(watchdog);
+      log(`held ${all.map(ok).join(',')}`);
+      break;
+    }
+    default:
+      throw new Error(`unknown scenario ${scenario}`);
+  }
+})();
+"#;
+
+/// The worker client keeps the hook's process alive while a caller awaits a request, and only
+/// then: a foreground request always does, a background one only inside `hold()`, which also
+/// covers requests already in flight and settles when the worker dies.
+#[test]
+fn worker_client_keeps_npm_alive_only_while_a_request_is_awaited() {
+    if !assert_npm_available() {
+        return;
+    }
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let cases: &[(&str, &[&str])] = &[
+        ("foreground", &["warm extract", "answered git-ingest"]),
+        ("background", &["warm extract", "started"]),
+        (
+            "hold-in-flight",
+            &["warm extract", "held bridge,bridge,bridge"],
+        ),
+        ("hold-new", &["warm extract", "held bridge"]),
+        ("hold-released", &["warm extract", "rejected work failed"]),
+        ("hold-worker-dies", &["warm extract", "held null,null"]),
+    ];
+    for (scenario, want) in cases {
+        let out = std::process::Command::new("node")
+            .args(["-e", WORKER_CLIENT_SCRIPT, hook, scenario])
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NPM_REFLINK_DEBUG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{scenario}: exited with {}\nstdout:\n{stdout}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), *want, "{scenario}");
+    }
+}
+
 /// On npm's path the hook plans the build cache from Arborist's tree. It must pick the same
 /// candidates and compute the same dependency graph digest as `plan_build_candidates` does from
 /// the lockfile, so both paths share built Store Entries: the base graph here digests to the value

@@ -1024,9 +1024,6 @@ function keyToolchain(npmVersion, env = process.env) {
   return { ...toolchainInputs, nodeEnv };
 }
 
-// Worker requests npm need not wait for, which may finish after npm exits.
-const BACKGROUND_OPS = new Set(['memo', 'git-ingest', 'bridge', 'packument-index']);
-
 // Wraps `@npmcli/git`'s `clone` as pacote's `GitFetcher` calls it, adding the npa spec of every
 // clone to `clonedSpecs`. That tells a hosted Git dependency's clone fallback apart from the
 // host's tarball, which can hold different files. Returns whether the wrapper is in place.
@@ -1560,8 +1557,9 @@ function recoverBuildExtract(fs, path, dest, claim, pid, id) {
 
 // Talks to one lazily spawned `npm-reflink worker` over NDJSON. Every failure (spawn error, crash,
 // timeout, closed pipe) marks the client dead and resolves pending and future requests with
-// `null`, so callers fall back to npm's own `pacote.extract`. The child is unref'd while idle so
-// it never keeps npm alive, and is killed when npm exits unless only memo writes are pending.
+// `null`, so callers fall back to npm's own `pacote.extract`. The child keeps npm alive only while
+// a caller awaits it: while a foreground request is pending, or a background one inside `hold()`.
+// It is killed when npm exits unless only background requests are pending.
 function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_WORKER_TIMEOUT_MS || '', 10);
   const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 60_000;
@@ -1573,6 +1571,8 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   let nextId = 1;
   let buffered = '';
   let hasDeferredWork = false;
+  // How many `hold()` calls are running: while any is, every pending request is awaited.
+  let holds = 0;
 
   const client = { dead: false, request };
 
@@ -1697,14 +1697,35 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     }
   }
 
+  // Whether a caller awaits a pending request, so the worker must keep npm alive.
   function hasForegroundPending() {
+    if (holds > 0 && pending.size > 0) {
+      return true;
+    }
     for (const entry of pending.values()) {
-      if (!BACKGROUND_OPS.has(entry.msg.op)) {
+      if (!entry.local.background) {
         return true;
       }
     }
     return false;
   }
+
+  // Keeps the worker, and so npm, alive while `work` awaits background requests, including ones
+  // already in flight. A dead worker settles every pending request with `null`, so a hold ends.
+  client.hold = async (work) => {
+    holds += 1;
+    if (pending.size > 0) {
+      setRef(true);
+    }
+    try {
+      return await work();
+    } finally {
+      holds -= 1;
+      if (!hasForegroundPending()) {
+        setRef(false);
+      }
+    }
+  };
 
   function start() {
     const args = ['worker'];
@@ -1733,14 +1754,14 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     child.stdout.on('data', onData);
     process.once('exit', () => {
       try {
-        // Integrity memo writes and Git Ingestion are fire-and-forget, so npm may exit with some
-        // still queued. The worker answers every request it has read and exits once its stdin
-        // closes, which the OS does as npm exits, so leave it running to record them. Anything
-        // else is killed.
+        // Background requests (bridging, Git Ingestion, Packument Index builds) are
+        // fire-and-forget, so npm may exit with some still queued. The worker answers every
+        // request it has read and exits once its stdin closes, which the OS does as npm exits, so
+        // leave it running to record them. Anything else, or anything a hold awaits, is killed.
         const backgroundOnly =
-          (pending.size > 0 &&
-            [...pending.values()].every((entry) => BACKGROUND_OPS.has(entry.msg.op))) ||
-          (pending.size === 0 && hasDeferredWork);
+          holds === 0 &&
+          ((pending.size > 0 && [...pending.values()].every((entry) => entry.local.background)) ||
+            (pending.size === 0 && hasDeferredWork));
         if (!exited && !backgroundOnly) {
           child.kill();
         }
@@ -1751,7 +1772,8 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   }
 
   // `local` stays with the pending request and is never sent: what `settlePending` needs to
-  // recover the request if the worker dies, such as a `build-extract`'s `staged` claim.
+  // recover the request if the worker dies, such as a `build-extract`'s `staged` claim, and
+  // `background: true` for a request no caller awaits, which then doesn't keep npm alive.
   function request(msg, local = {}) {
     if (client.dead) {
       return Promise.resolve(null);
@@ -1775,11 +1797,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       if (msg.op === 'packument-index') {
         hasDeferredWork = true;
       }
-      if (!BACKGROUND_OPS.has(msg.op)) {
-        setRef(true);
-      } else if (!hasForegroundPending()) {
-        setRef(false);
-      }
+      setRef(hasForegroundPending());
       try {
         child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
       } catch (err) {
@@ -6478,7 +6496,7 @@ function installExtractHook(
           ) {
             const started = Date.now();
             const waiting = pendingResolutions.size;
-            await settleAll(pendingResolutions);
+            await client.hold(() => settleAll(pendingResolutions));
             debugLog(`build cache waited ${Date.now() - started}ms for ${waiting} SHA-1 lookups`);
           }
           const candidates = planExtractHookBuild(this, nodes, ctx);
@@ -6710,7 +6728,7 @@ function installExtractHook(
     stats.bridge += 1;
     const url = typeof fetcher.resolved === 'string' ? requestCacheUrl(fetcher.resolved) : null;
     const pending = client
-      .request({ op: 'bridge', integrity: reported, key, url })
+      .request({ op: 'bridge', integrity: reported, key, url }, { background: true })
       .then((res) => {
         if (!res || !res.ok) {
           debugLog(`bridge failed: ${res ? res.error : 'worker unavailable'} ${dest}`);
@@ -6756,7 +6774,10 @@ function installExtractHook(
       const worker = ensureClient({ cache: cachePath });
       if (worker && !worker.dead) {
         worker
-          .request({ op: 'packument-index', integrity: sha512, cachePath, force })
+          .request(
+            { op: 'packument-index', integrity: sha512, cachePath, force },
+            { background: true },
+          )
           .catch(() => {});
       }
     },
@@ -6877,7 +6898,10 @@ function installExtractHook(
       const integrity = pickSha512(result && result.integrity);
       if (answered && integrity && !worker.dead) {
         worker
-          .request({ op: 'git-ingest', key: { ...key, source: produced }, integrity })
+          .request(
+            { op: 'git-ingest', key: { ...key, source: produced }, integrity },
+            { background: true },
+          )
           .then((ingested) => {
             debugLog(
               `git ingest ${produced} ${ingested ? (ingested.ok ? `${ingested.ingested} recorded=${ingested.recorded}` : `failed: ${ingested.error}`) : 'skipped (worker unavailable)'} ${dest}`,
@@ -8553,4 +8577,5 @@ module.exports = {
   buildCacheConfig,
   keyToolchain,
   canonicalJson,
+  createWorkerClient,
 };

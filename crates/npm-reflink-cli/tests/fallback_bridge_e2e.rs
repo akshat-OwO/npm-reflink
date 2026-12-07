@@ -505,6 +505,52 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     );
 }
 
+/// Arborist's rebuild waits for the `bridge` answers that give packages with only a SHA-1 their
+/// SHA-512. When the worker answers after npm has nothing else in flight, the wait still keeps
+/// npm alive, so the install ends as plain npm's does instead of with `Exit handler never called!`.
+#[test]
+fn rebuild_keeps_npm_alive_for_late_bridge_answers() {
+    let test = "rebuild_keeps_npm_alive_for_late_bridge_answers";
+    if skip(test) {
+        return;
+    }
+    let env = Env::new();
+
+    let vanilla_dir = env.project("vanilla", "");
+    assert_ok(
+        &env.vanilla(&vanilla_dir, "vanilla-cache"),
+        "vanilla npm ci",
+    );
+    let vanilla = snapshot_tree(&vanilla_dir.join("node_modules"));
+    let expected = env.script_runs();
+    fs::remove_file(&env.log).unwrap();
+
+    let cold = env.project("cold", "");
+    let cmd = hooked_npm_cmd(
+        &cold,
+        env.root.path(),
+        &env.path("npm-cache"),
+        &env.store,
+        &env.hook,
+        true,
+    );
+    let mut cmd = env.with_env(cmd, &[]);
+    // Debug builds of the worker answer each `bridge` this late.
+    cmd.env("NPM_REFLINK_TEST_BRIDGE_DELAY_MS", "1000");
+    let out = cmd.output().unwrap();
+    assert_ok(&out, "cold hooked npm ci with late bridge answers");
+    let err = stderr(&out);
+    assert!(err.contains("fast-path status=fallback"), "{err}");
+    assert!(err.contains("build cache waited"), "{err}");
+    assert!(!err.contains("bridge failed"), "{err}");
+    assert_eq!(env.script_runs(), expected);
+    assert_trees_match_npm(
+        &vanilla,
+        &snapshot_tree(&cold.join("node_modules")),
+        npm_major_version().unwrap_or(11) < 11,
+    );
+}
+
 /// `install-strategy=linked` always takes npm's path, whose `.store` nodes carry no integrity.
 /// Those without a SHA-512 in the lockfile take the one bridging learned, so the builds npm runs
 /// are saved on the first linked install and served on the next.
