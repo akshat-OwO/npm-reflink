@@ -25,7 +25,9 @@ use thiserror::Error;
 
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
-    eligibility::{Plan, PlannedNodeKind, node_modules_depth, normalize_relpath},
+    eligibility::{
+        Plan, PlannedNodeKind, node_modules_depth, normalize_relpath, normalizes_bin_on_materialize,
+    },
     lockfile::{Lockfile, ProjectManifests},
     store::Integrity,
 };
@@ -74,12 +76,34 @@ pub enum HiddenLockfileError {
     },
 }
 
+/// How [`format_hidden_lockfile_with_mode`] serializes package `bin` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenBinMode {
+    /// Materialization (`npm ci` and fresh `npm install`): write npm-normalized `bin` for every
+    /// node passed through `bin-links`, omitting `"bin"` when normalization empties it.
+    Normalize,
+    /// No-op `npm install` (empty diff): `bin-links` did not run, so keep the source lockfile's
+    /// raw `bin` values while still stripping empty `""` / `{}` / `[]` as `Shrinkwrap.metaFromNode`
+    /// does.
+    PreserveRaw,
+}
+
 /// Formats `node_modules/.package-lock.json` matching npm 11's `Shrinkwrap#toString` output
 /// (`workspaces/arborist/lib/shrinkwrap.js#L55-L65, L942-L1018, L1185-L1193`).
 pub fn format_hidden_lockfile(
     lockfile_raw: &str,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
+) -> Result<String, HiddenLockfileError> {
+    format_hidden_lockfile_with_mode(lockfile_raw, plan, manifests, HiddenBinMode::Normalize)
+}
+
+/// Formats `node_modules/.package-lock.json` under the given [`HiddenBinMode`].
+pub(crate) fn format_hidden_lockfile_with_mode(
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    bin_mode: HiddenBinMode,
 ) -> Result<String, HiddenLockfileError> {
     let source_val: Value = serde_json::from_str(lockfile_raw)
         .map_err(|source| HiddenLockfileError::ParseSource { source })?;
@@ -97,7 +121,7 @@ pub fn format_hidden_lockfile(
         })?;
 
     if let Some(linked) = plan.linked.as_ref() {
-        return format_linked_hidden_lockfile(source_packages, plan, linked, manifests);
+        return format_linked_hidden_lockfile(source_packages, plan, linked, manifests, bin_mode);
     }
 
     let mut packages = Map::new();
@@ -116,12 +140,18 @@ pub fn format_hidden_lockfile(
             PlannedNodeKind::Package { .. }
             | PlannedNodeKind::Git { .. }
             | PlannedNodeKind::Bundled { .. } => {
-                let entry = source_packages.get(&node.path).ok_or_else(|| {
+                let mut entry = source_packages.get(&node.path).cloned().ok_or_else(|| {
                     HiddenLockfileError::MissingSourceEntry {
                         key: node.path.clone(),
                     }
                 })?;
-                packages.insert(node.path.clone(), entry.clone());
+                if let Some(obj) = entry.as_object_mut() {
+                    let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
+                        || (bin_mode == HiddenBinMode::Normalize
+                            && normalizes_bin_on_materialize(node));
+                    apply_hidden_entry_bin(obj, &node.bins, normalize);
+                }
+                packages.insert(node.path.clone(), entry);
             }
         }
     }
@@ -129,10 +159,29 @@ pub fn format_hidden_lockfile(
     // npm lists the extraneous entries whose parent folder has no entry although it never
     // installs them (see `Plan::orphaned_extraneous`).
     for loc in &plan.orphaned_extraneous {
-        let entry = source_packages
+        let mut entry = source_packages
             .get(loc)
+            .cloned()
             .ok_or_else(|| HiddenLockfileError::MissingSourceEntry { key: loc.clone() })?;
-        packages.insert(loc.clone(), entry.clone());
+        if let Some(obj) = entry.as_object_mut() {
+            if plan.node_constructor_normalizes_bin
+                && let Some(bin_val) = obj.get("bin")
+                && let Ok(bin_json) = serde_json::to_string(bin_val)
+                && let Ok(parsed_bin) =
+                    serde_json::from_str::<crate::lockfile::BinField<'_>>(&bin_json)
+            {
+                let pkg_name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| crate::lockfile::name_from_folder(loc));
+                let bins = crate::lockfile::normalize_bin_field(&parsed_bin, pkg_name.as_deref());
+                apply_hidden_entry_bin(obj, &bins, true);
+            } else {
+                strip_empty_raw_bin(obj);
+            }
+        }
+        packages.insert(loc.clone(), entry);
     }
 
     // Include every workspace target referenced by a workspace link, matching
@@ -520,6 +569,7 @@ fn format_linked_hidden_lockfile(
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
     manifests: &ProjectManifests<'_>,
+    bin_mode: HiddenBinMode,
 ) -> Result<String, HiddenLockfileError> {
     let mut packages = Map::new();
 
@@ -551,6 +601,11 @@ fn format_linked_hidden_lockfile(
                         entry.insert(key.to_owned(), val.clone());
                     }
                 }
+                apply_hidden_entry_bin(
+                    &mut entry,
+                    &node.bins,
+                    bin_mode == HiddenBinMode::Normalize && normalizes_bin_on_materialize(node),
+                );
                 if node.optional {
                     entry.insert("optional".to_owned(), Value::Bool(true));
                 }
@@ -1265,6 +1320,52 @@ fn write_nice_value(
     }
 }
 
+/// Updates `entry["bin"]` for a Hidden Lockfile package entry: writes normalized bins when
+/// `normalize` is `true` (removing `"bin"` when normalization empties it), or preserves the raw
+/// lockfile `"bin"` while stripping empty `""` / `{}` / `[]` as `Shrinkwrap.metaFromNode` does.
+fn apply_hidden_entry_bin(
+    entry: &mut Map<String, Value>,
+    normalized_bins: &BTreeMap<String, String>,
+    normalize: bool,
+) {
+    if !entry.contains_key("bin") {
+        return;
+    }
+    if !normalize {
+        strip_empty_raw_bin(entry);
+        return;
+    }
+    if normalized_bins.is_empty() {
+        entry.remove("bin");
+    } else {
+        let bin_map: Map<String, Value> = normalized_bins
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        entry.insert("bin".to_owned(), Value::Object(bin_map));
+    }
+}
+
+/// Removes `"bin"` when its raw JSON value is falsy or an empty object/array, mirroring
+/// `metaFieldFromPkg` (`shrinkwrap.js#L115-L128`).
+fn strip_empty_raw_bin(entry: &mut Map<String, Value>) {
+    let remove = match entry.get("bin") {
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Object(m)) => m.is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Null | Value::Bool(false)) => true,
+        _ => false,
+    };
+    if remove {
+        entry.remove("bin");
+    }
+}
+
+/// Key comparator matching `json-stringify-nice` with npm's `swKeyOrder` (`shrinkwrap.js#L56-L65`).
+pub(crate) fn sw_key_cmp(a: &str, b: &str) -> Ordering {
+    compare_keys(a, b, SW_KEY_ORDER)
+}
+
 fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
     let ai = pref_keys.iter().position(|&k| k == a);
     let bi = pref_keys.iter().position(|&k| k == b);
@@ -1478,6 +1579,121 @@ mod tests {
         assert_eq!(
             en_locale_cmp("node_modules/@a/foo", "node_modules/a"),
             Ordering::Less
+        );
+    }
+
+    #[test]
+    fn format_hidden_lockfile_normalizes_and_preserves_raw_bins_by_mode() {
+        let lock_raw = r#"{
+  "name": "bin-demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "bin-demo",
+      "version": "1.0.0",
+      "dependencies": {
+        "vitest": "1.0.0",
+        "single": "1.0.0",
+        "empty-target": "1.0.0",
+        "empty-obj": "1.0.0"
+      }
+    },
+    "node_modules/vitest": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/vitest/-/vitest-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "bin": {
+        "vitest": "./vitest.mjs"
+      }
+    },
+    "node_modules/single": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/single/-/single-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ==",
+      "bin": "./cli.js"
+    },
+    "node_modules/empty-target": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/empty-target/-/empty-target-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg==",
+      "bin": {
+        "bad": "."
+      }
+    },
+    "node_modules/empty-obj": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/empty-obj/-/empty-obj-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw==",
+      "bin": {}
+    }
+  }
+}"#;
+        let lock = Lockfile::parse(lock_raw).unwrap();
+        let manifests = ProjectManifests {
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"bin-demo","version":"1.0.0","dependencies":{"vitest":"1.0.0","single":"1.0.0","empty-target":"1.0.0","empty-obj":"1.0.0"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>));
+        let Eligibility::Eligible(plan) = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+
+        let norm: Value =
+            serde_json::from_str(&format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap())
+                .unwrap();
+        assert_eq!(
+            norm["packages"]["node_modules/vitest"]["bin"],
+            serde_json::json!({ "vitest": "vitest.mjs" })
+        );
+        assert_eq!(
+            norm["packages"]["node_modules/single"]["bin"],
+            serde_json::json!({ "single": "cli.js" })
+        );
+        assert!(
+            norm["packages"]["node_modules/empty-target"]
+                .get("bin")
+                .is_none()
+        );
+        assert!(
+            norm["packages"]["node_modules/empty-obj"]
+                .get("bin")
+                .is_none()
+        );
+
+        let raw_mode: Value = serde_json::from_str(
+            &format_hidden_lockfile_with_mode(
+                lock_raw,
+                &plan,
+                &manifests,
+                HiddenBinMode::PreserveRaw,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            raw_mode["packages"]["node_modules/vitest"]["bin"],
+            serde_json::json!({ "vitest": "./vitest.mjs" })
+        );
+        assert_eq!(
+            raw_mode["packages"]["node_modules/single"]["bin"],
+            serde_json::json!("./cli.js")
+        );
+        assert_eq!(
+            raw_mode["packages"]["node_modules/empty-target"]["bin"],
+            serde_json::json!({ "bad": "." })
+        );
+        // Empty `{}` is stripped by `Shrinkwrap.metaFromNode` even on Noop.
+        assert!(
+            raw_mode["packages"]["node_modules/empty-obj"]
+                .get("bin")
+                .is_none()
         );
     }
 }

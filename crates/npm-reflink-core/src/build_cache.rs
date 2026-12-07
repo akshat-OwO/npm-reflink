@@ -1410,6 +1410,10 @@ mod tests {
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
             lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
             orphaned_extraneous: Vec::new(),
         }
     }

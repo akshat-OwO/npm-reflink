@@ -33,7 +33,8 @@ use crate::{
     },
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_NAME, HiddenLockfileError, en_locale_cmp, format_hidden_lockfile,
+        HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError,
+        en_locale_cmp, format_hidden_lockfile, format_hidden_lockfile_with_mode,
         is_tree_up_to_date, join_posix,
     },
     integrity_lookup::Sha1Digest,
@@ -763,6 +764,11 @@ pub struct FastPathResult {
     /// npm's reify saves it (see [`Plan::lockfile_save`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_save: Option<LockfileSave>,
+    /// With a `Noop` `npm install` that runs workspace scripts, the Hidden Lockfile contents the
+    /// hook writes once those scripts succeed when raw `bin` values differ from the existing
+    /// Hidden Lockfile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_lockfile_save: Option<String>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -888,6 +894,7 @@ impl FastPathResult {
             prefetch: Vec::new(),
             deferred_trash: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
+            hidden_lockfile_save: None,
         }
     }
 
@@ -923,7 +930,8 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             deferred_trash: None,
-            lockfile_save: plan.lockfile_save.as_deref().cloned(),
+            lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
+            hidden_lockfile_save: None,
         }
     }
 
@@ -954,6 +962,7 @@ impl FastPathResult {
             prefetch: Vec::new(),
             deferred_trash: None,
             lockfile_save: None,
+            hidden_lockfile_save: None,
         }
     }
 
@@ -1367,7 +1376,7 @@ fn run_fast_path_inner(
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
         if up_to_date {
-            let res = build_noop_or_fallback(
+            let mut res = build_noop_or_fallback(
                 opts,
                 &plan,
                 &manifests,
@@ -1380,9 +1389,25 @@ fn run_fast_path_inner(
                 || (!plan.ignore_scripts
                     && (root_has_project_scripts(&manifests.root, &opts.cwd)
                         || !res.script_plan.is_empty()));
-            if res.status == FastPathStatus::Noop && need_isolate {
-                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-                isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true)?;
+            if res.status == FastPathStatus::Noop {
+                if need_isolate {
+                    let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+                    isolate_hardlinked_packages(
+                        &opts.cwd,
+                        &plan,
+                        store.as_ref(),
+                        materializer,
+                        true,
+                    )?;
+                }
+                sync_noop_hidden_lockfile(
+                    &opts.cwd,
+                    &lockfile_raw,
+                    &plan,
+                    &manifests,
+                    &mut res,
+                    materializer.umask(),
+                )?;
             }
             return Ok(res);
         }
@@ -1693,6 +1718,7 @@ fn run_fast_path_inner(
         };
         if let Some(res) = revalidate_under_lock(
             opts,
+            &lockfile_raw,
             &plan,
             &manifests,
             &policy,
@@ -1701,7 +1727,7 @@ fn run_fast_path_inner(
             materializer,
             &timings,
             total_start,
-        ) {
+        )? {
             return Ok(res);
         }
         let mut publish_tx = PublishTransaction::new(materializer);
@@ -1837,6 +1863,7 @@ fn run_fast_path_inner(
         // `staging_guard` removes every staged tree if revalidation returns early.
         if let Some(res) = revalidate_under_lock(
             opts,
+            &lockfile_raw,
             &plan,
             &manifests,
             &policy,
@@ -1845,7 +1872,7 @@ fn run_fast_path_inner(
             materializer,
             &timings,
             total_start,
-        ) {
+        )? {
             return Ok(res);
         }
         // Record, under the lock and before any swap, which trees already exist.
@@ -3625,6 +3652,7 @@ fn acquire_project_lock_or_fallback(
 )]
 fn revalidate_under_lock(
     opts: &FastPathOptions,
+    lockfile_raw: &str,
     plan: &Plan,
     manifests: &crate::lockfile::ProjectManifests<'_>,
     policy: &Policy,
@@ -3633,10 +3661,10 @@ fn revalidate_under_lock(
     materializer: &dyn PackageMaterializer,
     timings: &PhaseTimings,
     total_start: Instant,
-) -> Option<FastPathResult> {
+) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
     if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
-        let res = build_noop_or_fallback(
+        let mut res = build_noop_or_fallback(
             opts,
             plan,
             manifests,
@@ -3649,12 +3677,27 @@ fn revalidate_under_lock(
             || (!plan.ignore_scripts
                 && (root_has_project_scripts(&manifests.root, &opts.cwd)
                     || !res.script_plan.is_empty()));
-        if res.status == FastPathStatus::Noop && need_isolate {
-            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-            let _ =
-                isolate_hardlinked_packages(&opts.cwd, plan, store.as_ref(), materializer, false);
+        if res.status == FastPathStatus::Noop {
+            if need_isolate {
+                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+                let _ = isolate_hardlinked_packages(
+                    &opts.cwd,
+                    plan,
+                    store.as_ref(),
+                    materializer,
+                    false,
+                );
+            }
+            sync_noop_hidden_lockfile(
+                &opts.cwd,
+                lockfile_raw,
+                plan,
+                manifests,
+                &mut res,
+                materializer.umask(),
+            )?;
         }
-        return Some(res);
+        return Ok(Some(res));
     }
     let reason = if is_install
         && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
@@ -3670,13 +3713,47 @@ fn revalidate_under_lock(
     } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
         UNSAFE_COMMIT_REASON
     } else {
-        return None;
+        return Ok(None);
     };
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
     }
-    Some(FastPathResult::fallback(reason, elapsed))
+    Ok(Some(FastPathResult::fallback(reason, elapsed)))
+}
+
+/// On a `Noop` `npm install`, plain npm skips `bin-links` (empty diff) and writes the Hidden
+/// Lockfile with the source lockfile's raw `bin` values. When `plan.has_unnormalized_bins` is set
+/// and the existing Hidden Lockfile differs (e.g. `npm ci` followed by `npm install`), rewrites
+/// `node_modules/.package-lock.json` directly (or defers it to `hook.cjs` until workspace scripts
+/// succeed).
+fn sync_noop_hidden_lockfile(
+    cwd: &Path,
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    res: &mut FastPathResult,
+    umask: Umask,
+) -> Result<(), FastPathError> {
+    if !plan.has_unnormalized_bins || plan.nodes.is_empty() {
+        return Ok(());
+    }
+    let expected = format_hidden_lockfile_with_mode(
+        lockfile_raw,
+        plan,
+        manifests,
+        HiddenBinMode::PreserveRaw,
+    )?;
+    let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
+    if fs::read_to_string(&hidden_path).ok().as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+    if res.script_plan.is_empty() {
+        write_hidden_lockfile(&hidden_path, &expected, umask)?;
+    } else {
+        res.hidden_lockfile_save = Some(expected);
+    }
+    Ok(())
 }
 
 /// Returns `true` when the root manifest declares any lifecycle script that npm runs during
@@ -5003,6 +5080,10 @@ mod tests {
                 .collect(),
             omitted: Default::default(),
             lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
             orphaned_extraneous: Vec::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
@@ -5150,6 +5231,10 @@ mod tests {
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
             lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
             orphaned_extraneous: Vec::new(),
         };
 
@@ -5467,6 +5552,10 @@ mod tests {
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
             lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
             orphaned_extraneous: Vec::new(),
         };
 
@@ -5735,6 +5824,10 @@ mod tests {
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
             lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
             orphaned_extraneous: Vec::new(),
         };
 

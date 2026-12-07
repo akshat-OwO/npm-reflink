@@ -6,14 +6,16 @@
 
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     path::{Path, PathBuf},
 };
 
 use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    ser::SerializeMap,
 };
 use thiserror::Error;
 
@@ -198,8 +200,9 @@ pub struct LockfilePackage<'a> {
     #[serde(default, rename = "hasInstallScript")]
     pub has_install_script: bool,
 
-    /// Executable bin definitions.
-    #[serde(default)]
+    /// Executable bin definitions. `Some` whenever the `"bin"` key is present in the lockfile
+    /// entry, even when its value is `null`, a boolean, or a number.
+    #[serde(default, deserialize_with = "deserialize_present_bin")]
     pub bin: Option<BinField<'a>>,
 
     /// Target operating system constraints (`process.platform`).
@@ -318,6 +321,13 @@ impl<'a> LockfilePackage<'a> {
         }
     }
 
+    /// Classifies this lockfile entry's raw `bin` field relative to `npm-normalize-package-bin`,
+    /// `Shrinkwrap.metaFromNode`, and `json-stringify-nice`.
+    pub fn classify_bin(&self, fallback_pkg_name: Option<&str>) -> BinNormalization {
+        let pkg_name = self.name.as_deref().or(fallback_pkg_name);
+        classify_bin_field(self.bin.as_ref(), pkg_name)
+    }
+
     /// Returns `true` when this package declares non-empty `bundleDependencies`.
     pub fn has_bundle_dependencies(&self) -> bool {
         self.bundle_dependencies
@@ -403,13 +413,123 @@ impl<'de: 'a, 'a> Deserialize<'de> for StringOrList<'a> {
     }
 }
 
-/// Executable `bin` field: map `{ name: path }`, single string, or legacy string array.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
+/// Executable `bin` field: map `{ name: path }`, single string, legacy string array, or an
+/// unmodeled JSON value (`null`, boolean, number, or an array with non-string elements).
+///
+/// `Map` preserves JSON source order and records non-string entry values as `None` so callers can
+/// distinguish already-normalized lockfile entries from entries npm rewrites or drops.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinField<'a> {
     Single(Cow<'a, str>),
     Array(Vec<Cow<'a, str>>),
-    Map(BTreeMap<Cow<'a, str>, Cow<'a, str>>),
+    Map(Vec<(Cow<'a, str>, Option<Cow<'a, str>>)>),
+    Other,
+}
+
+impl Serialize for BinField<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Single(s) => serializer.serialize_str(s),
+            Self::Array(items) => items.serialize(serializer),
+            Self::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+            Self::Other => serializer.serialize_unit(),
+        }
+    }
+}
+
+/// Deserializes a JSON value as `Some(Cow<str>)` when it is a string, or `None` for any other JSON
+/// value (consuming the value without failing).
+struct OptionalBinString<'a>(Option<Cow<'a, str>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptionalBinString<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptStrVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for OptStrVisitor<'a> {
+            type Value = OptionalBinString<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(Some(Cow::Borrowed(v))))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(Some(Cow::Owned(v.to_owned()))))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(Some(Cow::Owned(v))))
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalBinString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalBinString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptStrVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Deserializes a present `"bin"` key into `Some(BinField)`, preserving `"bin": null` as
+/// `Some(BinField::Other)` instead of collapsing it to `None`.
+fn deserialize_present_bin<'de: 'a, 'a, D>(
+    deserializer: D,
+) -> Result<Option<BinField<'a>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    BinField::deserialize(deserializer).map(Some)
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for BinField<'a> {
@@ -438,13 +558,43 @@ impl<'de: 'a, 'a> Deserialize<'de> for BinField<'a> {
                 Ok(BinField::Single(Cow::Owned(v)))
             }
 
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BinField::Other)
+            }
+
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
             where
                 A: SeqAccess<'de>,
             {
                 let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(item) = seq.next_element::<borrowed::BorrowedCow<'a>>()? {
-                    out.push(item.0);
+                while let Some(item) = seq.next_element::<OptionalBinString<'a>>()? {
+                    match item.0 {
+                        Some(s) => out.push(s),
+                        None => {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            return Ok(BinField::Other);
+                        }
+                    }
                 }
                 Ok(BinField::Array(out))
             }
@@ -453,13 +603,11 @@ impl<'de: 'a, 'a> Deserialize<'de> for BinField<'a> {
             where
                 A: MapAccess<'de>,
             {
-                let mut out = BTreeMap::new();
-                while let Some((k, v)) = map
-                    .next_entry::<borrowed::BorrowedCow<'a>, Option<borrowed::BorrowedCow<'a>>>()?
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) =
+                    map.next_entry::<borrowed::BorrowedCow<'a>, OptionalBinString<'a>>()?
                 {
-                    if let Some(val) = v {
-                        out.insert(k.0, val.0);
-                    }
+                    out.push((k.0, v.0));
                 }
                 Ok(BinField::Map(out))
             }
@@ -1195,9 +1343,15 @@ impl<'a> Manifest<'a> {
                 }
                 BinField::Map(m) => BinField::Map(
                     m.into_iter()
-                        .map(|(k, v)| (Cow::Owned(k.into_owned()), Cow::Owned(v.into_owned())))
+                        .map(|(k, v)| {
+                            (
+                                Cow::Owned(k.into_owned()),
+                                v.map(|s| Cow::Owned(s.into_owned())),
+                            )
+                        })
                         .collect(),
                 ),
+                BinField::Other => BinField::Other,
             }),
             dependencies: own_cow_map(self.dependencies),
             dev_dependencies: own_cow_map(self.dev_dependencies),
@@ -1417,51 +1571,239 @@ pub fn name_from_folder(path: &str) -> Option<String> {
     Some(last.to_owned())
 }
 
+/// Classification of a lockfile entry's raw `bin` field relative to `npm-normalize-package-bin`,
+/// `Shrinkwrap.metaFromNode`, and `json-stringify-nice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinNormalization {
+    /// Absent, or already an object with `sw_key_cmp`-sorted, normalized keys and non-empty
+    /// normalized string values.
+    Normalized,
+    /// Empty string `""`, empty object `{}`, or empty array `[]`: `Shrinkwrap.metaFromNode` omits
+    /// `"bin"` on every `npm ci` and `npm install` (including `Noop`, `linked`, and omitted
+    /// entries).
+    AlwaysStripped,
+    /// Non-empty string, array, or object whose `bin` npm normalizes when `bin-links` runs (an
+    /// empty `normalized` map means `npm-normalize-package-bin` deletes `"bin"`).
+    ///
+    /// When `raw_map_unsorted` is `Some(sorted_raw)`, the raw `bin` is a JSON object whose keys
+    /// are not in `sw_key_cmp` order; `json-stringify-nice` re-sorts those keys on any
+    /// `npm install` lockfile save even when `bin-links` does not run.
+    NeedsNormalization {
+        normalized: BTreeMap<String, String>,
+        raw_map_unsorted: Option<BTreeMap<String, String>>,
+    },
+    /// Unmodeled `bin` shape that must fall back to npm (duplicate normalized keys, non-string
+    /// map values, or a non-string/array/object JSON value).
+    Unmodeled { detail: String },
+}
+
+/// Classifies a raw lockfile `bin` field against `npm-normalize-package-bin`,
+/// `Shrinkwrap.metaFromNode`, and `json-stringify-nice`.
+///
+/// Performs zero heap allocations when `bin` is absent or already normalized and sorted.
+pub fn classify_bin_field(bin: Option<&BinField<'_>>, pkg_name: Option<&str>) -> BinNormalization {
+    let Some(bin) = bin else {
+        return BinNormalization::Normalized;
+    };
+    match bin {
+        BinField::Other => BinNormalization::Unmodeled {
+            detail: "lockfile `bin` is not a string, array of strings, or object".to_owned(),
+        },
+        BinField::Single(target) => {
+            if target.is_empty() {
+                return BinNormalization::AlwaysStripped;
+            }
+            BinNormalization::NeedsNormalization {
+                normalized: normalize_bin_field(bin, pkg_name),
+                raw_map_unsorted: None,
+            }
+        }
+        BinField::Array(items) => {
+            if items.is_empty() {
+                return BinNormalization::AlwaysStripped;
+            }
+            let mut seen_bases: BTreeSet<String> = BTreeSet::new();
+            let mut normalized = BTreeMap::new();
+            for item in items {
+                let base = normalize_bin_key(item);
+                let target = normalize_bin_target(item);
+                if !base.is_empty() {
+                    if !seen_bases.insert(base.clone()) {
+                        return BinNormalization::Unmodeled {
+                            detail: format!(
+                                "lockfile `bin` array has duplicate normalized bin name `{base}`"
+                            ),
+                        };
+                    }
+                    if !target.is_empty() {
+                        normalized.insert(base, target);
+                    }
+                }
+            }
+            BinNormalization::NeedsNormalization {
+                normalized,
+                raw_map_unsorted: None,
+            }
+        }
+        BinField::Map(entries) => {
+            if entries.is_empty() {
+                return BinNormalization::AlwaysStripped;
+            }
+            // Zero-allocation fast path for already-normalized, `sw_key_cmp`-sorted maps.
+            let mut prev_key: Option<&str> = None;
+            let mut all_already_normalized = true;
+            for (raw_key, opt_val) in entries {
+                let Some(raw_val) = opt_val.as_deref() else {
+                    return BinNormalization::Unmodeled {
+                        detail: format!("lockfile `bin` entry `{raw_key}` has a non-string value"),
+                    };
+                };
+                if !is_already_normalized_bin_key(raw_key)
+                    || !is_already_normalized_bin_target(raw_val)
+                {
+                    all_already_normalized = false;
+                    break;
+                }
+                if let Some(prev) = prev_key
+                    && crate::hidden_lockfile::sw_key_cmp(prev, raw_key) != Ordering::Less
+                {
+                    all_already_normalized = false;
+                    break;
+                }
+                prev_key = Some(raw_key.as_ref());
+            }
+            if all_already_normalized {
+                return BinNormalization::Normalized;
+            }
+
+            let mut seen_raw_keys: BTreeSet<&str> = BTreeSet::new();
+            let mut seen_bases: BTreeSet<String> = BTreeSet::new();
+            let mut normalized = BTreeMap::new();
+            let mut raw_sorted = true;
+            let mut prev_raw: Option<&str> = None;
+
+            for (raw_key, opt_val) in entries {
+                if !seen_raw_keys.insert(raw_key.as_ref()) {
+                    return BinNormalization::Unmodeled {
+                        detail: format!("lockfile `bin` has duplicate key `{raw_key}`"),
+                    };
+                }
+                let Some(raw_val) = opt_val.as_deref() else {
+                    return BinNormalization::Unmodeled {
+                        detail: format!("lockfile `bin` entry `{raw_key}` has a non-string value"),
+                    };
+                };
+                if let Some(prev) = prev_raw
+                    && crate::hidden_lockfile::sw_key_cmp(prev, raw_key) != Ordering::Less
+                {
+                    raw_sorted = false;
+                }
+                prev_raw = Some(raw_key.as_ref());
+
+                let base = normalize_bin_key(raw_key);
+                let target = normalize_bin_target(raw_val);
+                if !base.is_empty() {
+                    if !seen_bases.insert(base.clone()) {
+                        return BinNormalization::Unmodeled {
+                            detail: format!(
+                                "lockfile `bin` has duplicate normalized bin name `{base}`"
+                            ),
+                        };
+                    }
+                    if !target.is_empty() {
+                        normalized.insert(base, target);
+                    }
+                }
+            }
+
+            let raw_map_unsorted = if raw_sorted {
+                None
+            } else {
+                Some(
+                    entries
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.as_deref()
+                                .map(|val| (k.as_ref().to_owned(), val.to_owned()))
+                        })
+                        .collect(),
+                )
+            };
+
+            BinNormalization::NeedsNormalization {
+                normalized,
+                raw_map_unsorted,
+            }
+        }
+    }
+}
+
 /// Normalizes a `bin` field into a deterministic `BTreeMap<bin_name, relative_target_path>`,
 /// mirroring `npm-normalize-package-bin/lib/index.js`.
 pub fn normalize_bin_field(bin: &BinField<'_>, pkg_name: Option<&str>) -> BTreeMap<String, String> {
-    let mut raw: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut clean = BTreeMap::new();
     match bin {
         BinField::Single(target) => {
             if let Some(name) = pkg_name {
-                raw.insert(name, target.as_ref());
+                let base = normalize_bin_key(name);
+                let target = normalize_bin_target(target);
+                if !base.is_empty() && !target.is_empty() {
+                    clean.insert(base, target);
+                }
             }
         }
         BinField::Array(items) => {
             for item in items {
-                let key = item.rsplit(['/', '\\']).next().unwrap_or(item.as_ref());
-                raw.insert(key, item.as_ref());
+                let base = normalize_bin_key(item);
+                let target = normalize_bin_target(item);
+                if !base.is_empty() && !target.is_empty() {
+                    clean.insert(base, target);
+                }
             }
         }
-        BinField::Map(map) => {
-            for (k, v) in map {
-                raw.insert(k.as_ref(), v.as_ref());
+        BinField::Map(entries) => {
+            for (bin_key, opt_target) in entries {
+                let Some(bin_target) = opt_target.as_deref() else {
+                    continue;
+                };
+                let base = normalize_bin_key(bin_key);
+                let target = normalize_bin_target(bin_target);
+                if !base.is_empty() && !target.is_empty() {
+                    clean.insert(base, target);
+                }
             }
         }
-    }
-
-    let mut clean = BTreeMap::new();
-    for (bin_key, bin_target) in raw {
-        let key_norm = bin_key.replace(['\\', ':'], "/");
-        let base_raw = key_norm
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
-        let base = posix_join_root(base_raw);
-        if base.is_empty() {
-            continue;
-        }
-
-        let target_norm = bin_target.replace('\\', "/");
-        let target = posix_join_root(&target_norm);
-        if target.is_empty() {
-            continue;
-        }
-
-        clean.insert(base, target);
+        BinField::Other => {}
     }
     clean
+}
+
+fn normalize_bin_key(bin_key: &str) -> String {
+    let key_norm = bin_key.replace(['\\', ':'], "/");
+    let base_raw = key_norm
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    posix_join_root(base_raw)
+}
+
+fn normalize_bin_target(bin_target: &str) -> String {
+    let target_norm = bin_target.replace('\\', "/");
+    posix_join_root(&target_norm)
+}
+
+fn is_already_normalized_bin_key(k: &str) -> bool {
+    !k.is_empty() && k != "." && k != ".." && !k.contains(['/', '\\', ':'])
+}
+
+fn is_already_normalized_bin_target(v: &str) -> bool {
+    !v.is_empty()
+        && !v.contains('\\')
+        && !v.starts_with('/')
+        && !v.ends_with('/')
+        && v.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 /// Lexically resolves `rel` against `/` and strips the leading `/`, mirroring
@@ -2231,14 +2573,117 @@ mod tests {
         let bins = normalize_bin_field(&single, Some("@scope/my-cli"));
         assert_eq!(bins.get("my-cli").map(String::as_str), Some("bin/cli.js"));
 
-        let mut raw_map = BTreeMap::new();
-        raw_map.insert(Cow::Borrowed("foo"), Cow::Borrowed("./bin/../dist/foo.js"));
-        raw_map.insert(Cow::Borrowed("../evil"), Cow::Borrowed("./bin/ok.js"));
-        raw_map.insert(Cow::Borrowed("empty"), Cow::Borrowed("../../.."));
+        let raw_map = vec![
+            (
+                Cow::Borrowed("foo"),
+                Some(Cow::Borrowed("./bin/../dist/foo.js")),
+            ),
+            (Cow::Borrowed("../evil"), Some(Cow::Borrowed("./bin/ok.js"))),
+            (Cow::Borrowed("empty"), Some(Cow::Borrowed("../../.."))),
+        ];
         let bins = normalize_bin_field(&BinField::Map(raw_map), None);
         assert_eq!(bins.get("foo").map(String::as_str), Some("dist/foo.js"));
         assert_eq!(bins.get("evil").map(String::as_str), Some("bin/ok.js"));
         assert!(!bins.contains_key("empty"));
+    }
+
+    #[test]
+    fn classify_bin_field_covers_normalized_stripped_rewritten_and_unmodeled() {
+        let parse_entry = |bin_json: &str| {
+            let raw = format!(
+                r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/pkg":{{"version":"1.0.0","bin":{bin_json}}}}}}}"#
+            );
+            let lock = Lockfile::parse(&raw).unwrap();
+            lock.packages
+                .as_ref()
+                .unwrap()
+                .get("node_modules/pkg")
+                .unwrap()
+                .classify_bin(Some("pkg"))
+        };
+
+        assert_eq!(
+            parse_entry(r#"{"a":"bin/a.js","b":"bin/b.js"}"#),
+            BinNormalization::Normalized
+        );
+        assert_eq!(parse_entry(r#"{}"#), BinNormalization::AlwaysStripped);
+        assert_eq!(parse_entry(r#""""#), BinNormalization::AlwaysStripped);
+        assert_eq!(parse_entry(r#"[]"#), BinNormalization::AlwaysStripped);
+
+        assert_eq!(
+            parse_entry(r#"{"vitest":"./vitest.mjs"}"#),
+            BinNormalization::NeedsNormalization {
+                normalized: BTreeMap::from([("vitest".to_owned(), "vitest.mjs".to_owned())]),
+                raw_map_unsorted: None,
+            }
+        );
+        assert_eq!(
+            parse_entry(r#""./cli.mjs""#),
+            BinNormalization::NeedsNormalization {
+                normalized: BTreeMap::from([("pkg".to_owned(), "cli.mjs".to_owned())]),
+                raw_map_unsorted: None,
+            }
+        );
+        assert_eq!(
+            parse_entry(r#"["./bin/one.js","./bin/two.js"]"#),
+            BinNormalization::NeedsNormalization {
+                normalized: BTreeMap::from([
+                    ("one.js".to_owned(), "bin/one.js".to_owned()),
+                    ("two.js".to_owned(), "bin/two.js".to_owned()),
+                ]),
+                raw_map_unsorted: None,
+            }
+        );
+        assert_eq!(
+            parse_entry(r#"{"bad":"."}"#),
+            BinNormalization::NeedsNormalization {
+                normalized: BTreeMap::new(),
+                raw_map_unsorted: None,
+            }
+        );
+        assert_eq!(
+            parse_entry(r#"{"z":"z.js","a":"a.js"}"#),
+            BinNormalization::NeedsNormalization {
+                normalized: BTreeMap::from([
+                    ("a".to_owned(), "a.js".to_owned()),
+                    ("z".to_owned(), "z.js".to_owned()),
+                ]),
+                raw_map_unsorted: Some(BTreeMap::from([
+                    ("a".to_owned(), "a.js".to_owned()),
+                    ("z".to_owned(), "z.js".to_owned()),
+                ])),
+            }
+        );
+
+        // Unmodeled shapes fall back cleanly.
+        assert!(matches!(
+            parse_entry(r#"{"a/x":"./1.js","b/x":"./2.js"}"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"["a/x.js","b/x.js"]"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"{"a":null}"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"{"a":123}"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"null"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"false"#),
+            BinNormalization::Unmodeled { .. }
+        ));
+        assert!(matches!(
+            parse_entry(r#"[123]"#),
+            BinNormalization::Unmodeled { .. }
+        ));
     }
 
     #[test]
