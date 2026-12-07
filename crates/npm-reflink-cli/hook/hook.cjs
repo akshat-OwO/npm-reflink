@@ -896,6 +896,51 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
   }
 }
 
+// Links one `rebuild.js` pass's bin phase (`#build`'s `#linkAllBins`, after the pass's
+// `preinstall` scripts and, for links, `prepare`, before its `install`). Each link is the one
+// npm's `bin-links` claims there, first claimant first. A link already in place, one whose
+// target file is still missing, and one whose package a failed optional script removed are
+// skipped, as `bin-links` and `#createBinLinks` skip them. The rest are re-pointed by
+// `npm-reflink relink-bins`, which replaces each atomically and fixes its target as the
+// Fast-Path does. Throws when that fails, as npm's install fails when `bin-links` does.
+function linkBinPhase(fs, path, spawnSync, bin, where, links, trashedLocations) {
+  const pending = links.filter((link) => {
+    if (
+      trashedLocations.has(link.nodePath) ||
+      (link.storeTarget && trashedLocations.has(link.storeTarget))
+    ) {
+      return false;
+    }
+    const pkgRoot = link.workspaceTarget || link.storeTarget || link.nodePath;
+    try {
+      fs.lstatSync(path.resolve(where, pkgRoot, link.targetRelInPkg));
+    } catch {
+      return false;
+    }
+    try {
+      return fs.readlinkSync(path.resolve(where, link.linkRelPath)) !== link.symlinkTarget;
+    } catch {
+      return true;
+    }
+  });
+  if (pending.length === 0) {
+    return;
+  }
+  const res = spawnSync(bin, ['relink-bins', '--cwd', where], {
+    encoding: 'utf8',
+    input: JSON.stringify(pending),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 120_000,
+    windowsHide: true,
+  });
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `npm-reflink relink-bins failed (${(res.error && res.error.message) || `status ${res.status}`}): ${(res.stderr || '').trim()}`,
+    );
+  }
+  debugLog(`bin phase: re-pointed ${(res.stdout || '').trim()} of ${pending.length} .bin link(s)`);
+}
+
 // Signals that end an install, with the exit status a shell reports for each (128 + number).
 const INTERRUPT_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 
@@ -8025,6 +8070,7 @@ function installExtractHook(
       prepared = 0,
     ) {
     const scriptPlan = Array.isArray(result.scriptPlan) ? result.scriptPlan : [];
+    const binPhases = Array.isArray(result.binPhases) ? result.binPhases : [];
     const unreviewedScripts = Array.isArray(result.unreviewedScripts)
       ? result.unreviewedScripts
       : [];
@@ -8194,6 +8240,16 @@ function installExtractHook(
 
     // Every script was a build hit: what npm would do after them, without npm.
     const finishServed = (buildCache) => {
+      // No script ran, but a served `preinstall` still comes before its pass's bin phase.
+      try {
+        for (const phase of binPhases) {
+          linkBinPhase(fs, path, spawnSync, bin, buildCache.where, phase.links, new Set());
+        }
+      } catch (binErr) {
+        disarmInterrupt();
+        rollbackPublishedTrees(spawnSync, bin, buildCache.where, publishedTrees, parsed.command);
+        throw binErr;
+      }
       disarmInterrupt();
       buildCache.report();
       saveLockfile(buildCache.where);
@@ -8282,7 +8338,24 @@ function installExtractHook(
             }
           }
           let buildSaved = !buildCache;
-          for (const item of scriptPlan) {
+          // Links the bin phases due before the script at index `upTo`. A failed script throws
+          // before its pass's bin phase, so `rebuild` never links it, and neither does this.
+          let nextBinPhase = 0;
+          const linkBinPhasesBefore = (upTo) => {
+            while (nextBinPhase < binPhases.length && binPhases[nextBinPhase].before <= upTo) {
+              const phase = binPhases[nextBinPhase];
+              nextBinPhase += 1;
+              try {
+                linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations);
+              } catch (binErr) {
+                disarmInterrupt();
+                rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+                throw binErr;
+              }
+            }
+          };
+          for (const [index, item] of scriptPlan.entries()) {
+            linkBinPhasesBefore(index);
             // Dependencies run first. Save what their scripts built before a workspace script,
             // which may change a dependency's folder, runs.
             if (!buildSaved && item.isWorkspace) {
@@ -8373,41 +8446,8 @@ function installExtractHook(
               rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
               throw scriptErr;
             }
-
-            // Re-run `bin-links` if `preinstall` or workspace `prepare` may have created a bin
-            // target that did not exist during initial materialization.
-            // On a build hit no script ran, and the Fast-Path already linked every bin (a package
-            // with a bin target missing from its tarball is never served; see
-            // `plan_build_candidates`), so there is nothing to link and nothing to `chmod`.
-            if (
-              item.hasBins &&
-              !built &&
-              (item.event === 'preinstall' || (item.isWorkspace && item.event === 'prepare'))
-            ) {
-              try {
-                const binLinks = require(require.resolve('bin-links', { paths: [npmDir] }));
-                const linkTargets = [
-                  item.location,
-                  ...(Array.isArray(item.binLinkPaths) ? item.binLinkPaths : []),
-                ];
-                for (const linkLoc of linkTargets) {
-                  await binLinks({
-                    pkg,
-                    path: path.resolve(where, linkLoc),
-                    // Dependencies and workspace links are never top nodes (`rebuild.js` passes
-                    // `node.isTop || node.globalTop`), and `bin-links` skips local top packages.
-                    top: false,
-                    force: false,
-                    global: false,
-                  });
-                }
-              } catch (binErr) {
-                debugLog(
-                  `post-script bin-links skipped (${item.location}): ${binErr && binErr.message}`,
-                );
-              }
-            }
           }
+          linkBinPhasesBefore(Infinity);
 
           if (!buildSaved) {
             await buildCache.save(trashedLocations);

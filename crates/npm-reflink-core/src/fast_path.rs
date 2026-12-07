@@ -19,8 +19,8 @@ use thiserror::Error;
 
 use crate::{
     bin_links::{
-        BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links, relative_posix_path,
-        relink_rebuilt_link_bins, resolve_in_staged,
+        BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links,
+        plan_rebuilt_link_bins, relative_posix_path, relink_bins, resolve_in_staged,
     },
     build_cache::{BuildCandidate, plan_build_candidates},
     bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
@@ -438,9 +438,6 @@ pub struct PlannedScript {
     /// `true` when this script belongs to a workspace symlink.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_workspace: bool,
-    /// `true` when the node declares `bin` entries.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub has_bins: bool,
     /// Lockfile `resolved` URL for `npm_package_resolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<String>,
@@ -476,10 +473,20 @@ pub struct PlannedScript {
     /// running lifecycle scripts on linked store packages (`rebuild.js#L336-L339`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_path: Option<String>,
-    /// Additional store-link paths pointing to this store package whose `.bin` links must be
-    /// refreshed after `preinstall` creates a bin target.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bin_link_paths: Vec<String>,
+}
+
+/// One `rebuild.js` pass's bin phase (`#build`'s `#linkAllBins`), which runs after the pass's
+/// `preinstall` scripts (and, in the links pass, `prepare`) and before its `install` and
+/// `postinstall`. The hook links `links` just before it runs the script at index `before` of
+/// [`FastPathResult::script_plan`] (after the last one when `before` is its length), and never
+/// once a script before it failed, as `rebuild` stops there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinPhase {
+    pub before: usize,
+    /// The links npm (re)claims in this phase whose `.bin` entry may still need to change: the
+    /// hook skips one already in place or whose target file is missing, as `bin-links` does.
+    pub links: Vec<PlannedBinLink>,
 }
 
 /// Single `(event, command)` pair rendered in npm's unreviewed/blocked scripts summary.
@@ -717,6 +724,9 @@ pub struct FastPathResult {
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script_plan: Vec<PlannedScript>,
+    /// The bin phases that fall between scripts of [`Self::script_plan`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bin_phases: Vec<BinPhase>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreviewed_scripts: Vec<UnreviewedScript>,
     /// The deprecation warnings npm would have printed installing this tree (see
@@ -886,6 +896,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
             script_plan,
+            bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
             published_trees: Vec::new(),
@@ -924,6 +935,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
             script_plan,
+            bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
             published_trees: Vec::new(),
@@ -956,6 +968,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts: Vec::new(),
             script_plan: Vec::new(),
+            bin_phases: Vec::new(),
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),
             published_trees: Vec::new(),
@@ -1418,14 +1431,7 @@ fn run_fast_path_inner(
                         true,
                     )?;
                 }
-                // npm's `install` rebuilds every unchanged link, which can re-point a `.bin` link
-                // a package claimed first in `npm ci`.
-                let relinked = relink_rebuilt_link_bins(&opts.cwd, &plan, materializer.umask())?;
-                if opts.debug && relinked > 0 {
-                    debug_log(format_args!(
-                        "[npm-reflink] no-op: re-pointed {relinked} .bin link(s) as npm's rebuild of unchanged links does"
-                    ));
-                }
+                link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
                 sync_noop_hidden_lockfile(
                     &opts.cwd,
                     &lockfile_raw,
@@ -2071,6 +2077,7 @@ fn run_fast_path_inner(
         resolved_scripts.script_plan,
         resolved_scripts.unreviewed_scripts,
     );
+    result.bin_phases = resolved_scripts.bin_phases;
     result.published_trees = published_trees;
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
     result.deprecations = plan_deprecations(&plan);
@@ -2326,6 +2333,7 @@ fn script_package_for_node(node: &PlannedNode, has_install_script: bool) -> Scri
 struct ResolvedPlanScripts {
     scripts: Vec<String>,
     script_plan: Vec<PlannedScript>,
+    bin_phases: Vec<BinPhase>,
     unreviewed_scripts: Vec<UnreviewedScript>,
     extra_mutable_paths: BTreeSet<String>,
     planned_bins: Vec<PlannedBinLink>,
@@ -2341,7 +2349,6 @@ struct NodeScriptInfo<'a> {
     node: Option<&'a PlannedNode>,
     cwd_rel: String,
     is_workspace: bool,
-    has_bins: bool,
     events: Vec<(LifecycleEvent, String)>,
 }
 
@@ -3083,7 +3090,6 @@ fn resolve_plan_scripts(
                                 node: Some(node),
                                 cwd_rel: node.path.clone(),
                                 is_workspace: false,
-                                has_bins: !node.bins.is_empty(),
                                 events,
                             });
                         }
@@ -3132,7 +3138,6 @@ fn resolve_plan_scripts(
                             node: Some(node),
                             cwd_rel: node.path.clone(),
                             is_workspace: false,
-                            has_bins: !node.bins.is_empty(),
                             events,
                         });
                     }
@@ -3167,7 +3172,6 @@ fn resolve_plan_scripts(
                             node: Some(node),
                             cwd_rel: link_target.clone(),
                             is_workspace: true,
-                            has_bins: !node.bins.is_empty(),
                             events,
                         });
                     }
@@ -3203,8 +3207,9 @@ fn resolve_plan_scripts(
     }
 
     let planned_bins = plan_bin_links(plan)?;
-    let (scripts, script_plan) =
+    let (scripts, script_plan, slots) =
         assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
+    let bin_phases = fresh_bin_phases(plan, &dep_runs, &link_runs, slots, &planned_bins);
     unreviewed_scripts.sort_by(|a, b| {
         node_modules_depth(&a.location)
             .cmp(&node_modules_depth(&b.location))
@@ -3214,6 +3219,7 @@ fn resolve_plan_scripts(
     Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {
         scripts,
         script_plan,
+        bin_phases,
         unreviewed_scripts,
         extra_mutable_paths,
         planned_bins,
@@ -3282,7 +3288,6 @@ fn build_noop_or_fallback(
                                 node: Some(node),
                                 cwd_rel: link_target.clone(),
                                 is_workspace: true,
-                                has_bins: !node.bins.is_empty(),
                                 events,
                             });
                         }
@@ -3371,12 +3376,25 @@ fn build_noop_or_fallback(
     }
 
     let planned_bins = plan_bin_links(plan).unwrap_or_default();
-    let (scripts, script_plan) = assemble_rebuild_ordered_scripts(
+    let (scripts, script_plan, slots) = assemble_rebuild_ordered_scripts(
         plan,
         &mut workspace_dep_runs,
         &mut link_runs,
         &planned_bins,
     );
+    // npm's `install` rebuilds every unchanged link, which can re-point a `.bin` link a package
+    // claimed first in `npm ci`. A bin the hook can't link falls back, as one Rust can't fails.
+    let bin_phases = match noop_bin_phases(&opts.cwd, plan, slots) {
+        Ok(phases) => phases,
+        Err(err) => {
+            let reason = format!("rebuilt link bins: {err}");
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
+            }
+            return Some(FastPathResult::fallback(reason, elapsed));
+        }
+    };
     unreviewed_scripts.sort_by(|a, b| {
         node_modules_depth(&a.location)
             .cmp(&node_modules_depth(&b.location))
@@ -3441,13 +3459,9 @@ fn build_noop_or_fallback(
     if opts.debug {
         timings.emit_debug(FastPathStatus::Noop, None, elapsed);
     }
-    Some(FastPathResult::noop(
-        plan,
-        elapsed,
-        scripts,
-        script_plan,
-        unreviewed_scripts,
-    ))
+    let mut res = FastPathResult::noop(plan, elapsed, scripts, script_plan, unreviewed_scripts);
+    res.bin_phases = bin_phases;
+    Some(res)
 }
 
 fn make_unreviewed_entry(
@@ -3538,7 +3552,7 @@ fn queue_linked_workspace_runs<'a>(
         return None;
     }
 
-    let mut queue = |location: &str, ws_rel: &str, store_link: bool, has_bins: bool| {
+    let mut queue = |location: &str, ws_rel: &str, store_link: bool| {
         let ws_meta = linked.workspaces.get(ws_rel)?;
         let events: Vec<(LifecycleEvent, String)> = events_by_ws
             .get(ws_rel)?
@@ -3566,7 +3580,6 @@ fn queue_linked_workspace_runs<'a>(
                     node: None,
                     cwd_rel: ws_rel.to_owned(),
                     is_workspace: true,
-                    has_bins,
                     events,
                 };
                 if store_link {
@@ -3588,7 +3601,7 @@ fn queue_linked_workspace_runs<'a>(
             continue;
         }
         let store_link = plan.is_store_link(&node.path);
-        if let Some(reason) = queue(&node.path, link_target, store_link, !node.bins.is_empty()) {
+        if let Some(reason) = queue(&node.path, link_target, store_link) {
             return Some(reason);
         }
     }
@@ -3596,8 +3609,7 @@ fn queue_linked_workspace_runs<'a>(
         if ws_meta.declared_at_root || !events_by_ws.contains_key(ws_rel.as_str()) {
             continue;
         }
-        // The link is never materialized, so `bin-links` finds no bin target through it.
-        if let Some(reason) = queue(&ws_meta.rebuild_link_location, ws_rel, false, false) {
+        if let Some(reason) = queue(&ws_meta.rebuild_link_location, ws_rel, false) {
             return Some(reason);
         }
     }
@@ -3617,7 +3629,7 @@ fn assemble_rebuild_ordered_scripts(
     dep_runs: &mut [NodeScriptInfo<'_>],
     link_runs: &mut [NodeScriptInfo<'_>],
     planned_bins: &[PlannedBinLink],
-) -> (Vec<String>, Vec<PlannedScript>) {
+) -> (Vec<String>, Vec<PlannedScript>, BinPhaseSlots) {
     let linked = plan.is_linked();
     let cmp_info = |a: &NodeScriptInfo<'_>, b: &NodeScriptInfo<'_>| {
         let by_depth = if linked {
@@ -3733,22 +3745,11 @@ fn assemble_rebuild_ordered_scripts(
         } else {
             None
         };
-        let bin_link_paths = if !info.is_workspace && info.has_bins {
-            plan.linked
-                .as_ref()
-                .and_then(|l| l.store_package_link_paths.get(&info.location))
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         PlannedScript {
             location: info.location.clone(),
             cwd_rel: info.cwd_rel.clone(),
             event,
             is_workspace: info.is_workspace,
-            has_bins: info.has_bins,
             resolved,
             // A linked workspace's `IsolatedNode` has no `resolved`, so npm leaves
             // `npm_package_resolved` unset.
@@ -3762,7 +3763,6 @@ fn assemble_rebuild_ordered_scripts(
             optional_remove_uncounted_paths,
             optional_remove_bins,
             node_path,
-            bin_link_paths,
         }
     };
 
@@ -3772,6 +3772,7 @@ fn assemble_rebuild_ordered_scripts(
     }
 
     let mut script_plan: Vec<PlannedScript> = Vec::new();
+    let mut slots = BinPhaseSlots::default();
     for phase in [
         LifecycleEvent::Preinstall,
         LifecycleEvent::Install,
@@ -3781,6 +3782,9 @@ fn assemble_rebuild_ordered_scripts(
             if info.events.iter().any(|(ev, _)| *ev == phase) {
                 script_plan.push(make_planned(info, phase));
             }
+        }
+        if phase == LifecycleEvent::Preinstall {
+            slots.deps = script_plan.len();
         }
     }
     for phase in [
@@ -3794,9 +3798,139 @@ fn assemble_rebuild_ordered_scripts(
                 script_plan.push(make_planned(info, phase));
             }
         }
+        if phase == LifecycleEvent::Prepare {
+            slots.links = script_plan.len();
+        }
     }
 
-    (scripts, script_plan)
+    (scripts, script_plan, slots)
+}
+
+/// Where each `rebuild.js` pass's bin phase falls in a script plan: the index of the first script
+/// after it (see [`BinPhase::before`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BinPhaseSlots {
+    /// After the deps pass's `preinstall` scripts.
+    deps: usize,
+    /// After the links pass's `preinstall` and `prepare` scripts.
+    links: usize,
+}
+
+impl BinPhaseSlots {
+    /// Splits `bins` by the pass that links each one into its phases, dropping empty ones.
+    fn phases(self, plan: &Plan, bins: Vec<PlannedBinLink>) -> Vec<BinPhase> {
+        let (links, deps): (Vec<_>, Vec<_>) =
+            bins.into_iter().partition(|bin| bin.in_links_pass(plan));
+        [(self.deps, deps), (self.links, links)]
+            .into_iter()
+            .filter(|(_, links)| !links.is_empty())
+            .map(|(before, links)| BinPhase { before, links })
+            .collect()
+    }
+}
+
+/// The bin phases of an install that materialized every `.bin` link before any script ran: the
+/// links a pass's `preinstall` (or links-pass `prepare`) scripts may still change, by creating a
+/// bin target that was missing. These are the bins of the nodes those scripts run for, and under
+/// `linked` of every store link to a store package they run for. Each link is the one
+/// [`plan_bin_links`] planned, so the first claimant still wins.
+fn fresh_bin_phases(
+    plan: &Plan,
+    dep_runs: &[NodeScriptInfo<'_>],
+    link_runs: &[NodeScriptInfo<'_>],
+    slots: BinPhaseSlots,
+    planned_bins: &[PlannedBinLink],
+) -> Vec<BinPhase> {
+    fn owners<'a>(
+        plan: &'a Plan,
+        runs: &'a [NodeScriptInfo<'_>],
+        events: &[LifecycleEvent],
+    ) -> BTreeSet<&'a str> {
+        let mut owners: BTreeSet<&str> = BTreeSet::new();
+        for info in runs {
+            if !info.events.iter().any(|(ev, _)| events.contains(ev)) {
+                continue;
+            }
+            owners.insert(&info.location);
+            if let Some(links) = plan
+                .linked
+                .as_ref()
+                .and_then(|l| l.store_package_link_paths.get(&info.location))
+            {
+                owners.extend(links.iter().map(String::as_str));
+            }
+        }
+        owners
+    }
+    let deps = owners(plan, dep_runs, &[LifecycleEvent::Preinstall]);
+    let links = owners(
+        plan,
+        link_runs,
+        &[LifecycleEvent::Preinstall, LifecycleEvent::Prepare],
+    );
+    let bins = planned_bins
+        .iter()
+        .filter(|bin| {
+            let owners = if bin.in_links_pass(plan) {
+                &links
+            } else {
+                &deps
+            };
+            owners.contains(bin.node_path.as_str())
+        })
+        .cloned()
+        .collect();
+    slots.phases(plan, bins)
+}
+
+/// The bin phases of an `npm install` over an up-to-date tree, which rebuilds every unchanged link
+/// (see [`plan_rebuilt_link_bins`]): each link whose `.bin` entry isn't in place yet.
+fn noop_bin_phases(
+    cwd: &Path,
+    plan: &Plan,
+    slots: BinPhaseSlots,
+) -> Result<Vec<BinPhase>, BinLinksError> {
+    let bins: Vec<PlannedBinLink> = plan_rebuilt_link_bins(plan)?
+        .into_iter()
+        .filter(|bin| !bin.is_in_place(cwd))
+        .collect();
+    // npm writes `cmd-shim`s there instead, which `relink_bins` doesn't: fall back before any
+    // script runs rather than fail at the bin phase.
+    #[cfg(not(unix))]
+    if let Some(bin) = bins.first() {
+        return Err(BinLinksError::Io {
+            operation: "symlink",
+            path: cwd.join(&bin.link_rel_path),
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bin symlinks are not supported on this platform",
+            ),
+        });
+    }
+    Ok(slots.phases(plan, bins))
+}
+
+/// Links a no-op's bin phases that no script runs before (`before == 0`) right away, so the hook
+/// has nothing to do for them, and leaves the others for the hook to link between scripts.
+fn link_noop_bins(
+    cwd: &Path,
+    res: &mut FastPathResult,
+    umask: Umask,
+    debug: bool,
+) -> Result<(), BinLinksError> {
+    let mut relinked = 0;
+    for phase in &res.bin_phases {
+        if phase.before == 0 {
+            relinked += relink_bins(cwd, &phase.links, umask)?;
+        }
+    }
+    res.bin_phases.retain(|phase| phase.before != 0);
+    if debug && relinked > 0 {
+        debug_log(format_args!(
+            "[npm-reflink] no-op: re-pointed {relinked} .bin link(s) as npm's rebuild of unchanged links does"
+        ));
+    }
+    Ok(())
 }
 
 /// A no-op that couldn't take the project lock to rewrite the Hidden Lockfile falls back, and
@@ -3907,6 +4041,7 @@ fn revalidate_under_lock(
                     false,
                 );
             }
+            link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
             sync_noop_hidden_lockfile(
                 &opts.cwd,
                 lockfile_raw,
@@ -5554,6 +5689,154 @@ mod tests {
         );
         plan.deprecations.clear();
         assert_eq!(plan_deprecations(&plan), Vec::new());
+    }
+
+    /// An `npm install` over an up-to-date tree rebuilds the `ws` link, which re-points `tool`
+    /// from `zz` to itself in the links pass's bin phase: after `preinstall` and `prepare`, and
+    /// before `install`. With no script before that phase, Rust links it before the scripts run;
+    /// otherwise the hook links it at the phase.
+    #[cfg(unix)]
+    #[test]
+    fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
+        let node = |path: &str, kind: PlannedNodeKind| PlannedNode {
+            path: path.to_owned(),
+            name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind,
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::from([("tool".to_owned(), "cli.js".to_owned())]),
+        };
+        let plan = Plan {
+            command: InstallCommand::Install,
+            lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+            ignore_scripts: false,
+            rebuild_bundle: true,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            color: true,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
+            npm_umask: 0,
+            legacy_peer_deps: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes: vec![
+                node(
+                    "node_modules/ws",
+                    PlannedNodeKind::Link {
+                        link_target: "packages/ws".to_owned(),
+                    },
+                ),
+                node(
+                    "node_modules/zz",
+                    PlannedNodeKind::Package {
+                        integrity: "sha512-x".to_owned(),
+                        resolved: None,
+                        derived: None,
+                    },
+                ),
+            ],
+            linked: None,
+            prefetch: BTreeMap::new(),
+            omitted: Default::default(),
+            inert: Default::default(),
+            deprecations: BTreeMap::new(),
+            lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
+            orphaned_extraneous: Vec::new(),
+        };
+        let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
+            location: location.to_owned(),
+            node: None,
+            cwd_rel: cwd_rel.to_owned(),
+            is_workspace: true,
+            events: events.iter().map(|ev| (*ev, "true".to_owned())).collect(),
+        };
+        let all = [
+            LifecycleEvent::Preinstall,
+            LifecycleEvent::Prepare,
+            LifecycleEvent::Install,
+            LifecycleEvent::Postinstall,
+        ];
+        let slots_for = |deps: &[LifecycleEvent], links: &[LifecycleEvent]| {
+            let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+            if !deps.is_empty() {
+                dep_runs.push(run("node_modules/zz", "node_modules/zz", deps));
+            }
+            let mut link_runs = vec![run("node_modules/ws", "packages/ws", links)];
+            let planned = plan_bin_links(&plan).unwrap();
+            let (_, script_plan, slots) =
+                assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned);
+            (script_plan.len(), slots)
+        };
+        assert_eq!(
+            slots_for(&[], &all),
+            (4, BinPhaseSlots { deps: 0, links: 2 })
+        );
+        // A pass with no `install` or `postinstall` still links its bins, after its scripts.
+        assert_eq!(
+            slots_for(&[], &[LifecycleEvent::Preinstall]),
+            (1, BinPhaseSlots { deps: 0, links: 1 })
+        );
+        assert_eq!(
+            slots_for(&[], &[LifecycleEvent::Install]),
+            (1, BinPhaseSlots { deps: 0, links: 0 })
+        );
+        // Every deps-pass script runs before the links pass's bin phase.
+        assert_eq!(
+            slots_for(&[LifecycleEvent::Postinstall], &[LifecycleEvent::Install]),
+            (2, BinPhaseSlots { deps: 0, links: 1 })
+        );
+        assert_eq!(
+            slots_for(&[LifecycleEvent::Preinstall], &[]),
+            (1, BinPhaseSlots { deps: 1, links: 1 })
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path();
+        fs::create_dir_all(cwd.join("packages/ws")).unwrap();
+        fs::write(cwd.join("packages/ws/cli.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::create_dir_all(cwd.join("node_modules/zz")).unwrap();
+        fs::write(cwd.join("node_modules/zz/cli.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink("../packages/ws", cwd.join("node_modules/ws")).unwrap();
+        std::os::unix::fs::symlink("../zz/cli.js", cwd.join("node_modules/.bin/tool")).unwrap();
+        let tool = || fs::read_link(cwd.join("node_modules/.bin/tool")).unwrap();
+        let umask = Umask::new(0o022);
+
+        // `preinstall` and `prepare` run first: the hook links `tool` after them.
+        let slots = BinPhaseSlots { deps: 0, links: 2 };
+        let mut res = FastPathResult::fallback("", Duration::ZERO);
+        res.bin_phases = noop_bin_phases(cwd, &plan, slots).unwrap();
+        link_noop_bins(cwd, &mut res, umask, false).unwrap();
+        assert_eq!(tool(), Path::new("../zz/cli.js"));
+        assert_eq!(res.bin_phases.len(), 1);
+        assert_eq!(res.bin_phases[0].before, 2);
+        assert_eq!(res.bin_phases[0].links[0].symlink_target, "../ws/cli.js");
+
+        // No script before the phase: Rust links `tool` and leaves the hook nothing.
+        let slots = BinPhaseSlots { deps: 0, links: 0 };
+        res.bin_phases = noop_bin_phases(cwd, &plan, slots).unwrap();
+        link_noop_bins(cwd, &mut res, umask, false).unwrap();
+        assert_eq!(tool(), Path::new("../ws/cli.js"));
+        assert!(res.bin_phases.is_empty());
+
+        // Once in place, a later no-op has no bin phase at all.
+        let slots = BinPhaseSlots { deps: 0, links: 2 };
+        assert!(noop_bin_phases(cwd, &plan, slots).unwrap().is_empty());
     }
 
     #[test]

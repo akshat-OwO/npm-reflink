@@ -16,6 +16,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use npm_reflink_core::{
+    bin_links::{PlannedBinLink, relink_bins},
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
         DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
@@ -67,6 +68,11 @@ enum Command {
     /// `publishedTrees` JSON array from stdin and prints a JSON outcome.
     #[command(hide = true)]
     RollbackPublication(RollbackPublicationArgs),
+
+    /// Link a bin phase's `.bin` entries that a lifecycle script ran before. Reads the phase's
+    /// `links` JSON array from stdin and prints how many changed.
+    #[command(hide = true)]
+    RelinkBins(RelinkBinsArgs),
 
     /// Serve `hook.cjs` Extract Hook requests as NDJSON over stdin/stdout until stdin closes.
     #[command(hide = true)]
@@ -128,6 +134,13 @@ struct RollbackPublicationArgs {
     /// npm install command that published the trees (`ci` or `install`).
     #[arg(long)]
     command: String,
+}
+
+#[derive(Debug, Args)]
+struct RelinkBinsArgs {
+    /// Project root the links are relative to.
+    #[arg(long)]
+    cwd: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -253,6 +266,7 @@ fn main() -> ExitCode {
         Some(Command::Doctor(args)) => admin::run_doctor(args),
         Some(Command::Hook(args)) => run_hook_cmd(args),
         Some(Command::RollbackPublication(args)) => run_rollback_publication_cmd(args),
+        Some(Command::RelinkBins(args)) => run_relink_bins_cmd(&args),
         Some(Command::Worker(args)) => worker::run(worker::WorkerOptions {
             store_dir: args.store_dir,
             cacache_dir: args.cacache_dir,
@@ -310,6 +324,23 @@ fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> ExitCode {
         },
         Err(err) => {
             errln!("npm-reflink rollback-publication internal error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_relink_bins_cmd(args: &RelinkBinsArgs) -> ExitCode {
+    let links: Vec<PlannedBinLink> = match serde_json::from_reader(std::io::stdin().lock()) {
+        Ok(links) => links,
+        Err(err) => {
+            errln!("npm-reflink relink-bins: invalid links JSON: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match relink_bins(&args.cwd, &links, npm_reflink_fs::process_umask()) {
+        Ok(relinked) => print_out(&format!("{relinked}\n"), ExitCode::SUCCESS),
+        Err(err) => {
+            errln!("npm-reflink relink-bins: {err}");
             ExitCode::FAILURE
         }
     }

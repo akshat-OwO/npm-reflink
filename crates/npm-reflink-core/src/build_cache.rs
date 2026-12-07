@@ -1463,7 +1463,6 @@ mod tests {
             cwd_rel: location.to_owned(),
             event: LifecycleEvent::Install,
             is_workspace: false,
-            has_bins: false,
             resolved: None,
             resolved_unset: false,
             integrity: None,
@@ -1475,7 +1474,6 @@ mod tests {
             optional_remove_uncounted_paths: Vec::new(),
             optional_remove_bins: Vec::new(),
             node_path: None,
-            bin_link_paths: Vec::new(),
         }
     }
 
