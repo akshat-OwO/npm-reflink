@@ -35,7 +35,8 @@ use crate::{
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError,
         en_locale_cmp, format_hidden_lockfile, format_hidden_lockfile_with_mode,
-        hidden_lockfile_format, is_tree_up_to_date, join_posix, refresh_hidden_lockfile_format,
+        hidden_lockfile_format, hidden_lockfile_needs_format, is_tree_up_to_date, join_posix,
+        rewrite_hidden_lockfile_format,
     },
     integrity_lookup::Sha1Digest,
     json_format::JsonFormat,
@@ -1396,6 +1397,7 @@ fn run_fast_path_inner(
                 npm_major,
                 &timings,
                 total_start,
+                Some(materializer),
             );
             let need_isolate = !materializer.hardlinks_enabled()
                 || (!plan.ignore_scripts
@@ -3225,6 +3227,13 @@ fn resolve_plan_scripts(
     }))
 }
 
+/// Decides between a no-op and a fallback for an `install` whose tree is up to date.
+/// `lock_with` is the materializer to take the project publication lock with before rewriting
+/// the Hidden Lockfile, or `None` when the caller already holds it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the no-op decision needs the same inputs as pre-staging checks"
+)]
 fn build_noop_or_fallback(
     opts: &FastPathOptions,
     plan: &Plan,
@@ -3233,6 +3242,7 @@ fn build_noop_or_fallback(
     npm_major: u32,
     timings: &PhaseTimings,
     total_start: Instant,
+    lock_with: Option<&dyn PackageMaterializer>,
 ) -> FastPathResult {
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
@@ -3398,8 +3408,36 @@ fn build_noop_or_fallback(
     });
 
     // npm saves the Hidden Lockfile on every install. When only its format is stale, rewrite it
-    // so it matches what npm leaves; a read of its first bytes when it doesn't.
-    if let Err(err) = refresh_hidden_lockfile_format(&opts.cwd, plan, manifests) {
+    // so it matches what npm leaves. A matching format costs a read of its first bytes, and no
+    // lock.
+    let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            let guard = match lock_with {
+                Some(materializer) => {
+                    match acquire_project_lock_or_fallback(
+                        materializer,
+                        &opts.cwd.join("node_modules"),
+                        timings,
+                        opts.debug,
+                        total_start,
+                    ) {
+                        Ok(LockOutcome::Acquired(guard)) => Some(guard),
+                        Ok(LockOutcome::Fallback(res)) => return *res,
+                        Err(err) => {
+                            return lock_error_fallback(&err, opts, timings, total_start);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let rewritten = rewrite_hidden_lockfile_format(&opts.cwd, plan, manifests);
+            drop(guard);
+            rewritten.map(|_| ())
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = refreshed {
         let elapsed = total_start.elapsed();
         if opts.debug {
             debug_log(format_args!("[npm-reflink] hidden lockfile: {err}"));
@@ -3632,6 +3670,26 @@ fn assemble_rebuild_ordered_scripts(
     (scripts, script_plan)
 }
 
+/// A no-op that couldn't take the project lock to rewrite the Hidden Lockfile falls back, and
+/// npm saves the file.
+fn lock_error_fallback(
+    err: &FastPathError,
+    opts: &FastPathOptions,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> FastPathResult {
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        debug_log(format_args!("[npm-reflink] hidden lockfile: {err}"));
+        timings.emit_debug(
+            FastPathStatus::Fallback,
+            Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+            elapsed,
+        );
+    }
+    FastPathResult::fallback(HIDDEN_LOCKFILE_FORMAT_REASON, elapsed)
+}
+
 enum LockOutcome {
     Acquired(Box<dyn Send>),
     Fallback(Box<FastPathResult>),
@@ -3692,6 +3750,7 @@ fn revalidate_under_lock(
 ) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
     if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
+        // The caller holds the project lock.
         let mut res = build_noop_or_fallback(
             opts,
             plan,
@@ -3700,6 +3759,7 @@ fn revalidate_under_lock(
             npm_major,
             timings,
             total_start,
+            None,
         );
         let need_isolate = !materializer.hardlinks_enabled()
             || (!plan.ignore_scripts
