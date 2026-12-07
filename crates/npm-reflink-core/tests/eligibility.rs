@@ -6291,3 +6291,93 @@ fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes
         Eligibility::Ineligible(IneligibleReason::UnnormalizedBin { .. })
     ));
 }
+
+/// The deprecation warnings a plan lists come from the lockfile parse that built the plan, and
+/// match a lookup of each extracted node's source entry in the raw lockfile JSON, on hoisted and
+/// `install-strategy=linked` plans alike.
+#[test]
+fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
+    use npm_reflink_core::{
+        eligibility::Plan,
+        fast_path::{Deprecation, plan_deprecations},
+    };
+
+    // The lookup `plan_deprecations` made before the plan carried the messages.
+    fn from_raw(plan: &Plan, raw: &str) -> Vec<Deprecation> {
+        let lock: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let packages = lock["packages"].as_object().unwrap();
+        plan.nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+                ) && !node.in_bundle
+            })
+            .filter_map(|node| {
+                let message = packages
+                    .get(plan.source_lockfile_path(&node.path))?
+                    .get("deprecated")?
+                    .as_str()
+                    .filter(|m| !m.is_empty())?;
+                let id = match &node.version {
+                    Some(version) => format!("{}@{version}", node.name),
+                    None => "undefined".to_owned(),
+                };
+                Some(Deprecation {
+                    id,
+                    message: message.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    let mut linked_checked = false;
+    for fixture in ["typescript", "workspace-monorepo"] {
+        let (raw, manifests) = load_fixture_lock_and_manifests(fixture);
+        let mut lock_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let packages = lock_json["packages"].as_object_mut().unwrap();
+        for (idx, (loc, entry)) in packages.iter_mut().enumerate() {
+            if loc.is_empty() {
+                continue;
+            }
+            // Strings, empty strings, and values that aren't strings, which npm doesn't print.
+            let value = match idx % 4 {
+                0 | 1 => serde_json::json!(format!("\"{loc}\" is deprecated\n")),
+                2 => serde_json::json!(""),
+                _ => serde_json::json!(true),
+            };
+            entry
+                .as_object_mut()
+                .unwrap()
+                .insert("deprecated".to_owned(), value);
+        }
+        let raw = serde_json::to_string_pretty(&lock_json).unwrap();
+        let lock = Lockfile::parse(&raw).unwrap();
+        let cfg = NpmConfig::new(Platform::new("darwin", "arm64", None::<String>))
+            .with_node_version("v22.0.0")
+            .with_modern_linked_layout(true);
+        for argv in [&[][..], &["--install-strategy=linked"][..]] {
+            let decision = Eligibility::evaluate("ci", argv, &cfg, &lock, &manifests);
+            let Eligibility::Eligible(plan) = decision else {
+                assert!(!argv.is_empty(), "{fixture}: {decision:?}");
+                continue;
+            };
+            let expected = from_raw(&plan, &raw);
+            assert!(!expected.is_empty(), "{fixture} {argv:?}");
+            assert_eq!(plan_deprecations(&plan), expected, "{fixture} {argv:?}");
+            if plan.is_linked()
+                && plan
+                    .nodes
+                    .iter()
+                    .any(|n| plan.source_lockfile_path(&n.path) != n.path)
+            {
+                linked_checked = true;
+            }
+        }
+    }
+    assert!(
+        linked_checked,
+        "no linked plan with store nodes was checked"
+    );
+}

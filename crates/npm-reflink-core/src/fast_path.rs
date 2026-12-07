@@ -498,14 +498,13 @@ pub struct Deprecation {
 /// extractions finish, so its order varies). npm warns for every node it extracts. A Fast-Path
 /// Install writes the whole tree (an `npm install` over an existing one falls back with
 /// [`EXISTING_TREE_REASON`]), so that is every node: but not bundled nodes, which arrive inside
-/// their bundler's tarball, or links, which aren't extracted.
-pub fn plan_deprecations(plan: &Plan, lockfile_raw: &str) -> Vec<Deprecation> {
-    let Ok(lock) = serde_json::from_str::<serde_json::Value>(lockfile_raw) else {
+/// their bundler's tarball, or links, which aren't extracted. The messages come from
+/// [`Plan::deprecations`], read with the lockfile, so this never parses the lockfile again. A
+/// linked plan's store nodes find theirs under their hoisted lockfile location.
+pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
+    if plan.deprecations.is_empty() {
         return Vec::new();
-    };
-    let Some(packages) = lock.get("packages").and_then(serde_json::Value::as_object) else {
-        return Vec::new();
-    };
+    }
     plan.nodes
         .iter()
         .filter(|node| {
@@ -515,11 +514,9 @@ pub fn plan_deprecations(plan: &Plan, lockfile_raw: &str) -> Vec<Deprecation> {
             ) && !node.in_bundle
         })
         .filter_map(|node| {
-            let message = packages
-                .get(plan.source_lockfile_path(&node.path))?
-                .get("deprecated")?
-                .as_str()
-                .filter(|m| !m.is_empty())?;
+            let message = plan
+                .deprecations
+                .get(plan.source_lockfile_path(&node.path))?;
             // `@npmcli/package-json` sets `_id` only when the package has a name and a version.
             let id = match &node.version {
                 Some(version) => format!("{}@{version}", node.name),
@@ -527,7 +524,7 @@ pub fn plan_deprecations(plan: &Plan, lockfile_raw: &str) -> Vec<Deprecation> {
             };
             Some(Deprecation {
                 id,
-                message: message.to_owned(),
+                message: message.clone(),
             })
         })
         .collect()
@@ -2057,7 +2054,7 @@ fn run_fast_path_inner(
     );
     result.published_trees = published_trees;
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
-    result.deprecations = plan_deprecations(&plan, &lockfile_raw);
+    result.deprecations = plan_deprecations(&plan);
     result.build_candidates = build_candidates;
     result.deferred_trash = deferred_trash;
     Ok(result)
@@ -5193,6 +5190,7 @@ mod tests {
                 })
                 .collect(),
             omitted: Default::default(),
+            deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -5298,6 +5296,123 @@ mod tests {
         );
     }
 
+    /// npm warns for each node it extracts: packages and Git dependencies, not bundled nodes or
+    /// links. The messages come from the plan, in plan order, and a plan without any lists none.
+    #[test]
+    fn plan_deprecations_lists_extracted_nodes_in_plan_order() {
+        let node = |path: &str, version: Option<&str>, kind: PlannedNodeKind, in_bundle: bool| {
+            PlannedNode {
+                path: path.to_owned(),
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                version: version.map(str::to_owned),
+                kind,
+                mutable: false,
+                in_bundle,
+                has_bundle_dependencies: false,
+                optional: false,
+                dev: false,
+                peer: false,
+                dev_optional: false,
+                optional_set: Vec::new(),
+                bins: BTreeMap::new(),
+            }
+        };
+        let package = || PlannedNodeKind::Package {
+            integrity: "sha512-x".to_owned(),
+            resolved: None,
+            derived: None,
+        };
+        let nodes = vec![
+            node("node_modules/a", Some("1.0.0"), package(), false),
+            node("node_modules/b", Some("2.0.0"), package(), false),
+            node(
+                "node_modules/git",
+                Some("3.0.0"),
+                PlannedNodeKind::Git {
+                    resolved: "git+ssh://git@github.com/o/git.git#0123".to_owned(),
+                    integrity: None,
+                    root_dependency: true,
+                },
+                false,
+            ),
+            node("node_modules/inbundle", Some("1.0.0"), package(), true),
+            node(
+                "node_modules/b/node_modules/kid",
+                Some("1.0.0"),
+                PlannedNodeKind::Bundled {
+                    bundler: "node_modules/b".to_owned(),
+                    resolved: None,
+                    integrity: None,
+                },
+                true,
+            ),
+            node(
+                "node_modules/link",
+                None,
+                PlannedNodeKind::Link {
+                    link_target: "packages/link".to_owned(),
+                },
+                false,
+            ),
+            node("node_modules/noversion", None, package(), false),
+        ];
+        let deprecations: BTreeMap<String, String> = [
+            ("node_modules/a", "use z"),
+            ("node_modules/git", "use a release"),
+            ("node_modules/inbundle", "bundled"),
+            ("node_modules/b/node_modules/kid", "bundled kid"),
+            ("node_modules/link", "linked"),
+            ("node_modules/noversion", "no version"),
+            ("node_modules/elsewhere", "not planned"),
+        ]
+        .into_iter()
+        .map(|(loc, message)| (loc.to_owned(), message.to_owned()))
+        .collect();
+        let mut plan = Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+            ignore_scripts: false,
+            rebuild_bundle: true,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            color: true,
+            loglevel: "notice".to_owned(),
+            script_shell: None,
+            npm_umask: 0,
+            legacy_peer_deps: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes,
+            linked: None,
+            prefetch: BTreeMap::new(),
+            omitted: Default::default(),
+            deprecations,
+            lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            has_extraneous_prune: false,
+            node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
+            orphaned_extraneous: Vec::new(),
+        };
+        let deprecation = |id: &str, message: &str| Deprecation {
+            id: id.to_owned(),
+            message: message.to_owned(),
+        };
+        assert_eq!(
+            plan_deprecations(&plan),
+            vec![
+                deprecation("a@1.0.0", "use z"),
+                deprecation("git@3.0.0", "use a release"),
+                deprecation("undefined", "no version"),
+            ]
+        );
+        plan.deprecations.clear();
+        assert_eq!(plan_deprecations(&plan), Vec::new());
+    }
+
     #[test]
     fn collect_top_nm_roots_matches_node_modules_by_path_component() {
         let pkg = |path: &str| PlannedNode {
@@ -5345,6 +5460,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -5667,6 +5783,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -5940,6 +6057,7 @@ mod tests {
             ],
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
