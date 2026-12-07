@@ -7463,6 +7463,23 @@ fn saved_lockfile_pair<S: ReasonSink>(
                     "npm removes legacy `dependencies` from a v3 lockfile on save".to_owned(),
                 ));
             }
+            if inputs.lockfile_version == 2 {
+                let expects_legacy_deps = packages
+                    .keys()
+                    .any(|k| !pruned.contains(k.as_ref()) && k.starts_with("node_modules/"));
+                match lock.get("dependencies") {
+                    Some(serde_json::Value::Object(map))
+                        if !map.is_empty() && (expects_legacy_deps || !pruned.is_empty()) => {}
+                    None if !expects_legacy_deps => {}
+                    _ => {
+                        return Some((
+                            String::new(),
+                            "npm rebuilds the legacy `dependencies` tree for a v2 lockfile on save"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
         }
         None
     };

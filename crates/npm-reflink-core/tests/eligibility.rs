@@ -6985,4 +6985,68 @@ fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_uns
             );
         }
     }
+
+    // 4. Unnamed (`dependencies`-only) project whose lockfile top-level `name` comes from the
+    //    project directory stays eligible when only indentation changes, while a mismatched
+    //    top-level `name` still falls back.
+    let unnamed_root = TempDir::new().unwrap();
+    let unnamed = unnamed_root.path().join("unnamed-proj");
+    fs::create_dir_all(&unnamed).unwrap();
+    let unnamed_pkg_tab = "{\n\t\"dependencies\": {\n\t\t\"is-number\": \"7.0.0\"\n\t}\n}\n";
+    let unnamed_lock_2sp = "{\n  \"name\": \"unnamed-proj\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"dependencies\": {\n        \"is-number\": \"7.0.0\"\n      }\n    },\n    \"node_modules/is-number\": {\n      \"version\": \"7.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz\",\n      \"integrity\": \"sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==\"\n    }\n  }\n}\n";
+    fs::write(unnamed.join("package.json"), unnamed_pkg_tab).unwrap();
+    fs::write(unnamed.join("package-lock.json"), unnamed_lock_2sp).unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(&unnamed, "11.21.3", &["install"])
+    else {
+        panic!("expected unnamed project to stay eligible on format-only save");
+    };
+    assert_eq!(
+        plan.lockfile_save.as_deref().map(|s| s.contents.as_str()),
+        Some(unnamed_lock_2sp.replace("  ", "\t").as_str())
+    );
+    // Scoped parent folder (`@scope/proj`) derives `@scope/proj`.
+    let scoped = unnamed_root.path().join("@myscope/proj");
+    fs::create_dir_all(&scoped).unwrap();
+    let scoped_lock_2sp = unnamed_lock_2sp.replace("unnamed-proj", "@myscope/proj");
+    fs::write(scoped.join("package.json"), unnamed_pkg_tab).unwrap();
+    fs::write(scoped.join("package-lock.json"), &scoped_lock_2sp).unwrap();
+    assert!(matches!(
+        evaluate_extraneous_project(&scoped, "11.21.3", &["install"]),
+        Eligibility::Eligible(_)
+    ));
+    // Genuine top-level `name` drift still falls back.
+    fs::write(
+        unnamed.join("package-lock.json"),
+        unnamed_lock_2sp.replace("unnamed-proj", "stale-name"),
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(&unnamed, "11.21.3", &["install"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
+                if detail.contains("at the root")
+        ),
+        "{decision:?}"
+    );
+
+    // 5. A v2 lockfile missing its top-level legacy `dependencies` tree falls back so npm rebuilds
+    //    it on save.
+    let v2_missing = TempDir::new().unwrap();
+    fs::write(v2_missing.path().join("package.json"), &pkg_tab).unwrap();
+    fs::write(
+        v2_missing.path().join("package-lock.json"),
+        lock_2sp.replace("\"lockfileVersion\": 3", "\"lockfileVersion\": 2"),
+    )
+    .unwrap();
+    let decision = evaluate_extraneous_project(v2_missing.path(), "11.21.3", &["install"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { ref detail })
+                if detail.contains("legacy `dependencies`")
+        ),
+        "{decision:?}"
+    );
 }

@@ -9788,6 +9788,95 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
         "{pruned_lock:?}"
     );
     assert!(!pruned_lock.contains("stray"), "{pruned_lock:?}");
+
+    // Mixed indentation inside a nested lockfile entry is normalized on warm `npm install`.
+    let (v_mix, h_mix, _) = compare(&install, SP2, SP2, "done");
+    for dir in [v_mix.path(), h_mix.path()] {
+        let lock_path = dir.join("package-lock.json");
+        let text = fs::read_to_string(&lock_path).unwrap();
+        let mixed = text.replacen(
+            "\n    \"node_modules/sub\": {",
+            "\n\t\"node_modules/sub\": {",
+            1,
+        );
+        assert_ne!(mixed, text);
+        fs::write(&lock_path, mixed).unwrap();
+    }
+    run(
+        v_mix.path(),
+        h_mix.path(),
+        &install,
+        "warm npm install with mixed tab indentation inside packages",
+        "noop",
+    );
+    let fixed_mix = fs::read_to_string(h_mix.path().join("package-lock.json")).unwrap();
+    assert!(!fixed_mix.contains('\t'), "{fixed_mix:?}");
+
+    // Dependencies-only `package.json` (no `name`): npm synthesizes top-level `name` from the
+    // project directory. Changing only `package.json` indentation stays on the warm Fast-Path
+    // `noop` and matches plain npm byte-for-byte.
+    let unnamed_pkg = serde_json::json!({
+        "dependencies": { "sub": "1.0.0" }
+    });
+    let unnamed_v_root = TempDir::new().unwrap();
+    let unnamed_h_root = TempDir::new().unwrap();
+    let unnamed_v = unnamed_v_root.path().join("deps-only-proj");
+    let unnamed_h = unnamed_h_root.path().join("deps-only-proj");
+    fs::create_dir_all(&unnamed_v).unwrap();
+    fs::create_dir_all(&unnamed_h).unwrap();
+    let unnamed_lock = serde_json::json!({
+        "name": "deps-only-proj",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "dependencies": { "sub": "1.0.0" }
+            },
+            "node_modules/sub": {
+                "version": "1.0.0",
+                "resolved": reg.url("/sub/-/sub-1.0.0.tgz"),
+                "integrity": sub_int.to_sri(),
+                "license": "MIT"
+            }
+        }
+    });
+    let seeded_lock = npm_json_text(&unnamed_lock, SP2.0, SP2.1);
+    for dir in [&unnamed_v, &unnamed_h] {
+        fs::write(
+            dir.join("package.json"),
+            npm_json_text(&unnamed_pkg, SP2.0, SP2.1),
+        )
+        .unwrap();
+        fs::write(dir.join("package-lock.json"), &seeded_lock).unwrap();
+        fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    }
+    run(
+        &unnamed_v,
+        &unnamed_h,
+        &install,
+        "unnamed project initial install",
+        "done",
+    );
+    // Reformat only `package.json` to tabs -> warm Fast-Path `noop` re-saves lockfile in tabs.
+    for dir in [&unnamed_v, &unnamed_h] {
+        fs::write(
+            dir.join("package.json"),
+            npm_json_text(&unnamed_pkg, TAB.0, TAB.1),
+        )
+        .unwrap();
+    }
+    run(
+        &unnamed_v,
+        &unnamed_h,
+        &install,
+        "unnamed project warm npm install after reformatting package.json to tabs",
+        "noop",
+    );
+    let unnamed_saved = fs::read_to_string(unnamed_h.join("package-lock.json")).unwrap();
+    assert!(
+        unnamed_saved.starts_with("{\n\t\"name\": \"deps-only-proj\","),
+        "{unnamed_saved:?}"
+    );
 }
 
 /// The hook loads npm's redactor to clean deprecation messages only when a Fast-Path result lists

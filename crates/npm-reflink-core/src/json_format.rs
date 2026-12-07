@@ -63,30 +63,58 @@ impl JsonFormat {
         &self.newline
     }
 
-    /// Whether a non-empty JSON object file's opening line and trailing newline match this format
-    /// (`{<newline><indent>"...}<newline>`), in O(1) without scanning or allocating in the common
-    /// case.
+    /// Whether a non-empty JSON object file's newlines and per-line indentation match this format,
+    /// without parsing JSON or allocating.
     pub(crate) fn matches_text(&self, text: &str) -> bool {
         let newline = self.newline();
-        let Some(rest) = text.strip_prefix('{') else {
-            return false;
-        };
-        let Some(rest) = rest.strip_prefix(newline) else {
-            return false;
-        };
-        let indent = if self.indent.contains('\n') {
-            std::borrow::Cow::Owned(self.indent.replace('\n', newline))
-        } else {
-            std::borrow::Cow::Borrowed(self.indent.as_str())
-        };
-        let Some(rest) = rest.strip_prefix(indent.as_ref()) else {
-            return false;
-        };
-        if !rest.starts_with('"') {
+        if newline.is_empty() || self.indent.contains('\n') {
             return false;
         }
-        text.strip_suffix(newline)
-            .is_some_and(|before_nl| before_nl.ends_with('}'))
+        let Some(body) = text.strip_suffix(newline) else {
+            return false;
+        };
+        if newline == "\n" && body.as_bytes().contains(&b'\r') {
+            return false;
+        }
+        let mut lines = body.split(newline);
+        if lines.next() != Some("{") {
+            return false;
+        }
+        let indent = self.indent.as_str();
+        let mut depth: usize = 1;
+        let mut saw_body_line = false;
+        for line in lines {
+            if line.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+                return false;
+            }
+            let mut rest = line;
+            let mut level = 0usize;
+            while let Some(after) = rest.strip_prefix(indent) {
+                level += 1;
+                rest = after;
+            }
+            let Some(first) = rest.as_bytes().first().copied() else {
+                return false;
+            };
+            if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+                return false;
+            }
+            if matches!(first, b'}' | b']') {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            } else {
+                saw_body_line = true;
+            }
+            if level != depth {
+                return false;
+            }
+            if matches!(rest.as_bytes().last().copied(), Some(b'{' | b'[')) {
+                depth += 1;
+            }
+        }
+        saw_body_line && depth == 0
     }
 }
 
@@ -238,5 +266,22 @@ mod tests {
 
         assert!(double_nl.matches_text("{\n\n  \"name\": \"a\"\n\n}\n\n"));
         assert!(!double_nl.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        // Mixed indentation and mixed line endings inside nested entries are detected too.
+        assert!(
+            sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n\t\"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n      \"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\r\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
+        );
+        assert!(!crlf.matches_text(
+            "{\r\n  \"name\": \"a\",\n  \"packages\": {\r\n    \"\": {}\r\n  }\r\n}\r\n"
+        ));
     }
 }

@@ -487,13 +487,25 @@ pub(crate) fn top_entry_rewrite(
             ));
         }
         if loc.is_empty() {
-            for key in ["name", "version"] {
-                if pkg.get(key).filter(|v| js_truthy(v)) != lock.get(key) {
-                    return Some((
-                        String::new(),
-                        format!("npm rewrites the lockfile's `{key}` from `package.json`"),
-                    ));
-                }
+            // `Shrinkwrap#buildLegacyLockfile` (`shrinkwrap.js`):
+            // `lock.name = node.packageName || node.name`, where an unnamed root gets
+            // `@npmcli/name-from-folder(cwd)`.
+            let expected_name = pkg
+                .get("name")
+                .filter(|v| js_truthy(v))
+                .cloned()
+                .or_else(|| name_from_folder(cwd).map(Value::String));
+            if expected_name.as_ref() != lock.get("name") {
+                return Some((
+                    String::new(),
+                    "npm rewrites the lockfile's `name` from `package.json`".to_owned(),
+                ));
+            }
+            if pkg.get("version").filter(|v| js_truthy(v)) != lock.get("version") {
+                return Some((
+                    String::new(),
+                    "npm rewrites the lockfile's `version` from `package.json`".to_owned(),
+                ));
             }
         }
         None
@@ -511,6 +523,31 @@ pub(crate) fn top_entry_rewrite(
         }
     }
     None
+}
+
+/// Mirrors `@npmcli/name-from-folder`: returns `@scope/base` when `dir`'s parent directory name
+/// starts with `@`, otherwise `base` (`dir.file_name()`).
+fn name_from_folder(dir: &Path) -> Option<String> {
+    let owned;
+    let path = if dir.file_name().is_some() {
+        dir
+    } else {
+        owned = std::fs::canonicalize(dir).ok()?;
+        owned.as_path()
+    };
+    let base = path.file_name()?.to_str()?;
+    if base.is_empty() {
+        return None;
+    }
+    if let Some(parent) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        && parent.starts_with('@')
+    {
+        return Some(format!("{parent}/{base}"));
+    }
+    Some(base.to_owned())
 }
 
 /// One member of a JSON object, by byte offsets into the source text.
