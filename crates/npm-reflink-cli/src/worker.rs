@@ -9,7 +9,8 @@
 //!
 //! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` →
 //!   `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or
-//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`
+//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`. `"manifestBins":true` marks the
+//!   package's bins executable, as pacote does when it extracts by manifest.
 //! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
 //! - `{"id":9,"op":"ingest-cached","integrity":"sha512-…"}` → `{"id":9,"ok":true,"ingested":"cacache"}`,
@@ -378,11 +379,17 @@ fn handle_request(
                     return error_response(id.clone(), &msg);
                 }
             };
-            let mutable = request
-                .get("mutable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            extract_response(service, id, &integrity, &dest, mutable, npm_umask)
+            let flag = |name| request.get(name).and_then(Value::as_bool).unwrap_or(false);
+            let (mutable, manifest_bins) = (flag("mutable"), flag("manifestBins"));
+            extract_response(
+                service,
+                id,
+                &integrity,
+                &dest,
+                mutable,
+                manifest_bins,
+                npm_umask,
+            )
         }
         "git-lookup" => {
             let inputs = match parse_git_inputs(request) {
@@ -437,7 +444,8 @@ fn handle_request(
                 .get("mutable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut response = extract_response(service, id, &integrity, &dest, mutable, npm_umask);
+            let mut response =
+                extract_response(service, id, &integrity, &dest, mutable, false, npm_umask);
             if response["hit"] == true {
                 response["integrity"] = Value::String(integrity.to_sri());
             }
@@ -677,10 +685,11 @@ fn extract_response(
     integrity: &Integrity,
     dest: &Path,
     mutable: bool,
+    manifest_bins: bool,
     npm_umask: Umask,
 ) -> Value {
     let tag = format!("{}-{}", std::process::id(), id_tag(id));
-    match service.extract(integrity, dest, mutable, &tag, npm_umask) {
+    match service.extract(integrity, dest, mutable, manifest_bins, &tag, npm_umask) {
         Ok(ExtractOutcome::Hit { source, mutable }) => json!({
             "id": id,
             "ok": true,

@@ -267,6 +267,40 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
                 0o755,
             )],
         },
+        // Two packages declaring the same bins, with tarballs that store them without every
+        // execute bit, as a package published from Windows can (#122). `a-mode` sorts first and
+        // wins each `.bin` link, so only `bin-links` touches its bins; `mode-core` loses them.
+        LinkedPkg {
+            name: "a-mode",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "mode": "cli.js", "mode-owner": "bin/crlf.js" }
+            }),
+            files: vec![
+                ("cli.js", b"#!/usr/bin/env node\nconsole.log('a-mode');\n", 0o644),
+                (
+                    "bin/crlf.js",
+                    b"#!/usr/bin/env node\r\nconsole.log('a-mode crlf');\r\n",
+                    0o644,
+                ),
+            ],
+        },
+        LinkedPkg {
+            name: "mode-core",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "mode": "cli.js", "mode-owner": "bin/owner.js" }
+            }),
+            files: vec![
+                ("cli.js", b"#!/usr/bin/env node\nconsole.log('mode-core');\n", 0o644),
+                (
+                    "bin/owner.js",
+                    b"#!/usr/bin/env node\nconsole.log('mode-core owner');\n",
+                    0o744,
+                ),
+                ("lib.js", b"module.exports = 'mode-core';\n", 0o644),
+            ],
+        },
         // Sorts after the `ws-tool` workspace, which declares the same bin.
         LinkedPkg {
             name: "zz-tool",
@@ -2009,4 +2043,153 @@ fn repeat_install_restores_bin_removed_by_prepare_like_vanilla() {
         "tool execution log"
     );
     assert_dir_parity(&vanilla, &hooked, "prepare-removed-bin");
+}
+
+/// Asserts that every file both trees hold has the same execute bits. [`assert_dir_parity`]
+/// accepts extra execute bits on a file hardlinked to the Package Store, so this checks them
+/// exactly.
+#[cfg(test)]
+fn assert_exec_bits_match(vanilla: &Path, hooked: &Path, label: &str) {
+    let v_tree = snapshot_tree(&vanilla.join("node_modules"));
+    let h_tree = snapshot_tree(&hooked.join("node_modules"));
+    for (rel, entry) in &v_tree {
+        if let (TreeEntry::File { mode: vm, .. }, Some(TreeEntry::File { mode: hm, .. })) =
+            (entry, h_tree.get(rel))
+        {
+            assert_eq!(
+                hm & 0o111,
+                vm & 0o111,
+                "{label}: execute bits of `{rel}`: npm={vm:#o}, hooked={hm:#o}"
+            );
+        }
+    }
+}
+
+/// Removes `resolved` from every lockfile entry, as `omit-lockfile-registry-resolved` writes it.
+/// npm then extracts each package by manifest, which marks its declared bins executable.
+#[cfg(test)]
+fn strip_lockfile_resolved(project: &Path) {
+    let lock_path = project.join("package-lock.json");
+    let raw = fs::read_to_string(&lock_path).unwrap();
+    // Drops whole lines, so the rest keeps npm's key order and formatting. `integrity` always
+    // follows `resolved`, so no entry ends up with a trailing comma.
+    let stripped: String = raw
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with("\"resolved\": "))
+        .collect();
+    assert_ne!(stripped, raw, "the lockfile should have `resolved` fields");
+    let lock: Value = serde_json::from_str(&stripped).unwrap();
+    assert!(
+        lock["packages"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|entry| entry.get("resolved").is_none())
+    );
+    fs::write(&lock_path, stripped).unwrap();
+}
+
+#[test]
+fn bins_stored_without_execute_bits_keep_npm_modes() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+    let mode = |path: PathBuf| {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    };
+
+    for strategy in ["hoisted", "linked"] {
+        let template = h.path(&format!("mode-{strategy}-template"));
+        h.write_npmrc_at(&template, &format!("install-strategy={strategy}\n"));
+        fs::write(
+            template.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "mode-app",
+                "version": "1.0.0",
+                "dependencies": { "a-mode": "1.0.0", "mode-core": "1.0.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        h.vanilla(
+            &template,
+            &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+        );
+        let bare = h.path(&format!("mode-{strategy}-bare-template"));
+        copy_dir_recursive(&template, &bare);
+        strip_lockfile_resolved(&bare);
+
+        // Without a lockfile npm resolves the tree itself, with the Extract Hook only.
+        let fresh = h.path(&format!("mode-{strategy}-fresh-template"));
+        copy_dir_recursive(&template, &fresh);
+        fs::remove_file(fresh.join("package-lock.json")).unwrap();
+
+        let runs: [(&str, &Path, &str, bool); 7] = [
+            ("ci", &template, "ci", true),
+            ("install", &template, "install", true),
+            ("ci without resolved", &bare, "ci", true),
+            ("install without resolved", &bare, "install", true),
+            ("ci with the Extract Hook", &template, "ci", false),
+            ("ci without resolved, Extract Hook", &bare, "ci", false),
+            ("install without a lockfile", &fresh, "install", false),
+        ];
+        for (run, src, command, fast_path) in runs {
+            let by_manifest = src == bare.as_path();
+            let label = format!("{strategy} {run}");
+            eprintln!("run: {label}");
+            let slug = label.replace([' ', ','], "-");
+            let vanilla = h.path(&format!("{slug}-vanilla"));
+            let hooked = h.path(&format!("{slug}-hooked"));
+            copy_dir_recursive(src, &vanilla);
+            copy_dir_recursive(src, &hooked);
+            h.vanilla(&vanilla, &[command, "--no-audit", "--no-fund"]);
+            let cache = h.path("shared-hook-cache");
+            let mut cmd = hooked_npm_cmd(&hooked, h.tmp.path(), &cache, &h.store, &h.hook, true);
+            if !fast_path {
+                cmd.env("NPM_REFLINK_FAST_PATH", "0");
+            }
+            let out = cmd
+                .args([command, "--no-audit", "--no-fund"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{label}: hooked npm failed:\n{stderr}"
+            );
+            if fast_path && (strategy == "hoisted" || modern) {
+                assert!(
+                    stderr.contains("fast-path status=done"),
+                    "{label}: expected the Fast-Path Install:\n{stderr}"
+                );
+            } else if !fast_path && !(strategy == "linked" && by_manifest) {
+                // Under `linked`, Arborist extracts a package without `resolved` with no
+                // integrity either, which the Extract Hook leaves to npm.
+                assert!(
+                    stderr.contains("extract hit (store"),
+                    "{label}: expected Extract Hook hits from the Package Store:\n{stderr}"
+                );
+            }
+
+            assert_dir_parity(&vanilla, &hooked, &label);
+            assert_exec_bits_match(&vanilla, &hooked, &label);
+
+            // The fixture must keep testing bins that lose their links: npm leaves them as the
+            // tarball stores them, unless it extracts the package by manifest. Under `linked`,
+            // npm also links each store package's bins in its own store folder, so none loses.
+            let core = vanilla.join("node_modules/mode-core");
+            assert_eq!(
+                (mode(core.join("cli.js")), mode(core.join("bin/owner.js"))),
+                if by_manifest || strategy == "linked" {
+                    (0o755, 0o755)
+                } else {
+                    (0o644, 0o744)
+                },
+                "{label}: npm's modes for mode-core's bins"
+            );
+        }
+    }
 }

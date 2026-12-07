@@ -916,8 +916,7 @@ fn extract_archive_bytes(
         let remaining = extract_tar_stream(guarded, staging, integrity)?;
         drain_and_verify_non_empty(remaining, integrity)?;
     }
-
-    normalize_package_bins(staging, integrity)
+    Ok(())
 }
 
 fn extract_archive_stream(
@@ -1040,8 +1039,7 @@ fn extract_archive_buffered<R: Read>(
             path: source.to_path_buf(),
         });
     }
-
-    normalize_package_bins(staging, integrity)
+    Ok(())
 }
 
 fn drain_and_verify_non_empty<R: Read>(
@@ -1418,97 +1416,6 @@ fn copy_with_buf<R: Read, W: io::Write>(
     }
 }
 
-/// Ensures every file referenced in `package.json`'s `"bin"` field is executable (`0o755`),
-/// mirroring `pacote/lib/fetcher.js#L416` (`isPackageBin`) and `pacote/lib/file.js#L36-L58`
-/// (`#exeBins`) for packages published from Windows without execute bits in their tar headers.
-fn normalize_package_bins(staging: &Path, integrity: Integrity) -> Result<(), CacacheError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (staging, integrity);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    {
-        let pkg_json_path = staging.join("package.json");
-        let Ok(meta) = fs::symlink_metadata(&pkg_json_path) else {
-            return Ok(());
-        };
-        if !meta.file_type().is_file() {
-            return Ok(());
-        }
-
-        let Ok(bytes) = fs::read(&pkg_json_path) else {
-            return Ok(());
-        };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return Ok(());
-        };
-
-        let Some(bin_val) = value.get("bin") else {
-            return Ok(());
-        };
-
-        let mut bin_paths: Vec<&str> = Vec::new();
-        match bin_val {
-            serde_json::Value::String(s) => bin_paths.push(s.as_str()),
-            serde_json::Value::Object(map) => {
-                for v in map.values() {
-                    if let Some(s) = v.as_str() {
-                        bin_paths.push(s);
-                    }
-                }
-            }
-            _ => return Ok(()),
-        }
-
-        for raw_bin in bin_paths {
-            let Ok(StrippedPath::Relative(components)) =
-                normalize_and_strip_path(raw_bin.as_bytes(), 0)
-            else {
-                continue;
-            };
-
-            let mut cur = staging.to_path_buf();
-            let mut valid = true;
-            for (idx, comp) in components.iter().enumerate() {
-                cur.push(comp);
-                let Ok(m) = fs::symlink_metadata(&cur) else {
-                    valid = false;
-                    break;
-                };
-                if m.file_type().is_symlink() {
-                    valid = false;
-                    break;
-                }
-                let is_last = idx + 1 == components.len();
-                if is_last {
-                    if !m.file_type().is_file() {
-                        valid = false;
-                        break;
-                    }
-                } else if !m.is_dir() {
-                    valid = false;
-                    break;
-                }
-            }
-
-            if valid {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).map_err(|source| {
-                    CacacheError::ExtractIo {
-                        integrity,
-                        entry_path: components.join("/"),
-                        source,
-                    }
-                })?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
 #[cfg(unix)]
 fn set_dir_mode(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1836,7 +1743,9 @@ mod tests {
             None,
             pkg_json,
         );
-        // Bin script has 0o644 in tar (as if published from Windows) -> promoted to executable.
+        // Bin script has 0o644 in tar (as if published from Windows) -> kept non-executable, as
+        // pacote extracts a lockfile entry; only `bin-links` makes a bin that wins its link
+        // executable.
         append_raw_tar_entry(
             &mut tar_buf,
             "custom-root-v2/bin/cli.js",
@@ -1889,7 +1798,7 @@ mod tests {
             assert_eq!(mode(entry.path().join("package.json")), 0o444);
             assert_eq!(mode(entry.path().join(".npmignore")), 0o444);
             assert_eq!(mode(entry.path().join("bin")), 0o555);
-            assert_eq!(mode(entry.path().join("bin/cli.js")), 0o555);
+            assert_eq!(mode(entry.path().join("bin/cli.js")), 0o444);
             assert_eq!(mode(entry.path().join("scripts/run.sh")), 0o544);
         }
 

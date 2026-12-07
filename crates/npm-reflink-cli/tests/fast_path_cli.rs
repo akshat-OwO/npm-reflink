@@ -2865,7 +2865,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     );
     let dest = scratch.path().join("extract/node_modules/left-pad");
     let outcome = extract
-        .extract(&integrity, &dest, false, "t1", Default::default())
+        .extract(&integrity, &dest, false, false, "t1", Default::default())
         .unwrap();
     assert!(
         matches!(

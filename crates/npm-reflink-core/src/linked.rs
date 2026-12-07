@@ -254,7 +254,8 @@ impl GraphNode {
     /// `version` and `resolved` as `getKey` prints them for this node's proxy
     /// (`isolated-reifier.js#L11-L35`). The root proxy sets neither, a workspace proxy sets only
     /// `resolved` (`null` for a workspace node), and an external proxy sets both from the node,
-    /// where a workspace's `version` defaults to `''`.
+    /// where a workspace's `version` defaults to `''` and a missing `resolved` is `null`
+    /// (`node.js` `this.resolved = resolved || null`).
     fn key_fields(&self) -> (&str, &str) {
         if self.is_project_root {
             ("undefined", "undefined")
@@ -265,7 +266,7 @@ impl GraphNode {
         } else {
             (
                 self.version.as_deref().unwrap_or("undefined"),
-                self.resolved.as_deref().unwrap_or("undefined"),
+                self.resolved.as_deref().unwrap_or("null"),
             )
         }
     }
@@ -1416,6 +1417,14 @@ mod tests {
         assert_eq!(
             compute_store_key(2, &nodes),
             "pkg-a@1.0.0-pzw1GsVbJRxQcnKbHd63Cw"
+        );
+
+        // A lockfile entry without `resolved` (npm 11.21.3, `getKey` prints `::null`).
+        let mut bare = mk("mode-core", "", vec![]);
+        bare.resolved = None;
+        assert_eq!(
+            compute_store_key(0, &[bare]),
+            "mode-core@1.0.0-quRa0u6XeNgE3YCamJ1hnw"
         );
     }
 

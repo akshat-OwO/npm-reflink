@@ -19,8 +19,9 @@ use thiserror::Error;
 
 use crate::{
     bin_links::{
-        BinLinksError, PlannedBinLink, materialize_bin_links, plan_bin_links,
-        plan_rebuilt_link_bins, relative_posix_path, relink_bins, resolve_in_staged,
+        BinLinksError, PlannedBinLink, mark_manifest_bins_executable, materialize_bin_links,
+        plan_bin_links, plan_rebuilt_link_bins, relative_posix_path, relink_bins,
+        resolve_in_staged,
     },
     build_cache::{BuildCandidate, plan_build_candidates},
     bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
@@ -1856,8 +1857,15 @@ fn run_fast_path_inner(
     )?;
     timings.materialize = t_mat.elapsed();
 
-    // 7. Link `.bin` executables in exact `bin-links` / `rebuild.js` order.
+    // 7. Mark the bins pacote makes executable at extraction, then link `.bin` executables in
+    //    exact `bin-links` / `rebuild.js` order.
     let t_bins = Instant::now();
+    mark_manifest_bins_executable(
+        &opts.cwd,
+        &plan,
+        &staged_nm_roots,
+        materializer.umask().union(Umask::new(plan.npm_umask)),
+    )?;
     materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots, materializer.umask())?;
     timings.bin_links = t_bins.elapsed();
 

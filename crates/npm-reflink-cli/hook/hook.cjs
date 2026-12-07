@@ -7018,7 +7018,16 @@ function installExtractHook(
     // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
     // rejected spec throws exactly as it would without the hook.
     const fetcher = getFetcher(spec, opts);
-    if (!(fetcher instanceof pacote.RegistryFetcher) && !(fetcher instanceof pacote.RemoteFetcher)) {
+    // pacote marks the files a package declares as bins executable only when it extracts by
+    // manifest (`fetcher.js` `#entryMode`). A `RegistryFetcher` without `resolved`, which
+    // Arborist uses for a lockfile entry without one, always loads the manifest first; a
+    // `RemoteFetcher` never does. A `RegistryFetcher` with `resolved` loads it only when the
+    // tarball is not cached, so only npm can tell which modes it gives.
+    const manifestBins = fetcher instanceof pacote.RegistryFetcher;
+    if (
+      (!manifestBins && !(fetcher instanceof pacote.RemoteFetcher)) ||
+      (manifestBins && fetcher.resolved)
+    ) {
       stats.bypass += 1;
       return originalExtract.apply(this, arguments);
     }
@@ -7037,7 +7046,14 @@ function installExtractHook(
       if (prefetching) {
         await prefetching;
       }
-      const res = await client.request({ op: 'extract', integrity, dest, mutable, umask });
+      const res = await client.request({
+        op: 'extract',
+        integrity,
+        dest,
+        mutable,
+        umask,
+        ...(manifestBins ? { manifestBins } : {}),
+      });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
         if (resolvePrefetched.has(integrity)) {
@@ -7057,8 +7073,14 @@ function installExtractHook(
       const result = await originalExtract.apply(self, args);
       // pacote verified (or, without `opts.integrity`, computed) this digest while extracting, so
       // a linked-index digest that does not match the downloaded tarball is never ingested.
+      // `dest` no longer shows the tarball's modes after pacote marked its bins executable, so
+      // such a package is stored only from `_cacache`.
       if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
-        const ingested = await client.request({ op: 'ingest', integrity, src: dest, umask });
+        const ingested = await client.request(
+          manifestBins
+            ? { op: 'ingest-cached', integrity }
+            : { op: 'ingest', integrity, src: dest, umask },
+        );
         debugLog(
           `ingest ${ingested ? ingested.ingested || `failed: ${ingested.error}` : 'skipped (worker unavailable)'} ${dest}`,
         );
