@@ -62,6 +62,60 @@ impl JsonFormat {
     pub fn newline(&self) -> &str {
         &self.newline
     }
+
+    /// Whether a non-empty JSON object file's newlines and per-line indentation match this format,
+    /// in a single SIMD-accelerated pass over line breaks without parsing JSON or allocating.
+    pub(crate) fn matches_text(&self, text: &str) -> bool {
+        let nl = self.newline().as_bytes();
+        if nl.is_empty() || self.indent.contains('\n') {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        if !bytes.starts_with(b"{") || !bytes[1..].starts_with(nl) {
+            return false;
+        }
+        let indent = self.indent.as_bytes();
+        let mut pos = 1 + nl.len();
+        let mut depth: usize = 1;
+        let mut saw_body_line = false;
+        while pos < bytes.len() {
+            let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[pos..]) else {
+                return false;
+            };
+            let line_end = pos + off;
+            if !bytes[line_end..].starts_with(nl) {
+                return false;
+            }
+            let mut rest = &bytes[pos..line_end];
+            let mut level = 0usize;
+            while let Some(after) = rest.strip_prefix(indent) {
+                level += 1;
+                rest = after;
+            }
+            let Some(&first) = rest.first() else {
+                return false;
+            };
+            if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+                return false;
+            }
+            if matches!(first, b'}' | b']') {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            } else {
+                saw_body_line = true;
+            }
+            if level != depth {
+                return false;
+            }
+            if matches!(rest.last(), Some(b'{' | b'[')) {
+                depth += 1;
+            }
+            pos = line_end + nl.len();
+        }
+        saw_body_line && depth == 0
+    }
 }
 
 /// `EMPTY`: returns `Some(capture 1)` when `text` is `{}` or `[]` followed only by line breaks.
@@ -185,5 +239,49 @@ mod tests {
             detect(&format!("{{\n{}\"a\": 1\n}}", " ".repeat(12))),
             expect(&" ".repeat(10), "\n")
         );
+    }
+
+    #[test]
+    fn matches_text_checks_opening_indent_and_trailing_newline() {
+        let sp2 = JsonFormat::default();
+        let tab = JsonFormat::detect("{\n\t\"a\": 1\n}\n");
+        let crlf = JsonFormat::detect("{\r\n  \"a\": 1\r\n}\r\n");
+        let double_nl = JsonFormat::detect("{\n\n  \"a\": 1\n\n}\n\n");
+
+        assert!(sp2.matches_text("{\n  \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n    \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n\t\"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
+        assert!(!sp2.matches_text("{\"name\":\"a\"}"));
+        assert!(!sp2.matches_text("\u{feff}{\n  \"name\": \"a\"\n}\n"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\r\n"));
+        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\n\n"));
+
+        assert!(tab.matches_text("{\n\t\"name\": \"a\"\n}\n"));
+        assert!(!tab.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        assert!(crlf.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
+        assert!(!crlf.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        assert!(double_nl.matches_text("{\n\n  \"name\": \"a\"\n\n}\n\n"));
+        assert!(!double_nl.matches_text("{\n  \"name\": \"a\"\n}\n"));
+
+        // Mixed indentation and mixed line endings inside nested entries are detected too.
+        assert!(
+            sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n\t\"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n      \"\": {}\n  }\n}\n")
+        );
+        assert!(
+            !sp2.matches_text("{\n  \"name\": \"a\",\r\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
+        );
+        assert!(!crlf.matches_text(
+            "{\r\n  \"name\": \"a\",\n  \"packages\": {\r\n    \"\": {}\r\n  }\r\n}\r\n"
+        ));
     }
 }

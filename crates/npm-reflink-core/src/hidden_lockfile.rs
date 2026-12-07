@@ -47,7 +47,7 @@ pub const HIDDEN_LOCKFILE_NAME: &str = ".package-lock.json";
 const MTIME_JITTER: Duration = Duration::from_millis(10);
 
 /// Key precedence order mirrored from `workspaces/arborist/lib/shrinkwrap.js#L56-L65`.
-const SW_KEY_ORDER: &[&str] = &[
+pub(crate) const SW_KEY_ORDER: &[&str] = &[
     "name",
     "version",
     "lockfileVersion",
@@ -1416,7 +1416,7 @@ fn en_primary_weight(c: char) -> u32 {
 /// Formats `value` using the exact rules of `json-stringify-nice` with `pref_keys`, indented with
 /// `format.indent()` plus a trailing newline, and with every `\n` replaced by `format.newline()`
 /// (`workspaces/arborist/lib/shrinkwrap.js#L1185-L1193`).
-fn stringify_nice(
+pub(crate) fn stringify_nice(
     value: &Value,
     pref_keys: &[&str],
     format: &JsonFormat,
