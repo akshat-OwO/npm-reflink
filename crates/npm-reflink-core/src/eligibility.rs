@@ -1655,6 +1655,11 @@ pub struct Plan {
     /// store key still hashes them. Never serialized.
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
+    /// Lockfile locations Arborist marks `inert`: optional packages that fail the platform or
+    /// engine check, with the dependencies only they need. They stay in the ideal tree, so
+    /// `install-strategy=linked` resolves names to them and walks their edges. Never serialized.
+    #[serde(skip)]
+    pub inert: BTreeSet<String>,
     /// The lockfile's non-empty `deprecated` messages, keyed by lockfile location, read in the
     /// same parse as the nodes so [`crate::fast_path::plan_deprecations`] never parses the
     /// lockfile again. Never serialized.
@@ -4281,6 +4286,7 @@ fn evaluate_inner<S: ReasonSink>(
         linked: None,
         prefetch,
         omitted,
+        inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
         lockfile_save: saves.fresh,
         noop_lockfile_save: saves.noop,
@@ -7635,7 +7641,7 @@ fn compute_optional_set<'a>(
 }
 
 /// Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`Node#shouldOmit`).
-fn should_omit(entry: &LockfilePackage<'_>, omit: &BTreeSet<OmitType>) -> bool {
+pub(crate) fn should_omit(entry: &LockfilePackage<'_>, omit: &BTreeSet<OmitType>) -> bool {
     if omit.is_empty() {
         return false;
     }

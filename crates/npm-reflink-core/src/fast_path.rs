@@ -3180,7 +3180,7 @@ fn resolve_plan_scripts(
                 in_bundle: false,
                 has_install_script: true,
             };
-            match policy.decide(&script_pkg) {
+            match decide_linked_workspace(policy, npm_major, &script_pkg) {
                 Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                 Decision::Run => {
                     let has_bins = ws_meta.declared_at_root
@@ -3358,7 +3358,7 @@ fn build_noop_or_fallback(
                     in_bundle: false,
                     has_install_script: true,
                 };
-                match policy.decide(&script_pkg) {
+                match decide_linked_workspace(policy, npm_major, &script_pkg) {
                     Decision::Fallback(reason) => {
                         let elapsed = total_start.elapsed();
                         if opts.debug {
@@ -3503,6 +3503,20 @@ fn make_unreviewed_entry(
         name,
         version,
         scripts,
+    }
+}
+
+/// [`Policy::decide`] for a workspace under `install-strategy=linked`. npm reaches a linked
+/// workspace only through the links to it, and npm 12+'s `allowScripts` gate reads `isWorkspace`
+/// from the queued link, where it is always false (`rebuild.js#L212-L216`). A registry key never
+/// matches the workspace either (`script-allowed.js#L156-L162`), so npm 12+ skips its scripts
+/// unless `--dangerously-allow-all-scripts` is set.
+fn decide_linked_workspace(policy: &Policy, npm_major: u32, pkg: &ScriptPackage<'_>) -> Decision {
+    match policy.decide(pkg) {
+        Decision::Run if npm_major >= 12 && !policy.dangerously_allow_all_scripts() => {
+            Decision::Skip(SkipReason::LinkedWorkspace)
+        }
+        decision => decision,
     }
 }
 
@@ -5128,6 +5142,39 @@ impl Drop for PublishTransaction<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn npm12_skips_linked_workspace_scripts_unless_all_scripts_are_allowed() {
+        let root = crate::lockfile::Manifest::default();
+        let cfg = NpmConfig::new(crate::eligibility::Platform::new(
+            "darwin",
+            "arm64",
+            None::<String>,
+        ));
+        let ws = ScriptPackage {
+            path: "packages/ws/node_modules/ws",
+            name: "ws",
+            version: Some("1.0.0"),
+            resolved: None,
+            is_workspace: true,
+            in_bundle: false,
+            has_install_script: true,
+        };
+        let decide = |npm_major: u32, argv: &[&str]| {
+            let policy = ScriptPolicy::resolve(npm_major, &root, &cfg, argv);
+            decide_linked_workspace(&policy, npm_major, &ws)
+        };
+        assert_eq!(decide(11, &[]), Decision::Run);
+        assert_eq!(decide(12, &[]), Decision::Skip(SkipReason::LinkedWorkspace));
+        assert_eq!(
+            decide(12, &["--dangerously-allow-all-scripts"]),
+            Decision::Run
+        );
+        assert_eq!(
+            decide(12, &["--ignore-scripts"]),
+            Decision::Skip(SkipReason::IgnoreScripts)
+        );
+    }
+
     /// One request per missing integrity, from the first node in plan order that the eligibility
     /// check marked fetchable; `None` when a missing integrity has no such node.
     #[test]
@@ -5190,6 +5237,7 @@ mod tests {
                 })
                 .collect(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -5388,6 +5436,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations,
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -5460,6 +5509,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -5783,6 +5833,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
@@ -6057,6 +6108,7 @@ mod tests {
             ],
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,

@@ -224,6 +224,17 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
             files: vec![("index.js", b"module.exports = 'sw-host';\n", 0o644)],
         },
         // Package with `bundleDependencies` to verify clean pre-touch fallback under `linked`.
+        // A registry package whose dependencies resolve to workspace links: a required one and an
+        // optional one (`linked_optional_workspace_dependencies_match_vanilla`).
+        LinkedPkg {
+            name: "ws-needer",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "ws-plain": "^1.0.0" },
+                "optionalDependencies": { "ws-opt": "^2.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'ws-needer';\n", 0o644)],
+        },
         LinkedPkg {
             name: "bundled-host",
             version: "1.0.0",
@@ -319,6 +330,11 @@ impl LinkedHarness {
 
     fn path(&self, rel: &str) -> PathBuf {
         self.tmp.path().join(rel)
+    }
+
+    fn write_npmrc_at(&self, dir: &Path, extra: &str) {
+        fs::create_dir_all(dir).unwrap();
+        self.write_npmrc(dir, extra);
     }
 
     fn write_npmrc(&self, dir: &Path, extra: &str) {
@@ -508,11 +524,17 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
     assert_dir_parity(&vanilla, &cold, "cold linked ci");
     assert_ws_nm_parity(&vanilla, &cold, "packages/ws-declared", "cold linked ci");
     assert_ws_nm_parity(&vanilla, &cold, "packages/ws-undeclared", "cold linked ci");
-    assert!(cold.join("packages/ws-declared/ws-declared.ok").is_file());
-    assert!(
-        cold.join("packages/ws-undeclared/ws-undeclared.ok")
-            .is_file()
-    );
+    // npm 11 runs both workspaces' scripts; npm 12 skips them under `linked`.
+    for marker in [
+        "packages/ws-declared/ws-declared.ok",
+        "packages/ws-undeclared/ws-undeclared.ok",
+    ] {
+        assert_eq!(
+            cold.join(marker).is_file(),
+            vanilla.join(marker).is_file(),
+            "cold linked ci: {marker}"
+        );
+    }
 
     // Warm worktree `npm ci`: direct Fast-Path `done` on modern npm.
     let warm = h.path("warm");
@@ -987,4 +1009,203 @@ fn linked_git_dependency_uses_fast_path_and_matches_vanilla() {
         );
     }
     assert_dir_parity(&vanilla, &second, "linked git dep warm ci");
+}
+
+/// Arborist turns an optional edge to a workspace (an `optionalDependencies` entry or an optional
+/// peer, on the root, a workspace or a registry package) into an external proxy with no store
+/// entry, so npm links nothing for it, while the proxy still feeds the parent's store key.
+#[test]
+fn linked_optional_workspace_dependencies_match_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+
+    let template = h.path("optws-template");
+    h.write_npmrc_at(&template, "install-strategy=linked\n");
+    // Each script appends its package name to `scripts.log` in the project root.
+    let log_script = |name: &str| {
+        format!(
+            "node -e \"require('fs').appendFileSync(require('path').join(process.env.INIT_CWD, 'scripts.log'), '{name}\\n')\""
+        )
+    };
+    let write_json = |rel: &str, value: Value| {
+        let path = template.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    };
+    write_json(
+        "package.json",
+        json!({
+            "name": "linked-optional-workspaces",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "ws-needer": "^1.0.0" },
+            "optionalDependencies": { "ws-opt": "*" }
+        }),
+    );
+    write_json(
+        "packages/ws-opt/package.json",
+        json!({
+            "name": "ws-opt",
+            "version": "2.0.0",
+            "bin": { "ws-opt": "bin/run.js" },
+            "scripts": { "postinstall": log_script("ws-opt") }
+        }),
+    );
+    fs::create_dir_all(template.join("packages/ws-opt/bin")).unwrap();
+    fs::write(
+        template.join("packages/ws-opt/bin/run.js"),
+        "#!/usr/bin/env node\nconsole.log('ws-opt');\n",
+    )
+    .unwrap();
+    // npm runs a workspace's scripts once more for each store link to it (#119), so the
+    // workspace a store link targets has none.
+    write_json(
+        "packages/ws-plain/package.json",
+        json!({ "name": "ws-plain", "version": "1.0.0" }),
+    );
+    write_json(
+        "packages/ws-optional-consumer/package.json",
+        json!({
+            "name": "ws-optional-consumer",
+            "version": "1.0.0",
+            "optionalDependencies": { "ws-opt": "*" },
+            "scripts": { "postinstall": log_script("ws-optional-consumer") }
+        }),
+    );
+    write_json(
+        "packages/ws-peer-consumer/package.json",
+        json!({
+            "name": "ws-peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "ws-opt": "^2.0.0" },
+            "peerDependenciesMeta": { "ws-opt": { "optional": true } },
+            "scripts": { "postinstall": log_script("ws-peer-consumer") }
+        }),
+    );
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let lock: Value =
+        serde_json::from_str(&fs::read_to_string(template.join("package-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        lock["packages"]["node_modules/ws-needer"]["optionalDependencies"]["ws-opt"],
+        json!("^2.0.0"),
+        "ws-needer's optional dependency must resolve to the workspace link"
+    );
+    assert!(
+        lock["packages"]
+            .get("node_modules/ws-needer/node_modules/ws-opt")
+            .is_none()
+    );
+
+    let workspaces = [
+        "packages/ws-opt",
+        "packages/ws-plain",
+        "packages/ws-optional-consumer",
+        "packages/ws-peer-consumer",
+    ];
+    let assert_parity = |vanilla: &Path, hooked: &Path, label: &str| {
+        assert_dir_parity(vanilla, hooked, label);
+        for ws in workspaces {
+            assert_ws_nm_parity(vanilla, hooked, ws, label);
+        }
+        assert_eq!(
+            fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).ok(),
+            fs::read_to_string(hooked.join("node_modules/.package-lock.json")).ok(),
+            "{label}: Hidden Lockfile"
+        );
+        let scripts = |dir: &Path| {
+            let log = fs::read_to_string(dir.join("scripts.log")).unwrap_or_default();
+            let mut lines: Vec<String> = log.lines().map(str::to_owned).collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(scripts(vanilla), scripts(hooked), "{label}: scripts run");
+    };
+    let added = |out: &Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("added ") || l.starts_with("up to date"))
+            .map(|l| l.split(" in ").next().unwrap_or(l).to_owned())
+    };
+
+    for flags in [&[][..], &["--omit=optional"]] {
+        let tag = if flags.is_empty() {
+            "all"
+        } else {
+            "omit-optional"
+        };
+        let label = format!("linked optional workspace deps ({tag})");
+        let ci: Vec<&str> = ["ci"]
+            .iter()
+            .chain(flags)
+            .chain(&["--no-audit", "--no-fund"])
+            .copied()
+            .collect();
+
+        let vanilla = h.path(&format!("optws-{tag}-vanilla"));
+        copy_dir_recursive(&template, &vanilla);
+        let v_out = h.vanilla(&vanilla, &ci);
+        // The optional edges link nothing; `ws-needer`'s required edge and the root's declared
+        // workspace are linked.
+        let store_siblings = vanilla.join("node_modules/ws-needer/..");
+        assert!(store_siblings.join("ws-plain").is_symlink(), "{label}");
+        assert_eq!(
+            vanilla.join("node_modules/ws-opt").is_symlink(),
+            flags.is_empty(),
+            "{label}"
+        );
+        for unlinked in [
+            store_siblings.join("ws-opt"),
+            vanilla.join("packages/ws-optional-consumer/node_modules/ws-opt"),
+            vanilla.join("packages/ws-peer-consumer/node_modules/ws-opt"),
+        ] {
+            assert!(!unlinked.exists(), "{label}: {}", unlinked.display());
+        }
+
+        // Cold, then warm, Package Store.
+        for run in ["cold", "warm"] {
+            let hooked = h.path(&format!("optws-{tag}-{run}"));
+            copy_dir_recursive(&template, &hooked);
+            let out = h.hooked(&hooked, &ci);
+            let err = String::from_utf8_lossy(&out.stderr);
+            if modern {
+                assert!(
+                    err.contains("fast-path status=done"),
+                    "{label} {run}: expected Fast-Path done:\n{err}"
+                );
+                assert_eq!(added(&out), added(&v_out), "{label} {run}: summary");
+            }
+            assert_eq!(
+                out.status.code(),
+                v_out.status.code(),
+                "{label} {run}: exit code"
+            );
+            assert_parity(&vanilla, &hooked, &format!("{label} {run}"));
+        }
+
+        // A repeat `npm install` over the tree plain npm built is a no-op.
+        let mut install: Vec<&str> = vec!["install"];
+        install.extend(flags);
+        install.extend(["--no-audit", "--no-fund"]);
+        let npm_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let repeat = h.hooked(&vanilla, &install);
+        let repeat_err = String::from_utf8_lossy(&repeat.stderr);
+        if modern {
+            assert!(
+                repeat_err.contains("fast-path status=noop"),
+                "{label}: expected repeat install no-op:\n{repeat_err}"
+            );
+        }
+        assert_eq!(
+            snapshot_tree(&vanilla.join("node_modules")),
+            npm_tree,
+            "{label}: repeat install must leave npm's tree unchanged"
+        );
+    }
 }

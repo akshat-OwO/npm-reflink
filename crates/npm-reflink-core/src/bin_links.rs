@@ -600,6 +600,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             omitted: Default::default(),
+            inert: Default::default(),
             deprecations: BTreeMap::new(),
             lockfile_save: None,
             noop_lockfile_save: None,

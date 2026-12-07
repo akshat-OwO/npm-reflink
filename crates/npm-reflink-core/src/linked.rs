@@ -21,6 +21,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use rayon::prelude::*;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -234,6 +235,10 @@ struct GraphNode {
     resolved: Option<String>,
     is_project_root: bool,
     is_workspace: bool,
+    /// The external proxy `#externalProxy` makes for a workspace that an optional edge targets
+    /// (`isolated-reifier.js#L290-L297`). It feeds the parent's store key, but has no store entry,
+    /// so `#processDeps` creates no link to it.
+    is_workspace_twin: bool,
     /// Outgoing dependency indices in exact `isolated-reifier.js` partition order.
     local_dependencies: Vec<usize>,
     external_dependencies: Vec<usize>,
@@ -244,12 +249,33 @@ struct GraphNode {
     hoisted_plan_idx: Option<usize>,
 }
 
+impl GraphNode {
+    /// `version` and `resolved` as `getKey` prints them for this node's proxy
+    /// (`isolated-reifier.js#L11-L35`). The root proxy sets neither, a workspace proxy sets only
+    /// `resolved` (`null` for a workspace node), and an external proxy sets both from the node,
+    /// where a workspace's `version` defaults to `''`.
+    fn key_fields(&self) -> (&str, &str) {
+        if self.is_project_root {
+            ("undefined", "undefined")
+        } else if self.is_workspace {
+            ("undefined", "null")
+        } else if self.is_workspace_twin {
+            (self.version.as_deref().unwrap_or(""), "null")
+        } else {
+            (
+                self.version.as_deref().unwrap_or("undefined"),
+                self.resolved.as_deref().unwrap_or("undefined"),
+            )
+        }
+    }
+}
+
 /// Transforms an eligible hoisted [`Plan`] into a linked-strategy [`Plan`] mirroring npm 11/12's
 /// `IsolatedReifier#createIsolatedTree`.
 ///
 /// Falls back cleanly (returning `Err(IneligibleReason)`) on rare `isolated-reifier.js` cases
-/// intentionally kept out of Fast-Path scope: `bundleDependencies`, `legacy-peer-deps=true`, npm 12
-/// `patched` packages, or an optional dependency targeting a workspace.
+/// intentionally kept out of Fast-Path scope: `bundleDependencies`, `legacy-peer-deps=true`, or npm
+/// 12 `patched` packages.
 pub(crate) fn build_linked_plan(
     mut hoisted: Plan,
     lockfile_raw: Option<&str>,
@@ -398,6 +424,7 @@ pub(crate) fn build_linked_plan(
         resolved: None,
         is_project_root: true,
         is_workspace: false,
+        is_workspace_twin: false,
         local_dependencies: Vec::new(),
         external_dependencies: Vec::new(),
         external_optional_dependencies: Vec::new(),
@@ -423,6 +450,7 @@ pub(crate) fn build_linked_plan(
             resolved: None,
             is_project_root: false,
             is_workspace: true,
+            is_workspace_twin: false,
             local_dependencies: Vec::new(),
             external_dependencies: Vec::new(),
             external_optional_dependencies: Vec::new(),
@@ -457,6 +485,7 @@ pub(crate) fn build_linked_plan(
             resolved,
             is_project_root: false,
             is_workspace: false,
+            is_workspace_twin: false,
             local_dependencies: Vec::new(),
             external_dependencies: Vec::new(),
             external_optional_dependencies: Vec::new(),
@@ -521,6 +550,7 @@ pub(crate) fn build_linked_plan(
             resolved: entry.resolved.as_deref().map(str::to_owned),
             is_project_root: false,
             is_workspace: false,
+            is_workspace_twin: false,
             local_dependencies: Vec::new(),
             external_dependencies: Vec::new(),
             external_optional_dependencies: Vec::new(),
@@ -528,6 +558,46 @@ pub(crate) fn build_linked_plan(
             hoisted_plan_idx: None,
         });
         node_id_by_loc.insert(loc.clone(), id);
+    }
+
+    // Inert packages stay in Arborist's ideal tree too: `node.resolve` finds them, and
+    // `makeIdealGraph` walks their edges unless `omit` skips them, but no proxy ever lists them
+    // (`isolated-reifier.js#L108-L130, L290-L297`).
+    let mut inert_ids: BTreeSet<usize> = BTreeSet::new();
+    let mut walked_inert: BTreeSet<usize> = BTreeSet::new();
+    for loc in &hoisted.inert {
+        let Some(entry) = packages.get(loc.as_str()) else {
+            continue;
+        };
+        let folder_name = crate::lockfile::name_from_folder(loc).unwrap_or_default();
+        let package_name = name_from_folder(
+            entry
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&folder_name),
+        );
+        let id = nodes.len();
+        nodes.push(GraphNode {
+            logical_loc: loc.clone(),
+            name: folder_name,
+            package_name,
+            version: entry.version.as_deref().map(str::to_owned),
+            resolved: entry.resolved.as_deref().map(str::to_owned),
+            is_project_root: false,
+            is_workspace: false,
+            is_workspace_twin: false,
+            local_dependencies: Vec::new(),
+            external_dependencies: Vec::new(),
+            external_optional_dependencies: Vec::new(),
+            dependencies: Vec::new(),
+            hoisted_plan_idx: None,
+        });
+        node_id_by_loc.insert(loc.clone(), id);
+        inert_ids.insert(id);
+        if !crate::eligibility::should_omit(entry, omit) {
+            walked_inert.insert(id);
+        }
     }
 
     // Helper: resolve `dep_name` from `from_loc` in the logical hoisted tree, following workspace
@@ -566,6 +636,10 @@ pub(crate) fn build_linked_plan(
     // Build outgoing edges for every graph node in exact Arborist `_loadDeps` +
     // `isolated-reifier.js#L225-L298` order.
     let node_count = nodes.len();
+    let mut workspace_twins: BTreeMap<usize, usize> = BTreeMap::new();
+    // Every resolved `edgesOut` target in edge order, whatever the edge type: `makeIdealGraph`
+    // walks these, not the partitioned dependencies.
+    let mut edges_out: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     for id in 0..node_count {
         let is_root = nodes[id].is_project_root;
         let is_ws = nodes[id].is_workspace;
@@ -594,6 +668,11 @@ pub(crate) fn build_linked_plan(
         } else {
             Vec::new()
         };
+
+        edges_out[id] = raw_edges
+            .iter()
+            .filter_map(|(edge_name, _)| resolve_logical(&loc, edge_name))
+            .collect();
 
         let mut non_optional_deps: Vec<usize> = Vec::new();
         let mut optional_deps: Vec<usize> = Vec::new();
@@ -665,6 +744,7 @@ pub(crate) fn build_linked_plan(
                 if let Some(target_id) = resolve_logical(&loc, &peer_name)
                     && target_id != id
                     && !nodes[target_id].is_workspace
+                    && !inert_ids.contains(&target_id)
                 {
                     extra_optional.push(target_id);
                 }
@@ -679,23 +759,32 @@ pub(crate) fn build_linked_plan(
         for tid in non_optional_deps {
             if nodes[tid].is_workspace {
                 local_deps.push(tid);
-            } else {
+            } else if !inert_ids.contains(&tid) {
                 external_deps.push(tid);
             }
         }
+        // An optional edge to a workspace still becomes an external proxy, so it takes the
+        // workspace's external twin, which is never linked.
         let mut external_opt_deps = Vec::new();
         for tid in optional_deps {
-            if nodes[tid].is_workspace {
-                return Err(IneligibleReason::UnsupportedConfigOption {
-                    key: "install-strategy".to_owned(),
-                    value: "linked".to_owned(),
-                    detail:
-                        "optional dependency targeting a workspace with `install-strategy=linked` falls back to npm"
-                            .to_owned(),
-                    path: None,
-                });
+            if inert_ids.contains(&tid) {
+                continue;
             }
-            external_opt_deps.push(tid);
+            if !nodes[tid].is_workspace {
+                external_opt_deps.push(tid);
+                continue;
+            }
+            let twin = *workspace_twins.entry(tid).or_insert_with(|| {
+                let ws = &nodes[tid];
+                let twin = GraphNode {
+                    is_workspace: false,
+                    is_workspace_twin: true,
+                    ..ws.clone()
+                };
+                nodes.push(twin);
+                nodes.len() - 1
+            });
+            external_opt_deps.push(twin);
         }
 
         let mut all_deps =
@@ -708,6 +797,15 @@ pub(crate) fn build_linked_plan(
         nodes[id].external_dependencies = external_deps;
         nodes[id].external_optional_dependencies = external_opt_deps;
         nodes[id].dependencies = all_deps;
+    }
+
+    // A twin shares its workspace's edges: both proxies come from the same node.
+    for (&ws_id, &twin_id) in &workspace_twins {
+        nodes[twin_id].local_dependencies = nodes[ws_id].local_dependencies.clone();
+        nodes[twin_id].external_dependencies = nodes[ws_id].external_dependencies.clone();
+        nodes[twin_id].external_optional_dependencies =
+            nodes[ws_id].external_optional_dependencies.clone();
+        nodes[twin_id].dependencies = nodes[ws_id].dependencies.clone();
     }
 
     // Collect reachable external nodes in `makeIdealGraph`'s exact LIFO traversal order
@@ -726,36 +824,32 @@ pub(crate) fn build_linked_plan(
             if !nodes[next].is_project_root
                 && !nodes[next].is_workspace
                 && nodes[next].hoisted_plan_idx.is_none()
+                && !walked_inert.contains(&next)
             {
                 continue;
             }
-            // Push all resolved `edgesOut` targets in edge order (matching `next.edgesOut.forEach`).
-            for &dep in &nodes[next].local_dependencies {
-                queue.push(dep);
+            // Push every resolved `edgesOut` target in edge order (`next.edgesOut.forEach`). An
+            // edge to a workspace reaches its link, which has no edges and is no external; the
+            // workspace itself is queued from `fsChildren`.
+            for &dep in &edges_out[next] {
+                if !nodes[dep].is_workspace {
+                    queue.push(dep);
+                }
             }
-            for &dep in &nodes[next].external_dependencies {
-                queue.push(dep);
-            }
-            for &dep in &nodes[next].external_optional_dependencies {
-                queue.push(dep);
-            }
-            if !nodes[next].is_project_root && !nodes[next].is_workspace {
+            if nodes[next].hoisted_plan_idx.is_some() {
                 reachable_external.push(next);
             }
         }
     }
 
-    // Precompute `getKey(id)` for every reachable node (root, workspaces, reachable externals).
-    let mut store_keys: BTreeMap<usize, String> = BTreeMap::new();
-    store_keys.insert(0, compute_store_key(0, &nodes));
-    for &ws_id in &workspace_ids {
-        store_keys.insert(ws_id, compute_store_key(ws_id, &nodes));
-    }
-    for &ext_id in &reachable_external {
-        store_keys
-            .entry(ext_id)
-            .or_insert_with(|| compute_store_key(ext_id, &nodes));
-    }
+    // Precompute `getKey(id)` for every reachable external node. Each key walks the node's whole
+    // dependency closure, so they are computed in parallel.
+    let store_keys: BTreeMap<usize, String> = reachable_external
+        .par_iter()
+        .map(|&ext_id| (ext_id, compute_store_key(ext_id, &nodes)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect();
 
     // Materialize unique store packages (`isolated-reifier.js#L393-L401`).
     let mut store_containers: BTreeSet<String> = BTreeSet::new();
@@ -886,21 +980,23 @@ pub(crate) fn build_linked_plan(
 
     impl EdgeBuilder<'_> {
         fn process_edges(&mut self, node_id: usize, external_edge: bool) {
-            let key = self
-                .store_keys
-                .get(&node_id)
-                .cloned()
-                .unwrap_or_else(|| compute_store_key(node_id, self.nodes));
+            // Local nodes are deduplicated by location: their keys only ever name themselves.
             let edge_dedup_key = if external_edge {
-                (true, key.clone())
+                let key = self
+                    .store_keys
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or_else(|| compute_store_key(node_id, self.nodes));
+                (true, key)
             } else {
                 (false, self.nodes[node_id].logical_loc.clone())
             };
-            if !self.processed_edges.insert(edge_dedup_key) {
+            if !self.processed_edges.insert(edge_dedup_key.clone()) {
                 return;
             }
 
             let nm_folder = if external_edge {
+                let key = edge_dedup_key.1;
                 if !self.store_loc_by_key.contains_key(&key) {
                     return;
                 }
@@ -1061,42 +1157,63 @@ pub(crate) fn build_linked_plan(
 /// Computes npm's `node_modules/.store/<key>` name (`isolated-reifier.js#L11-L35`,
 /// `treeverse/lib/depth.js`).
 fn compute_store_key(start: usize, nodes: &[GraphNode]) -> String {
+    /// Pushes `<branch>::<resolved>` for `id` and every node below it that `seen` lacks, where
+    /// `branch` already ends in the `->` before `id`'s segment.
     fn dfs(
         id: usize,
         nodes: &[GraphNode],
-        seen: &mut BTreeSet<usize>,
-        branch: &mut Vec<String>,
+        seen: &mut [bool],
+        branch: &mut String,
         deps: &mut Vec<String>,
     ) {
-        if !seen.insert(id) {
+        if std::mem::replace(&mut seen[id], true) {
             return;
         }
         let node = &nodes[id];
-        let version = node.version.as_deref().unwrap_or("undefined");
-        branch.push(format!("{}@{version}", node.package_name));
-        let resolved = node.resolved.as_deref().unwrap_or("undefined");
-        deps.push(format!("{}::{resolved}", branch.join("->")));
+        let (version, resolved) = node.key_fields();
+        let parent_len = branch.len();
+        if parent_len > 0 {
+            branch.push_str("->");
+        }
+        branch.push_str(&node.package_name);
+        branch.push('@');
+        branch.push_str(version);
+        let mut entry = String::with_capacity(branch.len() + 2 + resolved.len());
+        entry.push_str(branch);
+        entry.push_str("::");
+        entry.push_str(resolved);
+        deps.push(entry);
         for &child in &node.dependencies {
             dfs(child, nodes, seen, branch, deps);
         }
-        branch.pop();
+        branch.truncate(parent_len);
     }
 
     let mut deps = Vec::new();
-    let mut branch = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut branch = String::new();
+    let mut seen = vec![false; nodes.len()];
     dfs(start, nodes, &mut seen, &mut branch, &mut deps);
 
-    // Match JS `Array.prototype.sort()` (UTF-16 code unit order).
-    deps.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let joined = deps.join(",");
+    // Match JS `Array.prototype.sort()` (UTF-16 code unit order). Byte order is code point order,
+    // which differs from UTF-16 order only between a supplementary character (four UTF-8 bytes)
+    // and U+E000..=U+FFFF, so byte order holds unless an entry has a four-byte character.
+    if deps.iter().any(|d| d.bytes().any(|b| b >= 0xF0)) {
+        deps.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    } else {
+        deps.sort_unstable();
+    }
 
     let mut hasher = Shake256::default();
-    hasher.update(joined.as_bytes());
+    for (i, dep) in deps.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(dep.as_bytes());
+    }
     let mut out = [0u8; 16];
     hasher.finalize_xof().read(&mut out);
     let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out);
-    let version = nodes[start].version.as_deref().unwrap_or("undefined");
+    let (version, _) = nodes[start].key_fields();
     format!("{}@{version}-{hash}", nodes[start].package_name)
 }
 
@@ -1115,14 +1232,16 @@ fn parent_workspace_or_root<'a>(
 }
 
 fn insert_ordered_edge(edges: &mut Vec<(String, EdgeKind)>, name: String, kind: EdgeKind) {
-    if let Some((_, existing)) = edges.iter_mut().find(|(n, _)| *n == name) {
+    if let Some(pos) = edges.iter().position(|(n, _)| *n == name) {
         // Mirrors `Node##loadDepType` (`node.js#L950`): never overwrite a `workspace` edge.
-        if *existing != EdgeKind::Workspace {
-            *existing = kind;
+        if edges[pos].1 == EdgeKind::Workspace {
+            return;
         }
-    } else {
-        edges.push((name, kind));
+        // A new `Edge` detaches the old one from `edgesOut` first (`edge.js#L99`), so it moves to
+        // the end of the map's order.
+        edges.remove(pos);
     }
+    edges.push((name, kind));
 }
 
 fn ordered_keys_for<'a, V>(
@@ -1277,6 +1396,7 @@ mod tests {
             resolved: Some(url.to_owned()),
             is_project_root: false,
             is_workspace: false,
+            is_workspace_twin: false,
             local_dependencies: Vec::new(),
             external_dependencies: Vec::new(),
             external_optional_dependencies: Vec::new(),
@@ -1303,6 +1423,49 @@ mod tests {
     }
 
     #[test]
+    fn store_key_sorts_entries_in_utf16_order() {
+        // `\u{1F600}` (UTF-16 `D83D DE00`) sorts before `\u{FFFD}` in JS, but after it by bytes.
+        let mk = |name: &str, deps: Vec<usize>| GraphNode {
+            logical_loc: format!("node_modules/{name}"),
+            name: name.to_owned(),
+            package_name: name.to_owned(),
+            version: Some("1.0.0".to_owned()),
+            resolved: Some(format!("https://example.test/{name}.tgz")),
+            is_project_root: false,
+            is_workspace: false,
+            is_workspace_twin: false,
+            local_dependencies: Vec::new(),
+            external_dependencies: Vec::new(),
+            external_optional_dependencies: Vec::new(),
+            dependencies: deps,
+            hoisted_plan_idx: None,
+        };
+        let nodes = vec![
+            mk("top", vec![1, 2]),
+            mk("\u{FFFD}", vec![]),
+            mk("\u{1F600}", vec![]),
+        ];
+        let mut entries: Vec<String> = [0, 1, 2]
+            .iter()
+            .map(|&id| {
+                let branch = if id == 0 {
+                    "top@1.0.0".to_owned()
+                } else {
+                    format!("top@1.0.0->{}@1.0.0", nodes[id].name)
+                };
+                format!("{branch}::https://example.test/{}.tgz", nodes[id].name)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        let mut hasher = Shake256::default();
+        hasher.update(entries.join(",").as_bytes());
+        let mut out = [0u8; 16];
+        hasher.finalize_xof().read(&mut out);
+        let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out);
+        assert_eq!(compute_store_key(0, &nodes), format!("top@1.0.0-{hash}"));
+    }
+
+    #[test]
     fn store_key_terminates_on_cycles() {
         let mk = |name: &str, deps: Vec<usize>| GraphNode {
             logical_loc: format!("node_modules/{name}"),
@@ -1314,6 +1477,7 @@ mod tests {
             )),
             is_project_root: false,
             is_workspace: false,
+            is_workspace_twin: false,
             local_dependencies: Vec::new(),
             external_dependencies: Vec::new(),
             external_optional_dependencies: Vec::new(),

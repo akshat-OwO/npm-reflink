@@ -36,6 +36,8 @@ pub enum SkipReason {
     Denied,
     /// Not covered by `allowScripts` on npm 12+ (blocked by default and reported to `stderr`).
     Unreviewed,
+    /// A workspace under `install-strategy=linked` on npm 12+, which npm skips without a report.
+    LinkedWorkspace,
 }
 
 /// Decision returned by [`Policy::decide`] for a single package.
