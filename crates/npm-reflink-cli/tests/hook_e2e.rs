@@ -9724,3 +9724,85 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
         compare(&linked, TAB_CRLF, TAB_CRLF, "fallback");
     }
 }
+
+/// The hook loads npm's redactor to clean deprecation messages only when a Fast-Path result lists
+/// at least one, so an install without deprecations never pays for it.
+#[test]
+fn hook_loads_the_deprecation_cleaner_only_for_listed_deprecations() {
+    const SCRIPT: &str = r#"
+const { resultDeprecations } = require(process.argv[1]);
+const run = (result) => {
+  let calls = 0;
+  const cleaner = () => {
+    calls += 1;
+    return (text) => `<${text}>`;
+  };
+  return { listed: resultDeprecations(result, cleaner), calls };
+};
+process.stdout.write(JSON.stringify({
+  missing: run({}),
+  empty: run({ deprecations: [] }),
+  notArray: run({ deprecations: 'a@1.0.0' }),
+  invalid: run({ deprecations: [null, { id: 'a@1.0.0' }, { id: 1, message: 'm' }] }),
+  listed: run({
+    deprecations: [
+      { id: 'a@1.0.0', message: 'use b' },
+      null,
+      { id: 'c@2.0.0', message: 'use d' },
+    ],
+  }),
+  defaultCleaner: resultDeprecations({ deprecations: [{ id: 'a@1.0.0', message: 'use b' }] }),
+}));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for case in ["missing", "empty", "notArray", "invalid"] {
+        assert_eq!(
+            report[case],
+            serde_json::json!({ "listed": [], "calls": 0 }),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        report["listed"],
+        serde_json::json!({
+            "listed": [
+                { "id": "<a@1.0.0>", "message": "<use b>" },
+                { "id": "<c@2.0.0>", "message": "<use d>" },
+            ],
+            "calls": 1,
+        })
+    );
+    assert_eq!(
+        report["defaultCleaner"],
+        serde_json::json!([{ "id": "a@1.0.0", "message": "use b" }])
+    );
+
+    // A caller passes the cleaner as a thunk: `resultDeprecations(result, npmTextCleaner(..))`
+    // would load the redactor before `resultDeprecations` sees an empty list.
+    let source = fs::read_to_string(hook).unwrap();
+    let calls: Vec<&str> = source
+        .match_indices("resultDeprecations(")
+        .map(|(at, _)| &source[at..])
+        .filter(|call| !call.starts_with("resultDeprecations(result, cleaner"))
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert!(
+            call.starts_with("resultDeprecations(result)")
+                || call.starts_with("resultDeprecations(result, () =>"),
+            "pass the cleaner as `() => ...`: {}",
+            call.lines().next().unwrap_or(call)
+        );
+    }
+}

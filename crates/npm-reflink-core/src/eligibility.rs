@@ -1541,7 +1541,7 @@ fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum Eligibility {
     /// The install is eligible for Fast-Path materialization using the attached [`Plan`].
-    Eligible(Plan),
+    Eligible(Box<Plan>),
     /// The install must fall back to vanilla npm for the stated reason.
     Ineligible(IneligibleReason),
 }
@@ -1586,7 +1586,7 @@ impl Eligibility {
             &mut FirstReason,
             &mut NoLookup,
         ) {
-            Ok(plan) => Self::Eligible(plan),
+            Ok(plan) => Self::Eligible(Box::new(plan)),
             Err(reason) => Self::Ineligible(reason),
         }
     }
@@ -1655,6 +1655,11 @@ pub struct Plan {
     /// store key still hashes them. Never serialized.
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
+    /// The lockfile's non-empty `deprecated` messages, keyed by lockfile location, read in the
+    /// same parse as the nodes so [`crate::fast_path::plan_deprecations`] never parses the
+    /// lockfile again. Never serialized.
+    #[serde(skip)]
+    pub deprecations: BTreeMap<String, String>,
     /// With `npm install`, the `package-lock.json` npm saves after a fresh materialization once
     /// dependency scripts succeed (extraneous pruning and/or normalized `bin` entries). `None`
     /// when npm leaves the lockfile as it is. Never serialized.
@@ -2787,7 +2792,7 @@ fn evaluate_dir_in<S: ReasonSink>(
                 // npm writes the file in place once the tree is built; one it can't write fails
                 // the install, which npm reports itself.
                 match fs::OpenOptions::new().write(true).open(&lock_path) {
-                    Ok(_) => Eligibility::Eligible(plan),
+                    Ok(_) => Eligibility::Eligible(Box::new(plan)),
                     Err(err) => {
                         let reason = if plan.has_extraneous_prune {
                             IneligibleReason::ExtraneousPackage {
@@ -2810,7 +2815,7 @@ fn evaluate_dir_in<S: ReasonSink>(
                     }
                 }
             } else {
-                Eligibility::Eligible(plan)
+                Eligibility::Eligible(Box::new(plan))
             }
         }
         Err(reason) => Eligibility::Ineligible(reason),
@@ -3540,6 +3545,13 @@ fn evaluate_inner<S: ReasonSink>(
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
     let mut omitted: BTreeSet<String> = BTreeSet::new();
+    let deprecations: BTreeMap<String, String> = packages
+        .iter()
+        .filter_map(|(loc, entry)| {
+            let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
+            Some((loc.as_ref().to_owned(), message.to_owned()))
+        })
+        .collect();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -4269,6 +4281,7 @@ fn evaluate_inner<S: ReasonSink>(
         linked: None,
         prefetch,
         omitted,
+        deprecations,
         lockfile_save: saves.fresh,
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
