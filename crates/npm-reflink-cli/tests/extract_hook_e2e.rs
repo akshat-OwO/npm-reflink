@@ -1807,10 +1807,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createWorkerClient } = require(process.argv[1]);
 const scenario = process.argv[2];
-// Answers each request after its `delay` ms; `die` exits instead.
+// Answers each request after its `delay` ms; `die` exits instead. A request with `wait: true`
+// stays held until a `release` request arrives, then answers after `release`'s `delay` ms.
 const FAKE = `
 process.stdout.on('error', () => {});
 let buf = '';
+const held = [];
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buf += chunk;
@@ -1818,6 +1820,20 @@ process.stdin.on('data', (chunk) => {
   while ((i = buf.indexOf('\\n')) !== -1) {
     const req = JSON.parse(buf.slice(0, i));
     buf = buf.slice(i + 1);
+    if (req.wait) {
+      held.push(req);
+      continue;
+    }
+    if (req.op === 'release') {
+      const toSend = held.splice(0, held.length);
+      setTimeout(() => {
+        for (const h of toSend) {
+          process.stdout.write(JSON.stringify({ id: h.id, ok: true, op: h.op }) + '\\n');
+        }
+        process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
+      }, req.delay);
+      continue;
+    }
     setTimeout(() => {
       if (req.op === 'die') process.exit(1);
       process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
@@ -1886,13 +1902,16 @@ const bg = { background: true };
     }
     case 'foreground-behind-background': {
       // Queue background work first (a slow request that must not keep the process alive after
-      // the foreground request settles, plus a fast one that finishes first), then a foreground
-      // request behind them: the process must stay alive across the fast background reply and
-      // exit once the foreground request resolves without waiting for the slow background reply.
+      // the foreground request settles, plus a fast one that finishes in its own chunk), then a
+      // held foreground request behind them. Only after the parent observes the fast background
+      // reply does it send a background `release` so the worker answers the foreground request
+      // later: this guarantees `onData` checks liveness between replies and exits once the
+      // foreground request resolves without waiting for the slow background reply.
       client.request({ op: 'bridge', delay: 5000 }, bg).then((res) => log(`slow ${ok(res)}`));
-      const fastBg = client.request({ op: 'bridge', delay: 40 }, bg);
-      const fg = client.request({ op: 'extract', delay: 150 });
+      const fastBg = client.request({ op: 'bridge', delay: 20 }, bg);
+      const fg = client.request({ op: 'extract', wait: true });
       await fastBg;
+      client.request({ op: 'release', delay: 100 }, bg);
       log(`answered ${ok(await fg)}`);
       break;
     }

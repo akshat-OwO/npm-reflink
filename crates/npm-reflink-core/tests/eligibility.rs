@@ -505,14 +505,10 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
 }
 
 /// Regression guard: every golden real-world fixture must stay on the Fast-Path Install across
-/// both macOS (`darwin/arm64`) and Linux (`linux/x64`) for both `npm ci` and `npm install`, with
-/// single-pass deprecation planning working directly on the resulting `Plan`.
+/// both macOS (`darwin/arm64`) and Linux (`linux/x64`) for both `npm ci` and `npm install`.
 #[test]
 fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
-    use npm_reflink_core::{
-        fast_path::plan_deprecations,
-        integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
-    };
+    use npm_reflink_core::integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest};
 
     let platforms = [
         Platform::new("darwin", "arm64", None::<String>),
@@ -545,7 +541,6 @@ fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
                     platform.os,
                     platform.cpu
                 );
-                let _ = plan_deprecations(&plan);
             }
         }
     }
@@ -600,7 +595,6 @@ fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
                 platform.os,
                 platform.cpu
             );
-            let _ = plan_deprecations(&plan);
         }
     }
 }
