@@ -104,7 +104,8 @@ use npm_reflink_core::{
     fast_path::FsIdentity,
     git_cache::{GitKeyInputs, GitMemo, GitSource, PreparedGitKey},
     integrity_lookup::{
-        FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
+        FoundIntegrity, IntegrityMemo, ManifestBinsMemo, MemoKey, Sha1Digest,
+        reusable_tarball_integrity,
     },
     packument_index::{PackumentIndexError, PackumentIndexStore},
     store::{Integrity, Store},
@@ -399,6 +400,11 @@ fn handle_request(
                     );
                 }
             };
+            record_manifest_bins(
+                service.bridge().store().root(),
+                request,
+                manifest_bins.as_ref(),
+            );
             extract_response(
                 service,
                 id,
@@ -594,6 +600,12 @@ fn handle_request(
                 Ok(integrity) => integrity,
                 Err(msg) => return error_response(id.clone(), &msg),
             };
+            let manifest_bins = parse_optional_manifest_bins(request);
+            record_manifest_bins(
+                service.bridge().store().root(),
+                request,
+                manifest_bins.as_ref(),
+            );
             match service.ingest_cached(&integrity) {
                 Ok(outcome) => ingest_response(id, &outcome),
                 Err(err) => error_response(id.clone(), &err.to_string()),
@@ -846,6 +858,43 @@ fn sri_sha1(raw: &str) -> Option<Sha1Digest> {
         .find_map(Sha1Digest::parse_sri_only)
 }
 
+/// Parses an optional `manifestBins` string array, ignoring missing or invalid fields.
+fn parse_optional_manifest_bins(request: &Value) -> Option<BTreeSet<String>> {
+    request
+        .get("manifestBins")?
+        .as_array()?
+        .iter()
+        .map(|target| target.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Records `manifest_bins` under `request["manifestKey"] = { packument, version }` in the Store's
+/// `v2/manifest-bins` memo when both are present and valid.
+fn record_manifest_bins(
+    store_root: &Path,
+    request: &Value,
+    manifest_bins: Option<&BTreeSet<String>>,
+) {
+    let Some(bins) = manifest_bins else {
+        return;
+    };
+    let Some(key) = request.get("manifestKey") else {
+        return;
+    };
+    let (Some(packument), Some(version)) = (
+        key.get("packument").and_then(Value::as_str),
+        key.get("version").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    if !(packument.starts_with("https://") || packument.starts_with("http://"))
+        || version.is_empty()
+    {
+        return;
+    }
+    let _ = ManifestBinsMemo::new(store_root).put(packument, version, bins);
+}
+
 /// Parses a `memo` request: an HTTP(S) key URL and an integrity with a SHA-512 (and optionally
 /// the `sha1-` npm also computed).
 fn memo_request(request: &Value) -> Result<(MemoRequestKey<'_>, FoundIntegrity), String> {
@@ -899,6 +948,12 @@ fn bridge_response(service: &ExtractService<Materializer>, request: &Value, id: 
         }
         Err(err) => return error_response(id.clone(), &err.to_string()),
     };
+    let manifest_bins = parse_optional_manifest_bins(request);
+    record_manifest_bins(
+        service.bridge().store().root(),
+        request,
+        manifest_bins.as_ref(),
+    );
     let memo = match &key {
         None => Value::Null,
         Some(key) => match write_memo(service, key, found) {

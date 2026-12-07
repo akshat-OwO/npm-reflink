@@ -2322,6 +2322,68 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
                 );
             }
         }
+
+        // After the Store has been warmed by the runs above, `ci without resolved` stays on the
+        // Fast-Path even with a completely empty npm cache (via `<store>/v2/manifest-bins`), and
+        // the Package Store entry for `mode-manifest-only` retains its non-executable tarball
+        // mode (never mutated by `bin-links` on a fresh linked install).
+        let store = npm_reflink_core::store::Store::new(&h.store);
+        let lock_val: Value =
+            serde_json::from_str(&fs::read_to_string(bare.join("package-lock.json")).unwrap())
+                .unwrap();
+        let manifest_only_int = npm_reflink_core::store::Integrity::parse(
+            lock_val["packages"]["node_modules/mode-manifest-only"]["integrity"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let stored_manifest_only = store
+            .lookup(&manifest_only_int)
+            .expect("mode-manifest-only must be in the Package Store");
+        assert_eq!(
+            mode(stored_manifest_only.path().join("cli.js")) & 0o111,
+            0,
+            "{strategy}: Store Entry for mode-manifest-only/cli.js must keep non-executable mode"
+        );
+
+        if strategy == "hoisted" || modern {
+            let empty_cache = h.path(&format!("mode-{strategy}-empty-cache"));
+            let warm_bare = h.path(&format!("mode-{strategy}-warm-bare-empty-cache"));
+            let vanilla_bare = h.path(&format!("mode-{strategy}-vanilla-bare-empty-cache"));
+            copy_dir_recursive(&bare, &warm_bare);
+            copy_dir_recursive(&bare, &vanilla_bare);
+            h.vanilla(&vanilla_bare, &["ci", "--no-audit", "--no-fund"]);
+            let out = hooked_npm_cmd(
+                &warm_bare,
+                h.tmp.path(),
+                &empty_cache,
+                &h.store,
+                &h.hook,
+                true,
+            )
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{strategy} warm empty-cache failed:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("fast-path status=done"),
+                "{strategy}: warm Store with empty npm cache must stay on Fast-Path:\n{stderr}"
+            );
+            assert_dir_parity(
+                &vanilla_bare,
+                &warm_bare,
+                &format!("{strategy} warm empty-cache"),
+            );
+            assert_exec_bits_match(
+                &vanilla_bare,
+                &warm_bare,
+                &format!("{strategy} warm empty-cache"),
+            );
+        }
     }
 }
 

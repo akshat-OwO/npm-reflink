@@ -39,7 +39,7 @@ use crate::{
         format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
         is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
     },
-    integrity_lookup::{Sha1Digest, read_packument_bin_targets},
+    integrity_lookup::{ManifestBinsMemo, Sha1Digest, read_packument_bin_targets},
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
@@ -1725,12 +1725,16 @@ fn run_fast_path_inner(
         return Ok(emit_fallback(NO_ROLLBACK_IDENTITY_REASON, &timings));
     }
     // 4c. npm extracts a registry package without `resolved` by its registry manifest, whose bins
-    //     pacote marks executable: read them from npm's cached packument, or leave it to npm.
-    let manifest_bins =
-        match registry_manifest_bins(&plan, bridge.as_ref().map(CacacheBridge::cacache_dir)) {
-            Ok(bins) => bins,
-            Err(reason) => return Ok(emit_fallback(&reason, &timings)),
-        };
+    //     pacote marks executable: read them from the manifest-bins memo or npm's cached
+    //     packument, or leave it to npm.
+    let manifest_bins = match registry_manifest_bins(
+        &plan,
+        &store,
+        bridge.as_ref().map(CacacheBridge::cacache_dir),
+    ) {
+        Ok(bins) => bins,
+        Err(reason) => return Ok(emit_fallback(&reason, &timings)),
+    };
 
     let preserve_dots = plan.command == InstallCommand::Install;
     let root_nm_abs = opts.cwd.join("node_modules");
@@ -4451,12 +4455,16 @@ const MANIFEST_BINS_REASON: &str = "unknown registry manifest bins";
 ///
 /// npm extracts such a package by manifest, and pacote marks the files that manifest's bins name
 /// executable (`fetcher.js` `#entryMode`). Neither the lockfile nor the tarball shows which those
-/// are (a registry manifest can declare a bin that both omit, or omit one they declare), so only
-/// npm's cached packument does ([`read_packument_bin_targets`]).
+/// are (a registry manifest can declare a bin that both omit, or omit one they declare), so this
+/// checks `<store>/v2/manifest-bins` first (keeping warm-Store installs on the Fast-Path even when
+/// npm's `_cacache` is empty) and falls back to npm's cached packument
+/// ([`read_packument_bin_targets`]), recording any packument hit into the memo.
 fn registry_manifest_bins(
     plan: &Plan,
+    store: &Store,
     cacache_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let memo = ManifestBinsMemo::new(store.root());
     let mut read: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for node in &plan.nodes {
@@ -4479,9 +4487,17 @@ fn registry_manifest_bins(
         let targets = match read.get(&(url, manifest.version.as_str())) {
             Some(targets) => targets.clone(),
             None => {
-                let dir = cacache_dir.ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
-                let targets = read_packument_bin_targets(dir, url, &manifest.version)
-                    .map_err(|why| miss(&why))?;
+                let targets = match memo.get(url, &manifest.version) {
+                    Some(targets) => targets,
+                    None => {
+                        let dir =
+                            cacache_dir.ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
+                        let targets = read_packument_bin_targets(dir, url, &manifest.version)
+                            .map_err(|why| miss(&why))?;
+                        let _ = memo.put(url, &manifest.version, &targets);
+                        targets
+                    }
+                };
                 read.insert((url, manifest.version.as_str()), targets.clone());
                 targets
             }

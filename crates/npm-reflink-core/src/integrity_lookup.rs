@@ -50,6 +50,11 @@ use crate::{
 /// Directory inside `<store>/v2` that holds the integrity memo.
 pub const MEMO_DIR_NAME: &str = "integrity";
 
+/// Directory inside `<store>/v2` that caches registry manifest `bin` targets for `resolved`-less
+/// packages, keyed by `(packument_url, version)` so a warm Package Store stays on the Fast-Path
+/// even when npm's `_cacache` is empty.
+pub const MANIFEST_BINS_DIR_NAME: &str = "manifest-bins";
+
 static MEMO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SHA1_MISS: &str = "no integrity memo, and no cached tarball matches the sha1";
@@ -185,6 +190,56 @@ impl IntegrityMemo {
     /// Writes the record for `key` atomically.
     pub fn put(&self, key: &MemoKey<'_>, value: FoundIntegrity) -> io::Result<()> {
         write_record(&self.dir, &key.render(), &value.to_sri())
+    }
+}
+
+/// Persistent memo of registry manifest `bin` target paths for `(packument_url, version)` pairs,
+/// stored under `<store>/v2/manifest-bins/<hh>/<rest>`.
+///
+/// A published registry version's manifest does not change, so once an install reads a version's
+/// `bin` targets (from npm's cached packument or via the Extract Hook's `fetcher.manifest()`),
+/// subsequent warm-Store Fast-Path installs can reuse them without requiring npm's `_cacache`.
+#[derive(Debug, Clone)]
+pub struct ManifestBinsMemo {
+    dir: PathBuf,
+}
+
+impl ManifestBinsMemo {
+    /// Opens the manifest-bins memo of the Package Store rooted at `store_root`. Nothing is
+    /// created until the first [`Self::put`].
+    pub fn new(store_root: &Path) -> Self {
+        Self {
+            dir: store_root
+                .join(STORE_VERSION_DIR)
+                .join(MANIFEST_BINS_DIR_NAME),
+        }
+    }
+
+    /// Reads the recorded bin target paths for `(packument_url, version)`.
+    pub fn get(&self, packument_url: &str, version: &str) -> Option<BTreeSet<String>> {
+        let key = MemoKey::Packument {
+            url: packument_url,
+            version,
+        }
+        .render();
+        let value = read_record(&self.dir, &key)?;
+        serde_json::from_str::<BTreeSet<String>>(&value).ok()
+    }
+
+    /// Writes the bin target paths for `(packument_url, version)` atomically.
+    pub fn put(
+        &self,
+        packument_url: &str,
+        version: &str,
+        bins: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        let key = MemoKey::Packument {
+            url: packument_url,
+            version,
+        }
+        .render();
+        let value = serde_json::to_string(bins).map_err(io::Error::other)?;
+        write_record(&self.dir, &key, &value)
     }
 }
 
@@ -1816,5 +1871,25 @@ mod tests {
         );
         let mut lookup = LocalLookup::new(None, Some(cacache));
         assert_eq!(lookup.lookup(&request(None, None)).unwrap(), found);
+    }
+
+    #[test]
+    fn manifest_bins_memo_round_trips_empty_and_populated_sets() {
+        let store = tempfile::tempdir().unwrap();
+        let memo = ManifestBinsMemo::new(store.path());
+        let url = "https://registry.npmjs.org/example";
+
+        assert_eq!(memo.get(url, "1.0.0"), None);
+
+        let empty = BTreeSet::new();
+        memo.put(url, "1.0.0", &empty).unwrap();
+        assert_eq!(memo.get(url, "1.0.0"), Some(empty));
+
+        let bins: BTreeSet<String> = ["bin/a.js".to_owned(), "cli.js".to_owned()]
+            .into_iter()
+            .collect();
+        memo.put(url, "2.0.0", &bins).unwrap();
+        assert_eq!(memo.get(url, "2.0.0"), Some(bins));
+        assert_eq!(memo.get(url, "1.0.0"), Some(BTreeSet::new()));
     }
 }
