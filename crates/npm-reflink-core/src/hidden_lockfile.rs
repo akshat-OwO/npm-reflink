@@ -304,23 +304,34 @@ pub fn hidden_lockfile_needs_format(
     }
 }
 
+/// What [`rewrite_hidden_lockfile_format`] found under the project publication lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenLockfileRewrite {
+    /// The Hidden Lockfile is in the current format now: this call rewrote it.
+    Rewritten,
+    /// Another install already left it in the current format.
+    AlreadyCurrent,
+    /// The tree no longer matches the plan, so the install is not a no-op.
+    TreeChanged,
+}
+
 /// Puts the Hidden Lockfile of an up-to-date tree into the format npm would write it in now. The
 /// caller holds the project publication lock, so no Fast-Path install publishes a tree meanwhile.
 ///
-/// It checks again that the tree is up to date and the format is stale, because another install
-/// may have published a tree, with a Hidden Lockfile in the current format, since
-/// [`hidden_lockfile_needs_format`] ran. If so, it leaves that file alone. Otherwise it reformats
-/// the existing file, whose content [`is_tree_up_to_date`] just accepted, and replaces it
-/// atomically. Returns whether it rewrote the file.
+/// Another install may have published a tree since [`hidden_lockfile_needs_format`] ran, so this
+/// first checks the tree again and reports [`HiddenLockfileRewrite::TreeChanged`] when the plan
+/// no longer matches it. Then, if the format is still stale, it reformats the existing file,
+/// whose content [`is_tree_up_to_date`] just accepted, and replaces it atomically.
 pub fn rewrite_hidden_lockfile_format(
     cwd: &Path,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
-) -> Result<bool, HiddenLockfileError> {
-    if !hidden_lockfile_needs_format(cwd, plan, manifests)?
-        || !is_tree_up_to_date(cwd, plan, manifests)
-    {
-        return Ok(false);
+) -> Result<HiddenLockfileRewrite, HiddenLockfileError> {
+    if !is_tree_up_to_date(cwd, plan, manifests) {
+        return Ok(HiddenLockfileRewrite::TreeChanged);
+    }
+    if !hidden_lockfile_needs_format(cwd, plan, manifests)? {
+        return Ok(HiddenLockfileRewrite::AlreadyCurrent);
     }
     let path = cwd.join(HIDDEN_LOCKFILE_REL);
     let io_err = |operation, source| HiddenLockfileError::Io {
@@ -340,32 +351,42 @@ pub fn rewrite_hidden_lockfile_format(
         &hidden_lockfile_format(plan, manifests),
     )?;
     replace_file(&path, &rendered).map_err(|err| io_err("replace", err))?;
-    Ok(true)
+    Ok(HiddenLockfileRewrite::Rewritten)
 }
 
-/// Replaces `path` with `content` through a sibling temporary file and a rename, keeping its
-/// permissions. The rename changes the mtime of `node_modules`, so the file's mtime is set
-/// afterwards, keeping it no older than the directory, as [`is_tree_up_to_date`] requires.
+/// Distinguishes the temporary files of concurrent [`replace_file`] calls in one process.
+static REPLACE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replaces `path` with `content` through a new sibling temporary file and a rename, keeping its
+/// permissions. The temporary file is created exclusively, so nothing already at its path is
+/// truncated or followed, and only a file this call created is removed on error. The rename
+/// changes the mtime of `node_modules`, so the file's mtime is set afterwards, keeping it no older
+/// than the directory, as [`is_tree_up_to_date`] requires.
 fn replace_file(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let permissions = fs::metadata(path)?.permissions();
     // `node_modules` dot entries are never packages, and the no-op check skips them.
     let tmp = path.with_file_name(format!(
-        ".npm-reflink-hidden-lockfile-{}.tmp",
-        std::process::id()
+        ".npm-reflink-hidden-lockfile-{}-{}.tmp",
+        std::process::id(),
+        REPLACE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let permissions = fs::metadata(path)?.permissions();
-    let result = (|| {
-        fs::write(&tmp, content)?;
-        fs::set_permissions(&tmp, permissions)?;
-        fs::rename(&tmp, path)?;
-        fs::File::options()
-            .write(true)
-            .open(path)?
-            .set_modified(SystemTime::now())
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let published = (|| {
+        file.write_all(content.as_bytes())?;
+        file.set_permissions(permissions)?;
+        fs::rename(&tmp, path)
     })();
-    if result.is_err() {
+    if let Err(err) = published {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    result
+    // The handle still refers to the renamed file.
+    file.set_modified(SystemTime::now())
 }
 
 /// Whether the file at `path` starts with `{`, a line break, one indent and a key, as `format`
@@ -1907,8 +1928,10 @@ mod tests {
         std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
         let hidden = nm.join(HIDDEN_LOCKFILE_NAME);
         let needs = |m: &ProjectManifests<'_>| hidden_lockfile_needs_format(tmp.path(), &plan, m);
-        let rewrite =
-            |m: &ProjectManifests<'_>| rewrite_hidden_lockfile_format(tmp.path(), &plan, m);
+        let rewrite = |m: &ProjectManifests<'_>| {
+            rewrite_hidden_lockfile_format(tmp.path(), &plan, m).unwrap()
+        };
+        use HiddenLockfileRewrite::{AlreadyCurrent, Rewritten, TreeChanged};
         assert!(
             !needs(&manifests).unwrap(),
             "no Hidden Lockfile: nothing to rewrite"
@@ -1916,10 +1939,10 @@ mod tests {
         fs::write(&hidden, &default).unwrap();
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
         assert!(needs(&manifests).unwrap());
-        assert!(rewrite(&manifests).unwrap());
+        assert_eq!(rewrite(&manifests), Rewritten);
         assert_eq!(fs::read_to_string(&hidden).unwrap(), rendered);
         assert!(!needs(&manifests).unwrap());
-        assert!(!rewrite(&manifests).unwrap());
+        assert_eq!(rewrite(&manifests), AlreadyCurrent);
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
         assert!(
             fs::read_dir(&nm).unwrap().all(|e| !e
@@ -1933,12 +1956,12 @@ mod tests {
         // Back to the defaults, and to an indent that holds a line break, which npm expands with
         // the rest: `{\r\n \r\n\t"` in `package.json` renders as `{\r\n \r\r\n\t"`.
         manifests.root_format = JsonFormat::default();
-        assert!(rewrite(&manifests).unwrap());
+        assert_eq!(rewrite(&manifests), Rewritten);
         assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
         let mut odd_manifests = manifests.clone();
         odd_manifests.root_format =
             JsonFormat::detect(&package_json.replacen("{\r\n", "{\r\n \r\n", 1));
-        assert!(rewrite(&odd_manifests).unwrap());
+        assert_eq!(rewrite(&odd_manifests), Rewritten);
         let odd = fs::read_to_string(&hidden).unwrap();
         assert!(odd.starts_with("{\r\n \r\r\n\t\"name\""), "{odd:?}");
         assert!(!needs(&odd_manifests).unwrap());
@@ -1951,14 +1974,30 @@ mod tests {
         assert!(needs(&tab_manifests).unwrap());
         let newer = rendered.replace("\"MIT\"", "\"ISC\"");
         fs::write(&hidden, &newer).unwrap();
-        assert!(!rewrite(&tab_manifests).unwrap());
+        assert_eq!(rewrite(&tab_manifests), AlreadyCurrent);
         assert_eq!(fs::read_to_string(&hidden).unwrap(), newer);
 
-        // If it published a tree this plan doesn't match, the rewrite leaves the file alone too.
+        // If it published a tree this plan doesn't match, the install isn't a no-op, whatever
+        // format the file is in, and the rewrite leaves the file alone.
+        fs::rename(nm.join("ms"), tmp.path().join("ms-moved")).unwrap();
+        assert_eq!(rewrite(&tab_manifests), TreeChanged, "current format");
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), newer);
         fs::write(&hidden, &default).unwrap();
         assert!(needs(&tab_manifests).unwrap());
-        fs::remove_dir_all(nm.join("ms")).unwrap();
-        assert!(!rewrite(&tab_manifests).unwrap());
+        assert_eq!(rewrite(&tab_manifests), TreeChanged, "stale format");
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
+
+        // The temporary file is created exclusively: a file already at its path is never
+        // truncated, and is left in place.
+        fs::rename(tmp.path().join("ms-moved"), nm.join("ms")).unwrap();
+        let foreign = nm.join(format!(
+            ".npm-reflink-hidden-lockfile-{}-{}.tmp",
+            std::process::id(),
+            REPLACE_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::write(&foreign, "foreign").unwrap();
+        assert!(rewrite_hidden_lockfile_format(tmp.path(), &plan, &tab_manifests).is_err());
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "foreign");
         assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
     }
 

@@ -34,9 +34,9 @@ use crate::{
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError,
-        en_locale_cmp, format_hidden_lockfile, format_hidden_lockfile_with_mode,
-        hidden_lockfile_format, hidden_lockfile_needs_format, is_tree_up_to_date, join_posix,
-        rewrite_hidden_lockfile_format,
+        HiddenLockfileRewrite, en_locale_cmp, format_hidden_lockfile,
+        format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
+        is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
     },
     integrity_lookup::Sha1Digest,
     json_format::JsonFormat,
@@ -1388,8 +1388,10 @@ fn run_fast_path_inner(
         let t_noop = Instant::now();
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
-        if up_to_date {
-            let mut res = build_noop_or_fallback(
+        // `None`: another install changed the tree while this one waited to rewrite the Hidden
+        // Lockfile, so carry on as if it were out of date.
+        if up_to_date
+            && let Some(mut res) = build_noop_or_fallback(
                 opts,
                 &plan,
                 &manifests,
@@ -1398,7 +1400,8 @@ fn run_fast_path_inner(
                 &timings,
                 total_start,
                 Some(materializer),
-            );
+            )
+        {
             let need_isolate = !materializer.hardlinks_enabled()
                 || (!plan.ignore_scripts
                     && (root_has_project_scripts(&manifests.root, &opts.cwd)
@@ -3229,7 +3232,8 @@ fn resolve_plan_scripts(
 
 /// Decides between a no-op and a fallback for an `install` whose tree is up to date.
 /// `lock_with` is the materializer to take the project publication lock with before rewriting
-/// the Hidden Lockfile, or `None` when the caller already holds it.
+/// the Hidden Lockfile, or `None` when the caller already holds it. Returns `None` when, under
+/// that lock, the tree no longer matches the plan: the caller then treats it as out of date.
 #[allow(
     clippy::too_many_arguments,
     reason = "the no-op decision needs the same inputs as pre-staging checks"
@@ -3243,7 +3247,7 @@ fn build_noop_or_fallback(
     timings: &PhaseTimings,
     total_start: Instant,
     lock_with: Option<&dyn PackageMaterializer>,
-) -> FastPathResult {
+) -> Option<FastPathResult> {
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
 
@@ -3278,7 +3282,7 @@ fn build_noop_or_fallback(
                                     elapsed,
                                 );
                             }
-                            return FastPathResult::fallback(reason, elapsed);
+                            return Some(FastPathResult::fallback(reason, elapsed));
                         }
                         Decision::Run => {
                             link_runs.push(NodeScriptInfo {
@@ -3323,7 +3327,7 @@ fn build_noop_or_fallback(
                                 elapsed,
                             );
                         }
-                        return FastPathResult::fallback("strict-allow-scripts", elapsed);
+                        return Some(FastPathResult::fallback("strict-allow-scripts", elapsed));
                     }
                     if policy.is_unreviewed(&script_pkg) {
                         unreviewed_scripts
@@ -3363,7 +3367,7 @@ fn build_noop_or_fallback(
                         if opts.debug {
                             timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
                         }
-                        return FastPathResult::fallback(reason, elapsed);
+                        return Some(FastPathResult::fallback(reason, elapsed));
                     }
                     Decision::Run => {
                         let has_bins = ws_meta.declared_at_root
@@ -3394,7 +3398,10 @@ fn build_noop_or_fallback(
                 elapsed,
             );
         }
-        return FastPathResult::fallback(LIFECYCLE_API_UNAVAILABLE_REASON, elapsed);
+        return Some(FastPathResult::fallback(
+            LIFECYCLE_API_UNAVAILABLE_REASON,
+            elapsed,
+        ));
     }
 
     let mut empty_deps: Vec<NodeScriptInfo<'_>> = Vec::new();
@@ -3423,9 +3430,9 @@ fn build_noop_or_fallback(
                         total_start,
                     ) {
                         Ok(LockOutcome::Acquired(guard)) => Some(guard),
-                        Ok(LockOutcome::Fallback(res)) => return *res,
+                        Ok(LockOutcome::Fallback(res)) => return Some(*res),
                         Err(err) => {
-                            return lock_error_fallback(&err, opts, timings, total_start);
+                            return Some(lock_error_fallback(&err, opts, timings, total_start));
                         }
                     }
                 }
@@ -3433,7 +3440,15 @@ fn build_noop_or_fallback(
             };
             let rewritten = rewrite_hidden_lockfile_format(&opts.cwd, plan, manifests);
             drop(guard);
-            rewritten.map(|_| ())
+            match rewritten {
+                // Another install published a tree while this one waited for the lock: not a
+                // no-op after all.
+                Ok(HiddenLockfileRewrite::TreeChanged) => return None,
+                Ok(HiddenLockfileRewrite::Rewritten | HiddenLockfileRewrite::AlreadyCurrent) => {
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
         }
         Err(err) => Err(err),
     };
@@ -3447,14 +3462,23 @@ fn build_noop_or_fallback(
                 elapsed,
             );
         }
-        return FastPathResult::fallback(HIDDEN_LOCKFILE_FORMAT_REASON, elapsed);
+        return Some(FastPathResult::fallback(
+            HIDDEN_LOCKFILE_FORMAT_REASON,
+            elapsed,
+        ));
     }
 
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Noop, None, elapsed);
     }
-    FastPathResult::noop(plan, elapsed, scripts, script_plan, unreviewed_scripts)
+    Some(FastPathResult::noop(
+        plan,
+        elapsed,
+        scripts,
+        script_plan,
+        unreviewed_scripts,
+    ))
 }
 
 fn make_unreviewed_entry(
@@ -3749,9 +3773,10 @@ fn revalidate_under_lock(
     total_start: Instant,
 ) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
-    if is_install && is_tree_up_to_date(&opts.cwd, plan, manifests) {
-        // The caller holds the project lock.
-        let mut res = build_noop_or_fallback(
+    // The caller holds the project lock, so the tree can't change before the no-op decision.
+    if is_install
+        && is_tree_up_to_date(&opts.cwd, plan, manifests)
+        && let Some(mut res) = build_noop_or_fallback(
             opts,
             plan,
             manifests,
@@ -3760,7 +3785,8 @@ fn revalidate_under_lock(
             timings,
             total_start,
             None,
-        );
+        )
+    {
         let need_isolate = !materializer.hardlinks_enabled()
             || (!plan.ignore_scripts
                 && (root_has_project_scripts(&manifests.root, &opts.cwd)
