@@ -39,7 +39,9 @@ use crate::{
         format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
         is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
     },
-    integrity_lookup::{ManifestBinsMemo, PackumentMiss, Sha1Digest, read_packument_bin_targets},
+    integrity_lookup::{
+        ManifestBins, ManifestBinsMemo, PackumentMiss, Sha1Digest, read_packument_bin_targets,
+    },
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
@@ -4456,10 +4458,12 @@ const MANIFEST_BINS_REASON: &str = "unknown registry manifest bins";
 /// npm extracts such a package by manifest, and pacote marks the files that manifest's bins name
 /// executable (`fetcher.js` `#entryMode`). Neither the lockfile nor the tarball shows which those
 /// are (a registry manifest can declare a bin that both omit, or omit one they declare), so this
-/// reads npm's current cached packument ([`read_packument_bin_targets`]) when available (refreshing
-/// `<store>/v2/manifest-bins` if needed), and falls back to `<store>/v2/manifest-bins` when npm's
-/// cache has no packument for that URL (keeping warm-Store installs on the Fast-Path even when
-/// npm's `_cacache` is empty).
+/// reads npm's current cached packument ([`read_packument_bin_targets`]) when available, recording
+/// its targets and body digest in `<store>/v2/manifest-bins`. The memo stands in when npm's cache
+/// has no packument for that URL or its directory is unknown, which keeps warm-Store installs on
+/// the Fast-Path with an empty `_cacache`. When npm's index still points at a packument whose body
+/// is gone, npm refetches it, so only a record tied to that index entry's digest stands in; any
+/// other miss leaves the package to npm.
 fn registry_manifest_bins(
     plan: &Plan,
     store: &Store,
@@ -4491,24 +4495,29 @@ fn registry_manifest_bins(
                 let targets = match cacache_dir
                     .map(|dir| read_packument_bin_targets(dir, url, &manifest.version))
                 {
-                    Some(Ok(targets)) => {
-                        if memo.get(url, &manifest.version).as_ref() != Some(&targets) {
-                            let _ = memo.put(url, &manifest.version, &targets);
+                    Some(Ok(found)) => {
+                        let record = ManifestBins {
+                            targets: found.targets,
+                            packument: Some(found.packument),
+                        };
+                        if memo.get(url, &manifest.version).as_ref() != Some(&record) {
+                            let _ = memo.put(url, &manifest.version, &record);
                         }
-                        targets
+                        record.targets
                     }
-                    Some(Err(why @ (PackumentMiss::NotCached | PackumentMiss::ContentMissing))) => {
-                        if let Some(targets) = memo.get(url, &manifest.version) {
-                            targets
-                        } else {
-                            return Err(miss(&why));
+                    Some(Err(PackumentMiss::NotCached)) | None => {
+                        match memo.get(url, &manifest.version) {
+                            Some(record) => record.targets,
+                            None if cacache_dir.is_none() => {
+                                return Err(miss(&"npm's cache directory is unknown"));
+                            }
+                            None => return Err(miss(&PackumentMiss::NotCached)),
                         }
                     }
-                    None => {
-                        if let Some(targets) = memo.get(url, &manifest.version) {
-                            targets
-                        } else {
-                            return Err(miss(&"npm's cache directory is unknown"));
+                    Some(Err(why @ PackumentMiss::ContentMissing(index))) => {
+                        match memo.get(url, &manifest.version) {
+                            Some(record) if record.packument == Some(index) => record.targets,
+                            _ => return Err(miss(&why)),
                         }
                     }
                     Some(Err(why)) => return Err(miss(&why)),
@@ -6656,12 +6665,14 @@ mod tests {
     }
 
     #[test]
-    fn registry_manifest_bins_uses_memo_on_missing_blob_but_rejects_corrupt_blob() {
+    fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from() {
+        use std::io::Write as _;
+
         use sha1::{Digest as _, Sha1};
-        use sha2::{Sha256, Sha512};
+        use sha2::Sha512;
 
         use crate::{
-            cacache::{REQUEST_CACHE_KEY_PREFIX, content_path},
+            cacache::{REQUEST_CACHE_KEY_PREFIX, content_path, index_bucket_path},
             eligibility::{InstallCommand, InstallStrategy, Platform, RegistryManifest},
         };
 
@@ -6671,23 +6682,28 @@ mod tests {
         let url = "https://registry.example.test/demo";
         let version = "1.0.0";
 
-        let packument = br#"{"versions":{"1.0.0":{"name":"demo","bin":{"demo":"cli.js"}}}}"#;
-        let integrity = Integrity::from_sha512_bytes(Sha512::digest(packument).into());
-        let blob_path = content_path(&cacache, &integrity);
-        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-        fs::write(&blob_path, packument).unwrap();
-
-        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{url}");
-        let key_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-        let bucket = cacache
-            .join("index-v5")
-            .join(&key_hash[0..2])
-            .join(&key_hash[2..4])
-            .join(&key_hash[4..]);
-        fs::create_dir_all(bucket.parent().unwrap()).unwrap();
-        let line_json = format!(r#"{{"key":"{key}","integrity":"{integrity}"}}"#);
-        let line_hash = format!("{:x}", Sha1::digest(line_json.as_bytes()));
-        fs::write(&bucket, format!("{line_hash}\t{line_json}\n")).unwrap();
+        // Writes `bytes` as npm caches a packument: the body under its SHA-512 and an index line
+        // appended to the URL's bucket, the newest of which wins.
+        let cache_packument = |bytes: &[u8]| {
+            let integrity = Integrity::from_sha512_bytes(Sha512::digest(bytes).into());
+            let blob_path = content_path(&cacache, &integrity);
+            fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+            fs::write(&blob_path, bytes).unwrap();
+            let key = format!("{REQUEST_CACHE_KEY_PREFIX}{url}");
+            let bucket = index_bucket_path(&cacache, &key);
+            fs::create_dir_all(bucket.parent().unwrap()).unwrap();
+            let line_json = format!(r#"{{"key":"{key}","integrity":"{integrity}"}}"#);
+            let line_hash = format!("{:x}", Sha1::digest(line_json.as_bytes()));
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&bucket)
+                .unwrap();
+            write!(file, "\n{line_hash}\t{line_json}").unwrap();
+            (integrity, blob_path)
+        };
+        let with_bin = br#"{"versions":{"1.0.0":{"name":"demo","bin":{"demo":"cli.js"}}}}"#;
+        let binless = br#"{"versions":{"1.0.0":{"name":"demo"}}}"#;
 
         let mut registry_manifests = BTreeMap::new();
         registry_manifests.insert(
@@ -6720,7 +6736,7 @@ mod tests {
                 version: Some(version.to_owned()),
                 kind: PlannedNodeKind::Package {
                     resolved: None,
-                    integrity: integrity.to_sri(),
+                    integrity: Integrity::from_sha512_bytes([7; 64]).to_sri(),
                     derived: None,
                 },
                 optional: false,
@@ -6746,21 +6762,68 @@ mod tests {
             orphaned_extraneous: Vec::new(),
         };
 
-        let expected: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();
+        let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();
+        let bins = |cacache: Option<&Path>| {
+            registry_manifest_bins(&plan, &store, cacache)
+                .map(|found| found.get("node_modules/demo").cloned())
+        };
 
-        // 1. Live cached packument populates the memo and returns its bin targets.
-        let found = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap();
-        assert_eq!(found.get("node_modules/demo"), Some(&expected));
+        // No packument in npm's cache and no memo: npm reads the manifest.
+        let err = bins(Some(&cacache)).unwrap_err();
+        assert!(
+            err.contains("no cached packument"),
+            "unexpected error: {err}"
+        );
+        let err = bins(None).unwrap_err();
+        assert!(err.contains("cache directory is unknown"), "{err}");
 
-        // 2. If the index entry remains after the content blob disappears, the memo still keeps
-        //    the warm Store on the Fast-Path.
-        fs::remove_file(&blob_path).unwrap();
-        let from_memo = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap();
-        assert_eq!(from_memo.get("node_modules/demo"), Some(&expected));
+        // 1. A live cached packument supplies the targets and records them with its digest.
+        let (first, first_blob) = cache_packument(binless);
+        assert_eq!(bins(Some(&cacache)).unwrap(), Some(BTreeSet::new()));
+        let memo = ManifestBinsMemo::new(store.root());
+        assert_eq!(
+            memo.get(url, "1.0.0"),
+            Some(ManifestBins {
+                targets: BTreeSet::new(),
+                packument: Some(first),
+            })
+        );
 
-        // 3. A corrupt blob fails over to npm instead of silently trusting the memo.
-        fs::write(&blob_path, b"corrupt").unwrap();
-        let err = registry_manifest_bins(&plan, &store, Some(&cacache)).unwrap_err();
+        // 2. The index entry survives its body: the memo tied to that digest stands in.
+        fs::remove_file(&first_blob).unwrap();
+        assert_eq!(bins(Some(&cacache)).unwrap(), Some(BTreeSet::new()));
+
+        // 3. A newer packument declares `cli.js` for the same version and its body goes missing:
+        //    npm refetches it, so the memo of the older packument must not stand in.
+        let (second, second_blob) = cache_packument(with_bin);
+        fs::remove_file(&second_blob).unwrap();
+        let err = bins(Some(&cacache)).unwrap_err();
+        assert!(
+            err.contains("content is missing"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(memo.get(url, "1.0.0").unwrap().packument, Some(first));
+
+        // Once the newer body is back, its targets and digest replace the record.
+        fs::write(&second_blob, with_bin).unwrap();
+        assert_eq!(bins(Some(&cacache)).unwrap(), Some(cli.clone()));
+        assert_eq!(
+            memo.get(url, "1.0.0"),
+            Some(ManifestBins {
+                targets: cli.clone(),
+                packument: Some(second),
+            })
+        );
+
+        // 4. A corrupt body leaves the package to npm even though the memo matches its digest.
+        fs::write(&second_blob, b"corrupt").unwrap();
+        let err = bins(Some(&cacache)).unwrap_err();
         assert!(err.contains("corrupt"), "unexpected error: {err}");
+
+        // 5. Without an index entry (or a known cache directory) the memo keeps a warm Store on
+        //    the Fast-Path.
+        let empty_cache = tmp.path().join("empty-cacache");
+        assert_eq!(bins(Some(&empty_cache)).unwrap(), Some(cli.clone()));
+        assert_eq!(bins(None).unwrap(), Some(cli));
     }
 }

@@ -197,12 +197,30 @@ impl IntegrityMemo {
 /// Persistent memo of registry manifest `bin` target paths for `(packument_url, version)` pairs,
 /// stored under `<store>/v2/manifest-bins/<hh>/<rest>`.
 ///
-/// A published registry version's manifest does not change, so once an install reads a version's
-/// `bin` targets (from npm's cached packument or via the Extract Hook's `fetcher.manifest()`),
-/// subsequent warm-Store Fast-Path installs can reuse them without requiring npm's `_cacache`.
+/// Once an install reads a version's `bin` targets (from npm's cached packument or via the
+/// Extract Hook's `fetcher.manifest()`), later warm-Store Fast-Path installs can reuse them when
+/// npm's `_cacache` holds no packument for that URL. A record also names the SHA-512 of the
+/// cached packument body its targets were read from, when one was verified: while npm's index
+/// still points at a packument whose body is missing, npm refetches that packument, so only a
+/// record tied to that index entry's digest may stand in for it (a newer packument can declare
+/// other bins for the same version).
 #[derive(Debug, Clone)]
 pub struct ManifestBinsMemo {
     dir: PathBuf,
+}
+
+/// One `<store>/v2/manifest-bins` record: a version's registry manifest bin targets, and the
+/// SHA-512 of the cached packument body they were verified against, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestBins {
+    pub targets: BTreeSet<String>,
+    pub packument: Option<Integrity>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ManifestBinsRecord {
+    bins: BTreeSet<String>,
+    packument: Option<String>,
 }
 
 impl ManifestBinsMemo {
@@ -216,31 +234,74 @@ impl ManifestBinsMemo {
         }
     }
 
-    /// Reads the recorded bin target paths for `(packument_url, version)`.
-    pub fn get(&self, packument_url: &str, version: &str) -> Option<BTreeSet<String>> {
-        let key = MemoKey::Packument {
-            url: packument_url,
-            version,
-        }
-        .render();
-        let value = read_record(&self.dir, &key)?;
-        serde_json::from_str::<BTreeSet<String>>(&value).ok()
+    /// Reads the record for `(packument_url, version)`. A record that does not parse, including
+    /// one whose packument digest is not a SHA-512 SRI, counts as missing.
+    pub fn get(&self, packument_url: &str, version: &str) -> Option<ManifestBins> {
+        let value = read_record(&self.dir, &Self::key(packument_url, version))?;
+        let record = serde_json::from_str::<ManifestBinsRecord>(&value).ok()?;
+        let packument = match record.packument {
+            None => None,
+            Some(raw) => Some(Integrity::parse(&raw).ok()?),
+        };
+        Some(ManifestBins {
+            targets: record.bins,
+            packument,
+        })
     }
 
-    /// Writes the bin target paths for `(packument_url, version)` atomically.
-    pub fn put(
+    /// Writes the record for `(packument_url, version)` atomically.
+    pub fn put(&self, packument_url: &str, version: &str, bins: &ManifestBins) -> io::Result<()> {
+        let record = ManifestBinsRecord {
+            bins: bins.targets.clone(),
+            packument: bins.packument.map(|integrity| integrity.to_sri()),
+        };
+        let value = serde_json::to_string(&record).map_err(io::Error::other)?;
+        write_record(&self.dir, &Self::key(packument_url, version), &value)
+    }
+
+    /// Records the bin targets npm's registry manifest gave for `(packument_url, version)`, tied
+    /// to the digest of npm's cached packument only when that packument's own targets for the
+    /// version equal `targets`. Leaves a record that already says the same untouched, without
+    /// reading the packument body again.
+    pub fn record_from_npm(
         &self,
+        cacache_dir: Option<&Path>,
         packument_url: &str,
         version: &str,
-        bins: &BTreeSet<String>,
+        targets: &BTreeSet<String>,
     ) -> io::Result<()> {
-        let key = MemoKey::Packument {
+        let index = cacache_dir.and_then(|dir| cached_packument_integrity(dir, packument_url));
+        let current = self.get(packument_url, version);
+        if let Some(current) = &current
+            && current.targets == *targets
+            && current.packument.is_some()
+            && current.packument == index
+        {
+            return Ok(());
+        }
+        let packument = match (cacache_dir, index) {
+            (Some(dir), Some(_)) => read_packument_bin_targets(dir, packument_url, version)
+                .ok()
+                .filter(|found| found.targets == *targets)
+                .map(|found| found.packument),
+            _ => None,
+        };
+        let record = ManifestBins {
+            targets: targets.clone(),
+            packument,
+        };
+        if current.as_ref() == Some(&record) {
+            return Ok(());
+        }
+        self.put(packument_url, version, &record)
+    }
+
+    fn key(packument_url: &str, version: &str) -> String {
+        MemoKey::Packument {
             url: packument_url,
             version,
         }
-        .render();
-        let value = serde_json::to_string(bins).map_err(io::Error::other)?;
-        write_record(&self.dir, &key, &value)
+        .render()
     }
 }
 
@@ -310,7 +371,8 @@ pub struct PackumentDist {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackumentMiss {
     NotCached,
-    ContentMissing,
+    /// npm's index still has an entry for the packument, but the body with this SHA-512 is gone.
+    ContentMissing(Integrity),
     ContentCorrupt,
     Unparseable,
     VersionMissing,
@@ -320,7 +382,7 @@ impl fmt::Display for PackumentMiss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotCached => "no cached packument",
-            Self::ContentMissing => "the cached packument's content is missing",
+            Self::ContentMissing(_) => "the cached packument's content is missing",
             Self::ContentCorrupt => "the cached packument's content is corrupt",
             Self::Unparseable => "the cached packument is not valid JSON",
             Self::VersionMissing => "the cached packument does not list this version",
@@ -346,8 +408,17 @@ pub fn read_packument_dist(
         dist: Option<PackumentDist>,
     }
     read_packument_version::<Manifest>(cacache_dir, packument_url, version)?
+        .0
         .dist
         .ok_or(PackumentMiss::VersionMissing)
+}
+
+/// The bin targets of one version in npm's cached packument, with the SHA-512 of the packument
+/// body they were read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackumentBinTargets {
+    pub targets: BTreeSet<String>,
+    pub packument: Integrity,
 }
 
 /// Reads the bin targets of the manifest for `version` in the packument npm cached for
@@ -362,42 +433,46 @@ pub fn read_packument_bin_targets(
     cacache_dir: &Path,
     packument_url: &str,
     version: &str,
-) -> Result<BTreeSet<String>, PackumentMiss> {
+) -> Result<PackumentBinTargets, PackumentMiss> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         name: Option<String>,
         bin: Option<serde_json::Value>,
     }
-    let manifest = read_packument_version::<Manifest>(cacache_dir, packument_url, version)?;
-    let Some(raw) = manifest.bin.as_ref() else {
-        return Ok(BTreeSet::new());
+    let (manifest, packument) =
+        read_packument_version::<Manifest>(cacache_dir, packument_url, version)?;
+    let targets = match manifest.bin.as_ref() {
+        None => BTreeSet::new(),
+        Some(raw) => {
+            let bin = BinField::deserialize(raw).map_err(|_| PackumentMiss::Unparseable)?;
+            normalize_bin_field(&bin, manifest.name.as_deref())
+                .into_values()
+                .collect()
+        }
     };
-    let bin = BinField::deserialize(raw).map_err(|_| PackumentMiss::Unparseable)?;
-    Ok(normalize_bin_field(&bin, manifest.name.as_deref())
-        .into_values()
-        .collect())
+    Ok(PackumentBinTargets { targets, packument })
+}
+
+/// Returns the SHA-512 of the packument body npm's newest index entry for `packument_url` points
+/// at, without reading the body. `None` when npm cached no packument for the URL.
+pub fn cached_packument_integrity(cacache_dir: &Path, packument_url: &str) -> Option<Integrity> {
+    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{packument_url}");
+    let entry = read_index_entry(cacache_dir, &key).ok().flatten()?;
+    Integrity::parse(entry.integrity.as_deref()?).ok()
 }
 
 /// Reads `versions[<version>]` from the packument npm cached for `packument_url` as `T`, parsing
-/// nothing else.
+/// nothing else, with the SHA-512 of the packument body.
 fn read_packument_version<T: DeserializeOwned>(
     cacache_dir: &Path,
     packument_url: &str,
     version: &str,
-) -> Result<T, PackumentMiss> {
-    let key = format!("{REQUEST_CACHE_KEY_PREFIX}{packument_url}");
-    let entry = read_index_entry(cacache_dir, &key)
-        .ok()
-        .flatten()
-        .ok_or(PackumentMiss::NotCached)?;
-    let integrity = entry
-        .integrity
-        .as_deref()
-        .and_then(|raw| Integrity::parse(raw).ok())
-        .ok_or(PackumentMiss::NotCached)?;
+) -> Result<(T, Integrity), PackumentMiss> {
+    let integrity =
+        cached_packument_integrity(cacache_dir, packument_url).ok_or(PackumentMiss::NotCached)?;
     let bytes = match read_verified_content_status(cacache_dir, &integrity) {
         Ok(VerifiedContent::Found(bytes)) => bytes,
-        Ok(VerifiedContent::Missing) => return Err(PackumentMiss::ContentMissing),
+        Ok(VerifiedContent::Missing) => return Err(PackumentMiss::ContentMissing(integrity)),
         Ok(VerifiedContent::Corrupt) | Err(_) => return Err(PackumentMiss::ContentCorrupt),
     };
     let mut de = serde_json::Deserializer::from_slice(&bytes);
@@ -407,7 +482,9 @@ fn read_packument_version<T: DeserializeOwned>(
     }
     .deserialize(&mut de)
     .map_err(|_| PackumentMiss::Unparseable)?;
-    manifest.ok_or(PackumentMiss::VersionMissing)
+    manifest
+        .map(|manifest| (manifest, integrity))
+        .ok_or(PackumentMiss::VersionMissing)
 }
 
 /// Deserializes only `versions[<version>]` from a packument, skipping everything else.
@@ -1266,7 +1343,7 @@ mod tests {
         put_cacache(cacache, &key, &serde_json::to_vec(&body).unwrap());
         let targets = |version| {
             read_packument_bin_targets(cacache, URL, version)
-                .map(|t| t.into_iter().collect::<Vec<_>>())
+                .map(|t| t.targets.into_iter().collect::<Vec<_>>())
         };
         assert_eq!(
             targets("1.0.0"),
@@ -1355,7 +1432,7 @@ mod tests {
         fs::remove_file(content_path(cacache, &integrity)).unwrap();
         assert_eq!(
             read_packument_dist(cacache, "https://registry.npmjs.org/other", "1.0.0"),
-            Err(PackumentMiss::ContentMissing)
+            Err(PackumentMiss::ContentMissing(integrity))
         );
     }
 
@@ -1883,22 +1960,90 @@ mod tests {
     }
 
     #[test]
-    fn manifest_bins_memo_round_trips_empty_and_populated_sets() {
+    fn manifest_bins_memo_round_trips_targets_and_packument_digest() {
         let store = tempfile::tempdir().unwrap();
         let memo = ManifestBinsMemo::new(store.path());
         let url = "https://registry.npmjs.org/example";
 
         assert_eq!(memo.get(url, "1.0.0"), None);
 
-        let empty = BTreeSet::new();
+        let empty = ManifestBins {
+            targets: BTreeSet::new(),
+            packument: None,
+        };
         memo.put(url, "1.0.0", &empty).unwrap();
-        assert_eq!(memo.get(url, "1.0.0"), Some(empty));
+        assert_eq!(memo.get(url, "1.0.0"), Some(empty.clone()));
 
-        let bins: BTreeSet<String> = ["bin/a.js".to_owned(), "cli.js".to_owned()]
-            .into_iter()
-            .collect();
+        let bins = ManifestBins {
+            targets: ["bin/a.js".to_owned(), "cli.js".to_owned()]
+                .into_iter()
+                .collect(),
+            packument: Some(sha512_of(b"packument")),
+        };
         memo.put(url, "2.0.0", &bins).unwrap();
         assert_eq!(memo.get(url, "2.0.0"), Some(bins));
-        assert_eq!(memo.get(url, "1.0.0"), Some(BTreeSet::new()));
+        assert_eq!(memo.get(url, "1.0.0"), Some(empty));
+
+        // A record without the digest field, or with a digest that is not SHA-512, is a miss.
+        let key = ManifestBinsMemo::key(url, "3.0.0");
+        write_record(&memo.dir, &key, r#"["cli.js"]"#).unwrap();
+        assert_eq!(memo.get(url, "3.0.0"), None);
+        write_record(
+            &memo.dir,
+            &key,
+            r#"{"bins":["cli.js"],"packument":"sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+        )
+        .unwrap();
+        assert_eq!(memo.get(url, "3.0.0"), None);
+    }
+
+    #[test]
+    fn manifest_bins_from_npm_tie_to_the_cached_packument_only_when_its_bins_match() {
+        let store = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cacache = cache.path();
+        let memo = ManifestBinsMemo::new(store.path());
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{URL}");
+        let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();
+
+        // No cached packument, or no cache directory: the record carries no digest.
+        memo.record_from_npm(Some(cacache), URL, "1.0.0", &cli)
+            .unwrap();
+        memo.record_from_npm(None, URL, "1.0.0", &cli).unwrap();
+        let untied = ManifestBins {
+            targets: cli.clone(),
+            packument: None,
+        };
+        assert_eq!(memo.get(URL, "1.0.0"), Some(untied.clone()));
+
+        // A cached packument whose version declares no bins does not vouch for `cli.js`.
+        let binless =
+            serde_json::json!({ "name": "pkg", "versions": { "1.0.0": { "name": "pkg" } } });
+        put_cacache(cacache, &key, &serde_json::to_vec(&binless).unwrap());
+        memo.record_from_npm(Some(cacache), URL, "1.0.0", &cli)
+            .unwrap();
+        assert_eq!(memo.get(URL, "1.0.0"), Some(untied));
+
+        // One that declares the same bins does.
+        let with_bin = serde_json::json!({
+            "name": "pkg",
+            "versions": { "1.0.0": { "name": "pkg", "bin": { "pkg": "cli.js" } } }
+        });
+        let digest = put_cacache(cacache, &key, &serde_json::to_vec(&with_bin).unwrap());
+        memo.record_from_npm(Some(cacache), URL, "1.0.0", &cli)
+            .unwrap();
+        assert_eq!(
+            memo.get(URL, "1.0.0"),
+            Some(ManifestBins {
+                targets: cli.clone(),
+                packument: Some(digest),
+            })
+        );
+
+        // A record already tied to the current index entry is kept without reading the body.
+        fs::remove_file(content_path(cacache, &digest)).unwrap();
+        memo.record_from_npm(Some(cacache), URL, "1.0.0", &cli)
+            .unwrap();
+        assert_eq!(memo.get(URL, "1.0.0").unwrap().packument, Some(digest));
     }
 }

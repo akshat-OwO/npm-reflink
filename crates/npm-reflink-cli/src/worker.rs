@@ -402,6 +402,7 @@ fn handle_request(
             };
             record_manifest_bins(
                 service.bridge().store().root(),
+                service.bridge().cacache_dir(),
                 request,
                 manifest_bins.as_ref(),
             );
@@ -603,6 +604,7 @@ fn handle_request(
             let manifest_bins = parse_optional_manifest_bins(request);
             record_manifest_bins(
                 service.bridge().store().root(),
+                service.bridge().cacache_dir(),
                 request,
                 manifest_bins.as_ref(),
             );
@@ -869,9 +871,11 @@ fn parse_optional_manifest_bins(request: &Value) -> Option<BTreeSet<String>> {
 }
 
 /// Records `manifest_bins` under `request["manifestKey"] = { packument, version }` in the Store's
-/// `v2/manifest-bins` memo when both are present and valid.
+/// `v2/manifest-bins` memo when both are present and valid, tied to the digest of npm's cached
+/// packument only when that packument declares the same bin targets for the version.
 fn record_manifest_bins(
     store_root: &Path,
+    cacache_dir: &Path,
     request: &Value,
     manifest_bins: Option<&BTreeSet<String>>,
 ) {
@@ -892,7 +896,12 @@ fn record_manifest_bins(
     {
         return;
     }
-    let _ = ManifestBinsMemo::new(store_root).put(packument, version, bins);
+    let _ = ManifestBinsMemo::new(store_root).record_from_npm(
+        Some(cacache_dir),
+        packument,
+        version,
+        bins,
+    );
 }
 
 /// Parses a `memo` request: an HTTP(S) key URL and an integrity with a SHA-512 (and optionally
@@ -951,6 +960,7 @@ fn bridge_response(service: &ExtractService<Materializer>, request: &Value, id: 
     let manifest_bins = parse_optional_manifest_bins(request);
     record_manifest_bins(
         service.bridge().store().root(),
+        service.bridge().cacache_dir(),
         request,
         manifest_bins.as_ref(),
     );
