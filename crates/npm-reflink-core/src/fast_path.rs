@@ -6333,28 +6333,29 @@ mod tests {
         fs::create_dir_all(stale_root.join("lib")).unwrap();
         fs::hard_link(&git_memo_file, stale_root.join("lib/index.js")).unwrap();
 
-        // 10. More unrelated hardlinks than any probe limit before a live Store alias. The alias
-        //     takes the name `read_dir` returns last, so the walk reaches it only after every
-        //     unrelated link.
+        // 10. More unrelated hardlinks than any probe limit before a live Store alias. Move the
+        //     paired link of `read_dir`'s last entry from `unrelated_dir` into the Git Memo entry
+        //     without modifying `many_links`, so the Store alias stays last in traversal order on
+        //     every filesystem (including newest-first directories such as tmpfs).
         let many_links = nm.join("many-links-pkg");
         fs::create_dir(&many_links).unwrap();
         let unrelated_dir = tmp.path().join("unrelated-aliases");
         fs::create_dir(&unrelated_dir).unwrap();
         for n in 0..41 {
-            let alias = unrelated_dir.join(format!("u{n}.js"));
+            let name = format!("a{n}.js");
+            let alias = unrelated_dir.join(&name);
             fs::write(&alias, format!("u{n}\n")).unwrap();
-            fs::hard_link(&alias, many_links.join(format!("a{n}.js"))).unwrap();
+            fs::hard_link(&alias, many_links.join(&name)).unwrap();
         }
         let last_name = fs::read_dir(&many_links)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .last()
             .unwrap();
-        fs::remove_file(many_links.join(&last_name)).unwrap();
         let late_store_file = git_memo_entry.join(&last_name);
+        fs::rename(unrelated_dir.join(&last_name), &late_store_file).unwrap();
         fs::write(&late_store_file, "late\n").unwrap();
         fs::set_permissions(&late_store_file, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::hard_link(&late_store_file, many_links.join(&last_name)).unwrap();
         assert_eq!(
             fs::read_dir(&many_links)
                 .unwrap()
