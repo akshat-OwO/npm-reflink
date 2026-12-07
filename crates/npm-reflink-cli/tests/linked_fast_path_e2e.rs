@@ -1921,3 +1921,92 @@ fn preinstall_created_bins_link_like_vanilla() {
         }
     }
 }
+
+/// On a repeat `npm install`, a workspace's `prepare` script can delete a `.bin` symlink that was
+/// already pointing at the expected target before scripts ran. npm's links-pass bin phase re-links
+/// it before `install` runs, so `install` can invoke the bin and succeed; the Fast-Path must keep
+/// deferred bin candidates so `linkBinPhase` restores the link on disk too.
+#[test]
+fn repeat_install_restores_bin_removed_by_prepare_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("prepare-removed-bin-template");
+    h.write_npmrc_at(&template, "install-strategy=hoisted\n");
+    write_json_at(
+        &template,
+        "package.json",
+        &json!({
+            "name": "prepare-removed-bin",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+        }),
+    );
+    write_json_at(
+        &template,
+        "packages/ws-tool/package.json",
+        &json!({
+            "name": "ws-tool",
+            "version": "1.0.0",
+            "bin": { "tool": "cli.js" },
+            "scripts": {
+                "prepare": "node -e \"require('fs').rmSync(require('path').join(process.env.INIT_CWD, 'node_modules/.bin/tool'), { force: true })\"",
+                "install": "tool"
+            },
+        }),
+    );
+    let cli = template.join("packages/ws-tool/cli.js");
+    fs::write(
+        &cli,
+        "#!/usr/bin/env node\nrequire('fs').appendFileSync(require('path').join(process.env.INIT_CWD, 'ran.log'), 'ok\\n');\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    h.vanilla(
+        &template,
+        &[
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+
+    let vanilla = h.path("prepare-removed-bin-vanilla");
+    let hooked = h.path("prepare-removed-bin-hooked");
+    for dir in [&vanilla, &hooked] {
+        copy_dir_recursive(&template, dir);
+        h.vanilla(dir, &["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+    }
+
+    let v_out = h.vanilla_output(&vanilla, &["install", "--no-audit", "--no-fund"]);
+    let out = h.hooked_output(&hooked, &["install", "--no-audit", "--no-fund"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("fast-path status=noop"),
+        "expected no-op:\n{err}"
+    );
+    assert_eq!(
+        out.status.code(),
+        v_out.status.code(),
+        "exit code mismatch:\nvanilla: {}\nhooked: {err}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    assert!(
+        v_out.status.success(),
+        "vanilla should succeed:\n{}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(hooked.join("ran.log")).unwrap_or_default(),
+        fs::read_to_string(vanilla.join("ran.log")).unwrap_or_default(),
+        "tool execution log"
+    );
+    assert_dir_parity(&vanilla, &hooked, "prepare-removed-bin");
+}

@@ -3884,20 +3884,25 @@ fn fresh_bin_phases(
 }
 
 /// The bin phases of an `npm install` over an up-to-date tree, which rebuilds every unchanged link
-/// (see [`plan_rebuilt_link_bins`]): each link whose `.bin` entry isn't in place yet.
+/// (see [`plan_rebuilt_link_bins`]). Immediate phases (`before == 0`) drop links already pointing
+/// at their expected target; deferred phases (`before > 0`) keep every candidate so a link removed
+/// or altered by `preinstall`/`prepare` is restored when the hook runs the phase.
 fn noop_bin_phases(
     cwd: &Path,
     plan: &Plan,
     slots: BinPhaseSlots,
 ) -> Result<Vec<BinPhase>, BinLinksError> {
-    let bins: Vec<PlannedBinLink> = plan_rebuilt_link_bins(plan)?
-        .into_iter()
-        .filter(|bin| !bin.is_in_place(cwd))
-        .collect();
+    let mut phases = slots.phases(plan, plan_rebuilt_link_bins(plan)?);
+    for phase in &mut phases {
+        if phase.before == 0 {
+            phase.links.retain(|bin| !bin.is_in_place(cwd));
+        }
+    }
+    phases.retain(|phase| !phase.links.is_empty());
     // npm writes `cmd-shim`s there instead, which `relink_bins` doesn't: fall back before any
     // script runs rather than fail at the bin phase.
     #[cfg(not(unix))]
-    if let Some(bin) = bins.first() {
+    if let Some(bin) = phases.iter().flat_map(|p| &p.links).next() {
         return Err(BinLinksError::Io {
             operation: "symlink",
             path: cwd.join(&bin.link_rel_path),
@@ -3907,7 +3912,7 @@ fn noop_bin_phases(
             ),
         });
     }
-    Ok(slots.phases(plan, bins))
+    Ok(phases)
 }
 
 /// Links a no-op's bin phases that no script runs before (`before == 0`) right away, so the hook
@@ -5834,9 +5839,18 @@ mod tests {
         assert_eq!(tool(), Path::new("../ws/cli.js"));
         assert!(res.bin_phases.is_empty());
 
-        // Once in place, a later no-op has no bin phase at all.
-        let slots = BinPhaseSlots { deps: 0, links: 2 };
-        assert!(noop_bin_phases(cwd, &plan, slots).unwrap().is_empty());
+        // Once in place, an immediate no-op (`before == 0`) has no bin phase at all, while a
+        // deferred phase (`before > 0`) keeps its candidate so `linkBinPhase` can restore it if
+        // `preinstall`/`prepare` removes or alters the link before the bin phase runs.
+        assert!(
+            noop_bin_phases(cwd, &plan, BinPhaseSlots { deps: 0, links: 0 })
+                .unwrap()
+                .is_empty()
+        );
+        let deferred = noop_bin_phases(cwd, &plan, BinPhaseSlots { deps: 0, links: 2 }).unwrap();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].before, 2);
+        assert_eq!(deferred[0].links[0].symlink_target, "../ws/cli.js");
     }
 
     #[test]
