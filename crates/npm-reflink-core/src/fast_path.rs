@@ -6333,68 +6333,40 @@ mod tests {
         fs::create_dir_all(stale_root.join("lib")).unwrap();
         fs::hard_link(&git_memo_file, stale_root.join("lib/index.js")).unwrap();
 
-        // 10. More unrelated hardlinks than any probe limit before a live Store alias. Place the
-        //     alias so `read_dir` visits at least 40 unrelated links first regardless of how the
-        //     filesystem orders directory entries (lexicographic, newest-first such as tmpfs,
-        //     hash-ordered such as ext4, or oldest-first).
+        // 10. More unrelated hardlinks than any probe limit before a live Store alias. Move the
+        //     paired link of `read_dir`'s last entry from `unrelated_dir` into the Git Memo entry
+        //     without modifying `many_links`, so the Store alias stays last in traversal order on
+        //     every filesystem (including newest-first directories such as tmpfs).
         let many_links = nm.join("many-links-pkg");
         fs::create_dir(&many_links).unwrap();
         let unrelated_dir = tmp.path().join("unrelated-aliases");
         fs::create_dir(&unrelated_dir).unwrap();
-        let entries_before = |dir: &Path, target: &std::ffi::OsStr| -> Option<usize> {
-            fs::read_dir(dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .position(|name| name == target)
-        };
-        let write_store_alias = |name: &std::ffi::OsStr| -> PathBuf {
-            let store_file = git_memo_entry.join(name);
-            fs::write(&store_file, "late\n").unwrap();
-            fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
-            fs::hard_link(&store_file, many_links.join(name)).unwrap();
-            store_file
-        };
-        // First create the alias before the unrelated links: this lands last on newest-first
-        // filesystems (tmpfs) and lexicographic ones (APFS, NTFS).
-        let mut store_alias_name = std::ffi::OsString::from("z-store.js");
-        let mut late_store_file = write_store_alias(&store_alias_name);
         for n in 0..41 {
-            let alias = unrelated_dir.join(format!("u{n}.js"));
+            let name = format!("a{n}.js");
+            let alias = unrelated_dir.join(&name);
             fs::write(&alias, format!("u{n}\n")).unwrap();
-            fs::hard_link(&alias, many_links.join(format!("a{n}.js"))).unwrap();
+            fs::hard_link(&alias, many_links.join(&name)).unwrap();
         }
-        if entries_before(&many_links, &store_alias_name).unwrap_or(0) < 40 {
-            // On hash-ordered filesystems (ext4, btrfs, xfs) or oldest-first ones, replace the
-            // entry `read_dir` returned last instead.
-            fs::remove_file(many_links.join(&store_alias_name)).unwrap();
-            fs::remove_file(&late_store_file).unwrap();
-            let last_name = fs::read_dir(&many_links)
+        let last_name = fs::read_dir(&many_links)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .last()
+            .unwrap();
+        let late_store_file = git_memo_entry.join(&last_name);
+        fs::rename(unrelated_dir.join(&last_name), &late_store_file).unwrap();
+        fs::write(&late_store_file, "late\n").unwrap();
+        fs::set_permissions(&late_store_file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            fs::read_dir(&many_links)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
                 .last()
-                .unwrap();
-            fs::remove_file(many_links.join(&last_name)).unwrap();
-            store_alias_name = last_name;
-            late_store_file = write_store_alias(&store_alias_name);
-            if entries_before(&many_links, &store_alias_name).unwrap_or(0) < 40 {
-                // If an oldest-first directory reused the freed slot from `z-store.js`, fill that
-                // slot with an unrelated link and append a fresh name at the end.
-                fs::remove_file(many_links.join(&store_alias_name)).unwrap();
-                fs::remove_file(&late_store_file).unwrap();
-                let restore = unrelated_dir.join("u-restore.js");
-                fs::write(&restore, "u-restore\n").unwrap();
-                fs::hard_link(&restore, many_links.join(&store_alias_name)).unwrap();
-                store_alias_name = std::ffi::OsString::from("z-store-end.js");
-                late_store_file = write_store_alias(&store_alias_name);
-            }
-        }
-        let before_store_alias = entries_before(&many_links, &store_alias_name).unwrap();
-        assert!(
-            before_store_alias >= 40,
-            "the Store alias must appear after at least 40 unrelated links in traversal order (found at index {before_store_alias})"
+                .as_ref(),
+            Some(&last_name),
+            "the Store alias must stay last in traversal order"
         );
         let late_store_ino = fs::symlink_metadata(&late_store_file).unwrap().ino();
-        let first_unrelated = if store_alias_name == "a0.js" {
+        let first_unrelated = if last_name == "a0.js" {
             "a1.js"
         } else {
             "a0.js"
@@ -6418,7 +6390,7 @@ mod tests {
         assert_eq!(stale_meta.nlink(), 1);
         assert_ne!(stale_meta.ino(), git_memo_ino);
         // 10. The Store alias is found past every unrelated hardlink, which stay linked.
-        let many_meta = fs::symlink_metadata(many_links.join(&store_alias_name)).unwrap();
+        let many_meta = fs::symlink_metadata(many_links.join(&last_name)).unwrap();
         assert_eq!(many_meta.nlink(), 1);
         assert_ne!(many_meta.ino(), late_store_ino);
         assert_eq!(fs::read_to_string(&late_store_file).unwrap(), "late\n");
