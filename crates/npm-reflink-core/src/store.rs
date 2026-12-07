@@ -765,7 +765,7 @@ impl Store {
 
     /// Computes where an older build kept the read-only Store Entry for `integrity`:
     /// `<root>/v2/entries/<hex[0..2]>/<hex[2..]>`. Files a project hardlinks there are Store files
-    /// too, until `gc` evicts the entry or [`Store::lookup`] adopts it (keeping its inodes).
+    /// too, until `gc` evicts the legacy entry under the exclusive Store lock.
     pub fn legacy_entry_path(&self, integrity: &Integrity) -> PathBuf {
         let hex = integrity.hex();
         self.legacy_entries_dir_of(EntryKind::ReadOnly)
@@ -857,24 +857,25 @@ impl Store {
                 .contains(&legacy.integrity)
     }
 
-    /// Moves the legacy entry `legacy` into this build's entries directory of its kind and
-    /// returns it there. A concurrent adoption or Ingestion that got there first wins, and its
+    /// Copies the legacy entry `legacy` into this build's entries directory of its kind and
+    /// returns it there, leaving the legacy path in place so concurrent older processes holding
+    /// the shared Store lock can keep reading it (`npm-reflink gc` evicts it under the exclusive
+    /// lock once unused). A concurrent adoption or Ingestion that got there first wins, and its
     /// entry is returned.
     fn adopt(&self, legacy: &StoreEntry) -> Option<StoreEntry> {
         let integrity = legacy.integrity;
         let kind = legacy.kind;
-        self.ensure_shard_dir(&integrity, kind).ok()?;
-        // macOS <= 15 needs owner write permission on a directory that `rename(2)` moves to
-        // another parent, and a read-only entry's root is `0o555`.
-        if ensure_dir_owner_writable(&legacy.path).is_ok()
-            && crate::fs_ops::rename_managed(&legacy.path, &self.entry_path_of(&integrity, kind))
-                .is_err()
-        {
-            // Lost a race, or the rename is impossible: leave the legacy entry as it was.
-            let _ = seal_entry_root(&legacy.path, kind);
-        }
-        // Seals an adopted read-only root again.
-        self.lookup_kind(&integrity, kind)
+        self.publish_staged(&integrity, kind, Phase::Migrate, |staging| {
+            self.copier
+                .copy_entry(&legacy.path, staging)
+                .map_err(|source| StoreError::CopyTree {
+                    integrity,
+                    src: legacy.path.clone(),
+                    dst: staging.to_path_buf(),
+                    source,
+                })
+        })
+        .ok()
     }
 
     /// Whether Ingestion publishes writable Store Entries into this store, asked of the copier
@@ -2465,8 +2466,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn lookup_adopts_legacy_entries_without_execute_bits_and_keeps_their_inodes() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    fn lookup_adopts_legacy_entries_without_execute_bits_and_keeps_legacy_for_active_readers() {
+        use std::os::unix::fs::PermissionsExt as _;
 
         for writable in [false, true] {
             let test_store = if writable {
@@ -2488,17 +2489,19 @@ mod tests {
                 .legacy_entries_dir_of(kind)
                 .join(&integrity.hex()[..2])
                 .join(&integrity.hex()[2..]);
-            let ino = fs::metadata(legacy.join("lib/index.js")).unwrap().ino();
 
+            // Hold a shared Store read guard as an in-progress older install would.
+            let _reader_guard = store.read_guard().unwrap();
             let adopted = store.lookup(&integrity).expect("adopted");
             assert_eq!(adopted.kind(), kind);
             assert_eq!(adopted.path(), store.entry_path_of(&integrity, kind));
-            assert!(!legacy.exists(), "moved, not copied");
+            assert!(
+                legacy.is_dir(),
+                "legacy entry must stay available to active older readers until gc"
+            );
             assert_eq!(
-                fs::metadata(adopted.path().join("lib/index.js"))
-                    .unwrap()
-                    .ino(),
-                ino
+                fs::read_to_string(legacy.join("lib/index.js")).unwrap(),
+                fs::read_to_string(adopted.path().join("lib/index.js")).unwrap()
             );
             assert_eq!(
                 mode_of(adopted.path()),
@@ -2542,7 +2545,10 @@ mod tests {
         let adopted = store.lookup(&git).expect("adopted");
         assert_eq!(adopted.path(), store.entry_path(&git));
         assert_eq!(mode_of(&adopted.path().join("bin/cli.js")), 0o555);
-        assert!(!store.legacy_entry_path(&git).exists());
+        assert!(
+            store.legacy_entry_path(&git).is_dir(),
+            "legacy entry stays for active older readers until gc"
+        );
     }
 
     #[cfg(unix)]

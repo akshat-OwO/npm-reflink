@@ -1726,14 +1726,11 @@ fn run_fast_path_inner(
     }
     // 4c. npm extracts a registry package without `resolved` by its registry manifest, whose bins
     //     pacote marks executable: read them from npm's cached packument, or leave it to npm.
-    let manifest_bins = match registry_manifest_bins(
-        &plan,
-        &entries,
-        bridge.as_ref().map(CacacheBridge::cacache_dir),
-    ) {
-        Ok(bins) => bins,
-        Err(reason) => return Ok(emit_fallback(&reason, &timings)),
-    };
+    let manifest_bins =
+        match registry_manifest_bins(&plan, bridge.as_ref().map(CacacheBridge::cacache_dir)) {
+            Ok(bins) => bins,
+            Err(reason) => return Ok(emit_fallback(&reason, &timings)),
+        };
 
     let preserve_dots = plan.command == InstallCommand::Install;
     let root_nm_abs = opts.cwd.join("node_modules");
@@ -4449,38 +4446,23 @@ pub fn isolate_hardlinked_tree_in_cwd(
 /// Why a Fast-Path Install leaves a package without `resolved` to npm.
 const MANIFEST_BINS_REASON: &str = "unknown registry manifest bins";
 
-/// Returns the bin targets of the registry manifest of each Package node without `resolved` that
-/// may declare bins, in its lockfile entry or in its Store Entry's `package.json`, keyed by node
-/// path, or why one cannot be read.
+/// Returns the bin targets of the registry manifest of each Package node without `resolved`,
+/// keyed by node path, or why one cannot be read.
 ///
 /// npm extracts such a package by manifest, and pacote marks the files that manifest's bins name
 /// executable (`fetcher.js` `#entryMode`). Neither the lockfile nor the tarball shows which those
-/// are, so only npm's cached packument does ([`read_packument_bin_targets`]). A node whose
-/// lockfile entry and Store Entry declare no bin reads no packument.
+/// are (a registry manifest can declare a bin that both omit, or omit one they declare), so only
+/// npm's cached packument does ([`read_packument_bin_targets`]).
 fn registry_manifest_bins(
     plan: &Plan,
-    entries: &BTreeMap<Integrity, StoreEntry>,
     cacache_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut read: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for node in &plan.nodes {
-        let PlannedNodeKind::Package {
-            integrity,
-            resolved: None,
-            ..
-        } = &node.kind
-        else {
+        let PlannedNodeKind::Package { resolved: None, .. } = &node.kind else {
             continue;
         };
-        if node.bins.is_empty() {
-            let entry = Integrity::parse(integrity)
-                .ok()
-                .and_then(|integrity| entries.get(&integrity));
-            if entry.is_some_and(|entry| crate::extract::bin_targets(entry.path()).is_empty()) {
-                continue;
-            }
-        }
         let miss = |why: &dyn std::fmt::Display| {
             format!("{MANIFEST_BINS_REASON} for `{}`: {why}", node.path)
         };

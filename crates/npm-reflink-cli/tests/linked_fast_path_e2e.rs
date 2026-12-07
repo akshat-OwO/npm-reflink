@@ -315,6 +315,19 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
                 0o644,
             )],
         },
+        // Declares no bin in its tarball's `package.json`, while its registry manifest adds one
+        // (see `PACKUMENT_ONLY_BIN`), so pacote marks it executable only when extracting by
+        // manifest (no `resolved`).
+        LinkedPkg {
+            name: "mode-manifest-only",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('mode-manifest-only');\n",
+                0o644,
+            )],
+        },
         // Sorts after the `ws-tool` workspace, which declares the same bin.
         LinkedPkg {
             name: "zz-tool",
@@ -380,6 +393,10 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
 #[cfg(test)]
 const PACKUMENT_OMITS_BIN: &[&str] = &["mode-drift"];
 
+/// Packages whose registry manifest declares a `bin` absent from their tarball's `package.json`.
+#[cfg(test)]
+const PACKUMENT_ONLY_BIN: &[(&str, &str, &str)] = &[("mode-manifest-only", "mode", "cli.js")];
+
 #[cfg(test)]
 fn start_linked_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
@@ -409,6 +426,12 @@ fn start_linked_registry() -> LocalTarballRegistry {
             }
             if PACKUMENT_OMITS_BIN.contains(&pkg.name) {
                 manifest.as_object_mut().unwrap().remove("bin");
+            }
+            if let Some(&(_, bin_name, bin_target)) = PACKUMENT_ONLY_BIN
+                .iter()
+                .find(|&&(name, _, _)| name == pkg.name)
+            {
+                manifest["bin"] = json!({ bin_name: bin_target });
             }
             routes.insert(tarball_path, tgz);
 
@@ -2152,7 +2175,12 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
             serde_json::to_string_pretty(&json!({
                 "name": "mode-app",
                 "version": "1.0.0",
-                "dependencies": { "a-mode": "1.0.0", "mode-core": "1.0.0", "mode-drift": "1.0.0" }
+                "dependencies": {
+                    "a-mode": "1.0.0",
+                    "mode-core": "1.0.0",
+                    "mode-drift": "1.0.0",
+                    "mode-manifest-only": "1.0.0"
+                }
             }))
             .unwrap(),
         )
@@ -2161,6 +2189,30 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
             &template,
             &["install", "--package-lock-only", "--no-audit", "--no-fund"],
         );
+        // Strip the bin block npm copied from the registry packument into `package-lock.json`
+        // for `mode-manifest-only` (preserving npm's key order), so neither the lockfile nor the
+        // tarball declares a bin while the registry manifest still does.
+        {
+            let lock_path = template.join("package-lock.json");
+            let raw = fs::read_to_string(&lock_path).unwrap();
+            let header = "    \"node_modules/mode-manifest-only\": {\n";
+            let start = raw.find(header).unwrap() + header.len();
+            let end = start + raw[start..].find("\n    }").unwrap();
+            let bin_block = ",\n      \"bin\": {\n        \"mode\": \"cli.js\"\n      }";
+            let entry_slice = &raw[start..end];
+            assert!(
+                entry_slice.ends_with(bin_block),
+                "expected trailing bin block in mode-manifest-only: {entry_slice}"
+            );
+            let stripped = format!("{}{}", &raw[..end - bin_block.len()], &raw[end..]);
+            let lock: Value = serde_json::from_str(&stripped).unwrap();
+            assert!(
+                lock["packages"]["node_modules/mode-manifest-only"]
+                    .get("bin")
+                    .is_none()
+            );
+            fs::write(&lock_path, stripped).unwrap();
+        }
         let bare = h.path(&format!("mode-{strategy}-bare-template"));
         copy_dir_recursive(&template, &bare);
         strip_lockfile_resolved(&bare);
@@ -2259,6 +2311,14 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
                     mode(vanilla.join("node_modules/mode-drift/cli.js")) & 0o111,
                     0,
                     "{label}: npm's mode for mode-drift's bin"
+                );
+                // Conversely, a bin declared only in the registry manifest (absent from both
+                // lockfile and tarball `package.json`) becomes executable when extracting by
+                // manifest (`resolved` absent), and stays non-executable when `resolved` is set.
+                assert_eq!(
+                    mode(vanilla.join("node_modules/mode-manifest-only/cli.js")) & 0o111,
+                    if by_manifest { 0o111 } else { 0 },
+                    "{label}: npm's mode for mode-manifest-only's bin"
                 );
             }
         }
@@ -2386,10 +2446,14 @@ fn upgrade_from_a_store_with_promoted_bins_keeps_npm_modes() {
         );
     }
 
-    // An entry without execute bits is adopted as it is. One whose bins an older build may have
-    // made executable is ingested again, and `gc` evicts the old one once it goes unused.
+    // An entry without execute bits is copied/cloned into the new directory while keeping the
+    // legacy path intact for concurrent older readers until `gc`. One whose bins an older build
+    // may have made executable is ingested again, and `gc` evicts the old one once it goes unused.
     let current_entry = |name: &str| store.lookup(&integrity_of(name));
-    assert!(legacy_entry("shared-leaf").is_none(), "adopted");
+    assert!(
+        legacy_entry("shared-leaf").is_some(),
+        "kept for concurrent older readers until gc"
+    );
     assert!(current_entry("shared-leaf").is_some());
     for name in ["a-mode", "mode-core"] {
         assert!(legacy_entry(name).is_some(), "{name}: left for gc");
