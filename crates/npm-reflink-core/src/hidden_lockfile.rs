@@ -4,7 +4,10 @@
 //! Mirrors `@npmcli/arborist/lib/shrinkwrap.js` (`npm/cli` `v11.20.0`, commit
 //! `d12b9434dd010b5fb7044c3cc149cdda317813f8`):
 //! - Key ordering and formatting: `shrinkwrap.js#L55-L65, L1185-L1193` (`swKeyOrder`,
-//!   `json-stringify-nice`, 2-space indent, trailing newline).
+//!   `json-stringify-nice`, trailing newline). A hoisted Hidden Lockfile takes its indent and
+//!   newline from the root `package.json` (`build-ideal-tree.js` `#initTree`,
+//!   [`JsonFormat::detect`]); the `install-strategy=linked` one always uses a 2-space indent and
+//!   `\n`.
 //! - Hidden lockfile structure: `shrinkwrap.js#L324-L325, L520-L526, L942-L1018`
 //!   (`lockfileVersion: 3`, `requires: true`, no root `""` entry, no legacy `dependencies` map,
 //!   only materialized packages + workspace links + workspace targets).
@@ -28,6 +31,7 @@ use crate::{
     eligibility::{
         Plan, PlannedNodeKind, node_modules_depth, normalize_relpath, normalizes_bin_on_materialize,
     },
+    json_format::JsonFormat,
     lockfile::{Lockfile, ProjectManifests},
     store::Integrity,
 };
@@ -89,7 +93,8 @@ pub(crate) enum HiddenBinMode {
 }
 
 /// Formats `node_modules/.package-lock.json` matching npm 11's `Shrinkwrap#toString` output
-/// (`workspaces/arborist/lib/shrinkwrap.js#L55-L65, L942-L1018, L1185-L1193`).
+/// (`workspaces/arborist/lib/shrinkwrap.js#L55-L65, L942-L1018, L1185-L1193`), with the indent
+/// and newline of the root `package.json` (`manifests.root_format`) on a hoisted install.
 pub fn format_hidden_lockfile(
     lockfile_raw: &str,
     plan: &Plan,
@@ -238,7 +243,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER)
+    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
 }
 
 /// Checks whether the existing `node_modules` tree at `cwd` already matches `plan` so `npm install`
@@ -647,12 +652,13 @@ fn format_linked_hidden_lockfile(
 
     // `#saveLinkedHiddenLockfile` creates a fresh `Shrinkwrap` without adding root, so the top
     // level has only `lockfileVersion`, `requires`, and `packages` (no `name` or `version`).
+    // That `Shrinkwrap` never infers a format either, so it keeps the 2-space indent and `\n`.
     let mut root = Map::new();
     root.insert("lockfileVersion".to_owned(), Value::from(3u32));
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER)
+    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &JsonFormat::default())
 }
 
 /// Checks whether an existing `install-strategy=linked` `node_modules` tree matches `plan`.
@@ -1249,19 +1255,40 @@ fn en_primary_weight(c: char) -> u32 {
     }
 }
 
-/// Formats `value` using the exact rules of `json-stringify-nice` with `pref_keys` and 2-space
-/// indentation plus a trailing `\n` (`workspaces/arborist/lib/shrinkwrap.js#L1185-L1193`).
-fn stringify_nice(value: &Value, pref_keys: &[&str]) -> Result<String, HiddenLockfileError> {
+/// Formats `value` using the exact rules of `json-stringify-nice` with `pref_keys`, indented with
+/// `format.indent()` plus a trailing newline, and with every `\n` replaced by `format.newline()`
+/// (`workspaces/arborist/lib/shrinkwrap.js#L1185-L1193`).
+fn stringify_nice(
+    value: &Value,
+    pref_keys: &[&str],
+    format: &JsonFormat,
+) -> Result<String, HiddenLockfileError> {
+    let newline = format.newline();
+    // `toString` replaces every `\n`, including any in the indent itself. `JSON.stringify` escapes
+    // line breaks inside strings, so every other `\n` is a structural one.
+    let indent = format.indent().replace('\n', newline);
     let mut out = String::with_capacity(4096);
-    write_nice_value(&mut out, value, pref_keys, 0)?;
-    out.push('\n');
+    let style = Style {
+        indent: &indent,
+        newline,
+        pref_keys,
+    };
+    write_nice_value(&mut out, value, &style, 0)?;
+    out.push_str(newline);
     Ok(out)
+}
+
+/// How [`write_nice_value`] lays out its output.
+struct Style<'a> {
+    indent: &'a str,
+    newline: &'a str,
+    pref_keys: &'a [&'a str],
 }
 
 fn write_nice_value(
     out: &mut String,
     value: &Value,
-    pref_keys: &[&str],
+    style: &Style<'_>,
     depth: usize,
 ) -> Result<(), HiddenLockfileError> {
     match value {
@@ -1276,17 +1303,18 @@ fn write_nice_value(
                 out.push_str("[]");
                 return Ok(());
             }
-            out.push_str("[\n");
+            out.push('[');
+            out.push_str(style.newline);
             let child_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
-                push_indent(out, child_depth);
-                write_nice_value(out, item, pref_keys, child_depth)?;
+                push_indent(out, style.indent, child_depth);
+                write_nice_value(out, item, style, child_depth)?;
                 if idx + 1 < items.len() {
                     out.push(',');
                 }
-                out.push('\n');
+                out.push_str(style.newline);
             }
-            push_indent(out, depth);
+            push_indent(out, style.indent, depth);
             out.push(']');
             Ok(())
         }
@@ -1298,24 +1326,25 @@ fn write_nice_value(
             let mut entries: Vec<(&str, &Value)> =
                 map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             entries.sort_by(|&(ak, av), &(bk, bv)| {
-                nice_entry_cmp(ak, av.is_object(), bk, bv.is_object(), pref_keys)
+                nice_entry_cmp(ak, av.is_object(), bk, bv.is_object(), style.pref_keys)
             });
 
-            out.push_str("{\n");
+            out.push('{');
+            out.push_str(style.newline);
             let child_depth = depth + 1;
             for (idx, (k, v)) in entries.iter().enumerate() {
-                push_indent(out, child_depth);
+                push_indent(out, style.indent, child_depth);
                 let key_json = serde_json::to_string(k)
                     .map_err(|source| HiddenLockfileError::Serialize { source })?;
                 out.push_str(&key_json);
                 out.push_str(": ");
-                write_nice_value(out, v, pref_keys, child_depth)?;
+                write_nice_value(out, v, style, child_depth)?;
                 if idx + 1 < entries.len() {
                     out.push(',');
                 }
-                out.push('\n');
+                out.push_str(style.newline);
             }
-            push_indent(out, depth);
+            push_indent(out, style.indent, depth);
             out.push('}');
             Ok(())
         }
@@ -1508,9 +1537,9 @@ fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
     }
 }
 
-fn push_indent(out: &mut String, depth: usize) {
+fn push_indent(out: &mut String, indent: &str, depth: usize) {
     for _ in 0..depth {
-        out.push_str("  ");
+        out.push_str(indent);
     }
 }
 
@@ -1577,6 +1606,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let mut manifests = ProjectManifests {
+            root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"]}"#,
             )
@@ -1641,6 +1671,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let manifests = ProjectManifests {
+            root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"scope-demo","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
             )
@@ -1675,6 +1706,70 @@ mod tests {
         fs::create_dir_all(nm.join("@gone/stray")).unwrap();
         write_hidden();
         assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
+    }
+
+    #[test]
+    fn hoisted_hidden_lockfile_uses_the_root_package_json_format() {
+        let lock_raw = r#"{
+  "name": "format-demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": { "name": "format-demo", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "license": "MIT",
+      "bin": { "ms": "cli.js" },
+      "engines": { "node": ">=8" }
+    }
+  }
+}"#;
+        let package_json = "{\r\n\t\"name\": \"format-demo\",\r\n\t\"version\": \"1.0.0\",\r\n\t\"dependencies\": {\r\n\t\t\"ms\": \"2.1.3\"\r\n\t}\r\n}\r\n";
+        let lock = Lockfile::parse(lock_raw).unwrap();
+        let mut manifests = ProjectManifests {
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(package_json)
+                .unwrap()
+                .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(Platform::new("linux", "x64", None::<String>));
+        let Eligibility::Eligible(plan) =
+            Eligibility::evaluate("install", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+
+        let default = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
+        assert!(default.starts_with("{\n  \"name\": \"format-demo\",\n"));
+        assert!(!default.contains('\t') && !default.contains('\r'));
+
+        manifests.root_format = JsonFormat::detect(package_json);
+        let rendered = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
+        assert_eq!(
+            rendered,
+            default.replace("  ", "\t").replace('\n', "\r\n"),
+            "same JSON, with tabs and CRLF"
+        );
+
+        // The no-op check reads the formatted file back.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nm = tmp.path().join("node_modules");
+        fs::create_dir_all(nm.join("ms")).unwrap();
+        fs::write(
+            nm.join("ms/package.json"),
+            r#"{"name":"ms","version":"2.1.3","bin":{"ms":"cli.js"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
+        fs::write(nm.join(HIDDEN_LOCKFILE_NAME), &rendered).unwrap();
+        #[cfg(unix)]
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
     }
 
     #[test]
@@ -1763,6 +1858,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let manifests = ProjectManifests {
+            root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"bin-demo","version":"1.0.0","dependencies":{"vitest":"1.0.0","single":"1.0.0","empty-target":"1.0.0","empty-obj":"1.0.0"}}"#,
             )
@@ -1838,7 +1934,8 @@ mod tests {
         obj.insert("4294967295".to_owned(), Value::String("over.js".to_owned()));
         obj.insert("4294967294".to_owned(), Value::String("max.js".to_owned()));
         obj.insert("0".to_owned(), Value::String("zero.js".to_owned()));
-        let text = stringify_nice(&Value::Object(obj), SW_KEY_ORDER).unwrap();
+        let text =
+            stringify_nice(&Value::Object(obj), SW_KEY_ORDER, &JsonFormat::default()).unwrap();
         let expected = "{\n  \"0\": \"zero.js\",\n  \"2\": \"two.js\",\n  \"10\": \"ten.js\",\n  \"4294967294\": \"max.js\",\n  \"version\": \"v.js\",\n  \"01\": \"zero-one.js\",\n  \"4294967295\": \"over.js\"\n}\n";
         assert_eq!(text, expected);
 
