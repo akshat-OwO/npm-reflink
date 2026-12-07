@@ -169,7 +169,7 @@ fn is_built_entry(entry: &Path, hex: &str) -> bool {
 #[cfg(test)]
 fn store_entries(store: &Path) -> Vec<(String, PathBuf)> {
     let mut entries = Vec::new();
-    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+    for dir_rel in ["v2/packages", "v2/writable-packages"] {
         let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
             continue;
         };
@@ -437,7 +437,7 @@ fn assert_store_pristine(store: &Path) {
             );
         }
     }
-    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+    for dir_rel in ["v2/packages", "v2/writable-packages"] {
         let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
             continue;
         };

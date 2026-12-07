@@ -1650,6 +1650,10 @@ pub struct Plan {
     /// by lockfile location (see [`PrefetchSpec`]). Never serialized.
     #[serde(skip)]
     pub prefetch: BTreeMap<String, PrefetchSpec>,
+    /// Where npm reads the registry manifest of each registry node without `resolved`, keyed by
+    /// lockfile location. Never serialized.
+    #[serde(skip)]
+    pub registry_manifests: BTreeMap<String, RegistryManifest>,
     /// Lockfile locations left out of `nodes` by `omit` alone (neither inert nor extraneous).
     /// Arborist keeps these in the ideal tree, so a retained package's `install-strategy=linked`
     /// store key still hashes them. Never serialized.
@@ -1774,6 +1778,17 @@ impl Plan {
 /// whose fetch the hook can repeat exactly: the lockfile has its SHA-512 `integrity` and a
 /// `resolved` URL that `#registryResolved` leaves as it is, so the extract spec is
 /// `<folder name>@<resolved>` with the lockfile's `resolved` and `integrity` as options.
+/// The registry manifest npm reads for a registry node without `resolved`: pacote's
+/// `RegistryFetcher` loads it from the packument before it extracts the package, and marks the
+/// files its bins name executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryManifest {
+    /// The packument URL as `make-fetch-happen` keys it in `_cacache`, or why it is unknown.
+    pub packument_url: Result<String, &'static str>,
+    /// The lockfile version, which picks the manifest in the packument.
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrefetchSpec {
     /// npm 11 and 12 also pass `allowRemote: 'all'`, because `#isRegistryResolvedTarball` holds.
@@ -3586,6 +3601,7 @@ fn evaluate_inner<S: ReasonSink>(
 
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
+    let mut registry_manifests: BTreeMap<String, RegistryManifest> = BTreeMap::new();
     let mut omitted: BTreeSet<String> = BTreeSet::new();
     let deprecations: BTreeMap<String, String> = packages
         .iter()
@@ -4016,6 +4032,17 @@ fn evaluate_inner<S: ReasonSink>(
                 },
             );
         }
+        if resolved.is_none()
+            && let Some(version) = entry.version.as_deref()
+        {
+            registry_manifests.insert(
+                loc_str.to_owned(),
+                RegistryManifest {
+                    packument_url: packument_url(pkg_name, &effective),
+                    version: version.to_owned(),
+                },
+            );
+        }
 
         nodes.push(PlannedNode {
             path: loc_str.to_owned(),
@@ -4329,6 +4356,7 @@ fn evaluate_inner<S: ReasonSink>(
         nodes,
         linked: None,
         prefetch,
+        registry_manifests,
         omitted,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,

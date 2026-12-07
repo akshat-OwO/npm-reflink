@@ -1008,8 +1008,8 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
 /// Asserts every Store Entry under `store` has the modes it was published with, and returns how
 /// many entries were writable.
 ///
-/// Every entry in `v2/entries` (root included) must have no write bit anywhere. Every entry in
-/// `v2/writable-entries` (only on stores where Materialization clones whole directories, such as
+/// Every entry in `v2/packages` (root included) must have no write bit anywhere. Every entry in
+/// `v2/writable-packages` (only on stores where Materialization clones whole directories, such as
 /// APFS) must have npm's modes under umask `0o022`: directories `0o755`, files `0o644` plus their
 /// execute bits, and no file hardlinked to a path outside its own entry. Shard directories stay
 /// writable so Ingestion can stage into them.
@@ -1052,7 +1052,7 @@ pub fn assert_store_entries_published(store: &Path) -> usize {
     }
 
     let mut writable_entries = 0;
-    for (dir_rel, writable) in [("v2/entries", false), ("v2/writable-entries", true)] {
+    for (dir_rel, writable) in [("v2/packages", false), ("v2/writable-packages", true)] {
         let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
             continue;
         };

@@ -5062,7 +5062,7 @@ fn hook_mixed_store_and_legacy_entries_match_vanilla_npm() {
     let alpha_entry = Store::new(store_dir.path()).entry_path(&alpha_int);
     fs::set_permissions(&alpha_entry, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 2. `beta-pkg`: writable entry in `v2/writable-entries` (0o755 root, 0o644 package.json).
+    // 2. `beta-pkg`: writable entry in `v2/writable-packages` (0o755 root, 0o644 package.json).
     let rw_bridge = CacacheBridge::from_npm_cache(
         Store::with_copier(store_dir.path(), WritableCopier),
         cache.path(),
@@ -5154,8 +5154,8 @@ fn hook_mixed_store_and_legacy_entries_match_vanilla_npm() {
     }
 
     // Lookup re-sealed the interrupted read-only entry to 0o555 and left the writable entry at
-    // 0o755. On a clonefile store, `alpha-pkg` was also lazily migrated into `v2/writable-entries`
-    // while its read-only copy stayed in `v2/entries` for older builds.
+    // 0o755. On a clonefile store, `alpha-pkg` was also lazily migrated into `v2/writable-packages`
+    // while its read-only copy stayed in `v2/packages` for older builds.
     let mode_of = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode_of(&alpha_entry), 0o555);
     assert_eq!(mode_of(&beta_entry), 0o755);
@@ -5176,8 +5176,8 @@ fn hook_mixed_store_and_legacy_entries_match_vanilla_npm() {
 }
 
 /// Killing the binary partway through lazy migration (`NPM_REFLINK_TEST_FAULT=migrate-staged` or
-/// `migrate-finalized`) leaves at most a staging directory in `v2/writable-entries`. Lookup keeps
-/// serving the untouched read-only entry in `v2/entries`, and the next install completes migration
+/// `migrate-finalized`) leaves at most a staging directory in `v2/writable-packages`. Lookup keeps
+/// serving the untouched read-only entry in `v2/packages`, and the next install completes migration
 /// and matches vanilla npm.
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
@@ -5224,7 +5224,7 @@ fn fast_path_survives_kill_mid_migration() {
         String::from_utf8_lossy(&v_out.stderr)
     );
 
-    // Pre-populate every package into `v2/entries` as read-only, as an older build would.
+    // Pre-populate every package into `v2/packages` as read-only, as an older build would.
     let lock: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(vanilla.join("package-lock.json")).unwrap())
             .unwrap();
@@ -5264,13 +5264,13 @@ fn fast_path_survives_kill_mid_migration() {
             String::from_utf8_lossy(&killed.stdout),
             String::from_utf8_lossy(&killed.stderr)
         );
-        // Every entry is still readable (either untouched in `v2/entries` or already migrated
+        // Every entry is still readable (either untouched in `v2/packages` or already migrated
         // before another thread hit the fault).
         let store = Store::new(store_dir.path());
         for int in &integrities {
             assert!(store.lookup(int).is_some(), "missing {int} after {fault}");
         }
-        // At least one staging leftover was left in `v2/writable-entries` by the killed process.
+        // At least one staging leftover was left in `v2/writable-packages` by the killed process.
         let staging_count: usize = fs::read_dir(store.writable_entries_dir())
             .into_iter()
             .flatten()
@@ -5285,7 +5285,7 @@ fn fast_path_survives_kill_mid_migration() {
             "expected abandoned staging dir after {fault}"
         );
 
-        // Reset `v2/writable-entries` staging/entries only? No — run the next real install
+        // Reset `v2/writable-packages` staging/entries only? No — run the next real install
         // directly over the dirty store and prove it succeeds and completes migration.
         let h_out = npm_ci_under_umask(
             &proj,
@@ -5329,7 +5329,7 @@ fn fast_path_survives_kill_mid_migration() {
             !gc_report.stale_staging.is_empty(),
             "expected gc to remove abandoned staging dir for {fault}"
         );
-        // Clean `v2/writable-entries` before testing the second fault step.
+        // Clean `v2/writable-packages` before testing the second fault step.
         fs::remove_dir_all(store.writable_entries_dir()).unwrap();
         fs::remove_dir_all(proj.join("node_modules")).unwrap();
     }

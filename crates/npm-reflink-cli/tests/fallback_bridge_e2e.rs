@@ -318,7 +318,7 @@ impl Env {
     /// The hex names of the Package Store's Store Entries.
     fn store_entries(&self) -> Vec<String> {
         let mut entries = Vec::new();
-        for dir_rel in ["v2/entries", "v2/writable-entries"] {
+        for dir_rel in ["v2/packages", "v2/writable-packages"] {
             let Ok(shards) = fs::read_dir(self.store.join(dir_rel)) else {
                 continue;
             };

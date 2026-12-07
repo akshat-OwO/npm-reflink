@@ -8,6 +8,7 @@
 //! lifecycle script runs.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -186,6 +187,11 @@ impl<M: PackageMaterializer> ExtractService<M> {
     /// any bin target that ends up hardlinked into the store is replaced by a private copy,
     /// because npm's `bin-links` `chmod`s bin targets in place.
     ///
+    /// `manifest_bins` holds the bin targets of the registry manifest when npm extracts the
+    /// package by manifest (pacote's `RegistryFetcher`), which marks each tarball file they name
+    /// executable. Otherwise each file keeps the tarball's execute bits, as the Store Entry
+    /// records them.
+    ///
     /// `npm_umask` is npm's `umask` config (pacote's `opts.umask`). It applies to the package's
     /// files and directories together with the process umask. One that clears execute bits
     /// returns [`MissReason::UmaskClearsExecute`] without touching `dest`.
@@ -194,6 +200,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         integrity: &Integrity,
         dest: &Path,
         mutable: bool,
+        manifest_bins: Option<&BTreeSet<String>>,
         staging_tag: &str,
         npm_umask: Umask,
     ) -> Result<ExtractOutcome, ExtractError> {
@@ -240,9 +247,15 @@ impl<M: PackageMaterializer> ExtractService<M> {
                 source,
             })?;
         #[cfg(unix)]
-        if !mutable {
-            break_bin_hardlinks(&staging, self.materializer.umask().union(npm_umask))?;
+        if !mutable || manifest_bins.is_some_and(|bins| !bins.is_empty()) {
+            prepare_bin_targets(
+                &staging,
+                self.materializer.umask().union(npm_umask),
+                manifest_bins,
+            )?;
         }
+        #[cfg(not(unix))]
+        let _ = manifest_bins;
 
         match place_staged(&staging, dest)? {
             Placement::Placed => {
@@ -600,36 +613,116 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
 /// Replaces every bin target in `package_dir` that shares an inode with the store by a private
 /// copy with npm's mode under `umask`, so `bin-links`' in-place `chmod` never changes a Store
 /// Entry.
+///
+/// Each file `manifest_bins` names, the bin targets of the registry manifest, also gets the mode
+/// pacote gives a package bin when it extracts by manifest (`fetcher.js` `#entryMode`): npm's
+/// mode under `umask` with every execute bit. pacote compares each tarball path with them as
+/// strings, so only a target that is a plain relative path to a regular file names one.
 #[cfg(unix)]
-fn break_bin_hardlinks(package_dir: &Path, umask: crate::umask::Umask) -> Result<(), ExtractError> {
+fn prepare_bin_targets(
+    package_dir: &Path,
+    umask: crate::umask::Umask,
+    manifest_bins: Option<&BTreeSet<String>>,
+) -> Result<(), ExtractError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    for rel in bin_targets(package_dir) {
-        let path = package_dir.join(&rel);
+    let manifest_paths: BTreeSet<PathBuf> = manifest_bins
+        .into_iter()
+        .flatten()
+        .filter_map(|target| crate::bin_links::regular_file_in_package(package_dir, target))
+        .collect();
+    let declared = bin_targets(package_dir)
+        .into_iter()
+        .map(|rel| package_dir.join(rel));
+    let targets: BTreeSet<PathBuf> = declared.chain(manifest_paths.iter().cloned()).collect();
+    for path in targets {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || meta.nlink() <= 1 {
+        if !meta.is_file() {
             continue;
         }
+        let manifest_bin = manifest_paths.contains(&path);
         let io_err = |action, source| ExtractError::Io {
             action,
             path: path.clone(),
             source,
         };
-        let mut tmp_name = OsStr::new(".npm-reflink-bin-").to_os_string();
-        tmp_name.push(path.file_name().unwrap_or_default());
-        let tmp = path.with_file_name(tmp_name);
-        fs::copy(&path, &tmp).map_err(|e| io_err("copy", e))?;
-        let mode = umask.file_mode(meta.permissions().mode());
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-            .map_err(|e| io_err("chmod", e))?;
-        if let Err(err) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err("replace", err));
+        let current = meta.permissions().mode() & 0o7777;
+        let mode = umask.file_mode(if manifest_bin { 0o111 } else { current });
+        if meta.nlink() <= 1 {
+            if manifest_bin && current != mode {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                    .map_err(|e| io_err("chmod", e))?;
+            }
+            continue;
         }
+        detach_hardlinked_bin(&path, mode)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+static DETACH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replaces a hardlinked bin file at `path` with a private copy carrying `mode`, reserving a
+/// sibling temporary file exclusively (`O_CREAT | O_EXCL`) so an existing sibling is never
+/// overwritten or deleted on failure.
+#[cfg(unix)]
+fn detach_hardlinked_bin(path: &Path, mode: u32) -> Result<(), ExtractError> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let io_err = |action, source| ExtractError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let (tmp, mut dst) = {
+        let mut created = None;
+        for _ in 0..10_000 {
+            let seq = DETACH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!(".npm-reflink-bin-{}-{seq}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io_err("create", err)),
+            }
+        }
+        created.ok_or_else(|| {
+            io_err(
+                "create",
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "exhausted temporary names while detaching hardlinked bin",
+                ),
+            )
+        })?
+    };
+
+    let detach = (|| -> Result<(), ExtractError> {
+        let mut src = fs::File::open(path).map_err(|e| io_err("open", e))?;
+        io::copy(&mut src, &mut dst).map_err(|e| io_err("copy", e))?;
+        dst.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| io_err("chmod", e))?;
+        drop(src);
+        drop(dst);
+        fs::rename(&tmp, path).map_err(|e| io_err("replace", e))
+    })();
+
+    if detach.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    detach
 }
 
 /// Returns `true` when `dest` is absent or a directory holding nothing but `node_modules`.
@@ -866,7 +959,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn break_bin_hardlinks_copies_only_shared_bin_inodes() {
+    fn prepare_bin_targets_copies_only_shared_bin_inodes() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let dir = tempfile::tempdir().unwrap();
@@ -882,7 +975,7 @@ mod tests {
         fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
         write(&pkg.join("own.js"), "#!/usr/bin/env node\n");
 
-        break_bin_hardlinks(&pkg, crate::umask::Umask::new(0o002)).unwrap();
+        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o002), None).unwrap();
 
         let cli = fs::metadata(pkg.join("cli.js")).unwrap();
         assert_eq!(cli.nlink(), 1);
@@ -899,6 +992,102 @@ mod tests {
             3,
             "no temp file left behind"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_bin_targets_marks_manifest_bins_executable_without_touching_the_store() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store-cli.js");
+        write(&store_file, "#!/usr/bin/env node\n");
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let pkg = dir.path().join("pkg");
+        write(
+            &pkg.join("package.json"),
+            r#"{"name":"a","bin":{"a":"cli.js","b":"./bin/own.js"}}"#,
+        );
+        fs::hard_link(&store_file, pkg.join("cli.js")).unwrap();
+        for file in ["bin/own.js", "lib.js", "dotted.js", "other.js"] {
+            write(&pkg.join(file), "");
+            fs::set_permissions(pkg.join(file), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // The registry manifest's bins: `bin/own.js`, which the tarball declares, is not one, and
+        // pacote never matches a tarball path against `./dotted.js`.
+        let manifest_bins: BTreeSet<String> = ["cli.js", "lib.js", "./dotted.js", "missing.js"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        prepare_bin_targets(&pkg, crate::umask::Umask::new(0o022), Some(&manifest_bins)).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(fs::metadata(pkg.join("cli.js")).unwrap().nlink(), 1);
+        assert_eq!(mode(&pkg.join("cli.js")), 0o755);
+        assert_eq!(mode(&pkg.join("lib.js")), 0o755);
+        assert_eq!(mode(&pkg.join("bin/own.js")), 0o644);
+        assert_eq!(mode(&pkg.join("dotted.js")), 0o644);
+        assert_eq!(mode(&pkg.join("other.js")), 0o644, "only bins change");
+        assert_eq!(fs::metadata(&store_file).unwrap().nlink(), 1);
+        assert_eq!(mode(&store_file), 0o444, "the Store file keeps its mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_hardlinked_bin_skips_colliding_sibling_without_overwriting() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store-cli.js");
+        write(&store_file, "#!/usr/bin/env node\nconsole.log('bin');\n");
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let pkg = dir.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let bin_path = pkg.join("cli.js");
+        fs::hard_link(&store_file, &bin_path).unwrap();
+
+        // Pre-create siblings matching the next few candidate temp names so exclusive creation must
+        // skip past them without overwriting or removing any existing file.
+        let base_seq = DETACH_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sentinels = Vec::new();
+        for offset in 0..8 {
+            let name = format!(
+                ".npm-reflink-bin-{}-{}.tmp",
+                std::process::id(),
+                base_seq + offset
+            );
+            let sentinel = pkg.join(name);
+            write(&sentinel, "do-not-overwrite");
+            sentinels.push(sentinel);
+        }
+
+        detach_hardlinked_bin(&bin_path, 0o755).unwrap();
+
+        assert_eq!(fs::metadata(&bin_path).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::metadata(&bin_path).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&bin_path).unwrap(),
+            "#!/usr/bin/env node\nconsole.log('bin');\n"
+        );
+        assert_eq!(fs::metadata(&store_file).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::metadata(&store_file).unwrap().permissions().mode() & 0o7777,
+            0o444
+        );
+        for sentinel in sentinels {
+            assert_eq!(
+                fs::read_to_string(&sentinel).unwrap(),
+                "do-not-overwrite",
+                "existing sibling {} must not be touched",
+                sentinel.display()
+            );
+        }
     }
 
     #[test]
@@ -1043,7 +1232,7 @@ mod tests {
         let service = ExtractService::new(bridge, TestMaterializer);
         let dest = dir.path().join("node_modules/demo");
         let outcome = service
-            .extract(&integrity, &dest, false, "1-1", Umask::default())
+            .extract(&integrity, &dest, false, None, "1-1", Umask::default())
             .unwrap();
         assert_eq!(
             outcome,

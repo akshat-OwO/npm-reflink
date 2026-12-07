@@ -319,7 +319,7 @@ fn assert_ok(out: &Output, what: &str) {
 /// The Store Entries in `store`, read-only and writable.
 #[cfg(test)]
 fn store_entry_count(store: &Path) -> usize {
-    ["v2/entries", "v2/writable-entries"]
+    ["v2/packages", "v2/writable-packages"]
         .iter()
         .filter_map(|dir| fs::read_dir(store.join(dir)).ok())
         .flatten()

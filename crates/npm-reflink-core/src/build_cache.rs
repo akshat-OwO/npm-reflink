@@ -10,7 +10,7 @@
 //! The key ([`BuildKeyInputs`]) holds the package's SHA-512 integrity, a digest of its resolved
 //! dependency graph ([`BuildCandidate::key`]), the npm and Node toolchain the Git memo keys on
 //! ([`Toolchain`]), and the npm configuration npm resolved, as an HMAC-SHA256 digest under the
-//! store's [`KeySecret`]. A built Store Entry lives in `<store>/v2/entries` like any other, named
+//! store's [`KeySecret`]. A built Store Entry lives in `<store>/v2/packages` like any other, named
 //! by a SHA-512 of the rendered key rather than of a tarball, so `gc` and the LRU touch treat it
 //! like any other entry.
 //!
@@ -1421,6 +1421,7 @@ mod tests {
             nodes,
             linked: None,
             prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),

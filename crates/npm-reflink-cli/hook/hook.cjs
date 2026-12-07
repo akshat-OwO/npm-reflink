@@ -979,6 +979,17 @@ function armInterruptRollback(rollback, report = () => {}) {
   return disarm;
 }
 
+// The bin targets pacote's `util/is-package-bin.js` matches tarball paths against: the values of
+// the manifest's `bin`, a string `bin` keyed by the package name.
+function packageBinTargets(manifest) {
+  if (!manifest || !manifest.bin) {
+    return [];
+  }
+  const bin =
+    typeof manifest.bin === 'string' ? { [manifest.name]: manifest.bin } : manifest.bin;
+  return Object.values(bin).filter((target) => typeof target === 'string');
+}
+
 // Picks the single SHA-512 digest from an SRI string (`sha512-... sha1-...`). Returns `null` when
 // there is none or more than one distinct SHA-512 digest.
 function pickSha512(integrity) {
@@ -6089,6 +6100,23 @@ function installExtractHook(
   // SHA-1 tarball, which the build cache waits for.
   const extractedIntegrity = new Map();
   const pendingResolutions = new Set();
+  // Directories served from the Package Store in this process (with trailing path separator), so
+  // `bin-links`' `fixBin` breaks any hardlink to the read-only Store before calling `chmod`.
+  const storeExtractedDirs = new Set();
+  const recordStoreDest = (dest) => {
+    if (typeof dest === 'string' && dest.length > 0) {
+      const add = (dir) => {
+        storeExtractedDirs.add(dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`);
+      };
+      const resolved = path.resolve(dest);
+      add(resolved);
+      try {
+        add(fs.realpathSync(resolved));
+      } catch {
+        // Best-effort canonical path for symlinked roots or linked `.store` targets.
+      }
+    }
+  };
   let client = null;
   let projectMutablePromise = null;
   // The build cache session of the Arborist `rebuild` running now (`extractHookBuildSession`).
@@ -6234,7 +6262,135 @@ function installExtractHook(
     return rebuildUnloaded && arboristWrapped;
   })();
 
-  // Loads Arborist, so it comes after the `@npmcli/run-script` wrapper.
+  // Wrap `bin-links/lib/fix-bin.js` before Arborist loads `bin-links` so `chmod` / `dos2Unix`
+  // never mutates a hardlinked read-only Package Store inode even when a bin is declared only in
+  // the registry manifest (absent from the tarball's `package.json`).
+  (function patchBinLinksFixBin() {
+    const fixBinPaths = new Set();
+    const roots = [npmDir];
+    if (arboristLib) {
+      roots.push(arboristLib, path.join(arboristLib, 'arborist'));
+    }
+    for (const root of roots) {
+      try {
+        fixBinPaths.add(require.resolve('bin-links/lib/fix-bin.js', { paths: [root] }));
+      } catch {
+        // Not installed under this search root.
+      }
+    }
+    let detachSeq = 0;
+    for (const fixBinPath of fixBinPaths) {
+      let origFixBin;
+      try {
+        origFixBin = require(fixBinPath);
+      } catch {
+        continue;
+      }
+      if (typeof origFixBin !== 'function' || origFixBin.npmReflinkFixBin) {
+        continue;
+      }
+      const wrappedFixBin = function npmReflinkFixBin(file, ...rest) {
+        if (storeExtractedDirs.size > 0 && typeof file === 'string') {
+          let resolved = path.resolve(file);
+          try {
+            resolved = fs.realpathSync(resolved);
+          } catch {
+            // Let `origFixBin` report missing or broken targets as npm does.
+          }
+          let inStoreDest = false;
+          for (const prefix of storeExtractedDirs) {
+            if (resolved.startsWith(prefix)) {
+              inStoreDest = true;
+              break;
+            }
+          }
+          if (inStoreDest) {
+            let st = null;
+            try {
+              st = fs.lstatSync(resolved);
+            } catch {
+              // Let `origFixBin` report missing or unreadable targets as npm does.
+            }
+            if (st && st.isFile() && st.nlink > 1) {
+              const dir = path.dirname(resolved);
+              let tmp = null;
+              let dstFd = null;
+              let srcFd = null;
+              try {
+                for (let attempt = 0; attempt < 10000; attempt += 1) {
+                  const candidate = path.join(
+                    dir,
+                    `.npm-reflink-bin-${process.pid}-${++detachSeq}.tmp`,
+                  );
+                  try {
+                    dstFd = fs.openSync(candidate, 'wx', 0o600);
+                    tmp = candidate;
+                    break;
+                  } catch (openErr) {
+                    if (openErr && openErr.code === 'EEXIST') {
+                      continue;
+                    }
+                    throw openErr;
+                  }
+                }
+                if (dstFd === null) {
+                  throw new Error('Could not allocate temporary file to detach hardlinked bin');
+                }
+                srcFd = fs.openSync(resolved, 'r');
+                const buf = Buffer.allocUnsafe(64 * 1024);
+                let bytesRead;
+                while ((bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null)) > 0) {
+                  let offset = 0;
+                  while (offset < bytesRead) {
+                    offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+                  }
+                }
+                if (process.platform !== 'win32' && typeof st.mode === 'number') {
+                  fs.fchmodSync(dstFd, st.mode & 0o777);
+                }
+                fs.closeSync(srcFd);
+                srcFd = null;
+                fs.closeSync(dstFd);
+                dstFd = null;
+                fs.renameSync(tmp, resolved);
+                tmp = null;
+              } catch (err) {
+                if (srcFd !== null) {
+                  try {
+                    fs.closeSync(srcFd);
+                  } catch {
+                    // Best-effort close on error.
+                  }
+                }
+                if (dstFd !== null) {
+                  try {
+                    fs.closeSync(dstFd);
+                  } catch {
+                    // Best-effort close on error.
+                  }
+                }
+                if (tmp !== null) {
+                  try {
+                    fs.unlinkSync(tmp);
+                  } catch {
+                    // Best-effort cleanup of temp file created by this detachment.
+                  }
+                }
+                return Promise.reject(err);
+              }
+            }
+          }
+        }
+        return origFixBin.call(this, file, ...rest);
+      };
+      wrappedFixBin.npmReflinkFixBin = true;
+      if (require.cache[fixBinPath]) {
+        require.cache[fixBinPath].exports = wrappedFixBin;
+      }
+    }
+  })();
+
+  // Loads Arborist, so it comes after the `@npmcli/run-script` and `bin-links` wrappers.
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
 
   // Wrap `Arborist.prototype.reify` so any fallback incremental install (`--install-strategy=nested`,
@@ -6781,8 +6937,25 @@ function installExtractHook(
     }
     stats.bridge += 1;
     const url = typeof fetcher.resolved === 'string' ? requestCacheUrl(fetcher.resolved) : null;
+    const manifestFields =
+      fetcher instanceof pacote.RegistryFetcher &&
+      fetcher.package &&
+      typeof fetcher.packumentUrl === 'string' &&
+      typeof fetcher.package.version === 'string' &&
+      fetcher.package.version.length > 0
+        ? {
+            manifestKey: {
+              packument: requestCacheUrl(fetcher.packumentUrl),
+              version: fetcher.package.version,
+            },
+            manifestBins: packageBinTargets(fetcher.package),
+          }
+        : {};
     const pending = client
-      .request({ op: 'bridge', integrity: reported, key, url }, { background: true })
+      .request(
+        { op: 'bridge', integrity: reported, key, url, ...manifestFields },
+        { background: true },
+      )
       .then((res) => {
         if (!res || !res.ok) {
           debugLog(`bridge failed: ${res ? res.error : 'worker unavailable'} ${dest}`);
@@ -6932,6 +7105,7 @@ function installExtractHook(
         answered = Boolean(res);
         if (res && res.ok && res.hit) {
           stats.gitHit += 1;
+          recordStoreDest(dest);
           debugLog(`git hit (${res.source}${res.mutable ? ', mutable' : ''}, ${source}) ${dest}`);
           return {
             resolved: fetcher.resolved,
@@ -7018,7 +7192,16 @@ function installExtractHook(
     // Same synchronous spec parsing and npm 12 `allow-*` gates as `pacote.extract`, so a
     // rejected spec throws exactly as it would without the hook.
     const fetcher = getFetcher(spec, opts);
-    if (!(fetcher instanceof pacote.RegistryFetcher) && !(fetcher instanceof pacote.RemoteFetcher)) {
+    // pacote marks the files the registry manifest names as bins executable only when it
+    // extracts by manifest (`fetcher.js` `#entryMode`). A `RegistryFetcher` without `resolved`,
+    // which Arborist uses for a lockfile entry without one, always loads the manifest first; a
+    // `RemoteFetcher` never does. A `RegistryFetcher` with `resolved` loads it only when the
+    // tarball is not cached, so only npm can tell which modes it gives.
+    const byManifest = fetcher instanceof pacote.RegistryFetcher;
+    if (
+      (!byManifest && !(fetcher instanceof pacote.RemoteFetcher)) ||
+      (byManifest && fetcher.resolved)
+    ) {
       stats.bypass += 1;
       return originalExtract.apply(this, arguments);
     }
@@ -7031,15 +7214,49 @@ function installExtractHook(
     // umask (`fetcher.js` `#entryMode`). JSON drops it when unset, and the worker then uses 0.
     const umask = opts.umask;
     return (async () => {
+      let manifestBins;
+      let manifestKey;
+      if (byManifest) {
+        // Loads the manifest as pacote's `RegistryFetcher#resolve` does before it extracts. Only
+        // the registry manifest's bins count, whatever the lockfile or the tarball declares.
+        let manifest;
+        try {
+          manifest = await fetcher.manifest();
+        } catch {
+          // pacote loads it again and reports the error as npm would.
+          stats.bypass += 1;
+          return originalExtract.apply(self, args);
+        }
+        manifestBins = packageBinTargets(manifest);
+        if (
+          typeof fetcher.packumentUrl === 'string' &&
+          manifest &&
+          typeof manifest.version === 'string' &&
+          manifest.version.length > 0
+        ) {
+          manifestKey = {
+            packument: requestCacheUrl(fetcher.packumentUrl),
+            version: manifest.version,
+          };
+        }
+      }
       const mutable = await needsMutableForProjectScripts(opts);
       // Resolution Prefetch may still be downloading this tarball into the Package Store.
       const prefetching = resolveInflight.get(integrity);
       if (prefetching) {
         await prefetching;
       }
-      const res = await client.request({ op: 'extract', integrity, dest, mutable, umask });
+      const res = await client.request({
+        op: 'extract',
+        integrity,
+        dest,
+        mutable,
+        umask,
+        ...(byManifest ? { manifestBins, ...(manifestKey ? { manifestKey } : {}) } : {}),
+      });
       if (res && res.ok && res.hit) {
         stats.hit += 1;
+        recordStoreDest(dest);
         if (resolvePrefetched.has(integrity)) {
           stats.prefetched += 1;
         }
@@ -7057,8 +7274,19 @@ function installExtractHook(
       const result = await originalExtract.apply(self, args);
       // pacote verified (or, without `opts.integrity`, computed) this digest while extracting, so
       // a linked-index digest that does not match the downloaded tarball is never ingested.
+      // `dest` no longer shows the tarball's modes after pacote marked its bins executable, so
+      // such a package is stored only from `_cacache`.
       if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
-        const ingested = await client.request({ op: 'ingest', integrity, src: dest, umask });
+        const ingested = await client.request(
+          byManifest
+            ? {
+                op: 'ingest-cached',
+                integrity,
+                manifestBins,
+                ...(manifestKey ? { manifestKey } : {}),
+              }
+            : { op: 'ingest', integrity, src: dest, umask },
+        );
         debugLog(
           `ingest ${ingested ? ingested.ingested || `failed: ${ingested.error}` : 'skipped (worker unavailable)'} ${dest}`,
         );

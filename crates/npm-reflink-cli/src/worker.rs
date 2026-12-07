@@ -9,7 +9,9 @@
 //!
 //! - `{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` →
 //!   `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or
-//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`
+//!   `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`. `"manifestBins":["bin/cli.js"]`
+//!   holds the bin targets of the registry manifest when pacote extracts by manifest, and marks
+//!   those files executable as pacote does.
 //! - `{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` →
 //!   `{"id":2,"ok":true,"ingested":"cacache"}`
 //! - `{"id":9,"op":"ingest-cached","integrity":"sha512-…"}` → `{"id":9,"ok":true,"ingested":"cacache"}`,
@@ -81,7 +83,7 @@
 //! - Any failure → `{"id":n,"ok":false,"error":"…"}`
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead as _, Write as _},
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -102,7 +104,8 @@ use npm_reflink_core::{
     fast_path::FsIdentity,
     git_cache::{GitKeyInputs, GitMemo, GitSource, PreparedGitKey},
     integrity_lookup::{
-        FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest, reusable_tarball_integrity,
+        FoundIntegrity, IntegrityMemo, ManifestBinsMemo, MemoKey, Sha1Digest,
+        reusable_tarball_integrity,
     },
     packument_index::{PackumentIndexError, PackumentIndexStore},
     store::{Integrity, Store},
@@ -382,7 +385,36 @@ fn handle_request(
                 .get("mutable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            extract_response(service, id, &integrity, &dest, mutable, npm_umask)
+            let manifest_bins = match request.get("manifestBins").map(|value| {
+                let targets = value.as_array()?.iter();
+                targets
+                    .map(|target| target.as_str().map(str::to_owned))
+                    .collect::<Option<BTreeSet<String>>>()
+            }) {
+                None => None,
+                Some(Some(targets)) => Some(targets),
+                Some(None) => {
+                    return error_response(
+                        id.clone(),
+                        "`manifestBins` must be an array of strings",
+                    );
+                }
+            };
+            record_manifest_bins(
+                service.bridge().store().root(),
+                service.bridge().cacache_dir(),
+                request,
+                manifest_bins.as_ref(),
+            );
+            extract_response(
+                service,
+                id,
+                &integrity,
+                &dest,
+                mutable,
+                manifest_bins.as_ref(),
+                npm_umask,
+            )
         }
         "git-lookup" => {
             let inputs = match parse_git_inputs(request) {
@@ -437,7 +469,8 @@ fn handle_request(
                 .get("mutable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut response = extract_response(service, id, &integrity, &dest, mutable, npm_umask);
+            let mut response =
+                extract_response(service, id, &integrity, &dest, mutable, None, npm_umask);
             if response["hit"] == true {
                 response["integrity"] = Value::String(integrity.to_sri());
             }
@@ -568,6 +601,13 @@ fn handle_request(
                 Ok(integrity) => integrity,
                 Err(msg) => return error_response(id.clone(), &msg),
             };
+            let manifest_bins = parse_optional_manifest_bins(request);
+            record_manifest_bins(
+                service.bridge().store().root(),
+                service.bridge().cacache_dir(),
+                request,
+                manifest_bins.as_ref(),
+            );
             match service.ingest_cached(&integrity) {
                 Ok(outcome) => ingest_response(id, &outcome),
                 Err(err) => error_response(id.clone(), &err.to_string()),
@@ -677,10 +717,11 @@ fn extract_response(
     integrity: &Integrity,
     dest: &Path,
     mutable: bool,
+    manifest_bins: Option<&BTreeSet<String>>,
     npm_umask: Umask,
 ) -> Value {
     let tag = format!("{}-{}", std::process::id(), id_tag(id));
-    match service.extract(integrity, dest, mutable, &tag, npm_umask) {
+    match service.extract(integrity, dest, mutable, manifest_bins, &tag, npm_umask) {
         Ok(ExtractOutcome::Hit { source, mutable }) => json!({
             "id": id,
             "ok": true,
@@ -819,6 +860,50 @@ fn sri_sha1(raw: &str) -> Option<Sha1Digest> {
         .find_map(Sha1Digest::parse_sri_only)
 }
 
+/// Parses an optional `manifestBins` string array, ignoring missing or invalid fields.
+fn parse_optional_manifest_bins(request: &Value) -> Option<BTreeSet<String>> {
+    request
+        .get("manifestBins")?
+        .as_array()?
+        .iter()
+        .map(|target| target.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Records `manifest_bins` under `request["manifestKey"] = { packument, version }` in the Store's
+/// `v2/manifest-bins` memo when both are present and valid, tied to the digest of npm's cached
+/// packument only when that packument declares the same bin targets for the version.
+fn record_manifest_bins(
+    store_root: &Path,
+    cacache_dir: &Path,
+    request: &Value,
+    manifest_bins: Option<&BTreeSet<String>>,
+) {
+    let Some(bins) = manifest_bins else {
+        return;
+    };
+    let Some(key) = request.get("manifestKey") else {
+        return;
+    };
+    let (Some(packument), Some(version)) = (
+        key.get("packument").and_then(Value::as_str),
+        key.get("version").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    if !(packument.starts_with("https://") || packument.starts_with("http://"))
+        || version.is_empty()
+    {
+        return;
+    }
+    let _ = ManifestBinsMemo::new(store_root).record_from_npm(
+        Some(cacache_dir),
+        packument,
+        version,
+        bins,
+    );
+}
+
 /// Parses a `memo` request: an HTTP(S) key URL and an integrity with a SHA-512 (and optionally
 /// the `sha1-` npm also computed).
 fn memo_request(request: &Value) -> Result<(MemoRequestKey<'_>, FoundIntegrity), String> {
@@ -872,6 +957,13 @@ fn bridge_response(service: &ExtractService<Materializer>, request: &Value, id: 
         }
         Err(err) => return error_response(id.clone(), &err.to_string()),
     };
+    let manifest_bins = parse_optional_manifest_bins(request);
+    record_manifest_bins(
+        service.bridge().store().root(),
+        service.bridge().cacache_dir(),
+        request,
+        manifest_bins.as_ref(),
+    );
     let memo = match &key {
         None => Value::Null,
         Some(key) => match write_memo(service, key, found) {

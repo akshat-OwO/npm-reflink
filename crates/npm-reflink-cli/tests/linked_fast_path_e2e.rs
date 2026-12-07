@@ -267,6 +267,67 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
                 0o755,
             )],
         },
+        // Two packages declaring the same bins, with tarballs that store them without every
+        // execute bit, as a package published from Windows can (#122). `a-mode` sorts first and
+        // wins each `.bin` link, so only `bin-links` touches its bins; `mode-core` loses them.
+        LinkedPkg {
+            name: "a-mode",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "mode": "cli.js", "mode-owner": "bin/crlf.js" }
+            }),
+            files: vec![
+                ("cli.js", b"#!/usr/bin/env node\nconsole.log('a-mode');\n", 0o644),
+                (
+                    "bin/crlf.js",
+                    b"#!/usr/bin/env node\r\nconsole.log('a-mode crlf');\r\n",
+                    0o644,
+                ),
+            ],
+        },
+        LinkedPkg {
+            name: "mode-core",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "mode": "cli.js", "mode-owner": "bin/owner.js" }
+            }),
+            files: vec![
+                ("cli.js", b"#!/usr/bin/env node\nconsole.log('mode-core');\n", 0o644),
+                (
+                    "bin/owner.js",
+                    b"#!/usr/bin/env node\nconsole.log('mode-core owner');\n",
+                    0o744,
+                ),
+                ("lib.js", b"module.exports = 'mode-core';\n", 0o644),
+            ],
+        },
+        // Declares a bin its registry manifest leaves out (see `PACKUMENT_OMITS_BIN`), so pacote
+        // never marks it executable when it extracts by manifest.
+        LinkedPkg {
+            name: "mode-drift",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "mode": "cli.js" }
+            }),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('mode-drift');\n",
+                0o644,
+            )],
+        },
+        // Declares no bin in its tarball's `package.json`, while its registry manifest adds one
+        // (see `PACKUMENT_ONLY_BIN`), so pacote marks it executable only when extracting by
+        // manifest (no `resolved`).
+        LinkedPkg {
+            name: "mode-manifest-only",
+            version: "1.0.0",
+            manifest: json!({}),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('mode-manifest-only');\n",
+                0o644,
+            )],
+        },
         // Sorts after the `ws-tool` workspace, which declares the same bin.
         LinkedPkg {
             name: "zz-tool",
@@ -328,6 +389,14 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
     ]
 }
 
+/// Packages whose registry manifest leaves out the `bin` their tarball's `package.json` declares.
+#[cfg(test)]
+const PACKUMENT_OMITS_BIN: &[&str] = &["mode-drift"];
+
+/// Packages whose registry manifest declares a `bin` absent from their tarball's `package.json`.
+#[cfg(test)]
+const PACKUMENT_ONLY_BIN: &[(&str, &str, &str)] = &[("mode-manifest-only", "mode", "cli.js")];
+
 #[cfg(test)]
 fn start_linked_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
@@ -354,6 +423,15 @@ fn start_linked_registry() -> LocalTarballRegistry {
             });
             if manifest.get("scripts").is_some() {
                 manifest["hasInstallScript"] = json!(true);
+            }
+            if PACKUMENT_OMITS_BIN.contains(&pkg.name) {
+                manifest.as_object_mut().unwrap().remove("bin");
+            }
+            if let Some(&(_, bin_name, bin_target)) = PACKUMENT_ONLY_BIN
+                .iter()
+                .find(|&&(name, _, _)| name == pkg.name)
+            {
+                manifest["bin"] = json!({ bin_name: bin_target });
             }
             routes.insert(tarball_path, tgz);
 
@@ -2009,4 +2087,439 @@ fn repeat_install_restores_bin_removed_by_prepare_like_vanilla() {
         "tool execution log"
     );
     assert_dir_parity(&vanilla, &hooked, "prepare-removed-bin");
+}
+
+/// Asserts that every file both trees hold has the same execute bits. [`assert_dir_parity`]
+/// accepts extra execute bits on a file hardlinked to the Package Store, so this checks them
+/// exactly.
+#[cfg(test)]
+fn assert_exec_bits_match(vanilla: &Path, hooked: &Path, label: &str) {
+    let v_tree = snapshot_tree(&vanilla.join("node_modules"));
+    let h_tree = snapshot_tree(&hooked.join("node_modules"));
+    for (rel, entry) in &v_tree {
+        if let (TreeEntry::File { mode: vm, .. }, Some(TreeEntry::File { mode: hm, .. })) =
+            (entry, h_tree.get(rel))
+        {
+            assert_eq!(
+                hm & 0o111,
+                vm & 0o111,
+                "{label}: execute bits of `{rel}`: npm={vm:#o}, hooked={hm:#o}"
+            );
+        }
+    }
+}
+
+/// Removes `resolved` from every lockfile entry, as `omit-lockfile-registry-resolved` writes it.
+/// npm then extracts each package by manifest, which marks its declared bins executable.
+#[cfg(test)]
+fn strip_lockfile_resolved(project: &Path) {
+    let lock_path = project.join("package-lock.json");
+    let raw = fs::read_to_string(&lock_path).unwrap();
+    // Drops whole lines, so the rest keeps npm's key order and formatting. `integrity` always
+    // follows `resolved`, so no entry ends up with a trailing comma.
+    let stripped: String = raw
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with("\"resolved\": "))
+        .collect();
+    assert_ne!(stripped, raw, "the lockfile should have `resolved` fields");
+    let lock: Value = serde_json::from_str(&stripped).unwrap();
+    assert!(
+        lock["packages"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|entry| entry.get("resolved").is_none())
+    );
+    fs::write(&lock_path, stripped).unwrap();
+}
+
+/// Adds `bin` to the lockfile entry at `location`, which must end with its `integrity`, where npm
+/// writes it: as npm records it from a `package.json` that declares a bin the registry manifest
+/// leaves out.
+#[cfg(test)]
+fn add_lockfile_bin(project: &Path, location: &str, bin: &str, target: &str) {
+    let lock_path = project.join("package-lock.json");
+    let raw = fs::read_to_string(&lock_path).unwrap();
+    let header = format!("    \"{location}\": {{\n");
+    let start = raw.find(&header).unwrap() + header.len();
+    let end = start + raw[start..].find("\n    }").unwrap();
+    let last_line = raw[start..end].rsplit('\n').next().unwrap();
+    assert!(last_line.trim_start().starts_with("\"integrity\": "));
+    let added = format!(
+        "{},\n      \"bin\": {{\n        \"{bin}\": \"{target}\"\n      }}{}",
+        &raw[..end],
+        &raw[end..]
+    );
+    let lock: Value = serde_json::from_str(&added).unwrap();
+    assert_eq!(lock["packages"][location]["bin"][bin], json!(target));
+    fs::write(&lock_path, added).unwrap();
+}
+
+#[test]
+fn bins_stored_without_execute_bits_keep_npm_modes() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let modern = active_npm_supports_modern_linked_layout();
+    let mode = |path: PathBuf| {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    };
+
+    for strategy in ["hoisted", "linked"] {
+        let template = h.path(&format!("mode-{strategy}-template"));
+        h.write_npmrc_at(&template, &format!("install-strategy={strategy}\n"));
+        fs::write(
+            template.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "mode-app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "a-mode": "1.0.0",
+                    "mode-core": "1.0.0",
+                    "mode-drift": "1.0.0",
+                    "mode-manifest-only": "1.0.0"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        h.vanilla(
+            &template,
+            &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+        );
+        // Strip the bin block npm copied from the registry packument into `package-lock.json`
+        // for `mode-manifest-only` (preserving npm's key order), so neither the lockfile nor the
+        // tarball declares a bin while the registry manifest still does.
+        {
+            let lock_path = template.join("package-lock.json");
+            let raw = fs::read_to_string(&lock_path).unwrap();
+            let header = "    \"node_modules/mode-manifest-only\": {\n";
+            let start = raw.find(header).unwrap() + header.len();
+            let end = start + raw[start..].find("\n    }").unwrap();
+            let bin_block = ",\n      \"bin\": {\n        \"mode\": \"cli.js\"\n      }";
+            let entry_slice = &raw[start..end];
+            assert!(
+                entry_slice.ends_with(bin_block),
+                "expected trailing bin block in mode-manifest-only: {entry_slice}"
+            );
+            let stripped = format!("{}{}", &raw[..end - bin_block.len()], &raw[end..]);
+            let lock: Value = serde_json::from_str(&stripped).unwrap();
+            assert!(
+                lock["packages"]["node_modules/mode-manifest-only"]
+                    .get("bin")
+                    .is_none()
+            );
+            fs::write(&lock_path, stripped).unwrap();
+        }
+        let bare = h.path(&format!("mode-{strategy}-bare-template"));
+        copy_dir_recursive(&template, &bare);
+        strip_lockfile_resolved(&bare);
+        // The lockfile declares `mode-drift`'s bin, which its registry manifest leaves out.
+        add_lockfile_bin(&bare, "node_modules/mode-drift", "mode", "cli.js");
+        // npm reads a package's registry manifest from the packument when the lockfile has no
+        // `resolved`, as the Fast-Path Install does: cache them as a warm npm cache holds them.
+        let cache = h.path("shared-hook-cache");
+        let warm = h.path(&format!("mode-{strategy}-warm"));
+        copy_dir_recursive(&bare, &warm);
+        let out = isolated_npm_cmd(&warm, h.tmp.path(), &cache)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "warming npm's cache failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Without a lockfile npm resolves the tree itself, with the Extract Hook only.
+        let fresh = h.path(&format!("mode-{strategy}-fresh-template"));
+        copy_dir_recursive(&template, &fresh);
+        fs::remove_file(fresh.join("package-lock.json")).unwrap();
+
+        let runs: [(&str, &Path, &str, bool); 7] = [
+            ("ci", &template, "ci", true),
+            ("install", &template, "install", true),
+            ("ci without resolved", &bare, "ci", true),
+            ("install without resolved", &bare, "install", true),
+            ("ci with the Extract Hook", &template, "ci", false),
+            ("ci without resolved, Extract Hook", &bare, "ci", false),
+            ("install without a lockfile", &fresh, "install", false),
+        ];
+        for (run, src, command, fast_path) in runs {
+            let by_manifest = src == bare.as_path();
+            let label = format!("{strategy} {run}");
+            eprintln!("run: {label}");
+            let slug = label.replace([' ', ','], "-");
+            let vanilla = h.path(&format!("{slug}-vanilla"));
+            let hooked = h.path(&format!("{slug}-hooked"));
+            copy_dir_recursive(src, &vanilla);
+            copy_dir_recursive(src, &hooked);
+            h.vanilla(&vanilla, &[command, "--no-audit", "--no-fund"]);
+            let mut cmd = hooked_npm_cmd(&hooked, h.tmp.path(), &cache, &h.store, &h.hook, true);
+            if !fast_path {
+                cmd.env("NPM_REFLINK_FAST_PATH", "0");
+            }
+            let out = cmd
+                .args([command, "--no-audit", "--no-fund"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{label}: hooked npm failed:\n{stderr}"
+            );
+            if fast_path && (strategy == "hoisted" || modern) {
+                assert!(
+                    stderr.contains("fast-path status=done"),
+                    "{label}: expected the Fast-Path Install:\n{stderr}"
+                );
+            } else if !fast_path && !(strategy == "linked" && by_manifest) {
+                // Under `linked`, Arborist extracts a package without `resolved` with no
+                // integrity either, which the Extract Hook leaves to npm.
+                assert!(
+                    stderr.contains("extract hit (store"),
+                    "{label}: expected Extract Hook hits from the Package Store:\n{stderr}"
+                );
+            }
+
+            assert_dir_parity(&vanilla, &hooked, &label);
+            assert_exec_bits_match(&vanilla, &hooked, &label);
+
+            // The fixture must keep testing bins that lose their links: npm leaves them as the
+            // tarball stores them, unless it extracts the package by manifest. Under `linked`,
+            // npm also links each store package's bins in its own store folder, so none loses.
+            // Only execute bits are compared, since the umask decides the rest.
+            let core = vanilla.join("node_modules/mode-core");
+            assert_eq!(
+                (
+                    mode(core.join("cli.js")) & 0o111,
+                    mode(core.join("bin/owner.js")) & 0o111
+                ),
+                if by_manifest || strategy == "linked" {
+                    (0o111, 0o111)
+                } else {
+                    (0, 0o100)
+                },
+                "{label}: npm's modes for mode-core's bins"
+            );
+            // A losing bin that the lockfile and the tarball declare but the registry manifest
+            // does not stays as the tarball stores it, even by manifest.
+            if strategy == "hoisted" {
+                assert_eq!(
+                    mode(vanilla.join("node_modules/mode-drift/cli.js")) & 0o111,
+                    0,
+                    "{label}: npm's mode for mode-drift's bin"
+                );
+                // Conversely, a bin declared only in the registry manifest (absent from both
+                // lockfile and tarball `package.json`) becomes executable when extracting by
+                // manifest (`resolved` absent), and stays non-executable when `resolved` is set.
+                assert_eq!(
+                    mode(vanilla.join("node_modules/mode-manifest-only/cli.js")) & 0o111,
+                    if by_manifest { 0o111 } else { 0 },
+                    "{label}: npm's mode for mode-manifest-only's bin"
+                );
+            }
+        }
+
+        // After the Store has been warmed by the runs above, `ci without resolved` stays on the
+        // Fast-Path even with a completely empty npm cache (via `<store>/v2/manifest-bins`), and
+        // the Package Store entry for `mode-manifest-only` retains its non-executable tarball
+        // mode (never mutated by `bin-links` on a fresh linked install).
+        let store = npm_reflink_core::store::Store::new(&h.store);
+        let lock_val: Value =
+            serde_json::from_str(&fs::read_to_string(bare.join("package-lock.json")).unwrap())
+                .unwrap();
+        let manifest_only_int = npm_reflink_core::store::Integrity::parse(
+            lock_val["packages"]["node_modules/mode-manifest-only"]["integrity"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let stored_manifest_only = store
+            .lookup(&manifest_only_int)
+            .expect("mode-manifest-only must be in the Package Store");
+        assert_eq!(
+            mode(stored_manifest_only.path().join("cli.js")) & 0o111,
+            0,
+            "{strategy}: Store Entry for mode-manifest-only/cli.js must keep non-executable mode"
+        );
+
+        if strategy == "hoisted" || modern {
+            let empty_cache = h.path(&format!("mode-{strategy}-empty-cache"));
+            let warm_bare = h.path(&format!("mode-{strategy}-warm-bare-empty-cache"));
+            let vanilla_bare = h.path(&format!("mode-{strategy}-vanilla-bare-empty-cache"));
+            copy_dir_recursive(&bare, &warm_bare);
+            copy_dir_recursive(&bare, &vanilla_bare);
+            h.vanilla(&vanilla_bare, &["ci", "--no-audit", "--no-fund"]);
+            let out = hooked_npm_cmd(
+                &warm_bare,
+                h.tmp.path(),
+                &empty_cache,
+                &h.store,
+                &h.hook,
+                true,
+            )
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{strategy} warm empty-cache failed:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("fast-path status=done"),
+                "{strategy}: warm Store with empty npm cache must stay on Fast-Path:\n{stderr}"
+            );
+            assert_dir_parity(
+                &vanilla_bare,
+                &warm_bare,
+                &format!("{strategy} warm empty-cache"),
+            );
+            assert_exec_bits_match(
+                &vanilla_bare,
+                &warm_bare,
+                &format!("{strategy} warm empty-cache"),
+            );
+        }
+    }
+}
+
+/// Builds before Store Entries kept the tarball's bin modes left their entries in
+/// `v2/entries` and `v2/writable-entries`, with every bin a package declares made executable at
+/// Ingestion: `0o555` in a read-only entry, `0o755` in a writable one (APFS). An install after the
+/// upgrade must not take those modes for a bin that loses its `.bin` link.
+#[cfg(unix)]
+#[test]
+fn upgrade_from_a_store_with_promoted_bins_keeps_npm_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use npm_reflink_core::store::{EntryKind, Integrity, Store};
+
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("upgrade-template");
+    h.write_npmrc_at(&template, "install-strategy=hoisted\n");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "upgrade-app",
+            "version": "1.0.0",
+            "dependencies": { "a-mode": "1.0.0", "mode-core": "1.0.0", "shared-leaf": "1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let lock: Value =
+        serde_json::from_str(&fs::read_to_string(template.join("package-lock.json")).unwrap())
+            .unwrap();
+    let integrity_of = |name: &str| {
+        Integrity::parse(
+            lock["packages"][format!("node_modules/{name}")]["integrity"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let store = Store::new(&h.store);
+    let cache = h.path("upgrade-cache");
+    let hooked_ci = |project: &Path| {
+        let out = hooked_npm_cmd(project, h.tmp.path(), &cache, &h.store, &h.hook, true)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "hooked npm ci failed:\n{stderr}");
+        assert!(
+            stderr.contains("fast-path status=done"),
+            "expected the Fast-Path Install:\n{stderr}"
+        );
+    };
+
+    // An install fills the Package Store, which then gets the layout and bin modes an older
+    // build left.
+    let seed = h.path("upgrade-seed");
+    copy_dir_recursive(&template, &seed);
+    hooked_ci(&seed);
+    for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+        if store.entries_dir_of(kind).is_dir() {
+            fs::rename(
+                store.entries_dir_of(kind),
+                store.legacy_entries_dir_of(kind),
+            )
+            .unwrap();
+        }
+    }
+    let legacy_entry = |name: &str| {
+        let hex = integrity_of(name).hex();
+        [EntryKind::Writable, EntryKind::ReadOnly]
+            .into_iter()
+            .map(|kind| {
+                (
+                    kind,
+                    store
+                        .legacy_entries_dir_of(kind)
+                        .join(&hex[..2])
+                        .join(&hex[2..]),
+                )
+            })
+            .find(|(_, path)| path.is_dir())
+    };
+    for name in ["a-mode", "mode-core"] {
+        let (kind, entry) = legacy_entry(name).expect("an entry the install published");
+        let promoted = if kind == EntryKind::Writable {
+            0o755
+        } else {
+            0o555
+        };
+        let pkg: Value =
+            serde_json::from_str(&fs::read_to_string(entry.join("package.json")).unwrap()).unwrap();
+        for target in pkg["bin"].as_object().unwrap().values() {
+            let file = entry.join(target.as_str().unwrap());
+            fs::set_permissions(&file, fs::Permissions::from_mode(promoted)).unwrap();
+        }
+    }
+    assert!(legacy_entry("shared-leaf").is_some());
+
+    // The upgraded install matches plain npm.
+    let vanilla = h.path("upgrade-vanilla");
+    let hooked = h.path("upgrade-hooked");
+    copy_dir_recursive(&template, &vanilla);
+    copy_dir_recursive(&template, &hooked);
+    h.vanilla(&vanilla, &["ci", "--no-audit", "--no-fund"]);
+    hooked_ci(&hooked);
+    assert_dir_parity(&vanilla, &hooked, "upgrade");
+    assert_exec_bits_match(&vanilla, &hooked, "upgrade");
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode();
+    for project in [&vanilla, &hooked] {
+        assert_eq!(
+            mode(project.join("node_modules/mode-core/cli.js")) & 0o111,
+            0,
+            "the losing bin keeps the tarball's mode in {}",
+            project.display()
+        );
+    }
+
+    // An entry without execute bits is copied/cloned into the new directory while keeping the
+    // legacy path intact for concurrent older readers until `gc`. One whose bins an older build
+    // may have made executable is ingested again, and `gc` evicts the old one once it goes unused.
+    let current_entry = |name: &str| store.lookup(&integrity_of(name));
+    assert!(
+        legacy_entry("shared-leaf").is_some(),
+        "kept for concurrent older readers until gc"
+    );
+    assert!(current_entry("shared-leaf").is_some());
+    for name in ["a-mode", "mode-core"] {
+        assert!(legacy_entry(name).is_some(), "{name}: left for gc");
+        let entry = current_entry(name).expect("ingested again");
+        assert_eq!(mode(entry.path().join("cli.js")) & 0o111, 0, "{name}");
+    }
 }

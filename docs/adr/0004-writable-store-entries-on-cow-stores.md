@@ -1,5 +1,7 @@
 # Writable Store Entries on stores that clone whole directories
 
+> **Note:** [ADR 0007](0007-store-entries-keep-tarball-bin-modes.md) renamed `v2/entries` to `v2/packages` and `v2/writable-entries` to `v2/writable-packages`. The directory names below are the ones this decision used.
+
 On a Package Store where `clonefile` clones directory trees (macOS APFS), Ingestion publishes each Store Entry under `<store>/v2/writable-entries/<hex[0..2]>/<hex[2..]>` with the modes npm gives a package under umask `022`: directories `0755`, files `0644` plus their execute bits. A `clonefile` of such an entry already has npm's modes, so Materialization under umask `022` with no npm `umask` config skips the walk that `stat`s and `chmod`s every file of the clone. On `microsoft/TypeScript` (310 packages, 8,599 files) that walk cost over half of a warm `npm ci`. Prepared Git Store Entries and Built Store Entries go through `Store` too and follow the same rule.
 
 Every other store keeps read-only entries (`0555` directories, `0444` files plus execute bits) in `<store>/v2/entries/<hex[0..2]>/<hex[2..]>`. `v2/entries` stays read-only on every platform: this build never writes a writable entry there and never relaxes modes inside it.

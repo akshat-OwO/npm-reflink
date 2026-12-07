@@ -106,7 +106,7 @@ fn make_removable(dir: &Path) {
 #[cfg(unix)]
 fn remove_store_entries_named(store: &Path, name: &str) -> usize {
     let mut removed = 0;
-    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+    for dir_rel in ["v2/packages", "v2/writable-packages"] {
         let Ok(shards) = fs::read_dir(store.join(dir_rel)) else {
             continue;
         };
@@ -769,7 +769,7 @@ fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
 
     // Store Entries gone (`gc`, a deleted directory) while the Git Memo remains: the Cacache
     // Bridge finds nothing, so npm installs as it would without the Fast-Path.
-    for dir_rel in ["v2/entries", "v2/writable-entries"] {
+    for dir_rel in ["v2/packages", "v2/writable-packages"] {
         let dir = f.store.join(dir_rel);
         if dir.exists() {
             make_removable(&dir);
@@ -2280,7 +2280,7 @@ fn git_dependency_without_integrity_is_isolated_after_marker_loss() {
 #[cfg(test)]
 #[cfg(unix)]
 fn find_store_entry_file(store_root: &Path, pkg_name: &str, file: &str) -> Option<PathBuf> {
-    for subdir in ["v2/writable-entries", "v2/entries"] {
+    for subdir in ["v2/writable-packages", "v2/packages"] {
         let base = store_root.join(subdir);
         let Ok(shards) = fs::read_dir(&base) else {
             continue;
