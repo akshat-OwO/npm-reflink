@@ -1996,6 +1996,14 @@ mod tests {
             REPLACE_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed)
         ));
         fs::write(&foreign, "foreign").unwrap();
+        // Restoring the package and creating that file bumped the `node_modules` mtime: touch the
+        // Hidden Lockfile so the tree check passes and the rewrite reaches the exclusive open.
+        fs::File::options()
+            .write(true)
+            .open(&hidden)
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
         assert!(rewrite_hidden_lockfile_format(tmp.path(), &plan, &tab_manifests).is_err());
         assert_eq!(fs::read_to_string(&foreign).unwrap(), "foreign");
         assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
