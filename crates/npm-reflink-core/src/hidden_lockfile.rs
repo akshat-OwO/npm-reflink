@@ -1419,7 +1419,15 @@ fn raw_bin_diff_paths_exist(cwd: &Path, checks: &[(String, String)], is_linked: 
     for (bin_dir_rel, raw_key) in checks {
         let base = join_posix(cwd, bin_dir_rel);
         let resolved = resolve_js_bin_path(&base, raw_key, is_linked);
-        if fs::metadata(&resolved).is_err() {
+        let Ok(meta) = fs::metadata(&resolved) else {
+            return false;
+        };
+        // Node's `path.join` (used by npm 11.19.1 `isolated-reifier.js`) preserves a trailing path
+        // separator, so `existsSync` requires a directory (rejecting an executable symlink or
+        // regular file for a raw command like `"vitest/"`). `path.resolve` (used by `bin-links`
+        // 6.0.2 `get-paths.js`) strips trailing separators.
+        let requires_dir = is_linked && raw_key.ends_with(is_js_path_sep);
+        if requires_dir && !meta.is_dir() {
             return false;
         }
         #[cfg(windows)]
@@ -1434,6 +1442,14 @@ fn raw_bin_diff_paths_exist(cwd: &Path, checks: &[(String, String)], is_linked: 
         }
     }
     true
+}
+
+fn is_js_path_sep(c: char) -> bool {
+    if cfg!(windows) {
+        c == '/' || c == '\\'
+    } else {
+        c == '/'
+    }
 }
 
 fn resolve_js_bin_path(base: &Path, raw_key: &str, join_only: bool) -> PathBuf {
@@ -1465,14 +1481,7 @@ fn resolve_js_bin_path(base: &Path, raw_key: &str, join_only: bool) -> PathBuf {
         return out;
     }
 
-    let split_sep = |c: char| {
-        if cfg!(windows) {
-            c == '/' || c == '\\'
-        } else {
-            c == '/'
-        }
-    };
-    for seg in raw_key.split(split_sep) {
+    for seg in raw_key.split(is_js_path_sep) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -1840,5 +1849,23 @@ mod tests {
         assert_eq!(js_array_index("01"), None);
         assert_eq!(js_array_index("-1"), None);
         assert_eq!(js_array_index(""), None);
+    }
+
+    #[test]
+    fn raw_bin_diff_paths_exist_preserves_trailing_separator_for_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("vitest"), "#!/bin/sh\n").unwrap();
+
+        let trailing = vec![("node_modules/.bin".to_owned(), "vitest/".to_owned())];
+        // `path.join` preserves the trailing `/`, so `existsSync(".../.bin/vitest/")` fails on a
+        // non-directory executable file/symlink; `path.resolve` strips the trailing `/`.
+        assert!(!raw_bin_diff_paths_exist(dir.path(), &trailing, true));
+        #[cfg(unix)]
+        assert!(raw_bin_diff_paths_exist(dir.path(), &trailing, false));
+
+        let parent_dir = vec![("node_modules/.bin".to_owned(), "vitest/../".to_owned())];
+        assert!(raw_bin_diff_paths_exist(dir.path(), &parent_dir, true));
     }
 }
