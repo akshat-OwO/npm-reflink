@@ -33,8 +33,7 @@
     {"env":"Linux ext4","repo":"vscode","scenario":"repeat","tool":"npm-reflink-install","baseMean":0.046,"headMean":0.053,"delta":0.158,"baseline":"v0.2.0"}
   ],
   "cleared": [
-    {"baseline":"v0.3.0","env":"Linux Btrfs","repo":"gutenberg","scenario":"cold","tool":"npm-reflink","note":"Cleared: interleaved re-check, medians 26.6 s vs 26.5 s (v0.3.0) vs 27.1 s (plain npm)."},
-    {"baseline":"v0.3.0","env":"Linux Btrfs","repo":"gutenberg","scenario":"cold","tool":"npm-reflink-install","note":"Cleared: interleaved re-check, medians 26.6 s vs 26.5 s (v0.3.0) vs 27.1 s (plain npm)."},
+    {"baseline":"v0.3.0","env":"Linux Btrfs","repo":"gutenberg","scenario":"cold","tool":"npm-reflink-install","note":"Cleared: interleaved npm install re-check, medians 26.6 s vs 26.5 s (v0.3.0) vs 27.1 s (plain npm)."},
     {"baseline":"v0.3.0","env":"Linux XFS (reflink=1)","repo":"typescript","scenario":"update","tool":"npm-reflink-install","note":"Cleared: noisy box. Interleaved re-check, medians 0.44 s vs 0.91 s (v0.3.0)."},
     {"baseline":"v0.3.0","env":"Linux XFS (reflink=1)","repo":"typescript","scenario":"repeat","tool":"npm-reflink-install","note":"Not confirmed: interleaved re-check, medians 28 ms vs 27 ms (v0.3.0), ranges overlap."},
     {"baseline":"v0.2.0","env":"Linux XFS (reflink=1)","repo":"typescript","scenario":"repeat","tool":"npm-reflink","note":"Not confirmed: interleaved re-check, medians 126 ms vs 105 ms (v0.2.0), samples from 56 ms to 1.1 s."}
