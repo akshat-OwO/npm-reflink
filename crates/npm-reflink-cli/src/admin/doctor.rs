@@ -17,7 +17,7 @@ use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError, HARDLINKS_E
 
 use super::{
     AdminEnv,
-    node_options::{HookState, hook_version},
+    node_options::{HookState, hook_main_module, hook_version},
 };
 
 /// Severity of one doctor check.
@@ -162,9 +162,16 @@ fn version_check(inputs: &DoctorInputs<'_>) -> Check {
             format!("{bin}; cannot read {}: {err}", env.display(&hook)),
         ),
         Ok(contents) => match hook_version(&contents) {
-            Some(v) if v == inputs.bin_version => {
-                Check::new(Level::Ok, "version", format!("{bin}, hook {v}"))
-            }
+            Some(v) if v == inputs.bin_version => match hook_main_module(&contents) {
+                // The loader runs nothing when the main module it names is gone.
+                Some(main) if !hook.with_file_name(main).is_file() => Check::new(
+                    Level::Warn,
+                    "version",
+                    format!("{bin}; the hook's main module {main} is missing"),
+                )
+                .help("run `npm-reflink enable` to rewrite the hook"),
+                _ => Check::new(Level::Ok, "version", format!("{bin}, hook {v}")),
+            },
             Some(v) => Check::new(
                 Level::Warn,
                 "version",
@@ -673,6 +680,23 @@ mod tests {
             "npm-reflink 2.0.0, but the hook was written by 1.0.0"
         );
         assert_eq!(stale[1].level, Level::Ok);
+
+        // The loader names a main module that is gone: the hook would run nothing.
+        fs::write(
+            &hook,
+            "// npm-reflink-hook-version: 2.0.0\nconst MAIN_MODULE = \"hook-main-00.cjs\";\n",
+        )
+        .unwrap();
+        let orphaned = run();
+        assert_eq!(orphaned[0].level, Level::Warn);
+        assert_eq!(
+            orphaned[0].detail,
+            "npm-reflink 2.0.0; the hook's main module hook-main-00.cjs is missing"
+        );
+        fs::write(hook.with_file_name("hook-main-00.cjs"), "").unwrap();
+        let whole = run();
+        assert_eq!(whole[0].level, Level::Ok, "{whole:?}");
+        assert_eq!(whole[0].detail, "npm-reflink 2.0.0, hook 2.0.0");
     }
 
     #[test]

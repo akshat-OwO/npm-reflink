@@ -500,7 +500,14 @@ fn assert_ok(out: &Output, label: &str) {
 fn js_blake3_in_hook_matches_rust_blake3_across_chunk_boundaries() {
     let scratch = TempDir::new().unwrap();
     let hook = write_isolated_hook(&scratch.path().join("home"));
-    let hook_src = fs::read_to_string(&hook).unwrap();
+    // `hook.cjs` loads the main module it names, next to it.
+    let loader = fs::read_to_string(&hook).unwrap();
+    let main = loader
+        .lines()
+        .find_map(|line| line.strip_prefix("const MAIN_MODULE = \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .expect("the loader names its main module");
+    let hook_src = fs::read_to_string(hook.with_file_name(main)).unwrap();
     // Extract the BLAKE3 block from hook.cjs and run it in Node against multiple payload sizes.
     let start = hook_src
         .find("const BLAKE3_IV =")

@@ -84,7 +84,10 @@ step "npm-reflink enable --shell bash"
 "$bin" enable --shell bash
 hook="${HOME}/.npm-reflink/hook.cjs"
 [ -f "$hook" ] || die "enable did not write ${hook}"
-recorded="$(sed -n 's/^const RECORDED_BIN = "\(.*\)";$/\1/p' "$hook")"
+# hook.cjs is a loader; the hook itself is the main module it names, next to it.
+main="$(sed -n 's/^const MAIN_MODULE = "\(.*\)";$/\1/p' "$hook")"
+[ -n "$main" ] && [ -f "${HOME}/.npm-reflink/${main}" ] || die "${hook} names no main module next to it"
+recorded="$(sed -n 's/^const RECORDED_BIN = "\(.*\)";$/\1/p' "${HOME}/.npm-reflink/${main}")"
 printf 'hook records: %s\n' "$recorded"
 case "$recorded" in
   "${prefix}"/*/node_modules/npm-reflink/vendor/*/npm-reflink) ;;

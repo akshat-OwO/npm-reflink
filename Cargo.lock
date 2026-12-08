@@ -365,6 +365,7 @@ dependencies = [
 name = "npm-reflink-cli"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "clap",
  "flate2",
  "miette",

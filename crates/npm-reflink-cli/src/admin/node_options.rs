@@ -108,13 +108,22 @@ pub fn hook_version(contents: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Reads the file name of the main module `hook.cjs` loads (`const MAIN_MODULE = "<name>";`),
+/// which `npm-reflink hook path` writes next to it.
+pub fn hook_main_module(contents: &str) -> Option<&str> {
+    contents.lines().find_map(|line| {
+        line.strip_prefix("const MAIN_MODULE = \"")?
+            .strip_suffix("\";")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path, process::Command};
 
     use tempfile::TempDir;
 
-    use super::{hook_version, require_fragment, requires, split};
+    use super::{hook_main_module, hook_version, require_fragment, requires, split};
 
     /// The spellings `requires` recognizes, for a hook at `hook`.
     fn recognized_forms(hook: &str) -> Vec<String> {
@@ -237,5 +246,16 @@ mod tests {
             Some("1.2.3")
         );
         assert_eq!(hook_version("'use strict';\n"), None);
+    }
+
+    #[test]
+    fn reads_hook_main_module() {
+        assert_eq!(
+            hook_main_module(
+                "// header\n'use strict';\nconst MAIN_MODULE = \"hook-main-0a.cjs\";\n"
+            ),
+            Some("hook-main-0a.cjs")
+        );
+        assert_eq!(hook_main_module("// header\n'use strict';\n"), None);
     }
 }

@@ -7,6 +7,7 @@ npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Packag
 ## The hook
 
 - `npm-reflink enable` writes `~/.npm-reflink/hook.cjs` and adds `--require <hook>` to `NODE_OPTIONS` in your shell profile.
+- `hook.cjs` is a small loader. The hook itself is `hook-main-<digest>.cjs` next to it, named after a hash of its contents. The loader compiles it from a V8 code cache, `hook-main-<digest>.cjs.<node version>-<platform>-<arch>-<V8 tag>.v8cache`, which the first install the hook serves on that Node and set of V8 flags writes at exit. Compiling the hook without the cache adds about 2 ms to every npm start. The loader checks `NPM_REFLINK=0` and npm's entry point first, so other Node processes read nothing more. `npm-reflink` holds `hook.lock` while it writes these files and removes other versions' files.
 - Node loads the hook in every process. The hook returns at once unless the process is npm.
 - It acts on these npm commands:
 
