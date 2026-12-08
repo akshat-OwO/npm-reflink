@@ -197,7 +197,7 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
     assert_eq!(hook_path3, hook_path);
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), content);
 
-    // The loader and the main module it names, and no temp files.
+    // The loader, the main module it names, and the lock its writers take, and no temp files.
     let main = content
         .lines()
         .find_map(|line| line.strip_prefix("const MAIN_MODULE = \""))
@@ -215,7 +215,8 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
         dir_entries,
         vec![
             std::ffi::OsString::from(main),
-            std::ffi::OsString::from("hook.cjs")
+            std::ffi::OsString::from("hook.cjs"),
+            std::ffi::OsString::from("hook.lock"),
         ]
     );
 }

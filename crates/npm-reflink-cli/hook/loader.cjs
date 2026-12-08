@@ -7,14 +7,39 @@
 // than a no-op install spends in it; a code cache skips that.
 //
 // V8 accepts a code cache whose source has the same length, so each cache belongs to one main
-// module file, whose name changes with its contents, and to one Node version and architecture.
+// module file, whose name changes with its contents, and to one Node version, platform,
+// architecture and `v8.cachedDataVersionTag()`, which changes with the V8 flags that shape the
+// code (`--jitless` rejects a cache written without it, and the other way round).
 // An install that the hook served writes the cache at exit when it was missing or V8 rejected it,
 // so it holds every function that install compiled. Anything that goes wrong here loads the main
 // module the ordinary way.
 const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
 
 (function npmReflinkLoader() {
+  // The main module's first two checks, repeated here so that a process it would skip reads
+  // nothing and loads neither `vm` nor `v8`: `NODE_OPTIONS` preloads this file into every Node
+  // process. Keep them in step with `npmReflinkHook` in the main module: a process these checks
+  // let through, the main module checks again.
+  if (process.env.NPM_REFLINK === '0') {
+    return;
+  }
+  const rawEntry = process.argv[1];
+  if (!rawEntry) {
+    return;
+  }
   const fs = require('node:fs');
+  let realEntry;
+  try {
+    realEntry = fs.realpathSync(rawEntry);
+  } catch {
+    return;
+  }
+  const normEntry =
+    process.platform === 'win32' ? realEntry.replace(/\\/g, '/').toLowerCase() : realEntry;
+  if (!normEntry.endsWith('/npm/bin/npm-cli.js') && !normEntry.endsWith('/npm/lib/cli.js')) {
+    return;
+  }
+
   const path = require('node:path');
   const file = path.join(__dirname, MAIN_MODULE);
 
@@ -27,12 +52,25 @@ const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
     return;
   }
 
-  const cacheFile = `${file}.${process.version}-${process.arch}.v8cache`;
-  let cachedData;
+  // `npm-reflink hook path` removes the caches of other main modules, and of this one, whose names
+  // don't end in `-<platform>-<arch>-<8 hex digits>.v8cache`.
+  let cacheFile = null;
   try {
-    cachedData = fs.readFileSync(cacheFile);
+    const tag = require('node:v8').cachedDataVersionTag();
+    if (Number.isInteger(tag)) {
+      const hex = (tag >>> 0).toString(16).padStart(8, '0');
+      cacheFile = `${file}.${process.version}-${process.platform}-${process.arch}-${hex}.v8cache`;
+    }
   } catch {
-    // No cache yet.
+    // Without the tag, a cache could belong to other V8 flags: compile without one.
+  }
+  let cachedData;
+  if (cacheFile !== null) {
+    try {
+      cachedData = fs.readFileSync(cacheFile);
+    } catch {
+      // No cache yet.
+    }
   }
 
   let script = null;
@@ -59,7 +97,7 @@ const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
   main.filename = file;
   main.paths = Module._nodeModulePaths(__dirname);
   require.cache[file] = main;
-  if (cachedData === undefined || script.cachedDataRejected) {
+  if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
     process.once('exit', () => {
       // Set by the main module when it serves an npm install, so the cache holds its functions.
       if (main.npmReflinkServed !== true) {
