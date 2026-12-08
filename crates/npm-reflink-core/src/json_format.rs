@@ -75,6 +75,12 @@ impl JsonFormat {
             return false;
         }
         let indent = self.indent.as_bytes();
+        // An indent of one repeated space or tab (`JSON.stringify`'s usual) is counted in one
+        // pass over the line's leading run instead of being stripped one level at a time.
+        let uniform = indent
+            .first()
+            .copied()
+            .filter(|&b| matches!(b, b' ' | b'\t') && indent.iter().all(|&c| c == b));
         let mut pos = 1 + nl.len();
         let mut depth: usize = 1;
         let mut saw_body_line = false;
@@ -86,12 +92,26 @@ impl JsonFormat {
             if !bytes[line_end..].starts_with(nl) {
                 return false;
             }
-            let mut rest = &bytes[pos..line_end];
-            let mut level = 0usize;
-            while let Some(after) = rest.strip_prefix(indent) {
-                level += 1;
-                rest = after;
-            }
+            let line = &bytes[pos..line_end];
+            let (level, rest) = match uniform {
+                Some(b) => {
+                    let run = line.iter().take_while(|&&c| c == b).count();
+                    // A partial level leaves a space or tab first, which never matches.
+                    if run % indent.len() != 0 {
+                        return false;
+                    }
+                    (run / indent.len(), &line[run..])
+                }
+                None => {
+                    let mut rest = line;
+                    let mut level = 0usize;
+                    while let Some(after) = rest.strip_prefix(indent) {
+                        level += 1;
+                        rest = after;
+                    }
+                    (level, rest)
+                }
+            };
             let Some(&first) = rest.first() else {
                 return false;
             };
@@ -239,6 +259,23 @@ mod tests {
             detect(&format!("{{\n{}\"a\": 1\n}}", " ".repeat(12))),
             expect(&" ".repeat(10), "\n")
         );
+    }
+
+    #[test]
+    fn matches_text_counts_whole_indent_levels() {
+        let sp2 = JsonFormat::default();
+        let nested = "{\n  \"a\": {\n    \"b\": 1\n  }\n}\n";
+        assert!(sp2.matches_text(nested));
+        // A partial level (3 or 5 spaces) never matches a 2-space indent.
+        assert!(!sp2.matches_text("{\n   \"a\": 1\n}\n"));
+        assert!(!sp2.matches_text("{\n  \"a\": {\n     \"b\": 1\n  }\n}\n"));
+
+        // An indent mixing spaces and tabs is stripped level by level.
+        let mixed = JsonFormat::detect("{\n \t\"a\": 1\n}\n");
+        assert_eq!(mixed.indent(), " \t");
+        assert!(mixed.matches_text("{\n \t\"a\": {\n \t \t\"b\": 1\n \t}\n}\n"));
+        assert!(!mixed.matches_text("{\n \t \"a\": 1\n}\n"));
+        assert!(!mixed.matches_text(nested));
     }
 
     #[test]
