@@ -3610,6 +3610,7 @@ fn evaluate_inner<S: ReasonSink>(
             Some((loc.as_ref().to_owned(), message.to_owned()))
         })
         .collect();
+    let mut registry_urls = RegistryUrls::new(&effective);
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -3895,6 +3896,7 @@ fn evaluate_inner<S: ReasonSink>(
                     pkg_name,
                     resolved,
                     &effective,
+                    &mut registry_urls,
                     graph.incoming_specs.get(loc_str),
                 ) {
                     Ok(fetch) => {
@@ -4065,12 +4067,16 @@ fn evaluate_inner<S: ReasonSink>(
         });
     }
 
-    // Deterministic parent-before-child ordering (depth first, then lexicographical path).
-    nodes.sort_by(|a, b| {
-        node_modules_depth(&a.path)
-            .cmp(&node_modules_depth(&b.path))
-            .then_with(|| a.path.cmp(&b.path))
+    // Deterministic parent-before-child ordering (depth first, then lexicographical path). Each
+    // depth is computed once rather than on every comparison.
+    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
+        .into_iter()
+        .map(|node| (node_modules_depth(&node.path), node))
+        .collect();
+    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
+        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
     });
+    let nodes: Vec<PlannedNode> = by_depth.into_iter().map(|(_, node)| node).collect();
 
     // Classify `bin` fields across planned nodes and kept non-planned entries so Fast-Path matches
     // npm's `Node` constructor (npm 10), `bin-links` (npm 11+), `Shrinkwrap.metaFromNode`, and
@@ -7032,37 +7038,61 @@ fn build_lockfile_graph<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
 ) -> LockfileGraph<'a> {
-    let mut edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
-    let mut edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>> = BTreeMap::new();
-    let mut incoming_specs: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    // Locations and entries in `packages` order, so dependencies resolve by binary search and
+    // each target's incoming edges collect by index; the maps are built once at the end, from
+    // sorted keys.
+    let locs: Vec<&'a str> = packages.keys().map(AsRef::as_ref).collect();
+    let entries: Vec<&'a LockfilePackage<'a>> = packages.values().collect();
+    let mut outs: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
+    let mut ins: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
+    let mut specs: Vec<Vec<&'a str>> = vec![Vec::new(); locs.len()];
+    let mut candidate = String::new();
 
-    for (loc, entry) in packages {
+    for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
         if entry.link {
             continue;
         }
-        let loc_str = loc.as_ref();
         let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
 
         for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
-            if let Some(target_loc) = resolve_dep_location(packages, loc_str, dep_name) {
-                edges_out
-                    .entry(loc_str)
-                    .or_default()
-                    .push((target_loc, is_optional));
-                edges_in
-                    .entry(target_loc)
-                    .or_default()
-                    .push((loc_str, is_optional));
-                incoming_specs.entry(target_loc).or_default().push(spec);
-            }
+            // `resolve_dep_location`: the nearest entry named `dep_name`, or a link's target.
+            let Some(found) = resolve_raw_dep_index(&locs, loc_str, dep_name, &mut candidate)
+            else {
+                continue;
+            };
+            let target = resolve_link_target_index(&locs, entries[found]).unwrap_or(found);
+            outs[i].push((locs[target], is_optional));
+            ins[target].push((loc_str, is_optional));
+            specs[target].push(spec);
         }
     }
 
     LockfileGraph {
-        edges_out,
-        edges_in,
-        incoming_specs,
+        edges_out: by_location(&locs, outs),
+        edges_in: by_location(&locs, ins),
+        incoming_specs: by_location(&locs, specs),
     }
+}
+
+/// The non-empty `lists[i]` keyed by `locs[i]`.
+fn by_location<'a, T>(locs: &[&'a str], lists: Vec<Vec<T>>) -> BTreeMap<&'a str, Vec<T>> {
+    locs.iter()
+        .zip(lists)
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(&loc, list)| (loc, list))
+        .collect()
+}
+
+/// [`resolve_link_target`] over `locs`, the sorted lockfile locations, returning the target's
+/// index.
+fn resolve_link_target_index(locs: &[&str], entry: &LockfilePackage<'_>) -> Option<usize> {
+    if !entry.link {
+        return None;
+    }
+    let raw = entry.resolved.as_deref()?;
+    locs.binary_search(&raw)
+        .or_else(|_| locs.binary_search(&normalize_relpath(raw).as_str()))
+        .ok()
 }
 
 /// Computes a node's edges out as `name -> (spec, optional)` (`node.js#L894-L947`): later
@@ -7137,25 +7167,41 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
 ) -> Result<(), IneligibleReason> {
-    let mut flags: BTreeMap<&'a str, LegacyDepFlags> = BTreeMap::new();
-    for loc in packages.keys() {
-        let loc_str = loc.as_ref();
-        flags.insert(
-            loc_str,
-            if loc_str.is_empty() {
+    // Entries by their index in `packages` (sorted by location), so the walk below reads flags,
+    // parents and edges by index. A node is walked again whenever one of its flags clears, so its
+    // edges are resolved on its first walk and kept.
+    let locs: Vec<&'a str> = packages.keys().map(AsRef::as_ref).collect();
+    let entries: Vec<&'a LockfilePackage<'a>> = packages.values().collect();
+    let index_of = |loc: &str| locs.binary_search(&loc).ok();
+    let mut flags: Vec<LegacyDepFlags> = locs
+        .iter()
+        .map(|loc| {
+            if loc.is_empty() {
                 LegacyDepFlags::all_false()
             } else {
                 LegacyDepFlags::all_true()
-            },
-        );
-    }
+            }
+        })
+        .collect();
+    // Each entry's resolve parent (`parent_resolve_dir`), or `None` at the top or when the parent
+    // is not in the lockfile.
+    let parents: Vec<Option<usize>> = locs
+        .iter()
+        .map(|loc| {
+            let parent = parent_resolve_dir(loc);
+            if parent.is_empty() {
+                None
+            } else {
+                index_of(parent)
+            }
+        })
+        .collect();
 
     // Root `workspace` edges point to top-level `node_modules/<ws-name>` links whose resolved
     // target is a workspace (`node.js#L895`). They are never overwritten by other dep sections
     // (`node.js#L948`).
-    let mut workspace_links: BTreeMap<&'a str, &'a str> = BTreeMap::new();
-    for (loc, entry) in packages {
-        let loc_str = loc.as_ref();
+    let mut workspace_links: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
         if !entry.link {
             continue;
         }
@@ -7170,160 +7216,148 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
             .as_deref()
             .is_some_and(|target| workspace_paths.contains(&normalize_relpath(target)))
         {
-            workspace_links.insert(ws_name, loc_str);
+            workspace_links.insert(ws_name, i);
         }
     }
 
-    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
-    let mut queue: Vec<&'a str> = vec![""];
-    while let Some(loc) = queue.pop() {
-        seen.insert(loc);
-        let Some(&node_flags) = flags.get(loc) else {
-            continue;
-        };
+    let mut seen = vec![false; locs.len()];
+    // Each walked non-link node's edges out as `(dev, optional, target)`, in dependency name order.
+    let mut edges: Vec<Option<Vec<(bool, bool, usize)>>> = vec![None; locs.len()];
+    let mut candidate = String::new();
+    let mut queue: Vec<usize> = index_of("").into_iter().collect();
+    while let Some(i) = queue.pop() {
+        seen[i] = true;
+        let node_flags = flags[i];
+        let loc = locs[i];
 
         // Unset `extraneous` on ancestor resolve parents (`calc-dep-flags.js#L26-L30`).
         if !node_flags.extraneous && !loc.is_empty() {
-            let mut cur = parent_resolve_dir(loc);
-            while !cur.is_empty() {
-                let Some(pf) = flags.get_mut(cur) else {
-                    break;
-                };
+            let mut cur = parents[i];
+            while let Some(p) = cur {
+                let pf = &mut flags[p];
                 if !pf.extraneous {
                     break;
                 }
                 pf.extraneous = false;
-                cur = parent_resolve_dir(cur);
+                cur = parents[p];
             }
         }
 
-        let Some(entry) = packages.get(loc) else {
-            continue;
-        };
+        let entry = entries[i];
 
         // Links propagate their flags to their target (`calc-dep-flags.js#L33-L65`).
         if entry.link {
             let Some(target_raw) = entry.resolved.as_deref() else {
                 continue;
             };
-            let target_norm = normalize_relpath(target_raw);
-            let Some((target_key, _)) = packages.get_key_value(target_norm.as_str()) else {
+            let Some(t) = index_of(&normalize_relpath(target_raw)) else {
                 continue;
             };
-            let target_loc = target_key.as_ref();
+            let tf = &mut flags[t];
             let mut changed = false;
-            if let Some(tf) = flags.get_mut(target_loc) {
-                if tf.dev && !node_flags.dev {
-                    tf.dev = false;
-                    changed = true;
-                }
-                if tf.optional && !node_flags.optional {
-                    tf.optional = false;
-                    changed = true;
-                }
-                if tf.dev_optional && !node_flags.dev_optional {
-                    tf.dev_optional = false;
-                    changed = true;
-                }
-                if tf.peer && !node_flags.peer {
-                    tf.peer = false;
-                    changed = true;
-                }
-                if tf.extraneous && !node_flags.extraneous {
-                    tf.extraneous = false;
-                    changed = true;
-                }
+            if tf.dev && !node_flags.dev {
+                tf.dev = false;
+                changed = true;
             }
-            if changed || !seen.contains(target_loc) {
-                queue.push(target_loc);
+            if tf.optional && !node_flags.optional {
+                tf.optional = false;
+                changed = true;
+            }
+            if tf.dev_optional && !node_flags.dev_optional {
+                tf.dev_optional = false;
+                changed = true;
+            }
+            if tf.peer && !node_flags.peer {
+                tf.peer = false;
+                changed = true;
+            }
+            if tf.extraneous && !node_flags.extraneous {
+                tf.extraneous = false;
+                changed = true;
+            }
+            if changed || !seen[t] {
+                queue.push(t);
             }
             continue;
         }
 
         // Collect outgoing non-peer edges in Arborist's priority order (`node.js#L926-L951`):
         // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (root & workspaces).
-        let is_top = loc.is_empty() || workspace_paths.contains(loc);
-        let mut edges_out: BTreeMap<&'a str, (bool, bool, &'a str)> = BTreeMap::new();
-        if loc.is_empty() {
-            for (&ws_name, &link_loc) in &workspace_links {
-                edges_out.insert(ws_name, (false, false, link_loc));
+        let node_edges = edges[i].get_or_insert_with(|| {
+            let is_top = loc.is_empty() || workspace_paths.contains(loc);
+            let mut edges_out: BTreeMap<&'a str, (bool, bool, usize)> = BTreeMap::new();
+            if loc.is_empty() {
+                for (&ws_name, &link) in &workspace_links {
+                    edges_out.insert(ws_name, (false, false, link));
+                }
             }
-        }
-        let mut insert_section =
-            |section: &'a BTreeMap<Cow<'a, str>, Cow<'a, str>>, edge_dev: bool, edge_opt: bool| {
+            let mut insert_section = |section: &'a BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+                                      edge_dev: bool,
+                                      edge_opt: bool| {
                 for name in section.keys() {
                     let dep_name = name.as_ref();
                     if loc.is_empty() && workspace_links.contains_key(dep_name) {
                         continue;
                     }
-                    if let Some(target_loc) = resolve_raw_dep_location(packages, loc, dep_name) {
-                        edges_out.insert(dep_name, (edge_dev, edge_opt, target_loc));
+                    if let Some(t) = resolve_raw_dep_index(&locs, loc, dep_name, &mut candidate) {
+                        edges_out.insert(dep_name, (edge_dev, edge_opt, t));
                     }
                 }
             };
-        insert_section(&entry.dependencies, false, false);
-        insert_section(&entry.optional_dependencies, false, true);
-        if is_top {
-            insert_section(&entry.dev_dependencies, true, false);
-        }
+            insert_section(&entry.dependencies, false, false);
+            insert_section(&entry.optional_dependencies, false, true);
+            if is_top {
+                insert_section(&entry.dev_dependencies, true, false);
+            }
+            edges_out.into_values().collect()
+        });
 
-        for &(edge_dev, edge_opt, target_loc) in edges_out.values() {
+        for &(edge_dev, edge_opt, t) in node_edges.iter() {
+            let tf = &mut flags[t];
             let mut changed = false;
-            if let Some(tf) = flags.get_mut(target_loc) {
-                if tf.extraneous && !node_flags.extraneous {
-                    tf.extraneous = false;
-                    changed = true;
-                }
-                if tf.dev && !node_flags.dev && !edge_dev {
-                    tf.dev = false;
-                    changed = true;
-                }
-                if tf.optional && !node_flags.optional && !edge_opt {
-                    tf.optional = false;
-                    changed = true;
-                }
-                if tf.dev_optional
-                    && !node_flags.dev_optional
-                    && !node_flags.dev
-                    && !node_flags.optional
-                    && !edge_dev
-                    && !edge_opt
-                {
-                    tf.dev_optional = false;
-                    changed = true;
-                }
-                if tf.peer && !node_flags.peer {
-                    tf.peer = false;
-                    changed = true;
-                }
+            if tf.extraneous && !node_flags.extraneous {
+                tf.extraneous = false;
+                changed = true;
+            }
+            if tf.dev && !node_flags.dev && !edge_dev {
+                tf.dev = false;
+                changed = true;
+            }
+            if tf.optional && !node_flags.optional && !edge_opt {
+                tf.optional = false;
+                changed = true;
+            }
+            if tf.dev_optional
+                && !node_flags.dev_optional
+                && !node_flags.dev
+                && !node_flags.optional
+                && !edge_dev
+                && !edge_opt
+            {
+                tf.dev_optional = false;
+                changed = true;
+            }
+            if tf.peer && !node_flags.peer {
+                tf.peer = false;
+                changed = true;
             }
             if changed {
-                queue.push(target_loc);
+                queue.push(t);
             }
         }
     }
 
     // Clear `devOptional` when `dev` or `optional` also remained set (`calc-dep-flags.js#L115-L120`).
-    for &loc in &seen {
-        if loc.is_empty() {
-            continue;
-        }
-        if let Some(f) = flags.get_mut(loc)
-            && f.dev_optional
-            && (f.dev || f.optional)
-        {
+    for (i, f) in flags.iter_mut().enumerate() {
+        if seen[i] && !locs[i].is_empty() && f.dev_optional && (f.dev || f.optional) {
             f.dev_optional = false;
         }
     }
 
-    for (loc, entry) in packages {
-        let loc_str = loc.as_ref();
+    for ((&loc_str, entry), computed) in locs.iter().zip(&entries).zip(&flags) {
         if loc_str.is_empty() || entry.extraneous || entry.in_bundle {
             continue;
         }
-        let Some(&computed) = flags.get(loc_str) else {
-            continue;
-        };
         if computed.extraneous {
             sink.report(IneligibleReason::UnsupportedConfigOption {
                 key: "legacy-peer-deps".to_owned(),
@@ -7346,6 +7380,27 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
     }
 
     Ok(())
+}
+
+/// [`resolve_raw_dep_location`] over `locs`, the sorted lockfile locations, returning the index of
+/// the location found. `candidate` is scratch space reused across calls.
+fn resolve_raw_dep_index(
+    locs: &[&str],
+    from_loc: &str,
+    dep_name: &str,
+    candidate: &mut String,
+) -> Option<usize> {
+    let mut cur = from_loc;
+    loop {
+        set_dep_candidate(candidate, cur, dep_name);
+        if let Ok(i) = locs.binary_search(&candidate.as_str()) {
+            return Some(i);
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
 }
 
 /// The first non-root lockfile entry marked `extraneous`, if any.
@@ -7643,13 +7698,10 @@ pub(crate) fn resolve_raw_dep_location<'a>(
     from_loc: &str,
     dep_name: &str,
 ) -> Option<&'a str> {
+    let mut candidate = String::with_capacity(from_loc.len() + NM_SEP.len() + dep_name.len());
     let mut cur = from_loc;
     loop {
-        let candidate = if cur.is_empty() {
-            format!("node_modules/{dep_name}")
-        } else {
-            format!("{cur}/node_modules/{dep_name}")
-        };
+        set_dep_candidate(&mut candidate, cur, dep_name);
         if let Some((key, _)) = packages.get_key_value(candidate.as_str()) {
             return Some(key.as_ref());
         }
@@ -7658,6 +7710,18 @@ pub(crate) fn resolve_raw_dep_location<'a>(
         }
         cur = parent_resolve_dir(cur);
     }
+}
+
+/// Writes the location `dep_name` would have in `parent`'s `node_modules` into `candidate`:
+/// `node_modules/<dep_name>` for the root, `<parent>/node_modules/<dep_name>` otherwise.
+fn set_dep_candidate(candidate: &mut String, parent: &str, dep_name: &str) {
+    candidate.clear();
+    if !parent.is_empty() {
+        candidate.push_str(parent);
+        candidate.push('/');
+    }
+    candidate.push_str("node_modules/");
+    candidate.push_str(dep_name);
 }
 
 /// Resolves a lockfile link entry's `resolved` target to its canonical key in `packages`,
@@ -7687,13 +7751,10 @@ pub(crate) fn resolve_dep_location<'a>(
     from_loc: &str,
     dep_name: &str,
 ) -> Option<&'a str> {
+    let mut candidate = String::with_capacity(from_loc.len() + NM_SEP.len() + dep_name.len());
     let mut cur = from_loc;
     loop {
-        let candidate = if cur.is_empty() {
-            format!("node_modules/{dep_name}")
-        } else {
-            format!("{cur}/node_modules/{dep_name}")
-        };
+        set_dep_candidate(&mut candidate, cur, dep_name);
         if let Some((key, pkg)) = packages.get_key_value(candidate.as_str()) {
             if let Some(target_key) = resolve_link_target(packages, pkg) {
                 return Some(target_key);
@@ -7708,10 +7769,7 @@ pub(crate) fn resolve_dep_location<'a>(
 }
 
 pub(crate) fn parent_resolve_dir(loc: &str) -> &str {
-    match loc.rsplit_once("/node_modules/") {
-        Some((parent, _)) => parent,
-        None => "",
-    }
+    rfind_nm_sep(loc).map_or("", |at| &loc[..at])
 }
 
 /// Computes the set of optional nodes to mark `inert` when `start` fails platform checks.
@@ -8244,11 +8302,12 @@ fn check_dev_engines_in<S: ReasonSink>(
 /// (`isRegistryDependency`).
 ///
 /// Returns how Arborist fetches the entry, for [`PrefetchSpec`].
-fn validate_registry_resolved(
+fn validate_registry_resolved<'e>(
     loc: &str,
     pkg_name: &str,
     resolved: &str,
-    effective: &EffectiveConfig,
+    effective: &'e EffectiveConfig,
+    urls: &mut RegistryUrls<'e>,
     incoming_specs: Option<&Vec<&str>>,
 ) -> Result<RegistryFetch, IneligibleReason> {
     check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
@@ -8280,14 +8339,14 @@ fn validate_registry_resolved(
     // rewrite outcome is indeterminate (e.g., an internationalized or non-standard URL that Node's
     // `new URL(...)` normalizes differently), so `matches_effective_configured` stays `false` and
     // Fast-Path defers to npm.
-    let effective_url = apply_replace_registry_host(
+    let effective_url = apply_replace_registry_host_parsed(
         &resolved_url,
-        &effective.registry,
+        urls.registry.as_ref(),
         &effective.replace_registry_host,
     );
     let matches_effective_configured = effective_url
         .as_ref()
-        .zip(ParsedHttpUrl::parse(configured_registry).as_ref())
+        .zip(urls.parse(configured_registry))
         .is_some_and(|(eff, reg)| eff.matches_registry(reg));
     let has_incoming_edges = incoming_specs.is_some_and(|specs| !specs.is_empty());
 
@@ -8314,8 +8373,9 @@ fn validate_registry_resolved(
     // canonical `registry.npmjs.org` pin against a different configured registry when
     // `allow-remote=all` explicitly disables npm's remote-tarball gate.
     let matches_default_npm = effective.allow_remote == Some(AllowSourceMode::All)
-        && ParsedHttpUrl::parse(DEFAULT_REGISTRY)
-            .is_some_and(|reg| resolved_url.matches_registry(&reg))
+        && urls
+            .parse(DEFAULT_REGISTRY)
+            .is_some_and(|reg| resolved_url.matches_registry(reg))
         && resolved_url.path.contains("/-/");
 
     if !matches_effective_configured && !matches_default_npm {
@@ -8919,6 +8979,32 @@ fn is_non_registry_spec(spec: &str) -> bool {
         || (!inner.starts_with('@') && inner.contains('/'))
 }
 
+/// Registry URLs parsed once per evaluation instead of once per package: every registry entry's
+/// `resolved` URL is compared against the effective `registry` and its scope's registry.
+struct RegistryUrls<'e> {
+    /// The effective `registry`, parsed (`None` when it does not parse).
+    registry: Option<ParsedHttpUrl>,
+    /// Each registry URL parsed so far, by its configured spelling.
+    parsed: BTreeMap<&'e str, Option<ParsedHttpUrl>>,
+}
+
+impl<'e> RegistryUrls<'e> {
+    fn new(effective: &EffectiveConfig) -> Self {
+        Self {
+            registry: ParsedHttpUrl::parse(&effective.registry),
+            parsed: BTreeMap::new(),
+        }
+    }
+
+    /// `ParsedHttpUrl::parse(raw)`, parsing each distinct `raw` once.
+    fn parse(&mut self, raw: &'e str) -> Option<&ParsedHttpUrl> {
+        self.parsed
+            .entry(raw)
+            .or_insert_with(|| ParsedHttpUrl::parse(raw))
+            .as_ref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
     scheme: String,
@@ -9032,6 +9118,16 @@ fn is_double_dot_segment(seg: &str) -> bool {
 /// treats `\` as `/`, resolves `.` / `..` (including `%2e` encodings), preserves repeated slashes,
 /// and keeps a trailing `/` when the final segment is a dot segment.
 fn normalize_url_path(raw: &str) -> String {
+    // Without `\`, percent-encoding, or a segment starting with `.`, there is nothing to resolve:
+    // the result is `raw` with a leading `/`.
+    if !raw.bytes().any(|b| b == b'\\' || b == b'%') && !raw.starts_with('.') && !raw.contains("/.")
+    {
+        return if raw.starts_with('/') {
+            raw.to_owned()
+        } else {
+            format!("/{raw}")
+        };
+    }
     let trimmed = raw.strip_prefix(['/', '\\']).unwrap_or(raw);
     let mut segments: Vec<&str> = Vec::new();
     let mut iter = trimmed.split(['/', '\\']).peekable();
@@ -9077,10 +9173,23 @@ fn apply_replace_registry_host(
     registry: &str,
     replace_registry_host: &str,
 ) -> Option<ParsedHttpUrl> {
+    apply_replace_registry_host_parsed(
+        resolved_url,
+        ParsedHttpUrl::parse(registry).as_ref(),
+        replace_registry_host,
+    )
+}
+
+/// [`apply_replace_registry_host`] with `registry` already parsed (`None` when it does not parse).
+fn apply_replace_registry_host_parsed(
+    resolved_url: &ParsedHttpUrl,
+    registry: Option<&ParsedHttpUrl>,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
     // npm's `#registryResolved` parses `new URL(this.registry)` unconditionally before checking
     // whether `replaceRegistryHost` matches (`reify.js#L1000`). If `registry` cannot be parsed
     // cleanly here (e.g. an IDNA host or invalid URL), treat the rewrite as indeterminate.
-    let reg = ParsedHttpUrl::parse(registry)?;
+    let reg = registry?;
 
     let rrh = normalized_replace_registry_host(replace_registry_host);
     if rrh == "never" {
@@ -9129,8 +9238,8 @@ fn apply_replace_registry_host(
     };
 
     Some(ParsedHttpUrl {
-        scheme: reg.scheme,
-        host: reg.host,
+        scheme: reg.scheme.clone(),
+        host: reg.host.clone(),
         port: reg.port,
         path: normalize_url_path(&raw_new_path),
     })
@@ -9201,17 +9310,111 @@ fn is_inside_node_modules(loc: &str) -> bool {
     loc.starts_with("node_modules/") || loc.contains("/node_modules/")
 }
 
+/// The `/node_modules/` separator between a lockfile location and a package nested under it.
+const NM_SEP: &[u8] = b"/node_modules/";
+
+/// The number of `node_modules` levels in a lockfile location: `0` for the root or a workspace,
+/// `1` for `node_modules/a`, `2` for `node_modules/a/node_modules/b`. Counts non-overlapping
+/// `/node_modules/` separators like `str::matches`, without building a substring searcher on
+/// every call (the plan sorts by it and the no-op check calls it per node).
 pub(crate) fn node_modules_depth(loc: &str) -> usize {
-    let mut count = 0usize;
-    if loc.starts_with("node_modules/") {
-        count += 1;
+    let bytes = loc.as_bytes();
+    let mut count = usize::from(bytes.starts_with(b"node_modules/"));
+    let mut from = 0;
+    while let Some(offset) = memchr::memchr(b'/', &bytes[from..]) {
+        let at = from + offset;
+        if bytes[at..].starts_with(NM_SEP) {
+            count += 1;
+            from = at + NM_SEP.len();
+        } else {
+            from = at + 1;
+        }
     }
-    count + loc.matches("/node_modules/").count()
+    count
+}
+
+/// The byte offset of the last `/node_modules/` in `loc`, as `str::rfind` returns it.
+pub(crate) fn rfind_nm_sep(loc: &str) -> Option<usize> {
+    let bytes = loc.as_bytes();
+    memchr::memrchr_iter(b'/', bytes).find(|&at| bytes[at..].starts_with(NM_SEP))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_modules_separator_helpers_match_str_searches() {
+        // Every location of up to 6 tokens, including overlapping `/node_modules/node_modules/`.
+        let tokens = ["node_modules", "/", "a"];
+        let mut locs = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            frontier = frontier
+                .iter()
+                .flat_map(|loc| tokens.iter().map(move |t| format!("{loc}{t}")))
+                .collect();
+            locs.extend(frontier.iter().cloned());
+        }
+        for loc in &locs {
+            let loc = loc.as_str();
+            let depth = usize::from(loc.starts_with("node_modules/"))
+                + loc.matches("/node_modules/").count();
+            assert_eq!(node_modules_depth(loc), depth, "{loc}");
+            assert_eq!(rfind_nm_sep(loc), loc.rfind("/node_modules/"), "{loc}");
+            assert_eq!(
+                parent_resolve_dir(loc),
+                loc.rsplit_once("/node_modules/").map_or("", |(p, _)| p),
+                "{loc}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_url_path_matches_the_segment_walk() {
+        // The WHATWG segment walk `normalize_url_path` uses when a path has anything to resolve.
+        fn walk(raw: &str) -> String {
+            let trimmed = raw.strip_prefix(['/', '\\']).unwrap_or(raw);
+            let mut segments: Vec<&str> = Vec::new();
+            let mut iter = trimmed.split(['/', '\\']).peekable();
+            while let Some(seg) = iter.next() {
+                let is_last = iter.peek().is_none();
+                if is_double_dot_segment(seg) {
+                    segments.pop();
+                    if is_last {
+                        segments.push("");
+                    }
+                } else if is_single_dot_segment(seg) {
+                    if is_last {
+                        segments.push("");
+                    }
+                } else {
+                    segments.push(seg);
+                }
+            }
+            if segments.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", segments.join("/"))
+            }
+        }
+        let alphabet = ['/', '\\', '.', 'a', '%', '2', 'e'];
+        let mut paths = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..5 {
+            frontier = frontier
+                .iter()
+                .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
+                .collect();
+            paths.extend(frontier.iter().cloned());
+        }
+        paths.push("/lodash/-/lodash-4.17.21.tgz".to_owned());
+        paths.push("/@scope%2fpkg/-/pkg-1.0.0.tgz".to_owned());
+        paths.push("/npm/.bin/../semver/-/semver-7.6.3.tgz".to_owned());
+        for path in &paths {
+            assert_eq!(normalize_url_path(path), walk(path), "{path:?}");
+        }
+    }
 
     /// `tests/fixtures/git-edges.json` records, for each Git edge, what arborist's `dep-valid.js`
     /// decides (checked against npm 10.9.9, 11.21.3 and 12.2.3). The Fast-Path may only take an

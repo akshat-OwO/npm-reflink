@@ -29,7 +29,7 @@ use thiserror::Error;
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     eligibility::{
-        Plan, PlannedNodeKind, node_modules_depth, normalize_relpath, normalizes_bin_on_materialize,
+        Plan, PlannedNodeKind, normalize_relpath, normalizes_bin_on_materialize, rfind_nm_sep,
     },
     json_format::JsonFormat,
     lockfile::{Lockfile, ProjectManifests},
@@ -640,14 +640,9 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
                     return false;
                 }
             }
-            if node_modules_depth(&node.path) >= 2 {
-                let Ok(meta) = fs::symlink_metadata(&pkg_abs) else {
-                    return false;
-                };
-                if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
-                    return false;
-                }
-            }
+            // Every package at depth >= 2 (`assertNoNewer`) is an entry of its parent's
+            // `node_modules`, which `verify_nm_dir_entries` already checked to be a directory no
+            // newer than the Hidden Lockfile.
         }
     }
 
@@ -657,16 +652,17 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
         return false;
     };
     for bin in &planned_bins {
+        // A link that resolves passes whether its target exists or not, so the target is only
+        // looked at when the link does not resolve.
+        if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
+            continue;
+        }
         let target_abs = match &bin.workspace_target {
             Some(ws) => cwd.join(ws).join(&bin.target_rel_in_pkg),
             None => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
         };
-        if fs::symlink_metadata(&target_abs).is_err() {
-            // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
-            continue;
-        }
-        let link_abs = cwd.join(&bin.link_rel_path);
-        if fs::metadata(&link_abs).is_err() {
+        // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
+        if fs::symlink_metadata(&target_abs).is_ok() {
             return false;
         }
     }
@@ -1031,16 +1027,17 @@ fn is_linked_tree_up_to_date(
         return false;
     };
     for bin in &planned_bins {
+        // A link that resolves passes whether its target exists or not, so the target is only
+        // looked at when the link does not resolve.
+        if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
+            continue;
+        }
         let target_abs = match (&bin.workspace_target, &bin.store_target) {
             (Some(ws), _) => cwd.join(ws).join(&bin.target_rel_in_pkg),
             (None, Some(store_rel)) => cwd.join(store_rel).join(&bin.target_rel_in_pkg),
             (None, None) => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
         };
-        if fs::symlink_metadata(&target_abs).is_err() {
-            continue;
-        }
-        let link_abs = cwd.join(&bin.link_rel_path);
-        if fs::metadata(&link_abs).is_err() {
+        if fs::symlink_metadata(&target_abs).is_ok() {
             return false;
         }
     }
@@ -1262,12 +1259,7 @@ fn verify_nm_dir_entries(
                 let Some(exp) = expected.get(&full_key) else {
                     return false;
                 };
-                if !verify_single_entry(
-                    &pkg_entry.path(),
-                    pkg_entry.file_type(),
-                    exp,
-                    lock_deadline,
-                ) {
+                if !verify_single_entry(&pkg_entry, pkg_entry.file_type(), exp, lock_deadline) {
                     return false;
                 }
                 seen_count += 1;
@@ -1276,7 +1268,7 @@ fn verify_nm_dir_entries(
             let Some(exp) = expected.get(name) else {
                 return false;
             };
-            if !verify_single_entry(&entry.path(), Ok(ft), exp, lock_deadline) {
+            if !verify_single_entry(&entry, Ok(ft), exp, lock_deadline) {
                 return false;
             }
             seen_count += 1;
@@ -1287,7 +1279,7 @@ fn verify_nm_dir_entries(
 }
 
 fn verify_single_entry(
-    path: &Path,
+    entry: &fs::DirEntry,
     file_type: io::Result<fs::FileType>,
     expected: &ExpectedEntry,
     lock_deadline: SystemTime,
@@ -1300,13 +1292,18 @@ fn verify_single_entry(
             if !ft.is_dir() {
                 return false;
             }
-            fs::symlink_metadata(path).is_ok_and(|m| mtime_not_newer(&m, lock_deadline))
+            // `DirEntry::metadata` does not follow symlinks, like `symlink_metadata`, and on Linux
+            // and macOS stats the name relative to the open directory instead of walking the
+            // whole path again.
+            entry
+                .metadata()
+                .is_ok_and(|m| mtime_not_newer(&m, lock_deadline))
         }
         ExpectedEntry::Symlink(expected_target) => {
             if !ft.is_symlink() {
                 return false;
             }
-            fs::read_link(path)
+            fs::read_link(entry.path())
                 .is_ok_and(|actual| actual.to_string_lossy().replace('\\', "/") == *expected_target)
         }
     }
@@ -1315,7 +1312,7 @@ fn verify_single_entry(
 /// Splits a lockfile path like `"node_modules/@scope/pkg"` or
 /// `"packages/pkg-b/node_modules/left-pad"` into `("<prefix>node_modules", "<pkg_or_scope/pkg>")`.
 pub(crate) fn split_nm_dir_and_entry(loc: &str) -> Option<(&str, &str)> {
-    if let Some(idx) = loc.rfind("/node_modules/") {
+    if let Some(idx) = rfind_nm_sep(loc) {
         let nm_dir = &loc[..idx + "/node_modules".len()];
         let rest = &loc[idx + "/node_modules/".len()..];
         if rest.is_empty() {
@@ -1864,6 +1861,110 @@ mod tests {
         fs::create_dir_all(nm.join("@gone/stray")).unwrap();
         write_hidden();
         assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
+    }
+
+    /// The no-op check still catches a nested package directory newer than the Hidden Lockfile,
+    /// and a missing `.bin` link only when its target exists.
+    #[cfg(unix)]
+    #[test]
+    fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
+        let lock_raw = r#"{
+  "name": "nested-demo",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "nested-demo",
+      "version": "1.0.0",
+      "dependencies": { "a": "1.0.0", "b": "1.0.0", "ms": "2.1.3" }
+    },
+    "node_modules/a": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+      "integrity": "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+      "dependencies": { "b": "2.0.0" }
+    },
+    "node_modules/a/node_modules/b": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/b/-/b-2.0.0.tgz",
+      "integrity": "sha512-AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
+    },
+    "node_modules/b": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",
+      "integrity": "sha512-AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw=="
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA==",
+      "bin": { "ms": "cli.js" }
+    }
+  }
+}"#;
+        let lock = Lockfile::parse(lock_raw).unwrap();
+        let manifests = ProjectManifests {
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"nested-demo","version":"1.0.0","dependencies":{"a":"1.0.0","b":"1.0.0","ms":"2.1.3"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(Platform::new("linux", "x64", None::<String>));
+        let Eligibility::Eligible(plan) =
+            Eligibility::evaluate("install", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nm = tmp.path().join("node_modules");
+        for dir in ["a/node_modules/b", "b", "ms", ".bin"] {
+            fs::create_dir_all(nm.join(dir)).unwrap();
+        }
+        fs::write(nm.join("ms/cli.js"), "").unwrap();
+        std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
+        let hidden = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
+        let hidden_path = nm.join(HIDDEN_LOCKFILE_NAME);
+        fs::write(&hidden_path, hidden).unwrap();
+        let lock_mtime = fs::metadata(&hidden_path).unwrap().modified().unwrap();
+        // Directories created above are no newer than the Hidden Lockfile written after them.
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::open(path).unwrap().set_modified(time).unwrap();
+        };
+        let older = lock_mtime - std::time::Duration::from_secs(60);
+        for dir in [
+            "",
+            "a",
+            "a/node_modules",
+            "a/node_modules/b",
+            "b",
+            "ms",
+            ".bin",
+        ] {
+            set_mtime(&nm.join(dir), older);
+        }
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+
+        // A package two levels deep, newer than the Hidden Lockfile (`assertNoNewer`).
+        let nested = nm.join("a/node_modules/b");
+        set_mtime(&nested, lock_mtime + std::time::Duration::from_secs(60));
+        assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
+        set_mtime(&nested, older);
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+
+        // A missing `.bin` link whose target exists is out of date.
+        fs::remove_file(nm.join(".bin/ms")).unwrap();
+        assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
+        // With the target gone too, `bin-links` would skip the link.
+        fs::remove_file(nm.join("ms/cli.js")).unwrap();
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+        // A dangling link to a missing target is skipped as well.
+        std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
+        assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
     }
 
     #[cfg(unix)]
