@@ -1956,14 +1956,25 @@ mod tests {
         set_mtime(&nested, older);
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
 
+        // Removing or adding an entry bumps its directory's mtime. Reset both directories after
+        // each change, so only the bin check decides the outcome however long the test takes.
+        let settle = || {
+            for dir in ["ms", ".bin"] {
+                set_mtime(&nm.join(dir), older);
+            }
+        };
+
         // A missing `.bin` link whose target exists is out of date.
         fs::remove_file(nm.join(".bin/ms")).unwrap();
+        settle();
         assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
         // With the target gone too, `bin-links` would skip the link.
         fs::remove_file(nm.join("ms/cli.js")).unwrap();
+        settle();
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
         // A dangling link to a missing target is skipped as well.
         std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
+        settle();
         assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
     }
 
