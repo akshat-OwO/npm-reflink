@@ -30,7 +30,7 @@ Open a new shell after either command.
 | `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
 | `npm-reflink gc [--older-than 30d] [--dry-run]` | Deletes Store Entries no install used within `--older-than`. See [How `gc` measures last use](#how-gc-measures-last-use). |
 | `npm-reflink plan --all-reasons -- <npm command>` | Lists every reason a project falls back to npm. See [Find out why an install falls back](#find-out-why-an-install-falls-back). |
-| `npm-reflink hook path` | Updates `~/.npm-reflink/hook.cjs` and prints its path. |
+| `npm-reflink hook path` | Updates `~/.npm-reflink/hook.cjs` and the hook module it loads, and prints the path of `hook.cjs`. |
 | `npm-reflink --version` | Prints the version. |
 
 ### Benchmark your project

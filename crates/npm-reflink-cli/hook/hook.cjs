@@ -229,7 +229,9 @@ function stripControl(text) {
 
 // Cleans registry-supplied text (a deprecation message) before npm-reflink prints it itself, as
 // this npm's formatter would: control characters escaped, and, where `lib/utils/format.js`
-// redacts (npm 11 and later), credentials redacted with npm's own `@npmcli/redact`.
+// redacts (npm 11 and later), credentials redacted with npm's own `@npmcli/redact`. Both depend
+// on the text alone, so each distinct text is cleaned once: a large tree repeats the same id for
+// every copy of a deprecated package, and the same message for many of its versions.
 function npmTextCleaner(npmDir) {
   const fs = require('node:fs');
   const path = require('node:path');
@@ -245,9 +247,16 @@ function npmTextCleaner(npmDir) {
   } catch {
     // Then npm couldn't redact either.
   }
+  const seen = new Map();
   return (text) => {
-    const cleaned = redact(stripControl(String(text)));
-    return typeof cleaned === 'string' ? cleaned : String(text);
+    const raw = String(text);
+    let out = seen.get(raw);
+    if (out === undefined) {
+      const cleaned = redact(stripControl(raw));
+      out = typeof cleaned === 'string' ? cleaned : raw;
+      seen.set(raw, out);
+    }
+    return out;
   };
 }
 
@@ -7402,6 +7411,9 @@ function installExtractHook(
 
     const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
     process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
+    // Tells `loader.cjs` that this process serves an install, so the code cache it writes at exit
+    // holds the functions an install runs.
+    module.npmReflinkServed = true;
 
     const bin = resolveBinary(fs, path);
     // npm installs from here, with the Extract Hook and npm-reflink's install UI.

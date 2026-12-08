@@ -10,6 +10,7 @@ name = "npm-reflink"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 clap.workspace = true
 miette.workspace = true
 npm-reflink-core.workspace = true

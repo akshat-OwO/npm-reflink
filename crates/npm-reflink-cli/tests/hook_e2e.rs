@@ -197,11 +197,27 @@ fn hook_path_writes_reuses_and_rewrites_on_version_mismatch() {
     assert_eq!(hook_path3, hook_path);
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), content);
 
-    let dir_entries: Vec<_> = fs::read_dir(home.path().join(".npm-reflink"))
+    // The loader and the main module it names, and no temp files.
+    let main = content
+        .lines()
+        .find_map(|line| line.strip_prefix("const MAIN_MODULE = \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .expect("the loader names its main module");
+    let main_content = fs::read_to_string(home.path().join(".npm-reflink").join(main)).unwrap();
+    assert!(main_content.contains("const RECORDED_BIN = "));
+    assert!(!main_content.contains("__NPM_REFLINK_BIN"));
+    let mut dir_entries: Vec<_> = fs::read_dir(home.path().join(".npm-reflink"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(dir_entries, vec![std::ffi::OsString::from("hook.cjs")]);
+    dir_entries.sort();
+    assert_eq!(
+        dir_entries,
+        vec![
+            std::ffi::OsString::from(main),
+            std::ffi::OsString::from("hook.cjs")
+        ]
+    );
 }
 
 #[test]
