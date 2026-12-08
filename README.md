@@ -62,7 +62,7 @@ See [Usage](docs/usage.md) for every command and environment variable.
 - **Cold, with a lockfile** (CI without a cache): up to 1.3× faster than `npm ci`, and faster than pnpm on `typescript` and `t3` on every filesystem.
 
 <!-- BENCH:START -->
-Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up `npm install` and `npm ci` alike: these tables use `npm install`, except the cold one, which uses `npm ci` as CI does; the full report has both. npm-reflink at `608aeec` (0.4.0 is faster still on warm installs, as the report's notes show); npm 11.21.3, pnpm 12.26.0, bun 1.4.5, node v26.14.0. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [benchmark_2026-12-08_0525.md](benchmarks/benchmark_2026-12-08_0525.md).
+Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up `npm install` and `npm ci` alike: these tables use `npm install`, except the cold one, which uses `npm ci` as CI does; the full report has both. npm-reflink at `608aeec`; npm 11.21.3, pnpm 12.26.0, bun 1.4.5, node v26.14.0. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [benchmark_2026-12-08_0525.md](benchmarks/benchmark_2026-12-08_0525.md).
 
 **Fresh worktree, warm cache** (a new clone or worktree on a developer machine)
 
