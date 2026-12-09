@@ -2255,6 +2255,21 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
   return res.ingested;
 }
 
+// Downloads the registry tarball `spec` through npm's pacote, which checks `opts.integrity` (if
+// any) and writes `_cacache` as npm's own fetch would. Nothing reaches the Package Store.
+async function fetchIntoCache(pacote, spec, opts) {
+  await pacote.tarball.stream(
+    spec,
+    (stream) =>
+      new Promise((resolve, reject) => {
+        stream.on('end', resolve);
+        stream.on('error', reject);
+        stream.resume();
+      }),
+    opts,
+  );
+}
+
 // Runs `fn` with `process.env` set to `env`, then puts it back as it was. The Fast-Path prepares
 // Git dependencies before npm loads, but pacote's `npm install` in the clone and the `prepare`
 // script read `process.env`, which on npm's normal path already holds what `Config#load`
@@ -8008,7 +8023,27 @@ function installExtractHook(
     // tarball. pacote writes the tarball to `_cacache`, and the worker ingests it into the
     // Package Store at once while the other downloads continue, as pnpm overlaps fetching and
     // unpacking. Resolves to whether it was unpacked as it streamed in.
+    // A `cacheOnly` request has no SHA-512 in the lockfile (only a `sha1-` integrity, or none),
+    // which `ingest-stream` needs: pacote checks the integrity Arborist would pass, if any, and
+    // writes `_cacache`, where the next Fast-Path run finds the SHA-512 and ingests the package.
     const fetchIntoStore = async (ctx, worker, req) => {
+      if (req.cacheOnly) {
+        try {
+          await fetchIntoCache(ctx.pacote, `${req.name}@${req.resolved}`, {
+            ...ctx.opts,
+            resolved: req.resolved,
+            integrity: req.integrity || null,
+            ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+            retry: { ...ctx.opts.retry, retries: 0 },
+          });
+        } catch (err) {
+          if (err && err.code) {
+            throw err;
+          }
+          throw new Error(`${req.location}: ${err && err.message}`);
+        }
+        return false;
+      }
       try {
         const how = await downloadIntoStore({
           spawn,
@@ -8433,11 +8468,14 @@ function installExtractHook(
 
     // Partial Fast-Path Install of a lockfile without Git dependencies: some registry packages
     // are in neither the Package Store nor `_cacache`. Fetch only those (see `fetchIntoStore`),
-    // then run the Fast-Path again without `--prefetch`. Resolves to `{ result, warnings }` or
-    // `{ fallback }`. Nothing in `node_modules` has changed until then.
+    // then run the Fast-Path again without `--prefetch`. A round that fetched packages without a
+    // SHA-512 in the lockfile (`cacheOnly`) runs it again with `--prefetch`: the plan holds those
+    // packages only now, and with them what only they depend on (an `install-strategy=linked`
+    // plan leaves that out), which the next round fetches. A request repeated in a later round
+    // falls back. Resolves to `{ result, warnings }` or `{ fallback }`. Nothing in
+    // `node_modules` has changed until then.
     const prefetchFastPath = async (first) => {
-      const requests = Array.isArray(first.prefetch) ? first.prefetch : [];
-      if (requests.length === 0) {
+      if (!Array.isArray(first.prefetch) || first.prefetch.length === 0) {
         return { fallback: 'status=prefetch without packages' };
       }
       const prefetchStart = Date.now();
@@ -8448,38 +8486,64 @@ function installExtractHook(
         return { fallback: `prefetch: npm config unavailable (${err && err.message})` };
       }
       const worker = prefetchWorker(ctx);
-      let streamed = 0;
-      const progress = prefetchProgress(first, requests.length, ctx.opts.progress);
-      const stopListening = listenForInterrupt(first, progress);
-      // Wait for every fetch, so none still runs beside npm after a fallback.
-      const outcomes = await Promise.allSettled(
-        requests.map((req) =>
-          fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
-            streamed += wasStreamed ? 1 : 0;
-            progress.tick();
-          }),
-        ),
-      );
-      stopListening();
-      progress.done();
-      debugLog(
-        `prefetch: ${requests.length} packages in ${Date.now() - prefetchStart}ms (${streamed} streamed)`,
-      );
-      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
-      if (failed) {
-        const err = failed.reason;
-        return { fallback: `prefetch failed (${err && (err.code || err.message)})` };
+      const asked = new Set();
+      let answer = first;
+      let downloaded = 0;
+      for (;;) {
+        const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];
+        if (requests.length === 0) {
+          return { fallback: 'status=prefetch without packages' };
+        }
+        for (const req of requests) {
+          const key = `${req.location}\0${req.resolved}`;
+          if (asked.has(key)) {
+            return { fallback: `prefetch: ${req.location} is still missing after fetching it` };
+          }
+          asked.add(key);
+        }
+        const roundStart = Date.now();
+        let streamed = 0;
+        const progress = prefetchProgress(answer, requests.length, ctx.opts.progress);
+        const stopListening = listenForInterrupt(answer, progress);
+        // Wait for every fetch, so none still runs beside npm after a fallback.
+        const outcomes = await Promise.allSettled(
+          requests.map((req) =>
+            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
+              streamed += wasStreamed ? 1 : 0;
+              progress.tick();
+            }),
+          ),
+        );
+        stopListening();
+        progress.done();
+        debugLog(
+          `prefetch: ${requests.length} packages in ${Date.now() - roundStart}ms (${streamed} streamed)`,
+        );
+        const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+        if (failed) {
+          const err = failed.reason;
+          return { fallback: `prefetch failed (${err && (err.code || err.message)})` };
+        }
+        downloaded += requests.length;
+        const again = requests.some((req) => req.cacheOnly);
+        const res = runFastPath(again ? prefetchArgs : []);
+        if (!res.result) {
+          return { fallback: res.error || res.spawnError };
+        }
+        const { status } = res.result;
+        if (status === 'done' || status === 'noop') {
+          if (downloaded > requests.length) {
+            debugLog(`prefetch: ${downloaded} packages in ${Date.now() - prefetchStart}ms in all`);
+          }
+          return { result: res.result, warnings: [], downloaded };
+        }
+        if (again && status === 'prefetch') {
+          answer = res.result;
+          continue;
+        }
+        reportReasons(res.result);
+        return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
       }
-      const res = runFastPath([]);
-      if (!res.result) {
-        return { fallback: res.error || res.spawnError };
-      }
-      const { status } = res.result;
-      if (status === 'done' || status === 'noop') {
-        return { result: res.result, warnings: [], downloaded: requests.length };
-      }
-      reportReasons(res.result);
-      return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
     };
 
     const Module = require('node:module');

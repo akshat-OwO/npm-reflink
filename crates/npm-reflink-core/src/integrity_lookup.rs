@@ -18,7 +18,9 @@
 //! Both `_cacache` sources are read by the key `make-fetch-happen` stores the response under, so
 //! a lookup opens one index bucket and never lists the index. A `sha1-` integrity maps to a
 //! SHA-512 only after hashing the cached tarball and matching its SHA-1. Nothing here touches the
-//! network; a miss sends the install to npm, as before.
+//! network. A miss sends the install to npm, or, for an entry with `resolved` on a run that can
+//! prefetch, to the hook, which fetches the tarball into `_cacache` as `npm ci` would
+//! ([`crate::eligibility::IntegrityFetch`]).
 
 use std::{
     collections::BTreeSet,
@@ -896,6 +898,15 @@ pub enum IntegritySource {
 pub trait IntegrityLookup {
     /// Returns the SHA-512 for `req`, or why no local source has it.
     fn lookup(&mut self, req: &IntegrityRequest<'_>) -> Result<FoundIntegrity, String>;
+
+    /// Whether the last miss, for an entry npm fetches by its `resolved` URL, is left for the hook
+    /// to fetch into `_cacache` ([`crate::eligibility::IntegrityFetch`]) instead of making the
+    /// install ineligible: only when the lookup may leave misses to the hook, and nothing npm
+    /// would reuse is cached, so that fetching the tarball as npm would gives the next lookup its
+    /// SHA-512.
+    fn fetches_miss(&self) -> bool {
+        false
+    }
 }
 
 /// An [`IntegrityLookup`] with no sources, for evaluations without a Package Store or npm cache.
@@ -936,6 +947,9 @@ impl LookupStats {
 pub struct LocalLookup {
     memo: Option<IntegrityMemo>,
     cacache_dir: Option<PathBuf>,
+    fetch_misses: bool,
+    /// Whether a fetch would supply the last miss (see [`IntegrityLookup::fetches_miss`]).
+    fetchable_miss: bool,
     pub stats: LookupStats,
 }
 
@@ -945,8 +959,17 @@ impl LocalLookup {
         Self {
             memo: store_root.map(IntegrityMemo::new),
             cacache_dir,
+            fetch_misses: false,
+            fetchable_miss: false,
             stats: LookupStats::default(),
         }
+    }
+
+    /// Leaves a miss for an entry with `resolved` to the hook to fetch (see
+    /// [`IntegrityLookup::fetches_miss`]).
+    pub fn fetching_misses(mut self, fetch_misses: bool) -> Self {
+        self.fetch_misses = fetch_misses;
+        self
     }
 
     fn remember(&self, key: &MemoKey<'_>, found: FoundIntegrity) {
@@ -982,7 +1005,11 @@ impl LocalLookup {
                         map_sha1(dir, sha1, Some(&fetched))
                     })
                 })
-                .ok_or_else(|| SHA1_MISS.to_owned())?;
+                .ok_or_else(|| {
+                    // Nothing cached matches the SHA-1: pacote stores what it fetches under it.
+                    self.fetchable_miss = true;
+                    SHA1_MISS.to_owned()
+                })?;
             self.remember(&key, found);
             return Ok((found, IntegritySource::Sha1Tarball));
         }
@@ -1057,7 +1084,12 @@ impl LocalLookup {
             Err(why) if superseded => Err(format!(
                 "npm's newer cached tarball replaces the integrity memo, and {why}"
             )),
-            Err(why) => Err(format!("no integrity memo, and {why}")),
+            Err(why) => {
+                // npm fetches the tarball again only when it has none to reuse.
+                self.fetchable_miss =
+                    matches!(why, TarballMiss::NotCached | TarballMiss::ContentMissing);
+                Err(format!("no integrity memo, and {why}"))
+            }
         }
     }
 
@@ -1101,6 +1133,7 @@ impl LocalLookup {
 impl IntegrityLookup for LocalLookup {
     fn lookup(&mut self, req: &IntegrityRequest<'_>) -> Result<FoundIntegrity, String> {
         let start = Instant::now();
+        self.fetchable_miss = false;
         let result = self.lookup_inner(req);
         self.stats.elapsed += start.elapsed();
         match &result {
@@ -1111,6 +1144,10 @@ impl IntegrityLookup for LocalLookup {
             Err(_) => self.stats.miss += 1,
         }
         result.map(|(found, _)| found)
+    }
+
+    fn fetches_miss(&self) -> bool {
+        self.fetch_misses && self.fetchable_miss
     }
 }
 

@@ -1654,6 +1654,12 @@ pub struct Plan {
     /// lockfile location. Never serialized.
     #[serde(skip)]
     pub registry_manifests: BTreeMap<String, RegistryManifest>,
+    /// The registry entries left out of `nodes` because no local source has their SHA-512 (see
+    /// [`IntegrityFetch`]), keyed by lockfile location. Only with [`IntegrityDirs::fetch_misses`].
+    /// A plan with any is incomplete: the Fast-Path fetches them, then plans again. Never
+    /// serialized.
+    #[serde(skip)]
+    pub integrity_fetches: BTreeMap<String, IntegrityFetch>,
     /// Lockfile locations left out of `nodes` by `omit` alone (neither inert nor extraneous).
     /// Arborist keeps these in the ideal tree, so a retained package's `install-strategy=linked`
     /// store key still hashes them. Never serialized.
@@ -1787,6 +1793,29 @@ pub struct RegistryManifest {
     pub packument_url: Result<String, &'static str>,
     /// The lockfile version, which picks the manifest in the packument.
     pub version: String,
+}
+
+/// A registry entry with `resolved` and no SHA-512 (only a `sha1-` integrity, or none) that no
+/// local source has a SHA-512 for. On a cold install the hook fetches its tarball as Arborist's
+/// `#extractOrLink` would, so pacote writes it to `_cacache`, and the next plan finds the SHA-512
+/// there. For the hoisted layout that request is `<name>@<resolved>` with the lockfile's own
+/// `integrity`, which pacote checks; for `install-strategy=linked` it is
+/// `<package_name>@<resolved>` with no integrity, as npm builds it for a store node
+/// (`isolated-reifier.js` `#generateChild`), and the next plan matches the cached bytes against
+/// the lockfile's `sha1-`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrityFetch {
+    /// The folder name Arborist builds the spec from in the hoisted layout.
+    pub name: String,
+    /// The package name (the lockfile `name` of an alias), which a linked store node uses.
+    pub package_name: String,
+    pub resolved: String,
+    /// The lockfile's `integrity`: its `sha1-` value, or `None` when it has none.
+    pub integrity: Option<String>,
+    /// npm 11 and 12 also pass `allowRemote: 'all'`, because `#isRegistryResolvedTarball` holds.
+    pub allow_remote_all: bool,
+    /// What the entry reports without the fetch, for a run that falls back instead.
+    pub reason: IneligibleReason,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2509,6 +2538,9 @@ pub struct EvaluatedDir {
 pub struct IntegrityDirs {
     pub store_dir: Option<PathBuf>,
     pub cacache_dir: Option<PathBuf>,
+    /// Plan a registry entry with `resolved` whose SHA-512 neither source has as an
+    /// [`IntegrityFetch`] instead of reporting it. Only a run that can answer `prefetch` sets it.
+    pub fetch_misses: bool,
 }
 
 impl IntegrityDirs {
@@ -2542,7 +2574,7 @@ impl IntegrityDirs {
                         .join(crate::cacache::CACACHE_DIR_NAME)
                 })
             });
-        LocalLookup::new(store_root.as_deref(), cacache_dir)
+        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
     }
 }
 
@@ -3602,6 +3634,7 @@ fn evaluate_inner<S: ReasonSink>(
     let mut nodes: Vec<PlannedNode> = Vec::with_capacity(packages.len());
     let mut prefetch: BTreeMap<String, PrefetchSpec> = BTreeMap::new();
     let mut registry_manifests: BTreeMap<String, RegistryManifest> = BTreeMap::new();
+    let mut integrity_fetches: BTreeMap<String, IntegrityFetch> = BTreeMap::new();
     let mut omitted: BTreeSet<String> = BTreeSet::new();
     let deprecations: BTreeMap<String, String> = packages
         .iter()
@@ -3927,6 +3960,40 @@ fn evaluate_inner<S: ReasonSink>(
         // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
         // entry is otherwise a registry package (`crate::integrity_lookup`).
         let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
+        // With the prefetch on, an entry the hook can fetch exactly as Arborist would (the same
+        // conditions as `prefetch` below) is fetched on a miss that a fetch supplies
+        // (`IntegrityLookup::fetches_miss`) instead of making the install ineligible.
+        let fetch_on_miss = match (resolved, registry_fetch) {
+            (Ok(Some(url)), Some(fetch))
+                if !blocked
+                    && fetch.spec_is_resolved
+                    && configured_registry(pkg_name, &effective)
+                        == configured_registry(&folder_name, &effective) =>
+            {
+                Some((url, fetch.allow_remote_all))
+            }
+            _ => None,
+        };
+        let mut miss = |reason: IneligibleReason, integrity: Option<&str>, fetches: bool| match (
+            fetch_on_miss,
+            fetches,
+        ) {
+            (Some((url, allow_remote_all)), true) => {
+                integrity_fetches.insert(
+                    loc_str.to_owned(),
+                    IntegrityFetch {
+                        name: folder_name.clone(),
+                        package_name: pkg_name.to_owned(),
+                        resolved: url.to_owned(),
+                        integrity: integrity.map(str::to_owned),
+                        allow_remote_all,
+                        reason,
+                    },
+                );
+                Ok(())
+            }
+            _ => sink.report(reason),
+        };
         let derived = |lockfile: Option<&str>, found: FoundIntegrity| {
             (
                 found.sha512,
@@ -3951,11 +4018,15 @@ fn evaluate_inner<S: ReasonSink>(
                         }) {
                             Ok(found) => Some(derived(Some(raw_integrity), found)),
                             Err(detail) => {
-                                sink.report(IneligibleReason::UnsupportedIntegrity {
-                                    path: loc_str.to_owned(),
-                                    integrity: raw_integrity.to_owned(),
-                                    detail: format!("only `sha1`: {detail}"),
-                                })?;
+                                miss(
+                                    IneligibleReason::UnsupportedIntegrity {
+                                        path: loc_str.to_owned(),
+                                        integrity: raw_integrity.to_owned(),
+                                        detail: format!("only `sha1`: {detail}"),
+                                    },
+                                    Some(raw_integrity),
+                                    lookup.fetches_miss(),
+                                )?;
                                 None
                             }
                         }
@@ -3985,10 +4056,14 @@ fn evaluate_inner<S: ReasonSink>(
                 match found {
                     Ok(found) => Some(derived(None, found)),
                     Err(detail) => {
-                        sink.report(IneligibleReason::MissingIntegrity {
-                            path: loc_str.to_owned(),
-                            detail,
-                        })?;
+                        miss(
+                            IneligibleReason::MissingIntegrity {
+                                path: loc_str.to_owned(),
+                                detail,
+                            },
+                            None,
+                            lookup.fetches_miss(),
+                        )?;
                         None
                     }
                 }
@@ -3997,7 +4072,8 @@ fn evaluate_inner<S: ReasonSink>(
         let (false, Ok(resolved), Some((parsed_integrity, derived))) =
             (blocked, resolved, parsed_integrity)
         else {
-            // Only a collecting sink gets here: let the Script Policy still check the entry.
+            // A collecting sink, or an entry left to an `IntegrityFetch`, gets here: let the Script
+            // Policy still check the entry (the next plan checks a fetched one).
             if entry.has_install_script {
                 sink.unplanned_script_entry(|| UnplannedScriptEntry {
                     path: loc_str.to_owned(),
@@ -4065,6 +4141,19 @@ fn evaluate_inner<S: ReasonSink>(
             optional_set,
             bins,
         });
+    }
+
+    // The hook fetches `integrity_fetches` and plans again, which a Git session can't do (it keeps
+    // one plan). Checked on every entry here, before a linked layout drops what only those
+    // entries reach, so such an install falls back before the hook fetches anything.
+    if !integrity_fetches.is_empty()
+        && nodes
+            .iter()
+            .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
+    {
+        for fetch in std::mem::take(&mut integrity_fetches).into_values() {
+            sink.report(fetch.reason)?;
+        }
     }
 
     // Deterministic parent-before-child ordering (depth first, then lexicographical path). Each
@@ -4363,6 +4452,7 @@ fn evaluate_inner<S: ReasonSink>(
         linked: None,
         prefetch,
         registry_manifests,
+        integrity_fetches,
         omitted,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,

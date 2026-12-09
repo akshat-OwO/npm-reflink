@@ -398,11 +398,18 @@ pub struct PrefetchRequest {
     /// The folder name Arborist builds the spec from.
     pub name: String,
     pub resolved: String,
-    /// The lockfile's SHA-512 `integrity`.
-    pub integrity: String,
+    /// The `integrity` Arborist passes: the lockfile's SHA-512, or for a `cache_only` request its
+    /// `sha1-` value, or `None` when it has none or the plan is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
     /// npm 11 and 12 pass `allowRemote: 'all'` for this tarball.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_remote_all: bool,
+    /// The lockfile has no SHA-512 for this package (see
+    /// [`IntegrityFetch`](crate::eligibility::IntegrityFetch)): the hook only fetches it into
+    /// `_cacache`, and the next run finds the SHA-512 there and ingests it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_only: bool,
 }
 
 /// Lifecycle event phase matching `@npmcli/arborist/lib/arborist/rebuild.js#L147-L164`.
@@ -1209,6 +1216,7 @@ impl FastPathOptions {
         IntegrityDirs {
             store_dir: self.store_dir.clone(),
             cacache_dir: self.cacache_dir.clone(),
+            fetch_misses: self.prefetch,
         }
     }
 }
@@ -1396,12 +1404,24 @@ fn run_fast_path_inner(
 
     let required_nm_roots = collect_top_nm_roots(&plan);
 
+    // 2a. The plan leaves out the entries whose SHA-512 is fetched first (`integrity_fetches`).
+    //     The hook fetches them and plans again, which a Git session can't do (eligibility already
+    //     falls back for a plan with Git dependencies), and only `npm ci` or an `npm install`
+    //     without a tree fetches every package as npm would.
+    if let Some(fetch) = plan.integrity_fetches.values().next()
+        && (session.is_some()
+            || (plan.command == InstallCommand::Install
+                && has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots)))
+    {
+        return Ok(emit_fallback(&fetch.reason.to_string(), &timings).with_all_reasons(opts));
+    }
+
     // 2. `install` only: fast no-op check against `node_modules/.package-lock.json` before touching
     //    the Package Store or `_cacache` (matches vanilla `npm install` behavior and stays < 5 ms).
     //    If the no-op check fails and an existing tree is present (anything beyond what npm itself
     //    ignores, such as user dot-dirs like `.cache`), hand off to vanilla `npm` before mutating
     //    anything so unchanged packages keep script-generated build outputs.
-    if plan.command == InstallCommand::Install {
+    if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() {
         let t_noop = Instant::now();
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
@@ -1585,6 +1605,7 @@ fn run_fast_path_inner(
                 None => return Ok(emit_fallback(CACHE_MISS_REASON, &timings)),
             }
         }
+        requests.extend(integrity_fetch_requests(&plan));
         prepare.sort_unstable();
         prepare.dedup();
         if let Some(path) = prepare
@@ -1656,7 +1677,7 @@ fn run_fast_path_inner(
             answer
                 .prefetch
                 .iter()
-                .filter_map(|request| Integrity::parse(&request.integrity).ok()),
+                .filter_map(|request| Integrity::parse(request.integrity.as_deref()?).ok()),
         );
         prepared.extend(
             answer
@@ -5010,12 +5031,38 @@ fn prefetch_requests(plan: &Plan, missing: &[Integrity]) -> Option<Vec<PrefetchR
                 location: node.path.clone(),
                 name: node.name.clone(),
                 resolved: resolved.clone(),
-                integrity: integrity.clone(),
+                integrity: Some(integrity.clone()),
                 allow_remote_all: spec.allow_remote_all,
+                cache_only: false,
             });
         }
     }
     wanted.is_empty().then_some(requests)
+}
+
+/// The `cache_only` requests for the plan's [`IntegrityFetch`](crate::eligibility::IntegrityFetch)
+/// entries, which the hook fetches into `_cacache` before the Fast-Path plans again. A linked
+/// plan asks as npm does for a store node: by package name, with no integrity.
+fn integrity_fetch_requests(plan: &Plan) -> impl Iterator<Item = PrefetchRequest> + '_ {
+    let linked = plan.is_linked();
+    plan.integrity_fetches
+        .iter()
+        .map(move |(location, fetch)| PrefetchRequest {
+            location: location.clone(),
+            name: if linked {
+                fetch.package_name.clone()
+            } else {
+                fetch.name.clone()
+            },
+            resolved: fetch.resolved.clone(),
+            integrity: if linked {
+                None
+            } else {
+                fetch.integrity.clone()
+            },
+            allow_remote_all: fetch.allow_remote_all,
+            cache_only: true,
+        })
 }
 
 /// A [`FastPathStatus::Prefetch`] answer: the registry packages to fetch, the Git dependencies to
@@ -5573,6 +5620,7 @@ mod tests {
                 })
                 .collect(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -5607,15 +5655,17 @@ mod tests {
                     location: "node_modules/a".to_owned(),
                     name: "a".to_owned(),
                     resolved: url_a.to_owned(),
-                    integrity: a.to_sri(),
+                    integrity: Some(a.to_sri()),
                     allow_remote_all: true,
+                    cache_only: false,
                 },
                 PrefetchRequest {
                     location: "node_modules/b".to_owned(),
                     name: "b".to_owned(),
                     resolved: url_b.to_owned(),
-                    integrity: b.to_sri(),
+                    integrity: Some(b.to_sri()),
                     allow_remote_all: false,
+                    cache_only: false,
                 },
             ]
         );
@@ -5772,6 +5822,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations,
@@ -5855,6 +5906,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6002,6 +6054,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6326,6 +6379,7 @@ mod tests {
             linked: None,
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6602,6 +6656,7 @@ mod tests {
             ],
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
@@ -6751,6 +6806,7 @@ mod tests {
             }],
             prefetch: BTreeMap::new(),
             registry_manifests,
+            integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
