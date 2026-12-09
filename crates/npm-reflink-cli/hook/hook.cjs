@@ -3148,6 +3148,172 @@ function patchCreateIsolatedTree(npmDir, index) {
   }
 }
 
+// npm's linked-tree `getKey` (`@npmcli/arborist/lib/arborist/isolated-reifier.js`) walks and hashes
+// a node's whole dependency subtree each time `createIsolatedTree` calls it: once per external node,
+// once per processed node, and once per dependency edge. The same subtree is hashed over and over,
+// which keeps Node's main thread busy for seconds on a large linked project while downloads stall.
+// `getKey` is module-local, so no wrapper reaches it: the hook loads a copy of the file whose
+// `getKey` caches each key per graph node, under the rules of ADR 0008. Each text below is npm's,
+// byte for byte (npm 10.9.5-10.9.11 and 11.11.1-11.21.3, then npm 12.0.0-12.2.3).
+const GETKEY_TEXT_NPM_11 = [
+  "const getKey = (startNode) => {",
+  "  const deps = []",
+  "  const branch = []",
+  "  depth({",
+  "    tree: startNode,",
+  "    getChildren: node => node.dependencies,",
+  "    visit: node => {",
+  "      branch.push(`${node.packageName}@${node.version}`)",
+  "      deps.push(`${branch.join('->')}::${node.resolved}`)",
+  "    },",
+  "    leave: () => {",
+  "      branch.pop()",
+  "    },",
+  "  })",
+  "  deps.sort()",
+  "  // TODO these replaces were originally to deal with node 14 not supporting base64url and likely don't need to happen anymore",
+  "  // Changing this is a pretty significant breaking change, but removing parts of the hash increases collision possibilities (even if slight).",
+  "  const hash = crypto.createHash('shake256', { outputLength: 16 })",
+  "    .update(deps.join(','))",
+  "    .digest('base64')",
+  "    .replace(/\\+/g, '-')",
+  "    .replace(/\\//g, '_')",
+  "    .replace(/=+$/m, '')",
+  "  return `${startNode.packageName}@${startNode.version}-${hash}`",
+  "}",
+].join('\n');
+const GETKEY_TEXT_NPM_12 = [
+  "const getKey = (startNode) => {",
+  "  const deps = []",
+  "  const branch = []",
+  "  depth({",
+  "    tree: startNode,",
+  "    getChildren: node => node.dependencies,",
+  "    visit: node => {",
+  "      branch.push(`${node.packageName}@${node.version}`)",
+  "      // a patch changes the materialized contents, so it must change the store key.",
+  "      // the patch segment is only appended when present, so unpatched keys are unchanged.",
+  "      const patch = node.patched ? `::patch:${node.patched.integrity}` : ''",
+  "      deps.push(`${branch.join('->')}::${node.resolved}${patch}`)",
+  "    },",
+  "    leave: () => {",
+  "      branch.pop()",
+  "    },",
+  "  })",
+  "  deps.sort()",
+  "  // TODO these replaces were originally to deal with node 14 not supporting base64url and likely don't need to happen anymore",
+  "  // Changing this is a pretty significant breaking change, but removing parts of the hash increases collision possibilities (even if slight).",
+  "  const hash = crypto.createHash('shake256', { outputLength: 16 })",
+  "    .update(deps.join(','))",
+  "    .digest('base64')",
+  "    .replace(/\\+/g, '-')",
+  "    .replace(/\\//g, '_')",
+  "    .replace(/=+$/m, '')",
+  "  // a patched entry gets a distinct, identifiable side-store key so unpatched consumers keep sharing the original",
+  "  const patchSuffix = startNode.patched ? '+patch' : ''",
+  "  return `${startNode.packageName}@${startNode.version}-${hash}${patchSuffix}`",
+  "}",
+].join('\n');
+const GETKEY_TEXTS = [GETKEY_TEXT_NPM_11, GETKEY_TEXT_NPM_12];
+const GETKEY_HEADER = 'const getKey = (startNode) => {';
+// The cache is correct only if every input `getKey` reads is final before its first call. The graph
+// is complete once these two awaits return, and the check below rejects any later `await`.
+const CREATE_ISOLATED_TREE_PROLOGUE = [
+  '  async createIsolatedTree () {',
+  '    await this.makeIdealGraph()',
+  '    const bundledTree = await this.#createBundledTree()',
+  '',
+].join('\n');
+
+const countOf = (source, text) => {
+  let count = 0;
+  for (let at = source.indexOf(text); at !== -1; at = source.indexOf(text, at + text.length)) {
+    count += 1;
+  }
+  return count;
+};
+
+// `isolated-reifier.js` with `getKey` cached per graph node, or `null` when `source` isn't one the
+// hook knows to be safe. The replacement keeps npm's function as `npmReflinkGetKeyUncached` and
+// adds the cache on its first line, so every line number stays the same.
+function patchIsolatedReifierSource(source) {
+  if (typeof source !== 'string' || source.includes('npmReflinkGetKey')) {
+    return null;
+  }
+  const text = GETKEY_TEXTS.find((candidate) => countOf(source, candidate) === 1);
+  if (!text || countOf(source, CREATE_ISOLATED_TREE_PROLOGUE) !== 1) {
+    return null;
+  }
+  const defAt = source.indexOf(text);
+  const defEnd = defAt + text.length;
+  const prologueEnd =
+    source.indexOf(CREATE_ISOLATED_TREE_PROLOGUE) + CREATE_ISOLATED_TREE_PROLOGUE.length;
+  // Every call comes after the prologue, and nothing async runs from the first call on.
+  const before = source.slice(0, defAt) + source.slice(defEnd, prologueEnd);
+  const firstCall = source.indexOf('getKey(', defEnd);
+  if (
+    before.includes('getKey') ||
+    firstCall === -1 ||
+    /\bawait\b|\basync\b|\byield\b|\.then\(/.test(source.slice(firstCall))
+  ) {
+    return null;
+  }
+  const cached =
+    'const npmReflinkGetKeyCache = new WeakMap(); ' +
+    'const getKey = (startNode) => { ' +
+    "if (typeof startNode !== 'object' || startNode === null) { return npmReflinkGetKeyUncached(startNode) } " +
+    'let key = npmReflinkGetKeyCache.get(startNode); ' +
+    'if (key === undefined) { key = npmReflinkGetKeyUncached(startNode); npmReflinkGetKeyCache.set(startNode, key) } ' +
+    'return key }; ' +
+    'const npmReflinkGetKeyUncached = (startNode) => {';
+  return (
+    source.slice(0, defAt) + cached + text.slice(GETKEY_HEADER.length) + source.slice(defEnd)
+  );
+}
+
+// Puts the patched `isolated-reifier.js` in `require.cache` before the hook loads Arborist, whose
+// `lib/arborist/index.js` requires it at once. Anything unexpected leaves `require.cache` alone,
+// and Node loads npm's file.
+function preloadIsolatedReifier(fs, path, npmDir) {
+  let file;
+  try {
+    const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+    file = path.join(arboristLib, 'arborist', 'isolated-reifier.js');
+  } catch (err) {
+    debugLog(`getKey cache not applied: cannot resolve arborist (${err && err.message})`);
+    return;
+  }
+  if (require.cache[file]) {
+    debugLog('getKey cache not applied: isolated-reifier.js already loaded');
+    return;
+  }
+  let patched = null;
+  try {
+    patched = patchIsolatedReifierSource(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    debugLog(`getKey cache not applied: cannot read isolated-reifier.js (${err && err.message})`);
+    return;
+  }
+  if (patched === null) {
+    debugLog('getKey cache not applied: unsupported isolated-reifier.js');
+    return;
+  }
+  const Module = require('node:module');
+  const mod = new Module(file, null);
+  mod.filename = file;
+  mod.paths = Module._nodeModulePaths(path.dirname(file));
+  require.cache[file] = mod;
+  try {
+    mod._compile(patched, file);
+    mod.loaded = true;
+  } catch (err) {
+    delete require.cache[file];
+    debugLog(`getKey cache not applied: ${err && err.message}`);
+    return;
+  }
+  debugLog('getKey cache applied');
+}
+
 // Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
 // are served from the Package Store (or bridged from `_cacache`) by `npm-reflink worker`. On a
 // miss, npm extracts the package itself and the worker ingests it before the promise resolves, so
@@ -6399,7 +6565,9 @@ function installExtractHook(
     }
   })();
 
-  // Loads Arborist, so it comes after the `@npmcli/run-script` and `bin-links` wrappers.
+  // Loads Arborist, so it comes after the `@npmcli/run-script` and `bin-links` wrappers, and after
+  // the Packument Index wrappers, since `isolated-reifier.js` loads `pacote`.
+  preloadIsolatedReifier(fs, path, npmDir);
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
 
   // Wrap `Arborist.prototype.reify` so any fallback incremental install (`--install-strategy=nested`,
@@ -8854,8 +9022,8 @@ function installExtractHook(
 })();
 
 // For tests: requiring the hook outside npm installs nothing and exposes the config encoder and
-// loader, the build cache key inputs, the build cache planner of npm's path, and Resolution
-// Prefetch's `allow-remote` exemption.
+// loader, the build cache key inputs, the build cache planner of npm's path, Resolution Prefetch's
+// `allow-remote` exemption, and the `getKey` cache patch.
 module.exports = {
   registryExemption,
   encodeConfigValue,
@@ -8869,4 +9037,6 @@ module.exports = {
   canonicalJson,
   createWorkerClient,
   resultDeprecations,
+  patchIsolatedReifierSource,
+  GETKEY_TEXTS,
 };

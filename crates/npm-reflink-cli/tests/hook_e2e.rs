@@ -9977,3 +9977,130 @@ process.stdout.write(JSON.stringify({
         );
     }
 }
+
+/// The hook patches npm's `isolated-reifier.js` only for an exact `getKey` text it knows, with
+/// every call after the awaits that complete the graph and nothing async after the first call
+/// (ADR 0008). The patched `getKey` computes each node's key once and returns npm's keys.
+#[test]
+fn hook_caches_get_key_only_for_known_isolated_reifier_texts() {
+    const SCRIPT: &str = r#"
+const { patchIsolatedReifierSource: patch, GETKEY_TEXTS } = require(process.argv[1]);
+const header = [
+  "const { depth } = require('treeverse')",
+  "const crypto = require('node:crypto')",
+  '',
+].join('\n');
+const prologue = [
+  '  async createIsolatedTree () {',
+  '    await this.makeIdealGraph()',
+  '    const bundledTree = await this.#createBundledTree()',
+  '',
+].join('\n');
+const classOf = (body) => [
+  'module.exports = class {',
+  '  async makeIdealGraph () {}',
+  '  async #createBundledTree () {}',
+  body + '    return this.nodes.map(n => getKey(n))',
+  '  }',
+  '}',
+  '',
+].join('\n');
+const sourceOf = (text, body = prologue) => `${header}${text}\n\n${classOf(body)}`;
+
+let walks = 0;
+const depth = ({ tree, getChildren, visit, leave }) => {
+  walks += 1;
+  const walk = (node) => {
+    visit(node);
+    for (const child of getChildren(node) || []) walk(child);
+    leave(node);
+  };
+  walk(tree);
+};
+const load = (source) => {
+  const mod = { exports: {} };
+  const req = (id) => (id === 'treeverse' ? { depth } : require(id));
+  new Function('require', 'module', source)(req, mod);
+  return mod.exports;
+};
+const run = async (source, nodes) => {
+  const Cls = load(source);
+  const obj = new Cls();
+  obj.nodes = nodes;
+  walks = 0;
+  const keys = await obj.createIsolatedTree();
+  return { keys, walks };
+};
+
+(async () => {
+  const leaf = { packageName: 'leaf', version: '1.0.0', resolved: 'r/leaf', dependencies: [] };
+  const mid = { packageName: 'mid', version: '2.0.0', resolved: 'r/mid', dependencies: [leaf] };
+  const patched = { packageName: 'p', version: '1.0.0', resolved: 'r/p', dependencies: [leaf],
+    patched: { integrity: 'sha512-x' } };
+  const nodes = [mid, leaf, mid, mid, leaf, patched, patched];
+  const out = { texts: [] };
+  for (const text of GETKEY_TEXTS) {
+    const original = sourceOf(text);
+    const result = patch(original);
+    const entry = { applies: result !== null };
+    if (result !== null) {
+      entry.sameLines = result.split('\n').length === original.split('\n').length;
+      const before = await run(original, nodes);
+      const after = await run(result, nodes);
+      entry.sameKeys = JSON.stringify(before.keys) === JSON.stringify(after.keys);
+      entry.walksBefore = before.walks;
+      entry.walksAfter = after.walks;
+      entry.repatch = patch(result);
+    }
+    out.texts.push(entry);
+  }
+  const text = GETKEY_TEXTS[0];
+  out.rejected = {
+    changedBody: patch(sourceOf(text.replace("'shake256'", "'sha256'"))),
+    duplicated: patch(sourceOf(`${text}\n${text}`)),
+    missingAwait: patch(sourceOf(text, prologue.replace('    await this.makeIdealGraph()\n', ''))),
+    reordered: patch(sourceOf(text, [
+      '  async createIsolatedTree () {',
+      '    const bundledTree = await this.#createBundledTree()',
+      '    await this.makeIdealGraph()',
+      '',
+    ].join('\n'))),
+    awaitAfterCall: patch(sourceOf(text).replace('  }\n}\n', '  }\n  async later () { await 1 }\n}\n')),
+    callBeforePrologue: patch(sourceOf(text).replace('  async makeIdealGraph () {}', '  async makeIdealGraph () { getKey(this) }')),
+    noGetKey: patch(`${header}\n${classOf(prologue)}`),
+    notString: patch(undefined),
+  };
+  process.stdout.write(JSON.stringify(out));
+})().catch((err) => { console.error(err); process.exit(1); });
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let texts = report["texts"].as_array().unwrap();
+    assert_eq!(texts.len(), 2);
+    for entry in texts {
+        assert_eq!(entry["applies"], true, "{entry}");
+        assert_eq!(entry["sameLines"], true, "{entry}");
+        assert_eq!(entry["sameKeys"], true, "{entry}");
+        // Seven calls on three distinct nodes.
+        assert_eq!(entry["walksBefore"], 7, "{entry}");
+        assert_eq!(entry["walksAfter"], 3, "{entry}");
+        assert_eq!(entry["repatch"], serde_json::Value::Null, "{entry}");
+    }
+    for (case, value) in report["rejected"].as_object().unwrap() {
+        assert_eq!(
+            value,
+            &serde_json::Value::Null,
+            "{case} must not be patched"
+        );
+    }
+}
