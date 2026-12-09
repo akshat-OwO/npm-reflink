@@ -10054,6 +10054,12 @@ const scenarios = {
     () => { g.leaf.patched.integrity = 'sha512-b'; },
     (k) => k(g.top),
   ],
+  objectResolvedChanges: (g) => [
+    () => { g.leaf.resolved = new URL('https://r.example/leaf'); },
+    (k) => k(g.top),
+    () => { g.leaf.resolved.pathname = '/leaf-2'; },
+    (k) => k(g.top),
+  ],
   sharedAndCyclic: (g) => [
     () => { g.leaf.dependencies.push(g.top); g.other.dependencies.push(g.leaf); },
     (k) => k(g.top),
@@ -10133,6 +10139,12 @@ process.stdout.write(JSON.stringify(out));
             npm["resolvedChanges"]["keys"][0],
             npm["resolvedChanges"]["keys"][1]
         );
+        // An object npm stringifies can change in place, so such a graph is never cached.
+        assert_ne!(
+            npm["objectResolvedChanges"]["keys"][0],
+            npm["objectResolvedChanges"]["keys"][1]
+        );
+        assert_eq!(hook["objectResolvedChanges"]["walks"], 2);
     }
     for (case, value) in report["rejected"].as_object().unwrap() {
         assert_eq!(

@@ -3238,11 +3238,24 @@ function npmReflinkCachedGetKey(startNode, compute) {
   if (typeof startNode !== 'object' || startNode === null) {
     return compute(startNode);
   }
-  // Every node reachable from `startNode`, or `null` when the graph isn't plain objects in arrays.
+  // npm puts these in the key as strings. An object among them could change in place without the
+  // comparison below seeing it, so such a graph isn't cached.
+  const primitive = (value) =>
+    value === null || (typeof value !== 'object' && typeof value !== 'function');
+  // Every node reachable from `startNode`. A graph that isn't plain objects in arrays isn't cached.
   const nodes = [startNode];
   const seen = new Set(nodes);
   for (let i = 0; i < nodes.length; i += 1) {
-    const deps = nodes[i].dependencies;
+    const node = nodes[i];
+    if (
+      !primitive(node.packageName) ||
+      !primitive(node.version) ||
+      !primitive(node.resolved) ||
+      (node.patched && !primitive(node.patched.integrity))
+    ) {
+      return compute(startNode);
+    }
+    const deps = node.dependencies;
     if (deps === undefined || deps === null) {
       continue;
     }
