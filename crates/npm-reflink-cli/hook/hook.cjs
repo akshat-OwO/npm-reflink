@@ -3153,8 +3153,8 @@ function patchCreateIsolatedTree(npmDir, index) {
 // once per processed node, and once per dependency edge. The same subtree is hashed over and over,
 // which keeps Node's main thread busy for seconds on a large linked project while downloads stall.
 // `getKey` is module-local, so no wrapper reaches it: the hook loads a copy of the file whose
-// `getKey` caches each key per graph node, under the rules of ADR 0008. Each text below is npm's,
-// byte for byte (npm 10.9.5-10.9.11 and 11.11.1-11.21.3, then npm 12.0.0-12.2.3).
+// `getKey` keeps each key until its inputs change, under the rules of ADR 0008. Each text below is
+// npm's, byte for byte (npm 10.9.5-10.9.11 and 11.11.1-11.21.3, then npm 12.0.0-12.2.3).
 const GETKEY_TEXT_NPM_11 = [
   "const getKey = (startNode) => {",
   "  const deps = []",
@@ -3216,14 +3216,6 @@ const GETKEY_TEXT_NPM_12 = [
 ].join('\n');
 const GETKEY_TEXTS = [GETKEY_TEXT_NPM_11, GETKEY_TEXT_NPM_12];
 const GETKEY_HEADER = 'const getKey = (startNode) => {';
-// The cache is correct only if every input `getKey` reads is final before its first call. The graph
-// is complete once these two awaits return, and the check below rejects any later `await`.
-const CREATE_ISOLATED_TREE_PROLOGUE = [
-  '  async createIsolatedTree () {',
-  '    await this.makeIdealGraph()',
-  '    const bundledTree = await this.#createBundledTree()',
-  '',
-].join('\n');
 
 const countOf = (source, text) => {
   let count = 0;
@@ -3233,41 +3225,122 @@ const countOf = (source, text) => {
   return count;
 };
 
-// `isolated-reifier.js` with `getKey` cached per graph node, or `null` when `source` isn't one the
-// hook knows to be safe. The replacement keeps npm's function as `npmReflinkGetKeyUncached` and
-// adds the cache on its first line, so every line number stays the same.
+// npm's `getKey` with a cache that checks itself: the patched `isolated-reifier.js` gets this
+// function's source appended, so it must use nothing else from the hook. `getKey`'s result is a
+// function of the `packageName`, `version`, `resolved` and `patched` of every node reachable from
+// `startNode`, and of each one's `dependencies` array, in order. A key is returned from the cache
+// only when none of those changed since it was computed, whatever npm's other code does between
+// calls. When any did, the cache is cleared and the key computed again, as npm would.
+function npmReflinkCachedGetKey(startNode, compute) {
+  const state =
+    npmReflinkCachedGetKey.state ||
+    (npmReflinkCachedGetKey.state = { keys: new WeakMap(), records: new WeakMap() });
+  if (typeof startNode !== 'object' || startNode === null) {
+    return compute(startNode);
+  }
+  // Every node reachable from `startNode`, or `null` when the graph isn't plain objects in arrays.
+  const nodes = [startNode];
+  const seen = new Set(nodes);
+  for (let i = 0; i < nodes.length; i += 1) {
+    const deps = nodes[i].dependencies;
+    if (deps === undefined || deps === null) {
+      continue;
+    }
+    if (!Array.isArray(deps)) {
+      return compute(startNode);
+    }
+    for (const dep of deps) {
+      if (typeof dep !== 'object' || dep === null) {
+        return compute(startNode);
+      }
+      if (!seen.has(dep)) {
+        seen.add(dep);
+        nodes.push(dep);
+      }
+    }
+  }
+  const unchanged = (record, node) => {
+    const deps = node.dependencies;
+    if (
+      record.packageName !== node.packageName ||
+      record.version !== node.version ||
+      record.resolved !== node.resolved ||
+      record.patched !== node.patched ||
+      record.patchedIntegrity !== (node.patched ? node.patched.integrity : undefined) ||
+      record.dependencies !== deps
+    ) {
+      return false;
+    }
+    if (!Array.isArray(deps)) {
+      return true;
+    }
+    if (record.children.length !== deps.length) {
+      return false;
+    }
+    for (let i = 0; i < deps.length; i += 1) {
+      if (record.children[i] !== deps[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const cached = state.keys.get(startNode);
+  let consistent = true;
+  for (const node of nodes) {
+    const record = state.records.get(node);
+    if (record === undefined ? cached !== undefined : !unchanged(record, node)) {
+      consistent = false;
+      break;
+    }
+  }
+  if (cached !== undefined && consistent) {
+    return cached;
+  }
+  if (!consistent) {
+    state.keys = new WeakMap();
+    state.records = new WeakMap();
+  }
+  const key = compute(startNode);
+  for (const node of nodes) {
+    if (!state.records.has(node)) {
+      const deps = node.dependencies;
+      state.records.set(node, {
+        packageName: node.packageName,
+        version: node.version,
+        resolved: node.resolved,
+        patched: node.patched,
+        patchedIntegrity: node.patched ? node.patched.integrity : undefined,
+        dependencies: deps,
+        children: Array.isArray(deps) ? deps.slice() : null,
+      });
+    }
+  }
+  state.keys.set(startNode, key);
+  return key;
+}
+
+// `isolated-reifier.js` with the self-checking `getKey` cache, or `null` when `source` doesn't hold
+// exactly one `getKey` text the hook knows. npm's function stays, renamed to
+// `npmReflinkGetKeyUncached`, behind a `getKey` written on its first line, and the cache is
+// appended after the last line, so every line number stays the same.
 function patchIsolatedReifierSource(source) {
-  if (typeof source !== 'string' || source.includes('npmReflinkGetKey')) {
+  if (typeof source !== 'string' || source.includes('npmReflink')) {
     return null;
   }
   const text = GETKEY_TEXTS.find((candidate) => countOf(source, candidate) === 1);
-  if (!text || countOf(source, CREATE_ISOLATED_TREE_PROLOGUE) !== 1) {
+  if (!text) {
     return null;
   }
   const defAt = source.indexOf(text);
-  const defEnd = defAt + text.length;
-  const prologueEnd =
-    source.indexOf(CREATE_ISOLATED_TREE_PROLOGUE) + CREATE_ISOLATED_TREE_PROLOGUE.length;
-  // Every call comes after the prologue, and nothing async runs from the first call on.
-  const before = source.slice(0, defAt) + source.slice(defEnd, prologueEnd);
-  const firstCall = source.indexOf('getKey(', defEnd);
-  if (
-    before.includes('getKey') ||
-    firstCall === -1 ||
-    /\bawait\b|\basync\b|\byield\b|\.then\(/.test(source.slice(firstCall))
-  ) {
-    return null;
-  }
-  const cached =
-    'const npmReflinkGetKeyCache = new WeakMap(); ' +
-    'const getKey = (startNode) => { ' +
-    "if (typeof startNode !== 'object' || startNode === null) { return npmReflinkGetKeyUncached(startNode) } " +
-    'let key = npmReflinkGetKeyCache.get(startNode); ' +
-    'if (key === undefined) { key = npmReflinkGetKeyUncached(startNode); npmReflinkGetKeyCache.set(startNode, key) } ' +
-    'return key }; ' +
+  const header =
+    'const getKey = (startNode) => npmReflinkCachedGetKey(startNode, npmReflinkGetKeyUncached); ' +
     'const npmReflinkGetKeyUncached = (startNode) => {';
   return (
-    source.slice(0, defAt) + cached + text.slice(GETKEY_HEADER.length) + source.slice(defEnd)
+    source.slice(0, defAt) +
+    header +
+    text.slice(GETKEY_HEADER.length) +
+    source.slice(defAt + text.length) +
+    `\n${npmReflinkCachedGetKey.toString()}\n`
   );
 }
 

@@ -9978,11 +9978,11 @@ process.stdout.write(JSON.stringify({
     }
 }
 
-/// The hook patches npm's `isolated-reifier.js` only for an exact `getKey` text it knows, with
-/// every call after the awaits that complete the graph and nothing async after the first call
-/// (ADR 0008). The patched `getKey` computes each node's key once and returns npm's keys.
+/// The hook patches npm's `isolated-reifier.js` only for an exact `getKey` text it knows (ADR 0008).
+/// The patched `getKey` computes each node's key once while nothing changes, and returns npm's own
+/// key after any change to an input between calls, whatever code makes it.
 #[test]
-fn hook_caches_get_key_only_for_known_isolated_reifier_texts() {
+fn hook_caches_get_key_only_for_known_texts_and_until_inputs_change() {
     const SCRIPT: &str = r#"
 const { patchIsolatedReifierSource: patch, GETKEY_TEXTS } = require(process.argv[1]);
 const header = [
@@ -9990,27 +9990,25 @@ const header = [
   "const crypto = require('node:crypto')",
   '',
 ].join('\n');
-const prologue = [
-  '  async createIsolatedTree () {',
-  '    await this.makeIdealGraph()',
-  '    const bundledTree = await this.#createBundledTree()',
+const sourceOf = (text) => [
+  header + text,
   '',
-].join('\n');
-const classOf = (body) => [
   'module.exports = class {',
-  '  async makeIdealGraph () {}',
-  '  async #createBundledTree () {}',
-  body + '    return this.nodes.map(n => getKey(n))',
+  '  run (steps) {',
+  '    return steps.map(step => step(n => getKey(n)))',
   '  }',
   '}',
   '',
 ].join('\n');
-const sourceOf = (text, body = prologue) => `${header}${text}\n\n${classOf(body)}`;
 
+// treeverse's `depth`, counting walks.
 let walks = 0;
 const depth = ({ tree, getChildren, visit, leave }) => {
   walks += 1;
+  const seen = new Set();
   const walk = (node) => {
+    if (seen.has(node)) return;
+    seen.add(node);
     visit(node);
     for (const child of getChildren(node) || []) walk(child);
     leave(node);
@@ -10021,57 +10019,86 @@ const load = (source) => {
   const mod = { exports: {} };
   const req = (id) => (id === 'treeverse' ? { depth } : require(id));
   new Function('require', 'module', source)(req, mod);
-  return mod.exports;
+  return new mod.exports();
 };
-const run = async (source, nodes) => {
-  const Cls = load(source);
-  const obj = new Cls();
-  obj.nodes = nodes;
-  walks = 0;
-  const keys = await obj.createIsolatedTree();
-  return { keys, walks };
+const graph = () => {
+  const leaf = { packageName: 'leaf', version: '1.0.0', resolved: 'r/leaf', dependencies: [] };
+  const other = { packageName: 'other', version: '1.0.0', resolved: 'r/other', dependencies: [] };
+  const mid = { packageName: 'mid', version: '2.0.0', resolved: 'r/mid', dependencies: [leaf] };
+  const top = { packageName: 'top', version: '3.0.0', resolved: 'r/top', dependencies: [mid] };
+  return { leaf, other, mid, top };
+};
+// Each scenario builds its steps on a fresh graph; a step calls `getKey` or changes the graph.
+const scenarios = {
+  repeated: (g) => [g.top, g.mid, g.top, g.leaf, g.mid, g.top, g.leaf].map((n) => (k) => k(n)),
+  resolvedChanges: (g) => [
+    (k) => k(g.top),
+    () => { g.leaf.resolved = 'r/leaf-2'; },
+    (k) => k(g.top),
+    (k) => k(g.leaf),
+  ],
+  versionChanges: (g) => [(k) => k(g.mid), () => { g.mid.version = '2.0.1'; }, (k) => k(g.mid)],
+  depPushed: (g) => [(k) => k(g.top), () => { g.leaf.dependencies.push(g.other); }, (k) => k(g.top)],
+  depsReplaced: (g) => [(k) => k(g.top), () => { g.mid.dependencies = [g.other]; }, (k) => k(g.top)],
+  depsReordered: (g) => [
+    (k) => k(g.top),
+    () => { g.mid.dependencies.push(g.other); },
+    (k) => k(g.top),
+    () => { g.mid.dependencies.reverse(); },
+    (k) => k(g.top),
+  ],
+  patchAdded: (g) => [
+    (k) => k(g.top),
+    () => { g.leaf.patched = { integrity: 'sha512-a' }; },
+    (k) => k(g.top),
+    () => { g.leaf.patched.integrity = 'sha512-b'; },
+    (k) => k(g.top),
+  ],
+  sharedAndCyclic: (g) => [
+    () => { g.leaf.dependencies.push(g.top); g.other.dependencies.push(g.leaf); },
+    (k) => k(g.top),
+    (k) => k(g.other),
+    () => { g.top.resolved = 'r/top-2'; },
+    (k) => k(g.other),
+    (k) => k(g.leaf),
+  ],
+};
+const runAll = (source) => {
+  const obj = load(source);
+  const out = {};
+  for (const [name, build] of Object.entries(scenarios)) {
+    walks = 0;
+    const keys = obj.run(build(graph())).filter((k) => k !== undefined);
+    out[name] = { keys, walks };
+  }
+  return out;
 };
 
-(async () => {
-  const leaf = { packageName: 'leaf', version: '1.0.0', resolved: 'r/leaf', dependencies: [] };
-  const mid = { packageName: 'mid', version: '2.0.0', resolved: 'r/mid', dependencies: [leaf] };
-  const patched = { packageName: 'p', version: '1.0.0', resolved: 'r/p', dependencies: [leaf],
-    patched: { integrity: 'sha512-x' } };
-  const nodes = [mid, leaf, mid, mid, leaf, patched, patched];
-  const out = { texts: [] };
-  for (const text of GETKEY_TEXTS) {
-    const original = sourceOf(text);
-    const result = patch(original);
-    const entry = { applies: result !== null };
-    if (result !== null) {
-      entry.sameLines = result.split('\n').length === original.split('\n').length;
-      const before = await run(original, nodes);
-      const after = await run(result, nodes);
-      entry.sameKeys = JSON.stringify(before.keys) === JSON.stringify(after.keys);
-      entry.walksBefore = before.walks;
-      entry.walksAfter = after.walks;
-      entry.repatch = patch(result);
-    }
-    out.texts.push(entry);
+const out = { texts: [] };
+for (const text of GETKEY_TEXTS) {
+  const original = sourceOf(text);
+  const patched = patch(original);
+  const entry = { applies: patched !== null };
+  if (patched !== null) {
+    // Only the `getKey` header line changes; the cache goes after the last line.
+    const lines = patched.split('\n');
+    entry.sameLines = original
+      .split('\n')
+      .every((line, i) => line === lines[i] || line === 'const getKey = (startNode) => {');
+    entry.npm = runAll(original);
+    entry.hook = runAll(patched);
+    entry.repatch = patch(patched);
   }
-  const text = GETKEY_TEXTS[0];
-  out.rejected = {
-    changedBody: patch(sourceOf(text.replace("'shake256'", "'sha256'"))),
-    duplicated: patch(sourceOf(`${text}\n${text}`)),
-    missingAwait: patch(sourceOf(text, prologue.replace('    await this.makeIdealGraph()\n', ''))),
-    reordered: patch(sourceOf(text, [
-      '  async createIsolatedTree () {',
-      '    const bundledTree = await this.#createBundledTree()',
-      '    await this.makeIdealGraph()',
-      '',
-    ].join('\n'))),
-    awaitAfterCall: patch(sourceOf(text).replace('  }\n}\n', '  }\n  async later () { await 1 }\n}\n')),
-    callBeforePrologue: patch(sourceOf(text).replace('  async makeIdealGraph () {}', '  async makeIdealGraph () { getKey(this) }')),
-    noGetKey: patch(`${header}\n${classOf(prologue)}`),
-    notString: patch(undefined),
-  };
-  process.stdout.write(JSON.stringify(out));
-})().catch((err) => { console.error(err); process.exit(1); });
+  out.texts.push(entry);
+}
+const text = GETKEY_TEXTS[0];
+out.rejected = {
+  changedBody: patch(sourceOf(text.replace("'shake256'", "'sha256'"))),
+  duplicated: patch(sourceOf(`${text}\n${text}`)),
+  noGetKey: patch(header),
+  notString: patch(undefined),
+};
+process.stdout.write(JSON.stringify(out));
 "#;
     let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
     let out = Command::new("node")
@@ -10090,11 +10117,22 @@ const run = async (source, nodes) => {
     for entry in texts {
         assert_eq!(entry["applies"], true, "{entry}");
         assert_eq!(entry["sameLines"], true, "{entry}");
-        assert_eq!(entry["sameKeys"], true, "{entry}");
-        // Seven calls on three distinct nodes.
-        assert_eq!(entry["walksBefore"], 7, "{entry}");
-        assert_eq!(entry["walksAfter"], 3, "{entry}");
         assert_eq!(entry["repatch"], serde_json::Value::Null, "{entry}");
+        let npm = entry["npm"].as_object().unwrap();
+        let hook = entry["hook"].as_object().unwrap();
+        for (name, expected) in npm {
+            // Every key is the one npm computes at that moment.
+            assert_eq!(hook[name]["keys"], expected["keys"], "{name}");
+        }
+        // Seven calls on three distinct nodes walk three times; npm walks seven.
+        assert_eq!(npm["repeated"]["walks"], 7);
+        assert_eq!(hook["repeated"]["walks"], 3);
+        // A change makes the next call compute again.
+        assert_eq!(hook["resolvedChanges"]["walks"], 3);
+        assert_ne!(
+            npm["resolvedChanges"]["keys"][0],
+            npm["resolvedChanges"]["keys"][1]
+        );
     }
     for (case, value) in report["rejected"].as_object().unwrap() {
         assert_eq!(
