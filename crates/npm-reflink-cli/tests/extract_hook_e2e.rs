@@ -1016,22 +1016,25 @@ fn integrity_memo_follows_replace_registry_host_across_a_registry_switch() {
     };
     let installed =
         |dir: &Path| fs::read_to_string(dir.join("node_modules/swap-pkg/index.js")).unwrap();
-    let hooked = |dir: &Path, cache: &Path| {
+    let hooked_with = |dir: &Path, cache: &Path, env: &[(&str, &str)]| {
         let out = hooked_npm_cmd(dir, tmp.path(), cache, &store, &hook, true)
+            .envs(env.iter().copied())
             .args(["ci", "--no-audit", "--no-fund"])
             .output()
             .unwrap();
         assert_success("hooked npm", &["ci"], &out);
         stderr(&out)
     };
+    let hooked = |dir: &Path, cache: &Path| hooked_with(dir, cache, &[]);
 
     // One npm cache for every hooked install, as on a developer's machine.
     let cache = tmp.path().join("npm-cache");
 
     // 1. With registry B, npm rewrites A's URL and fetches B's tarball; the Extract Hook records
-    //    its SHA-512 under B's URL, and npm caches the tarball under B's URL.
+    //    its SHA-512 under B's URL, and npm caches the tarball under B's URL. Without the
+    //    prefetch, so the install goes through the Extract Hook.
     let one = project("one", &b);
-    let log = hooked(&one, &cache);
+    let log = hooked_with(&one, &cache, &[("NPM_REFLINK_PREFETCH", "0")]);
     assert!(log.contains("fast-path status=fallback"), "{log}");
     assert!(log.contains("memos=1"), "{log}");
     assert_eq!(installed(&one), "module.exports = 'b';\n");
@@ -1065,10 +1068,10 @@ fn integrity_memo_follows_replace_registry_host_across_a_registry_switch() {
     assert_success("vanilla npm", &["ci"], &out);
     assert_eq!(installed(&vanilla), "module.exports = 'a';\n");
 
-    // 3. Neither the memo nor npm's cache has anything for A's URL, so npm installs A's tarball,
-    //    though B's SHA-512 and blob are on hand.
+    // 3. Neither the memo nor npm's cache has anything for A's URL, though B's SHA-512 and blob
+    //    are on hand. Without the prefetch, npm installs A's tarball.
     let switched = project("switched", &a);
-    let log = hooked(&switched, &cache);
+    let log = hooked_with(&switched, &cache, &[("NPM_REFLINK_PREFETCH", "0")]);
     assert!(
         log.contains(
             "fast-path status=fallback reason=\"missing integrity for `node_modules/swap-pkg`: \
@@ -1077,6 +1080,32 @@ fn integrity_memo_follows_replace_registry_host_across_a_registry_switch() {
         "{log}"
     );
     assert_project_matches(&vanilla, &switched);
+
+    // 3b. With the prefetch, a cold run (B's records only, in another store and cache) has the
+    //     hook fetch A's URL into npm's cache, and the Fast-Path installs A's tarball.
+    let fetched = project("fetched", &a);
+    let b_only = project("b-only", &b);
+    let other_store = tmp.path().join("other-store");
+    let other_cache = tmp.path().join("other-npm-cache");
+    let run_in_other = |dir: &Path, env: &[(&str, &str)]| {
+        let out = hooked_npm_cmd(dir, tmp.path(), &other_cache, &other_store, &hook, true)
+            .envs(env.iter().copied())
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        assert_success("hooked npm", &["ci"], &out);
+        stderr(&out)
+    };
+    run_in_other(&b_only, &[("NPM_REFLINK_PREFETCH", "0")]);
+    assert_eq!(installed(&b_only), "module.exports = 'b';\n");
+    let log = run_in_other(&fetched, &[]);
+    assert!(
+        log.contains("integrity lookup: memo=0 packument=0 tarball=0 sha1=0 miss=1"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=prefetch"), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_project_matches(&vanilla, &fetched);
 
     // 4. Now npm has cached A's tarball under A's URL: the Fast-Path Install takes its SHA-512
     //    and writes the same tree as vanilla npm.
@@ -1265,6 +1294,8 @@ fn a_cached_tarball_that_varies_by_request_headers_is_reused_only_like_npm() {
     let log = hooked(&switched, &cache);
     assert!(log.contains(deferred), "{log}");
     assert!(log.contains("memo=0 packument=0 tarball=0"), "{log}");
+    // A fetch would not change what npm reuses, so the hook doesn't fetch it first.
+    assert!(!log.contains("status=prefetch"), "{log}");
     assert_project_matches(&want_b, &switched);
     wait_for_worker();
 

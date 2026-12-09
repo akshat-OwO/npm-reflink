@@ -463,6 +463,7 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
     let dirs = IntegrityDirs {
         store_dir: Some(store),
         cacache_dir: None,
+        fetch_misses: false,
     };
 
     for version in ["11.21.3", "12.2.3"] {
@@ -567,6 +568,7 @@ fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
     let dirs = IntegrityDirs {
         store_dir: Some(store),
         cacache_dir: None,
+        fetch_misses: false,
     };
     let (_npm, runtime) = modern_linked_npm_runtime("12.2.3");
     for platform in &platforms {

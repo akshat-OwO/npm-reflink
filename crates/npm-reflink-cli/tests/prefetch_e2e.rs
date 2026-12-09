@@ -15,7 +15,8 @@ use std::{
 };
 
 use common::*;
-use npm_reflink_core::store::Integrity;
+use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
+use sha1::{Digest as _, Sha1};
 use tempfile::TempDir;
 
 /// A registry package of a fixture.
@@ -28,6 +29,18 @@ struct Pkg {
     optional: bool,
     install_script: bool,
     bin: Option<(String, String)>,
+    lock_integrity: LockIntegrity,
+}
+
+/// The `integrity` a fixture's lockfile records for a package.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockIntegrity {
+    Sha512,
+    /// Only `sha1-`, as in lockfiles written by old npm versions.
+    Sha1,
+    /// No `integrity`, with `resolved`.
+    Absent,
 }
 
 #[cfg(test)]
@@ -42,7 +55,13 @@ impl Pkg {
             optional: false,
             install_script: false,
             bin: None,
+            lock_integrity: LockIntegrity::Sha512,
         }
+    }
+
+    fn with_lock_integrity(mut self, lock_integrity: LockIntegrity) -> Self {
+        self.lock_integrity = lock_integrity;
+        self
     }
 
     fn plain(name: &str) -> Self {
@@ -215,9 +234,15 @@ impl Fixture {
             let mut entry = serde_json::json!({
                 "version": "1.0.0",
                 "resolved": self.registry.url(&p.tarball_path()),
-                "integrity": p.integrity.to_sri(),
                 "license": "MIT",
             });
+            match p.lock_integrity {
+                LockIntegrity::Sha512 => entry["integrity"] = p.integrity.to_sri().into(),
+                LockIntegrity::Sha1 => {
+                    entry["integrity"] = Sha1Digest(Sha1::digest(&p.tgz).into()).to_sri().into();
+                }
+                LockIntegrity::Absent => {}
+            }
             if !p.dependencies.is_empty() {
                 entry["dependencies"] = serde_json::to_value(&p.dependencies).unwrap();
             }
@@ -533,6 +558,268 @@ fn failed_prefetch_falls_back_to_npm_with_its_error() {
             vanilla.join("node_modules").exists()
         );
     }
+}
+
+/// [`basic_packages`] plus `old-pkg`, locked with only a `sha1-` integrity, and `bare-pkg`, locked
+/// without one.
+#[cfg(test)]
+fn packages_without_sha512() -> Vec<Pkg> {
+    let mut packages = basic_packages();
+    packages.push(Pkg::plain("old-pkg").with_lock_integrity(LockIntegrity::Sha1));
+    packages.push(Pkg::plain("bare-pkg").with_lock_integrity(LockIntegrity::Absent));
+    packages
+}
+
+/// The integrity memo's records in `store`.
+#[cfg(test)]
+fn memo_records(store: &Path) -> usize {
+    walk_files(&store.join("v2/integrity"))
+}
+
+#[cfg(test)]
+fn walk_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .map(|path| if path.is_dir() { walk_files(&path) } else { 1 })
+        .sum()
+}
+
+/// On a cold install, entries without a SHA-512 in the lockfile (only `sha1-`, or none) are
+/// fetched into `_cacache` with the rest of the prefetch, as `npm ci` fetches them, instead of
+/// sending the whole install to npm. The next run finds their SHA-512 there, finishes on the
+/// Fast-Path, and records it, so a later install with an empty npm cache needs no request.
+#[test]
+fn cold_install_fetches_entries_without_a_sha512() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(packages_without_sha512(), &[]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    let expected_requests = tarball_requests(&f.take_requests());
+    assert_eq!(expected_requests.len(), f.packages.len());
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("fast-path status=prefetch"), "{log}");
+    assert!(
+        log.contains(&format!("hook prefetch: {} packages in ", f.packages.len())),
+        "{log}"
+    );
+    assert!(
+        log.contains("integrity lookup: memo=0 packument=0 tarball=1 sha1=1 miss=0"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("package-lock.json")).unwrap(),
+        fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
+    );
+    assert_eq!(store_entry_count(&store), f.packages.len());
+
+    let again = f.project("again");
+    let empty_cache = f.dir("empty-cache");
+    let out = run(&mut f.hooked(&again, &empty_cache, &store, CI, &[]), None);
+    assert_ok(&out, "second hooked npm ci");
+    let log = stderr(&out);
+    assert!(
+        log.contains("integrity lookup: memo=2 packument=0 tarball=0 sha1=0 miss=0"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("status=prefetch"), "{log}");
+    assert!(tarball_requests(&f.take_requests()).is_empty());
+}
+
+/// Under `install-strategy=linked`, the first plan leaves out what only an entry without a SHA-512
+/// depends on, since it can't place that entry yet. The hook plans again after fetching it, then
+/// fetches the dependency in a second round, and the install finishes on the Fast-Path with the
+/// tree `npm ci` gives and one request per tarball.
+#[test]
+fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
+    if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
+        return;
+    }
+    let mut old = Pkg::new(
+        "old-pkg",
+        &[
+            (
+                "package.json",
+                br#"{"name":"old-pkg","version":"1.0.0","license":"MIT","dependencies":{"only-dep":"^1.0.0"}}"#,
+                0o644,
+            ),
+            ("index.js", b"module.exports = require('only-dep');\n", 0o644),
+        ],
+    )
+    .with_lock_integrity(LockIntegrity::Sha1);
+    old.dependencies
+        .insert("only-dep".to_owned(), "^1.0.0".to_owned());
+    let mut packages = basic_packages();
+    packages.push(old);
+    packages.push(Pkg::plain("only-dep"));
+    let f = Fixture::new(packages, &[]);
+    let linked = |label: &str| {
+        let dir = f.project(label);
+        let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
+        fs::write(dir.join(".npmrc"), npmrc + "install-strategy=linked\n").unwrap();
+        dir
+    };
+
+    let vanilla = linked("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    let expected_requests = tarball_requests(&f.take_requests());
+    assert_eq!(expected_requests.len(), f.packages.len());
+
+    let project = linked("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(
+        log.contains(&format!(
+            "hook prefetch: {} packages in ",
+            f.packages.len() - 1
+        )),
+        "{log}"
+    );
+    assert!(log.contains("hook prefetch: 1 packages in "), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("package-lock.json")).unwrap(),
+        fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
+    );
+}
+
+/// A tarball that doesn't match the lockfile's `sha1-` fails the prefetch, and npm then fails the
+/// way it fails without the hook. Nothing is recorded for it.
+#[test]
+fn a_tarball_that_fails_its_sha1_falls_back_to_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fast_retries: &[(&str, &str)] = &[
+        ("npm_config_fetch_retry_mintimeout", "10"),
+        ("npm_config_fetch_retry_maxtimeout", "100"),
+    ];
+    let f = Fixture::new(packages_without_sha512(), &[("old-pkg", Serve::Corrupt)]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    let v = run(
+        f.npm(&vanilla, &vanilla_cache, CI)
+            .envs(fast_retries.iter().copied()),
+        None,
+    );
+    assert!(!v.status.success(), "vanilla npm ci should fail");
+    assert!(stderr(&v).contains("EINTEGRITY"), "{}", stderr(&v));
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let h = run(
+        &mut f.hooked(&project, &cache, &store, CI, fast_retries),
+        None,
+    );
+    let log = stderr(&h);
+    assert_eq!(h.status.code(), v.status.code(), "{log}");
+    assert!(log.contains("fast-path status=prefetch"), "{log}");
+    assert!(
+        log.contains("hook fallback: prefetch failed (EINTEGRITY)"),
+        "{log}"
+    );
+    assert!(!log.contains("fast-path status=done"), "{log}");
+    assert_eq!(
+        project.join("node_modules").exists(),
+        vanilla.join("node_modules").exists()
+    );
+    // Only `bare-pkg`, which npm verified and installed, may be recorded.
+    assert!(memo_records(&store) <= 1, "{}", memo_records(&store));
+}
+
+/// An entry without a SHA-512 is fetched only by a run that can prefetch, and only when npm would
+/// fetch every package: `NPM_REFLINK_PREFETCH=0`, or `npm install` over an existing tree, still
+/// falls back with the entry's reason, and the second fetches nothing.
+#[test]
+fn entries_without_a_sha512_fall_back_without_the_prefetch_or_over_a_tree() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(packages_without_sha512(), &[]);
+    let project = f.project("opt-out");
+    let cache = f.dir("opt-out-cache");
+    let store = f.dir("opt-out-store");
+    let out = run(
+        &mut f.hooked(
+            &project,
+            &cache,
+            &store,
+            CI,
+            &[("NPM_REFLINK_PREFETCH", "0")],
+        ),
+        None,
+    );
+    assert_ok(&out, "hooked npm ci without the prefetch");
+    let log = stderr(&out);
+    assert!(
+        log.contains(
+            "fast-path status=fallback reason=\"missing integrity for `node_modules/bare-pkg`"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("status=prefetch"), "{log}");
+    f.take_requests();
+
+    // A tree from plain npm, then a cold `npm install`: npm finds the tree up to date.
+    let project = f.project("tree");
+    let seed_cache = f.dir("seed-cache");
+    assert_ok(
+        &run(&mut f.npm(&project, &seed_cache, CI), None),
+        "vanilla npm ci",
+    );
+    f.take_requests();
+    let cache = f.dir("tree-cache");
+    let store = f.dir("tree-store");
+    let install = &["install", "--ignore-scripts", "--no-audit", "--no-fund"];
+    let out = run(&mut f.hooked(&project, &cache, &store, install, &[]), None);
+    assert_ok(&out, "hooked npm install over a tree");
+    let log = stderr(&out);
+    assert!(
+        log.contains(
+            "fast-path status=fallback reason=\"missing integrity for `node_modules/bare-pkg`"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("status=prefetch"), "{log}");
+    assert!(tarball_requests(&f.take_requests()).is_empty());
 }
 
 /// `NPM_REFLINK_PREFETCH=0` keeps a cache miss a fallback to npm with the Extract Hook.

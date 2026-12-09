@@ -14,8 +14,8 @@ use std::{
 use npm_reflink_core::{
     cacache::{REQUEST_CACHE_KEY_PREFIX, content_path, index_bucket_path, sha1_content_path},
     eligibility::{
-        DerivedIntegrity, Eligibility, IneligibleReason, IntegrityDirs, NpmRuntime, Plan,
-        PlannedNodeKind, Platform, evaluate_dir_with_integrity_dirs,
+        DerivedIntegrity, Eligibility, IneligibleReason, IntegrityDirs, IntegrityFetch, NpmRuntime,
+        Plan, PlannedNodeKind, Platform, evaluate_dir_with_integrity_dirs,
     },
     integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
     store::Integrity,
@@ -72,10 +72,15 @@ impl Project {
         IntegrityDirs {
             store_dir: Some(self.store.clone()),
             cacache_dir: Some(self.cacache.clone()),
+            fetch_misses: false,
         }
     }
 
     fn evaluate(&self) -> (Eligibility, usize) {
+        self.evaluate_dirs(&self.dirs())
+    }
+
+    fn evaluate_dirs(&self, dirs: &IntegrityDirs) -> (Eligibility, usize) {
         let runtime = NpmRuntime {
             node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
             npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
@@ -89,7 +94,7 @@ impl Project {
             &BTreeMap::new(),
             None,
             Some(&runtime),
-            &self.dirs(),
+            dirs,
         );
         (evaluated.decision, evaluated.integrity_lookup.total())
     }
@@ -275,6 +280,98 @@ fn an_empty_store_and_cache_fall_back_at_the_first_entry_that_needs_a_lookup() {
     );
     // The first miss stops evaluation: no other entry is looked up.
     assert_eq!(lookups, 1);
+}
+
+/// With `fetch_misses` (a run that can prefetch), a miss for an entry with `resolved` becomes an
+/// [`IntegrityFetch`] carrying the lockfile's own integrity, and the entry stays out of the
+/// plan. An entry without `resolved` still makes the install ineligible.
+#[test]
+fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
+    let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n"));
+    // Only the entries without `resolved` have a local source.
+    fill_sources(&p);
+    fs::remove_dir_all(p.cacache.join("content-v2").join("sha1")).unwrap();
+    fs::remove_dir_all(&p.store).unwrap();
+    let fetching = IntegrityDirs {
+        fetch_misses: true,
+        ..p.dirs()
+    };
+    let (decision, _) = p.evaluate_dirs(&fetching);
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
+    };
+    let old_sha1 = Sha1Digest(Sha1::digest(b"old tarball").into()).to_sri();
+    let fetches: Vec<(&str, &IntegrityFetch)> = plan
+        .integrity_fetches
+        .iter()
+        .map(|(loc, fetch)| (loc.as_str(), fetch))
+        .collect();
+    assert_eq!(
+        fetches,
+        vec![
+            (
+                "node_modules/bare",
+                &IntegrityFetch {
+                    name: "bare".to_owned(),
+                    resolved: "https://registry.npmjs.org/bare/-/bare-1.0.0.tgz".to_owned(),
+                    integrity: None,
+                    allow_remote_all: false,
+                    reason: IneligibleReason::MissingIntegrity {
+                        path: "node_modules/bare".to_owned(),
+                        detail: "no integrity memo, and no cached tarball for its `resolved` URL"
+                            .to_owned(),
+                    },
+                }
+            ),
+            (
+                "node_modules/old",
+                &IntegrityFetch {
+                    name: "old".to_owned(),
+                    resolved: "https://registry.npmjs.org/old/-/old-1.0.0.tgz".to_owned(),
+                    integrity: Some(old_sha1.clone()),
+                    allow_remote_all: false,
+                    reason: IneligibleReason::UnsupportedIntegrity {
+                        path: "node_modules/old".to_owned(),
+                        integrity: old_sha1,
+                        detail: "only `sha1`: no integrity memo, and no cached tarball matches \
+                                 the sha1"
+                            .to_owned(),
+                    },
+                }
+            ),
+        ]
+    );
+    let kinds = kinds(&plan);
+    assert!(!kinds.contains_key("node_modules/old"));
+    assert!(!kinds.contains_key("node_modules/bare"));
+    assert!(kinds.contains_key("node_modules/plain"));
+
+    // Without it, the same project falls back at the first miss, as before.
+    let (decision, _) = p.evaluate();
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::MissingIntegrity { path, .. })
+                if path == "node_modules/bare"
+        ),
+        "{decision:?}"
+    );
+
+    // An entry without `resolved` is never fetched this way.
+    let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n"));
+    let fetching = IntegrityDirs {
+        fetch_misses: true,
+        ..p.dirs()
+    };
+    let (decision, _) = p.evaluate_dirs(&fetching);
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::MissingIntegrity { path, .. })
+                if path == "node_modules/@scope/pkg"
+        ),
+        "{decision:?}"
+    );
 }
 
 #[test]
