@@ -398,8 +398,8 @@ pub struct PrefetchRequest {
     /// The folder name Arborist builds the spec from.
     pub name: String,
     pub resolved: String,
-    /// The lockfile's `integrity`: its SHA-512, or for a `cache_only` request its `sha1-` value
-    /// or `None` when it has none.
+    /// The `integrity` Arborist passes: the lockfile's SHA-512, or for a `cache_only` request its
+    /// `sha1-` value, or `None` when it has none or the plan is linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
     /// npm 11 and 12 pass `allowRemote: 'all'` for this tarball.
@@ -1405,15 +1405,11 @@ fn run_fast_path_inner(
     let required_nm_roots = collect_top_nm_roots(&plan);
 
     // 2a. The plan leaves out the entries whose SHA-512 is fetched first (`integrity_fetches`).
-    //     The hook fetches them and plans again, which only a run without Git dependencies does
-    //     (a Git session keeps one plan), and only `npm ci` or an `npm install` without a tree
-    //     fetches every package as npm would.
+    //     The hook fetches them and plans again, which a Git session can't do (eligibility already
+    //     falls back for a plan with Git dependencies), and only `npm ci` or an `npm install`
+    //     without a tree fetches every package as npm would.
     if let Some(fetch) = plan.integrity_fetches.values().next()
         && (session.is_some()
-            || plan
-                .nodes
-                .iter()
-                .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
             || (plan.command == InstallCommand::Install
                 && has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots)))
     {
@@ -5045,15 +5041,25 @@ fn prefetch_requests(plan: &Plan, missing: &[Integrity]) -> Option<Vec<PrefetchR
 }
 
 /// The `cache_only` requests for the plan's [`IntegrityFetch`](crate::eligibility::IntegrityFetch)
-/// entries, which the hook fetches into `_cacache` before the Fast-Path plans again.
+/// entries, which the hook fetches into `_cacache` before the Fast-Path plans again. A linked
+/// plan asks as npm does for a store node: by package name, with no integrity.
 fn integrity_fetch_requests(plan: &Plan) -> impl Iterator<Item = PrefetchRequest> + '_ {
+    let linked = plan.is_linked();
     plan.integrity_fetches
         .iter()
-        .map(|(location, fetch)| PrefetchRequest {
+        .map(move |(location, fetch)| PrefetchRequest {
             location: location.clone(),
-            name: fetch.name.clone(),
+            name: if linked {
+                fetch.package_name.clone()
+            } else {
+                fetch.name.clone()
+            },
             resolved: fetch.resolved.clone(),
-            integrity: fetch.integrity.clone(),
+            integrity: if linked {
+                None
+            } else {
+                fetch.integrity.clone()
+            },
             allow_remote_all: fetch.allow_remote_all,
             cache_only: true,
         })

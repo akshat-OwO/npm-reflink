@@ -7770,8 +7770,8 @@ function installExtractHook(
     // Package Store at once while the other downloads continue, as pnpm overlaps fetching and
     // unpacking. Resolves to whether it was unpacked as it streamed in.
     // A `cacheOnly` request has no SHA-512 in the lockfile (only a `sha1-` integrity, or none),
-    // which `ingest-stream` needs: pacote checks the lockfile's own integrity and writes
-    // `_cacache`, where the next Fast-Path run finds the SHA-512 and ingests the package.
+    // which `ingest-stream` needs: pacote checks the integrity Arborist would pass, if any, and
+    // writes `_cacache`, where the next Fast-Path run finds the SHA-512 and ingests the package.
     const fetchIntoStore = async (ctx, worker, req) => {
       if (req.cacheOnly) {
         try {

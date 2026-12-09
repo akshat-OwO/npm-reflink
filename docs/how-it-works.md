@@ -69,7 +69,7 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
 
 - It reads the integrity memo, `<store>/v2/integrity`, and npm's cached packument or tarball for the entry.
 - When npm installs such an entry on its normal path, the Extract Hook records its SHA-512 in the memo. The next install can then take the Fast-Path.
-- If no local source has the SHA-512 and the entry has `resolved`, the Fast-Path Prefetch downloads that tarball, the same request `npm ci` makes for it. pacote checks the lockfile's `sha1-` integrity, if there is one, and writes the tarball to npm's cache. The Fast-Path then reads the SHA-512 from there and records it in the memo. This happens on `npm ci`, and on `npm install` when `node_modules` is empty, in projects without Git dependencies.
+- If no local source has the SHA-512 and the entry has `resolved`, the Fast-Path Prefetch downloads that tarball, the same request `npm ci` makes for it. pacote writes the tarball to npm's cache. The Fast-Path then checks it against the lockfile's `sha1-` integrity, if there is one, reads the SHA-512 from there, and records it in the memo. This happens on `npm ci`, and on `npm install` when `node_modules` is empty, in projects without Git dependencies.
 - In every other case, the install falls back to npm. That covers entries without `resolved`, `NPM_REFLINK_PREFETCH=0`, and `npm install` over an existing tree.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.

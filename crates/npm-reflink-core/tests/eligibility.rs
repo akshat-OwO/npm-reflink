@@ -4289,6 +4289,55 @@ fn write_git_project(dir: &std::path::Path, spec: &str, resolved: &str, transiti
     .unwrap();
 }
 
+/// With the prefetch on, an entry without a SHA-512 is fetched first only in a plan without Git
+/// dependencies: the hook plans again after fetching, and a Git session keeps one plan. A Git
+/// dependency that only that entry reaches counts too, though a linked layout leaves it out of
+/// the first plan, so the install falls back before the hook fetches anything.
+#[test]
+fn an_entry_without_a_sha512_behind_a_git_dependency_is_not_fetched_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_git_project(dir, GIT_SPEC, GIT_RESOLVED, true);
+    let lock_path = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let sha1 = format!("sha1-{}=", "A".repeat(27));
+    lock["packages"]["node_modules/via"]["integrity"] = sha1.clone().into();
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    let (_npm, runtime) = modern_linked_npm_runtime("11.21.3");
+    let store = tmp.path().join("store");
+    let cacache = tmp.path().join("_cacache");
+    for npmrc in ["", "install-strategy=linked\n"] {
+        fs::write(dir.join(".npmrc"), npmrc).unwrap();
+        for fetch_misses in [false, true] {
+            let dirs = IntegrityDirs {
+                store_dir: Some(store.clone()),
+                cacache_dir: Some(cacache.clone()),
+                fetch_misses,
+            };
+            let decision = evaluate_dir_with_integrity_dirs(
+                dir,
+                None,
+                &["ci".to_owned()],
+                Platform::new("darwin", "arm64", None::<String>),
+                &BTreeMap::new(),
+                None,
+                Some(&runtime),
+                &dirs,
+            )
+            .decision;
+            assert!(
+                matches!(
+                    &decision,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedIntegrity { path, integrity, .. })
+                        if path == "node_modules/via" && *integrity == sha1
+                ),
+                "{npmrc:?} fetch_misses={fetch_misses}: {decision:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 fn evaluate_git_project(
     dir: &std::path::Path,

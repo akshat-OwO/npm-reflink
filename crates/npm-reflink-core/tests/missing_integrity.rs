@@ -313,6 +313,7 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
                 "node_modules/bare",
                 &IntegrityFetch {
                     name: "bare".to_owned(),
+                    package_name: "bare".to_owned(),
                     resolved: "https://registry.npmjs.org/bare/-/bare-1.0.0.tgz".to_owned(),
                     integrity: None,
                     allow_remote_all: false,
@@ -327,6 +328,7 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
                 "node_modules/old",
                 &IntegrityFetch {
                     name: "old".to_owned(),
+                    package_name: "old".to_owned(),
                     resolved: "https://registry.npmjs.org/old/-/old-1.0.0.tgz".to_owned(),
                     integrity: Some(old_sha1.clone()),
                     allow_remote_all: false,

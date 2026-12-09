@@ -1797,13 +1797,18 @@ pub struct RegistryManifest {
 
 /// A registry entry with `resolved` and no SHA-512 (only a `sha1-` integrity, or none) that no
 /// local source has a SHA-512 for. On a cold install the hook fetches its tarball as Arborist's
-/// `#extractOrLink` would, with the spec `<name>@<resolved>` and the lockfile's own `integrity`,
-/// so pacote checks that and writes the tarball to `_cacache`. The next plan then finds the
-/// SHA-512 there.
+/// `#extractOrLink` would, so pacote writes it to `_cacache`, and the next plan finds the SHA-512
+/// there. For the hoisted layout that request is `<name>@<resolved>` with the lockfile's own
+/// `integrity`, which pacote checks; for `install-strategy=linked` it is
+/// `<package_name>@<resolved>` with no integrity, as npm builds it for a store node
+/// (`isolated-reifier.js` `#generateChild`), and the next plan matches the cached bytes against
+/// the lockfile's `sha1-`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityFetch {
-    /// The folder name Arborist builds the spec from.
+    /// The folder name Arborist builds the spec from in the hoisted layout.
     pub name: String,
+    /// The package name (the lockfile `name` of an alias), which a linked store node uses.
+    pub package_name: String,
     pub resolved: String,
     /// The lockfile's `integrity`: its `sha1-` value, or `None` when it has none.
     pub integrity: Option<String>,
@@ -3978,6 +3983,7 @@ fn evaluate_inner<S: ReasonSink>(
                     loc_str.to_owned(),
                     IntegrityFetch {
                         name: folder_name.clone(),
+                        package_name: pkg_name.to_owned(),
                         resolved: url.to_owned(),
                         integrity: integrity.map(str::to_owned),
                         allow_remote_all,
@@ -4135,6 +4141,19 @@ fn evaluate_inner<S: ReasonSink>(
             optional_set,
             bins,
         });
+    }
+
+    // The hook fetches `integrity_fetches` and plans again, which a Git session can't do (it keeps
+    // one plan). Checked on every entry here, before a linked layout drops what only those
+    // entries reach, so such an install falls back before the hook fetches anything.
+    if !integrity_fetches.is_empty()
+        && nodes
+            .iter()
+            .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
+    {
+        for fetch in std::mem::take(&mut integrity_fetches).into_values() {
+            sink.report(fetch.reason)?;
+        }
     }
 
     // Deterministic parent-before-child ordering (depth first, then lexicographical path). Each

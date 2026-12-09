@@ -127,6 +127,10 @@ enum Serve {
     Corrupt,
 }
 
+/// A request's path and its sorted, lowercased `pacote-*` header lines.
+#[cfg(test)]
+type PacoteHeaders = (String, Vec<String>);
+
 #[cfg(test)]
 struct Fixture {
     scratch: TempDir,
@@ -136,6 +140,8 @@ struct Fixture {
     allow_scripts: Option<serde_json::Value>,
     registry: LocalTarballRegistry,
     requests: Arc<Mutex<Vec<String>>>,
+    /// The `pacote-*` request headers of each request, in order, lowercased.
+    pacote_headers: Arc<Mutex<Vec<PacoteHeaders>>>,
     hook: PathBuf,
 }
 
@@ -153,10 +159,19 @@ impl Fixture {
             routes.get_mut(&pkg.tarball_path()).unwrap().0 = serve.clone();
         }
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let pacote_headers = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let seen_headers = Arc::clone(&pacote_headers);
         let registry = LocalTarballRegistry::serve(move |_| {
-            move |path: &str, _head: &str| {
+            move |path: &str, head: &str| {
                 seen.lock().unwrap().push(path.to_owned());
+                let mut pacote: Vec<String> = head
+                    .lines()
+                    .map(|line| line.trim().to_ascii_lowercase())
+                    .filter(|line| line.starts_with("pacote-"))
+                    .collect();
+                pacote.sort();
+                seen_headers.lock().unwrap().push((path.to_owned(), pacote));
                 match routes.get(path)? {
                     (Serve::Tarball, body) => Some(body.clone()),
                     (Serve::NotFound, _) => None,
@@ -178,6 +193,7 @@ impl Fixture {
             allow_scripts: None,
             registry,
             requests,
+            pacote_headers,
             hook,
         }
     }
@@ -289,6 +305,16 @@ impl Fixture {
             let p = self.pkg(name);
             write_cacache_blob(cache, &p.integrity, &p.tgz);
         }
+    }
+
+    /// Removes and returns the `pacote-*` headers of every request for `tarball_path`, in order.
+    fn take_pacote_headers(&self, tarball_path: &str) -> Vec<Vec<String>> {
+        let mut all = self.pacote_headers.lock().unwrap();
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|(path, _)| path == tarball_path);
+        *all = kept;
+        taken.into_iter().map(|(_, headers)| headers).collect()
     }
 
     fn take_requests(&self) -> Vec<String> {
@@ -605,6 +631,12 @@ fn cold_install_fetches_entries_without_a_sha512() {
     );
     let expected_requests = tarball_requests(&f.take_requests());
     assert_eq!(expected_requests.len(), f.packages.len());
+    let shapes = ["old-pkg", "bare-pkg"].map(|name| {
+        let path = f.pkg(name).tarball_path();
+        let headers = f.take_pacote_headers(&path);
+        assert_eq!(headers.len(), 1, "{name}: {headers:?}");
+        (path, headers)
+    });
 
     let project = f.project("hooked");
     let cache = f.dir("cache");
@@ -621,6 +653,10 @@ fn cold_install_fetches_entries_without_a_sha512() {
         log.contains("integrity lookup: memo=0 packument=0 tarball=1 sha1=1 miss=0"),
         "{log}"
     );
+    // Each is fetched with the `pacote-*` headers npm sends for it.
+    for (path, headers) in &shapes {
+        assert_eq!(&f.take_pacote_headers(path), headers, "{path}");
+    }
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
@@ -691,6 +727,16 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     );
     let expected_requests = tarball_requests(&f.take_requests());
     assert_eq!(expected_requests.len(), f.packages.len());
+    // npm asks for a linked store node by package name, with no integrity.
+    let old_path = f.pkg("old-pkg").tarball_path();
+    let npm_headers = f.take_pacote_headers(&old_path);
+    assert_eq!(npm_headers.len(), 1, "{npm_headers:?}");
+    assert!(
+        !npm_headers[0]
+            .iter()
+            .any(|h| h.starts_with("pacote-integrity")),
+        "{npm_headers:?}"
+    );
 
     let project = linked("hooked");
     let cache = f.dir("cache");
@@ -709,6 +755,8 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
+    // The hook's request for it carries the same `pacote-*` headers.
+    assert_eq!(f.take_pacote_headers(&old_path), npm_headers);
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&project.join("node_modules")),
