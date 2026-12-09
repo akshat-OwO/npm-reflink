@@ -2523,3 +2523,92 @@ fn upgrade_from_a_store_with_promoted_bins_keeps_npm_modes() {
         assert_eq!(mode(entry.path().join("cli.js")) & 0o111, 0, "{name}");
     }
 }
+
+/// Whether the active npm's `isolated-reifier.js` has one of the module-level `getKey` texts the
+/// hook caches (npm 10.9.5+, 11.11.1+, 12+). Older releases keep npm's own `getKey`.
+#[cfg(test)]
+fn active_npm_has_cacheable_get_key() -> bool {
+    let Some(version) = npm_version() else {
+        return false;
+    };
+    let parts: Vec<u32> = version
+        .split(['.', '-'])
+        .take(3)
+        .map(|p| p.parse().unwrap_or(0))
+        .collect();
+    let (major, minor, patch) = (parts[0], parts[1], parts[2]);
+    match major {
+        10 => (minor, patch) >= (9, 5),
+        11 => (minor, patch) >= (11, 1),
+        m => m >= 12,
+    }
+}
+
+#[cfg(test)]
+fn store_names(project: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(project.join("node_modules/.store"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A linked install that reaches Arborist (no lockfile, so it falls back to npm's path) loads the
+/// hook's cached `getKey` and ends in the same tree, store names, Hidden Lockfile and
+/// `package-lock.json` as plain npm (ADR 0008).
+#[test]
+fn linked_npm_path_caches_get_key_with_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("getkey-tpl");
+    fs::create_dir_all(&template).unwrap();
+    h.write_npmrc(&template, "install-strategy=linked\n");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-getkey",
+            "version": "1.0.0",
+            "dependencies": {
+                "@scope/lib": "^1.0.0",
+                "diamond-top": "^1.0.0",
+                "cyc-a": "^1.0.0",
+                "opt-consumer": "^1.0.0",
+                "opt-peer": "^1.0.0",
+                "my-alias": "npm:real-pkg@^1.0.0"
+            },
+            "devDependencies": { "dev-tool": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let vanilla = h.path("getkey-vanilla");
+    let hooked = h.path("getkey-hooked");
+    copy_dir_recursive(&template, &vanilla);
+    copy_dir_recursive(&template, &hooked);
+    h.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
+    let out = h.hooked(&hooked, &["install", "--no-audit", "--no-fund"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    if active_npm_has_cacheable_get_key() {
+        assert!(
+            stderr.contains("hook getKey cache applied"),
+            "npm {:?} ships a getKey text the hook must cache; add the new text to the hook (ADR \
+             0008) or confirm npm caches it itself:\n{stderr}",
+            npm_version()
+        );
+    } else {
+        assert!(!stderr.contains("hook getKey cache applied"), "{stderr}");
+    }
+    assert!(!store_names(&vanilla).is_empty());
+    assert_eq!(store_names(&vanilla), store_names(&hooked), "store names");
+    assert_eq!(
+        fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
+        "Hidden Lockfile"
+    );
+    assert_dir_parity(&vanilla, &hooked, "linked getKey cache");
+}

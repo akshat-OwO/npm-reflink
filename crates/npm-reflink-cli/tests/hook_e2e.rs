@@ -9977,3 +9977,180 @@ process.stdout.write(JSON.stringify({
         );
     }
 }
+
+/// The hook patches npm's `isolated-reifier.js` only for an exact `getKey` text it knows (ADR 0008).
+/// The patched `getKey` computes each node's key once while nothing changes, and returns npm's own
+/// key after any change to an input between calls, whatever code makes it.
+#[test]
+fn hook_caches_get_key_only_for_known_texts_and_until_inputs_change() {
+    const SCRIPT: &str = r#"
+const { patchIsolatedReifierSource: patch, GETKEY_TEXTS } = require(process.argv[1]);
+const header = [
+  "const { depth } = require('treeverse')",
+  "const crypto = require('node:crypto')",
+  '',
+].join('\n');
+const sourceOf = (text) => [
+  header + text,
+  '',
+  'module.exports = class {',
+  '  run (steps) {',
+  '    return steps.map(step => step(n => getKey(n)))',
+  '  }',
+  '}',
+  '',
+].join('\n');
+
+// treeverse's `depth`, counting walks.
+let walks = 0;
+const depth = ({ tree, getChildren, visit, leave }) => {
+  walks += 1;
+  const seen = new Set();
+  const walk = (node) => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    visit(node);
+    for (const child of getChildren(node) || []) walk(child);
+    leave(node);
+  };
+  walk(tree);
+};
+const load = (source) => {
+  const mod = { exports: {} };
+  const req = (id) => (id === 'treeverse' ? { depth } : require(id));
+  new Function('require', 'module', source)(req, mod);
+  return new mod.exports();
+};
+const graph = () => {
+  const leaf = { packageName: 'leaf', version: '1.0.0', resolved: 'r/leaf', dependencies: [] };
+  const other = { packageName: 'other', version: '1.0.0', resolved: 'r/other', dependencies: [] };
+  const mid = { packageName: 'mid', version: '2.0.0', resolved: 'r/mid', dependencies: [leaf] };
+  const top = { packageName: 'top', version: '3.0.0', resolved: 'r/top', dependencies: [mid] };
+  return { leaf, other, mid, top };
+};
+// Each scenario builds its steps on a fresh graph; a step calls `getKey` or changes the graph.
+const scenarios = {
+  repeated: (g) => [g.top, g.mid, g.top, g.leaf, g.mid, g.top, g.leaf].map((n) => (k) => k(n)),
+  resolvedChanges: (g) => [
+    (k) => k(g.top),
+    () => { g.leaf.resolved = 'r/leaf-2'; },
+    (k) => k(g.top),
+    (k) => k(g.leaf),
+  ],
+  versionChanges: (g) => [(k) => k(g.mid), () => { g.mid.version = '2.0.1'; }, (k) => k(g.mid)],
+  depPushed: (g) => [(k) => k(g.top), () => { g.leaf.dependencies.push(g.other); }, (k) => k(g.top)],
+  depsReplaced: (g) => [(k) => k(g.top), () => { g.mid.dependencies = [g.other]; }, (k) => k(g.top)],
+  depsReordered: (g) => [
+    (k) => k(g.top),
+    () => { g.mid.dependencies.push(g.other); },
+    (k) => k(g.top),
+    () => { g.mid.dependencies.reverse(); },
+    (k) => k(g.top),
+  ],
+  patchAdded: (g) => [
+    (k) => k(g.top),
+    () => { g.leaf.patched = { integrity: 'sha512-a' }; },
+    (k) => k(g.top),
+    () => { g.leaf.patched.integrity = 'sha512-b'; },
+    (k) => k(g.top),
+  ],
+  objectResolvedChanges: (g) => [
+    () => { g.leaf.resolved = new URL('https://r.example/leaf'); },
+    (k) => k(g.top),
+    () => { g.leaf.resolved.pathname = '/leaf-2'; },
+    (k) => k(g.top),
+  ],
+  sharedAndCyclic: (g) => [
+    () => { g.leaf.dependencies.push(g.top); g.other.dependencies.push(g.leaf); },
+    (k) => k(g.top),
+    (k) => k(g.other),
+    () => { g.top.resolved = 'r/top-2'; },
+    (k) => k(g.other),
+    (k) => k(g.leaf),
+  ],
+};
+const runAll = (source) => {
+  const obj = load(source);
+  const out = {};
+  for (const [name, build] of Object.entries(scenarios)) {
+    walks = 0;
+    const keys = obj.run(build(graph())).filter((k) => k !== undefined);
+    out[name] = { keys, walks };
+  }
+  return out;
+};
+
+const out = { texts: [] };
+for (const text of GETKEY_TEXTS) {
+  const original = sourceOf(text);
+  const patched = patch(original);
+  const entry = { applies: patched !== null };
+  if (patched !== null) {
+    // Only the `getKey` header line changes; the cache goes after the last line.
+    const lines = patched.split('\n');
+    entry.sameLines = original
+      .split('\n')
+      .every((line, i) => line === lines[i] || line === 'const getKey = (startNode) => {');
+    entry.npm = runAll(original);
+    entry.hook = runAll(patched);
+    entry.repatch = patch(patched);
+  }
+  out.texts.push(entry);
+}
+const text = GETKEY_TEXTS[0];
+out.rejected = {
+  changedBody: patch(sourceOf(text.replace("'shake256'", "'sha256'"))),
+  duplicated: patch(sourceOf(`${text}\n${text}`)),
+  noGetKey: patch(header),
+  notString: patch(undefined),
+};
+process.stdout.write(JSON.stringify(out));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let texts = report["texts"].as_array().unwrap();
+    assert_eq!(texts.len(), 2);
+    for entry in texts {
+        assert_eq!(entry["applies"], true, "{entry}");
+        assert_eq!(entry["sameLines"], true, "{entry}");
+        assert_eq!(entry["repatch"], serde_json::Value::Null, "{entry}");
+        let npm = entry["npm"].as_object().unwrap();
+        let hook = entry["hook"].as_object().unwrap();
+        for (name, expected) in npm {
+            // Every key is the one npm computes at that moment.
+            assert_eq!(hook[name]["keys"], expected["keys"], "{name}");
+        }
+        // Seven calls on three distinct nodes walk three times; npm walks seven.
+        assert_eq!(npm["repeated"]["walks"], 7);
+        assert_eq!(hook["repeated"]["walks"], 3);
+        // A change makes the next call compute again.
+        assert_eq!(hook["resolvedChanges"]["walks"], 3);
+        assert_ne!(
+            npm["resolvedChanges"]["keys"][0],
+            npm["resolvedChanges"]["keys"][1]
+        );
+        // An object npm stringifies can change in place, so such a graph is never cached.
+        assert_ne!(
+            npm["objectResolvedChanges"]["keys"][0],
+            npm["objectResolvedChanges"]["keys"][1]
+        );
+        assert_eq!(hook["objectResolvedChanges"]["walks"], 2);
+    }
+    for (case, value) in report["rejected"].as_object().unwrap() {
+        assert_eq!(
+            value,
+            &serde_json::Value::Null,
+            "{case} must not be patched"
+        );
+    }
+}
