@@ -309,17 +309,23 @@ function regressionTable(envs, baselines, baseLabel, verdicts) {
           const base = b.timings[repo]?.[scenario]?.[tool];
           const head = e.timings[repo]?.[scenario]?.[tool];
           if (!base || !head) continue;
-          const { delta } = compare(base, head);
-          let { verdict } = compare(base, head);
+          let { delta, verdict } = compare(base, head);
           let verdictCell = verdict;
+          // The regression's times and change: these rows' own, or with --verdicts the medians over
+          // the jobs that timed both builds, so the change matches the verdict.
+          let [baseRef, headRef] = [base, head];
           if (verdicts) {
             const v = verdicts.find((x) => x.env === e.label && x.repo === repo && x.scenario === scenario && x.tool === tool);
             verdict = v ? v.verdict : "n/a";
             verdictCell = v ? `${v.verdict} (${v.verdict === "faster" ? v.faster : v.slower}/${v.samples} jobs)` : "n/a";
+            if (v) {
+              delta = v.delta;
+              [baseRef, headRef] = [{ mean: v.baseMean }, { mean: v.headMean }];
+            }
           }
           const pct = `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`;
           rows.push([e.label, code(repo), code(scenario), toolLabel(tool, envs), secsSd(base), secsSd(head), verdict === "slower" ? `**${pct}**` : pct, verdictCell]);
-          if (verdict === "slower") regressions.push({ env: e.label, repo, scenario, tool, base, head, delta });
+          if (verdict === "slower") regressions.push({ env: e.label, repo, scenario, tool, base: baseRef, head: headRef, delta });
         }
       }
     }
@@ -493,7 +499,7 @@ if (regressionText) {
     `## Against ${baseLabel}`,
     "",
     verdicts
-      ? `npm-reflink ${baseLabel} timed in the same sample jobs as this build, in interleaved rounds of random order. The times are the quietest job's. *slower* is the verdict of the jobs: in most jobs that timed both builds, the mean grew by more than 3% and every run was slower than every ${baseLabel} run. *faster* is the reverse, and *n/a* means no job timed both.`
+      ? `npm-reflink ${baseLabel} timed in the same sample jobs as this build, in interleaved rounds of random order. The times are the quietest job's; the change is the median over the jobs that timed both builds. *slower* is the verdict of the jobs: in most jobs that timed both builds, the mean grew by more than 3% and every run was slower than every ${baseLabel} run. *faster* is the reverse, and *n/a* means no job timed both.`
       : `npm-reflink ${baseLabel} timed ${envs.every((e) => e.meta?.interleaved) ? "in the same pass as this build, in interleaved rounds of random order" : "in the same scratch directory, against the same mirror, right after this build"}. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
     "",
     regressionText,

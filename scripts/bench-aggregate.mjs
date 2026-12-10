@@ -234,13 +234,18 @@ function verdicts(label, samples) {
       for (const s of samples) {
         const head = s.timings[repo]?.[scenario]?.[variantOf(tool, a)];
         const base = s.timings[repo]?.[scenario]?.[variantOf(tool, b)];
-        if (head && base) per.push(compare(base.stats, head.stats));
+        if (head && base) per.push({ ...compare(base.stats, head.stats), baseMean: base.stats.mean, headMean: head.stats.mean });
       }
       if (per.length === 0) continue;
       const count = (v) => per.filter((p) => p.verdict === v).length;
       const [slower, faster] = [count("slower"), count("faster")];
       const verdict = slower * 2 > per.length ? "slower" : faster * 2 > per.length ? "faster" : "same";
-      out.push({ env: label, repo, scenario, tool, build: a, against: b, samples: per.length, slower, faster, delta: median(per.map((p) => p.delta)), verdict });
+      out.push({
+        env: label, repo, scenario, tool, build: a, against: b, samples: per.length, slower, faster, verdict,
+        delta: median(per.map((p) => p.delta)),
+        headMean: median(per.map((p) => p.headMean)),
+        baseMean: median(per.map((p) => p.baseMean)),
+      });
     }
   }
   return out;
@@ -337,7 +342,7 @@ if (opts.report) {
       if (v.build === head && v.against === opts.baseline) return [v];
       if (v.build === opts.baseline && v.against === head) {
         const verdict = v.verdict === "slower" ? "faster" : v.verdict === "faster" ? "slower" : v.verdict;
-        return [{ ...v, build: head, against: opts.baseline, verdict, slower: v.faster, faster: v.slower, delta: 1 / (1 + v.delta) - 1 }];
+        return [{ ...v, build: head, against: opts.baseline, verdict, slower: v.faster, faster: v.slower, delta: 1 / (1 + v.delta) - 1, headMean: v.baseMean, baseMean: v.headMean }];
       }
       return [];
     });
