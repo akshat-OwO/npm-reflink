@@ -72,22 +72,25 @@ jobs:
       bun: ${{ steps.versions.outputs.bun }}
     steps:
       # Each job would otherwise resolve "26" or "12" on its own, and macOS and Linux runners, or a
-      # release published mid-run, can pick different versions.
+      # release published mid-run, can pick different versions. setup-node resolves the Node input
+      # here, so every selector it accepts (26, 26.x, lts/*) still works; check-latest makes it
+      # take the newest matching release rather than whatever the runner image caches.
+      - name: Resolve the Node version
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node }}
+          check-latest: true
+
       - name: Resolve tool versions
         id: versions
         env:
-          NODE_SPEC: ${{ inputs.node }}
           NPM_SPEC: ${{ inputs.npm }}
           PNPM_SPEC: ${{ inputs.pnpm }}
           BUN_SPEC: ${{ inputs.bun }}
         run: |
           set -euo pipefail
-          node_version="$(curl -fsSL --retry 3 https://nodejs.org/dist/index.json \
-            | jq -r --arg s "$NODE_SPEC" 'map(.version | ltrimstr("v")) | map(select(. == $s or startswith($s + "."))) | first // empty')"
-          if [ -z "$node_version" ]; then
-            echo "::error::No Node release matches '${NODE_SPEC}'."
-            exit 1
-          fi
+          node_version="$(node --version)"
+          node_version="${node_version#v}"
           # The highest published version in a range; `npm view` lists every match.
           latest() { npm view "$1@$2" version --json | jq -r 'if type == "array" then last else . end'; }
           {
