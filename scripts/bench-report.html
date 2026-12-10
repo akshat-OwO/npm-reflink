@@ -111,7 +111,7 @@ const med = (t) => t ? (t.median ?? t.mean) : null;
 const envs = DATA.environments.map((e) => ({ ...e, base: DATA.baselines.find((b) => b.label === e.label) ?? null }));
 const get = (e, side, repo, sc, tool) => (side === "base" ? e.base : e)?.timings?.[repo]?.[sc]?.[tool] ?? null;
 const commit = [...new Set(envs.map((e) => e.meta?.npmReflinkCommit?.slice(0, 7)).filter(Boolean))].join(" / ") || "this build";
-const baseName = [...new Set(DATA.baselines.map((b) => b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") || "the baseline";
+const baseName = [...new Set(DATA.baselines.map((b) => b.meta?.displayName ?? b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") || "the baseline";
 const hasBase = DATA.baselines.length > 0;
 const v = envs[0]?.meta?.versions ?? {};
 const reg = envs[0]?.meta?.registry;

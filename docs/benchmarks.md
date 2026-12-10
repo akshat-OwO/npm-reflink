@@ -77,6 +77,10 @@ VS Code moved to pnpm in `1.146.0` and ships no `package-lock.json`. For `vscode
   - `npm-reflink`: `npm ci --ignore-scripts --no-audit --no-fund` with `NODE_OPTIONS=--require <hook>`. The binary is `--npm-reflink-bin`, `$NPM_REFLINK_BENCH_BIN`, or the release build in `${CARGO_TARGET_DIR:-target}/release/npm-reflink` (build it with `cargo build --release -p npm-reflink-cli`; inside the Lima VM, build it there). The harness writes the hook with `npm-reflink hook path` under a scratch `HOME`, and puts the Package Store (`NPM_REFLINK_DIR`) and npm cache in the tool's cache directory, so the real `~/.npm-reflink` is never touched. Before the `warm-worktree` timings it installs one worktree with `NPM_REFLINK_DEBUG=1` and prints whether the hook took the Fast-Path Install or fell back, to `results/<repo>-<scenario>-<tool>-path.log`. After the `repeat` timings it does the same in the timed worktree, so the probe adds no untimed install before the first sample.
   - `npm-reflink-install`: `npm install --ignore-scripts --no-audit --no-fund` with the hook, set up like `npm-reflink`, with its own Package Store and npm cache. It gets the same debug runs as `npm-reflink`. In `repeat` the Fast-Path Install compares `node_modules` against the Hidden Lockfile, and when the two match it exits without changing the tree. The one exception is a `.bin` link that npm's own repeat install re-points, which it re-points the same way. Its debug line then reads `fast-path status=noop`. Only then does the row measure a no-op: when the repo is ineligible for the Fast-Path Install (`gutenberg` on npm 10 and older npm 11, with `install-strategy=linked`), the row measures npm's own `npm install` with the Extract Hook. Check the `repeat` path log before comparing.
 - **Why there are two npm-reflink tools:** `npm ci` deletes and rebuilds `node_modules` on every run, so in `repeat` the `npm-reflink` row measures a full rebuild. `pnpm install` and `bun install` exit early when `node_modules` is already current. `npm-reflink-install` is the matching no-op for npm-reflink, so compare `repeat` against that row when its path log shows `fast-path status=noop`. In `cold` and `warm-worktree`, both npm-reflink tools start without `node_modules` and do the same work.
+- **Several builds in one pass (`--build <label>=<path>`):** each `--build` adds an npm-reflink build. The hooked tools then run once per build, each with its own hook, Package Store and npm cache, and their rows, caches, worktrees and path logs are named `<tool>@<label>`, such as `npm-reflink-install@main`. `--build-commit <label>=<sha>` gives the commit of a binary outside a git checkout of it. Without `--build`, the one build from `--npm-reflink-bin` keeps the plain tool names. Every build records its own mirror entries for its Resolution Prefetch guesses (family `npm-reflink@<label>`).
+- **Interleaved rounds (`--interleave`):** without it, each tool gets one hyperfine call with all its runs, one tool after another, so a change on the machine between two tools' turns, such as a noisy neighbor or a busy disk, shows up as a difference between them. With it, each scenario runs in rounds: every round times every tool and build once, in a new random order, and the rounds of each one are merged into one hyperfine JSON file. `--runs` and `--cold-runs` set the number of rounds, and the warmup runs only in the first round. Untimed setup (warming caches, path probes, seeding `repeat`) runs for all of them before the first round.
+- **Disk as the run goes (`--prune`):** runs the -nolock scenarios first and deletes their caches after them, then deletes each repo's clone, worktrees and caches once its disk use is measured. The registry mirror, lockfiles and results stay. The run then needs room for the largest repo's caches, not for every repo's.
+- **Preparing once (`--prepare-only`):** clones each repo, generates its lockfiles and, with `--registry mirror`, records the mirror for every selected tool and build, then stops without timing. A later run in the same `--work-dir`, or in a copy of its `npm-locks`, `pnpm-locks` and `registry` directories, reuses them, so separate machines install the same trees from the same packuments.
 - **Worktree normalization:** Every worktree has `packageManager`, `volta` and `devEngines.packageManager` removed from `package.json`, and `.nvmrc` and `.node-version` deleted, so toolchain shims (corepack, volta, version managers) run the Node and npm under test. `bench.sh` exits if `npm --version` differs inside a worktree.
 - **Clean environment:** `bench.sh` unsets `NODE_OPTIONS` and the `NPM_REFLINK*` variables at startup, so the npm, pnpm and bun baselines never load a hook from a shell set up by `npm-reflink enable`, and npm-reflink runs load only the scratch hook (its path quoted inside `NODE_OPTIONS`, so a `--work-dir` with spaces works).
 - **Config isolation:** No run reads the user's configuration. npm and pnpm get empty user and global npmrc files (`npm_config_userconfig`, `npm_config_globalconfig`), pnpm reads its global rc from an empty `XDG_CONFIG_HOME`, and bun runs with an empty `HOME`, because it reads `~/.npmrc` and `~/.bunfig.toml` and has no setting to move them. If bun does not start with an empty `HOME` (a toolchain shim may need it), `bench.sh` warns and keeps the real one. npm's update check is off (`npm_config_update_notifier=false`), so it never queries the registry during a run. All of this lives under `<work-dir>/isolation`.
@@ -86,7 +90,7 @@ VS Code moved to pnpm in `1.146.0` and ships no `package-lock.json`. For `vscode
   3. The timed runs install from the mirror on `127.0.0.1:<--registry-port>` (default 48731). Every new connection waits one round trip before its first request, every response waits one round trip before its first byte (`--rtt-ms`, default 50), and all responses share one bandwidth cap (`--bandwidth-mbit`, default 200), so a tool gains nothing by opening more connections. The mirror speaks plain HTTP, so there is no TLS handshake.
   4. The harness rewrites each worktree's `package-lock.json` so its tarball URLs point at the mirror, as a team that installs through a registry mirror commits them. Otherwise npm would rewrite each URL itself (`replace-registry-host`), which sends npm-reflink's Fast-Path to npm, and bun would fetch from `registry.npmjs.org`. npm gets the mirror as `npm_config_registry`, pnpm as `--registry`, and bun as `BUN_CONFIG_REGISTRY`.
   5. A request the mirror never recorded gets a 404 and a line in `<work-dir>/registry/misses.log`, and `bench.sh` rejects that scenario's timing for that tool: npm skips an optional package it can't fetch and still exits 0, so the run may have installed less than the others. It renames the hyperfine JSON to `*.rejected.json`, leaves the row out of the summary, and exits 1 after the suite. Every request is logged in `access.log`.
-- **Statistics and metadata:** the summary table reports hyperfine's mean, standard deviation, median, minimum and maximum, and the peak resident memory of the largest process (hyperfine 2 and later; `n/a` before). `results/run-meta.json` records the start and finish time, the host (OS, CPU, cores, memory, filesystem), the version of every tool, the commit of the npm-reflink build and whether its checkout had changes (taken from the git checkout that holds the binary; set `NPM_REFLINK_BENCH_COMMIT` for a binary from elsewhere, such as a release download; `scripts/bench-ab.sh` takes `NPM_REFLINK_BENCH_BASELINE_COMMIT` for its baseline), the registry mode and link settings, and the load average at the start and the end.
+- **Statistics and metadata:** the summary table reports hyperfine's mean, standard deviation, median, minimum and maximum, and the peak resident memory of the largest process (hyperfine 2 and later; `n/a` before). `results/run-meta.json` records the start and finish time, the host (OS, CPU, cores, memory, filesystem), the free disk at the start, the version of every tool, every npm-reflink build (`builds`: label, version, commit, and whether its checkout had changes, taken from the git checkout that holds the binary; set `NPM_REFLINK_BENCH_COMMIT` or `--build-commit` for a binary from elsewhere, such as a release download; `scripts/bench-ab.sh` takes `NPM_REFLINK_BENCH_BASELINE_COMMIT` for its baseline), whether the run was interleaved, the registry mode and link settings, and the load average at the start and the end. The top-level `npmReflinkCommit` names the first build. On Linux, `cpuStealPercent` is the share of CPU time the hypervisor took from the machine during the run: on a shared host, more than a few percent means the timings carry other tenants' load. On GitHub Actions, `host.ci` names the runner image.
 - **Read-only store cleanup:** Store Entries can be read-only (everywhere except macOS APFS), so the `cold` reset and `--clean` restore owner write permission before deleting.
 - **Disk usage per worktree (`du` vs `df` delta):** For each tool with a warm cache/store on the target mount, the harness creates a fresh worktree, runs `sync` (plus `btrfs filesystem sync` on Btrfs), records `df -Pk` used blocks, installs `node_modules`, syncs again, and compares `du -sk node_modules` (logical tree size) against the actual `df -Pk` allocated block delta. Copy-on-write clones (`clonefile`, `FICLONE`) and hardlinks report the full logical size in `du`, while the `df` delta captures the actual new blocks allocated per worktree.
 
@@ -115,6 +119,12 @@ scripts/bench.sh --repo gutenberg --quick
 scripts/bench.sh --repo vscode --quick
 scripts/bench.sh --lima --mount /mnt/xfs --quick
 
+# Time three npm-reflink builds against npm, pnpm and bun in interleaved rounds,
+# deleting each repo's caches when it is done
+scripts/bench.sh --registry mirror --interleave --prune \
+  --build main=/tmp/main/npm-reflink --build release=/tmp/v0.4.0/npm-reflink \
+  --build-commit release=<sha>
+
 # Clean up scratch clones, worktrees, and caches
 scripts/bench.sh --clean
 scripts/bench.sh --lima --clean
@@ -138,7 +148,36 @@ scripts/bench.sh --repo git-deps --runs 12 \
 
 ## Release benchmarks
 
-A release runs the full suite on four filesystems, each with the previous release as a baseline:
+### On GitHub Actions (`.github/workflows/benchmark.yml`)
+
+The `Benchmark` workflow runs on demand (**Actions → Benchmark → Run workflow**, or `gh workflow run benchmark.yml`) on GitHub's free hosted runners. It times npm, pnpm, bun and npm-reflink at `main`, at the latest release and, when the `commit` input names one, at that commit too, such as a pull request's head. The other inputs pick the project, the scenario, the filesystems, the number of sample jobs (default 3) and the node, npm, pnpm and bun versions.
+
+| Job | Runs on | Does |
+| --- | --- | --- |
+| `resolve` | Linux | Resolves `main`, the latest release tag and the commit to SHAs, and builds the job matrices. |
+| `build` | one per OS | Builds `main` and the commit in release mode, and downloads the release archive and checks its checksum. |
+| `lockfiles` | Linux | Generates the lockfiles once from the live registry (`bench.sh --prepare-only --registry live`). |
+| `prepare` | one per OS | Records the registry mirror with every tool and build (`bench.sh --prepare-only --registry mirror`). Each OS records its own, since npm, pnpm and bun fetch platform-specific optional packages. |
+| `bench` | filesystem × sample | Frees disk, mounts the filesystem, and runs `scripts/bench-ci/run-sample.sh`: `bench.sh --registry mirror --interleave --prune`, one repo at a time. |
+| `report` | Linux | Runs `scripts/bench-aggregate.mjs` and `scripts/bench-report.mjs` over every sample, writes the verdicts and the report's tables to the job summary, and uploads the `benchmark-report` artifact. |
+
+| Filesystem | Runner | Work directory |
+| --- | --- | --- |
+| APFS | `macos-latest` (Apple Silicon) | the runner's disk |
+| ext4 | `ubuntu-latest` | the runner's ext4 disk with the most free space, `/` or `/mnt` |
+| Btrfs, XFS (`reflink=1`) | `ubuntu-latest` | a loop device (direct I/O when the kernel allows it) on a sparse image on that disk, sized to its free space |
+
+Disk: `scripts/bench-ci/free-disk.sh` runs before anything is timed. On Linux it deletes preinstalled toolchains the benchmark never uses (.NET, Android, Haskell, CodeQL, Java) and Docker images. On macOS it deletes Android, extra Xcode versions and simulator runtimes one at a time, only until enough is free, because deleting on APFS is slow. The job fails at that point when less than 40 GiB (35 GiB on APFS) is free, instead of halfway through a run. `--prune` then deletes each repo's caches before the next repo starts.
+
+How to read the results:
+
+- **Builds against each other.** Every sample job timed all builds in the same rounds on one machine, so a build-against-build comparison within a job is fair even on a shared runner. `verdicts.md` judges each case per job with the report's test (mean more than 3% higher and the ranges of runs don't overlap), and confirms a slowdown only when most jobs agree. The workflow fails when the judged build is confirmed slower than another build: the commit when one is given, otherwise `main`.
+- **Absolute times.** Hosted runners share hosts with other tenants, and the CPU model can change between jobs. For each project and scenario, the report takes every row from the quietest sample job, the one with the lowest geometric mean of medians, because noise only adds time, and takes the whole row from one job so the tools in it stay comparable. `bench-aggregate.mjs` drops samples whose CPU model or core count differs from the largest group. The numbers describe a GitHub-hosted runner, not a developer machine: the free macOS runner has 3 cores, so absolute times are higher than on most Macs.
+- **What to commit.** Download `benchmark-report`, copy `benchmark_<date>.md`, `.json` and `.html` into `benchmarks/`, and write the notes. The per-build results directories are in `aggregate/`, if you want to rerun `bench-report.mjs` with `--readme`.
+
+### On your own machines (`scripts/bench-ab.sh`)
+
+For a machine you control, run the suite on each filesystem with the previous release as a baseline:
 
 | Filesystem | Where | How |
 | --- | --- | --- |
@@ -148,20 +187,17 @@ A release runs the full suite on four filesystems, each with the previous releas
 - Run one benchmark at a time on a machine. A VM on the Mac shares its CPUs with the APFS run.
 - Use the same node, npm, pnpm, bun and hyperfine versions on every machine. `results/run-meta.json` records them, and the report prints them per filesystem.
 
-`scripts/bench-ab.sh` runs `scripts/bench.sh --registry mirror` twice in one scratch directory:
-
-1. The build under test, with every tool, into `<work-dir>/results-head`.
-2. The baseline build (`--baseline-bin`), with `npm-reflink` and `npm-reflink-install` only, into `<work-dir>/results-baseline`. Each pass starts from an empty Package Store and npm cache, and replays the same mirror.
+`scripts/bench-ab.sh` runs `scripts/bench.sh --registry mirror --interleave` once per repo, with the build under test as `--build head=...` and the baseline as `--build baseline=...`. Both builds and every other tool share each round, in random order, in one scratch directory and against one recorded mirror, each build with its own Package Store and npm cache. `scripts/bench-aggregate.mjs --split` then writes `<work-dir>/results-head` (every tool, with the build under test) and `<work-dir>/results-baseline` (the baseline's rows) for `bench-report.mjs`.
 
 ```bash
 # macOS (APFS)
 cargo build --release -p npm-reflink-cli
 scripts/bench-ab.sh --work-dir /tmp/bench-apfs \
-  --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.2.0/npm-reflink
+  --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.4.0/npm-reflink
 
 # Linux, with the filesystem under test mounted at /mnt/xfs
 scripts/bench-ab.sh --work-dir /mnt/xfs/bench \
-  --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.2.0/npm-reflink
+  --npm-reflink-bin target/release/npm-reflink --baseline-bin /path/to/v0.4.0/npm-reflink
 ```
 
 ## Recording a run

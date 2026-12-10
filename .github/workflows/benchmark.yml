@@ -1,0 +1,475 @@
+name: Benchmark
+
+# Times npm, pnpm, bun and npm-reflink on GitHub's free hosted runners, per filesystem: npm-reflink
+# at main, at the latest release and, when given, at one more commit, such as a pull request's
+# head. Each sample job times every tool and build in interleaved rounds of random order on one
+# machine, so builds are compared within a job. The report takes each row from the quietest job
+# and confirms a slowdown only when most jobs agree. docs/benchmarks.md describes the method.
+#
+#   resolve -> build (per OS) + lockfiles -> prepare (per OS) -> bench (filesystem x sample) -> report
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Also time this commit: a SHA, branch or tag. Empty times main and the latest release only."
+        type: string
+        default: ""
+      repo:
+        description: "Project to time"
+        type: choice
+        options: [all, t3, typescript, gutenberg, vscode]
+        default: all
+      scenario:
+        description: "Scenario to time"
+        type: choice
+        options: [all, cold, cold-nolock, warm-worktree, warm-nolock, repeat, update]
+        default: all
+      samples:
+        description: "Sample jobs per filesystem"
+        type: choice
+        options: ["1", "2", "3", "4", "5"]
+        default: "3"
+      filesystems:
+        description: "Filesystems, comma-separated: apfs, ext4, btrfs, xfs"
+        type: string
+        default: "apfs,ext4,btrfs,xfs"
+      node:
+        description: "Node version"
+        type: string
+        default: "26"
+      npm:
+        description: "npm version or range"
+        type: string
+        default: "12"
+      pnpm:
+        description: "pnpm version or range"
+        type: string
+        default: "12"
+      bun:
+        description: "bun version or range"
+        type: string
+        default: "1.4"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: resolve builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      main: ${{ steps.builds.outputs.main }}
+      release: ${{ steps.builds.outputs.release }}
+      release_tag: ${{ steps.builds.outputs.release_tag }}
+      commit: ${{ steps.builds.outputs.commit }}
+      platforms: ${{ steps.matrix.outputs.platforms }}
+      bench: ${{ steps.matrix.outputs.bench }}
+      filesystems: ${{ steps.matrix.outputs.filesystems }}
+    steps:
+      - name: Resolve main, the latest release and the commit
+        id: builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_INPUT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          main="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
+          tag="$(gh release view --repo "$REPO" --json tagName --jq .tagName)"
+          release="$(gh api "repos/${REPO}/commits/${tag}" --jq .sha)"
+          commit=""
+          if [ -n "$COMMIT_INPUT" ]; then
+            commit="$(gh api "repos/${REPO}/commits/${COMMIT_INPUT}" --jq .sha)"
+            if [ "$commit" = "$main" ] || [ "$commit" = "$release" ]; then
+              echo "::notice::${COMMIT_INPUT} is main or ${tag}; it is timed once."
+              commit=""
+            fi
+          fi
+          {
+            echo "main=${main}"
+            echo "release=${release}"
+            echo "release_tag=${tag}"
+            echo "commit=${commit}"
+          } >> "$GITHUB_OUTPUT"
+          echo "main ${main}, ${tag} ${release}, commit ${commit:-none}"
+
+      - name: Build the job matrices
+        id: matrix
+        env:
+          FILESYSTEMS: ${{ inputs.filesystems }}
+          SAMPLES: ${{ inputs.samples }}
+        run: |
+          set -euo pipefail
+          # Each filesystem's runner, platform, report label and the free disk its job needs.
+          # Clones and hardlinks make APFS need less than ext4, where npm's own trees are copies.
+          defs='{
+            "apfs":  {"os": "macos-latest",  "platform": "darwin-arm64", "target": "aarch64-apple-darwin",     "label": "macOS APFS",            "min_free_gib": 35},
+            "ext4":  {"os": "ubuntu-latest", "platform": "linux-x64",    "target": "x86_64-unknown-linux-gnu", "label": "Linux ext4",            "min_free_gib": 40},
+            "btrfs": {"os": "ubuntu-latest", "platform": "linux-x64",    "target": "x86_64-unknown-linux-gnu", "label": "Linux Btrfs",           "min_free_gib": 40},
+            "xfs":   {"os": "ubuntu-latest", "platform": "linux-x64",    "target": "x86_64-unknown-linux-gnu", "label": "Linux XFS (reflink=1)", "min_free_gib": 40}
+          }'
+          fs_json="$(jq -cn --arg list "$FILESYSTEMS" '$list | split(",") | map(gsub("\\s"; "")) | map(select(. != "")) | unique')"
+          bad="$(jq -r --argjson defs "$defs" --argjson fs "$fs_json" -n '$fs - ($defs | keys) | join(", ")')"
+          if [ -n "$bad" ] || [ "$fs_json" = "[]" ]; then
+            echo "::error::Unknown or no filesystems: '${bad}'. Use apfs, ext4, btrfs and xfs."
+            exit 1
+          fi
+          bench="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" --argjson n "$SAMPLES" \
+            '[$fs[] as $f | range(1; $n + 1) as $s | $defs[$f] + {fs: $f, sample: $s}]')"
+          platforms="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" \
+            '[$fs[] | $defs[.] | {os, platform, target}] | unique_by(.platform)')"
+          filesystems="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" '[$fs[] as $f | {fs: $f, label: $defs[$f].label}]')"
+          {
+            echo "bench=${bench}"
+            echo "platforms=${platforms}"
+            echo "filesystems=${filesystems}"
+          } >> "$GITHUB_OUTPUT"
+          echo "bench jobs: $(jq length <<< "$bench"), platforms: ${platforms}"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.platforms) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.main }}
+          path: src/main
+
+      - name: Checkout the commit
+        if: needs.resolve.outputs.commit != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: src/commit
+
+      - name: Install Rust toolchain
+        working-directory: src/main
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench-${{ matrix.platform }}
+          workspaces: src/main -> ../../target
+
+      - name: Build main and the commit
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          labels=(main)
+          if [ -n "$COMMIT" ]; then labels+=(commit); fi
+          for label in "${labels[@]}"; do
+            (
+              cd "src/${label}"
+              # Each checkout's rust-toolchain.toml picks its own toolchain.
+              rustup toolchain install --profile minimal
+              cargo build --release -p npm-reflink-cli
+            )
+            mkdir -p "bins/${label}"
+            cp "${CARGO_TARGET_DIR}/release/npm-reflink" "bins/${label}/npm-reflink"
+            "bins/${label}/npm-reflink" --version
+          done
+
+      - name: Download the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl bins/release
+          gh release download "$TAG" --repo "$REPO" --dir dl \
+            --pattern "npm-reflink-${TARGET}.tar.gz" --pattern "npm-reflink-${TARGET}.tar.gz.sha256"
+          (
+            cd dl
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "npm-reflink-${TARGET}.tar.gz.sha256"
+            else
+              shasum -a 256 -c "npm-reflink-${TARGET}.tar.gz.sha256"
+            fi
+          )
+          tar -xzf "dl/npm-reflink-${TARGET}.tar.gz" -C bins/release npm-reflink
+          bins/release/npm-reflink --version
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: bins-${{ matrix.platform }}
+          path: bins/
+          retention-days: 3
+
+  lockfiles:
+    name: lockfiles
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install tools
+        uses: ./.github/actions/bench-tools
+        with:
+          node: ${{ inputs.node }}
+          npm: ${{ inputs.npm }}
+          pnpm: ${{ inputs.pnpm }}
+          bun: ${{ inputs.bun }}
+
+      # Generated once from the live registry and shared, so every platform and sample installs
+      # the same trees.
+      - name: Generate lockfiles
+        env:
+          REPO_INPUT: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+          scripts/bench.sh --prepare-only --prune --registry live --tool pnpm \
+            --repo "$REPO_INPUT" --work-dir "$RUNNER_TEMP/bench-prep"
+          rm -rf "$RUNNER_TEMP/bench-prep/isolation"
+          find "$RUNNER_TEMP/bench-prep" -name '*.yaml' -o -name '*.json' | sort
+
+      - name: Upload lockfiles
+        uses: actions/upload-artifact@v7
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/bench-prep/
+          retention-days: 3
+
+  prepare:
+    name: prepare (${{ matrix.platform }})
+    needs: [resolve, build, lockfiles]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.platforms) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install tools
+        uses: ./.github/actions/bench-tools
+        with:
+          node: ${{ inputs.node }}
+          npm: ${{ inputs.npm }}
+          pnpm: ${{ inputs.pnpm }}
+          bun: ${{ inputs.bun }}
+
+      - name: Claim the work directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-prep"
+          touch "$RUNNER_TEMP/bench-prep/.npm-reflink-bench"
+
+      - name: Download lockfiles
+        uses: actions/download-artifact@v8
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/bench-prep
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: bins-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bins
+
+      # Records every registry response each tool and build fetches, once per platform: npm, pnpm
+      # and bun fetch platform-specific optional packages. The sample jobs replay it.
+      - name: Record the registry mirror
+        env:
+          REPO_INPUT: ${{ inputs.repo }}
+          SCENARIO_INPUT: ${{ inputs.scenario }}
+          MAIN: ${{ needs.resolve.outputs.main }}
+          RELEASE: ${{ needs.resolve.outputs.release }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          bins="$RUNNER_TEMP/bins"
+          chmod +x "$bins"/*/npm-reflink
+          builds=()
+          if [ -n "$COMMIT" ]; then
+            builds+=(--build "commit=${bins}/commit/npm-reflink" --build-commit "commit=${COMMIT}")
+          fi
+          builds+=(--build "main=${bins}/main/npm-reflink" --build-commit "main=${MAIN}")
+          builds+=(--build "release=${bins}/release/npm-reflink" --build-commit "release=${RELEASE}")
+          scripts/bench.sh --prepare-only --prune --registry mirror \
+            --repo "$REPO_INPUT" --scenario "$SCENARIO_INPUT" --work-dir "$RUNNER_TEMP/bench-prep" "${builds[@]}"
+          prep="$RUNNER_TEMP/bench-prep"
+          rm -rf "$prep/isolation" "$prep/npm-reflink-hook" "$prep/registry/record-cache"
+          rm -f "$prep"/registry/*.log
+          du -sh "$prep"/*
+
+      - name: Upload the mirror and lockfiles
+        uses: actions/upload-artifact@v7
+        with:
+          name: prep-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bench-prep/
+          # Tarballs and packuments are gzip already.
+          compression-level: 0
+          retention-days: 3
+
+  bench:
+    name: bench (${{ matrix.fs }}, sample ${{ matrix.sample }})
+    needs: [resolve, build, prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.bench) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Before anything is timed: deleting toolchains is heavy disk work.
+      - name: Free disk
+        run: scripts/bench-ci/free-disk.sh "${{ matrix.min_free_gib }}"
+
+      - name: Install tools
+        uses: ./.github/actions/bench-tools
+        with:
+          node: ${{ inputs.node }}
+          npm: ${{ inputs.npm }}
+          pnpm: ${{ inputs.pnpm }}
+          bun: ${{ inputs.bun }}
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: bins-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bins
+
+      - name: Mount ${{ matrix.fs }}
+        run: |
+          set -euo pipefail
+          work="$(scripts/bench-ci/mount-fs.sh "${{ matrix.fs }}")"
+          touch "${work}/.npm-reflink-bench"
+          echo "BENCH_WORK=${work}" >> "$GITHUB_ENV"
+
+      - name: Download the mirror and lockfiles
+        uses: actions/download-artifact@v8
+        with:
+          name: prep-${{ matrix.platform }}
+          path: ${{ env.BENCH_WORK }}
+
+      - name: Benchmark
+        env:
+          REPO_INPUT: ${{ inputs.repo }}
+          SCENARIO_INPUT: ${{ inputs.scenario }}
+          MAIN: ${{ needs.resolve.outputs.main }}
+          RELEASE: ${{ needs.resolve.outputs.release }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          bins="$RUNNER_TEMP/bins"
+          chmod +x "$bins"/*/npm-reflink
+          # The same --build order as the prepare job: the first build is the one judged.
+          builds=()
+          if [ -n "$COMMIT" ]; then
+            builds+=(--build "commit=${bins}/commit/npm-reflink" --build-commit "commit=${COMMIT}")
+          fi
+          builds+=(--build "main=${bins}/main/npm-reflink" --build-commit "main=${MAIN}")
+          builds+=(--build "release=${bins}/release/npm-reflink" --build-commit "release=${RELEASE}")
+          scripts/bench-ci/run-sample.sh "$BENCH_WORK" "$REPO_INPUT" "$SCENARIO_INPUT" "${builds[@]}"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.fs }}-${{ matrix.sample }}
+          path: ${{ env.BENCH_WORK }}/results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: report
+    needs: [resolve, bench]
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node }}
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: samples
+
+      - name: Aggregate samples and write the report
+        id: report
+        env:
+          FILESYSTEMS: ${{ needs.resolve.outputs.filesystems }}
+          MAIN: ${{ needs.resolve.outputs.main }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS=$'\t' read -r fs label; do
+            dirs=()
+            for d in samples/results-"${fs}"-*/; do
+              [ -f "${d}run-meta.json" ] && dirs+=("${d%/}")
+            done
+            if [ "${#dirs[@]}" -eq 0 ]; then
+              echo "::warning::No results for ${label}."
+              continue
+            fi
+            args+=("${label}=$(IFS=,; echo "${dirs[*]}")")
+          done < <(jq -r '.[] | [.fs, .label] | @tsv' <<< "$FILESYSTEMS")
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::No sample job produced results."
+            exit 1
+          fi
+          head=main baseline=release
+          display=(--display "main=main (${MAIN:0:7})" --display "release=${TAG}")
+          if [ -n "$COMMIT" ]; then
+            head=commit baseline=main
+            display+=(--display "commit=${COMMIT:0:7}")
+          fi
+          out="report/benchmark_$(date -u +%Y-%m-%d_%H%M)"
+          mkdir -p report
+          # Exit 1 is the gate: the judged build is confirmed slower somewhere. Anything else failed.
+          rc=0
+          node scripts/bench-aggregate.mjs --out report/aggregate --report "$out" \
+            --head "$head" --baseline "$baseline" --gate "${display[@]}" "${args[@]}" || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            exit "$rc"
+          fi
+          echo "gate=$([ "$rc" -eq 1 ] && echo fail || echo pass)" >> "$GITHUB_OUTPUT"
+          {
+            cat report/aggregate/verdicts.md
+            echo
+            if [ -f "${out}.md" ]; then
+              sed -n '/^## Machines/,$p' "${out}.md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-report
+          path: report/
+          retention-days: 90
+
+      - name: Fail on a confirmed slowdown
+        if: steps.report.outputs.gate == 'fail'
+        run: |
+          echo "::error::The judged build is confirmed slower than another build in some cases; see the summary."
+          exit 1

@@ -15,7 +15,8 @@ Every performance change reports the cold rows (`cold`, `cold-nolock`) next to t
 
 ## Compare branch and main fairly
 
-- For a before-and-after against a release, use `scripts/bench-ab.sh`.
+- For a before-and-after against a release, use `scripts/bench-ab.sh`. It times both builds in one interleaved pass (`bench.sh --build ... --interleave`).
+- To compare a pull request with `main` and the latest release on every filesystem without a quiet machine of your own, run the `Benchmark` workflow with the PR's head commit as `commit` (`gh workflow run benchmark.yml -f commit=<sha>`). Trust its build-against-build verdicts, not its absolute times: hosted runners are shared. `docs/benchmarks.md` explains how it judges.
 - For a smaller comparison you drive yourself, build both binaries in release mode, give each its own Package Store and npm cache on the same filesystem, and interleave runs of the two, alternating which goes first. Machine state drifts between sessions, so two sessions of the same binary can differ by more than the effect being measured.
 - Report the spread (standard deviation or a confidence interval). A difference inside the spread is no change, not a win.
 - Before trusting an npm-reflink row, read its path log: it must show `fast-path status=done` (or `noop` for `repeat`). A row that fell back measures npm's normal path.

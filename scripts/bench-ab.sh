@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Times the build under test with every tool, then a baseline npm-reflink build (such as the
-# previous release) with the two hooked tools, in the same scratch directory and against the same
-# recorded registry mirror. Writes <work-dir>/results-head and <work-dir>/results-baseline for
-# scripts/bench-report.mjs.
+# Times the build under test and a baseline npm-reflink build (such as the previous release) in
+# one pass of scripts/bench.sh: each round runs every tool and both builds once, in a new random
+# order (--interleave), in the same scratch directory and against the same recorded registry
+# mirror. Each build gets its own hook, Package Store and npm cache. Writes
+# <work-dir>/results-head (every tool, with the build under test) and <work-dir>/results-baseline
+# (the baseline's rows) for scripts/bench-report.mjs.
 #
 #   scripts/bench-ab.sh --work-dir <dir> --npm-reflink-bin <head> --baseline-bin <baseline> \
 #     [scripts/bench.sh options...]
 #
-# Runs with --registry mirror. Extra options (--repo, --scenario, --runs, ...) go to every pass.
-# bench.sh records each build's commit from the git checkout that holds its binary. For a binary
-# from elsewhere, set NPM_REFLINK_BENCH_COMMIT for the build under test and
+# Runs with --registry mirror and --interleave. Extra options (--repo, --scenario, --runs, ...) go
+# to every pass. bench.sh records each build's commit from the git checkout that holds its binary.
+# For a binary from elsewhere, set NPM_REFLINK_BENCH_COMMIT for the build under test and
 # NPM_REFLINK_BENCH_BASELINE_COMMIT for the baseline.
 set -uo pipefail
 
@@ -44,24 +46,34 @@ mkdir -p "$work"
 touch "${work}/${WORK_DIR_MARKER}"
 
 log() { echo "=== $(date -u +%FT%TZ) $*"; }
-bench() { "${SCRIPT_DIR}/bench.sh" --registry mirror --work-dir "$work" "$@" ${rest[@]+"${rest[@]}"}; }
-# The baseline must not read the Package Store, npm cache or hook the other build left.
-# Store Entries are read-only, so restore owner write permission before deleting:
-# a plain `rm -rf` leaves most of the store behind for the warm scenarios to read.
-drop_hooked_state() {
-  local dir
-  for dir in "$work"/caches/*/npm-reflink "$work"/caches/*/npm-reflink-nolock \
-    "$work"/caches/*/npm-reflink-install "$work"/caches/*/npm-reflink-install-nolock \
-    "$work/npm-reflink-hook"; do
-    [ -e "$dir" ] || continue
-    chmod -R u+w "$dir" 2>/dev/null || true
-    rm -rf "$dir"
-    if [ -e "$dir" ]; then
-      echo "ERROR: could not delete ${dir}; the baseline would read it." >&2
-      exit 1
-    fi
-  done
+builds=(--build "head=${head_bin}" --build "baseline=${base_bin}")
+if [ -n "${NPM_REFLINK_BENCH_COMMIT:-}" ]; then
+  builds+=(--build-commit "head=${NPM_REFLINK_BENCH_COMMIT}")
+fi
+if [ -n "${NPM_REFLINK_BENCH_BASELINE_COMMIT:-}" ]; then
+  builds+=(--build-commit "baseline=${NPM_REFLINK_BENCH_BASELINE_COMMIT}")
+fi
+bench() {
+  # --build replaces NPM_REFLINK_BENCH_BIN, which bench.sh refuses next to it.
+  env -u NPM_REFLINK_BENCH_BIN -u NPM_REFLINK_BENCH_COMMIT "${SCRIPT_DIR}/bench.sh" \
+    --registry mirror --interleave --work-dir "$work" "${builds[@]}" "$@" ${rest[@]+"${rest[@]}"}
 }
+
+# The builds' caches, hooks and mirror markers are keyed by the labels head and baseline, not by
+# the binaries, so a rerun in the same work dir with a rebuilt head or another baseline would read
+# the previous binaries' Package Stores and npm caches. Start every run without them. Store Entries
+# are read-only, so restore owner write permission before deleting. Dropping the markers makes
+# each build record its own Resolution Prefetch guesses into the mirror again.
+for dir in "$work"/caches/*/npm-reflink*@* "$work/npm-reflink-hook"; do
+  [ -e "$dir" ] || continue
+  chmod -R u+w "$dir" 2>/dev/null || true
+  rm -rf "$dir"
+  if [ -e "$dir" ]; then
+    echo "ERROR: could not delete ${dir}; this run would read the previous build's state." >&2
+    exit 1
+  fi
+done
+rm -f "$work"/registry/recorded/*-npm-reflink@*
 
 status=0
 # A failed install stops bench.sh. Run each repo on its own, so one failure doesn't cost the
@@ -71,41 +83,24 @@ for arg in ${rest[@]+"${rest[@]}"}; do
   case "$arg" in --repo | --quick) repos=("") ;; esac
 done
 
-# bench_each <dest> <tool|all> <bench.sh args...>: runs bench.sh once per repo and collects the
-# results in <dest>. With a tool name, only that tool's files are kept, since every pass
-# rewrites the per-repo TSVs.
-bench_each() {
-  local dest="$1" tool="$2" repo
-  shift 2
-  mkdir -p "$dest"
-  for repo in "${repos[@]}"; do
-    rm -rf "$work/results"
-    if ! bench "$@" ${repo:+--repo "$repo"}; then
-      status=1
-      log "failed: ${repo:-selected repos}: $*"
-    fi
-    [ -d "$work/results" ] || continue
-    if [ "$tool" = all ]; then
-      cp -R "$work/results/." "$dest/"
-    else
-      cp "$work"/results/*-"$tool".json "$work"/results/*-"$tool"-path.log "$dest/" 2>/dev/null || true
-      cp "$work/results/run-meta.json" "$dest/run-meta.json" 2>/dev/null || true
-    fi
-  done
+all="$work/results-all"
+rm -rf "$work/results-head" "$work/results-baseline" "$all" "$work/results"
+mkdir -p "$all"
+for repo in "${repos[@]}"; do
+  log "head and baseline, interleaved: ${repo:-selected repos}"
+  if ! bench ${repo:+--repo "$repo"}; then
+    status=1
+    log "failed: ${repo:-selected repos}"
+  fi
+  [ -d "$work/results" ] || continue
+  cp -R "$work/results/." "$all/"
   rm -rf "$work/results"
-}
-
-rm -rf "$work/results-head" "$work/results-baseline"
-log "build under test: all tools"
-bench_each "$work/results-head" all --npm-reflink-bin "$head_bin"
-
-for tool in npm-reflink npm-reflink-install; do
-  drop_hooked_state
-  log "baseline: ${tool}"
-  # The head's commit override must not label the baseline.
-  NPM_REFLINK_BENCH_COMMIT="${NPM_REFLINK_BENCH_BASELINE_COMMIT:-}" \
-    bench_each "$work/results-baseline" "$tool" --npm-reflink-bin "$base_bin" --tool "$tool"
 done
-drop_hooked_state
+
+# Split the rows of the two builds into the two directories bench-report.mjs reads.
+if [ -f "$all/run-meta.json" ]; then
+  node "${SCRIPT_DIR}/bench-aggregate.mjs" --split "$all" --out "$work" || status=1
+fi
+rm -rf "$all"
 log "done (exit ${status})"
 exit "$status"
