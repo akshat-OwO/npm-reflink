@@ -402,6 +402,25 @@ pub fn relink_bins(
     Ok(relinked)
 }
 
+/// Fixes the target of each bin in `bins` that exists in the live tree at `cwd`, as `bin-links`
+/// does when it links a package's bins: marks it executable and rewrites a Windows hashbang. An
+/// in-place update calls it for the packages it materialized, whose links may already be in place
+/// (so [`relink_bins`] leaves them, and their targets, alone).
+pub fn fix_bin_targets(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    umask: Umask,
+) -> Result<(), BinLinksError> {
+    for bin in bins {
+        let pkg_root = join_posix(cwd, bin.package_rel());
+        let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+        if bin_target_exists(&pkg_root, &target_abs, bin)? {
+            fix_bin_target(&target_abs, umask)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rejects a bin link [`plan_bin_links`] would never plan: one whose paths leave `cwd`, whose
 /// `.bin` entry isn't in its `.bin` directory, or whose symlink text isn't derived from its owner
 /// and target.
