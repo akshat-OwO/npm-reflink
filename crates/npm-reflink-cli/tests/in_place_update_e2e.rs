@@ -254,12 +254,28 @@ mod in_place {
 
         /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`.
         fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> (String, String) {
+            self.project_files_with(name, deps, false)
+        }
+
+        /// [`Harness::project_files`], with the workspace [`write_workspace`] writes when
+        /// `workspace` is set.
+        fn project_files_with(
+            &self,
+            name: &str,
+            deps: &[(&str, &str)],
+            workspace: bool,
+        ) -> (String, String) {
             let dir = self.dir(name);
             let deps: serde_json::Map<String, Value> = deps
                 .iter()
                 .map(|(name, range)| ((*name).to_owned(), json!(range)))
                 .collect();
-            let manifest = json!({ "name": "in-place", "version": "1.0.0", "dependencies": deps });
+            let mut manifest =
+                json!({ "name": "in-place", "version": "1.0.0", "dependencies": deps });
+            if workspace {
+                manifest["workspaces"] = json!(["packages/*"]);
+                write_workspace(&dir);
+            }
             fs::write(
                 dir.join("package.json"),
                 serde_json::to_string_pretty(&manifest).unwrap() + "\n",
@@ -271,6 +287,25 @@ mod in_place {
                 fs::read_to_string(dir.join("package-lock.json")).unwrap(),
             )
         }
+    }
+
+    /// The workspace `packages/ws`, which declares the `ws-tool` command.
+    fn write_workspace(dir: &Path) {
+        let ws = dir.join("packages/ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("package.json"),
+            serde_json::to_string_pretty(
+                &json!({ "name": "ws", "version": "1.0.0", "bin": { "ws-tool": "cli.js" } }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            ws.join("cli.js"),
+            "#!/usr/bin/env node\nconsole.log('ws');\n",
+        )
+        .unwrap();
     }
 
     fn write_project(dir: &Path, (manifest, lock): &(String, String)) {
@@ -455,5 +490,66 @@ mod in_place {
             targets.push(dir);
         }
         assert_projects_match(&targets[0], &targets[1]);
+    }
+
+    /// `bin-links` fixes a bin's target only when it links it. Adding an unrelated package leaves
+    /// a workspace's link in place, so its script keeps its bytes and mode, CRLF hashbang
+    /// included.
+    #[test]
+    fn in_place_update_leaves_a_linked_workspace_bin_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.project_files_with("gen-ws-one", &[("keep", "^1.0.0")], true);
+        let two = h.project_files_with(
+            "gen-ws-two",
+            &[("keep", "^1.0.0"), ("added", "^1.0.0")],
+            true,
+        );
+        let edited = "#!/usr/bin/env node\r\nconsole.log('edited');\r\n";
+        let mut dirs = Vec::new();
+        for (name, is_hooked) in [("ws-vanilla", false), ("ws-hooked", true)] {
+            let dir = h.dir(name);
+            write_workspace(&dir);
+            write_project(&dir, &one);
+            h.npm(&dir, is_hooked, &["ci"]);
+            // Rewriting the file in place leaves the workspace folder's mtime alone.
+            let cli = dir.join("packages/ws/cli.js");
+            fs::write(&cli, edited).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+            write_project(&dir, &two);
+            let out = h.npm(&dir, is_hooked, &["install"]);
+            if is_hooked {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("[npm-reflink] in-place update: added=1"),
+                    "expected an in-place Fast-Path update:\n{stderr}"
+                );
+            }
+            dirs.push((dir, out));
+        }
+        let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
+            unreachable!()
+        };
+        assert_eq!(summary(fast), summary(plain));
+        assert_projects_match(vanilla, hooked);
+        for dir in [vanilla, hooked] {
+            let cli = dir.join("packages/ws/cli.js");
+            assert_eq!(
+                fs::read_to_string(&cli).unwrap(),
+                edited,
+                "{}",
+                cli.display()
+            );
+            assert_eq!(
+                fs::metadata(&cli).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "{}",
+                cli.display()
+            );
+        }
     }
 }

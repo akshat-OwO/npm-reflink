@@ -2470,9 +2470,17 @@ fn publish_in_place(
             }
         }
     }
-    let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &delta.materialized())?;
+    let materialized = delta.materialized();
+    let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &materialized)?;
+    // `relink_bins` fixes the target of each link it creates or replaces, as `link-bin.js` does.
+    // A workspace link already in place keeps its target as it is; a materialized package's
+    // target is new, so it is fixed even when its link was already in place.
     relink_bins(cwd, &rebuilt_bins, umask)?;
-    crate::bin_links::fix_bin_targets(cwd, &rebuilt_bins, umask)?;
+    let materialized_bins: Vec<PlannedBinLink> = rebuilt_bins
+        .into_iter()
+        .filter(|bin| materialized.contains(bin.node_path.as_str()))
+        .collect();
+    crate::bin_links::fix_bin_targets(cwd, &materialized_bins, umask)?;
     timings.bin_links = t_bins.elapsed();
 
     // 4. Everything is in place: delete (or park) the old packages and the empty staging roots.
