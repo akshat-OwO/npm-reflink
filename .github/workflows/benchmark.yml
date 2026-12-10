@@ -66,7 +66,37 @@ jobs:
       platforms: ${{ steps.matrix.outputs.platforms }}
       bench: ${{ steps.matrix.outputs.bench }}
       filesystems: ${{ steps.matrix.outputs.filesystems }}
+      node: ${{ steps.versions.outputs.node }}
+      npm: ${{ steps.versions.outputs.npm }}
+      pnpm: ${{ steps.versions.outputs.pnpm }}
+      bun: ${{ steps.versions.outputs.bun }}
     steps:
+      # Each job would otherwise resolve "26" or "12" on its own, and macOS and Linux runners, or a
+      # release published mid-run, can pick different versions.
+      - name: Resolve tool versions
+        id: versions
+        env:
+          NODE_SPEC: ${{ inputs.node }}
+          NPM_SPEC: ${{ inputs.npm }}
+          PNPM_SPEC: ${{ inputs.pnpm }}
+          BUN_SPEC: ${{ inputs.bun }}
+        run: |
+          set -euo pipefail
+          node_version="$(curl -fsSL --retry 3 https://nodejs.org/dist/index.json \
+            | jq -r --arg s "$NODE_SPEC" 'map(.version | ltrimstr("v")) | map(select(. == $s or startswith($s + "."))) | first // empty')"
+          if [ -z "$node_version" ]; then
+            echo "::error::No Node release matches '${NODE_SPEC}'."
+            exit 1
+          fi
+          # The highest published version in a range; `npm view` lists every match.
+          latest() { npm view "$1@$2" version --json | jq -r 'if type == "array" then last else . end'; }
+          {
+            echo "node=${node_version}"
+            echo "npm=$(latest npm "$NPM_SPEC")"
+            echo "pnpm=$(latest pnpm "$PNPM_SPEC")"
+            echo "bun=$(latest bun "$BUN_SPEC")"
+          } | tee -a "$GITHUB_OUTPUT"
+
       - name: Resolve main, the latest release and the commit
         id: builds
         env:
@@ -221,10 +251,10 @@ jobs:
       - name: Install tools
         uses: ./.github/actions/bench-tools
         with:
-          node: ${{ inputs.node }}
-          npm: ${{ inputs.npm }}
-          pnpm: ${{ inputs.pnpm }}
-          bun: ${{ inputs.bun }}
+          node: ${{ needs.resolve.outputs.node }}
+          npm: ${{ needs.resolve.outputs.npm }}
+          pnpm: ${{ needs.resolve.outputs.pnpm }}
+          bun: ${{ needs.resolve.outputs.bun }}
 
       # Generated once from the live registry and shared, so every platform and sample installs
       # the same trees.
@@ -260,10 +290,10 @@ jobs:
       - name: Install tools
         uses: ./.github/actions/bench-tools
         with:
-          node: ${{ inputs.node }}
-          npm: ${{ inputs.npm }}
-          pnpm: ${{ inputs.pnpm }}
-          bun: ${{ inputs.bun }}
+          node: ${{ needs.resolve.outputs.node }}
+          npm: ${{ needs.resolve.outputs.npm }}
+          pnpm: ${{ needs.resolve.outputs.pnpm }}
+          bun: ${{ needs.resolve.outputs.bun }}
 
       - name: Claim the work directory
         run: |
@@ -337,10 +367,10 @@ jobs:
       - name: Install tools
         uses: ./.github/actions/bench-tools
         with:
-          node: ${{ inputs.node }}
-          npm: ${{ inputs.npm }}
-          pnpm: ${{ inputs.pnpm }}
-          bun: ${{ inputs.bun }}
+          node: ${{ needs.resolve.outputs.node }}
+          npm: ${{ needs.resolve.outputs.npm }}
+          pnpm: ${{ needs.resolve.outputs.pnpm }}
+          bun: ${{ needs.resolve.outputs.bun }}
 
       - name: Download binaries
         uses: actions/download-artifact@v8
@@ -403,7 +433,7 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ inputs.node }}
+          node-version: ${{ needs.resolve.outputs.node }}
 
       - name: Download results
         uses: actions/download-artifact@v8

@@ -12,8 +12,10 @@
 // `<out>/<slug>/results-<build>/` per build, where the build's rows (`npm-reflink@main`) carry the
 // plain tool names, next to the npm, pnpm and bun rows.
 //
-// - Samples: samples whose CPU model or core count differs from the largest group are dropped,
-//   since their times are not comparable.
+// - Samples: hosted runners hand out different CPU models from job to job. Verdicts use every
+//   sample, since each compares builds timed on one machine. Headline numbers use only the
+//   largest group of samples on one CPU model and core count, since times from different
+//   machines are not comparable.
 // - Headline numbers: for each project and scenario, every row comes from one sample, the one
 //   with the lowest geometric mean of the medians of the rows all samples timed. Noise on a shared
 //   machine only adds time, so the quietest sample is the closest to the real cost, and taking
@@ -267,21 +269,22 @@ let buildOrder = null;
 for (const fs of opts.filesystems) {
   const read = fs.dirs.map(readSample);
   const { kept, dropped } = keepComparable(read);
-  for (const s of dropped) console.error(`warning: ${fs.label}: dropping ${s.dir}, a ${machineKey(s)} machine; the others are ${machineKey(kept[0])}`);
-  const labels = kept[0].builds.map((b) => b.label);
+  for (const s of dropped) console.error(`note: ${fs.label}: ${s.dir} ran on a ${machineKey(s)} machine, the headline group on ${machineKey(kept[0])}; it counts for verdicts only`);
+  const labels = read[0].builds.map((b) => b.label);
   buildOrder ??= labels;
-  for (const s of kept) {
+  for (const s of read) {
     if (s.builds.map((b) => b.label).join() !== labels.join()) usage(`${s.dir} timed builds ${s.builds.map((b) => b.label)}, not ${labels}`);
   }
   const dirs = writeBuildDirs(kept, join(opts.out, slug(fs.label)), opts.display);
-  all.push(...verdicts(fs.label, kept));
+  all.push(...verdicts(fs.label, read));
   sampleNotes.push({
     env: fs.label,
-    kept: kept.length,
-    dropped: dropped.map((s) => `${s.dir} (${machineKey(s)})`),
+    judged: read.length,
+    headline: kept.length,
     machine: machineKey(kept[0]),
-    steal: kept.map((s) => s.meta?.cpuStealPercent).filter((x) => x != null),
-    loadStart: kept.map((s) => s.meta?.loadAverageStart?.[0]).filter((x) => x != null),
+    others: dropped.map((s) => machineKey(s)),
+    steal: read.map((s) => s.meta?.cpuStealPercent).filter((x) => x != null),
+    loadStart: read.map((s) => s.meta?.loadAverageStart?.[0]).filter((x) => x != null),
   });
   const head = opts.head ?? labels[0];
   if (!(head in dirs)) usage(`--head ${head} is not a build of ${fs.label} (${labels.join(", ")})`);
@@ -319,9 +322,9 @@ else {
     md.push(`| ${v.env} | ${code(v.repo)} | ${code(v.scenario)} | ${v.tool === "npm-reflink" ? "npm ci" : "npm install"} | ${name(v.build)} | ${name(v.against)} | ${v.slower}/${v.samples} | ${pct(v.delta)} |`);
   }
 }
-md.push("", "### Samples", "", "| Filesystem | Jobs kept | Machine | CPU steal (%) | Load at start | Dropped |", "| --- | ---: | --- | --- | --- | --- |");
+md.push("", "### Samples", "", "Every job counts for the verdicts. The headline times come only from the jobs on the most common machine.", "", "| Filesystem | Jobs judged | Headline jobs | Headline machine | Other machines | CPU steal (%) | Load at start |", "| --- | ---: | ---: | --- | --- | --- | --- |");
 for (const s of sampleNotes) {
-  md.push(`| ${s.env} | ${s.kept} | ${s.machine} | ${s.steal.join(", ") || "n/a"} | ${s.loadStart.join(", ") || "n/a"} | ${s.dropped.join("<br>") || "none"} |`);
+  md.push(`| ${s.env} | ${s.judged} | ${s.headline} | ${s.machine} | ${s.others.join("<br>") || "none"} | ${s.steal.join(", ") || "n/a"} | ${s.loadStart.join(", ") || "n/a"} |`);
 }
 mkdirSync(opts.out, { recursive: true });
 writeFileSync(join(opts.out, "verdicts.md"), `${md.join("\n")}\n`);
