@@ -1,0 +1,33 @@
+---
+// Where and how the numbers on the page were measured.
+import { bench, measuredOn } from "../lib/bench";
+const { versions, registry } = bench;
+const link = bench.runUrl;
+const commit = bench.commit?.slice(0, 7);
+---
+
+<p class="footnote">
+  Mean of each install, measured {measuredOn()} on GitHub-hosted runners{
+    commit ? (
+      <>
+        {" "}at commit <code>{commit}</code>
+      </>
+    ) : null
+  }, with npm {versions.npm}, pnpm {versions.pnpm}, bun {versions.bun} and Node{" "}
+  {versions.node.replace(/^v/, "")}. npm-reflink runs as <code>npm install</code> with the hook.
+  Every tool fetches from the same recorded registry{
+    registry.rttMs ? ` over a ${registry.rttMs} ms, ${registry.bandwidthMbit} Mbit/s link` : ""
+  }.{" "}
+  {
+    link ? (
+      <>
+        <a href={link}>See the full run</a> or{" "}
+        <a href="https://github.com/akshat-OwO/npm-reflink/blob/main/docs/benchmarks.md">read how it's measured</a>.
+      </>
+    ) : (
+      <>
+        <a href="https://github.com/akshat-OwO/npm-reflink/blob/main/docs/benchmarks.md">Read how it's measured</a>.
+      </>
+    )
+  }
+</p>

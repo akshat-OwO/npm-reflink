@@ -5,8 +5,14 @@ on:
   push:
     branches:
       - main
-  # release.yml reruns this gate on the commit it releases.
+  # release.yml reruns this gate on the commit it releases, without the site job: the website
+  # has its own release jobs, and a broken page must not stop an npm release.
   workflow_call:
+    inputs:
+      site:
+        description: "Build the website and dry-run its deploy"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,13 +31,15 @@ env:
 jobs:
   # A pull request that changes only prose skips the Rust, filesystem, parity, and packaging
   # jobs, and `ci-ok` accepts them as skipped. README.md and LICENSE ship in the npm package, so
-  # changing them still runs the packaging job. Every other event runs everything.
+  # changing them still runs the packaging job. A change under site/, the website, runs only the
+  # site job. Every other event runs everything.
   changes:
     name: changes
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.classify.outputs.code }}
       package: ${{ steps.classify.outputs.package }}
+      site: ${{ steps.classify.outputs.site }}
     steps:
       - name: Checkout repository
         if: github.event_name == 'pull_request'
@@ -44,20 +52,25 @@ jobs:
         name: Classify changed files
         env:
           EVENT: ${{ github.event_name }}
+          # Empty outside a workflow_call.
+          SITE_INPUT: ${{ inputs.site }}
         run: |
           set -euo pipefail
           code=true
           package=true
+          site=true
           # Any doubt, including a failed diff, runs everything.
           if [ "$EVENT" = pull_request ] && files="$(git diff --name-only HEAD^1 HEAD)"; then
             code=false
             package=false
+            site=false
             while IFS= read -r f; do
               case "$f" in
                 "") ;;
                 README.md | LICENSE) package=true ;;
                 docs/* | benchmarks/* | assets/* | .agents/* | .claude/* | .out-of-scope/*) ;;
                 scripts/bench*) ;;
+                site/*) site=true ;;
                 # Markdown below the root can be a test fixture.
                 */*) code=true ;;
                 *.md) ;;
@@ -70,9 +83,15 @@ jobs:
           if [ "$code" = true ]; then
             package=true
           fi
-          echo "code=$code package=$package"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "package=$package" >> "$GITHUB_OUTPUT"
+          if [ "$SITE_INPUT" = false ]; then
+            site=false
+          fi
+          echo "code=$code package=$package site=$site"
+          {
+            echo "code=$code"
+            echo "package=$package"
+            echo "site=$site"
+          } >> "$GITHUB_OUTPUT"
 
   fmt:
     name: fmt
@@ -339,10 +358,39 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/release/verify-package.sh" \
             --tarball "npm-dist/npm-reflink-${version}.tgz" --version "$version" --archives archives
 
+  # Builds the website and checks its Cloudflare deploy without credentials or uploads.
+  site:
+    name: site
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    env:
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install site dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
+
+      - name: Check the deploy
+        run: npx cf deploy ./dist --dry-run
+
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [changes, fmt, check, fs-linux, fs-macos, e2e, release-scripts]
+    needs: [changes, fmt, check, fs-linux, fs-macos, e2e, release-scripts, site]
     if: always()
     steps:
       # Every job must succeed, except that a job `changes` ruled out for a prose-only pull
@@ -359,6 +407,8 @@ jobs:
           FS_MACOS: ${{ needs.fs-macos.result }}
           E2E: ${{ needs.e2e.result }}
           RELEASE_SCRIPTS: ${{ needs.release-scripts.result }}
+          SITE: ${{ needs.site.result }}
+          SITE_CHANGED: ${{ needs.changes.outputs.site }}
         run: |
           failed=0
           # verify <job> <result> <may be skipped: true|false>
@@ -374,6 +424,8 @@ jobs:
           no_package=false
           [ "$CODE" = false ] && no_code=true
           [ "$PACKAGE" = false ] && no_package=true
+          no_site=false
+          [ "$SITE_CHANGED" = false ] && no_site=true
           verify changes "$CHANGES" false
           verify fmt "$FMT" false
           verify check "$CHECK" "$no_code"
@@ -381,4 +433,5 @@ jobs:
           verify fs-macos "$FS_MACOS" "$no_code"
           verify e2e "$E2E" "$no_code"
           verify release-scripts "$RELEASE_SCRIPTS" "$no_package"
+          verify site "$SITE" "$no_site"
           exit "$failed"

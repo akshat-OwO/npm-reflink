@@ -1,0 +1,348 @@
+---
+// The landing page: the logo blooms on load, then the install commands and the benchmarks,
+// which run as a race.
+import Benchmarks from "../components/Benchmarks.astro";
+import Footnote from "../components/Footnote.astro";
+import Head from "../components/Head.astro";
+import Install from "../components/Install.astro";
+import Logo from "../components/Logo.astro";
+import { version } from "../lib/bench";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <Head
+      fonts="family=Fredoka:wght@500;600;700&family=Atkinson+Hyperlegible+Next:wght@400;600;700&family=JetBrains+Mono:wght@500"
+    />
+  </head>
+  <body>
+    <main>
+      <header class="hero">
+        <Logo size={136} class="bloom" />
+        <h1>npm-reflink</h1>
+        <p class="lede">
+          One copy of every package, shared by all your projects and worktrees.
+          <br />
+          <code>npm ci</code> and <code>npm install</code> just stop unpacking the same files again.
+        </p>
+        <Install />
+        <nav class="links" aria-label="Project links">
+          <a href="https://github.com/akshat-OwO/npm-reflink">GitHub</a>
+          <a href="https://github.com/akshat-OwO/npm-reflink/blob/main/docs/how-it-works.md">How it works</a>
+          <a href="https://www.npmjs.com/package/npm-reflink">npm</a>
+          {
+            version ? (
+              <a href={`https://github.com/akshat-OwO/npm-reflink/releases/tag/v${version}`}>
+                v{version} release notes
+              </a>
+            ) : null
+          }
+        </nav>
+      </header>
+
+      <section class="results">
+        <h2 id="bench-title">The install race</h2>
+        <p class="intro">
+          npm-reflink against npm, pnpm and bun, installing four real projects. Pick a filesystem
+          and a project.
+        </p>
+        <Benchmarks />
+        <Footnote />
+      </section>
+    </main>
+  </body>
+</html>
+
+<style is:global>
+  :root {
+    --sun: #f7cf4f;
+    --plum: #2c1633;
+    --magenta: #aa377b;
+    --petal: #f6b6d2;
+    --milk: #fff8ec;
+    --bg: var(--sun);
+    --ink: var(--plum);
+    --card: var(--milk);
+    --edge: var(--plum);
+    --shadow: var(--plum);
+    --muted: #6b4f63;
+    --surface: var(--milk);
+    --faster: var(--magenta);
+    --slower: #e0a516;
+    --same: #d9cfc2;
+    --reflink: var(--magenta);
+    --rival: var(--plum);
+    --faster-ink: #8e2a65;
+    --slower-ink: #7a5a07;
+    --radius: 999px;
+    --mix-min: 14%;
+    --mix-max: 65%;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #1f1024;
+      --ink: #fff3dc;
+      --card: #2c1633;
+      --edge: #fff3dc;
+      --shadow: var(--sun);
+      --muted: #d6bfcf;
+      --surface: #2c1633;
+      --faster: #e05aa5;
+      --slower: #f0bb2c;
+      --same: #5a4660;
+      --reflink: #ef7cbd;
+      --rival: #fff3dc;
+      --faster-ink: #f6a3d1;
+      --slower-ink: #f7cf4f;
+      --mix-max: 55%;
+      color-scheme: dark;
+    }
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 1.0625rem/1.55 "Atkinson Hyperlegible Next", system-ui, sans-serif;
+  }
+  main {
+    max-width: 52rem;
+    margin: 0 auto;
+    padding: clamp(2.5rem, 8vw, 5rem) 1rem 4rem;
+  }
+  a {
+    color: inherit;
+    font-weight: 600;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 4px;
+  }
+  a:hover {
+    text-decoration-color: var(--faster);
+  }
+  :focus-visible {
+    outline: 3px solid var(--faster);
+    outline-offset: 3px;
+  }
+  code,
+  pre {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 0.9em;
+  }
+
+  /* Hero: the logo blooms once on load. Both halves start folded together as a closed bud at
+     the base, then grow and open outward at the same time. The scale is uniform, so nothing
+     stretches. */
+  .hero {
+    text-align: center;
+  }
+  .bloom {
+    display: block;
+    margin: 0 auto;
+    overflow: visible;
+  }
+  .bloom path {
+    transform-box: view-box;
+    transform-origin: 32px 58px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .bloom .petals {
+      animation: bloom-petals 1100ms cubic-bezier(0.22, 1, 0.36, 1) 200ms both;
+    }
+    .bloom .leaf {
+      animation: bloom-leaf 1100ms cubic-bezier(0.22, 1, 0.36, 1) 200ms both;
+    }
+  }
+  /* The magenta half folds right and the mustard half folds left, so they close into a bud. */
+  @keyframes bloom-petals {
+    0% {
+      opacity: 0;
+      transform: rotate(22deg) scale(0.15);
+    }
+    15% {
+      opacity: 1;
+    }
+    65% {
+      transform: rotate(-3deg) scale(1.04);
+    }
+    100% {
+      transform: none;
+    }
+  }
+  @keyframes bloom-leaf {
+    0% {
+      opacity: 0;
+      transform: rotate(-40deg) scale(0.15);
+    }
+    15% {
+      opacity: 1;
+    }
+    65% {
+      transform: rotate(5deg) scale(1.04);
+    }
+    100% {
+      transform: none;
+    }
+  }
+  h1 {
+    margin: 1rem 0 0;
+    font-family: Fredoka, system-ui, sans-serif;
+    font-weight: 700;
+    font-size: clamp(3rem, 11vw, 5.5rem);
+    line-height: 0.95;
+    letter-spacing: -0.02em;
+  }
+  .lede {
+    margin: 1.25rem auto 2rem;
+    max-width: 38rem;
+    font-size: 1.15rem;
+    text-wrap: balance;
+  }
+  .install {
+    max-width: 34rem;
+    margin: 0 auto;
+    text-align: left;
+    background: var(--card);
+    border: 3px solid var(--edge);
+    border-radius: 18px;
+    box-shadow: 6px 6px 0 var(--shadow);
+    padding: 0.9rem 0.9rem 0.9rem 1.1rem;
+  }
+  .install .line::before {
+    content: "$ ";
+    color: var(--faster);
+    user-select: none;
+  }
+  @media (max-width: 420px) {
+    .install pre {
+      font-size: 0.8rem;
+    }
+  }
+  .install-note {
+    margin: 0.9rem 0 0;
+    font-size: 0.95rem;
+  }
+  .install .copy {
+    border: 0;
+    background: var(--magenta);
+    color: var(--milk);
+    border-radius: 999px;
+    padding: 0.45rem 1rem;
+    font-family: Fredoka, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 1rem;
+    transition: transform 120ms;
+  }
+  .install .copy:active {
+    transform: scale(0.94);
+  }
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.5rem 1.5rem;
+    margin-top: 1.75rem;
+  }
+
+  /* Benchmarks: one card, the race track */
+  .results {
+    margin-top: clamp(3.5rem, 10vw, 6rem);
+    background: var(--card);
+    border: 3px solid var(--edge);
+    border-radius: 28px;
+    box-shadow: 8px 8px 0 var(--shadow);
+    padding: clamp(1.25rem, 4vw, 2.25rem);
+  }
+  h2 {
+    margin: 0;
+    font-family: Fredoka, system-ui, sans-serif;
+    font-weight: 700;
+    font-size: clamp(1.9rem, 6vw, 2.6rem);
+    line-height: 1.05;
+  }
+  .intro {
+    margin: 0.5rem 0 1.5rem;
+    color: var(--muted);
+  }
+  .seg {
+    gap: 0.35rem;
+  }
+  .seg button {
+    border: 2px solid var(--edge);
+    background: transparent;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 0.25rem 0.8rem;
+    font-family: Fredoka, system-ui, sans-serif;
+    font-weight: 500;
+    font-size: 0.95rem;
+  }
+  .seg button:hover {
+    background: color-mix(in oklab, var(--faster) 15%, transparent);
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--edge);
+    color: var(--card);
+  }
+  .seg[aria-label="Chart"] button[aria-pressed="true"] {
+    background: var(--faster);
+    border-color: var(--faster);
+    color: var(--milk);
+  }
+  .heatmap {
+    border-spacing: 6px;
+  }
+  .heatmap td {
+    border-radius: 16px;
+  }
+  .heatmap .times {
+    font-family: Fredoka, system-ui, sans-serif;
+    font-size: 1.6em;
+    font-weight: 700;
+  }
+  .race figcaption .scenario {
+    font-family: Fredoka, system-ui, sans-serif;
+    font-size: 1.15rem;
+  }
+  .race .track {
+    height: 1.1rem;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--ink) 8%, transparent);
+  }
+  .race li[data-tool="npm-reflink"] .fill {
+    position: relative;
+  }
+  /* A small sprout rides the end of npm-reflink's bar. */
+  .race li[data-tool="npm-reflink"] .fill::after {
+    content: "";
+    position: absolute;
+    right: -6px;
+    top: 50%;
+    width: 22px;
+    height: 22px;
+    transform: translateY(-62%);
+    background: url("/favicon.svg") center / contain no-repeat;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .panel:not([hidden]) .race .fill {
+      animation: grow 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+  }
+  @keyframes grow {
+    from {
+      width: 0;
+    }
+  }
+  .footnote {
+    margin: 2rem 0 0;
+    font-size: 0.875rem;
+    color: var(--muted);
+  }
+</style>
