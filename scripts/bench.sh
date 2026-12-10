@@ -509,9 +509,15 @@ ensure_npm_lockfile() {
   local gen_wt="${work_dir}/worktrees/${repo}/npm-lock-gen"
   echo "==> Generating package-lock.json for ${repo} via 'npm install --package-lock-only'"
   reset_worktree "$repo" "$work_dir" "$gen_wt"
+  # npm 12 defaults to allow-remote=none, and with --package-lock-only it reads
+  # the bundled dependencies of a registry package (such as
+  # @tailwindcss/oxide-wasm32-wasi in t3) from its tarball URL, which it then
+  # refuses as a "remote" spec. A full install of the same tree works. This
+  # step only writes the lockfile and is not timed; every timed run keeps npm's
+  # defaults. Older npm ignores the setting.
   (
     cd "$gen_wt"
-    npm_config_cache="${work_dir}/caches/npm-lock-gen" \
+    npm_config_allow_remote=all npm_config_cache="${work_dir}/caches/npm-lock-gen" \
       npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null
   )
   mkdir -p "$(dirname "$lock_dest")"
