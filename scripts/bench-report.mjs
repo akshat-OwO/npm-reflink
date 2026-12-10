@@ -427,7 +427,7 @@ const opts = parseArgs(process.argv.slice(2));
 const envs = opts.envs.map(({ label, dir }) => ({ label, ...readResults(dir) }));
 const baselines = opts.baselines.map(({ label, dir }) => ({ label, ...readResults(dir) }));
 const baseLabel =
-  [...new Set(baselines.map((b) => b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") ||
+  [...new Set(baselines.map((b) => b.meta?.displayName ?? b.meta?.versions?.npmReflink?.replace(/^npm-reflink /, "v")).filter(Boolean))].join(" / ") ||
   "baseline";
 
 const mdPath = `${opts.out}.md`;
@@ -479,7 +479,7 @@ if (regressionText) {
   md.push(
     `## Against ${baseLabel}`,
     "",
-    `npm-reflink ${baseLabel} timed in the same scratch directory, against the same mirror, right after this build. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
+    `npm-reflink ${baseLabel} timed ${envs.every((e) => e.meta?.interleaved) ? "in the same pass as this build, in interleaved rounds of random order" : "in the same scratch directory, against the same mirror, right after this build"}. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
     "",
     regressionText,
     "",

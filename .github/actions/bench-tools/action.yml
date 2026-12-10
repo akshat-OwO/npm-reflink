@@ -1,0 +1,34 @@
+name: Benchmark tools
+description: Installs the Node, npm, pnpm, bun and hyperfine versions a benchmark run times with.
+inputs:
+  node:
+    description: Node version for actions/setup-node
+    required: true
+  npm:
+    description: npm version or range
+    required: true
+  pnpm:
+    description: pnpm version or range
+    required: true
+  bun:
+    description: bun version or range
+    required: true
+  hyperfine:
+    description: hyperfine release version
+    default: "2.0.0"
+runs:
+  using: composite
+  steps:
+    - name: Install Node
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node }}
+
+    - name: Install npm, pnpm, bun and hyperfine
+      shell: bash
+      env:
+        NPM_SPEC: ${{ inputs.npm }}
+        PNPM_SPEC: ${{ inputs.pnpm }}
+        BUN_SPEC: ${{ inputs.bun }}
+        HYPERFINE_VERSION: ${{ inputs.hyperfine }}
+      run: scripts/bench-ci/setup-tools.sh "$NPM_SPEC" "$PNPM_SPEC" "$BUN_SPEC" "$HYPERFINE_VERSION"

@@ -55,12 +55,23 @@ NPM_REFLINK_BENCH_MIRROR="${NPM_REFLINK_BENCH_MIRROR:-}"
 MIRROR_PID=""
 MIRROR_DIR=""
 
-# The npm-reflink binary under test, and the hook it writes into the scratch
-# directory. Set in main and run_benchmark_suite.
+# The npm-reflink binary under test without --build. Set in main.
 NPM_REFLINK_BENCH_BIN="${NPM_REFLINK_BENCH_BIN:-}"
-# Exported as NPM_REFLINK_BENCH_HOOK for `_prepare`, which installs hooked tools
-# in the update scenario.
-NPM_REFLINK_HOOK="${NPM_REFLINK_BENCH_HOOK:-}"
+# The npm-reflink builds the hooked tools run with, as parallel arrays: a label,
+# a binary and a commit (empty: read from the git checkout that holds the
+# binary). `--build <label>=<bin>` adds one. Without --build, main adds one
+# build with an empty label, NPM_REFLINK_BENCH_BIN, whose variants keep the
+# plain tool names.
+BUILD_LABELS=()
+BUILD_BINS=()
+BUILD_COMMITS=()
+# Where each build's hook path is written: <dir>/<label or default>/hook-path.
+# Exported for `_prepare`, which installs hooked tools in the update scenario.
+NPM_REFLINK_BENCH_HOOK_DIR="${NPM_REFLINK_BENCH_HOOK_DIR:-}"
+# Set to 1 once a hooked tool is selected and its hooks are written.
+HOOKED_SELECTED=0
+# 1 with --interleave; recorded in run-meta.json.
+INTERLEAVED=0
 
 # A shell set up by `npm-reflink enable` preloads the user's hook through
 # NODE_OPTIONS, and every timed command inherits this environment. Clear it so
@@ -72,7 +83,7 @@ unset NODE_OPTIONS NPM_REFLINK NPM_REFLINK_BIN NPM_REFLINK_DEBUG NPM_REFLINK_DIR
 # parent exported; every other entry point starts without one.
 if [ "${1:-}" != "_prepare" ]; then
   NPM_REFLINK_BENCH_MIRROR=""
-  NPM_REFLINK_HOOK=""
+  NPM_REFLINK_BENCH_HOOK_DIR=""
 fi
 
 usage() {
@@ -125,6 +136,30 @@ Options:
                           \$NPM_REFLINK_BENCH_BIN, else the release build in
                           \${CARGO_TARGET_DIR:-target}/release/npm-reflink).
                           Not forwarded with --lima; the VM uses its own build.
+  --build <label>=<path>  Time the hooked tools with this npm-reflink build.
+                          Repeat it to time several builds in one pass: each
+                          gets its own hook, Package Store and npm cache, and
+                          its rows are named <tool>@<label>, for example
+                          npm-reflink-install@main. Labels use letters,
+                          digits, '.', '_' and '-'. Replaces
+                          --npm-reflink-bin.
+  --build-commit <label>=<sha>
+                          The commit of a --build binary that does not sit in
+                          a git checkout of it, such as a release download.
+  --interleave            Time in rounds: each round runs every tool and
+                          build once, in a new random order, so drift on the
+                          machine hits all of them alike. The warmup runs
+                          only in the first round. --runs and --cold-runs set
+                          the number of rounds.
+  --prune                 Free disk as the run goes: run the -nolock
+                          scenarios first and delete their caches after
+                          them, and delete each repo's clone, worktrees and
+                          caches once it is done. The registry mirror,
+                          lockfiles and results stay.
+  --prepare-only          Clone each repo, generate its lockfiles and, with
+                          --registry mirror, record the mirror, then stop
+                          without timing anything. A later run in the same
+                          --work-dir, or in a copy of it, reuses them.
   --baseline-bin <path>   With --repo git-deps: the npm-reflink build to
                           compare against, such as a release build of main.
   --lima                  Run inside the npm-reflink-dev Lima VM on /mnt/btrfs,
@@ -388,10 +423,23 @@ scenario_lock_mode() {
   esac
 }
 
+# A variant is what one row times: a tool, or a hooked tool with a build label
+# (`npm-reflink-install@main`). Caches, worktrees, results and path logs are
+# named after the variant; these print its two parts.
+variant_tool() {
+  printf '%s\n' "${1%%@*}"
+}
+variant_build() {
+  case "$1" in
+    *@*) printf '%s\n' "${1#*@}" ;;
+    *) echo "" ;;
+  esac
+}
+
 # `npm ci` refuses to run without a lockfile, or with one that does not match
 # package.json.
 tool_needs_lockfile() {
-  case "$1" in
+  case "$(variant_tool "$1")" in
     npm-ci | npm-reflink) return 0 ;;
     *) return 1 ;;
   esac
@@ -483,7 +531,7 @@ ensure_npm_lockfile() {
 assert_same_npm() {
   local tool="$1"
   local wt_dir="$2"
-  case "$tool" in
+  case "$(variant_tool "$tool")" in
     npm-ci | npm-install | npm-reflink | npm-reflink-install) ;;
     *) return 0 ;;
   esac
@@ -590,9 +638,10 @@ ensure_pnpm_lockfile() {
 }
 
 # The npm subcommand a hooked tool runs: `ci` for npm-reflink and `install` for
-# npm-reflink-install. Prints nothing for unhooked tools.
+# npm-reflink-install, with or without a build label. Prints nothing for
+# unhooked tools.
 hooked_npm_command() {
-  case "$1" in
+  case "$(variant_tool "$1")" in
     npm-reflink) echo "ci" ;;
     npm-reflink-install) echo "install" ;;
   esac
@@ -620,7 +669,7 @@ tool_install_cmd() {
     frozen="--no-frozen-lockfile"
   fi
 
-  case "$tool" in
+  case "$(variant_tool "$tool")" in
     npm-ci)
       printf 'cd %q && %snpm_config_cache=%q npm ci --ignore-scripts --no-audit --no-fund' \
         "$wt_dir" "$npm_registry" "$cache_dir"
@@ -642,7 +691,7 @@ tool_install_cmd() {
       ;;
     npm-reflink | npm-reflink-install)
       printf 'cd %q && NODE_OPTIONS=%q NPM_REFLINK_DIR=%q %snpm_config_cache=%q npm %s --ignore-scripts --no-audit --no-fund' \
-        "$wt_dir" "$(hook_node_options)" "${cache_dir}/store" "$npm_registry" "${cache_dir}/npm" \
+        "$wt_dir" "$(hook_node_options "$tool")" "${cache_dir}/store" "$npm_registry" "${cache_dir}/npm" \
         "$(hooked_npm_command "$tool")"
       ;;
     *)
@@ -741,29 +790,32 @@ warm_cache_for_tool() {
   remove_worktree "$repo" "$work_dir" "$warm_wt"
 }
 
-# NODE_OPTIONS value that preloads the hook. Node splits NODE_OPTIONS on spaces
-# outside double quotes and unescapes `\` and `"` inside them, so quote the
-# path for a --work-dir that contains spaces.
+# NODE_OPTIONS value that preloads the hook of a hooked variant's build. Node
+# splits NODE_OPTIONS on spaces outside double quotes and unescapes `\` and `"`
+# inside them, so quote the path for a --work-dir that contains spaces.
 hook_node_options() {
-  local path="$NPM_REFLINK_HOOK"
+  local label path
+  label="$(variant_build "$1")"
+  path="$(cat "${NPM_REFLINK_BENCH_HOOK_DIR}/${label:-default}/hook-path")"
   path="${path//\\/\\\\}"
   path="${path//\"/\\\"}"
   printf -- '--require "%s"' "$path"
 }
 
-# Writes the hook for NPM_REFLINK_BENCH_BIN under the scratch directory, never
-# the real ~/.npm-reflink, and sets NPM_REFLINK_HOOK to its path.
+# Writes the hook of one build under the scratch directory, never the real
+# ~/.npm-reflink, and records its path for hook_node_options.
 ensure_npm_reflink_hook() {
-  local work_dir="$1"
-  local hook_home="${work_dir}/npm-reflink-hook/home"
-  mkdir -p "$hook_home"
-  NPM_REFLINK_HOOK="$(HOME="$hook_home" "$NPM_REFLINK_BENCH_BIN" hook path)"
-  NPM_REFLINK_BENCH_HOOK="$NPM_REFLINK_HOOK"
-  export NPM_REFLINK_BENCH_HOOK
-  if [ ! -f "$NPM_REFLINK_HOOK" ]; then
-    echo "ERROR: '${NPM_REFLINK_BENCH_BIN} hook path' did not write a hook." >&2
+  local label="$1"
+  local bin="$2"
+  local dir="${NPM_REFLINK_BENCH_HOOK_DIR}/${label:-default}"
+  local hook
+  mkdir -p "${dir}/home"
+  hook="$(HOME="${dir}/home" "$bin" hook path)"
+  if [ ! -f "$hook" ]; then
+    echo "ERROR: '${bin} hook path' did not write a hook." >&2
     exit 1
   fi
+  printf '%s\n' "$hook" >"${dir}/hook-path"
 }
 
 # Runs a hooked tool once more with NPM_REFLINK_DEBUG=1 and prints the hook's
@@ -857,6 +909,60 @@ parse_hyperfine_json() {
     const rss = mem && mem.unit === "byte" ? (mem.max / 1048576).toFixed(0) : "n/a";
     console.log([mean, stddev, min, max, median, rss].join("\t"));
   ' "$json_file"
+}
+
+# Writes one hyperfine JSON file holding every run of the given files, which
+# timed the same command in separate hyperfine calls (the rounds of
+# --interleave), with the summary statistics recomputed over all runs. Reads the
+# schema of hyperfine 2 (`measurements` and `summary`) and of hyperfine 1
+# (`times`). The standard deviation is the sample one, as hyperfine computes it.
+merge_hyperfine_json() {
+  local out="$1"
+  shift
+  node -e '
+    const fs = require("fs");
+    const [out, ...files] = process.argv.slice(1);
+    const docs = files.map((f) => JSON.parse(fs.readFileSync(f, "utf8")));
+    const stats = (xs) => {
+      const n = xs.length;
+      const mean = xs.reduce((a, b) => a + b, 0) / n;
+      const sorted = [...xs].sort((a, b) => a - b);
+      const median = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+      const stddev = n > 1 ? Math.sqrt(xs.reduce((a, x) => a + (x - mean) ** 2, 0) / (n - 1)) : null;
+      return { count: n, mean, stddev, median, min: sorted[0], max: sorted[n - 1] };
+    };
+    const doc = docs[0];
+    const r = doc.results[0];
+    if (Array.isArray(r.measurements)) {
+      r.measurements = docs.flatMap((d) => d.results[0].measurements);
+      const summary = {};
+      const keys = new Set(r.measurements.flatMap((m) => Object.keys(m).filter((k) => m[k] && typeof m[k] === "object")));
+      for (const k of keys) {
+        const xs = r.measurements.map((m) => m[k] && m[k].value).filter((v) => typeof v === "number");
+        if (xs.length === 0) continue;
+        const unit = r.measurements.map((m) => m[k] && m[k].unit).find(Boolean);
+        summary[k] = { ...(unit ? { unit } : {}), ...stats(xs) };
+      }
+      r.summary = summary;
+    } else {
+      const all = docs.map((d) => d.results[0]);
+      r.times = all.flatMap((x) => x.times || []);
+      r.exit_codes = all.flatMap((x) => x.exit_codes || []);
+      const s = stats(r.times);
+      Object.assign(r, { mean: s.mean, stddev: s.stddev, median: s.median, min: s.min, max: s.max });
+      const weighted = (key) => all.reduce((a, x) => a + (x[key] || 0) * (x.times || []).length, 0) / r.times.length;
+      r.user = weighted("user");
+      r.system = weighted("system");
+    }
+    fs.writeFileSync(out, JSON.stringify(doc, null, 2) + "\n");
+  ' "$out" "$@"
+}
+
+# Prints its arguments one per line in a random order.
+shuffle_lines() {
+  printf '%s\n' "$@" \
+    | awk -v seed="${RANDOM}${RANDOM}" 'BEGIN { srand(seed) } { printf "%.9f\t%s\n", rand(), $0 }' \
+    | sort -n | cut -f2-
 }
 
 # The scratch directory holds this marker so `--clean` only ever deletes a
@@ -956,20 +1062,23 @@ stop_mirror() {
 # its Resolution Prefetch may guess versions npm doesn't install, so
 # npm-reflink-install records its own -nolock and update installs: a wrong
 # guess then pays for its request on replay, as on a live registry, instead of
-# missing the mirror. A marker per repo, family and mode
+# missing the mirror. Builds guess differently, so each build records its own
+# (family `npm-reflink@<label>`). A marker per repo, family and mode
 # keeps later runs in the same scratch directory from recording again, so they
 # replay the same packuments. Delete <work-dir>/registry to record afresh.
+# The arguments after the first four are variants.
 record_mirror() {
   local repo="$1"
   local work_dir="$2"
   local with_nolock="$3"
   local with_update="$4"
   shift 4
-  local families=() t
+  local families=() t label
   for t in "$@"; do
-    case "$t" in
+    label="$(variant_build "$t")"
+    case "$(variant_tool "$t")" in
       npm-ci | npm-install | npm-reflink) families+=("npm") ;;
-      npm-reflink-install) families+=("npm" "npm-reflink") ;;
+      npm-reflink-install) families+=("npm" "npm-reflink${label:+@${label}}") ;;
       pnpm | bun) families+=("$t") ;;
     esac
   done
@@ -988,7 +1097,7 @@ record_mirror() {
   for family in $(printf '%s\n' "${families[@]}" | sort -u); do
     for mode in "${modes[@]}"; do
       # Its lockfile installs fetch what npm ci fetches.
-      [ "$family" = "npm-reflink" ] && [ "$mode" = "lock" ] && continue
+      case "$family" in npm-reflink*) [ "$mode" = "lock" ] && continue ;; esac
       marker="${MIRROR_DIR}/recorded/${repo}-${family}-${mode}"
       [ -f "$marker" ] && continue
       if [ "$started" = "0" ]; then
@@ -997,11 +1106,12 @@ record_mirror() {
         started=1
       fi
       tool="$family"
-      if [ "$family" = "npm-reflink" ]; then
-        tool="npm-reflink-install"
-      elif [ "$family" = "npm" ]; then
-        if [ "$mode" = "lock" ]; then tool="npm-ci"; else tool="npm-install"; fi
-      fi
+      case "$family" in
+        npm-reflink*) tool="npm-reflink-install${family#npm-reflink}" ;;
+        npm)
+          if [ "$mode" = "lock" ]; then tool="npm-ci"; else tool="npm-install"; fi
+          ;;
+      esac
       local scenario="cold"
       if [ "$mode" = "nolock" ]; then scenario="cold-nolock"; fi
       echo "     ${tool} (${mode})"
@@ -1011,7 +1121,7 @@ record_mirror() {
         run_tool_install "$tool" "$wt" "$tmp_cache" lock
         add_update_dependencies "$wt"
       fi
-      if [ "$family" = "npm-reflink" ]; then
+      if [ -n "$(hooked_npm_command "$tool")" ]; then
         NPM_REFLINK_RESOLVE_PREFETCH_DRAIN=1 run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
       else
         run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
@@ -1045,8 +1155,29 @@ check_mirror_misses() {
   fi
 }
 
+# Prints "<commit>\t<dirty>" for build $1 (an index into BUILD_*): its
+# --build-commit (or NPM_REFLINK_BENCH_COMMIT without --build) when set,
+# otherwise the git checkout that holds the binary, otherwise "unknown".
+build_commit_info() {
+  local i="$1" commit dirty=false src
+  if [ -n "${BUILD_COMMITS[$i]}" ]; then
+    printf '%s\tfalse\n' "${BUILD_COMMITS[$i]}"
+    return 0
+  fi
+  src="$(dirname "${BUILD_BINS[$i]}")"
+  commit="$(git -C "$src" rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [ "$commit" != unknown ] && [ -n "$(git -C "$src" status --porcelain 2>/dev/null || true)" ]; then
+    dirty=true
+  fi
+  printf '%s\t%s\n' "$commit" "$dirty"
+}
+
 # Writes results/run-meta.json: when and where the run happened and with what,
-# so a results file can be compared with another one later.
+# so a results file can be compared with another one later. `builds` lists
+# every npm-reflink build the hooked tools ran with; the top-level
+# npmReflinkCommit and versions.npmReflink name the first. On Linux the finish
+# phase adds the share of CPU time the hypervisor took (steal) during the run,
+# which shows a busy host.
 write_run_meta() {
   local results_dir="$1"
   local fs_type="$2"
@@ -1054,36 +1185,51 @@ write_run_meta() {
   local rtt_ms="$4"
   local bandwidth_mbit="$5"
   local phase="$6"
-  local commit dirty=false src="${SCRIPT_DIR}/.."
-  # The commit of the npm-reflink build under test, which may come from another checkout than
-  # this harness: NPM_REFLINK_BENCH_COMMIT when set, otherwise the git checkout that holds the
-  # binary, otherwise "unknown". Without an npm-reflink tool, the harness checkout.
-  if [ -n "$NPM_REFLINK_HOOK" ] && [ -n "$NPM_REFLINK_BENCH_BIN" ]; then
-    src="$(dirname "$NPM_REFLINK_BENCH_BIN")"
-  fi
-  if [ -n "${NPM_REFLINK_BENCH_COMMIT:-}" ]; then
-    commit="$NPM_REFLINK_BENCH_COMMIT"
+  local builds_tsv="" i info version
+  if [ "$HOOKED_SELECTED" = "1" ]; then
+    for i in "${!BUILD_LABELS[@]}"; do
+      info="$(build_commit_info "$i")"
+      version="$("${BUILD_BINS[$i]}" --version 2>/dev/null || echo n/a)"
+      builds_tsv="${builds_tsv}${BUILD_LABELS[$i]}	${info}	${version}
+"
+    done
   else
-    commit="$(git -C "$src" rev-parse HEAD 2>/dev/null || echo unknown)"
-    if [ "$commit" != unknown ] && [ -n "$(git -C "$src" status --porcelain 2>/dev/null || true)" ]; then
-      dirty=true
-    fi
-  fi
-  local reflink_version="n/a"
-  if [ -n "$NPM_REFLINK_HOOK" ]; then
-    reflink_version="$("$NPM_REFLINK_BENCH_BIN" --version 2>/dev/null || echo n/a)"
+    # Without an npm-reflink tool, the harness checkout.
+    info="$(git -C "${SCRIPT_DIR}/.." rev-parse HEAD 2>/dev/null || echo unknown)"
+    builds_tsv="	${info}	false	n/a
+"
   fi
   # shellcheck disable=SC2016 # The single-quoted program is JavaScript, not shell.
-  node -e '
+  BENCH_BUILDS_TSV="$builds_tsv" BENCH_INTERLEAVED="${INTERLEAVED:-0}" node -e '
     const fs = require("fs");
     const os = require("os");
-    const [file, phase, fsType, registry, rtt, bw, commit, dirty, ...versions] = process.argv.slice(1);
+    const path = require("path");
+    const [file, phase, fsType, registry, rtt, bw, ...versions] = process.argv.slice(1);
     let meta = {};
     try { meta = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
     const now = new Date().toISOString();
     const load = os.loadavg().map((n) => Number(n.toFixed(2)));
+    // [total, steal] jiffies of all CPUs since boot, or null off Linux.
+    const cpuTicks = () => {
+      try {
+        const f = fs.readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
+        return [f.slice(0, 8).reduce((a, b) => a + b, 0), f[7] || 0];
+      } catch { return null; }
+    };
     if (phase === "start") {
-      const [node, npm, pnpm, bun, hyperfine, reflink] = versions;
+      const [node, npm, pnpm, bun, hyperfine] = versions;
+      const builds = process.env.BENCH_BUILDS_TSV.split("\n").filter(Boolean).map((l) => {
+        const [label, commit, dirty, version] = l.split("\t");
+        return { label, commit, treeDirty: dirty === "true", version };
+      });
+      let diskFreeGiB = null;
+      try {
+        const s = fs.statfsSync(path.dirname(file));
+        diskFreeGiB = Number(((s.bavail * s.bsize) / 2 ** 30).toFixed(1));
+      } catch {}
+      const ci = process.env.GITHUB_ACTIONS === "true"
+        ? { runnerName: process.env.RUNNER_NAME || null, image: process.env.ImageOS || null, imageVersion: process.env.ImageVersion || null }
+        : null;
       meta = {
         started: now,
         host: {
@@ -1093,24 +1239,33 @@ write_run_meta() {
           cores: os.cpus().length,
           memoryGiB: Number((os.totalmem() / 2 ** 30).toFixed(1)),
           filesystem: fsType,
+          diskFreeGiB,
+          ...(ci ? { ci } : {}),
         },
-        versions: { node, npm, pnpm, bun, hyperfine, npmReflink: reflink },
-        npmReflinkCommit: commit,
-        npmReflinkTreeDirty: dirty === "true",
+        versions: { node, npm, pnpm, bun, hyperfine, npmReflink: builds[0].version },
+        npmReflinkCommit: builds[0].commit,
+        npmReflinkTreeDirty: builds[0].treeDirty,
+        builds: builds.filter((b) => b.version !== "n/a" || b.label),
+        interleaved: process.env.BENCH_INTERLEAVED === "1",
         registry: registry === "mirror"
           ? { mode: "mirror", rttMs: Number(rtt), bandwidthMbit: Number(bw) }
           : { mode: "live" },
         loadAverageStart: load,
+        cpuTicksStart: cpuTicks(),
       };
     } else {
       meta.finished = now;
       meta.loadAverageEnd = load;
+      const end = cpuTicks();
+      if (end && meta.cpuTicksStart && end[0] > meta.cpuTicksStart[0]) {
+        meta.cpuStealPercent = Number((((end[1] - meta.cpuTicksStart[1]) / (end[0] - meta.cpuTicksStart[0])) * 100).toFixed(2));
+      }
     }
     fs.writeFileSync(file, JSON.stringify(meta, null, 2) + "\n");
   ' "${results_dir}/run-meta.json" "$phase" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" \
-    "$commit" "$dirty" "$(node --version)" "$(npm --version 2>/dev/null || echo n/a)" \
+    "$(node --version)" "$(npm --version 2>/dev/null || echo n/a)" \
     "$(pnpm --version 2>/dev/null || echo n/a)" "$(bun --version 2>/dev/null || echo n/a)" \
-    "$(hyperfine --version | awk '{print $2}')" "$reflink_version"
+    "$(hyperfine --version | awk '{print $2}')"
 }
 
 run_benchmark_suite() {
@@ -1125,6 +1280,10 @@ run_benchmark_suite() {
   local registry_mode="$9"
   local rtt_ms="${10}"
   local bandwidth_mbit="${11}"
+  local interleave="${12}"
+  local prune="${13}"
+  local prepare_only="${14}"
+  INTERLEAVED="$interleave"
 
   require_cmd git
   require_cmd hyperfine
@@ -1170,7 +1329,13 @@ run_benchmark_suite() {
   local scenarios=()
   case "$scenario_filter" in
     all)
-      scenarios=("cold" "cold-nolock" "warm-worktree" "warm-nolock" "repeat" "update")
+      if [ "$prune" = "1" ]; then
+        # The -nolock scenarios keep caches of their own; running them first lets
+        # --prune delete those before the other scenarios fill theirs.
+        scenarios=("cold-nolock" "warm-nolock" "cold" "warm-worktree" "repeat" "update")
+      else
+        scenarios=("cold" "cold-nolock" "warm-worktree" "warm-nolock" "repeat" "update")
+      fi
       ;;
     cold|cold-nolock|warm-worktree|warm-nolock|repeat|update)
       scenarios=("$scenario_filter")
@@ -1195,30 +1360,42 @@ run_benchmark_suite() {
       ;;
   esac
 
-  local t
-  if [ "${#tools[@]}" -gt 0 ]; then
-    for t in "${tools[@]}"; do
-      case "$t" in
-        npm-ci|npm-install) require_cmd npm ;;
-        pnpm) require_cmd pnpm ;;
-        bun)  require_cmd bun ;;
-        npm-reflink|npm-reflink-install)
-          require_cmd npm
-          if [ ! -x "$NPM_REFLINK_BENCH_BIN" ]; then
-            echo "ERROR: npm-reflink binary '${NPM_REFLINK_BENCH_BIN}' not found." >&2
-            echo "       Run 'cargo build --release -p npm-reflink-cli' or pass --npm-reflink-bin." >&2
+  local t i
+  for t in "${tools[@]}"; do
+    case "$t" in
+      npm-ci|npm-install) require_cmd npm ;;
+      pnpm) require_cmd pnpm ;;
+      bun)  require_cmd bun ;;
+      npm-reflink|npm-reflink-install)
+        require_cmd npm
+        [ "$HOOKED_SELECTED" = "1" ] && continue
+        NPM_REFLINK_BENCH_HOOK_DIR="${work_dir}/npm-reflink-hook"
+        export NPM_REFLINK_BENCH_HOOK_DIR
+        for i in "${!BUILD_LABELS[@]}"; do
+          if [ ! -x "${BUILD_BINS[$i]}" ]; then
+            echo "ERROR: npm-reflink binary '${BUILD_BINS[$i]}' not found." >&2
+            echo "       Run 'cargo build --release -p npm-reflink-cli' or pass --npm-reflink-bin or --build." >&2
             exit 1
           fi
-          ensure_npm_reflink_hook "$work_dir"
-          ;;
-      esac
-    done
-  fi
+          ensure_npm_reflink_hook "${BUILD_LABELS[$i]}" "${BUILD_BINS[$i]}"
+        done
+        HOOKED_SELECTED=1
+        ;;
+    esac
+  done
 
-  local tools_display="(none)"
-  if [ "${#tools[@]}" -gt 0 ]; then
-    tools_display="${tools[*]}"
-  fi
+  # What each scenario times: every tool, and every hooked tool once per build.
+  local variants=() label
+  for t in "${tools[@]}"; do
+    if [ -n "$(hooked_npm_command "$t")" ]; then
+      for label in "${BUILD_LABELS[@]}"; do
+        variants+=("${t}${label:+@${label}}")
+      done
+    else
+      variants+=("$t")
+    fi
+  done
+  local tools_display="${variants[*]}"
 
   echo "========================================================================"
   echo "npm-reflink benchmark harness"
@@ -1227,33 +1404,38 @@ run_benchmark_suite() {
   echo "  Repos:     ${repos[*]}"
   echo "  Scenarios: ${scenarios[*]}"
   echo "  Tools:     ${tools_display}"
-  echo "  Runs:      cold=${cold_runs}, warm/repeat=${warm_runs} (warmup=${warmup_runs})"
+  echo "  Runs:      cold=${cold_runs}, warm/repeat=${warm_runs} (warmup=${warmup_runs})$([ "$interleave" = "1" ] && echo ", interleaved rounds")"
   if [ "$registry_mode" = "mirror" ]; then
     echo "  Registry:  local mirror on 127.0.0.1:${MIRROR_PORT} (${MIRROR_DIR}), rtt=${rtt_ms} ms, bandwidth=${bandwidth_mbit} Mbit/s"
   else
     echo "  Registry:  live (${UPSTREAM_REGISTRY})"
   fi
   echo "  Versions:  node=$(node --version) npm=$(npm --version 2>/dev/null || echo n/a) pnpm=$(pnpm --version 2>/dev/null || echo n/a) bun=$(bun --version 2>/dev/null || echo n/a) hyperfine=$(hyperfine --version | awk '{print $2}')"
-  if [ -n "$NPM_REFLINK_HOOK" ]; then
-    echo "  npm-reflink: $("$NPM_REFLINK_BENCH_BIN" --version) (${NPM_REFLINK_BENCH_BIN}), hook ${NPM_REFLINK_HOOK}"
+  if [ "$HOOKED_SELECTED" = "1" ]; then
+    for i in "${!BUILD_LABELS[@]}"; do
+      echo "  npm-reflink${BUILD_LABELS[$i]:+@${BUILD_LABELS[$i]}}: $("${BUILD_BINS[$i]}" --version) (${BUILD_BINS[$i]}), hook $(cat "${NPM_REFLINK_BENCH_HOOK_DIR}/${BUILD_LABELS[$i]:-default}/hook-path")"
+    done
   fi
+  echo "  Disk free: $(df -Pk "$work_dir" | awk 'NR == 2 { printf "%.1f GiB", $4 / 1048576 }')"
   echo "========================================================================"
 
-  if [ "${#tools[@]}" -eq 0 ]; then
-    return 0
+  local results_dir="${work_dir}/results"
+  if [ "$prepare_only" != "1" ]; then
+    mkdir -p "$results_dir"
+    write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" start
   fi
 
-  local results_dir="${work_dir}/results"
-  mkdir -p "$results_dir"
-  write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" start
-
-  local with_nolock=0 with_update=0 sc
-  for sc in "${scenarios[@]}"; do
-    if scenario_is_nolock "$sc"; then with_nolock=1; fi
+  local with_nolock=0 with_update=0 sc last_nolock=-1
+  for i in "${!scenarios[@]}"; do
+    sc="${scenarios[$i]}"
+    if scenario_is_nolock "$sc"; then
+      with_nolock=1
+      last_nolock="$i"
+    fi
     if [ "$sc" = "update" ]; then with_update=1; fi
   done
 
-  local repo scenario tool
+  local repo scenario tool v
   for repo in "${repos[@]}"; do
     ensure_repo_clone "$repo" "$work_dir"
     ensure_npm_lockfile "$repo" "$work_dir"
@@ -1270,10 +1452,19 @@ run_benchmark_suite() {
       stop_mirror
       NPM_REFLINK_BENCH_MIRROR="http://127.0.0.1:${MIRROR_PORT}"
       export NPM_REFLINK_BENCH_MIRROR
-      record_mirror "$repo" "$work_dir" "$with_nolock" "$with_update" "${tools[@]}"
-      start_mirror replay "$rtt_ms" "$bandwidth_mbit"
-      MIRROR_MISSES_SEEN="$(wc -l <"${MIRROR_DIR}/misses.log" 2>/dev/null | tr -d ' ' || echo 0)"
-      MIRROR_MISSES_SEEN="${MIRROR_MISSES_SEEN:-0}"
+      record_mirror "$repo" "$work_dir" "$with_nolock" "$with_update" "${variants[@]}"
+      if [ "$prepare_only" != "1" ]; then
+        start_mirror replay "$rtt_ms" "$bandwidth_mbit"
+        MIRROR_MISSES_SEEN="$(wc -l <"${MIRROR_DIR}/misses.log" 2>/dev/null | tr -d ' ' || echo 0)"
+        MIRROR_MISSES_SEEN="${MIRROR_MISSES_SEEN:-0}"
+      fi
+    fi
+
+    if [ "$prepare_only" = "1" ]; then
+      if [ "$prune" = "1" ]; then
+        prune_repo "$repo" "$work_dir"
+      fi
+      continue
     fi
 
     local timing_tsv="${results_dir}/${repo}-timings.tsv"
@@ -1281,7 +1472,9 @@ run_benchmark_suite() {
     : > "$timing_tsv"
     : > "$disk_tsv"
 
-    for scenario in "${scenarios[@]}"; do
+    local si
+    for si in "${!scenarios[@]}"; do
+      scenario="${scenarios[$si]}"
       echo ""
       echo "==> [${repo}] Scenario: ${scenario} (fs: ${fs_type})"
 
@@ -1295,94 +1488,32 @@ run_benchmark_suite() {
         warmup_n="$warmup_runs"
       fi
 
-      for tool in "${tools[@]}"; do
-        local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
-        local cache_dir
-        cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$tool" "$work_dir")"
-        local json_out="${results_dir}/${repo}-${scenario}-${tool}.json"
-
-        if [ "$lock" != "lock" ] && tool_needs_lockfile "$tool"; then
-          echo "  -> Skipping ${tool} (${scenario}): npm ci needs a lockfile that matches package.json."
+      local active=()
+      for v in "${variants[@]}"; do
+        if [ "$lock" != "lock" ] && tool_needs_lockfile "$v"; then
+          echo "  -> Skipping ${v} (${scenario}): npm ci needs a lockfile that matches package.json."
           continue
         fi
-
-        case "$scenario" in
-          warm-nolock | update)
-            if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
-              warm_cache_for_tool "$repo" "$tool" "$work_dir" "$scenario"
-            fi
-            ;;
-          warm-worktree)
-            if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
-              warm_cache_for_tool "$repo" "$tool" "$work_dir"
-            fi
-            if [ -n "$(hooked_npm_command "$tool")" ]; then
-              report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
-            fi
-            ;;
-          repeat)
-            if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
-              warm_cache_for_tool "$repo" "$tool" "$work_dir"
-            fi
-            echo "  -> Seeding existing node_modules for ${tool} repeat install..."
-            reset_worktree "$repo" "$work_dir" "$wt_dir"
-            if [ "$tool" = "pnpm" ]; then
-              prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
-            fi
-            run_tool_install "$tool" "$wt_dir" "$cache_dir"
-            ;;
-        esac
-
-        local prep_cmd install_cmd
-        prep_cmd="$(printf '%q _prepare %q %q %q %q' "$SCRIPT_PATH" "$repo" "$scenario" "$tool" "$work_dir")"
-        install_cmd="$(tool_install_cmd "$tool" "$wt_dir" "$cache_dir" "$lock")"
-
-        echo "  -> Benchmarking ${tool} (${scenario}, runs=${runs_n}, warmup=${warmup_n})..."
-        local hf_args=(
-          --shell=/bin/sh
-          --style=basic
-          --warmup "$warmup_n"
-          --runs "$runs_n"
-          --export-json "$json_out"
-          --command-name "${repo}/${scenario}/${tool}"
-        )
-        if [ "$scenario" != "repeat" ]; then
-          hf_args+=(--prepare "$prep_cmd")
-        fi
-
-        hyperfine "${hf_args[@]}" "$install_cmd"
-        if ! check_mirror_misses "${repo}/${scenario}/${tool}"; then
-          echo "  -> Rejecting ${tool} (${scenario}): it installed without the missed packages." >&2
-          mv "$json_out" "${json_out%.json}.rejected.json"
-          MIRROR_REJECTED+=("${repo}/${scenario}/${tool}")
-          remove_worktree "$repo" "$work_dir" "$wt_dir"
-          continue
-        fi
-
-        local stats
-        stats="$(parse_hyperfine_json "$json_out")"
-        printf '%s\t%s\t%s\n' "$scenario" "$tool" "$stats" >> "$timing_tsv"
-
-        # Probe repeat and update after the timed runs, so hooked tools get no extra
-        # untimed pass before the first sample.
-        if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ]; } \
-          && [ -n "$(hooked_npm_command "$tool")" ]; then
-          report_npm_reflink_path "$repo" "$scenario" "$tool" "$work_dir"
-          # The probe is untimed, so a miss here only warns. Checking it now
-          # keeps it from being charged to the next row's timing.
-          if ! check_mirror_misses "${repo}/${scenario}/${tool} (path probe)"; then
-            echo "  WARNING: the path probe missed the mirror; its log may not match the timed runs." >&2
-          fi
-        fi
-
-        remove_worktree "$repo" "$work_dir" "$wt_dir"
+        active+=("$v")
       done
+
+      if [ "${#active[@]}" -gt 0 ]; then
+        run_scenario "$repo" "$scenario" "$work_dir" "$results_dir" "$timing_tsv" \
+          "$runs_n" "$warmup_n" "$interleave" "${active[@]}"
+      fi
+
+      if [ "$prune" = "1" ] && [ "$si" = "$last_nolock" ]; then
+        echo "  -> Pruning the -nolock caches of ${repo}"
+        for v in "${variants[@]}"; do
+          remove_tree "$(scenario_cache_dir "$repo" cold-nolock "$v" "$work_dir")"
+        done
+      fi
     done
 
     echo ""
     echo "==> [${repo}] Measuring per-worktree disk usage (du vs df delta, fs: ${fs_type})"
-    for tool in "${tools[@]}"; do
-      measure_disk_usage "$repo" "$tool" "$work_dir" "$disk_tsv"
+    for v in "${variants[@]}"; do
+      measure_disk_usage "$repo" "$v" "$work_dir" "$disk_tsv"
     done
 
     echo ""
@@ -1401,9 +1532,18 @@ run_benchmark_suite() {
     while IFS=$'\t' read -r tl du_mib df_mib _raw_kib; do
       printf '| %s | %s | %s |\n' "$tl" "$du_mib" "$df_mib"
     done < "$disk_tsv"
+
+    if [ "$prune" = "1" ]; then
+      prune_repo "$repo" "$work_dir"
+    fi
   done
 
   stop_mirror
+  if [ "$prepare_only" = "1" ]; then
+    echo ""
+    echo "Prepared ${work_dir}: lockfiles$([ "$registry_mode" = "mirror" ] && echo " and the registry mirror")."
+    return 0
+  fi
   if [ "${#MIRROR_REJECTED[@]}" -gt 0 ]; then
     echo "" >&2
     echo "ERROR: these timings were rejected because the run missed the mirror:" >&2
@@ -1414,6 +1554,174 @@ run_benchmark_suite() {
   write_run_meta "$results_dir" "$fs_type" "$registry_mode" "$rtt_ms" "$bandwidth_mbit" finish
   echo ""
   echo "Run metadata: ${results_dir}/run-meta.json"
+}
+
+# Deletes a repo's clone, worktrees and caches, and prints the space it freed.
+# Lockfiles, the registry mirror and results stay.
+prune_repo() {
+  local repo="$1"
+  local work_dir="$2"
+  local before after
+  before="$(df -Pk "$work_dir" | awk 'NR == 2 {print $4}')"
+  remove_tree "${work_dir}/worktrees/${repo}"
+  remove_tree "${work_dir}/caches/${repo}"
+  remove_tree "${work_dir}/repos/${repo}"
+  sync_fs "$work_dir"
+  after="$(df -Pk "$work_dir" | awk 'NR == 2 {print $4}')"
+  echo "  -> Pruned ${repo}: freed $(format_mib $((after - before))) MiB, $(format_mib "$after") MiB free"
+}
+
+# Untimed setup of one variant before a scenario's timed runs: warm its cache,
+# probe the hook's path for warm-worktree, and seed node_modules for repeat.
+setup_scenario_variant() {
+  local repo="$1"
+  local scenario="$2"
+  local v="$3"
+  local work_dir="$4"
+  local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${v}"
+  local cache_dir
+  cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$v" "$work_dir")"
+  local empty=0
+  if [ ! -d "$cache_dir" ] || [ -z "$(ls -A "$cache_dir" 2>/dev/null || true)" ]; then
+    empty=1
+  fi
+  case "$scenario" in
+    warm-nolock | update)
+      if [ "$empty" = "1" ]; then
+        warm_cache_for_tool "$repo" "$v" "$work_dir" "$scenario"
+      fi
+      ;;
+    warm-worktree)
+      if [ "$empty" = "1" ]; then
+        warm_cache_for_tool "$repo" "$v" "$work_dir"
+      fi
+      if [ -n "$(hooked_npm_command "$v")" ]; then
+        report_npm_reflink_path "$repo" "$scenario" "$v" "$work_dir"
+      fi
+      ;;
+    repeat)
+      if [ "$empty" = "1" ]; then
+        warm_cache_for_tool "$repo" "$v" "$work_dir"
+      fi
+      echo "  -> Seeding existing node_modules for ${v} repeat install..."
+      reset_worktree "$repo" "$work_dir" "$wt_dir"
+      if [ "$v" = "pnpm" ]; then
+        prepare_pnpm_worktree "$repo" "$work_dir" "$wt_dir"
+      fi
+      run_tool_install "$v" "$wt_dir" "$cache_dir"
+      ;;
+  esac
+}
+
+# Times one scenario of one repo for the given variants and appends their rows
+# to the timing TSV. Without interleaving, each variant gets one hyperfine call
+# with all its runs, one variant after another. With it, each of `runs` rounds
+# runs every variant once, in a new random order, and the rounds of a variant
+# are merged into one hyperfine JSON file.
+run_scenario() {
+  local repo="$1"
+  local scenario="$2"
+  local work_dir="$3"
+  local results_dir="$4"
+  local timing_tsv="$5"
+  local runs_n="$6"
+  local warmup_n="$7"
+  local interleave="$8"
+  shift 8
+  local active=("$@")
+  local lock v
+  lock="$(scenario_lock_mode "$scenario")"
+
+  for v in "${active[@]}"; do
+    setup_scenario_variant "$repo" "$scenario" "$v" "$work_dir"
+  done
+  # Setup installs are untimed; a miss there must not reject the first timed row.
+  if ! check_mirror_misses "${repo}/${scenario} (setup)"; then
+    echo "  WARNING: an untimed setup install missed the mirror." >&2
+  fi
+
+  local rounds=1 per_round="$runs_n"
+  if [ "$interleave" = "1" ]; then
+    rounds="$runs_n"
+    per_round=1
+  fi
+  local rounds_dir="${results_dir}/rounds"
+  mkdir -p "$rounds_dir"
+  local rejected=" " round order=() line warm
+  for round in $(seq 1 "$rounds"); do
+    order=()
+    if [ "$interleave" = "1" ]; then
+      while IFS= read -r line; do order+=("$line"); done < <(shuffle_lines "${active[@]}")
+      echo "  -> Round ${round}/${rounds}: ${order[*]}"
+    else
+      order=("${active[@]}")
+    fi
+    warm=0
+    if [ "$round" = "1" ]; then warm="$warmup_n"; fi
+    for v in "${order[@]}"; do
+      case "$rejected" in *" ${v} "*) continue ;; esac
+      local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${v}"
+      local cache_dir
+      cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$v" "$work_dir")"
+      local hf_args=(
+        --shell=/bin/sh
+        --style=basic
+        --warmup "$warm"
+        --runs "$per_round"
+        --export-json "${rounds_dir}/${repo}-${scenario}-${v}.${round}.json"
+        --command-name "${repo}/${scenario}/${v}"
+      )
+      if [ "$scenario" != "repeat" ]; then
+        hf_args+=(--prepare "$(printf '%q _prepare %q %q %q %q' "$SCRIPT_PATH" "$repo" "$scenario" "$v" "$work_dir")")
+      fi
+      if [ "$interleave" != "1" ]; then
+        echo "  -> Benchmarking ${v} (${scenario}, runs=${per_round}, warmup=${warm})..."
+      fi
+      hyperfine "${hf_args[@]}" "$(tool_install_cmd "$v" "$wt_dir" "$cache_dir" "$lock")"
+      if ! check_mirror_misses "${repo}/${scenario}/${v}"; then
+        echo "  -> Rejecting ${v} (${scenario}): it installed without the missed packages." >&2
+        rejected="${rejected}${v} "
+      fi
+    done
+  done
+
+  local json_out stats files r
+  for v in "${active[@]}"; do
+    local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${v}"
+    json_out="${results_dir}/${repo}-${scenario}-${v}.json"
+    files=()
+    for r in $(seq 1 "$rounds"); do
+      [ -f "${rounds_dir}/${repo}-${scenario}-${v}.${r}.json" ] && files+=("${rounds_dir}/${repo}-${scenario}-${v}.${r}.json")
+    done
+    case "$rejected" in
+      *" ${v} "*)
+        merge_hyperfine_json "${json_out%.json}.rejected.json" "${files[@]}"
+        rm -f "${files[@]}"
+        MIRROR_REJECTED+=("${repo}/${scenario}/${v}")
+        remove_worktree "$repo" "$work_dir" "$wt_dir"
+        continue
+        ;;
+    esac
+    merge_hyperfine_json "$json_out" "${files[@]}"
+    rm -f "${files[@]}"
+    stats="$(parse_hyperfine_json "$json_out")"
+    printf '%s\t%s\t%s\n' "$scenario" "$v" "$stats" >> "$timing_tsv"
+
+    # Probe repeat and update after the timed runs, so hooked tools get no extra
+    # untimed pass before the first sample.
+    if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ]; } \
+      && [ -n "$(hooked_npm_command "$v")" ]; then
+      report_npm_reflink_path "$repo" "$scenario" "$v" "$work_dir"
+      # The probe is untimed, so a miss here only warns. Checking it now
+      # keeps it from being charged to the next row's timing.
+      if ! check_mirror_misses "${repo}/${scenario}/${v} (path probe)"; then
+        echo "  WARNING: the path probe missed the mirror; its log may not match the timed runs." >&2
+      fi
+    fi
+
+    remove_worktree "$repo" "$work_dir" "$wt_dir"
+  done
+  rmdir "$rounds_dir" 2>/dev/null || true
 }
 
 run_in_lima() {
@@ -1509,6 +1817,10 @@ main() {
   local baseline_bin=""
   local rtt_ms="$DEFAULT_RTT_MS"
   local bandwidth_mbit="$DEFAULT_BANDWIDTH_MBIT"
+  local interleave=0
+  local prune=0
+  local prepare_only=0
+  local build_commit_specs=()
   MIRROR_PORT="$DEFAULT_MIRROR_PORT"
   local forward_args=()
 
@@ -1580,6 +1892,44 @@ main() {
       --baseline-bin)
         baseline_bin="${2:-}"
         shift 2
+        ;;
+      --build)
+        case "${2:-}" in
+          *=*) ;;
+          *)
+            echo "ERROR: --build takes <label>=<path> (got '${2:-}')" >&2
+            exit 1
+            ;;
+        esac
+        BUILD_LABELS+=("${2%%=*}")
+        BUILD_BINS+=("${2#*=}")
+        BUILD_COMMITS+=("")
+        shift 2
+        ;;
+      --build-commit)
+        case "${2:-}" in
+          *=*) build_commit_specs+=("$2") ;;
+          *)
+            echo "ERROR: --build-commit takes <label>=<sha> (got '${2:-}')" >&2
+            exit 1
+            ;;
+        esac
+        shift 2
+        ;;
+      --interleave)
+        interleave=1
+        forward_args+=("$1")
+        shift
+        ;;
+      --prune)
+        prune=1
+        forward_args+=("$1")
+        shift
+        ;;
+      --prepare-only)
+        prepare_only=1
+        forward_args+=("$1")
+        shift
         ;;
       --lima)
         lima_mode=1
@@ -1663,6 +2013,10 @@ main() {
     exit 0
   fi
 
+  if [ "${#BUILD_LABELS[@]}" -gt 0 ] && [ -n "$NPM_REFLINK_BENCH_BIN" ]; then
+    echo "ERROR: pass every build with --build, not with --npm-reflink-bin or NPM_REFLINK_BENCH_BIN." >&2
+    exit 1
+  fi
   if [ -z "$NPM_REFLINK_BENCH_BIN" ]; then
     NPM_REFLINK_BENCH_BIN="${CARGO_TARGET_DIR:-${SCRIPT_DIR}/../target}/release/npm-reflink"
   fi
@@ -1670,6 +2024,46 @@ main() {
     /*) ;;
     *) NPM_REFLINK_BENCH_BIN="${PWD}/${NPM_REFLINK_BENCH_BIN}" ;;
   esac
+  if [ "${#BUILD_LABELS[@]}" -eq 0 ]; then
+    # One build without a label: its rows keep the plain tool names.
+    BUILD_LABELS=("")
+    BUILD_BINS=("$NPM_REFLINK_BENCH_BIN")
+    BUILD_COMMITS=("${NPM_REFLINK_BENCH_COMMIT:-}")
+  else
+    local i j
+    for i in "${!BUILD_LABELS[@]}"; do
+      case "${BUILD_LABELS[$i]}" in
+        '' | *[!A-Za-z0-9._-]*)
+          echo "ERROR: --build label '${BUILD_LABELS[$i]}' must be letters, digits, '.', '_' or '-'." >&2
+          exit 1
+          ;;
+      esac
+      for j in "${!BUILD_LABELS[@]}"; do
+        if [ "$j" -lt "$i" ] && [ "${BUILD_LABELS[$j]}" = "${BUILD_LABELS[$i]}" ]; then
+          echo "ERROR: --build label '${BUILD_LABELS[$i]}' is given twice." >&2
+          exit 1
+        fi
+      done
+      case "${BUILD_BINS[$i]}" in
+        /*) ;;
+        *) BUILD_BINS[i]="${PWD}/${BUILD_BINS[$i]}" ;;
+      esac
+    done
+  fi
+  local spec found
+  for spec in ${build_commit_specs[@]+"${build_commit_specs[@]}"}; do
+    found=0
+    for i in "${!BUILD_LABELS[@]}"; do
+      if [ -n "${BUILD_LABELS[$i]}" ] && [ "${BUILD_LABELS[$i]}" = "${spec%%=*}" ]; then
+        BUILD_COMMITS[i]="${spec#*=}"
+        found=1
+      fi
+    done
+    if [ "$found" = "0" ]; then
+      echo "ERROR: --build-commit '${spec}' names no --build label." >&2
+      exit 1
+    fi
+  done
 
   if [ "$repo_filter" = "git-deps" ]; then
     run_git_deps_suite "$work_dir" "$baseline_bin" "$scenario_filter" "${warm_runs:-8}" \
@@ -1698,7 +2092,10 @@ main() {
     "$warmup_runs" \
     "$registry_mode" \
     "$rtt_ms" \
-    "$bandwidth_mbit"
+    "$bandwidth_mbit" \
+    "$interleave" \
+    "$prune" \
+    "$prepare_only"
 }
 
 main "$@"
