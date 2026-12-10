@@ -170,7 +170,8 @@ function quietestSample(samples, repo, scenario) {
 // version, as bench-report.mjs names a baseline without one.
 function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
   const hosts = Object.fromEntries(Object.entries(byRepo).map(([repo, g]) => [repo, machineKey(g.kept[0])]));
-  const shared = new Set(Object.values(hosts)).size === 1 ? Object.values(hosts)[0] : null;
+  const distinct = new Set(Object.values(hosts));
+  const shared = distinct.size === 1 ? Object.values(hosts)[0] : null;
   const first = (shared && all.find((s) => machineKey(s) === shared)) || keepComparable(all).kept[0];
   const builds = first.builds;
   const chosen = {};
@@ -225,8 +226,9 @@ function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
       meta.displayName = display[build.label] ?? fallback;
       meta.build = build.label;
       meta.samples = all.length;
-      if (shared) delete meta.hostsByProject;
-      else meta.hostsByProject = hosts;
+      // Only several machines need naming; with none (no timings) the recorded host stands.
+      if (distinct.size > 1) meta.hostsByProject = hosts;
+      else delete meta.hostsByProject;
       writeFileSync(join(dir, "run-meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
     }
   }
