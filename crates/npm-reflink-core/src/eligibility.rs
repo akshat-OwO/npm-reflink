@@ -341,6 +341,9 @@ struct ConfigLayer {
     json: Option<ConfigValue<bool>>,
     /// `color` (`[Boolean, 'always']`): `false` turns color off.
     color: Option<ConfigValue<bool>>,
+    /// `progress`: `false` hides npm's progress spinner. Only the terminal display reads it, so a
+    /// value npm can't parse is skipped instead of making the install ineligible.
+    progress: Option<bool>,
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
@@ -1625,6 +1628,10 @@ pub struct Plan {
     /// Effective npm `loglevel` after merging CLI, env, `.npmrc`, and defaults.
     #[serde(default = "default_loglevel")]
     pub loglevel: String,
+    /// Effective npm `progress` after merging CLI, env, `.npmrc`, and defaults: `false` hides the
+    /// progress display. npm also hides it in CI and off a TTY, which the hook checks.
+    #[serde(default = "default_true")]
+    pub progress: bool,
     /// Effective npm `script-shell` override, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
@@ -4443,6 +4450,7 @@ fn evaluate_inner<S: ReasonSink>(
         dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
         color: effective.color,
         loglevel: effective.loglevel,
+        progress: effective.progress,
         script_shell: effective.script_shell,
         npm_umask: effective.npm_umask.bits(),
         legacy_peer_deps: effective.legacy_peer_deps,
@@ -4997,6 +5005,7 @@ fn apply_cli_flag<'a>(
         }
         "--no-progress" => {
             reject_eq_val(flag, eq_val)?;
+            state.layer.progress = Some(false);
         }
         "--progress" => {
             let val = parse_cli_bool(flag, eq_val, true)?;
@@ -5175,6 +5184,7 @@ struct EffectiveConfig {
     dangerously_allow_all_scripts: bool,
     color: bool,
     loglevel: String,
+    progress: bool,
     script_shell: Option<String>,
     npm_umask: Umask,
     allow_remote: Option<AllowSourceMode>,
@@ -5499,6 +5509,11 @@ fn flatten_config_in<S: ReasonSink>(
     }
 
     let color = resolve_value_in(sink, &layers, "color", |l| l.color.as_ref(), true)?;
+    let progress = layers
+        .iter()
+        .filter_map(|(_, layer)| layer.progress)
+        .next_back()
+        .unwrap_or(true);
     let loglevel = resolve_value_in(
         sink,
         &layers,
@@ -5617,6 +5632,7 @@ fn flatten_config_in<S: ReasonSink>(
         dangerously_allow_all_scripts,
         color,
         loglevel,
+        progress,
         script_shell,
         npm_umask,
         allow_remote,
@@ -6300,6 +6316,11 @@ fn apply_config_entry(
         "color" => {
             if let Some(color) = parse_color_value(&value) {
                 layer.color = Some(ConfigValue::Valid(color));
+            }
+        }
+        "progress" => {
+            if let ConfigValue::Valid(progress) = parse_bool_value(&value, env) {
+                layer.progress = Some(progress);
             }
         }
         "loglevel" => {

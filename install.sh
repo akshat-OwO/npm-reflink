@@ -109,7 +109,14 @@ main() {
     *":${install_dir}:"*) ;;
     *) say "${install_dir} is not on your PATH; add it to your shell profile" ;;
   esac
-  say "next: run 'npm-reflink enable', then open a new shell"
+  # An upgrade: rewrite the hook the previous release wrote, so the next install runs this one's.
+  if [ -f "${HOME}/.npm-reflink/hook.cjs" ]; then
+    if "${install_dir}/npm-reflink" hook path >/dev/null; then
+      say "updated the hook in ${HOME}/.npm-reflink"
+    fi
+  else
+    say "next: run 'npm-reflink enable', then open a new shell"
+  fi
 }
 
 main "$@"

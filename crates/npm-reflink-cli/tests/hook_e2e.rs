@@ -10154,3 +10154,220 @@ process.stdout.write(JSON.stringify(out));
         );
     }
 }
+
+/// On a terminal, npm's spinner draws through npm-reflink's progress display: the hook patches
+/// the four methods of `class Progress` in the active npm's `lib/utils/display.js`, only for
+/// method texts it knows (ADR 0008, ADR 0009). While a display is open, each call goes to it;
+/// otherwise npm's own code runs. Any other text is left alone, and the hook then closes its
+/// display before npm loads.
+#[test]
+fn hook_routes_the_active_npm_spinner_through_its_progress_display() {
+    const SCRIPT: &str = r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount } = require(process.argv[1]);
+const file = path.join(process.argv[2], 'lib', 'utils', 'display.js');
+const source = fs.readFileSync(file, 'utf8');
+const patched = patch(source);
+const out = { applies: patched !== null };
+if (patched !== null) {
+  // Every line keeps its number; the call to the display goes on each method's first line.
+  const before = source.split('\n');
+  const after = patched.split('\n');
+  out.sameLineCount = before.length === after.length;
+  out.changed = after
+    .filter((line, i) => line !== before[i])
+    .map((line) => line.slice(0, line.indexOf(') {') + 3).trim());
+  out.repatch = patch(patched);
+  out.changedText = patch(source.replace('\n    write()\n', '\n    write();\n'));
+  const mod = new Module(file, null);
+  mod.filename = file;
+  mod.paths = Module._nodeModulePaths(path.dirname(file));
+  mod._compile(patched, file);
+  out.exportsDisplay = typeof mod.exports === 'function';
+}
+out.rejected = patch('class Display {}\nmodule.exports = Display\n');
+out.fit = [fitLine('abcdef', 4), fitLine('\x1b[1mabcdef\x1b[22m', 4), fitLine('abc', 80)];
+out.durations = [42, 4150, 12900, 125000].map(stepDuration);
+out.counts = [0, 999, 1204, 1000000].map(formatCount);
+process.stdout.write(JSON.stringify(out));
+"#;
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        panic!("no active npm on PATH");
+    };
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .arg(&npm_dir)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["applies"], true, "{report}");
+    assert_eq!(report["sameLineCount"], true, "{report}");
+    assert_eq!(
+        report["changed"],
+        serde_json::json!([
+            "load ({ enabled, unicode }) {",
+            "off () {",
+            "resume () {",
+            "write (write) {"
+        ]),
+        "{report}"
+    );
+    assert_eq!(report["repatch"], serde_json::Value::Null);
+    assert_eq!(report["changedText"], serde_json::Value::Null);
+    assert_eq!(report["exportsDisplay"], true, "{report}");
+    assert_eq!(report["rejected"], serde_json::Value::Null);
+    assert_eq!(
+        report["fit"],
+        serde_json::json!(["abc\u{1b}[0m", "\u{1b}[1mabc\u{1b}[0m", "abc"])
+    );
+    // The same as `src/progress.rs`.
+    assert_eq!(
+        report["durations"],
+        serde_json::json!(["42ms", "4.1s", "12s", "2m 5s"])
+    );
+    assert_eq!(
+        report["counts"],
+        serde_json::json!(["0", "999", "1,204", "1,000,000"])
+    );
+}
+
+/// On npm's path, the progress display takes npm's resolved color: none with `color=false` from
+/// an npmrc, the command line or the environment, even when npm installs without a Fast-Path plan. The
+/// registry answers slowly, so the display has time to show.
+#[cfg(unix)]
+#[test]
+fn hook_npm_path_progress_follows_npms_color_setting() {
+    if !assert_npm_available() {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let (tgz, integrity) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"slow-pkg","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'slow';\n", 0o644),
+    ]);
+    let tarball = "/slow-pkg/-/slow-pkg-1.0.0.tgz";
+    let registry = LocalTarballRegistry::serve(|_| {
+        move |path: &str, _head: &str| {
+            (path == tarball).then(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1_500));
+                RegistryReply {
+                    headers: Vec::new(),
+                    body: tgz.clone(),
+                }
+            })
+        }
+    });
+    fs::write(
+        proj.path().join("package.json"),
+        r#"{"name":"color-fixture","version":"1.0.0","dependencies":{"slow-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let lock = serde_json::json!({
+        "name": "color-fixture",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "color-fixture", "version": "1.0.0", "dependencies": { "slow-pkg": "1.0.0" } },
+            "node_modules/slow-pkg": {
+                "version": "1.0.0",
+                "resolved": registry.url(tarball),
+                "integrity": integrity.to_sri(),
+                "license": "MIT"
+            }
+        }
+    });
+    fs::write(
+        proj.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let run = |npmrc: &str, extra: &[&str], env: &[(&str, &str)]| {
+        fs::write(
+            proj.path().join(".npmrc"),
+            format!("registry={}/\n{npmrc}", registry.url("")),
+        )
+        .unwrap();
+        // A cold npm cache and Package Store, so npm waits on the registry.
+        let cache = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let mut cmd = hooked_npm_cmd(
+            proj.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            false,
+        );
+        cmd.env("NPM_REFLINK_FAST_PATH", "0")
+            .env("CI", "false")
+            .env_remove("NO_COLOR")
+            .env_remove("npm_config_color")
+            .env_remove("NPM_CONFIG_COLOR")
+            .env_remove("npm_config_progress")
+            .env("TERM", "xterm-256color")
+            .args(["ci", "--no-audit", "--no-fund"])
+            .args(extra)
+            .envs(env.iter().copied());
+        run_in_pty(&cmd).map(|out| {
+            assert!(
+                out.status.success(),
+                "npm ci {extra:?} failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        })
+    };
+    // An SGR sequence: ESC [ digits and semicolons, then `m`.
+    let has_sgr = |text: &str| {
+        text.split("\u{1b}[").skip(1).any(|rest| {
+            let params = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == ';'))
+                .map_or(rest, |end| &rest[..end]);
+            rest[params.len()..].starts_with('m')
+        })
+    };
+
+    let Some(colored) = run("", &[], &[]) else {
+        return;
+    };
+    assert!(
+        colored.contains("Adding packages") && colored.contains("\u{1b}[38;5;132m"),
+        "the display shows, colored: {colored:?}"
+    );
+    /// An npmrc line, extra arguments and environment variables.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 3] = [
+        ("color=false\n", &[], &[]),
+        ("", &["--color=false"], &[]),
+        // npm reads it but doesn't export it again as `npm_config_color`.
+        ("", &[], &[("NPM_CONFIG_COLOR", "false")]),
+    ];
+    for (npmrc, extra, env) in cases {
+        let plain = run(npmrc, extra, env).unwrap();
+        assert!(
+            plain.contains("Adding packages"),
+            "the display shows with {npmrc:?} {extra:?} {env:?}: {plain:?}"
+        );
+        assert!(
+            !has_sgr(&plain),
+            "no color with {npmrc:?} {extra:?} {env:?}: {plain:?}"
+        );
+    }
+}

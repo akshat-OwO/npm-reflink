@@ -608,8 +608,11 @@ impl CacacheBridge {
         let outcomes: Vec<(Integrity, BridgeOutcome)> = unique
             .into_par_iter()
             .map(|integrity| {
-                self.ensure_with_alias(&integrity, aliases.get(&integrity).map(PathBuf::as_path))
-                    .map(|outcome| (integrity, outcome))
+                let outcome = self
+                    .ensure_with_alias(&integrity, aliases.get(&integrity).map(PathBuf::as_path))
+                    .map(|outcome| (integrity, outcome));
+                crate::progress::advance(1);
+                outcome
             })
             .collect::<Result<Vec<_>, CacacheError>>()?;
 

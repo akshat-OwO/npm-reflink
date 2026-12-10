@@ -278,8 +278,12 @@ function resultDeprecations(result, cleaner = () => (text) => text) {
 
 // Style B's line for an interrupted install, on stderr when it is a TTY:
 // `✗ interrupted after 3.2s · <state>`, where `state` says what `node_modules` holds now. It
-// clears a progress line first.
+// clears the progress display first.
 function writeInterrupted(startedAt, state, { color = true, silent = false } = {}) {
+  const ui = installProgress();
+  if (ui) {
+    ui.close();
+  }
   if (silent || !process.stderr.isTTY) {
     return;
   }
@@ -305,55 +309,681 @@ function writeDeprecations(deprecations, color) {
   }
 }
 
-// A one-line count on stderr while a cold Fast-Path prefetches tarballs (`total`) and prepares Git
-// dependencies (`gitTotal`), on a TTY and unless npm is silent or prints JSON. `tick()` counts a
-// tarball, `tickGit()` a Git dependency. `done()` clears the line before anything else prints.
-function prefetchProgress(result, total, npmProgress, gitTotal = 0) {
-  const json = process.env.npm_config_json === 'true' || process.argv.includes('--json');
+// The install's progress display, on stderr: a line for each step that ended
+// (`✓ Read lockfile · 1,204 packages  40ms`) and one live line for the running step, with a bar
+// where the total is known. Nothing shows before 200 ms into the install, as npm waits before its
+// spinner, and the whole display is cleared before the summary, so a terminal's scrollback holds
+// what it held without npm-reflink. Shown only where npm shows its spinner: stderr and stdout are
+// TTYs, not CI, not a dumb terminal, and npm's `progress` and `loglevel` allow it.
+//
+// While the hook waits for `npm-reflink fast-path`, which it runs synchronously, the binary draws
+// its own steps on the same terminal (`handOff` and `adopt`; see `src/progress.rs`, whose look
+// this keeps in step with). Once npm loads, npm's display draws through this one (see
+// `patchNpmDisplaySource`), so npm's own writes clear the display first and redraw it after.
+const PROGRESS_KEY = Symbol.for('npm-reflink.progress');
+const PROGRESS_SHOW_AFTER_MS = 200;
+const PROGRESS_FRAME_MS = 80;
+const PROGRESS_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const PROGRESS_BAR_WIDTH = 24;
+const PROGRESS_LABEL_WIDTH = 17;
+
+// `1,204`.
+function formatCount(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// `1 package`, `1,204 packages`.
+function pluralCount(n, noun) {
+  return n === 1 ? `1 ${noun}` : `${formatCount(n)} ${noun}s`;
+}
+
+// A step's time: `40ms`, `4.1s`, `12s`, `2m 5s`. Keep in step with `step_duration` in
+// `src/progress.rs`.
+function stepDuration(ms) {
+  const t = Math.max(0, Math.floor(ms));
+  if (t < 1_000) return `${t}ms`;
+  if (t < 10_000) return `${Math.floor(t / 1_000)}.${Math.floor((t % 1_000) / 100)}s`;
+  if (t < 60_000) return `${Math.floor(t / 1_000)}s`;
+  return `${Math.floor(t / 60_000)}m ${Math.floor((t % 60_000) / 1_000)}s`;
+}
+
+// Cuts `line` to fewer than `columns` visible characters, so it never wraps (a wrapped line can't
+// be cleared). Escape sequences don't count.
+function fitLine(line, columns) {
+  const max = Math.max(0, columns - 1);
+  let out = '';
+  let visible = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\x1b') {
+      const m = /^\x1b\[[0-9;]*[A-Za-z]/.exec(line.slice(i));
+      if (m) {
+        out += m[0];
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    if (visible === max) {
+      return `${out}\x1b[0m`;
+    }
+    out += ch;
+    visible += 1;
+  }
+  return out;
+}
+
+// Whether npm would show its spinner for this process, as far as the environment and the command
+// line tell (npm's `progress` default, `--no-progress`, `--silent`, `--json`). `.npmrc` can still
+// turn it off: the Fast-Path's answer and npm's display say so later.
+function progressWanted(npmDir, argv) {
   if (
+    !process.stderr ||
     !process.stderr.isTTY ||
     !process.stdout ||
     !process.stdout.isTTY ||
-    result.loglevel === 'silent' ||
-    result.silent ||
-    npmProgress === false ||
-    json
+    process.env.TERM === 'dumb'
   ) {
+    return false;
+  }
+  const env = (name) => process.env[`npm_config_${name}`];
+  if (env('progress') === 'false' || env('loglevel') === 'silent' || env('json') === 'true') {
+    return false;
+  }
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (
+      arg === '--no-progress' ||
+      arg === '--progress=false' ||
+      arg === '--silent' ||
+      arg === '-s' ||
+      arg === '--json' ||
+      arg === '--loglevel=silent' ||
+      (arg === '--loglevel' && argv[i + 1] === 'silent')
+    ) {
+      return false;
+    }
+  }
+  try {
+    // npm's `progress` default reads CI the same way.
+    if (require(require('node:path').join(npmDir, 'node_modules', 'ci-info')).isCI) {
+      return false;
+    }
+  } catch {
+    if (process.env.CI && process.env.CI !== 'false') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The display. `startedAt` is when the install started (`Date.now()`). Nothing draws before
+// `configure({ show: true })`.
+function createInstallProgress(startedAt) {
+  const stream = process.stderr;
+  const columns = () => (stream.columns >= 20 ? stream.columns : 80);
+  let show = false;
+  let color = false;
+  let visible = false;
+  let paused = false;
+  let closed = false;
+  // Ended steps `{ text, ms, note }`; the first `shown` are on screen.
+  const steps = [];
+  let shown = 0;
+  // The running step `{ label, total, done, detail, since }`, or null.
+  let live = null;
+  let liveDrawn = false;
+  let frame = 0;
+  let mark = startedAt;
+  let timer = null;
+  let handedOff = false;
+  // On npm's path, until npm loads its config: the color is unknown, so a display not on screen
+  // yet stays off it.
+  let waitingForNpm = false;
+
+  const write = (text) => {
+    try {
+      stream.write(text);
+    } catch {
+      // The terminal is gone.
+    }
+  };
+  const paint = (sgr, s) => (color ? `\x1b[${sgr}m${s}\x1b[39m` : s);
+  const bold = (s) => (color ? `\x1b[1m${s}\x1b[22m` : s);
+  const dim = (s) => (color ? `\x1b[2m${s}\x1b[22m` : s);
+  const bar = (done, total) => {
+    const halves = total > 0 ? Math.floor((done * PROGRESS_BAR_WIDTH * 2) / total) : 0;
+    const full = Math.floor(halves / 2);
+    const half = halves % 2 === 1 && full < PROGRESS_BAR_WIDTH;
+    const rest = PROGRESS_BAR_WIDTH - full - (half ? 1 : 0);
+    return paint(UI_SGR.P, '━'.repeat(full) + (half ? '╸' : '')) + dim('─'.repeat(rest));
+  };
+  const stepLine = (step) =>
+    step.note
+      ? `${paint(UI_SGR.yellow, '↳')} ${step.text}`
+      : `${paint(UI_SGR.green, '✓')} ${step.text}  ${dim(stepDuration(step.ms))}`;
+  const liveLine = () => {
+    const spin = paint(UI_SGR.P, PROGRESS_FRAMES[frame]);
+    const detail = live.detail ? ` ${dim(`· ${live.detail}`)}` : '';
+    if (live.total > 0) {
+      const done = Math.min(live.done, live.total);
+      return `${spin} ${live.label.padEnd(PROGRESS_LABEL_WIDTH)}${bar(done, live.total)}  ${bold(`${formatCount(done)}/${formatCount(live.total)}`)}${detail}`;
+    }
+    const elapsed = Date.now() - live.since;
+    const time = elapsed >= 1_000 ? ` ${dim(`· ${stepDuration(elapsed)}`)}` : '';
+    return `${spin} ${live.label}${detail}${time}`;
+  };
+  // Prints the steps not on screen yet, then the live line, in one write.
+  const draw = () => {
+    if (closed || !show || !visible || paused) {
+      return;
+    }
+    const cols = columns();
+    let text = '\r\x1b[2K';
+    for (; shown < steps.length; shown++) {
+      text += `${fitLine(stepLine(steps[shown]), cols)}\n`;
+    }
+    liveDrawn = false;
+    if (live) {
+      text += fitLine(liveLine(), cols);
+      liveDrawn = true;
+    }
+    write(text);
+  };
+  // Removes the whole display from the screen; the next draw prints it again.
+  const erase = () => {
+    if (shown === 0 && !liveDrawn) {
+      return;
+    }
+    write(`\r\x1b[2K${'\x1b[1A\x1b[2K'.repeat(shown)}`);
+    shown = 0;
+    liveDrawn = false;
+  };
+  const tick = () => {
+    if (closed || !show) {
+      return;
+    }
+    if (!visible) {
+      if (waitingForNpm || Date.now() - startedAt < PROGRESS_SHOW_AFTER_MS) {
+        return;
+      }
+      visible = true;
+    }
+    frame = (frame + 1) % PROGRESS_FRAMES.length;
+    draw();
+  };
+  const startTimer = () => {
+    if (!timer && !closed) {
+      timer = setInterval(tick, PROGRESS_FRAME_MS);
+      timer.unref();
+    }
+  };
+  const close = () => {
+    if (closed) {
+      return;
+    }
+    erase();
+    closed = true;
+    live = null;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (globalThis[PROGRESS_KEY] === ui) {
+      delete globalThis[PROGRESS_KEY];
+    }
+    process.removeListener('exit', close);
+  };
+
+  const ui = {
+    get active() {
+      return !closed && show;
+    },
+    configure(opts) {
+      if (closed) {
+        return;
+      }
+      if (opts.show === false) {
+        close();
+        return;
+      }
+      show = true;
+      color = opts.color !== false && !process.env.NO_COLOR;
+      startTimer();
+    },
+    // Hands the display to npm: it shows once npm's display loads and says how to color it.
+    waitForNpm() {
+      if (closed) {
+        return;
+      }
+      waitingForNpm = true;
+      show = true;
+      startTimer();
+    },
+    // Starts a step; `total` 0 shows a spinner without a bar.
+    start(label, { total = 0, detail = '' } = {}) {
+      if (closed) {
+        return;
+      }
+      live = { label, total, done: 0, detail, since: Date.now() };
+      draw();
+    },
+    update({ done, total, detail } = {}) {
+      if (!live) {
+        return;
+      }
+      if (done !== undefined) live.done = done;
+      if (total !== undefined) live.total = total;
+      if (detail !== undefined) live.detail = detail;
+    },
+    // Ends the running step with `text`, which stays on screen until the display closes.
+    done(text) {
+      if (closed) {
+        return;
+      }
+      const now = Date.now();
+      steps.push({ text, ms: now - mark });
+      mark = now;
+      live = null;
+      draw();
+    },
+    // A line without a time, such as why npm installs.
+    note(text) {
+      if (closed) {
+        return;
+      }
+      steps.push({ text, note: true });
+      draw();
+    },
+    // Drops the running step without a line for it.
+    idle() {
+      live = null;
+      draw();
+    },
+    // Before `fast-path` runs: the arguments that let it draw below the steps on screen, or none.
+    handOff() {
+      if (closed || process.platform === 'win32') {
+        return [];
+      }
+      if (shown < steps.length) {
+        visible = true;
+      }
+      draw();
+      if (liveDrawn) {
+        write('\r\x1b[2K');
+        liveDrawn = false;
+      }
+      const args = [
+        '--progress-fd',
+        '3',
+        '--progress-since',
+        String(startedAt),
+        '--progress-columns',
+        String(columns()),
+      ];
+      // An earlier run already showed reading the lockfile and checking the store.
+      if (handedOff) {
+        args.push('--progress-resumed');
+      }
+      handedOff = true;
+      return args;
+    },
+    // After `fast-path` ran: keeps the steps it reported, of which it printed the first `printed`.
+    adopt(report) {
+      if (closed || !report || !Array.isArray(report.steps)) {
+        return;
+      }
+      const valid = report.steps.filter((step) => step && typeof step.text === 'string');
+      const printed = Math.min(Number(report.printed) || 0, valid.length);
+      // `handOff` left every earlier step on screen, so the run printed right below them.
+      if (shown === steps.length) {
+        shown += printed;
+      }
+      for (const step of valid) {
+        steps.push({ text: step.text, ms: Number(step.ms) || 0 });
+      }
+      if (printed > 0) {
+        visible = true;
+      }
+      mark = Date.now();
+      draw();
+    },
+    close,
+    // npm's display (`Progress` in `lib/utils/display.js`) calls these in place of its own.
+    load({ enabled } = {}) {
+      if (!enabled) {
+        close();
+        return;
+      }
+      waitingForNpm = false;
+      ui.configure({ show: true, color: npmStderrColor });
+    },
+    off() {
+      erase();
+      paused = true;
+    },
+    resume() {
+      paused = false;
+      draw();
+    },
+    write(fn) {
+      if (closed || (shown === 0 && !liveDrawn)) {
+        fn();
+        return;
+      }
+      erase();
+      fn();
+      draw();
+    },
+  };
+  globalThis[PROGRESS_KEY] = ui;
+  process.on('exit', close);
+  return ui;
+}
+
+// npm's `logColor`, which npm passes its display's `load` as `stderrColor` once it has loaded
+// its config from argv, the environment and every npmrc. `preloadNpmDisplay` keeps it here.
+let npmStderrColor = true;
+
+// The open display, if any.
+function installProgress() {
+  return globalThis[PROGRESS_KEY] || null;
+}
+
+// The texts of the four methods of npm's spinner (`class Progress` in `lib/utils/display.js`)
+// that the hook routes through the progress display (ADR 0008, ADR 0009): npm 10.9.3-10.9.11
+// first, then npm 11.13.0-11.21.3 and 12.0.0-12.2.3. `off` and `write` are the same in both.
+// Display calls only these four, and each one leaves the spinner idle when `load` never ran.
+const PROGRESS_METHOD_TEXTS = {
+  load: [
+    [
+      '  load ({ enabled, unicode }) {',
+      '    this.#enabled = enabled',
+      '    this.#spinner = unicode ? Progress.dots : Progress.lines',
+      '    // Dont render the spinner for short durations',
+      '    this.#render(200)',
+      '  }',
+      '',
+    ].join('\n'),
+    [
+      '  load ({ enabled, unicode }) {',
+      '    this.#enabled = enabled',
+      '    this.#spinner = unicode ? Progress.dots : Progress.lines',
+      "    // Wait 200 ms so we don't render the spinner for short durations",
+      '    this.#timeout = setTimeout(() => {',
+      '      this.#timeout = null',
+      '      this.#render()',
+      '    }, 200)',
+      '    // Make sure this timeout does not keep the process open',
+      '    this.#timeout.unref()',
+      '  }',
+      '',
+    ].join('\n'),
+  ],
+  off: [
+    [
+      '  off () {',
+      '    if (!this.#enabled) {',
+      '      return',
+      '    }',
+      '    clearTimeout(this.#timeout)',
+      '    this.#timeout = null',
+      '    clearInterval(this.#interval)',
+      '    this.#interval = null',
+      '    this.#frameIndex = 0',
+      '    this.#lastUpdate = 0',
+      '    this.#clearSpinner()',
+      '  }',
+      '',
+    ].join('\n'),
+  ],
+  resume: [
+    ['  resume () {', '    this.#render()', '  }', ''].join('\n'),
+    ['  resume () {', '    this.#render(true)', '  }', ''].join('\n'),
+  ],
+  write: [
+    [
+      '  write (write) {',
+      '    if (this.#spinning) {',
+      '      this.#clearSpinner()',
+      '    }',
+      '    write()',
+      '    if (this.#spinning) {',
+      '      this.#render()',
+      '    }',
+      '  }',
+      '',
+    ].join('\n'),
+  ],
+};
+
+// npm's `lib/utils/display.js` with each of the four spinner methods first handing the call to
+// the open progress display, if any. The call goes on the method's first line, so every line
+// keeps its number. `null` unless every method's text is one of `PROGRESS_METHOD_TEXTS`, exactly
+// once, inside `class Progress`.
+function patchNpmDisplaySource(source) {
+  if (typeof source !== 'string') {
+    return null;
+  }
+  const classStart = source.indexOf('\nclass Progress {\n');
+  const classEnd = classStart === -1 ? -1 : source.indexOf('\n}\n', classStart);
+  if (classStart === -1 || classEnd === -1 || source.indexOf('\nclass Progress {\n', classStart + 1) !== -1) {
+    return null;
+  }
+  const edits = [];
+  for (const [name, texts] of Object.entries(PROGRESS_METHOD_TEXTS)) {
+    const found = texts.filter((text) => source.includes(`\n${text}`));
+    if (found.length !== 1) {
+      return null;
+    }
+    const text = `\n${found[0]}`;
+    const at = source.indexOf(text);
+    if (source.indexOf(text, at + 1) !== -1 || at < classStart || at > classEnd) {
+      return null;
+    }
+    const header = text.slice(0, text.indexOf('\n', 1));
+    edits.push({
+      at,
+      header,
+      patched: `${header} const npmReflinkProgress = globalThis[Symbol.for('npm-reflink.progress')]; if (npmReflinkProgress) { return npmReflinkProgress.${name}(...arguments) }`,
+    });
+  }
+  edits.sort((a, b) => b.at - a.at);
+  let out = source;
+  for (const edit of edits) {
+    out = out.slice(0, edit.at) + edit.patched + out.slice(edit.at + edit.header.length);
+  }
+  return out;
+}
+
+// Puts the patched `display.js` in `require.cache` before npm loads it. Returns whether npm's
+// display now draws through the open display; when it doesn't, the caller closes that display
+// before npm loads, so the two never draw at once.
+function preloadNpmDisplay(fs, path, npmDir) {
+  const file = path.join(npmDir, 'lib', 'utils', 'display.js');
+  if (require.cache[file]) {
+    return Boolean(require.cache[file].npmReflinkProgress);
+  }
+  let patched = null;
+  try {
+    patched = patchNpmDisplaySource(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    debugLog(`progress: cannot read display.js (${err && err.message})`);
+    return false;
+  }
+  if (patched === null) {
+    debugLog('progress: unsupported display.js');
+    return false;
+  }
+  const Module = require('node:module');
+  const mod = new Module(file, null);
+  mod.filename = file;
+  mod.paths = Module._nodeModulePaths(path.dirname(file));
+  mod.npmReflinkProgress = true;
+  require.cache[file] = mod;
+  try {
+    mod._compile(patched, file);
+    mod.loaded = true;
+    // `Display#load` gets npm's resolved stderr color and then loads the spinner.
+    const Display = mod.exports;
+    const load = typeof Display === 'function' && Display.prototype && Display.prototype.load;
+    if (typeof load !== 'function') {
+      throw new Error('display.js exports no Display#load');
+    }
+    Display.prototype.load = function npmReflinkDisplayLoad(opts, ...rest) {
+      if (opts && typeof opts.stderrColor === 'boolean') {
+        npmStderrColor = opts.stderrColor;
+      }
+      return load.call(this, opts, ...rest);
+    };
+  } catch (err) {
+    delete require.cache[file];
+    debugLog(`progress: display.js patch failed (${err && err.message})`);
+    return false;
+  }
+  return true;
+}
+
+// On npm's path (a fallback, `npm update`, `NPM_REFLINK_FAST_PATH=0`): npm's display draws through
+// the open display, whose steps follow what npm reports doing (`time` events): resolving the tree,
+// adding packages, running scripts. `note` says why npm installs. Without a display npm can draw
+// through, the display closes and npm shows its own spinner.
+function followNpmProgress(fs, path, npmDir, note) {
+  const ui = installProgress();
+  if (!ui) {
+    return;
+  }
+  if (!preloadNpmDisplay(fs, path, npmDir)) {
+    ui.close();
+    return;
+  }
+  ui.waitForNpm();
+  if (note) {
+    ui.note(note.charAt(0).toUpperCase() + note.slice(1));
+  }
+  const idle = () => ui.start('Installing with npm');
+  idle();
+  // `node_modules/a/node_modules/@s/b` -> `@s/b`.
+  const packageName = (location) => {
+    const at = location.lastIndexOf('node_modules/');
+    return at === -1 ? location : location.slice(at + 'node_modules/'.length);
+  };
+  // `build-ideal-tree.js` times each node it resolves dependencies for as
+  // `idealTree:<location>`, besides these steps of its own.
+  const IDEAL_TREE_STEPS = new Set([
+    'idealTree:init',
+    'idealTree:userRequests',
+    'idealTree:buildDeps',
+    'idealTree:fixDepFlags',
+    'idealTree:inflate',
+    'idealTree:#root',
+  ]);
+  let resolving = false;
+  let resolved = 0;
+  let unpacking = false;
+  let started = 0;
+  let finished = 0;
+  let ran = 0;
+  process.on('time', (edge, name) => {
+    if (typeof name !== 'string') {
+      return;
+    }
+    if (edge === 'start') {
+      if (name === 'idealTree') {
+        resolving = true;
+        ui.start('Resolving dependencies');
+      } else if (resolving && name.startsWith('idealTree:') && !IDEAL_TREE_STEPS.has(name)) {
+        resolved += 1;
+        ui.update({
+          detail: `${pluralCount(resolved, 'package')} · ${packageName(name.slice('idealTree:'.length))}`,
+        });
+      } else if (name === 'npm-ci:rm') {
+        ui.start('Removing node_modules');
+      } else if (name === 'reify:unpack') {
+        unpacking = true;
+        ui.start('Adding packages');
+      } else if (unpacking && name.startsWith('reifyNode:')) {
+        started += 1;
+        ui.update({ total: started });
+      } else if (name === 'reify:build') {
+        ui.start('Building');
+      } else if (/^build:run:[^:]+:/.test(name)) {
+        // `build:run:<event>:<location>`
+        const [, , event, ...rest] = name.split(':');
+        if (process.env.npm_config_foreground_scripts === 'true') {
+          // The script writes to the terminal itself.
+          ui.close();
+          return;
+        }
+        ran += 1;
+        ui.start('Running scripts', { detail: `${packageName(rest.join(':'))} ${event}` });
+      }
+      return;
+    }
+    if (edge !== 'end') {
+      return;
+    }
+    if (name === 'idealTree') {
+      resolving = false;
+      ui.done(resolved > 0 ? `Resolved ${pluralCount(resolved, 'package')}` : 'Resolved dependencies');
+      idle();
+    } else if (name === 'npm-ci:rm') {
+      ui.done('Removed node_modules');
+      idle();
+    } else if (unpacking && name.startsWith('reifyNode:')) {
+      finished += 1;
+      ui.update({ done: finished, detail: packageName(name.slice('reifyNode:'.length)) });
+    } else if (name === 'reify:unpack') {
+      unpacking = false;
+      if (finished > 0) {
+        ui.done(`Added ${pluralCount(finished, 'package')}`);
+      }
+      idle();
+    } else if (name === 'reify:build') {
+      if (ran > 0) {
+        ui.done(`Ran ${pluralCount(ran, 'script')}`);
+      }
+      idle();
+    }
+  });
+}
+
+// The prefetch's step on the open display: `total` packages to download and `gitTotal` Git
+// dependencies to prepare. `tick(name)` counts a package, `tickGit()` a Git dependency, and
+// `done()` ends the step.
+function prefetchProgress(total, gitTotal = 0) {
+  const ui = installProgress();
+  if (!ui) {
     return { tick() {}, tickGit() {}, done() {} };
   }
-  const color = result.color !== false && !process.env.NO_COLOR;
-  const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  let frame = 0;
   let fetched = 0;
   let prepared = 0;
-  const bold = (text) => (color ? `\x1b[1m${text}\x1b[22m` : text);
-  const render = () => {
-    const spin = color ? `\x1b[${UI_SGR.P}m${frames[frame]}\x1b[39m` : frames[frame];
-    const parts = [];
-    if (total > 0) {
-      parts.push(`downloading ${bold(`${fetched}/${total}`)} packages`);
-    }
-    if (gitTotal > 0) {
-      parts.push(
-        `preparing ${bold(`${prepared}/${gitTotal}`)} Git ${gitTotal === 1 ? 'dependency' : 'dependencies'}`,
-      );
-    }
-    process.stderr.write(`\r\x1b[2K${spin} npm-reflink: ${parts.join(', ')}`);
-    frame = (frame + 1) % frames.length;
-  };
-  render();
-  const timer = setInterval(render, 80);
-  timer.unref();
+  const gitDetail = () =>
+    gitTotal > 0 ? `${prepared}/${gitTotal} Git ${gitTotal === 1 ? 'dependency' : 'dependencies'}` : '';
+  ui.start(total + gitTotal > 0 ? 'Downloading' : 'Checking Git hosts', {
+    total: total + gitTotal,
+    detail: gitDetail(),
+  });
   return {
-    tick() {
+    tick(name) {
       fetched += 1;
+      ui.update({ done: fetched + prepared, detail: name || gitDetail() });
     },
     tickGit() {
       prepared += 1;
+      ui.update({ done: fetched + prepared, detail: gitDetail() });
     },
     done() {
-      clearInterval(timer);
-      process.stderr.write('\r\x1b[2K');
+      const parts = [];
+      if (total > 0) parts.push(`Downloaded ${pluralCount(fetched, 'package')}`);
+      if (gitTotal > 0) {
+        parts.push(`${total > 0 ? 'prepared' : 'Prepared'} ${prepared} Git ${prepared === 1 ? 'dependency' : 'dependencies'}`);
+      }
+      // Only Git hosts were asked which source they serve.
+      if (parts.length === 0) {
+        ui.idle();
+        return;
+      }
+      ui.done(parts.join(', '));
     },
   };
 }
@@ -654,6 +1284,11 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
   };
   stub.exports = function reifyOutput(npm, arb, ...rest) {
     const real = loadOriginal();
+    // The summary takes the progress display's place.
+    const ui = installProgress();
+    if (ui) {
+      ui.close();
+    }
     let lines = null;
     try {
       const color = typeof npm.color === 'boolean' ? npm.color : true;
@@ -7685,6 +8320,10 @@ function installExtractHook(
     module.npmReflinkServed = true;
 
     const bin = resolveBinary(fs, path);
+    // The progress display (see `createInstallProgress`), when npm would show its spinner.
+    const ui = progressWanted(npmDir, process.argv.slice(2))
+      ? createInstallProgress(startedAt)
+      : null;
     // npm installs from here, with the Extract Hook and npm-reflink's install UI.
     const installWithNpm = (note, probedSources) => {
       const stats = installExtractHook(
@@ -7697,6 +8336,7 @@ function installExtractHook(
         startedAt,
       );
       installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
+      followNpmProgress(fs, path, npmDir, note);
     };
     if (parsed.extractOnly) {
       installWithNpm(null);
@@ -7773,11 +8413,18 @@ function installExtractHook(
     const runFastPath = (extraArgs, input) => {
       const args = fpArgs.slice();
       const sep = args.indexOf('--');
-      args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs);
+      // The run draws its progress on the hook's stderr, passed as its descriptor 3.
+      const display = ui ? ui.handOff() : [];
+      args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs, ...display);
       const res = spawnSync(bin, args, {
         encoding: 'utf8',
         input: input === undefined ? undefined : input,
-        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', debug ? 'inherit' : 'pipe'],
+        stdio: [
+          input === undefined ? 'ignore' : 'pipe',
+          'pipe',
+          debug ? 'inherit' : 'pipe',
+          ...(display.length > 0 ? [2] : []),
+        ],
         timeout,
         // A prefetch answer lists every missing package, so a cold install of a large lockfile
         // can exceed a few MiB.
@@ -7797,7 +8444,22 @@ function installExtractHook(
       if (res.status !== 0) {
         return { error: `fast-path exited with status ${res.status}` };
       }
-      return parseAnswer(res.stdout || '');
+      const answer = parseAnswer(res.stdout || '');
+      showAnswerProgress(answer.result);
+      return answer;
+    };
+
+    // Keeps the steps a `fast-path` answer reports, and follows npm's config in it: `progress`
+    // off or `loglevel` silent closes the display.
+    const showAnswerProgress = (answer) => {
+      if (!ui || !answer || typeof answer !== 'object') {
+        return;
+      }
+      ui.adopt(answer.progressReport);
+      ui.configure({
+        show: answer.progress !== false && !answer.silent,
+        color: answer.color !== false,
+      });
     };
 
     // Hosted Git sources the Fast-Path learned from the host, for the Extract Hook to reuse.
@@ -7905,7 +8567,9 @@ function installExtractHook(
           let newline = buffered.indexOf('\n');
           while (newline !== -1) {
             answered += 1;
-            answers.push(parseAnswer(buffered.slice(0, newline)));
+            const answer = parseAnswer(buffered.slice(0, newline));
+            showAnswerProgress(answer.result);
+            answers.push(answer);
             buffered = buffered.slice(newline + 1);
             newline = buffered.indexOf('\n');
           }
@@ -7978,7 +8642,7 @@ function installExtractHook(
     // Clears the prefetch progress line and ends npm by the signal if one arrives while the
     // Fast-Path fetches or prepares: nothing is published yet. Returns the function that stops
     // listening.
-    const listenForInterrupt = (answer, progress) => {
+    const listenForInterrupt = (answer) => {
       const onSignal = new Map();
       const stopListening = () => {
         for (const [signal, listener] of onSignal) {
@@ -7988,7 +8652,6 @@ function installExtractHook(
       for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
         const listener = () => {
           stopListening();
-          progress.done();
           writeInterrupted(startedAt, 'node_modules unchanged', {
             color: answer.color !== false,
             silent: Boolean(answer.silent),
@@ -8155,12 +8818,10 @@ function installExtractHook(
       }
       const prefetchStart = Date.now();
       const worker = prefetchWorker(ctx);
-      const progress = prefetchProgress(
-        answer,
-        requests.length,
-        ctx.opts.progress,
-        prepares.length,
-      );
+      if (ctx.opts.progress === false && ui) {
+        ui.close();
+      }
+      const progress = prefetchProgress(requests.length, prepares.length);
       let streamed = 0;
       const prepareOne = async (req) => {
         const node = byLocation.get(req.location);
@@ -8207,14 +8868,14 @@ function installExtractHook(
         }
         progress.tickGit();
       };
-      const stopListening = listenForInterrupt(answer, progress);
+      const stopListening = listenForInterrupt(answer);
       // Wait for every task, so none still runs beside npm after a fallback.
       const run = () =>
         Promise.allSettled([
           ...requests.map((req) =>
             fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
               streamed += wasStreamed ? 1 : 0;
-              progress.tick();
+              progress.tick(req.name);
             }),
           ),
           ...(probes.length > 0
@@ -8340,6 +9001,9 @@ function installExtractHook(
         return { fallback: 'status=git without Git dependencies' };
       }
       const keysStart = Date.now();
+      if (ui) {
+        ui.start('Checking store');
+      }
       const session = startGitSession();
       try {
         const [loaded, opening] = await Promise.all([
@@ -8404,6 +9068,9 @@ function installExtractHook(
         }
         debugLog(`git keys: ${nodes.length} in ${Date.now() - keysStart}ms`);
         session.send(keys);
+        if (ui) {
+          ui.start('Installing from store');
+        }
         let res = await session.next();
         const counts = { downloaded: 0, prepared: 0 };
         // Each answer the session needs the hook for. The binary falls back on anything still
@@ -8431,6 +9098,9 @@ function installExtractHook(
             counts.prepared += fetched.prepared;
           }
           session.send(keys);
+          if (ui) {
+            ui.start('Installing from store');
+          }
           res = await session.next();
         }
         // Awaited, so `close()` runs once the session has exited and never ends one that has
@@ -8503,14 +9173,17 @@ function installExtractHook(
         }
         const roundStart = Date.now();
         let streamed = 0;
-        const progress = prefetchProgress(answer, requests.length, ctx.opts.progress);
-        const stopListening = listenForInterrupt(answer, progress);
+        if (ctx.opts.progress === false && ui) {
+          ui.close();
+        }
+        const progress = prefetchProgress(requests.length);
+        const stopListening = listenForInterrupt(answer);
         // Wait for every fetch, so none still runs beside npm after a fallback.
         const outcomes = await Promise.allSettled(
           requests.map((req) =>
             fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
               streamed += wasStreamed ? 1 : 0;
-              progress.tick();
+              progress.tick(req.name);
             }),
           ),
         );
@@ -8597,6 +9270,9 @@ function installExtractHook(
     const first = runFastPath(prefetchArgs);
     if (first.spawnError) {
       debugLog(`fallback: ${first.spawnError}`);
+      if (ui) {
+        ui.close();
+      }
       return;
     }
     if (first.error) {
@@ -8679,6 +9355,10 @@ function installExtractHook(
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
         options;
+      // The summary takes the progress display's place.
+      if (ui) {
+        ui.close();
+      }
       const write = options.write || ((line) => process.stdout.write(`${line}\n`));
       const mode = installUiMode({ silent: silentNow, color: colorNow });
       if (!mode) {
@@ -8793,9 +9473,24 @@ function installExtractHook(
         where: config.localPrefix || cwd,
       });
       if (buildCache) {
-        await buildCache.serve();
+        await serveBuildCache(buildCache);
       }
       return buildCache;
+    };
+
+    // Serves the build cache, as a step of the progress display.
+    const serveBuildCache = async (buildCache) => {
+      if (ui) {
+        ui.start('Restoring builds');
+      }
+      await buildCache.serve();
+      if (ui) {
+        if (buildCache.hits.size > 0) {
+          ui.done(`Restored ${pluralCount(buildCache.hits.size, 'build')} from cache`);
+        } else {
+          ui.idle();
+        }
+      }
     };
 
     // Every script was a build hit: what npm would do after them, without npm.
@@ -8894,7 +9589,7 @@ function installExtractHook(
               where,
             });
             if (buildCache) {
-              await buildCache.serve();
+              await serveBuildCache(buildCache);
             }
           }
           let buildSaved = !buildCache;
@@ -8914,6 +9609,17 @@ function installExtractHook(
               }
             }
           };
+          // Scripts with `foreground-scripts` write to the terminal themselves.
+          if (ui && foregroundScripts) {
+            ui.close();
+          }
+          const scriptsToRun = scriptPlan.filter(
+            (item) => !(buildCache && !item.isWorkspace && buildCache.hits.has(item.location)),
+          ).length;
+          let scriptsRan = 0;
+          if (ui && scriptsToRun > 0) {
+            ui.start('Running scripts', { total: scriptsToRun });
+          }
           for (const [index, item] of scriptPlan.entries()) {
             linkBinPhasesBefore(index);
             // Dependencies run first. Save what their scripts built before a workspace script,
@@ -8968,6 +9674,10 @@ function installExtractHook(
                   item.location,
                   (pkg.scripts && pkg.scripts[item.event]) || '',
                 );
+                if (ui) {
+                  ui.update({ done: scriptsRan, detail: `${pkg.name || item.location} ${item.event}` });
+                }
+                scriptsRan += 1;
                 await runScript({
                   event: item.event,
                   path: pkgDir,
@@ -8976,6 +9686,9 @@ function installExtractHook(
                   env,
                   scriptShell: effectiveScriptShell,
                 });
+                if (ui) {
+                  ui.update({ done: scriptsRan });
+                }
               }
             } catch (scriptErr) {
               if (item.optional) {
@@ -9008,6 +9721,9 @@ function installExtractHook(
             }
           }
           linkBinPhasesBefore(Infinity);
+          if (ui && scriptsRan > 0) {
+            ui.done(`Ran ${pluralCount(scriptsRan, 'script')}`);
+          }
 
           if (!buildSaved) {
             await buildCache.save(trashedLocations);
@@ -9049,8 +9765,11 @@ function installExtractHook(
           }
           saveLockfile(where);
 
-          // 8b. Run root lifecycle scripts.
+          // 8b. Run root lifecycle scripts, which write to the terminal themselves.
           if (needsRootLifecycle) {
+            if (ui) {
+              ui.close();
+            }
             for (const event of lifecycleEvents) {
               await runScript({
                 path: where,
@@ -9108,6 +9827,10 @@ function installExtractHook(
       };
       // Loads npm's lifecycle API and finishes with it, or lets npm run normally without it.
       const finishWithNpm = (served) => {
+        // npm's display draws through the progress display, or that closes before npm loads.
+        if (ui && !preloadNpmDisplay(fs, path, npmDir)) {
+          ui.close();
+        }
         let api;
         try {
           api = loadNpmLifecycleApi(path, npmDir);
@@ -9168,12 +9891,17 @@ function installExtractHook(
     };
   } catch (err) {
     debugLog(`caught unexpected error: ${err && err.message}`);
+    const ui = installProgress();
+    if (ui) {
+      ui.close();
+    }
   }
 })();
 
 // For tests: requiring the hook outside npm installs nothing and exposes the config encoder and
 // loader, the build cache key inputs, the build cache planner of npm's path, Resolution Prefetch's
-// `allow-remote` exemption, and the `getKey` cache patch.
+// `allow-remote` exemption, the `getKey` cache patch, and the progress display's `display.js`
+// patch and line formatting.
 module.exports = {
   registryExemption,
   encodeConfigValue,
@@ -9189,4 +9917,9 @@ module.exports = {
   resultDeprecations,
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
+  patchNpmDisplaySource,
+  PROGRESS_METHOD_TEXTS,
+  fitLine,
+  stepDuration,
+  formatCount,
 };

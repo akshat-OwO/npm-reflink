@@ -45,6 +45,7 @@ use crate::{
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy, SkipReason, trusted_display_identity},
+    progress,
     store::{EntryKind, Integrity, PlainCopier, Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
 };
@@ -719,6 +720,10 @@ fn default_color() -> bool {
     true
 }
 
+fn default_progress() -> bool {
+    true
+}
+
 fn default_result_loglevel() -> String {
     "notice".to_owned()
 }
@@ -760,6 +765,13 @@ pub struct FastPathResult {
     /// npm's `color` config allows color (the hook still checks for a TTY and `NO_COLOR`).
     #[serde(default = "default_color")]
     pub color: bool,
+    /// npm's `progress` config allows the progress display (the hook still checks for a TTY and
+    /// CI).
+    #[serde(default = "default_progress")]
+    pub progress: bool,
+    /// What this run's progress display showed (see [`progress::Report`]), when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_report: Option<progress::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
     /// Under `NPM_REFLINK_DEBUG=1`, every reason an eligibility or Script Policy fallback found,
@@ -916,6 +928,8 @@ impl FastPathResult {
             silent: plan.loglevel == "silent",
             loglevel: plan.loglevel.clone(),
             color: plan.color,
+            progress: plan.progress,
+            progress_report: None,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
@@ -955,6 +969,8 @@ impl FastPathResult {
             silent: plan.loglevel == "silent",
             loglevel: plan.loglevel.clone(),
             color: plan.color,
+            progress: plan.progress,
+            progress_report: None,
             quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
             script_shell: plan.script_shell.clone(),
             reasons: Vec::new(),
@@ -989,6 +1005,8 @@ impl FastPathResult {
             quiet: false,
             loglevel: default_result_loglevel(),
             color: true,
+            progress: true,
+            progress_report: None,
             script_shell: None,
             reasons: Vec::new(),
             reason_count: 0,
@@ -1352,6 +1370,15 @@ fn run_fast_path_inner(
             return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts));
         }
     };
+    progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
+    progress::done(progress::StepKind::Plan, || {
+        let packages = plan
+            .nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+            .count();
+        format!("Read lockfile · {}", progress::plural(packages, "package"))
+    });
 
     let config = evaluated.config.ok_or_else(|| FastPathError::Io {
         operation: "load_config",
@@ -1516,6 +1543,9 @@ fn run_fast_path_inner(
     // writable store.
     let mut store_guard = None;
     let mut bridge: Option<CacacheBridge> = None;
+    // The first round's check of the Package Store is shown; later rounds check what the hook
+    // just fetched.
+    let mut store_reported = false;
     // Each round resolves the Git dependencies under the keys known so far (none at first),
     // checks the Store Entries, and either continues to Materialization or asks the hook (through
     // `session`, or by answering `git`, `git_probe`, or `prefetch`) for what it still needs.
@@ -1565,7 +1595,14 @@ fn run_fast_path_inner(
                 None => bridge.insert(open_cacache_bridge(store.clone(), opts, &config)?),
             };
             let aliases = collect_sha1_aliases(&plan, bridge.cacache_dir());
+            progress::start("Checking store", pending.len());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
+            if !store_reported {
+                store_reported = true;
+                progress::done(progress::StepKind::StoreCheck, || {
+                    store_check_summary(&report)
+                });
+            }
             missing = report.missing;
             ensured.extend(
                 pending
@@ -2069,6 +2106,17 @@ fn run_fast_path_inner(
         }
     }
     timings.swap = t_swap.elapsed();
+    progress::done(progress::StepKind::Link, || {
+        let linked = plan
+            .nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .count();
+        format!(
+            "Linked {} into node_modules",
+            progress::plural(linked, "package")
+        )
+    });
 
     // 10. Touch Store Entries for LRU garbage collection. `Store::touch` reuses the mtime this
     //     `lookup` already read and skips entries whose mtime is under `LRU_TOUCH_INTERVAL` old.
@@ -5084,6 +5132,7 @@ fn prefetch_answer(
     result.silent = plan.loglevel == "silent";
     result.loglevel = plan.loglevel.clone();
     result.color = plan.color;
+    result.progress = plan.progress;
     result
 }
 
@@ -5198,6 +5247,24 @@ fn resolve_planned_in_staged(
     })
 }
 
+/// What the first check of the Package Store found, as the progress display shows it.
+fn store_check_summary(report: &crate::cacache::Report) -> String {
+    let mut parts = vec![format!("{} stored", progress::count(report.hits.len()))];
+    if !report.bridged.is_empty() {
+        parts.push(format!(
+            "{} unpacked from npm's cache",
+            progress::count(report.bridged.len())
+        ));
+    }
+    if !report.missing.is_empty() {
+        parts.push(format!(
+            "{} to fetch",
+            progress::count(report.missing.len())
+        ));
+    }
+    format!("Checked Package Store · {}", parts.join(", "))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Materialization reuses the run's resolved Store Entries alongside the store itself"
@@ -5252,6 +5319,13 @@ fn materialize_plan_nodes(
     }
 
     let mut by_depth: BTreeMap<usize, Vec<&PlannedNode>> = BTreeMap::new();
+    progress::start(
+        "Linking",
+        plan.nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .count(),
+    );
     for node in &plan.nodes {
         // Bundled children (`inDepBundle`) are already unpacked inside their enclosing bundler's
         // Store Entry at an earlier depth, so they are never materialized independently.
@@ -5330,12 +5404,15 @@ fn materialize_plan_nodes(
                         src: entry.path().to_path_buf(),
                         dst: dst.clone(),
                         source,
-                    })
+                    })?;
+                progress::advance(1);
+                Ok(())
             })?;
 
         // Create workspace symlinks (`link: true`) as relative symlinks (`reify.js#L806-L818`).
         for (_node, dst, rel_target) in link_tasks {
             create_dir_symlink(Path::new(&rel_target), &dst)?;
+            progress::advance(1);
         }
     }
 
@@ -5601,6 +5678,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0,
             legacy_peer_deps: false,
@@ -5813,6 +5891,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0,
             legacy_peer_deps: false,
@@ -5882,6 +5961,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0,
             legacy_peer_deps: false,
@@ -6039,6 +6119,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0,
             legacy_peer_deps: false,
@@ -6364,6 +6445,7 @@ mod tests {
             legacy_peer_deps: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             omit: BTreeSet::new(),
             platform: Platform::new("linux", "x64", None::<String>),
@@ -6606,6 +6688,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0o022,
             legacy_peer_deps: false,
@@ -6779,6 +6862,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0o022,
             legacy_peer_deps: false,

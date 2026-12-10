@@ -50,6 +50,7 @@ The Fast-Path Install builds `node_modules` straight from `package-lock.json`, b
 - **The old tree.** A replaced `node_modules` of 16 or more packages moves to `<store>/v2/trash/`, and a detached process deletes it after npm exits. Set `NPM_REFLINK_SYNC_DELETE=1` to delete it before npm exits.
 - **Scripts.** Lifecycle scripts run through npm's own lifecycle code. The Script Policy of your npm version decides which dependency scripts run.
 - **Output.** On a terminal, npm-reflink prints its own install summary in place of npm's. Piped output gets npm's usual summary line.
+- **Progress.** Where npm shows its spinner (a terminal, not CI, `progress` on, `loglevel` not `silent`), npm-reflink shows what the install is doing instead. Each finished step gets a line, and the running step gets a live line, with a bar when its total is known. Nothing appears in the first 200 ms, and the display is cleared before the summary prints, so your scrollback keeps only the summary. When npm installs, the display follows npm's steps: resolving, adding packages, running scripts.
 - **Ctrl-C.** An interrupt during downloads leaves `node_modules` unchanged. An interrupt during dependency scripts rolls the new tree back, as npm does.
 
 ### Fast-Path Prefetch
