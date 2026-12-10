@@ -151,8 +151,8 @@ times against npm, pnpm and bun. A stable release rebuilds it from a Benchmark r
    gh workflow run benchmark.yml --ref main
    ```
 
-2. Wait for it to pass. A run that confirms a slowdown fails, and the release refuses it. The
-   full run takes about six hours.
+2. Wait for it to pass. A run that confirms a slowdown fails, and the release refuses it. A
+   full run takes several hours; the macOS jobs take longest.
 3. Pass its ID, the number at the end of the run's URL, as `benchmark_run_id`.
 
 The `site` job downloads the run's `benchmark-report` artifact, which GitHub keeps for 90 days,

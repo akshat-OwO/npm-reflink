@@ -59,8 +59,9 @@ const filesystems = report.environments
       }
     }
     return {
-      id: meta.host.filesystem,
-      label: env.label,
+      id: meta.host.filesystem.toLowerCase(),
+      // "Linux XFS (reflink=1)" fits a button as "Linux XFS".
+      label: env.label.replace(/\s*\(.*\)$/, ""),
       machine: `${meta.host.cpu}, ${meta.host.cores} cores`,
       projects,
     };

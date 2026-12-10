@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-10T12:18:16.144Z",
+  "generated": "2026-12-10T13:21:27.948Z",
   "runUrl": "https://github.com/akshat-OwO/npm-reflink/actions/runs/48492124195",
   "commit": "3930aa8ba07f6aa44311722b1bb3a8b75fac0290",
   "versions": {
@@ -14,6 +14,381 @@
     "bandwidthMbit": 200
   },
   "filesystems": [
+    {
+      "id": "apfs",
+      "label": "macOS APFS",
+      "machine": "Apple M1 (Virtual), 3 cores",
+      "projects": {
+        "typescript": {
+          "cold": {
+            "npm-reflink": {
+              "mean": 3.84,
+              "stddev": 0.644
+            },
+            "npm": {
+              "mean": 5.836,
+              "stddev": 0.543
+            },
+            "pnpm": {
+              "mean": 4.858,
+              "stddev": 0.443
+            },
+            "bun": {
+              "mean": 3.233,
+              "stddev": 1.102
+            }
+          },
+          "cold-nolock": {
+            "npm-reflink": {
+              "mean": 7.556,
+              "stddev": 0.743
+            },
+            "npm": {
+              "mean": 21.578,
+              "stddev": 0.482
+            },
+            "pnpm": {
+              "mean": 6.872,
+              "stddev": 0.895
+            },
+            "bun": {
+              "mean": 4.384,
+              "stddev": 0.17
+            }
+          },
+          "warm-worktree": {
+            "npm-reflink": {
+              "mean": 0.677,
+              "stddev": 0.082
+            },
+            "npm": {
+              "mean": 4.047,
+              "stddev": 0.65
+            },
+            "pnpm": {
+              "mean": 0.962,
+              "stddev": 0.176
+            },
+            "bun": {
+              "mean": 0.718,
+              "stddev": 0.063
+            }
+          },
+          "warm-nolock": {
+            "npm-reflink": {
+              "mean": 2.619,
+              "stddev": 0.346
+            },
+            "npm": {
+              "mean": 10.478,
+              "stddev": 7.327
+            },
+            "pnpm": {
+              "mean": 1.071,
+              "stddev": 0.202
+            },
+            "bun": {
+              "mean": 1.003,
+              "stddev": 0.408
+            }
+          },
+          "repeat": {
+            "npm-reflink": {
+              "mean": 0.092,
+              "stddev": 0.033
+            },
+            "npm": {
+              "mean": 0.554,
+              "stddev": 0.114
+            },
+            "pnpm": {
+              "mean": 0.081,
+              "stddev": 0.024
+            },
+            "bun": {
+              "mean": 0.072,
+              "stddev": 0.069
+            }
+          },
+          "update": {
+            "npm-reflink": {
+              "mean": 1.7,
+              "stddev": 0.439
+            },
+            "npm": {
+              "mean": 3.363,
+              "stddev": 0.824
+            },
+            "pnpm": {
+              "mean": 0.662,
+              "stddev": 0.024
+            },
+            "bun": {
+              "mean": 0.629,
+              "stddev": 0.228
+            }
+          }
+        },
+        "t3": {
+          "cold": {
+            "npm-reflink": {
+              "mean": 7.169,
+              "stddev": 0.25
+            },
+            "npm": {
+              "mean": 8.946,
+              "stddev": 0.932
+            },
+            "pnpm": {
+              "mean": 10.148,
+              "stddev": 0.634
+            },
+            "bun": {
+              "mean": 6.367,
+              "stddev": 0.089
+            }
+          },
+          "cold-nolock": {
+            "npm-reflink": {
+              "mean": 11.1,
+              "stddev": 0.68
+            },
+            "npm": {
+              "mean": 26.468,
+              "stddev": 1.46
+            },
+            "pnpm": {
+              "mean": 12.53,
+              "stddev": 0.389
+            },
+            "bun": {
+              "mean": 9.031,
+              "stddev": 0.524
+            }
+          },
+          "warm-worktree": {
+            "npm-reflink": {
+              "mean": 0.447,
+              "stddev": 0.032
+            },
+            "npm": {
+              "mean": 7.223,
+              "stddev": 0.352
+            },
+            "pnpm": {
+              "mean": 0.725,
+              "stddev": 0.116
+            },
+            "bun": {
+              "mean": 0.425,
+              "stddev": 0.086
+            }
+          },
+          "warm-nolock": {
+            "npm-reflink": {
+              "mean": 1.782,
+              "stddev": 0.366
+            },
+            "npm": {
+              "mean": 12.271,
+              "stddev": 1.539
+            },
+            "pnpm": {
+              "mean": 1.138,
+              "stddev": 0.321
+            },
+            "bun": {
+              "mean": 0.615,
+              "stddev": 0.223
+            }
+          },
+          "repeat": {
+            "npm-reflink": {
+              "mean": 0.075,
+              "stddev": 0.02
+            },
+            "npm": {
+              "mean": 0.501,
+              "stddev": 0.114
+            },
+            "pnpm": {
+              "mean": 0.078,
+              "stddev": 0.027
+            },
+            "bun": {
+              "mean": 0.039,
+              "stddev": 0.014
+            }
+          },
+          "update": {
+            "npm-reflink": {
+              "mean": 0.817,
+              "stddev": 0.165
+            },
+            "npm": {
+              "mean": 2.838,
+              "stddev": 0.34
+            },
+            "pnpm": {
+              "mean": 0.537,
+              "stddev": 0.106
+            },
+            "bun": {
+              "mean": 0.215,
+              "stddev": 0.053
+            }
+          }
+        },
+        "vscode": {
+          "cold-nolock": {
+            "npm-reflink": {
+              "mean": 38.255,
+              "stddev": 2.285
+            },
+            "npm": {
+              "mean": 83.807,
+              "stddev": 5.938
+            },
+            "pnpm": {
+              "mean": 36.132,
+              "stddev": 2.703
+            },
+            "bun": {
+              "mean": 33.67,
+              "stddev": 1.536
+            }
+          },
+          "warm-nolock": {
+            "npm-reflink": {
+              "mean": 9.474,
+              "stddev": 3.257
+            },
+            "npm": {
+              "mean": 38.519,
+              "stddev": 16.647
+            },
+            "pnpm": {
+              "mean": 5.705,
+              "stddev": 1.013
+            },
+            "bun": {
+              "mean": 3.502,
+              "stddev": 2.157
+            }
+          }
+        },
+        "gutenberg": {
+          "cold": {
+            "npm-reflink": {
+              "mean": 45.927,
+              "stddev": 6.236
+            },
+            "npm": {
+              "mean": 60.252,
+              "stddev": 10.781
+            },
+            "pnpm": {
+              "mean": 45.676,
+              "stddev": 1.018
+            },
+            "bun": {
+              "mean": 24.934,
+              "stddev": 3.785
+            }
+          },
+          "cold-nolock": {
+            "npm-reflink": {
+              "mean": 45.647,
+              "stddev": 1.51
+            },
+            "npm": {
+              "mean": 130.665,
+              "stddev": 0.964
+            },
+            "pnpm": {
+              "mean": 51.755,
+              "stddev": 6.547
+            },
+            "bun": {
+              "mean": 32.746,
+              "stddev": 2.108
+            }
+          },
+          "warm-worktree": {
+            "npm-reflink": {
+              "mean": 6.328,
+              "stddev": 1.26
+            },
+            "npm": {
+              "mean": 52.623,
+              "stddev": 5.751
+            },
+            "pnpm": {
+              "mean": 15.104,
+              "stddev": 1.512
+            },
+            "bun": {
+              "mean": 6.567,
+              "stddev": 1.045
+            }
+          },
+          "warm-nolock": {
+            "npm-reflink": {
+              "mean": 26.931,
+              "stddev": 6.707
+            },
+            "npm": {
+              "mean": 115.017,
+              "stddev": 44.048
+            },
+            "pnpm": {
+              "mean": 15.738,
+              "stddev": 3.858
+            },
+            "bun": {
+              "mean": 9.535,
+              "stddev": 4.031
+            }
+          },
+          "repeat": {
+            "npm-reflink": {
+              "mean": 1.747,
+              "stddev": 0.737
+            },
+            "npm": {
+              "mean": 25.582,
+              "stddev": 3.272
+            },
+            "pnpm": {
+              "mean": 2.903,
+              "stddev": 1.418
+            },
+            "bun": {
+              "mean": 1.631,
+              "stddev": 1.026
+            }
+          },
+          "update": {
+            "npm-reflink": {
+              "mean": 16.351,
+              "stddev": 5.014
+            },
+            "npm": {
+              "mean": 28.629,
+              "stddev": 4.54
+            },
+            "pnpm": {
+              "mean": 7.573,
+              "stddev": 1.087
+            },
+            "bun": {
+              "mean": 0.689,
+              "stddev": 0.205
+            }
+          }
+        }
+      }
+    },
     {
       "id": "ext4",
       "label": "Linux ext4",
