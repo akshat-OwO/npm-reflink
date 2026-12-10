@@ -4,6 +4,7 @@ interface Props {
   fonts: string;
 }
 const { fonts } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
 const description =
   "npm-reflink makes npm ci and npm install reuse one unpacked copy of each package across all your projects and worktrees.";
 ---
@@ -14,6 +15,8 @@ const description =
 <meta name="description" content={description} />
 <meta property="og:title" content="npm-reflink" />
 <meta property="og:description" content={description} />
+<meta property="og:url" content={canonical} />
+<link rel="canonical" href={canonical} />
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" />

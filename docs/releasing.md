@@ -37,11 +37,13 @@ The maintainer does these steps once:
    add required reviewers so that each real release waits for approval.
 
 4. For the website, create a Cloudflare API token from the **Edit Cloudflare Workers** template,
-   limited to your account. Add it as the secret `CLOUDFLARE_API_TOKEN` of the `release` environment,
-   and your Cloudflare account ID as the secret `CLOUDFLARE_ACCOUNT_ID`. The first deploy
-   creates the Worker `npm-reflink` (the name is in `site/cloudflare.config.ts`) and serves it
-   at `npm-reflink.<your-subdomain>.workers.dev`. To serve a custom domain, add it to `domains`
-   in that file.
+   limited to your account and, under zone resources, the `4kshat.dev` zone. Add it as the
+   secret `CLOUDFLARE_API_TOKEN` of the `release` environment, and your Cloudflare account ID as
+   the secret `CLOUDFLARE_ACCOUNT_ID`. The first deploy creates the Worker `npm-reflink` and
+   serves it at `https://npm-reflink.4kshat.dev`, a Custom Domain set in
+   `site/cloudflare.config.ts`: Cloudflare creates its DNS record and certificate. The
+   `4kshat.dev` zone must be in the same account, and `npm-reflink.4kshat.dev` must not already
+   have a CNAME record.
 
 The publish job authenticates through OIDC. There is no `NPM_TOKEN` secret.
 
