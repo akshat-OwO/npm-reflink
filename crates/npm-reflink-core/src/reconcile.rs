@@ -39,9 +39,10 @@ pub struct Reconcile {
     pub changed: BTreeSet<String>,
     /// Locations the existing tree has and the new tree lacks (`REMOVE`).
     pub removed: BTreeSet<String>,
-    /// `.bin` links of removed or changed packages that the new tree doesn't link, each with the
-    /// location of the package it points into: `(link, package)`.
-    pub stale_bins: Vec<(String, String)>,
+    /// The `.bin` paths npm retires with the removed and changed packages that leave on their own
+    /// (`reify.js` `[_addNodeToTrashList]`: the node's path and every one of its `binPaths`),
+    /// wherever each link points. The rebuilt packages then link theirs again.
+    pub retired_bins: BTreeSet<String>,
 }
 
 impl Reconcile {
@@ -101,6 +102,11 @@ fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
 /// while holding the project lock, so the tree can't change before the update publishes.
 pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     check_plan_supported(plan)?;
+    // npm replaces a symlinked `node_modules` with a folder and leaves its target alone; the
+    // update would write into the target.
+    if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
+        return Err("node_modules is not a folder".to_owned());
+    }
 
     let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
     let meta = fs::symlink_metadata(&hidden_path)
@@ -163,24 +169,15 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         }
     }
 
-    let planned_bins = plan_bin_links(plan).map_err(|err| err.to_string())?;
-    let mut bins_by_node: BTreeMap<&str, Vec<&crate::bin_links::PlannedBinLink>> = BTreeMap::new();
-    for bin in &planned_bins {
-        bins_by_node
-            .entry(bin.node_path.as_str())
-            .or_default()
-            .push(bin);
-    }
+    // Rejects any bin name or target that would leave its folder, before paths are built from them.
+    plan_bin_links(plan).map_err(|err| err.to_string())?;
     let mut kept: BTreeSet<&str> = BTreeSet::new();
     for (loc, node) in &desired {
         let Some(entry) = old.get(*loc) else {
             delta.added.insert((*loc).to_owned());
             continue;
         };
-        let bins_exist = bins_by_node
-            .get(loc)
-            .is_none_or(|bins| bins.iter().all(|bin| bin_in_place(cwd, bin)));
-        if is_unchanged(entry, node) && bins_exist {
+        if is_unchanged(entry, node) && bins_in_place(cwd, node) {
             kept.insert(loc);
         } else {
             delta.changed.insert((*loc).to_owned());
@@ -209,35 +206,18 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         ));
     }
 
-    // `.bin` links of a kept package that point into a package that changes or goes would be
-    // left dangling, which npm doesn't repair until the next install. Leave that to npm.
-    for loc in &kept {
-        for bin in bins_by_node.get(loc).into_iter().flatten() {
-            if let Some(owner) = link_owner(cwd, &bin.link_rel_path, &replaced) {
-                return Err(format!(
-                    "`{}` of `{loc}` points into `{owner}`, which changes or goes",
-                    bin.link_rel_path
-                ));
-            }
-        }
-    }
-
-    let planned_links: BTreeSet<&str> = planned_bins
-        .iter()
-        .map(|bin| bin.link_rel_path.as_str())
-        .collect();
     for loc in &replaced {
-        let Some(entry) = old.get(*loc) else {
+        if has_ancestor_in(loc, &replaced) {
             continue;
-        };
-        let Some((nm_dir, name)) = split_nm_dir_and_entry(loc) else {
+        }
+        let (Some(entry), Some((nm_dir, name))) = (old.get(*loc), split_nm_dir_and_entry(loc))
+        else {
             continue;
         };
         for bin_name in entry.normalized_bins(Some(name)).keys() {
-            let link = format!("{nm_dir}/.bin/{bin_name}");
-            if !planned_links.contains(link.as_str()) {
-                delta.stale_bins.push((link, (*loc).to_owned()));
-            }
+            delta
+                .retired_bins
+                .insert(format!("{nm_dir}/.bin/{bin_name}"));
         }
     }
 
@@ -364,28 +344,21 @@ fn same_bits(
     }
 }
 
-/// Whether a planned `.bin` link counts as present for `getAction` (`binPaths.every(existsSync)`):
-/// the link resolves, or its target file is missing, so `bin-links` never links it.
-fn bin_in_place(cwd: &Path, bin: &crate::bin_links::PlannedBinLink) -> bool {
-    if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
+/// Whether every `.bin` path of `node` exists, as `diff.js` `getAction` checks
+/// (`ideal.binPaths.every(existsSync)`), over the node's own bins rather than the ones it wins.
+/// A bin whose target file is missing passes, since `bin-links` never links it.
+fn bins_in_place(cwd: &Path, node: &PlannedNode) -> bool {
+    let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
-    }
-    let target = cwd.join(bin.package_rel()).join(&bin.target_rel_in_pkg);
-    fs::symlink_metadata(target).is_err()
-}
-
-/// The package in `packages` that the symlink at `link_rel` points into, if any.
-pub fn link_owner<'a>(cwd: &Path, link_rel: &str, packages: &BTreeSet<&'a str>) -> Option<&'a str> {
-    let link = cwd.join(link_rel);
-    let target = fs::read_link(&link).ok()?;
-    let parent = link.parent()?;
-    let resolved = lexical_normalize(&parent.join(target));
-    let rel = resolved.strip_prefix(lexical_normalize(cwd)).ok()?;
-    let rel = rel.to_string_lossy().replace('\\', "/");
-    packages
-        .iter()
-        .copied()
-        .find(|pkg| rel == *pkg || rel.starts_with(&format!("{pkg}/")))
+    };
+    let root = match &node.kind {
+        PlannedNodeKind::Link { link_target } => link_target.as_str(),
+        _ => node.path.as_str(),
+    };
+    node.bins.iter().all(|(name, target)| {
+        fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
+            || fs::symlink_metadata(cwd.join(root).join(target)).is_err()
+    })
 }
 
 /// Port of `shrinkwrap.js` `assertNoNewer` for the Hidden Lockfile entries `old`: `true` when npm
@@ -459,9 +432,15 @@ impl NoNewerWalk<'_> {
     fn visit(&mut self, rel: &str) -> bool {
         self.seen.insert(rel.to_owned());
         let abs = self.cwd.join(rel);
-        let Ok(meta) = fs::metadata(&abs) else {
+        // npm follows a symlinked folder here, but the update would write through it into the
+        // target. Each folder is looked at itself, never through a link, so every folder the
+        // update writes under is a real one.
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
             return false;
         };
+        if !meta.is_dir() {
+            return false;
+        }
         if !meta.modified().is_ok_and(|mtime| mtime <= self.deadline) {
             return false;
         }
@@ -477,6 +456,15 @@ impl NoNewerWalk<'_> {
             format!("{rel}/node_modules")
         };
         let parent_abs = self.cwd.join(&parent_rel);
+        if parent_rel != rel {
+            // A package's own `node_modules`, which may be missing but not a symlink.
+            match fs::symlink_metadata(&parent_abs) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => return false,
+            }
+        }
         let Ok(entries) = fs::read_dir(&parent_abs) else {
             return true;
         };
@@ -593,7 +581,7 @@ mod tests {
             ]
             .map(str::to_owned)
             .into(),
-            stale_bins: Vec::new(),
+            retired_bins: BTreeSet::new(),
         };
         assert_eq!(
             delta.top_materialized(),

@@ -112,7 +112,23 @@ impl PlannedBinLink {
 /// Mirrors `rebuild.js#L18, L56-L74, L103-L140, L379-L396` and
 /// `bin-links/lib/link-gently.js#L30-L39`.
 pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError> {
-    plan_bins_of(plan, false)
+    plan_bins_of(plan, false, |_| true)
+}
+
+/// Computes the `.bin` links an in-place update leaves, where npm adds or replaces the packages
+/// in `rebuilt` and keeps the rest.
+///
+/// `reify.js` `[_build]` rebuilds only the added and changed packages and the links the project
+/// manages (`linkedFromRoot`). `bin-links` links them in `rebuild.js` order with the first
+/// claimant winning, and with `force`, so a rebuilt package takes a `.bin` entry from a kept
+/// package that claimed it earlier, even one that sorts first in [`plan_bin_links`].
+pub fn plan_rebuild_bins(
+    plan: &Plan,
+    rebuilt: &BTreeSet<&str>,
+) -> Result<Vec<PlannedBinLink>, BinLinksError> {
+    plan_bins_of(plan, false, |node| {
+        rebuilt.contains(node.path.as_str()) || matches!(node.kind, PlannedNodeKind::Link { .. })
+    })
 }
 
 /// Computes the `.bin` links an `npm install` over an up-to-date tree leaves.
@@ -125,15 +141,19 @@ pub fn plan_bin_links(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError>
 /// example, a store package and its dependency both declaring a bin: `npm ci` links the package
 /// that sorts first, and a repeat `npm install` the dependency, through its store link.
 pub fn plan_rebuilt_link_bins(plan: &Plan) -> Result<Vec<PlannedBinLink>, BinLinksError> {
-    plan_bins_of(plan, true)
+    plan_bins_of(plan, true, |_| true)
 }
 
-fn plan_bins_of(plan: &Plan, links_only: bool) -> Result<Vec<PlannedBinLink>, BinLinksError> {
+fn plan_bins_of(
+    plan: &Plan,
+    links_only: bool,
+    include: impl Fn(&PlannedNode) -> bool,
+) -> Result<Vec<PlannedBinLink>, BinLinksError> {
     let mut dep_nodes: Vec<&PlannedNode> = Vec::new();
     let mut link_nodes: Vec<&PlannedNode> = Vec::new();
 
     for node in &plan.nodes {
-        if node.bins.is_empty() {
+        if node.bins.is_empty() || !include(node) {
             continue;
         }
         match node.kind {

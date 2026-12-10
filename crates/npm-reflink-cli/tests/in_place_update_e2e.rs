@@ -105,6 +105,19 @@ mod in_place {
             deps: &[("shared", "^1.0.0")],
             bin: None,
         },
+        // Both declare the `tool` command.
+        Pkg {
+            name: "tool-a",
+            version: "1.0.0",
+            deps: &[],
+            bin: Some("tool"),
+        },
+        Pkg {
+            name: "tool-z",
+            version: "1.0.0",
+            deps: &[],
+            bin: Some("tool"),
+        },
     ];
 
     const OLD: &[(&str, &str)] = &[
@@ -125,6 +138,14 @@ mod in_place {
         ("parent", "1.1.0"),
         ("holder", "^1.0.0"),
         ("shared", "^2.0.0"),
+    ];
+
+    const ONE_TOOL: &[(&str, &str)] = &[("keep", "^1.0.0"), ("tool-a", "^1.0.0")];
+
+    const TWO_TOOLS: &[(&str, &str)] = &[
+        ("keep", "^1.0.0"),
+        ("tool-a", "^1.0.0"),
+        ("tool-z", "^1.0.0"),
     ];
 
     fn start_registry() -> LocalTarballRegistry {
@@ -307,6 +328,66 @@ mod in_place {
         }
     }
 
+    /// Installs `from` with vanilla and hooked npm, adds build output to `keep`, and then
+    /// [`check_next`] to `to`. Returns the vanilla and hooked projects.
+    fn check_update(
+        h: &Harness,
+        label: &str,
+        from: &(String, String),
+        to: &(String, String),
+    ) -> (PathBuf, PathBuf) {
+        let vanilla = h.dir(&format!("{label}-vanilla"));
+        let hooked = h.dir(&format!("{label}-hooked"));
+        for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
+            write_project(dir, from);
+            h.npm(dir, is_hooked, &["ci"]);
+            add_build_output(dir);
+        }
+        check_next(h, label, &vanilla, &hooked, to);
+        (vanilla, hooked)
+    }
+
+    /// Switches both installed projects to `to` and runs `npm install` twice. Each run must leave
+    /// what vanilla npm leaves. The first must update in place, and the second must be a no-op
+    /// where npm's is up to date.
+    fn check_next(h: &Harness, label: &str, vanilla: &Path, hooked: &Path, to: &(String, String)) {
+        for dir in [vanilla, hooked] {
+            write_project(dir, to);
+        }
+
+        let plain = h.npm(vanilla, false, &["install"]);
+        let fast = h.npm(hooked, true, &["install"]);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        let in_place = fast_stderr.contains("[npm-reflink] in-place update: added=")
+            && fast_stderr.contains("fast-path status=done");
+        assert!(
+            in_place,
+            "{label}: expected an in-place Fast-Path update:\n{fast_stderr}"
+        );
+        assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+        assert_projects_match(vanilla, hooked);
+        for dir in [vanilla, hooked] {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
+                "built\n",
+                "{label}: build output of a kept package"
+            );
+        }
+
+        // The next install changes what npm's changes, and nothing when npm's is up to date.
+        let plain = h.npm(vanilla, false, &["install"]);
+        let fast = h.npm(hooked, true, &["install"]);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        if summary(&plain) == "up to date" {
+            assert!(
+                fast_stderr.contains("fast-path status=noop"),
+                "{label}: the next install must be a no-op:\n{fast_stderr}"
+            );
+        }
+        assert_eq!(summary(&fast), summary(&plain), "{label}: second summary");
+        assert_projects_match(vanilla, hooked);
+    }
+
     #[test]
     fn in_place_update_matches_npm() {
         if !assert_npm_available() {
@@ -315,45 +396,64 @@ mod in_place {
         let h = Harness::new();
         let old = h.project_files("gen-old", OLD);
         let new = h.project_files("gen-new", NEW);
+        check_update(&h, "old-to-new", &old, &new);
+        check_update(&h, "new-to-old", &new, &old);
+    }
 
-        for (label, from, to) in [("old-to-new", &old, &new), ("new-to-old", &new, &old)] {
-            let vanilla = h.dir(&format!("{label}-vanilla"));
-            let hooked = h.dir(&format!("{label}-hooked"));
-            for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
-                write_project(dir, from);
-                h.npm(dir, is_hooked, &["ci"]);
-                add_build_output(dir);
-                write_project(dir, to);
-            }
+    /// npm retires every `.bin` path of a package it removes or replaces, and relinks only the
+    /// packages it adds or replaces, with `force`. So an added package takes a command a kept
+    /// package declares too, and removing it takes the command away from both.
+    #[test]
+    fn in_place_update_links_a_shared_command_as_npm_does() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.project_files("gen-one", ONE_TOOL);
+        let two = h.project_files("gen-two", TWO_TOOLS);
+        let (vanilla, hooked) = check_update(&h, "add-tool", &one, &two);
+        // Removing the added package retires `.bin/tool` with it, though the kept package declares
+        // it too. npm's next install then replaces the kept package to link it again.
+        check_next(&h, "remove-taken-tool", &vanilla, &hooked, &one);
+        // After `npm ci`, the command is the kept package's, which sorts first.
+        check_update(&h, "remove-tool", &two, &one);
+    }
 
-            let plain = h.npm(&vanilla, false, &["install"]);
-            let fast = h.npm(&hooked, true, &["install"]);
-            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-            assert!(
-                fast_stderr.contains("[npm-reflink] in-place update:")
-                    && fast_stderr.contains("fast-path status=done"),
-                "{label}: expected an in-place Fast-Path update:\n{fast_stderr}"
-            );
-            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
-            assert_projects_match(&vanilla, &hooked);
-            for dir in [&vanilla, &hooked] {
-                assert_eq!(
-                    fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
-                    "built\n",
-                    "{label}: build output of a kept package"
+    /// npm replaces a symlinked `node_modules` with a folder and leaves the folder it pointed to
+    /// alone, so the update must not write through the link.
+    #[test]
+    fn in_place_update_leaves_a_symlinked_node_modules_to_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = h.project_files("gen-new", NEW);
+        let mut targets = Vec::new();
+        for (name, is_hooked) in [("symlink-vanilla", false), ("symlink-hooked", true)] {
+            let dir = h.dir(name);
+            write_project(&dir, &old);
+            h.npm(&dir, is_hooked, &["ci"]);
+            let target = h.dir(&format!("{name}-elsewhere")).join("node_modules");
+            fs::rename(dir.join("node_modules"), &target).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("node_modules")).unwrap();
+            let before = snapshot_tree(&target);
+            write_project(&dir, &new);
+            let out = h.npm(&dir, is_hooked, &["install"]);
+            if is_hooked {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("in-place update: node_modules is not a folder"),
+                    "expected the update to refuse:\n{stderr}"
                 );
             }
-
-            // The updated tree is up to date for both.
-            let plain = h.npm(&vanilla, false, &["install"]);
-            let fast = h.npm(&hooked, true, &["install"]);
-            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-            assert!(
-                fast_stderr.contains("fast-path status=noop"),
-                "{label}: the next install must be a no-op:\n{fast_stderr}"
+            assert_eq!(
+                snapshot_tree(&target),
+                before,
+                "{name}: the symlink's target must be left alone"
             );
-            assert_eq!(summary(&fast), summary(&plain), "{label}: second summary");
-            assert_projects_match(&vanilla, &hooked);
+            targets.push(dir);
         }
+        assert_projects_match(&targets[0], &targets[1]);
     }
 }

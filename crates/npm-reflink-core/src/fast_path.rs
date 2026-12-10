@@ -2451,36 +2451,28 @@ fn publish_in_place(
     }
     timings.swap = t_swap.elapsed();
 
-    // 3. `.bin`: drop the links of removed or replaced packages the new tree doesn't link, then
-    //    link the bins of every materialized package and rebuild the workspace links' bins, as
-    //    `reify.js` `[_build]` does for added, changed, and `linkedFromRoot` nodes.
+    // 3. `.bin`: retire every bin path of the removed and replaced packages, as npm does, then
+    //    link the bins of the materialized packages and the workspace links in one pass, as
+    //    `reify.js` `[_build]` does for added, changed, and `linkedFromRoot` nodes. A rebuilt
+    //    package takes a `.bin` entry from a kept one, as `bin-links` does with `force`.
     let t_bins = Instant::now();
-    for (link, owner) in &delta.stale_bins {
-        let owners: BTreeSet<&str> = std::iter::once(owner.as_str()).collect();
-        // The owner moved aside, so the link now dangles; check it against the old location.
-        if crate::reconcile::link_owner(cwd, link, &owners).is_some() {
-            let path = cwd.join(link);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(FastPathError::Io {
-                        operation: "remove_file",
-                        path,
-                        source,
-                    });
-                }
+    for link in &delta.retired_bins {
+        let path = cwd.join(link);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "remove_file",
+                    path,
+                    source,
+                });
             }
         }
     }
-    let materialized = delta.materialized();
-    let new_bins: Vec<PlannedBinLink> = plan_bin_links(&full)?
-        .into_iter()
-        .filter(|bin| materialized.contains(bin.node_path.as_str()))
-        .collect();
-    relink_bins(cwd, &new_bins, umask)?;
-    crate::bin_links::fix_bin_targets(cwd, &new_bins, umask)?;
-    relink_bins(cwd, &plan_rebuilt_link_bins(&full)?, umask)?;
+    let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &delta.materialized())?;
+    relink_bins(cwd, &rebuilt_bins, umask)?;
+    crate::bin_links::fix_bin_targets(cwd, &rebuilt_bins, umask)?;
     timings.bin_links = t_bins.elapsed();
 
     // 4. Everything is in place: delete (or park) the old packages and the empty staging roots.
