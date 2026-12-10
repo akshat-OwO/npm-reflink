@@ -10,7 +10,8 @@ use npm_reflink_core::store::DEFAULT_STORE_DIR_NAME;
 
 const LOADER_TEMPLATE: &str = include_str!("../hook/loader.cjs");
 const MAIN_TEMPLATE: &str = include_str!("../hook/hook.cjs");
-const HOOK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version the hook files carry: this binary's.
+pub const HOOK_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOOK_FILENAME: &str = "hook.cjs";
 /// Prefix of the hook's main module file name, `hook-main-<digest>.cjs`, and of the code caches
 /// `loader.cjs` keeps for it
@@ -73,6 +74,56 @@ pub fn render_hook(recorded_bin: Option<&Path>) -> Result<RenderedHook, serde_js
 /// Returns where [`ensure_hook_file`] writes the hook: `<home>/.npm-reflink/hook.cjs`.
 pub fn hook_file_path(home: &Path) -> PathBuf {
     home.join(DEFAULT_STORE_DIR_NAME).join(HOOK_FILENAME)
+}
+
+/// Reads the version in the first line of the loader at `path`
+/// (`// npm-reflink-hook-version: <version>`), or `None` when it can't be read or has none.
+pub fn read_hook_version(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut head = [0_u8; 128];
+    let mut file = File::open(path).ok()?;
+    let mut len = 0;
+    while len < head.len() {
+        match file.read(&mut head[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let text = String::from_utf8_lossy(&head[..len]);
+    crate::admin::node_options::hook_version(&text).map(str::to_owned)
+}
+
+/// Rewrites `<home>/.npm-reflink/hook.cjs` when it is the hook `NODE_OPTIONS` in `env` loads and
+/// another npm-reflink release wrote it. Upgrading the binary leaves the hook the old release
+/// wrote, which then runs that release's hook code (and prints its version) until
+/// `npm-reflink enable` runs again; the next install runs this release's. Under
+/// `NPM_REFLINK_BIN`, the hook runs a binary it wasn't written for, so it is left alone. Returns
+/// the version it replaced, if it rewrote the hook. Costs one read of the hook's first line when
+/// the hook is current.
+pub fn refresh_stale_hook(
+    env: &std::collections::BTreeMap<String, String>,
+    home: &Path,
+    recorded_bin: Option<&Path>,
+) -> io::Result<Option<String>> {
+    if env.contains_key("NPM_REFLINK_BIN") {
+        return Ok(None);
+    }
+    let hook_path = hook_file_path(home);
+    let loaded = env
+        .get("NODE_OPTIONS")
+        .is_some_and(|value| crate::admin::node_options::requires(value, &hook_path));
+    if !loaded {
+        return Ok(None);
+    }
+    match read_hook_version(&hook_path) {
+        Some(version) if version != HOOK_VERSION => {
+            ensure_hook_file(home, recorded_bin)?;
+            Ok(Some(version))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Ensures `<home>/.npm-reflink/hook.cjs` and the main module it loads exist and match the current
@@ -233,8 +284,65 @@ mod tests {
 
     use super::{
         HOOK_VERSION, LOADER_TEMPLATE, LOCK_FILENAME, MAIN_TEMPLATE, ensure_hook_file,
-        is_code_cache_of, render_hook,
+        is_code_cache_of, read_hook_version, refresh_stale_hook, render_hook,
     };
+
+    /// `ensure_hook_file`'s hook with its version header set to `version`, as an older release
+    /// would have left it.
+    fn write_hook_of_version(home: &Path, version: &str) -> PathBuf {
+        let hook = ensure_hook_file(home, None).unwrap();
+        let text = fs::read_to_string(&hook).unwrap();
+        let rest = text.split_once('\n').unwrap().1;
+        fs::write(
+            &hook,
+            format!("// npm-reflink-hook-version: {version}\n{rest}"),
+        )
+        .unwrap();
+        hook
+    }
+
+    #[test]
+    fn a_hook_of_another_release_is_rewritten_when_it_is_loaded() {
+        let home = TempDir::new().unwrap();
+        let hook = write_hook_of_version(home.path(), "0.3.0");
+        let mut env = std::collections::BTreeMap::new();
+
+        // Not loaded: left alone.
+        assert_eq!(refresh_stale_hook(&env, home.path(), None).unwrap(), None);
+        assert_eq!(read_hook_version(&hook).as_deref(), Some("0.3.0"));
+
+        // Loaded, but the hook runs another binary: left alone.
+        env.insert(
+            "NODE_OPTIONS".to_owned(),
+            format!("--require {}", hook.display()),
+        );
+        env.insert("NPM_REFLINK_BIN".to_owned(), "/elsewhere".to_owned());
+        assert_eq!(refresh_stale_hook(&env, home.path(), None).unwrap(), None);
+        assert_eq!(read_hook_version(&hook).as_deref(), Some("0.3.0"));
+
+        env.remove("NPM_REFLINK_BIN");
+        assert_eq!(
+            refresh_stale_hook(&env, home.path(), None)
+                .unwrap()
+                .as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(read_hook_version(&hook).as_deref(), Some(HOOK_VERSION));
+        // Current now: nothing to do.
+        assert_eq!(refresh_stale_hook(&env, home.path(), None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_hook_loaded_from_elsewhere_is_left_alone() {
+        let home = TempDir::new().unwrap();
+        let hook = write_hook_of_version(home.path(), "0.3.0");
+        let env = std::collections::BTreeMap::from([(
+            "NODE_OPTIONS".to_owned(),
+            "--require /some/checkout/hook/hook.cjs".to_owned(),
+        )]);
+        assert_eq!(refresh_stale_hook(&env, home.path(), None).unwrap(), None);
+        assert_eq!(read_hook_version(&hook).as_deref(), Some("0.3.0"));
+    }
 
     /// The main module a loader names (`const MAIN_MODULE = "<name>";`).
     fn hook_main_module(loader: &str) -> Option<&str> {

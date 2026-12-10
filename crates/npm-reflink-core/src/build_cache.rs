@@ -1413,6 +1413,7 @@ mod tests {
             dangerously_allow_all_scripts: false,
             color: true,
             loglevel: "notice".to_owned(),
+            progress: true,
             script_shell: None,
             npm_umask: 0,
             legacy_peer_deps: false,

@@ -10154,3 +10154,88 @@ process.stdout.write(JSON.stringify(out));
         );
     }
 }
+
+/// On a terminal, npm's spinner draws through npm-reflink's progress display: the hook patches
+/// the four methods of `class Progress` in the active npm's `lib/utils/display.js`, only for
+/// method texts it knows (ADR 0008, ADR 0009). While a display is open, each call goes to it;
+/// otherwise npm's own code runs. Any other text is left alone, and the hook then closes its
+/// display before npm loads.
+#[test]
+fn hook_routes_the_active_npm_spinner_through_its_progress_display() {
+    const SCRIPT: &str = r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount } = require(process.argv[1]);
+const file = path.join(process.argv[2], 'lib', 'utils', 'display.js');
+const source = fs.readFileSync(file, 'utf8');
+const patched = patch(source);
+const out = { applies: patched !== null };
+if (patched !== null) {
+  // Every line keeps its number; the call to the display goes on each method's first line.
+  const before = source.split('\n');
+  const after = patched.split('\n');
+  out.sameLineCount = before.length === after.length;
+  out.changed = after
+    .filter((line, i) => line !== before[i])
+    .map((line) => line.slice(0, line.indexOf(') {') + 3).trim());
+  out.repatch = patch(patched);
+  out.changedText = patch(source.replace('\n    write()\n', '\n    write();\n'));
+  const mod = new Module(file, null);
+  mod.filename = file;
+  mod.paths = Module._nodeModulePaths(path.dirname(file));
+  mod._compile(patched, file);
+  out.exportsDisplay = typeof mod.exports === 'function';
+}
+out.rejected = patch('class Display {}\nmodule.exports = Display\n');
+out.fit = [fitLine('abcdef', 4), fitLine('\x1b[1mabcdef\x1b[22m', 4), fitLine('abc', 80)];
+out.durations = [42, 4150, 12900, 125000].map(stepDuration);
+out.counts = [0, 999, 1204, 1000000].map(formatCount);
+process.stdout.write(JSON.stringify(out));
+"#;
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        panic!("no active npm on PATH");
+    };
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .arg(&npm_dir)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["applies"], true, "{report}");
+    assert_eq!(report["sameLineCount"], true, "{report}");
+    assert_eq!(
+        report["changed"],
+        serde_json::json!([
+            "load ({ enabled, unicode }) {",
+            "off () {",
+            "resume () {",
+            "write (write) {"
+        ]),
+        "{report}"
+    );
+    assert_eq!(report["repatch"], serde_json::Value::Null);
+    assert_eq!(report["changedText"], serde_json::Value::Null);
+    assert_eq!(report["exportsDisplay"], true, "{report}");
+    assert_eq!(report["rejected"], serde_json::Value::Null);
+    assert_eq!(
+        report["fit"],
+        serde_json::json!(["abc\u{1b}[0m", "\u{1b}[1mabc\u{1b}[0m", "abc"])
+    );
+    // The same as `src/progress.rs`.
+    assert_eq!(
+        report["durations"],
+        serde_json::json!(["42ms", "4.1s", "12s", "2m 5s"])
+    );
+    assert_eq!(
+        report["counts"],
+        serde_json::json!(["0", "999", "1,204", "1,000,000"])
+    );
+}

@@ -7,7 +7,7 @@ mod atomic;
 mod benchmark;
 mod doctor;
 mod gc;
-mod node_options;
+pub(crate) mod node_options;
 mod profile;
 mod status;
 

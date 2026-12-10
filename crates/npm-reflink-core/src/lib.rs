@@ -25,6 +25,7 @@ mod npm_semver;
 mod overrides;
 pub mod packument_index;
 pub mod policy;
+pub mod progress;
 pub mod store;
 pub mod store_lock;
 pub mod umask;

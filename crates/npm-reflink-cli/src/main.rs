@@ -2,6 +2,7 @@
 
 mod admin;
 mod hook;
+mod progress;
 mod stdio;
 mod worker;
 
@@ -244,6 +245,25 @@ struct FastPathArgs {
     /// then answers the Git session or runs the Fast-Path again without this flag).
     #[arg(long)]
     prefetch: bool,
+
+    /// Draw the install's progress on this file descriptor, a terminal (passed by `hook.cjs` as
+    /// its stderr). Ignored with `--git-session`, whose hook draws its own.
+    #[arg(long, value_name = "FD")]
+    progress_fd: Option<u32>,
+
+    /// When the install started, in ms since the Unix epoch: the progress display shows nothing
+    /// before 200 ms into the install.
+    #[arg(long, value_name = "MS", requires = "progress_fd")]
+    progress_since: Option<u64>,
+
+    /// Width of the terminal the progress display draws on.
+    #[arg(long, value_name = "COLUMNS", requires = "progress_fd")]
+    progress_columns: Option<usize>,
+
+    /// An earlier run of this install already showed reading the lockfile and checking the
+    /// Package Store: leave those steps out.
+    #[arg(long, requires = "progress_fd")]
+    progress_resumed: bool,
 
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -511,7 +531,22 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
+    if let Some(home) = &resolved.home {
+        refresh_stale_hook(&resolved.env, home, debug);
+    }
     let defer_delete = !is_sync_delete_enabled_in(&resolved.env);
+    let display = match args.progress_fd {
+        Some(fd) if !args.git_session => progress::TtyProgress::open(
+            fd,
+            args.progress_since,
+            args.progress_columns,
+            args.progress_resumed,
+        ),
+        _ => None,
+    };
+    if let Some(display) = &display {
+        npm_reflink_core::progress::set_reporter(display.reporter());
+    }
     let opts = FastPathOptions {
         cwd,
         npm_major: args.npm_major,
@@ -540,8 +575,11 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         run_fast_path(&opts, &materializer)
     };
+    // Cleared before the answer, so the hook draws on a clean line.
+    let report = display.map(progress::TtyProgress::finish);
     match outcome {
-        Ok(result) => {
+        Ok(mut result) => {
+            result.progress_report = report;
             if let Some(trash) = &result.deferred_trash {
                 spawn_or_reap_trash(trash);
             }
@@ -557,6 +595,27 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             errln!("npm-reflink fast-path internal error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Rewrites a stale `~/.npm-reflink/hook.cjs` (see [`hook::refresh_stale_hook`]). A failure only
+/// leaves the old hook for the next install, so it is logged under `NPM_REFLINK_DEBUG` and
+/// otherwise ignored.
+fn refresh_stale_hook(env: &BTreeMap<String, String>, home: &Path, debug: bool) {
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    match hook::refresh_stale_hook(env, home, current_exe.as_deref()) {
+        Ok(Some(old)) if debug => errln!(
+            "[npm-reflink] hook: rewrote {} from {old} to {}",
+            hook::hook_file_path(home).display(),
+            hook::HOOK_VERSION
+        ),
+        Err(err) if debug => errln!(
+            "[npm-reflink] hook: could not rewrite {}: {err}",
+            hook::hook_file_path(home).display()
+        ),
+        _ => {}
     }
 }
 

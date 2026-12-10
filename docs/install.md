@@ -51,6 +51,8 @@ cargo install --locked --git https://github.com/akshat-OwO/npm-reflink --tag v0.
    npm-reflink doctor
    ```
 
+When `install.sh` upgrades npm-reflink, it also rewrites the hook. Other upgrades (Homebrew, npm, `cargo install`) leave the previous release's hook in place for one more install. That install rewrites the hook, so every later install runs the new release's hook. To switch over at once, run `npm-reflink enable` again.
+
 [Usage](usage.md) covers the other commands.
 
 ## Uninstall
