@@ -173,12 +173,35 @@ function resolveBinary(fs, path) {
   return 'npm-reflink';
 }
 
-// npm's own summary line, printed off a TTY (on a TTY, the install UI replaces it).
-function formatSummaryLine(added, startedAt) {
+// npm's own summary line, printed off a TTY (on a TTY, the install UI replaces it). Mirrors
+// `reify-output.js` `packagesChangedMessage` without an audit: `removed` and `changed` count what
+// an in-place update of an existing tree removed and replaced.
+function formatSummaryLine(added, startedAt, removed = 0, changed = 0) {
   const dur = formatDuration(Math.max(0, Date.now() - startedAt));
-  return added === 0
-    ? `\nup to date in ${dur}`
-    : `\nadded ${added} package${added === 1 ? '' : 's'} in ${dur}`;
+  if (added === 0 && removed === 0 && changed === 0) {
+    return `\nup to date in ${dur}`;
+  }
+  const plural = (n) => `${n} package${n === 1 ? '' : 's'}`;
+  let msg = '\n';
+  if (added) {
+    msg += `added ${plural(added)}`;
+  }
+  if (removed) {
+    if (added) {
+      msg += ', ';
+    }
+    if (added && !changed) {
+      msg += 'and ';
+    }
+    msg += `removed ${plural(removed)}`;
+  }
+  if (changed) {
+    if (added || removed) {
+      msg += ', and ';
+    }
+    msg += `changed ${plural(changed)}`;
+  }
+  return `${msg} in ${dur}`;
 }
 
 // npm-reflink's install UI (#45, style B): shown in place of npm's summary line when stdout is a
@@ -9313,6 +9336,9 @@ function installExtractHook(
     const ignoreScripts = Boolean(result.ignoreScripts);
     const silent = Boolean(result.silent);
     const added = typeof result.added === 'number' && result.added >= 0 ? result.added : 0;
+    // What an in-place update of the existing tree removed and replaced.
+    const removed = typeof result.removed === 'number' && result.removed >= 0 ? result.removed : 0;
+    const changed = typeof result.changed === 'number' && result.changed >= 0 ? result.changed : 0;
     const publishedTrees =
       result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
     // Armed from here until the dependency and workspace scripts are done (see
@@ -9366,13 +9392,15 @@ function installExtractHook(
           writeDeprecations(deprecations, colorNow);
         }
         if (!silentNow) {
-          write(formatSummaryLine(count, startedAt));
+          write(formatSummaryLine(count, startedAt, removed, changed));
         }
         return;
       }
       const { deps, total } = installUiData(fs, path, where);
       const lines = renderInstallUi(mode, {
         added: count,
+        removed,
+        changed,
         total,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         npmVersion,

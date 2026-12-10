@@ -44,7 +44,7 @@ pub const HIDDEN_LOCKFILE_NAME: &str = ".package-lock.json";
 
 /// Clock/filesystem mtime jitter tolerance mirrored from
 /// `workspaces/arborist/lib/shrinkwrap.js#L492` (`+ 10` ms).
-const MTIME_JITTER: Duration = Duration::from_millis(10);
+pub(crate) const MTIME_JITTER: Duration = Duration::from_millis(10);
 
 /// Key precedence order mirrored from `workspaces/arborist/lib/shrinkwrap.js#L56-L65`.
 pub(crate) const SW_KEY_ORDER: &[&str] = &[
