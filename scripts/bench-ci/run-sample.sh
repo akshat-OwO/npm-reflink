@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One sample job of .github/workflows/benchmark.yml: times every tool and every npm-reflink build
-# in interleaved rounds, one repo at a time, deleting each repo's clone, worktrees and caches before
-# the next (--prune). A failed repo doesn't stop the others; the script exits 1 after all of them.
+# in interleaved rounds. The workflow runs one job per repo; given `all`, it times every repo, one
+# at a time, deleting each repo's clone, worktrees and caches before the next (--prune). A failed
+# repo doesn't stop the others; the script exits 1 after all of them.
 #
 #   scripts/bench-ci/run-sample.sh <work-dir> <repo|all> <scenario|all> <bench.sh build options...>
 #
