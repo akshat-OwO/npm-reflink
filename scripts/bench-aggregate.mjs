@@ -218,11 +218,6 @@ function compare(base, head) {
   return { delta, verdict };
 }
 
-const median = (xs) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
-
 // Every case of every pair of builds, `a` against `b`, where `a` comes first in --build order.
 function verdicts(label, samples) {
   const builds = samples[0].builds.map((b) => b.label);
@@ -240,11 +235,13 @@ function verdicts(label, samples) {
       const count = (v) => per.filter((p) => p.verdict === v).length;
       const [slower, faster] = [count("slower"), count("faster")];
       const verdict = slower * 2 > per.length ? "slower" : faster * 2 > per.length ? "faster" : "same";
+      // The change and both means come from one job, the one with the median change (the lower
+      // middle for an even count), so the extra time always has the change's sign. Medians taken
+      // separately could disagree.
+      const mid = [...per].sort((x, y) => x.delta - y.delta)[Math.floor((per.length - 1) / 2)];
       out.push({
         env: label, repo, scenario, tool, build: a, against: b, samples: per.length, slower, faster, verdict,
-        delta: median(per.map((p) => p.delta)),
-        headMean: median(per.map((p) => p.headMean)),
-        baseMean: median(per.map((p) => p.baseMean)),
+        delta: mid.delta, headMean: mid.headMean, baseMean: mid.baseMean,
       });
     }
   }
@@ -301,7 +298,7 @@ const code = (s) => `\`${s}\``;
 const md = [
   "## npm-reflink builds against each other",
   "",
-  "Each sample job timed every build in interleaved rounds of random order on one machine. A case is *slower* when, in a majority of the jobs that timed both builds, its mean was more than 3% higher and every run was slower than every run of the other build. *Faster* is the reverse. The change is the median over those jobs.",
+  "Each sample job timed every build in interleaved rounds of random order on one machine. A case is *slower* when, in a majority of the jobs that timed both builds, its mean was more than 3% higher and every run was slower than every run of the other build. *Faster* is the reverse. The change is that of the job with the median change.",
   "",
   "| Filesystem | Build | Against | Slower | Faster | Same |",
   "| --- | --- | --- | ---: | ---: | ---: |",

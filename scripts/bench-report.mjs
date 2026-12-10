@@ -311,8 +311,8 @@ function regressionTable(envs, baselines, baseLabel, verdicts) {
           if (!base || !head) continue;
           let { delta, verdict } = compare(base, head);
           let verdictCell = verdict;
-          // The regression's times and change: these rows' own, or with --verdicts the medians over
-          // the jobs that timed both builds, so the change matches the verdict.
+          // The regression's times and change: these rows' own, or with --verdicts those of the job
+          // with the median change among the jobs that timed both builds.
           let [baseRef, headRef] = [base, head];
           if (verdicts) {
             const v = verdicts.find((x) => x.env === e.label && x.repo === repo && x.scenario === scenario && x.tool === tool);
@@ -499,7 +499,7 @@ if (regressionText) {
     `## Against ${baseLabel}`,
     "",
     verdicts
-      ? `npm-reflink ${baseLabel} timed in the same sample jobs as this build, in interleaved rounds of random order. The times are the quietest job's; the change is the median over the jobs that timed both builds. *slower* is the verdict of the jobs: in most jobs that timed both builds, the mean grew by more than 3% and every run was slower than every ${baseLabel} run. *faster* is the reverse, and *n/a* means no job timed both.`
+      ? `npm-reflink ${baseLabel} timed in the same sample jobs as this build, in interleaved rounds of random order. The times are the quietest job's; the change is that of the job with the median change among those that timed both builds. *slower* is the verdict of the jobs: in most jobs that timed both builds, the mean grew by more than 3% and every run was slower than every ${baseLabel} run. *faster* is the reverse, and *n/a* means no job timed both.`
       : `npm-reflink ${baseLabel} timed ${envs.every((e) => e.meta?.interleaved) ? "in the same pass as this build, in interleaved rounds of random order" : "in the same scratch directory, against the same mirror, right after this build"}. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
     "",
     regressionText,
