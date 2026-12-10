@@ -1,0 +1,45 @@
+---
+// The two commands that install npm-reflink, with a button that copies both.
+export const COMMANDS = ["npm install --global npm-reflink", "npm-reflink enable"];
+---
+
+<div class="install">
+  <pre><code>{COMMANDS.map((c) => <span class="line">{c}</span>)}</code></pre>
+  <button type="button" class="copy" data-copy={COMMANDS.join(" && ")}>Copy</button>
+</div>
+
+<script is:inline>
+  for (const b of document.querySelectorAll(".install .copy")) {
+    b.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(b.dataset.copy);
+        b.textContent = "Copied";
+      } catch {
+        b.textContent = "Select and copy";
+      }
+      setTimeout(() => (b.textContent = "Copy"), 1600);
+    });
+  }
+</script>
+
+<style is:global>
+  .install {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+  }
+  .install pre {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+  }
+  .install .line {
+    display: block;
+  }
+  .install .copy {
+    font: inherit;
+    cursor: pointer;
+    flex: none;
+  }
+</style>

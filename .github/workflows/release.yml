@@ -11,6 +11,10 @@
 # over it in every job that builds or packs, so no pull request is ever rebased over a version
 # bump.
 #
+# A stable release also updates the website, site/, with the results of a Benchmark run
+# (.github/workflows/benchmark.yml) named by `benchmark_run_id`. It deploys to Cloudflare after
+# npm and the GitHub Release. A prerelease never touches the website.
+#
 # docs/releasing.md describes how to run a dry run and a real release.
 
 name: Release
@@ -27,6 +31,11 @@ on:
         required: false
         default: true
         type: boolean
+      benchmark_run_id:
+        description: "Benchmark run ID for the website, the number at the end of the run's URL. Required for a stable version; leave empty for a prerelease"
+        required: false
+        default: ""
+        type: string
 
 # Releases are never cancelled mid-publish: a run killed between `npm publish` and the GitHub
 # Release leaves a version on the registry with no tag behind it. Queued runs wait instead.
@@ -42,6 +51,10 @@ jobs:
     name: Resolve release
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Read the benchmark run and its artifacts.
+      actions: read
     outputs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
@@ -50,6 +63,8 @@ jobs:
       make_latest: ${{ steps.release.outputs.make_latest }}
       name: ${{ steps.release.outputs.name }}
       notes_start_tag: ${{ steps.release.outputs.notes_start_tag }}
+      site: ${{ steps.benchmarks.outputs.site }}
+      benchmark_run_id: ${{ steps.benchmarks.outputs.benchmark_run_id }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -73,6 +88,16 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: scripts/release/resolve.sh --sha "$GITHUB_SHA" "$VERSION"
+
+      # A stable release must name a passed Benchmark run whose report the website will show; a
+      # prerelease ignores it. Checked here so a wrong ID fails before the build matrix.
+      - id: benchmarks
+        name: Check the benchmark run for the website
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ steps.release.outputs.is_prerelease }}
+          RUN_ID: ${{ inputs.benchmark_run_id }}
+        run: scripts/release/check-benchmark-run.sh "$IS_PRERELEASE" "$RUN_ID"
 
   # The same gate CI runs on pull requests, against the exact commit being released. A dispatch
   # can target a commit that never passed a pull request, so this is not redundant with CI.
@@ -250,6 +275,68 @@ jobs:
             --version "$VERSION" \
             --archives archives
 
+  # Builds the website with the named benchmark run's results and checks the deploy without
+  # uploading, in dry runs too. It doesn't gate npm: a failure here leaves the release
+  # publishing and skips only the website deploy, which "Re-run failed jobs" retries.
+  site:
+    name: Build website
+    needs: [preflight]
+    if: needs.preflight.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        working-directory: site
+    env:
+      RUN_ID: ${{ needs.preflight.outputs.benchmark_run_id }}
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install site dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Download the benchmark report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name benchmark-report --dir "${RUNNER_TEMP}/benchmark-report"
+
+      # The page shows the build the benchmark run judged. For a run without a commit input that
+      # is `main` at the time of the run, which should be the commit this release publishes.
+      - name: Import the benchmark results
+        run: |
+          node scripts/import-benchmarks.mjs --report "${RUNNER_TEMP}/benchmark-report" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          measured="$(node -p 'require("./src/data/benchmarks.json").commit')"
+          if [ "$measured" != "$GITHUB_SHA" ]; then
+            echo "::warning::Benchmark run ${RUN_ID} measured ${measured}, not the released commit ${GITHUB_SHA}. The website says which commit it measured."
+          fi
+
+      - name: Build
+        env:
+          NPM_REFLINK_VERSION: ${{ needs.preflight.outputs.version }}
+        run: npm run build
+
+      # Validates the assets-only Worker without credentials or uploads.
+      - name: Check the deploy
+        run: npx cf deploy ./dist --dry-run
+
+      - name: Upload the website
+        uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: site/dist/
+          if-no-files-found: error
+
   # Dry runs end here, in a job with read-only repository access and no OIDC token, so a dry run
   # from any branch never enters the `release` environment that npm trusts.
   publish-dry-run:
@@ -425,3 +512,45 @@ jobs:
             archives/npm-reflink-*.tar.gz \
             archives/npm-reflink-*.tar.gz.sha256 \
             "npm-dist/npm-reflink-${VERSION}.tgz"
+
+  # The last step of a stable release, after npm and the GitHub Release: deploys the website
+  # the `site` job built. The Cloudflare token is a secret of the `release` environment, so only
+  # `main` can deploy.
+  deploy-site:
+    name: Deploy website
+    needs: [preflight, site, publish]
+    if: ${{ !inputs.dry_run && needs.preflight.outputs.site == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: site
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install site dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Download the website
+        uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site/dist
+
+      - name: Deploy to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx cf deploy ./dist --message "npm-reflink ${VERSION}"

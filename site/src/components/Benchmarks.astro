@@ -1,0 +1,415 @@
+---
+// Install times of npm-reflink against npm, pnpm and bun, as a heatmap or as bars, for one
+// filesystem and one project at a time. Every combination is rendered here; the buttons only
+// choose which one shows, so the page works as plain HTML and the script stays tiny.
+//
+// The page sets the look through custom properties on .bench (see the list in the <style>).
+import {
+  bench,
+  compare,
+  intensity,
+  projectsOf,
+  PROJECTS,
+  RIVALS,
+  SCENARIOS,
+  seconds,
+  type Row,
+  type Tool,
+} from "../lib/bench";
+
+const filesystems = bench.filesystems;
+const projectIds = Object.keys(PROJECTS).filter((p) =>
+  filesystems.some((fs) => fs.projects[p]),
+);
+const firstFs = filesystems[0];
+const firstProject = projectsOf(firstFs)[0];
+
+const TOOLS: Tool[] = ["npm-reflink", ...RIVALS];
+
+function verdictText(verdict: string, times: string): string {
+  return verdict === "same" ? "about the same" : `${times} ${verdict}`;
+}
+
+function rowsOf(fsId: string, project: string) {
+  const fs = filesystems.find((f) => f.id === fsId);
+  const scenarios = fs?.projects[project] ?? {};
+  return SCENARIOS.filter((s) => scenarios[s.id]).map((s) => {
+    const row = scenarios[s.id] as Row;
+    const reflink = row["npm-reflink"]!;
+    const max = Math.max(...TOOLS.map((t) => row[t]?.mean ?? 0));
+    return {
+      ...s,
+      tools: TOOLS.filter((t) => row[t]).map((t) => ({
+        tool: t,
+        mean: row[t]!.mean,
+        share: row[t]!.mean / max,
+        cmp: t === "npm-reflink" ? null : compare(reflink, row[t]!),
+      })),
+      cells: RIVALS.map((r) => ({
+        rival: r,
+        mean: row[r]?.mean,
+        cmp: row[r] ? compare(reflink, row[r]!) : null,
+      })),
+      reflink: reflink.mean,
+    };
+  });
+}
+---
+
+<section
+  class="bench"
+  data-view="heatmap"
+  data-fs={firstFs.id}
+  data-project={firstProject}
+  aria-labelledby="bench-title"
+>
+  <div class="bench-controls">
+    <div class="seg" role="group" aria-label="Chart">
+      <button type="button" data-set="view" data-value="heatmap" aria-pressed="true">Heatmap</button>
+      <button type="button" data-set="view" data-value="bars" aria-pressed="false">Bars</button>
+    </div>
+    <div class="seg" role="group" aria-label="Filesystem">
+      {
+        filesystems.map((fs) => (
+          <button
+            type="button"
+            data-set="fs"
+            data-value={fs.id}
+            aria-pressed={fs.id === firstFs.id ? "true" : "false"}
+          >
+            {fs.label}
+          </button>
+        ))
+      }
+    </div>
+    <div class="seg" role="group" aria-label="Project">
+      {
+        projectIds.map((p) => (
+          <button
+            type="button"
+            data-set="project"
+            data-value={p}
+            aria-pressed={p === firstProject ? "true" : "false"}
+          >
+            {PROJECTS[p]}
+          </button>
+        ))
+      }
+    </div>
+  </div>
+
+  {
+    filesystems.map((fs) =>
+      projectIds.map((project) => {
+        const rows = rowsOf(fs.id, project);
+        const shown = fs.id === firstFs.id && project === firstProject;
+        return (
+          <div class="panel" data-fs={fs.id} data-project={project} hidden={!shown}>
+            {rows.length === 0 ? (
+              <p class="bench-empty">
+                No results for {PROJECTS[project]} on {fs.label} in this run.
+              </p>
+            ) : (
+              <>
+                <table class="heatmap">
+                  <caption class="sr-only">
+                    npm-reflink against npm, pnpm and bun installing {PROJECTS[project]} on{" "}
+                    {fs.label}
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">
+                        <span class="sr-only">Scenario</span>
+                      </th>
+                      {RIVALS.map((r) => (
+                        <th scope="col">
+                          <span class="vs">vs</span> {r}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr>
+                        <th scope="row">
+                          <span class="scenario">{row.name}</span>
+                          <span class="detail">{row.detail}</span>
+                        </th>
+                        {row.cells.map((cell) =>
+                          cell.cmp ? (
+                            <td
+                              data-verdict={cell.cmp.verdict}
+                              style={`--k: ${intensity(cell.cmp.ratio).toFixed(3)}`}
+                            >
+                              <span class="times">
+                                {cell.cmp.verdict === "same" ? "≈" : cell.cmp.times}
+                              </span>
+                              <span class="word">
+                                {cell.cmp.verdict === "same" ? "same" : cell.cmp.verdict}
+                              </span>
+                              <span class="pair">
+                                {seconds(row.reflink)} vs {seconds(cell.mean!)}
+                              </span>
+                            </td>
+                          ) : (
+                            <td data-verdict="none">
+                              <span class="pair">not timed</span>
+                            </td>
+                          ),
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+
+                <div class="bars">
+                  {rows.map((row) => (
+                    <figure class="race">
+                      <figcaption>
+                        <span class="scenario">{row.name}</span>
+                        <span class="detail">{row.detail}</span>
+                      </figcaption>
+                      <ul>
+                        {row.tools.map((t) => (
+                          <li data-tool={t.tool} data-verdict={t.cmp?.verdict ?? "self"}>
+                            <span class="tool">{t.tool}</span>
+                            <span class="track" aria-hidden="true">
+                              <span class="fill" style={`--w: ${t.share.toFixed(4)}`} />
+                            </span>
+                            <span class="time">{seconds(t.mean)}</span>
+                            <span class="cmp">
+                              {t.cmp ? (
+                                <>
+                                  npm-reflink <span class="sr-only">is </span>
+                                  {verdictText(t.cmp.verdict, t.cmp.times)}
+                                </>
+                              ) : null}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </figure>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        );
+      }),
+    )
+  }
+</section>
+
+<script is:inline>
+  // Chooses which pre-rendered panel shows. Opens on APFS for a Mac visitor when the run has it.
+  (() => {
+    const root = document.querySelector(".bench");
+    if (!root) return;
+    const set = (key, value) => {
+      if (!root.querySelector(`[data-set="${key}"][data-value="${value}"]`)) return;
+      root.dataset[key] = value;
+      for (const b of root.querySelectorAll(`[data-set="${key}"]`)) {
+        b.setAttribute("aria-pressed", String(b.dataset.value === value));
+      }
+      for (const p of root.querySelectorAll(".panel")) {
+        p.hidden = !(p.dataset.fs === root.dataset.fs && p.dataset.project === root.dataset.project);
+      }
+    };
+    root.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-set]");
+      if (b) set(b.dataset.set, b.dataset.value);
+    });
+    if (/Mac/.test(navigator.platform || navigator.userAgent)) set("fs", "apfs");
+  })();
+</script>
+
+<style is:global>
+  /*
+   * The page provides:
+   *   --ink, --muted, --rule, --surface    text, quiet text, lines, panel background
+   *   --faster, --slower, --same           heatmap colors: npm-reflink faster, slower, even
+   *   --reflink, --rival                   bar colors
+   *   --radius                             corner radius of cells and bars
+   *   --mix-min, --mix-max                 lightest and strongest heatmap shade
+   */
+  .bench {
+    display: grid;
+    gap: 1.25rem;
+  }
+  .bench[data-view="heatmap"] .bars,
+  .bench[data-view="bars"] .heatmap {
+    display: none;
+  }
+  .bench-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+  }
+  .seg {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+  }
+  .seg button {
+    font: inherit;
+    cursor: pointer;
+  }
+  .bench .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .bench-empty {
+    color: var(--muted);
+  }
+
+  /* Heatmap */
+  .heatmap {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 4px;
+    table-layout: fixed;
+    font-variant-numeric: tabular-nums;
+  }
+  .heatmap thead th {
+    font-weight: 600;
+    text-align: left;
+    padding: 0 0.6rem 0.25rem;
+  }
+  .heatmap thead th:first-child {
+    width: 34%;
+  }
+  .heatmap .vs {
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .heatmap tbody th {
+    text-align: left;
+    font-weight: 400;
+    padding: 0.5rem 0.5rem 0.5rem 0;
+    vertical-align: middle;
+  }
+  .bench .scenario {
+    display: block;
+    font-weight: 600;
+  }
+  .bench .detail {
+    display: block;
+    color: var(--muted);
+    font-size: 0.875em;
+  }
+  .heatmap td {
+    padding: 0.6rem;
+    border-radius: var(--radius);
+    vertical-align: top;
+    /* The shade runs from --mix-min to --mix-max, which the page caps so text stays legible. */
+    background: color-mix(
+      in oklab,
+      var(--cell) calc(var(--mix-min, 10%) + var(--k) * (var(--mix-max, 60%) - var(--mix-min, 10%))),
+      var(--surface)
+    );
+    color: var(--cell-ink, var(--ink));
+  }
+  .heatmap td[data-verdict="faster"] {
+    --cell: var(--faster);
+  }
+  .heatmap td[data-verdict="slower"] {
+    --cell: var(--slower);
+  }
+  .heatmap td[data-verdict="same"],
+  .heatmap td[data-verdict="none"] {
+    --cell: var(--same);
+    --k: 0;
+  }
+  .heatmap .times {
+    font-size: 1.35em;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .heatmap .word {
+    margin-left: 0.3em;
+  }
+  .heatmap .pair {
+    display: block;
+    font-size: 0.8em;
+    opacity: 0.8;
+  }
+
+  /* Bars */
+  .bars {
+    display: grid;
+    gap: 1.5rem;
+  }
+  .race {
+    margin: 0;
+  }
+  .race figcaption {
+    margin-bottom: 0.5rem;
+  }
+  .race ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0.35rem;
+  }
+  .race li {
+    display: grid;
+    grid-template-columns: 6.5rem 1fr 4.5rem 11.5rem;
+    align-items: center;
+    gap: 0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .race .track {
+    height: 0.9rem;
+  }
+  .race .fill {
+    display: block;
+    height: 100%;
+    width: calc(var(--w) * 100%);
+    min-width: 3px;
+    border-radius: var(--radius);
+    background: var(--rival);
+  }
+  .race li[data-tool="npm-reflink"] .fill {
+    background: var(--reflink);
+  }
+  .race li[data-tool="npm-reflink"] .tool {
+    font-weight: 600;
+  }
+  .race .time {
+    text-align: right;
+  }
+  .race .cmp {
+    color: var(--muted);
+    font-size: 0.875em;
+  }
+  .race li[data-verdict="faster"] .cmp {
+    color: var(--faster-ink, var(--ink));
+  }
+  .race li[data-verdict="slower"] .cmp {
+    color: var(--slower-ink, var(--ink));
+  }
+  @media (max-width: 560px) {
+    .heatmap thead th:first-child {
+      width: 30%;
+    }
+    .heatmap td {
+      padding: 0.45rem;
+    }
+    .heatmap .word {
+      display: block;
+      margin: 0;
+    }
+    .race li {
+      grid-template-columns: 6.25rem 1fr 4rem;
+    }
+    .race .cmp {
+      grid-column: 2 / -1;
+      margin-top: -0.2rem;
+    }
+  }
+</style>

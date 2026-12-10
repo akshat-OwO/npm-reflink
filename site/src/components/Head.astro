@@ -1,0 +1,20 @@
+---
+// The <head> both designs share. `fonts` is a Google Fonts css2 query string.
+interface Props {
+  fonts: string;
+}
+const { fonts } = Astro.props;
+const description =
+  "npm-reflink makes npm ci and npm install reuse one unpacked copy of each package across all your projects and worktrees.";
+---
+
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>npm-reflink</title>
+<meta name="description" content={description} />
+<meta property="og:title" content="npm-reflink" />
+<meta property="og:description" content={description} />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href={`https://fonts.googleapis.com/css2?${fonts}&display=swap`} />
