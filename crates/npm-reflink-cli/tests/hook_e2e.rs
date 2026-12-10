@@ -10241,7 +10241,7 @@ process.stdout.write(JSON.stringify(out));
 }
 
 /// On npm's path, the progress display takes npm's resolved color: none with `color=false` from
-/// an npmrc or from the command line, even when npm installs without a Fast-Path plan. The
+/// an npmrc, the command line or the environment, even when npm installs without a Fast-Path plan. The
 /// registry answers slowly, so the display has time to show.
 #[cfg(unix)]
 #[test]
@@ -10298,7 +10298,7 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
     )
     .unwrap();
 
-    let run = |npmrc: &str, extra: &[&str]| {
+    let run = |npmrc: &str, extra: &[&str], env: &[(&str, &str)]| {
         fs::write(
             proj.path().join(".npmrc"),
             format!("registry={}/\n{npmrc}", registry.url("")),
@@ -10319,10 +10319,12 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
             .env("CI", "false")
             .env_remove("NO_COLOR")
             .env_remove("npm_config_color")
+            .env_remove("NPM_CONFIG_COLOR")
             .env_remove("npm_config_progress")
             .env("TERM", "xterm-256color")
             .args(["ci", "--no-audit", "--no-fund"])
-            .args(extra);
+            .args(extra)
+            .envs(env.iter().copied());
         run_in_pty(&cmd).map(|out| {
             assert!(
                 out.status.success(),
@@ -10342,22 +10344,30 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         })
     };
 
-    let Some(colored) = run("", &[]) else {
+    let Some(colored) = run("", &[], &[]) else {
         return;
     };
     assert!(
         colored.contains("Adding packages") && colored.contains("\u{1b}[38;5;132m"),
         "the display shows, colored: {colored:?}"
     );
-    for (npmrc, extra) in [("color=false\n", &[][..]), ("", &["--color=false"][..])] {
-        let plain = run(npmrc, extra).unwrap();
+    /// An npmrc line, extra arguments and environment variables.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 3] = [
+        ("color=false\n", &[], &[]),
+        ("", &["--color=false"], &[]),
+        // npm reads it but doesn't export it again as `npm_config_color`.
+        ("", &[], &[("NPM_CONFIG_COLOR", "false")]),
+    ];
+    for (npmrc, extra, env) in cases {
+        let plain = run(npmrc, extra, env).unwrap();
         assert!(
             plain.contains("Adding packages"),
-            "the display shows with {npmrc:?} {extra:?}: {plain:?}"
+            "the display shows with {npmrc:?} {extra:?} {env:?}: {plain:?}"
         );
         assert!(
             !has_sgr(&plain),
-            "no color with {npmrc:?} {extra:?}: {plain:?}"
+            "no color with {npmrc:?} {extra:?} {env:?}: {plain:?}"
         );
     }
 }

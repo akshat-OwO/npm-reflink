@@ -655,7 +655,7 @@ function createInstallProgress(startedAt) {
         return;
       }
       waitingForNpm = false;
-      ui.configure({ show: true, color: npmStderrColor() });
+      ui.configure({ show: true, color: npmStderrColor });
     },
     off() {
       erase();
@@ -680,14 +680,9 @@ function createInstallProgress(startedAt) {
   return ui;
 }
 
-// npm's `logColor`, from inside npm's display `load`: npm has loaded its config by then, from
-// argv, the environment and every npmrc, and exported it to the environment (`Config#setEnvs`),
-// a false `color` as an empty string. The display draws only on a terminal, where `logColor` is
-// `color` unless it is false.
-function npmStderrColor() {
-  const value = process.env.npm_config_color;
-  return value !== '' && value !== 'false';
-}
+// npm's `logColor`, which npm passes its display's `load` as `stderrColor` once it has loaded
+// its config from argv, the environment and every npmrc. `preloadNpmDisplay` keeps it here.
+let npmStderrColor = true;
 
 // The open display, if any.
 function installProgress() {
@@ -828,6 +823,18 @@ function preloadNpmDisplay(fs, path, npmDir) {
   try {
     mod._compile(patched, file);
     mod.loaded = true;
+    // `Display#load` gets npm's resolved stderr color and then loads the spinner.
+    const Display = mod.exports;
+    const load = typeof Display === 'function' && Display.prototype && Display.prototype.load;
+    if (typeof load !== 'function') {
+      throw new Error('display.js exports no Display#load');
+    }
+    Display.prototype.load = function npmReflinkDisplayLoad(opts, ...rest) {
+      if (opts && typeof opts.stderrColor === 'boolean') {
+        npmStderrColor = opts.stderrColor;
+      }
+      return load.call(this, opts, ...rest);
+    };
   } catch (err) {
     delete require.cache[file];
     debugLog(`progress: display.js patch failed (${err && err.message})`);
