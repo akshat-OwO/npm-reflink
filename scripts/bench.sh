@@ -514,7 +514,7 @@ ensure_npm_lockfile() {
   # @tailwindcss/oxide-wasm32-wasi in t3) from its tarball URL, which it then
   # refuses as a "remote" spec. A full install of the same tree works. This
   # step only writes the lockfile and is not timed; every timed run keeps npm's
-  # defaults. Older npm ignores the setting.
+  # defaults. npm 11 already defaults to allow-remote=all.
   (
     cd "$gen_wt"
     npm_config_allow_remote=all npm_config_cache="${work_dir}/caches/npm-lock-gen" \
