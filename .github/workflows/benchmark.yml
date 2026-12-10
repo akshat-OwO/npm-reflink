@@ -73,8 +73,9 @@ jobs:
     steps:
       # Each job would otherwise resolve "26" or "12" on its own, and macOS and Linux runners, or a
       # release published mid-run, can pick different versions. setup-node resolves the Node input
-      # here, so every selector it accepts (26, 26.x, lts/*) still works; check-latest makes it
-      # take the newest matching release rather than whatever the runner image caches.
+      # here, so every selector it accepts (26, 26.x, lts/*) still works. With check-latest it takes
+      # the newest match in its version manifest, which can lag a just-published patch; every job
+      # then installs that same version.
       - name: Resolve the Node version
         uses: actions/setup-node@v7
         with:
