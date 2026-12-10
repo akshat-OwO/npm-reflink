@@ -161,13 +161,17 @@ function quietestSample(samples, repo, scenario) {
 
 // --- Writing per-build results directories ------------------------------------------------------
 
-// Each project's rows come from its comparable samples (`byRepo`, from keepComparableByRepo). The
-// run metadata, which names one host, comes from the most common machine of all samples.
+// Each project's rows come from its comparable samples (`byRepo`, from keepComparableByRepo). When
+// every project's rows come from one machine, the run metadata comes from a sample on it, so its
+// host is that machine. Otherwise it comes from the most common machine of all samples and also
+// names each project's machine in `hostsByProject`.
 //
 // Without a --display name, a build is named `<label> (<commit>)`, or with `versionNames` after its
 // version, as bench-report.mjs names a baseline without one.
 function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
-  const first = keepComparable(all).kept[0];
+  const hosts = Object.fromEntries(Object.entries(byRepo).map(([repo, g]) => [repo, machineKey(g.kept[0])]));
+  const shared = new Set(Object.values(hosts)).size === 1 ? Object.values(hosts)[0] : null;
+  const first = (shared && all.find((s) => machineKey(s) === shared)) || keepComparable(all).kept[0];
   const builds = first.builds;
   const chosen = {};
   for (const repo of REPOS) for (const scenario of SCENARIOS) {
@@ -221,11 +225,8 @@ function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
       meta.displayName = display[build.label] ?? fallback;
       meta.build = build.label;
       meta.samples = all.length;
-      // The machine each project's headline rows come from, when they differ, so the report can
-      // name every one rather than only the run metadata's host.
-      const hosts = Object.fromEntries(Object.entries(byRepo).map(([repo, g]) => [repo, machineKey(g.kept[0])]));
-      if (new Set(Object.values(hosts)).size > 1) meta.hostsByProject = hosts;
-      else delete meta.hostsByProject;
+      if (shared) delete meta.hostsByProject;
+      else meta.hostsByProject = hosts;
       writeFileSync(join(dir, "run-meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
     }
   }
