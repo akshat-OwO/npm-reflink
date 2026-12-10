@@ -15,8 +15,9 @@ npm_spec="$1" pnpm_spec="$2" bun_spec="$3" hyperfine_version="$4"
 # npm first: installing it next to other packages would replace npm mid-command.
 npm install --global --no-audit --no-fund "npm@${npm_spec}"
 # bun's npm package puts its binary in place with a postinstall script, which npm 12 no longer
-# runs by default (allow-scripts). Older npm ignores the setting.
-npm_config_dangerously_allow_all_scripts=true \
+# runs by default (allow-scripts). Allow the two tools' own scripts, as older npm ran them, and
+# nothing else in the install. Older npm ignores the setting.
+npm_config_allow_scripts=bun,pnpm \
   npm install --global --no-audit --no-fund "pnpm@${pnpm_spec}" "bun@${bun_spec}"
 
 case "$(uname -s)-$(uname -m)" in
