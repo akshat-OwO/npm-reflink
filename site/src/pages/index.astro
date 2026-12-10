@@ -137,8 +137,9 @@ import { version } from "../lib/bench";
     font-size: 0.9em;
   }
 
-  /* Hero: the logo blooms once on load. A narrow magenta bud rises out of the ground, its
-     petals open sideways, then the mustard leaf unfurls from the base. */
+  /* Hero: the logo blooms once on load. Both halves start folded together as a closed bud at
+     the base, then grow and open outward at the same time. The scale is uniform, so nothing
+     stretches. */
   .hero {
     text-align: center;
   }
@@ -153,34 +154,40 @@ import { version } from "../lib/bench";
   }
   @media (prefers-reduced-motion: no-preference) {
     .bloom .petals {
-      animation: bloom 1300ms cubic-bezier(0.3, 0.9, 0.4, 1) 150ms both;
+      animation: bloom-petals 1100ms cubic-bezier(0.22, 1, 0.36, 1) 200ms both;
     }
     .bloom .leaf {
-      animation: unfurl 850ms cubic-bezier(0.34, 1.56, 0.64, 1) 900ms both;
+      animation: bloom-leaf 1100ms cubic-bezier(0.22, 1, 0.36, 1) 200ms both;
     }
   }
-  @keyframes bloom {
+  /* The magenta half folds right and the mustard half folds left, so they close into a bud. */
+  @keyframes bloom-petals {
     0% {
-      clip-path: inset(100% 0 0 0);
-      transform: scale(0.2, 0.4);
+      opacity: 0;
+      transform: rotate(22deg) scale(0.15);
     }
-    45% {
-      clip-path: inset(0 0 0 0);
-      transform: scale(0.35, 1.04);
+    15% {
+      opacity: 1;
     }
-    72% {
-      transform: scale(1.06, 0.98);
+    65% {
+      transform: rotate(-3deg) scale(1.04);
     }
     100% {
-      clip-path: inset(0 0 0 0);
       transform: none;
     }
   }
-  @keyframes unfurl {
-    from {
-      transform: rotate(-50deg) scale(0);
+  @keyframes bloom-leaf {
+    0% {
+      opacity: 0;
+      transform: rotate(-40deg) scale(0.15);
     }
-    to {
+    15% {
+      opacity: 1;
+    }
+    65% {
+      transform: rotate(5deg) scale(1.04);
+    }
+    100% {
       transform: none;
     }
   }
