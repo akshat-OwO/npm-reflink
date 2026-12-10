@@ -8,7 +8,9 @@
 // `results/` directory bench.sh wrote for it. A `--baseline` with the same label adds the
 // npm-reflink rows of another build, such as the previous release, for a regression table.
 // `--commit-note` adds text after the commit in the README intro, such as which rows another build
-// timed.
+// timed. `--verdicts <file>` takes the regression verdicts from scripts/bench-aggregate.mjs, which
+// judges the builds within each of several sample jobs, instead of comparing the two directories'
+// timings, which may come from different jobs.
 //
 // Writes:
 // - `<out>.md`: every table. The part between `<!-- NOTES:START -->` and `<!-- NOTES:END -->`
@@ -63,7 +65,7 @@ function usage(message) {
 }
 
 function parseArgs(argv) {
-  const opts = { envs: [], baselines: [], out: null, readme: null, commitNote: null };
+  const opts = { envs: [], baselines: [], out: null, readme: null, commitNote: null, verdicts: null };
   // The last `=` splits, so a label such as "Linux XFS (reflink=1)" keeps its own.
   const pair = (s) => {
     const i = s.lastIndexOf("=");
@@ -75,6 +77,7 @@ function parseArgs(argv) {
     if (a === "--out") opts.out = argv[++i];
     else if (a === "--readme") opts.readme = argv[++i];
     else if (a === "--commit-note") opts.commitNote = argv[++i];
+    else if (a === "--verdicts") opts.verdicts = argv[++i];
     else if (a === "--baseline") opts.baselines.push(pair(argv[++i] ?? ""));
     else if (a === "-h" || a === "--help") usage();
     else if (a.startsWith("--")) usage(`unknown option ${a}`);
@@ -292,7 +295,9 @@ function compare(base, head) {
   return { delta, verdict };
 }
 
-function regressionTable(envs, baselines, baseLabel) {
+// With `verdicts` (from --verdicts), each case's verdict is the sample jobs' majority, and a case
+// no job timed with both builds is "n/a".
+function regressionTable(envs, baselines, baseLabel, verdicts) {
   const rows = [];
   const regressions = [];
   for (const e of envs) {
@@ -304,9 +309,16 @@ function regressionTable(envs, baselines, baseLabel) {
           const base = b.timings[repo]?.[scenario]?.[tool];
           const head = e.timings[repo]?.[scenario]?.[tool];
           if (!base || !head) continue;
-          const { delta, verdict } = compare(base, head);
+          const { delta } = compare(base, head);
+          let { verdict } = compare(base, head);
+          let verdictCell = verdict;
+          if (verdicts) {
+            const v = verdicts.find((x) => x.env === e.label && x.repo === repo && x.scenario === scenario && x.tool === tool);
+            verdict = v ? v.verdict : "n/a";
+            verdictCell = v ? `${v.verdict} (${v.verdict === "faster" ? v.faster : v.slower}/${v.samples} jobs)` : "n/a";
+          }
           const pct = `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`;
-          rows.push([e.label, code(repo), code(scenario), toolLabel(tool, envs), secsSd(base), secsSd(head), verdict === "slower" ? `**${pct}**` : pct, verdict]);
+          rows.push([e.label, code(repo), code(scenario), toolLabel(tool, envs), secsSd(base), secsSd(head), verdict === "slower" ? `**${pct}**` : pct, verdictCell]);
           if (verdict === "slower") regressions.push({ env: e.label, repo, scenario, tool, base, head, delta });
         }
       }
@@ -441,7 +453,8 @@ if (existsSync(mdPath)) {
   if (i >= 0 && j > i) notes = old.slice(i + NOTES_START.length, j).trim();
 }
 
-const { text: regressionText, regressions } = regressionTable(envs, baselines, baseLabel);
+const verdicts = opts.verdicts ? JSON.parse(readFileSync(opts.verdicts, "utf8")) : null;
+const { text: regressionText, regressions } = regressionTable(envs, baselines, baseLabel, verdicts);
 // benchmark_2026-12-05_1850 -> "2026-12-05 18:50"
 const stamp = basename(opts.out)
   .replace(/^benchmark_/, "")
@@ -479,7 +492,9 @@ if (regressionText) {
   md.push(
     `## Against ${baseLabel}`,
     "",
-    `npm-reflink ${baseLabel} timed ${envs.every((e) => e.meta?.interleaved) ? "in the same pass as this build, in interleaved rounds of random order" : "in the same scratch directory, against the same mirror, right after this build"}. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
+    verdicts
+      ? `npm-reflink ${baseLabel} timed in the same sample jobs as this build, in interleaved rounds of random order. The times are the quietest job's. *slower* is the verdict of the jobs: in most jobs that timed both builds, the mean grew by more than 3% and every run was slower than every ${baseLabel} run. *faster* is the reverse, and *n/a* means no job timed both.`
+      : `npm-reflink ${baseLabel} timed ${envs.every((e) => e.meta?.interleaved) ? "in the same pass as this build, in interleaved rounds of random order" : "in the same scratch directory, against the same mirror, right after this build"}. *slower* means the mean grew by more than 3% and every sample was slower than every ${baseLabel} sample; *faster* is the reverse.`,
     "",
     regressionText,
     "",

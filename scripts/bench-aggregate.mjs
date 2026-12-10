@@ -329,6 +329,22 @@ console.log(`wrote ${join(opts.out, "verdicts.md")} and verdicts.json`);
 if (opts.report) {
   const script = join(dirname(fileURLToPath(import.meta.url)), "bench-report.mjs");
   const args = [script, "--out", opts.report, ...reportArgs.baselines.flatMap((b) => ["--baseline", b]), ...reportArgs.envs];
+  if (opts.baseline) {
+    // The report's regression verdicts are the jobs' verdicts for the head against the baseline,
+    // not a comparison of headline rows that may come from different jobs.
+    const head = opts.head ?? buildOrder[0];
+    const oriented = all.flatMap((v) => {
+      if (v.build === head && v.against === opts.baseline) return [v];
+      if (v.build === opts.baseline && v.against === head) {
+        const verdict = v.verdict === "slower" ? "faster" : v.verdict === "faster" ? "slower" : v.verdict;
+        return [{ ...v, build: head, against: opts.baseline, verdict, slower: v.faster, faster: v.slower, delta: 1 / (1 + v.delta) - 1 }];
+      }
+      return [];
+    });
+    const file = join(opts.out, "report-verdicts.json");
+    writeFileSync(file, `${JSON.stringify(oriented, null, 2)}\n`);
+    args.push("--verdicts", file);
+  }
   execFileSync(process.execPath, args, { stdio: "inherit" });
 }
 

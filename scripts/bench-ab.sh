@@ -59,6 +59,22 @@ bench() {
     --registry mirror --interleave --work-dir "$work" "${builds[@]}" "$@" ${rest[@]+"${rest[@]}"}
 }
 
+# The builds' caches, hooks and mirror markers are keyed by the labels head and baseline, not by
+# the binaries, so a rerun in the same work dir with a rebuilt head or another baseline would read
+# the previous binaries' Package Stores and npm caches. Start every run without them. Store Entries
+# are read-only, so restore owner write permission before deleting. Dropping the markers makes
+# each build record its own Resolution Prefetch guesses into the mirror again.
+for dir in "$work"/caches/*/npm-reflink*@* "$work/npm-reflink-hook"; do
+  [ -e "$dir" ] || continue
+  chmod -R u+w "$dir" 2>/dev/null || true
+  rm -rf "$dir"
+  if [ -e "$dir" ]; then
+    echo "ERROR: could not delete ${dir}; this run would read the previous build's state." >&2
+    exit 1
+  fi
+done
+rm -f "$work"/registry/recorded/*-npm-reflink@*
+
 status=0
 # A failed install stops bench.sh. Run each repo on its own, so one failure doesn't cost the
 # other repos their numbers, unless the caller picked the repos.

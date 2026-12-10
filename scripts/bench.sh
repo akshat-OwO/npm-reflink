@@ -1632,13 +1632,18 @@ run_scenario() {
   local lock v
   lock="$(scenario_lock_mode "$scenario")"
 
+  # A setup install that missed the mirror may have left an incomplete cache or
+  # tree, such as a `repeat` seed without an optional package, that the timed
+  # runs reuse without asking for the package again. Its variant is rejected
+  # before it is timed, and the miss is not charged to another variant.
+  local rejected=" "
   for v in "${active[@]}"; do
     setup_scenario_variant "$repo" "$scenario" "$v" "$work_dir"
+    if ! check_mirror_misses "${repo}/${scenario}/${v} (setup)"; then
+      echo "  -> Rejecting ${v} (${scenario}): its setup installed without the missed packages." >&2
+      rejected="${rejected}${v} "
+    fi
   done
-  # Setup installs are untimed; a miss there must not reject the first timed row.
-  if ! check_mirror_misses "${repo}/${scenario} (setup)"; then
-    echo "  WARNING: an untimed setup install missed the mirror." >&2
-  fi
 
   local rounds=1 per_round="$runs_n"
   if [ "$interleave" = "1" ]; then
@@ -1647,7 +1652,7 @@ run_scenario() {
   fi
   local rounds_dir="${results_dir}/rounds"
   mkdir -p "$rounds_dir"
-  local rejected=" " round order=() line warm
+  local round order=() line warm
   for round in $(seq 1 "$rounds"); do
     order=()
     if [ "$interleave" = "1" ]; then
@@ -1691,12 +1696,17 @@ run_scenario() {
     json_out="${results_dir}/${repo}-${scenario}-${v}.json"
     files=()
     for r in $(seq 1 "$rounds"); do
-      [ -f "${rounds_dir}/${repo}-${scenario}-${v}.${r}.json" ] && files+=("${rounds_dir}/${repo}-${scenario}-${v}.${r}.json")
+      if [ -f "${rounds_dir}/${repo}-${scenario}-${v}.${r}.json" ]; then
+        files+=("${rounds_dir}/${repo}-${scenario}-${v}.${r}.json")
+      fi
     done
     case "$rejected" in
       *" ${v} "*)
-        merge_hyperfine_json "${json_out%.json}.rejected.json" "${files[@]}"
-        rm -f "${files[@]}"
+        # A variant rejected at setup has no timed runs.
+        if [ "${#files[@]}" -gt 0 ]; then
+          merge_hyperfine_json "${json_out%.json}.rejected.json" "${files[@]}"
+          rm -f "${files[@]}"
+        fi
         MIRROR_REJECTED+=("${repo}/${scenario}/${v}")
         remove_worktree "$repo" "$work_dir" "$wt_dir"
         continue
