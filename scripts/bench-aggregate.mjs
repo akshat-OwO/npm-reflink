@@ -124,6 +124,7 @@ const machineKey = (s) => `${s.meta?.host?.cpu ?? "?"}, ${s.meta?.host?.cores ??
 // The largest group of samples on the same CPU model and core count; the first sample's group wins
 // a tie.
 function keepComparable(samples) {
+  if (samples.length === 0) return { kept: [], dropped: [] };
   const groups = new Map();
   for (const s of samples) {
     const k = machineKey(s);
@@ -133,6 +134,17 @@ function keepComparable(samples) {
   let best = null;
   for (const g of groups.values()) if (!best || g.length > best.length) best = g;
   return { kept: best, dropped: samples.filter((s) => !best.includes(s)) };
+}
+
+// keepComparable for each project, among the samples that timed it. A sample job can time one
+// project or all of them, so the jobs of one project can run on other machines than another's.
+function keepComparableByRepo(samples) {
+  const byRepo = {};
+  for (const repo of REPOS) {
+    const have = samples.filter((s) => s.timings[repo]);
+    if (have.length) byRepo[repo] = keepComparable(have);
+  }
+  return byRepo;
 }
 
 // The sample a project and scenario's row comes from.
@@ -149,14 +161,22 @@ function quietestSample(samples, repo, scenario) {
 
 // --- Writing per-build results directories ------------------------------------------------------
 
+// Each project's rows come from its comparable samples (`byRepo`, from keepComparableByRepo). When
+// every project's rows come from one machine, the run metadata comes from a sample on it, so its
+// host is that machine. Otherwise it comes from the most common machine of all samples and also
+// names each project's machine in `hostsByProject`.
+//
 // Without a --display name, a build is named `<label> (<commit>)`, or with `versionNames` after its
 // version, as bench-report.mjs names a baseline without one.
-function writeBuildDirs(samples, outDir, display, versionNames = false) {
-  const first = samples[0];
+function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
+  const hosts = Object.fromEntries(Object.entries(byRepo).map(([repo, g]) => [repo, machineKey(g.kept[0])]));
+  const distinct = new Set(Object.values(hosts));
+  const shared = distinct.size === 1 ? Object.values(hosts)[0] : null;
+  const first = (shared && all.find((s) => machineKey(s) === shared)) || keepComparable(all).kept[0];
   const builds = first.builds;
   const chosen = {};
   for (const repo of REPOS) for (const scenario of SCENARIOS) {
-    const s = quietestSample(samples, repo, scenario);
+    const s = byRepo[repo] && quietestSample(byRepo[repo].kept, repo, scenario);
     if (s) (chosen[repo] ??= {})[scenario] = s;
   }
   const dirs = {};
@@ -173,6 +193,7 @@ function writeBuildDirs(samples, outDir, display, versionNames = false) {
           // A row missing from the chosen sample (rejected there) comes from the sample with the
           // lowest median for it.
           let src = row.timings[repo][scenario][v];
+          const samples = byRepo[repo].kept;
           if (!src) {
             const others = samples.map((s) => s.timings[repo]?.[scenario]?.[v]).filter(Boolean);
             src = others.reduce((a, b) => (!a || b.stats.median < a.stats.median ? b : a), null);
@@ -184,7 +205,7 @@ function writeBuildDirs(samples, outDir, display, versionNames = false) {
         }
       }
       // Disk use per worktree barely moves between samples: take the first sample that has it.
-      const diskSample = samples.find((s) => s.files.has(`${repo}-disk.tsv`));
+      const diskSample = byRepo[repo]?.kept.find((s) => s.files.has(`${repo}-disk.tsv`));
       if (diskSample) {
         const rows = [];
         for (const line of readFileSync(join(diskSample.dir, `${repo}-disk.tsv`), "utf8").split("\n")) {
@@ -204,7 +225,10 @@ function writeBuildDirs(samples, outDir, display, versionNames = false) {
       const fallback = !versionNames && build.label ? `${build.label} (${String(build.commit).slice(0, 7)})` : undefined;
       meta.displayName = display[build.label] ?? fallback;
       meta.build = build.label;
-      meta.samples = samples.length;
+      meta.samples = all.length;
+      // Only several machines need naming; with none (no timings) the recorded host stands.
+      if (distinct.size > 1) meta.hostsByProject = hosts;
+      else delete meta.hostsByProject;
       writeFileSync(join(dir, "run-meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
     }
   }
@@ -256,7 +280,7 @@ const opts = parseArgs(process.argv.slice(2));
 
 if (opts.split) {
   const sample = readSample(opts.split);
-  const dirs = writeBuildDirs([sample], opts.out, opts.display, true);
+  const dirs = writeBuildDirs([sample], keepComparableByRepo([sample]), opts.out, opts.display, true);
   console.log(`wrote ${Object.values(dirs).join(", ")}`);
   process.exit(0);
 }
@@ -268,21 +292,28 @@ const reportArgs = { envs: [], baselines: [] };
 let buildOrder = null;
 for (const fs of opts.filesystems) {
   const read = fs.dirs.map(readSample);
-  const { kept, dropped } = keepComparable(read);
-  for (const s of dropped) console.error(`note: ${fs.label}: ${s.dir} ran on a ${machineKey(s)} machine, the headline group on ${machineKey(kept[0])}; it counts for verdicts only`);
+  const byRepo = keepComparableByRepo(read);
+  const groups = Object.entries(byRepo);
+  if (groups.length === 0) usage(`${fs.label}: no sample has any timings`);
+  for (const [repo, { kept, dropped }] of groups) {
+    for (const s of dropped) console.error(`note: ${fs.label}: ${repo} in ${s.dir} ran on a ${machineKey(s)} machine, the headline group on ${machineKey(kept[0])}; it counts for verdicts only`);
+  }
+  const unique = (xs) => [...new Set(xs)];
+  const kept = unique(groups.flatMap(([, g]) => g.kept));
+  const dropped = unique(groups.flatMap(([, g]) => g.dropped)).filter((s) => !kept.includes(s));
   const labels = read[0].builds.map((b) => b.label);
   buildOrder ??= labels;
   for (const s of read) {
     if (s.builds.map((b) => b.label).join() !== labels.join()) usage(`${s.dir} timed builds ${s.builds.map((b) => b.label)}, not ${labels}`);
   }
-  const dirs = writeBuildDirs(kept, join(opts.out, slug(fs.label)), opts.display);
+  const dirs = writeBuildDirs(read, byRepo, join(opts.out, slug(fs.label)), opts.display);
   all.push(...verdicts(fs.label, read));
   sampleNotes.push({
     env: fs.label,
     judged: read.length,
     headline: kept.length,
-    machine: machineKey(kept[0]),
-    others: dropped.map((s) => machineKey(s)),
+    machine: unique(groups.map(([, g]) => machineKey(g.kept[0]))).join("<br>"),
+    others: unique(dropped.map((s) => machineKey(s))),
     steal: read.map((s) => s.meta?.cpuStealPercent).filter((x) => x != null),
     loadStart: read.map((s) => s.meta?.loadAverageStart?.[0]).filter((x) => x != null),
   });
@@ -322,7 +353,7 @@ else {
     md.push(`| ${v.env} | ${code(v.repo)} | ${code(v.scenario)} | ${v.tool === "npm-reflink" ? "npm ci" : "npm install"} | ${name(v.build)} | ${name(v.against)} | ${v.slower}/${v.samples} | ${pct(v.delta)} |`);
   }
 }
-md.push("", "### Samples", "", "Every job counts for the verdicts. The headline times come only from the jobs on the most common machine.", "", "| Filesystem | Jobs judged | Headline jobs | Headline machine | Other machines | CPU steal (%) | Load at start |", "| --- | ---: | ---: | --- | --- | --- | --- |");
+md.push("", "### Samples", "", "Every job counts for the verdicts. Each project's headline times come only from its jobs on the most common machine among them.", "", "| Filesystem | Jobs judged | Headline jobs | Headline machine | Other machines | CPU steal (%) | Load at start |", "| --- | ---: | ---: | --- | --- | --- | --- |");
 for (const s of sampleNotes) {
   md.push(`| ${s.env} | ${s.judged} | ${s.headline} | ${s.machine} | ${s.others.join("<br>") || "none"} | ${s.steal.join(", ") || "n/a"} | ${s.loadStart.join(", ") || "n/a"} |`);
 }

@@ -200,7 +200,14 @@ const shortCommit = (envs) =>
 function machinesTable(envs) {
   const row = (name, f) => [name, ...envs.map((e) => f(e.meta) ?? "?")];
   const rows = [
-    row("Host", (m) => m && `${m.host.cpu}, ${m.host.cores} cores, ${m.host.memoryGiB} GiB`),
+    // bench-aggregate.mjs sets hostsByProject when projects' headline rows come from different
+    // machines.
+    row("Host", (m) =>
+      m &&
+      (m.hostsByProject
+        ? Object.entries(m.hostsByProject).map(([repo, host]) => `${code(repo)}: ${host}`).join("<br>")
+        : `${m.host.cpu}, ${m.host.cores} cores, ${m.host.memoryGiB} GiB`),
+    ),
     row("OS", (m) => m && `${m.host.os} (${m.host.arch})`),
     row("node", (m) => m?.versions.node),
     row("npm", (m) => m?.versions.npm),

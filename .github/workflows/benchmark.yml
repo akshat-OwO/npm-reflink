@@ -2,11 +2,12 @@ name: Benchmark
 
 # Times npm, pnpm, bun and npm-reflink on GitHub's free hosted runners, per filesystem: npm-reflink
 # at main, at the latest release and, when given, at one more commit, such as a pull request's
-# head. Each sample job times every tool and build in interleaved rounds of random order on one
-# machine, so builds are compared within a job. The report takes each row from the quietest job
-# and confirms a slowdown only when most jobs agree. docs/benchmarks.md describes the method.
+# head. Each sample job times every tool and build on one project in interleaved rounds of random
+# order on one machine, so builds are compared within a job. The report takes each row from the
+# quietest job and confirms a slowdown only when most jobs agree. docs/benchmarks.md describes the
+# method.
 #
-#   resolve -> build (per OS) + lockfiles -> prepare (per OS) -> bench (filesystem x sample) -> report
+#   resolve -> build (per OS) + lockfiles -> prepare (per OS) -> bench (filesystem x project x sample) -> report
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +26,7 @@ on:
         options: [all, cold, cold-nolock, warm-worktree, warm-nolock, repeat, update]
         default: all
       samples:
-        description: "Sample jobs per filesystem"
+        description: "Sample jobs per filesystem and project"
         type: choice
         options: ["1", "2", "3", "4", "5"]
         default: "3"
@@ -133,6 +134,7 @@ jobs:
         env:
           FILESYSTEMS: ${{ inputs.filesystems }}
           SAMPLES: ${{ inputs.samples }}
+          REPO_INPUT: ${{ inputs.repo }}
         run: |
           set -euo pipefail
           # Each filesystem's runner, platform, report label and the free disk its job needs.
@@ -149,8 +151,15 @@ jobs:
             echo "::error::Unknown or no filesystems: '${bad}'. Use apfs, ext4, btrfs and xfs."
             exit 1
           fi
-          bench="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" --argjson n "$SAMPLES" \
-            '[$fs[] as $f | range(1; $n + 1) as $s | $defs[$f] + {fs: $f, sample: $s}]')"
+          # One job per project: all four take over 6 hours on a macOS runner, GitHub's limit for a
+          # job. The longest projects come first, so they start first when runners are scarce
+          # (5 macOS jobs at a time on the free plan).
+          repos='["gutenberg", "vscode", "typescript", "t3"]'
+          if [ "$REPO_INPUT" != all ]; then
+            repos="$(jq -cn --arg r "$REPO_INPUT" '[$r]')"
+          fi
+          bench="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" --argjson repos "$repos" --argjson n "$SAMPLES" \
+            '[$repos[] as $r | $fs[] as $f | range(1; $n + 1) as $s | $defs[$f] + {fs: $f, repo: $r, sample: $s}]')"
           platforms="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" \
             '[$fs[] | $defs[.] | {os, platform, target}] | unique_by(.platform)')"
           filesystems="$(jq -cn --argjson defs "$defs" --argjson fs "$fs_json" '[$fs[] as $f | {fs: $f, label: $defs[$f].label}]')"
@@ -352,7 +361,7 @@ jobs:
           retention-days: 3
 
   bench:
-    name: bench (${{ matrix.fs }}, sample ${{ matrix.sample }})
+    name: bench (${{ matrix.fs }}, ${{ matrix.repo }}, sample ${{ matrix.sample }})
     needs: [resolve, build, prepare]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
@@ -397,7 +406,7 @@ jobs:
 
       - name: Benchmark
         env:
-          REPO_INPUT: ${{ inputs.repo }}
+          REPO: ${{ matrix.repo }}
           SCENARIO_INPUT: ${{ inputs.scenario }}
           MAIN: ${{ needs.resolve.outputs.main }}
           RELEASE: ${{ needs.resolve.outputs.release }}
@@ -413,13 +422,13 @@ jobs:
           fi
           builds+=(--build "main=${bins}/main/npm-reflink" --build-commit "main=${MAIN}")
           builds+=(--build "release=${bins}/release/npm-reflink" --build-commit "release=${RELEASE}")
-          scripts/bench-ci/run-sample.sh "$BENCH_WORK" "$REPO_INPUT" "$SCENARIO_INPUT" "${builds[@]}"
+          scripts/bench-ci/run-sample.sh "$BENCH_WORK" "$REPO" "$SCENARIO_INPUT" "${builds[@]}"
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: results-${{ matrix.fs }}-${{ matrix.sample }}
+          name: results-${{ matrix.fs }}-${{ matrix.repo }}-${{ matrix.sample }}
           path: ${{ env.BENCH_WORK }}/results/
           if-no-files-found: ignore
           retention-days: 30
