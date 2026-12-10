@@ -111,14 +111,14 @@ Users install it with `npm i -g npm-reflink@alpha`.
 | Job | What it does |
 | --- | --- |
 | `preflight` | Runs `scripts/release/resolve.sh` to resolve the tag, dist-tag, and release flags. |
-| `quality` | Runs the whole CI workflow (`ci.yml`) on the dispatched commit. |
+| `quality` | Runs the CI workflow (`ci.yml`) on the dispatched commit, without its `site` job, so a broken website never stops an npm release. |
 | `build` | Builds and smoke-tests the six binaries, then archives them with checksums. |
 | `package` | Vendors every binary into the npm package and runs `npm pack`. |
 | `verify` | Installs the tarball with `npm i -g` on macOS and Linux (x64 and arm64), then runs `--version`, `doctor`, `enable`, and `install.sh`. It also checks that the hook records the native binary. |
 | `publish-dry-run` | Dry runs only. Checks the artifacts and runs `npm publish --dry-run`. |
 | `publish` | Real releases only. Rechecks release ordering, publishes to npm, pushes the tag, and creates the GitHub Release. |
 | `site` | Stable versions only. Builds the website with the Benchmark run's results and runs `cf deploy --dry-run`. |
-| `deploy-site` | Stable real releases only, after `publish`. Deploys the website with `cf deploy`. |
+| `deploy-site` | Stable real releases only, after `publish`. Reruns `resolve.sh --allow-published` and deploys the website with `cf deploy` only while this is the newest stable release, so rerunning an older release's deploy never replaces a newer page. |
 
 `preflight` stops the run if one of these conditions is true:
 

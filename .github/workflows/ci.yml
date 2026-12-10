@@ -5,8 +5,14 @@ on:
   push:
     branches:
       - main
-  # release.yml reruns this gate on the commit it releases.
+  # release.yml reruns this gate on the commit it releases, without the site job: the website
+  # has its own release jobs, and a broken page must not stop an npm release.
   workflow_call:
+    inputs:
+      site:
+        description: "Build the website and dry-run its deploy"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -46,6 +52,8 @@ jobs:
         name: Classify changed files
         env:
           EVENT: ${{ github.event_name }}
+          # Empty outside a workflow_call.
+          SITE_INPUT: ${{ inputs.site }}
         run: |
           set -euo pipefail
           code=true
@@ -74,6 +82,9 @@ jobs:
           fi
           if [ "$code" = true ]; then
             package=true
+          fi
+          if [ "$SITE_INPUT" = false ]; then
+            site=false
           fi
           echo "code=$code package=$package site=$site"
           {

@@ -105,6 +105,9 @@ jobs:
     name: CI gate
     needs: [preflight]
     uses: ./.github/workflows/ci.yml
+    # The `site` job below checks the website; a broken page must not stop the npm release.
+    with:
+      site: false
 
   build:
     name: Build ${{ matrix.target }}
@@ -515,7 +518,8 @@ jobs:
 
   # The last step of a stable release, after npm and the GitHub Release: deploys the website
   # the `site` job built. The Cloudflare token is a secret of the `release` environment, so only
-  # `main` can deploy.
+  # `main` can deploy. A rerun of an older release skips the deploy once a newer stable version
+  # is out, so it never replaces the newer release's page.
   deploy-site:
     name: Deploy website
     needs: [preflight, site, publish]
@@ -540,16 +544,31 @@ jobs:
         with:
           node-version: 24
 
+      # The publish job's ordering check, run again here because "Re-run failed jobs" can run
+      # this job long after the release it belongs to. With the version already on npm,
+      # resolve.sh reports make_latest=false once a newer stable tag or npm `latest` exists.
+      - id: recheck
+        name: Recheck that this is the newest stable release
+        working-directory: .
+        run: scripts/release/resolve.sh --allow-published --sha "$GITHUB_SHA" "$VERSION"
+
       - name: Install site dependencies
+        if: steps.recheck.outputs.make_latest == 'true'
         run: npm ci --no-audit --no-fund
 
       - name: Download the website
         uses: actions/download-artifact@v8
+        if: steps.recheck.outputs.make_latest == 'true'
         with:
           name: site
           path: site/dist
 
+      - name: Skip a superseded deploy
+        if: steps.recheck.outputs.make_latest != 'true'
+        run: echo "::notice::A newer stable release than ${VERSION} is out; its website stays deployed."
+
       - name: Deploy to Cloudflare
+        if: steps.recheck.outputs.make_latest == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

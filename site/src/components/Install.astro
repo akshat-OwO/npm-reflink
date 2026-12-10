@@ -1,5 +1,6 @@
 ---
-// The two commands that install npm-reflink, with a button that copies both.
+// The two commands that install npm-reflink, with a button that copies both, and the step after
+// them: `npm-reflink enable` edits the shell profile, which only a new shell reads.
 export const COMMANDS = ["npm install --global npm-reflink", "npm-reflink enable"];
 ---
 
@@ -7,6 +8,7 @@ export const COMMANDS = ["npm install --global npm-reflink", "npm-reflink enable
   <pre><code>{COMMANDS.map((c) => <span class="line">{c}</span>)}</code></pre>
   <button type="button" class="copy" data-copy={COMMANDS.join(" && ")}>Copy</button>
 </div>
+<p class="install-note">Then open a new shell.</p>
 
 <script is:inline>
   for (const b of document.querySelectorAll(".install .copy")) {
