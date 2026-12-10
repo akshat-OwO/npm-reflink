@@ -221,6 +221,11 @@ function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
       meta.displayName = display[build.label] ?? fallback;
       meta.build = build.label;
       meta.samples = all.length;
+      // The machine each project's headline rows come from, when they differ, so the report can
+      // name every one rather than only the run metadata's host.
+      const hosts = Object.fromEntries(Object.entries(byRepo).map(([repo, g]) => [repo, machineKey(g.kept[0])]));
+      if (new Set(Object.values(hosts)).size > 1) meta.hostsByProject = hosts;
+      else delete meta.hostsByProject;
       writeFileSync(join(dir, "run-meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
     }
   }
