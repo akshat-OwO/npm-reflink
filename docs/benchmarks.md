@@ -154,11 +154,11 @@ The `Benchmark` workflow runs on demand (**Actions → Benchmark → Run workflo
 
 | Job | Runs on | Does |
 | --- | --- | --- |
-| `resolve` | Linux | Resolves `main`, the latest release tag and the commit to SHAs, and builds the job matrices. |
+| `resolve` | Linux | Resolves `main`, the latest release tag and the commit to SHAs, and the node, npm, pnpm and bun inputs to exact versions that every job then installs, and builds the job matrices. |
 | `build` | one per OS | Builds `main` and the commit in release mode, and downloads the release archive and checks its checksum. |
 | `lockfiles` | Linux | Generates the lockfiles once from the live registry (`bench.sh --prepare-only --registry live`). |
 | `prepare` | one per OS | Records the registry mirror with every tool and build (`bench.sh --prepare-only --registry mirror`). Each OS records its own, since npm, pnpm and bun fetch platform-specific optional packages. |
-| `bench` | filesystem × sample | Frees disk, mounts the filesystem, and runs `scripts/bench-ci/run-sample.sh`: `bench.sh --registry mirror --interleave --prune`, one repo at a time. |
+| `bench` | filesystem × sample | Frees disk, mounts the filesystem, and runs `scripts/bench-ci/run-sample.sh`: `bench.sh --registry mirror --interleave --prune`, one repo at a time. Before each repo it waits, up to 15 minutes, for the 1-minute load average to drop to the core count: a macOS runner can start at a load of 30 on 3 cores. |
 | `report` | Linux | Runs `scripts/bench-aggregate.mjs` and `scripts/bench-report.mjs` over every sample, writes the verdicts and the report's tables to the job summary, and uploads the `benchmark-report` artifact. |
 
 | Filesystem | Runner | Work directory |
@@ -172,7 +172,7 @@ Disk: `scripts/bench-ci/free-disk.sh` runs before anything is timed. On Linux it
 How to read the results:
 
 - **Builds against each other.** Every sample job timed all builds in the same rounds on one machine, so a build-against-build comparison within a job is fair even on a shared runner. `verdicts.md` judges each case per job with the report's test (mean more than 3% higher and the ranges of runs don't overlap), and confirms a slowdown only when most jobs agree. The workflow fails when the judged build is confirmed slower than another build: the commit when one is given, otherwise `main`.
-- **Absolute times.** Hosted runners share hosts with other tenants, and the CPU model can change between jobs. For each project and scenario, the report takes every row from the quietest sample job, the one with the lowest geometric mean of medians, because noise only adds time, and takes the whole row from one job so the tools in it stay comparable. `bench-aggregate.mjs` drops samples whose CPU model or core count differs from the largest group. The numbers describe a GitHub-hosted runner, not a developer machine: the free macOS runner has 3 cores, so absolute times are higher than on most Macs.
+- **Absolute times.** Hosted runners share hosts with other tenants, and the CPU model can change between jobs. For each project and scenario, the report takes every row from the quietest sample job, the one with the lowest geometric mean of medians, because noise only adds time, and takes the whole row from one job so the tools in it stay comparable. Hosted runners hand out different CPU models from job to job, so the headline times use only the largest group of jobs on one CPU model and core count. Every job still counts for the verdicts, since each compares builds on one machine. The numbers describe a GitHub-hosted runner, not a developer machine: the free macOS runner has 3 cores, so absolute times are higher than on most Macs.
 - **What to commit.** Download `benchmark-report`, copy `benchmark_<date>.md`, `.json` and `.html` into `benchmarks/`, and write the notes. The per-build results directories are in `aggregate/`, if you want to rerun `bench-report.mjs` with `--readme`.
 
 ### On your own machines (`scripts/bench-ab.sh`)
