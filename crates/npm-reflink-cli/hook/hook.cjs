@@ -436,6 +436,9 @@ function createInstallProgress(startedAt) {
   let mark = startedAt;
   let timer = null;
   let handedOff = false;
+  // On npm's path, until npm loads its config: the color is unknown, so a display not on screen
+  // yet stays off it.
+  let waitingForNpm = false;
 
   const write = (text) => {
     try {
@@ -500,7 +503,7 @@ function createInstallProgress(startedAt) {
       return;
     }
     if (!visible) {
-      if (Date.now() - startedAt < PROGRESS_SHOW_AFTER_MS) {
+      if (waitingForNpm || Date.now() - startedAt < PROGRESS_SHOW_AFTER_MS) {
         return;
       }
       visible = true;
@@ -545,6 +548,15 @@ function createInstallProgress(startedAt) {
       }
       show = true;
       color = opts.color !== false && !process.env.NO_COLOR;
+      startTimer();
+    },
+    // Hands the display to npm: it shows once npm's display loads and says how to color it.
+    waitForNpm() {
+      if (closed) {
+        return;
+      }
+      waitingForNpm = true;
+      show = true;
       startTimer();
     },
     // Starts a step; `total` 0 shows a spinner without a bar.
@@ -640,7 +652,10 @@ function createInstallProgress(startedAt) {
     load({ enabled } = {}) {
       if (!enabled) {
         close();
+        return;
       }
+      waitingForNpm = false;
+      ui.configure({ show: true, color: npmStderrColor() });
     },
     off() {
       erase();
@@ -663,6 +678,15 @@ function createInstallProgress(startedAt) {
   globalThis[PROGRESS_KEY] = ui;
   process.on('exit', close);
   return ui;
+}
+
+// npm's `logColor`, from inside npm's display `load`: npm has loaded its config by then, from
+// argv, the environment and every npmrc, and exported it to the environment (`Config#setEnvs`),
+// a false `color` as an empty string. The display draws only on a terminal, where `logColor` is
+// `color` unless it is false.
+function npmStderrColor() {
+  const value = process.env.npm_config_color;
+  return value !== '' && value !== 'false';
 }
 
 // The open display, if any.
@@ -825,7 +849,7 @@ function followNpmProgress(fs, path, npmDir, note) {
     ui.close();
     return;
   }
-  ui.configure({ show: true, color: process.env.npm_config_color !== 'false' });
+  ui.waitForNpm();
   if (note) {
     ui.note(note.charAt(0).toUpperCase() + note.slice(1));
   }

@@ -531,9 +531,17 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
-    if let Some(home) = &resolved.home {
-        refresh_stale_hook(&resolved.env, home, debug);
-    }
+    // Off the install's path: comparing the hook renders it, about half a millisecond.
+    let hook_refresh = resolved.home.clone().and_then(|home| {
+        let env: BTreeMap<String, String> = ["NODE_OPTIONS", "NPM_REFLINK_BIN"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), resolved.env.get(key)?.clone())))
+            .collect();
+        std::thread::Builder::new()
+            .name("hook-refresh".to_owned())
+            .spawn(move || refresh_stale_hook(&env, &home, debug))
+            .ok()
+    });
     let defer_delete = !is_sync_delete_enabled_in(&resolved.env);
     let display = match args.progress_fd {
         Some(fd) if !args.git_session => progress::TtyProgress::open(
@@ -577,6 +585,9 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
     // Cleared before the answer, so the hook draws on a clean line.
     let report = display.map(progress::TtyProgress::finish);
+    if let Some(refresh) = hook_refresh {
+        let _ = refresh.join();
+    }
     match outcome {
         Ok(mut result) => {
             result.progress_report = report;
