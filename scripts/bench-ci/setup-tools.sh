@@ -14,7 +14,11 @@ npm_spec="$1" pnpm_spec="$2" bun_spec="$3" hyperfine_version="$4"
 
 # npm first: installing it next to other packages would replace npm mid-command.
 npm install --global --no-audit --no-fund "npm@${npm_spec}"
-npm install --global --no-audit --no-fund "pnpm@${pnpm_spec}" "bun@${bun_spec}"
+# bun's npm package puts its binary in place with a postinstall script, which npm 12 no longer
+# runs by default (allow-scripts). Allow the two tools' own scripts, as npm 11 ran them by default,
+# and nothing else in the install.
+npm_config_allow_scripts=bun,pnpm \
+  npm install --global --no-audit --no-fund "pnpm@${pnpm_spec}" "bun@${bun_spec}"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
@@ -34,6 +38,11 @@ curl -fsSL --retry 3 \
 echo "$dir" >>"${GITHUB_PATH:?}"
 PATH="${dir}:${PATH}"
 
+# Fail here, not in the benchmark, when a tool is installed but doesn't run.
 for tool in node npm pnpm bun hyperfine; do
-  printf '%-10s %-12s %s\n' "$tool" "$("$tool" --version | head -1)" "$(command -v "$tool")"
+  if ! version="$("$tool" --version 2>&1)"; then
+    echo "::error::${tool} does not run: ${version}"
+    exit 1
+  fi
+  printf '%-10s %-12s %s\n' "$tool" "$(printf '%s\n' "$version" | head -1)" "$(command -v "$tool")"
 done
