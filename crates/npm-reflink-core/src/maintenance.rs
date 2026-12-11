@@ -753,12 +753,31 @@ impl TreeSizes {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     use tempfile::TempDir;
 
     use super::*;
-    use crate::store::{LRU_TOUCH_INTERVAL, StoreEntry};
+    use crate::{
+        store::{LRU_TOUCH_INTERVAL, StoreEntry},
+        store_lock::tests::RELEASE_DEADLINE,
+    };
+
+    /// Runs [`super::collect_garbage`], retrying while it reports [`MaintenanceError::Busy`], so
+    /// a lock that an earlier run or reader in the test just released does not fail the test. See
+    /// [`crate::store_lock::tests::evict_guard_once_idle`] for why a released lock can stay held
+    /// for a moment. Call `super::collect_garbage` directly to assert `Busy`.
+    fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, MaintenanceError> {
+        let start = Instant::now();
+        loop {
+            match super::collect_garbage(store, opts) {
+                Err(MaintenanceError::Busy { .. }) if start.elapsed() < RELEASE_DEADLINE => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
 
     fn integrity(seed: u8) -> Integrity {
         let mut digest = [0u8; 64];
@@ -1030,7 +1049,7 @@ mod tests {
         // An install between its entry lookup and its source reads.
         let reader = store.read_guard().unwrap();
         let looked_up = store.lookup(&integrity(1)).unwrap();
-        let err = collect_garbage(&store, &opts).unwrap_err();
+        let err = super::collect_garbage(&store, &opts).unwrap_err();
         assert!(matches!(err, MaintenanceError::Busy { .. }), "{err}");
         assert!(fs::read(looked_up.path().join("lib/index.js")).is_ok());
         // A dry run only reports, so it does not need the lock.
