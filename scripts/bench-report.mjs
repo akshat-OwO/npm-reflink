@@ -359,7 +359,9 @@ function coldTimelineTable(envs) {
         const m = byTool[tool]?.mirror;
         if (!m) continue;
         const window = m.last == null ? null : m.last - m.first;
-        const idle = bytesPerMs && window != null ? Math.max(0, window - m.bytes / bytesPerMs) : null;
+        // Whole-millisecond stamps can make a window zero; its ratios are then unavailable.
+        const idle = bytesPerMs && window > 0 ? Math.max(0, window - m.bytes / bytesPerMs) : null;
+        const span = m.lastDone - m.first;
         rows.push([
           code(repo),
           e.label,
@@ -370,7 +372,7 @@ function coldTimelineTable(envs) {
           s1(m.last == null ? null : m.end - m.last),
           `${m.tarballs} / ${mib(m.bytes / 2 ** 20)}`,
           idle == null ? "–" : `${s1(idle)} (${Math.round((idle / window) * 100)}%)`,
-          (m.inFlightMs / (m.lastDone - m.first)).toFixed(1),
+          span > 0 ? (m.inFlightMs / span).toFixed(1) : "–",
         ]);
       }
     }
