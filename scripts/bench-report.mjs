@@ -141,7 +141,8 @@ function readMirrorTimeline(file) {
     start: probe.start,
     end: probe.end,
     first,
-    last: bodies.length ? Math.max(...bodies.map((r) => r.done)) : lastDone,
+    // No last byte without a body; `lastDone` still bounds the concurrency window.
+    last: bodies.length ? Math.max(...bodies.map((r) => r.done)) : null,
     lastDone,
     requests: responses.length,
     tarballs: bodies.filter((r) => r.kind === "tarball").length,
@@ -357,16 +358,16 @@ function coldTimelineTable(envs) {
       for (const tool of TOOLS) {
         const m = byTool[tool]?.mirror;
         if (!m) continue;
-        const window = m.last - m.first;
-        const idle = bytesPerMs ? Math.max(0, window - m.bytes / bytesPerMs) : null;
+        const window = m.last == null ? null : m.last - m.first;
+        const idle = bytesPerMs && window != null ? Math.max(0, window - m.bytes / bytesPerMs) : null;
         rows.push([
           code(repo),
           e.label,
           toolLabel(tool, envs, false),
           s1(m.end - m.start),
           s1(m.first - m.start),
-          s1(m.last - m.start),
-          s1(m.end - m.last),
+          s1(m.last == null ? null : m.last - m.start),
+          s1(m.last == null ? null : m.end - m.last),
           `${m.tarballs} / ${mib(m.bytes / 2 ** 20)}`,
           idle == null ? "–" : `${s1(idle)} (${Math.round((idle / window) * 100)}%)`,
           (m.inFlightMs / (m.lastDone - m.first)).toFixed(1),
@@ -394,7 +395,7 @@ function coldTailTable(envs) {
         const h = t?.hook;
         if (!h?.prefetch) continue;
         // As the hook saw it; the mirror's own last byte if no download ended in the hook.
-        const lastByte = h.prefetch.last_byte || t.mirror.last;
+        const lastByte = h.prefetch.last_byte || t.mirror?.last;
         // The tail is the Fast-Path run that installed: one that answered `done` after the last
         // prefetch round, with no fallback to npm. A fallback, or a Git session that finishes in
         // its own long-running process, leaves those columns blank.
@@ -408,7 +409,7 @@ function coldTailTable(envs) {
           toolLabel(tool, envs, false),
           outcome,
           s1(h.prefetch.start - t.mirror.start),
-          s1(h.prefetch.last_stored - lastByte),
+          s1(lastByte ? h.prefetch.last_stored - lastByte : null),
           s1(installed ? installed.start - h.prefetch.settled : null),
           s1(installed ? installed.end - installed.start : null),
           s1(installed ? h.phases.materialize : null),
