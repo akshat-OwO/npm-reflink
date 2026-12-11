@@ -199,9 +199,13 @@ function writeBuildDirs(all, byRepo, outDir, display, versionNames = false) {
             src = others.reduce((a, b) => (!a || b.stats.median < a.stats.median ? b : a), null);
           }
           if (src) copyFileSync(src.file, join(dir, `${repo}-${scenario}-${tool}.json`));
-          const log = `${repo}-${scenario}-${v}-path.log`;
-          const logSample = [row, ...samples].find((s) => s.files.has(log));
-          if (logSample) copyFileSync(join(logSample.dir, log), join(dir, `${repo}-${scenario}-${tool}-path.log`));
+          // The path probe's log and the cold probe's mirror timeline, from the chosen sample when
+          // it has them.
+          for (const suffix of ["path.log", "timeline.ndjson"]) {
+            const log = `${repo}-${scenario}-${v}-${suffix}`;
+            const logSample = [row, ...samples].find((s) => s.files.has(log));
+            if (logSample) copyFileSync(join(logSample.dir, log), join(dir, `${repo}-${scenario}-${tool}-${suffix}`));
+          }
         }
       }
       // Disk use per worktree barely moves between samples: take the first sample that has it.

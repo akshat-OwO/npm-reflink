@@ -76,6 +76,27 @@ function isDebugEnabled() {
   return Boolean(val && val !== '0');
 }
 
+// Wall-clock milestones of a Fast-Path Prefetch, for `NPM_REFLINK_DEBUG=1` only: the latest
+// moment a download's last byte arrived and the latest moment a download reached the Package
+// Store. `scripts/bench.sh` lines the `timeline` lines up with its registry mirror's log, so
+// every `timeline` value is epoch milliseconds.
+const prefetchTimeline = { lastByte: 0, lastStored: 0 };
+
+function noteTimeline(field) {
+  if (isDebugEnabled()) {
+    prefetchTimeline[field] = Math.max(prefetchTimeline[field], Date.now());
+  }
+}
+
+// One prefetch round that started at `start` and fetched `count` packages has just settled.
+function logPrefetchTimeline(start, count) {
+  if (isDebugEnabled()) {
+    debugLog(
+      `timeline prefetch start=${start} last_byte=${prefetchTimeline.lastByte} last_stored=${prefetchTimeline.lastStored} settled=${Date.now()} packages=${count}`,
+    );
+  }
+}
+
 function debugLog(msg) {
   if (isDebugEnabled()) {
     try {
@@ -2887,6 +2908,7 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
         }
       });
       stream.on('end', () => {
+        noteTimeline('lastByte');
         if (sink) {
           sink.end();
         }
@@ -2920,7 +2942,10 @@ async function fetchIntoCache(pacote, spec, opts) {
     spec,
     (stream) =>
       new Promise((resolve, reject) => {
-        stream.on('end', resolve);
+        stream.on('end', () => {
+          noteTimeline('lastByte');
+          resolve();
+        });
         stream.on('error', reject);
         stream.resume();
       }),
@@ -8286,6 +8311,12 @@ function installExtractHook(
     }
 
     const startedAt = Date.now();
+    if (isDebugEnabled()) {
+      // When Node started and when the hook took over an install, then when npm exits: the ends
+      // of the install for `scripts/bench.sh`'s cold timeline (see `prefetchTimeline`).
+      debugLog(`timeline process=${Math.round(performance.timeOrigin)} hook=${startedAt}`);
+      process.once('exit', () => debugLog(`timeline exit=${Date.now()}`));
+    }
     const path = require('node:path');
 
     // 4. Read npm's own package.json to verify npm install dir and active major version.
@@ -8439,6 +8470,7 @@ function installExtractHook(
       // The run draws its progress on the hook's stderr, passed as its descriptor 3.
       const display = ui ? ui.handOff() : [];
       args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs, ...display);
+      const spawnedAt = Date.now();
       const res = spawnSync(bin, args, {
         encoding: 'utf8',
         input: input === undefined ? undefined : input,
@@ -8454,6 +8486,18 @@ function installExtractHook(
         maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
       });
+      const answer = readAnswer(res);
+      if (debug) {
+        // `status` is the answer's (`done`, `prefetch`, `git`, ...), or `error`: the report times
+        // the install's tail only from a run that answered `done` after the last prefetch round.
+        const status = answer.result && typeof answer.result.status === 'string' ? answer.result.status : 'error';
+        debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()} status=${status}`);
+      }
+      return answer;
+    };
+
+    // The answer of one `fast-path` run that `spawnSync` returned as `res`.
+    const readAnswer = (res) => {
       // The binary ran but its answer overflowed: npm installs, with the Extract Hook.
       if (res.error && res.error.code === 'ENOBUFS') {
         return { error: 'fast-path answer too large (ENOBUFS)' };
@@ -8490,6 +8534,9 @@ function installExtractHook(
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
     const fallBackToNpm = (reason) => {
       debugLog(`fallback: ${reason}`);
+      if (debug) {
+        debugLog(`timeline fallback=${Date.now()}`);
+      }
       installWithNpm(fallbackNote(reason), probedSources);
     };
 
@@ -8728,6 +8775,7 @@ function installExtractHook(
           }
           throw new Error(`${req.location}: ${err && err.message}`);
         }
+        noteTimeline('lastStored');
         return false;
       }
       try {
@@ -8746,6 +8794,7 @@ function installExtractHook(
           },
           integrity: req.integrity,
         });
+        noteTimeline('lastStored');
         return how === 'streamed';
       } catch (err) {
         fastPathFailed.add(req.integrity);
@@ -8918,6 +8967,7 @@ function installExtractHook(
       debugLog(
         `prefetch: ${requests.length} packages (${streamed} streamed), ${prepares.length} Git prepared, ${probes.length} probed in ${Date.now() - prefetchStart}ms`,
       );
+      logPrefetchTimeline(prefetchStart, requests.length);
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
       if (failed) {
         const err = failed.reason;
@@ -9215,6 +9265,7 @@ function installExtractHook(
         debugLog(
           `prefetch: ${requests.length} packages in ${Date.now() - roundStart}ms (${streamed} streamed)`,
         );
+        logPrefetchTimeline(roundStart, requests.length);
         const failed = outcomes.find((outcome) => outcome.status === 'rejected');
         if (failed) {
           const err = failed.reason;

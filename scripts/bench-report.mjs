@@ -125,6 +125,49 @@ function readPath(file) {
   return "no hook output";
 }
 
+// The cold probe's mirror timeline (see bench.sh `report_cold_timeline`): its first line is the
+// probe's own start and end, then one line per response. Times are epoch milliseconds.
+function readMirrorTimeline(file) {
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const probe = lines.find((l) => l.kind === "probe");
+  const responses = lines.filter((l) => l.kind !== "probe" && typeof l.done === "number");
+  if (!probe || responses.length === 0) return null;
+  // Only responses that sent a body through the bandwidth limiter (`sent`) move the last byte or
+  // count as downloaded tarballs; 304s, replay misses and HEADs still count as requests.
+  const bodies = responses.filter((r) => typeof r.sent === "number");
+  const first = Math.min(...responses.map((r) => r.arrived));
+  const lastDone = Math.max(...responses.map((r) => r.done));
+  return {
+    start: probe.start,
+    end: probe.end,
+    first,
+    // No last byte without a body; `lastDone` still bounds the concurrency window.
+    last: bodies.length ? Math.max(...bodies.map((r) => r.done)) : null,
+    lastDone,
+    requests: responses.length,
+    tarballs: bodies.filter((r) => r.kind === "tarball").length,
+    bytes: responses.reduce((sum, r) => sum + r.bytes, 0),
+    // Request-milliseconds between a request's arrival and its last byte.
+    inFlightMs: responses.reduce((sum, r) => sum + (r.done - r.arrived), 0),
+  };
+}
+
+// The hook's `timeline` lines and the last Fast-Path phase times in a cold probe's path log.
+function readHookTimeline(file) {
+  const out = {};
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const fields = (l) => Object.fromEntries([...l.matchAll(/(\w+)=(\d+(?:\.\d+)?)/g)].map((m) => [m[1], Number(m[2])]));
+    // A later prefetch round (after `sha1-` entries) keeps the first round's start.
+    if (line.includes("hook timeline prefetch ")) out.prefetch = { ...fields(line), start: out.prefetch?.start ?? fields(line).start };
+    else if (line.includes("hook timeline fast-path ")) {
+      out.fastPath = { ...fields(line), status: line.match(/ status=(\S+)/)?.[1] };
+    } else if (line.includes("hook timeline fallback=")) out.fallback = fields(line).fallback;
+    else if (line.includes("hook timeline exit=")) out.exit = fields(line).exit;
+    else if (line.includes("fast-path status=done ")) out.phases = fields(line.replace(/ms\b/g, ""));
+  }
+  return out.prefetch || out.fastPath ? out : null;
+}
+
 function readResults(dir) {
   if (!existsSync(dir)) usage(`no such directory: ${dir}`);
   const files = readdirSync(dir);
@@ -134,6 +177,7 @@ function readResults(dir) {
   const timings = {};
   const paths = {};
   const disk = {};
+  const coldTimeline = {};
   for (const repo of REPOS) {
     for (const scenario of SCENARIOS) {
       for (const tool of TOOLS) {
@@ -142,6 +186,11 @@ function readResults(dir) {
         if (timing) ((timings[repo] ??= {})[scenario] ??= {})[tool] = timing;
         if (files.includes(`${base}-path.log`)) {
           ((paths[repo] ??= {})[scenario] ??= {})[tool] = readPath(join(dir, `${base}-path.log`));
+        }
+        if (scenario === "cold" && files.includes(`${base}-timeline.ndjson`)) {
+          const mirror = readMirrorTimeline(join(dir, `${base}-timeline.ndjson`));
+          const hook = files.includes(`${base}-path.log`) ? readHookTimeline(join(dir, `${base}-path.log`)) : null;
+          if (mirror) (coldTimeline[repo] ??= {})[tool] = { mirror, hook };
         }
       }
     }
@@ -152,7 +201,7 @@ function readResults(dir) {
       }
     }
   }
-  return { meta, timings, paths, disk };
+  return { meta, timings, paths, disk, coldTimeline };
 }
 
 // --- Formatting ---------------------------------------------------------------------------------
@@ -281,6 +330,7 @@ function pathTable(envs) {
       rows.push([
         code(repo),
         e.label,
+        cell("cold", "npm-reflink"),
         cell("warm-worktree", "npm-reflink"),
         cell("repeat", "npm-reflink-install"),
         cell("update", "npm-reflink-install"),
@@ -288,9 +338,91 @@ function pathTable(envs) {
     }
   }
   return table(
-    ["Project", "Filesystem", "`warm-worktree` (`npm ci`)", "`repeat` (`npm install`)", "`update` (`npm install`)"],
+    ["Project", "Filesystem", "`cold` (`npm ci`)", "`warm-worktree` (`npm ci`)", "`repeat` (`npm install`)", "`update` (`npm install`)"],
     rows,
-    ["---", "---", "---", "---", "---"],
+    ["---", "---", "---", "---", "---", "---"],
+  );
+}
+
+// Where each tool's cold probe spent its time, from the mirror's side: when the first request
+// arrived and the last byte left, how much of that window the emulated link was idle, and the
+// mean number of requests in flight. Seconds from the probe's start.
+const s1 = (ms) => (ms == null || Number.isNaN(ms) ? "–" : (ms / 1000).toFixed(2));
+function coldTimelineTable(envs) {
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      const byTool = e.coldTimeline[repo];
+      if (!byTool) continue;
+      const bytesPerMs = e.meta?.registry?.bandwidthMbit > 0 ? (e.meta.registry.bandwidthMbit * 1e6) / 8 / 1000 : null;
+      for (const tool of TOOLS) {
+        const m = byTool[tool]?.mirror;
+        if (!m) continue;
+        const window = m.last == null ? null : m.last - m.first;
+        const idle = bytesPerMs && window != null ? Math.max(0, window - m.bytes / bytesPerMs) : null;
+        rows.push([
+          code(repo),
+          e.label,
+          toolLabel(tool, envs, false),
+          s1(m.end - m.start),
+          s1(m.first - m.start),
+          s1(m.last == null ? null : m.last - m.start),
+          s1(m.last == null ? null : m.end - m.last),
+          `${m.tarballs} / ${mib(m.bytes / 2 ** 20)}`,
+          idle == null ? "–" : `${s1(idle)} (${Math.round((idle / window) * 100)}%)`,
+          (m.inFlightMs / (m.lastDone - m.first)).toFixed(1),
+        ]);
+      }
+    }
+  }
+  if (rows.length === 0) return "";
+  return table(
+    ["Project", "Filesystem", "Tool", "Total", "First request", "Last byte", "After last byte", "Tarballs / MiB", "Link idle", "In flight"],
+    rows,
+    ["---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"],
+  );
+}
+
+// npm-reflink's cold probe after its last byte: how long the Package Store took to receive the
+// last download, the final Fast-Path run and its Materialization, and npm from then to its exit.
+// Seconds; the columns come from the hook's `timeline` lines and the Fast-Path status line.
+function coldTailTable(envs) {
+  const rows = [];
+  for (const repo of REPOS) {
+    for (const e of envs) {
+      for (const tool of HOOKED) {
+        const t = e.coldTimeline[repo]?.[tool];
+        const h = t?.hook;
+        if (!h?.prefetch) continue;
+        // As the hook saw it; the mirror's own last byte if no download ended in the hook.
+        const lastByte = h.prefetch.last_byte || t.mirror?.last;
+        // The tail is the Fast-Path run that installed: one that answered `done` after the last
+        // prefetch round, with no fallback to npm. A fallback, or a Git session that finishes in
+        // its own long-running process, leaves those columns blank.
+        const final = h.fastPath;
+        const installed =
+          !h.fallback && final?.status === "done" && final.start >= h.prefetch.settled && h.phases ? final : null;
+        const outcome = h.fallback ? "fallback" : installed ? "done" : "not timed";
+        rows.push([
+          code(repo),
+          e.label,
+          toolLabel(tool, envs, false),
+          outcome,
+          s1(h.prefetch.start - t.mirror.start),
+          s1(lastByte ? h.prefetch.last_stored - lastByte : null),
+          s1(installed ? installed.start - h.prefetch.settled : null),
+          s1(installed ? installed.end - installed.start : null),
+          s1(installed ? h.phases.materialize : null),
+          s1(installed && h.exit ? h.exit - installed.end : null),
+        ]);
+      }
+    }
+  }
+  if (rows.length === 0) return "";
+  return table(
+    ["Project", "Filesystem", "Tool", "Outcome", "Prefetch starts", "Stored after last byte", "Gap to Fast-Path", "Fast-Path run", "Materialization", "npm after Fast-Path"],
+    rows,
+    ["---", "---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:"],
   );
 }
 
@@ -501,6 +633,26 @@ const md = [
   pathTable(envs),
   "",
 ];
+const coldTimeline = coldTimelineTable(envs);
+if (coldTimeline) {
+  md.push(
+    "## Cold timeline",
+    "",
+    "One more `cold` install of each tool after its timed runs, from an empty cache, as the registry mirror saw it. Seconds from the install's start. *Link idle* is the part of the time from the first request to the last byte in which the emulated link sent nothing. *Last byte* and *Tarballs* count only responses that sent a body, not 304s or replay misses. *In flight* is the mean number of open requests, of any kind, from the first request to the last response.",
+    "",
+    coldTimeline,
+    "",
+  );
+  const tail = coldTailTable(envs);
+  if (tail) {
+    md.push(
+      "npm-reflink's own milestones in the same probe, from its `NPM_REFLINK_DEBUG=1` log. *Prefetch starts* is seconds from the install's start; the rest are durations. *Stored after last byte* is how long the Package Store took to receive the last download after its last byte arrived. The last four columns come from the Fast-Path run that installed, after the last prefetch round; they stay blank when the probe fell back to npm (*Outcome* `fallback`) or finished another way (`not timed`), such as in a Git session.",
+      "",
+      tail,
+      "",
+    );
+  }
+}
 if (regressionText) {
   md.push(
     `## Against ${baseLabel}`,

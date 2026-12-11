@@ -20,6 +20,14 @@
 // bandwidth. Plain HTTP on loopback has no TLS handshake, which a real
 // registry adds.
 //
+// Timeline: `GET /-/bench/timeline/start` starts recording one line per response, and
+// `GET /-/bench/timeline/stop` stops and returns them as NDJSON. Each line has the request's
+// `kind`, `status` and body `bytes`, its `socket` (a number per connection), and three epoch
+// milliseconds: `arrived` (the request arrived), `sent` (the first body byte left, after the
+// emulated round trips and the bandwidth wait; absent without a body) and `done` (the response
+// ended). 304s and replay misses are recorded too, with no bytes. bench.sh records the cold path
+// probe this way (see bench-report.mjs, "Cold timeline"). Outside a recording nothing is kept.
+//
 // Prints `ready <port>` on stdout once listening. Stops on SIGINT or SIGTERM.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, existsSync } from 'node:fs';
@@ -86,7 +94,9 @@ function reserve(bytes) {
   return bucketFreeAt - now;
 }
 
-async function sendThrottled(res, body) {
+// `line` is the response's timeline line, if one is being recorded: it gets `sent` when the first
+// body chunk leaves, after the bandwidth wait.
+async function sendThrottled(res, body, line) {
   const chunk = 16 * 1024;
   for (let off = 0; off < body.length; off += chunk) {
     const part = body.subarray(off, off + chunk);
@@ -94,6 +104,7 @@ async function sendThrottled(res, body) {
       const wait = reserve(part.length);
       if (wait > 1) await sleep(wait);
     }
+    if (line && off === 0) line.sent = epochNow();
     if (!res.write(part)) await new Promise((resolve) => res.once('drain', resolve));
   }
   res.end();
@@ -130,6 +141,52 @@ const KEEP_HEADERS = ['content-type', 'cache-control', 'etag', 'last-modified'];
 const inflight = new Map();
 const seenSockets = new WeakSet();
 
+// The timeline being recorded, or null (see the header).
+let timeline = null;
+const socketIds = new WeakMap();
+let nextSocketId = 1;
+const epochNow = () => performance.timeOrigin + performance.now();
+
+function socketId(socket) {
+  let id = socketIds.get(socket);
+  if (id === undefined) {
+    id = nextSocketId++;
+    socketIds.set(socket, id);
+  }
+  return id;
+}
+
+// Answers a timeline control request; false for any other path.
+function timelineControl(path, res) {
+  if (path === '/-/bench/timeline/start') {
+    timeline = [];
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('recording\n');
+    return true;
+  }
+  if (path === '/-/bench/timeline/stop') {
+    const lines = (timeline || []).map((line) => `${JSON.stringify(line)}\n`).join('');
+    timeline = null;
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    res.end(lines);
+    return true;
+  }
+  return false;
+}
+
+// Adds a response to the timeline once its last byte has left, and returns its line (null when
+// nothing is being recorded). `sent` stays absent for a response without a body.
+function recordResponse(req, res, kind, status, arrived) {
+  if (!timeline) return null;
+  const recording = timeline;
+  const line = { kind, status, bytes: 0, socket: socketId(req.socket), arrived };
+  res.once('finish', () => {
+    line.done = epochNow();
+    recording.push(line);
+  });
+  return line;
+}
+
 async function record(kind, path, file) {
   const headers = { 'accept-encoding': 'gzip', 'user-agent': 'npm-reflink-bench-registry' };
   if (kind === 'corgi') {
@@ -164,6 +221,8 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     // Scoped names arrive as `@scope%2fname` or `@scope/name`; store both under one key.
     const path = decodeURIComponent(url.pathname).replace(/^\/(@[^/]+)\//, '/$1%2f');
+    if (timelineControl(path, res)) return;
+    const arrived = epochNow();
     const kind = acceptKind(req, path);
     appendFileSync(accessLog, `${req.method} ${kind} ${path}\n`);
     const file = entryPath(kind, path);
@@ -184,6 +243,7 @@ const server = createServer(async (req, res) => {
     }
     if (!entry) {
       appendFileSync(missLog, `${req.method} ${kind} ${path}\n`);
+      recordResponse(req, res, kind, 404, arrived);
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end('{"error":"not in bench mirror"}');
       return;
@@ -192,6 +252,7 @@ const server = createServer(async (req, res) => {
     const { meta, body } = entry;
     const etag = meta.headers.etag;
     if (etag && req.headers['if-none-match'] === etag) {
+      recordResponse(req, res, kind, 304, arrived);
       res.writeHead(304, { etag, 'cache-control': meta.headers['cache-control'] || '' });
       res.end();
       return;
@@ -203,12 +264,14 @@ const server = createServer(async (req, res) => {
       delete headers['content-encoding'];
     }
     headers['content-length'] = String(out.length);
+    const line = recordResponse(req, res, kind, meta.status, arrived);
+    if (line && req.method !== 'HEAD') line.bytes = out.length;
     res.writeHead(meta.status, headers);
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
-    await sendThrottled(res, out);
+    await sendThrottled(res, out, line);
   } catch (err) {
     if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
     res.end(String(err && err.message));
