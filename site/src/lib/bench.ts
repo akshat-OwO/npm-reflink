@@ -21,7 +21,7 @@ export const SCENARIOS = [
 
 export const PROJECTS: Record<string, string> = {
   typescript: "TypeScript",
-  t3: "T3 Code",
+  t3: "create-t3-app",
   vscode: "VS Code",
   gutenberg: "Gutenberg",
 };
