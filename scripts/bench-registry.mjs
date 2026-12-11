@@ -145,7 +145,10 @@ const seenSockets = new WeakSet();
 let timeline = null;
 const socketIds = new WeakMap();
 let nextSocketId = 1;
-const epochNow = () => performance.timeOrigin + performance.now();
+// Wall-clock time, like the probe's and the hook's `Date.now()` stamps it is compared with.
+// `performance.timeOrigin + performance.now()` follows the monotonic clock, which drifts from
+// the wall clock over a long-lived mirror (about 0.2 s on macOS runners).
+const epochNow = () => Date.now();
 
 function socketId(socket) {
   let id = socketIds.get(socket);
