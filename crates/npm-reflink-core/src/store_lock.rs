@@ -231,11 +231,36 @@ fn is_lock_unsupported(err: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::time::{Duration, Instant};
+
     use tempfile::TempDir;
 
-    use super::EvictLock;
+    use super::{EvictLock, StoreEvictGuard};
     use crate::store::Store;
+
+    /// How long a released lock may stay held by a child that another test thread is spawning.
+    pub(crate) const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Takes the exclusive lock once the store is idle, retrying while it reports
+    /// [`EvictLock::Busy`].
+    ///
+    /// The lock can outlive the guard that dropped it. When another test thread in this process
+    /// spawns a child, the child holds copies of every open descriptor until its `exec` closes
+    /// them (`O_CLOEXEC`). An advisory lock belongs to the open file description, which the copy
+    /// shares, so the lock stays held for that moment.
+    pub(crate) fn evict_guard_once_idle(store: &Store) -> StoreEvictGuard {
+        let start = Instant::now();
+        loop {
+            match store.try_evict_guard().unwrap() {
+                EvictLock::Acquired(guard) => return guard,
+                EvictLock::Busy if start.elapsed() < RELEASE_DEADLINE => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("expected the exclusive lock once every holder dropped: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn readers_share_and_block_the_evictor() {
@@ -254,9 +279,7 @@ mod tests {
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
         drop(second);
 
-        let EvictLock::Acquired(evict) = store.try_evict_guard().unwrap() else {
-            panic!("expected the exclusive lock");
-        };
+        let evict = evict_guard_once_idle(&store);
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
         drop(evict);
     }
@@ -280,11 +303,12 @@ mod tests {
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
         drop(second);
 
-        // Idle: the shared lock is gone, so collection proceeds.
-        let EvictLock::Acquired(evict) = store.try_evict_guard().unwrap() else {
-            panic!("expected the exclusive lock once every reader dropped");
-        };
-        drop(evict);
+        // Idle: this process closed its lock, so collection proceeds.
+        assert!(
+            store.held_read_lock.lock().unwrap().upgrade().is_none(),
+            "the last reader kept the lock open"
+        );
+        drop(evict_guard_once_idle(&store));
 
         // A later reader takes a fresh lock rather than reviving the released one.
         let third = store.read_guard().unwrap();
