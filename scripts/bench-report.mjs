@@ -132,15 +132,19 @@ function readMirrorTimeline(file) {
   const probe = lines.find((l) => l.kind === "probe");
   const responses = lines.filter((l) => l.kind !== "probe" && typeof l.done === "number");
   if (!probe || responses.length === 0) return null;
+  // Only responses that sent a body through the bandwidth limiter (`sent`) move the last byte or
+  // count as downloaded tarballs; 304s, replay misses and HEADs still count as requests.
+  const bodies = responses.filter((r) => typeof r.sent === "number");
   const first = Math.min(...responses.map((r) => r.arrived));
-  const last = Math.max(...responses.map((r) => r.done));
+  const lastDone = Math.max(...responses.map((r) => r.done));
   return {
     start: probe.start,
     end: probe.end,
     first,
-    last,
+    last: bodies.length ? Math.max(...bodies.map((r) => r.done)) : lastDone,
+    lastDone,
     requests: responses.length,
-    tarballs: responses.filter((r) => r.kind === "tarball").length,
+    tarballs: bodies.filter((r) => r.kind === "tarball").length,
     bytes: responses.reduce((sum, r) => sum + r.bytes, 0),
     // Request-milliseconds between a request's arrival and its last byte.
     inFlightMs: responses.reduce((sum, r) => sum + (r.done - r.arrived), 0),
@@ -365,7 +369,7 @@ function coldTimelineTable(envs) {
           s1(m.end - m.last),
           `${m.tarballs} / ${mib(m.bytes / 2 ** 20)}`,
           idle == null ? "–" : `${s1(idle)} (${Math.round((idle / window) * 100)}%)`,
-          (m.inFlightMs / window).toFixed(1),
+          (m.inFlightMs / (m.lastDone - m.first)).toFixed(1),
         ]);
       }
     }
@@ -633,7 +637,7 @@ if (coldTimeline) {
   md.push(
     "## Cold timeline",
     "",
-    "One more `cold` install of each tool after its timed runs, from an empty cache, as the registry mirror saw it. Seconds from the install's start. *Link idle* is the part of the time from the first request to the last byte in which the emulated link sent nothing. *In flight* is the mean number of requests between arrival and last byte.",
+    "One more `cold` install of each tool after its timed runs, from an empty cache, as the registry mirror saw it. Seconds from the install's start. *Link idle* is the part of the time from the first request to the last byte in which the emulated link sent nothing. *Last byte* and *Tarballs* count only responses that sent a body, not 304s or replay misses. *In flight* is the mean number of open requests, of any kind, from the first request to the last response.",
     "",
     coldTimeline,
     "",
