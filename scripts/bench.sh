@@ -859,6 +859,53 @@ report_npm_reflink_path() {
     echo "       (no hook output: the hook did not load)"
 }
 
+# Runs one more cold install of a variant after its timed runs, untimed and from
+# the same empty cache and Package Store. With --registry mirror, the mirror
+# records the install's responses into <repo>-cold-<variant>-timeline.ndjson.
+# A hooked tool runs with NPM_REFLINK_DEBUG=1 into <repo>-cold-<variant>-path.log,
+# which shows whether the cold runs take the Fast-Path Install, and whose
+# `timeline` lines mark the hook's milestones. bench-report.mjs lines the two up
+# ("Cold timeline").
+report_cold_timeline() {
+  local repo="$1"
+  local scenario="$2"
+  local v="$3"
+  local work_dir="$4"
+  local hooked
+  hooked="$(hooked_npm_command "$v")"
+  if [ -z "$NPM_REFLINK_BENCH_MIRROR" ] && [ -z "$hooked" ]; then
+    return 0
+  fi
+  local base="${work_dir}/results/${repo}-${scenario}-${v}"
+  local wt_dir="${work_dir}/worktrees/${repo}/${scenario}-${v}"
+  local cache_dir log=/dev/null
+  cache_dir="$(scenario_cache_dir "$repo" "$scenario" "$v" "$work_dir")"
+  if [ -n "$hooked" ]; then
+    log="${base}-path.log"
+  fi
+  internal_prepare "$repo" "$scenario" "$v" "$work_dir"
+  mkdir -p "${work_dir}/results"
+  local cmd start end
+  cmd="$(tool_install_cmd "$v" "$wt_dir" "$cache_dir" "$(scenario_lock_mode "$scenario")")"
+  if [ -n "$NPM_REFLINK_BENCH_MIRROR" ]; then
+    curl -fsS "${NPM_REFLINK_BENCH_MIRROR}/-/bench/timeline/start" >/dev/null
+  fi
+  # Epoch milliseconds, as the mirror and the hook's `timeline` lines record them.
+  start="$(node -p 'Date.now()')"
+  NPM_REFLINK_DEBUG=1 /bin/sh -c "${cmd} >/dev/null 2>$(printf '%q' "$log")"
+  end="$(node -p 'Date.now()')"
+  echo "  -> ${v} cold probe ($(( (end - start) / 1000 )) s):"
+  if [ -n "$NPM_REFLINK_BENCH_MIRROR" ]; then
+    printf '{"kind":"probe","start":%s,"end":%s}\n' "$start" "$end" >"${base}-timeline.ndjson"
+    curl -fsS "${NPM_REFLINK_BENCH_MIRROR}/-/bench/timeline/stop" >>"${base}-timeline.ndjson"
+    echo "       $(($(wc -l <"${base}-timeline.ndjson") - 1)) responses in ${base}-timeline.ndjson"
+  fi
+  if [ -n "$hooked" ]; then
+    grep -E 'fast-path status=|extract hook: hits=' "$log" | sed 's/^/       /' || \
+      echo "       (no hook output: the hook did not load)"
+  fi
+}
+
 measure_disk_usage() {
   local repo="$1"
   local tool="$2"
@@ -1732,6 +1779,14 @@ run_scenario() {
       # keeps it from being charged to the next row's timing.
       if ! check_mirror_misses "${repo}/${scenario}/${v} (path probe)"; then
         echo "  WARNING: the path probe missed the mirror; its log may not match the timed runs." >&2
+      fi
+    fi
+    # The cold probe also runs after the timed runs, and for every tool, so the
+    # report can set npm-reflink's timeline beside the other tools'.
+    if [ "$scenario" = "cold" ]; then
+      report_cold_timeline "$repo" "$scenario" "$v" "$work_dir"
+      if ! check_mirror_misses "${repo}/${scenario}/${v} (cold probe)"; then
+        echo "  WARNING: the cold probe missed the mirror; its timeline may not match the timed runs." >&2
       fi
     fi
 

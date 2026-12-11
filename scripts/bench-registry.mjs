@@ -20,6 +20,13 @@
 // bandwidth. Plain HTTP on loopback has no TLS handshake, which a real
 // registry adds.
 //
+// Timeline: `GET /-/bench/timeline/start` starts recording one line per response, and
+// `GET /-/bench/timeline/stop` stops and returns them as NDJSON. Each line has the request's
+// `kind`, `status` and body `bytes`, its `socket` (a number per connection), and three epoch
+// milliseconds: `arrived` (the request arrived), `sent` (the first body byte left, after the
+// emulated round trips) and `done` (the last body byte left). bench.sh records the cold path
+// probe this way (see bench-report.mjs, "Cold timeline"). Outside a recording nothing is kept.
+//
 // Prints `ready <port>` on stdout once listening. Stops on SIGINT or SIGTERM.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, existsSync } from 'node:fs';
@@ -130,6 +137,49 @@ const KEEP_HEADERS = ['content-type', 'cache-control', 'etag', 'last-modified'];
 const inflight = new Map();
 const seenSockets = new WeakSet();
 
+// The timeline being recorded, or null (see the header).
+let timeline = null;
+const socketIds = new WeakMap();
+let nextSocketId = 1;
+const epochNow = () => performance.timeOrigin + performance.now();
+
+function socketId(socket) {
+  let id = socketIds.get(socket);
+  if (id === undefined) {
+    id = nextSocketId++;
+    socketIds.set(socket, id);
+  }
+  return id;
+}
+
+// Answers a timeline control request; false for any other path.
+function timelineControl(path, res) {
+  if (path === '/-/bench/timeline/start') {
+    timeline = [];
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('recording\n');
+    return true;
+  }
+  if (path === '/-/bench/timeline/stop') {
+    const lines = (timeline || []).map((line) => `${JSON.stringify(line)}\n`).join('');
+    timeline = null;
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    res.end(lines);
+    return true;
+  }
+  return false;
+}
+
+// Adds a response to the timeline once its last byte has left.
+function recordResponse(res, line) {
+  if (!timeline) return;
+  const recording = timeline;
+  res.once('finish', () => {
+    line.done = epochNow();
+    recording.push(line);
+  });
+}
+
 async function record(kind, path, file) {
   const headers = { 'accept-encoding': 'gzip', 'user-agent': 'npm-reflink-bench-registry' };
   if (kind === 'corgi') {
@@ -164,6 +214,8 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     // Scoped names arrive as `@scope%2fname` or `@scope/name`; store both under one key.
     const path = decodeURIComponent(url.pathname).replace(/^\/(@[^/]+)\//, '/$1%2f');
+    if (timelineControl(path, res)) return;
+    const arrived = epochNow();
     const kind = acceptKind(req, path);
     appendFileSync(accessLog, `${req.method} ${kind} ${path}\n`);
     const file = entryPath(kind, path);
@@ -203,6 +255,14 @@ const server = createServer(async (req, res) => {
       delete headers['content-encoding'];
     }
     headers['content-length'] = String(out.length);
+    recordResponse(res, {
+      kind,
+      status: meta.status,
+      bytes: req.method === 'HEAD' ? 0 : out.length,
+      socket: socketId(req.socket),
+      arrived,
+      sent: epochNow(),
+    });
     res.writeHead(meta.status, headers);
     if (req.method === 'HEAD') {
       res.end();
