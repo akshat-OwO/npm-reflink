@@ -154,9 +154,11 @@ function readHookTimeline(file) {
     const fields = (l) => Object.fromEntries([...l.matchAll(/(\w+)=(\d+(?:\.\d+)?)/g)].map((m) => [m[1], Number(m[2])]));
     // A later prefetch round (after `sha1-` entries) keeps the first round's start.
     if (line.includes("hook timeline prefetch ")) out.prefetch = { ...fields(line), start: out.prefetch?.start ?? fields(line).start };
-    else if (line.includes("hook timeline fast-path ")) out.fastPath = fields(line);
+    else if (line.includes("hook timeline fast-path ")) {
+      out.fastPath = { ...fields(line), status: line.match(/ status=(\S+)/)?.[1] };
+    } else if (line.includes("hook timeline fallback=")) out.fallback = fields(line).fallback;
     else if (line.includes("hook timeline exit=")) out.exit = fields(line).exit;
-    else if (line.includes("fast-path status=")) out.phases = fields(line.replace(/ms\b/g, ""));
+    else if (line.includes("fast-path status=done ")) out.phases = fields(line.replace(/ms\b/g, ""));
   }
   return out.prefetch || out.fastPath ? out : null;
 }
@@ -386,28 +388,36 @@ function coldTailTable(envs) {
       for (const tool of HOOKED) {
         const t = e.coldTimeline[repo]?.[tool];
         const h = t?.hook;
-        if (!h?.prefetch || !h.fastPath) continue;
+        if (!h?.prefetch) continue;
         // As the hook saw it; the mirror's own last byte if no download ended in the hook.
         const lastByte = h.prefetch.last_byte || t.mirror.last;
+        // The tail is the Fast-Path run that installed: one that answered `done` after the last
+        // prefetch round, with no fallback to npm. A fallback, or a Git session that finishes in
+        // its own long-running process, leaves those columns blank.
+        const final = h.fastPath;
+        const installed =
+          !h.fallback && final?.status === "done" && final.start >= h.prefetch.settled && h.phases ? final : null;
+        const outcome = h.fallback ? "fallback" : installed ? "done" : "not timed";
         rows.push([
           code(repo),
           e.label,
           toolLabel(tool, envs, false),
+          outcome,
           s1(h.prefetch.start - t.mirror.start),
           s1(h.prefetch.last_stored - lastByte),
-          s1(h.fastPath.start - h.prefetch.settled),
-          s1(h.fastPath.end - h.fastPath.start),
-          s1(h.phases?.materialize),
-          s1(h.exit ? h.exit - h.fastPath.end : null),
+          s1(installed ? installed.start - h.prefetch.settled : null),
+          s1(installed ? installed.end - installed.start : null),
+          s1(installed ? h.phases.materialize : null),
+          s1(installed && h.exit ? h.exit - installed.end : null),
         ]);
       }
     }
   }
   if (rows.length === 0) return "";
   return table(
-    ["Project", "Filesystem", "Tool", "Prefetch starts", "Stored after last byte", "Gap to Fast-Path", "Fast-Path run", "Materialization", "npm after Fast-Path"],
+    ["Project", "Filesystem", "Tool", "Outcome", "Prefetch starts", "Stored after last byte", "Gap to Fast-Path", "Fast-Path run", "Materialization", "npm after Fast-Path"],
     rows,
-    ["---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:"],
+    ["---", "---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:"],
   );
 }
 
@@ -631,7 +641,7 @@ if (coldTimeline) {
   const tail = coldTailTable(envs);
   if (tail) {
     md.push(
-      "npm-reflink's own milestones in the same probe, from its `NPM_REFLINK_DEBUG=1` log. *Prefetch starts* is seconds from the install's start; the rest are durations. *Stored after last byte* is how long the Package Store took to receive the last download after its last byte arrived.",
+      "npm-reflink's own milestones in the same probe, from its `NPM_REFLINK_DEBUG=1` log. *Prefetch starts* is seconds from the install's start; the rest are durations. *Stored after last byte* is how long the Package Store took to receive the last download after its last byte arrived. The last four columns come from the Fast-Path run that installed, after the last prefetch round; they stay blank when the probe fell back to npm (*Outcome* `fallback`) or finished another way (`not timed`), such as in a Git session.",
       "",
       tail,
       "",

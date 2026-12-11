@@ -8486,9 +8486,18 @@ function installExtractHook(
         maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
       });
+      const answer = readAnswer(res);
       if (debug) {
-        debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()}`);
+        // `status` is the answer's (`done`, `prefetch`, `git`, ...), or `error`: the report times
+        // the install's tail only from a run that answered `done` after the last prefetch round.
+        const status = answer.result && typeof answer.result.status === 'string' ? answer.result.status : 'error';
+        debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()} status=${status}`);
       }
+      return answer;
+    };
+
+    // The answer of one `fast-path` run that `spawnSync` returned as `res`.
+    const readAnswer = (res) => {
       // The binary ran but its answer overflowed: npm installs, with the Extract Hook.
       if (res.error && res.error.code === 'ENOBUFS') {
         return { error: 'fast-path answer too large (ENOBUFS)' };
@@ -8525,6 +8534,9 @@ function installExtractHook(
     // npm reifies normally from here on; the Extract Hook still serves its tarball extraction.
     const fallBackToNpm = (reason) => {
       debugLog(`fallback: ${reason}`);
+      if (debug) {
+        debugLog(`timeline fallback=${Date.now()}`);
+      }
       installWithNpm(fallbackNote(reason), probedSources);
     };
 

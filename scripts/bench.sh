@@ -885,15 +885,24 @@ report_cold_timeline() {
   fi
   internal_prepare "$repo" "$scenario" "$v" "$work_dir"
   mkdir -p "${work_dir}/results"
-  local cmd start end
+  local cmd
   cmd="$(tool_install_cmd "$v" "$wt_dir" "$cache_dir" "$(scenario_lock_mode "$scenario")")"
   if [ -n "$NPM_REFLINK_BENCH_MIRROR" ]; then
     curl -fsS "${NPM_REFLINK_BENCH_MIRROR}/-/bench/timeline/start" >/dev/null
   fi
-  # Epoch milliseconds, as the mirror and the hook's `timeline` lines record them.
-  start="$(node -p 'Date.now()')"
-  NPM_REFLINK_DEBUG=1 /bin/sh -c "${cmd} >/dev/null 2>$(printf '%q' "$log")"
-  end="$(node -p 'Date.now()')"
+  # One timer process stamps both ends right around the install, in epoch
+  # milliseconds as the mirror and the hook's `timeline` lines record them, so
+  # neither end pays a process start.
+  local stamps start end
+  stamps="$(NPM_REFLINK_DEBUG=1 node -e '
+    const { spawnSync } = require("node:child_process");
+    const start = Date.now();
+    const res = spawnSync("/bin/sh", ["-c", process.argv[1]], { stdio: "inherit" });
+    const end = Date.now();
+    console.log(`${start} ${end}`);
+    process.exit(res.status === null ? 1 : res.status);
+  ' "${cmd} >/dev/null 2>$(printf '%q' "$log")")"
+  read -r start end <<<"$stamps"
   echo "  -> ${v} cold probe ($(( (end - start) / 1000 )) s):"
   if [ -n "$NPM_REFLINK_BENCH_MIRROR" ]; then
     printf '{"kind":"probe","start":%s,"end":%s}\n' "$start" "$end" >"${base}-timeline.ndjson"
