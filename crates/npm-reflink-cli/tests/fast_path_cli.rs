@@ -495,10 +495,27 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert!(project.path().join("node_modules/extra-pkg").exists());
     assert!(project.path().join("node_modules/.cache/keep").exists());
 
-    // Deleting a `.bin` symlink on an existing tree must also invalidate `noop` and fall back.
+    // A missing `.bin` link must invalidate `noop`. Which path repairs it depends on the mtimes:
+    // npm (`shrinkwrap.js` `assertNoNewer`) trusts the Hidden Lockfile only while no folder is
+    // more than 10 ms newer than it, and the in-place update does the same. These edits land
+    // 10-20 ms after the install wrote the Hidden Lockfile, so the test sets the mtimes for
+    // each case instead of leaving the outcome to how fast the runner is.
     fs::remove_dir_all(project.path().join("node_modules/extra-pkg")).unwrap();
     fs::remove_dir_all(project.path().join("packages/pkg-a/node_modules")).unwrap();
     fs::remove_file(project.path().join("node_modules/.bin/shared-tool")).unwrap();
+    let hidden_lockfile = project.path().join("node_modules/.package-lock.json");
+    let set_hidden_mtime = |mtime: SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&hidden_lockfile)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    };
+
+    // Folders edited after the install: npm reads the tree from disk, so the Fast-Path falls
+    // back before it changes anything.
+    set_hidden_mtime(SystemTime::now() - Duration::from_secs(60));
     let repair_out = run_fast_path_cli(
         project.path(),
         store_dir.path(),
@@ -512,6 +529,48 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     let repair_res = parse_single_json_stdout(&repair_out);
     assert_eq!(repair_res["status"], "fallback");
     assert_eq!(repair_res["reason"], "existing-tree");
+    assert!(
+        !project
+            .path()
+            .join("node_modules/.bin/shared-tool")
+            .exists(),
+        "the fallback must leave node_modules unchanged"
+    );
+
+    // No folder newer than the Hidden Lockfile, as when only the `.bin` link is deleted: npm
+    // trusts the Hidden Lockfile and changes only `shared-tool`, whose bin is missing
+    // (`diff.js` `getAction`). The Fast-Path updates it in place, and the next install is a
+    // no-op.
+    set_hidden_mtime(SystemTime::now());
+    let repair_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(repair_out.status.success());
+    let repair_res = parse_single_json_stdout(&repair_out);
+    assert_eq!(repair_res["status"], "done");
+    assert_eq!(repair_res["added"], 0);
+    assert_eq!(repair_res["changed"], 1);
+    assert_eq!(
+        fs::read_link(project.path().join("node_modules/.bin/shared-tool")).unwrap(),
+        PathBuf::from("../shared-tool/bin/shared-tool.js")
+    );
+    let noop_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(noop_out.status.success());
+    assert_eq!(parse_single_json_stdout(&noop_out)["status"], "noop");
 
     // `install` on a fresh tree that has ONLY user dot-dirs (like `.cache`) takes the Fast-Path,
     // preserves `.cache`, and updates Store Entry LRU mtime.
