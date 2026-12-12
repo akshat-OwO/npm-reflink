@@ -60,6 +60,9 @@ pub trait PrefetchSession {
 
     /// Returns the next event the hook already sent, without waiting.
     fn poll_event(&mut self) -> Option<Result<PrefetchEvent, GitSessionError>>;
+
+    /// Called once the packages of a fetched round are staged, before the run plans again.
+    fn round_staged(&mut self) {}
 }
 
 /// [`super::run_fast_path`] with every prefetch round in this one run, started once the hook's
@@ -156,6 +159,7 @@ fn follow_round(
         }
         early.stage(&stored);
         if let Some(cache_only) = fetched {
+            session.round_staged();
             return Ok(cache_only);
         }
     }

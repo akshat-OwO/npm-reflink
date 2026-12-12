@@ -390,6 +390,24 @@ pub struct Materializer {
     inner: Arc<MaterializerInner>,
     umask: Umask,
     hardlinks_enabled: bool,
+    owner: Option<Arc<dyn StagingOwner>>,
+}
+
+/// The process that must clean up after a run it may kill: a prefetch session's hook. With one
+/// set ([`Materializer::with_staging_owner`]), every staging directory gets the owner's tag in its
+/// name and is announced before it is created (see [`swap::create_owned_staging`]), and the first
+/// swap or displacement of a live tree waits for [`StagingOwner::begin_publication`].
+pub trait StagingOwner: Send + Sync + fmt::Debug {
+    /// The nonce in every staging name: ASCII alphanumeric.
+    fn tag(&self) -> &str;
+
+    /// Called with each staging path before it is created. An error creates nothing.
+    fn announce_staging(&self, staging: &Path) -> io::Result<()>;
+
+    /// Called before every swap or displacement of a live tree. `Ok` once the owner agreed that
+    /// the run publishes (and will no longer end it), an error otherwise, and the run then
+    /// publishes nothing.
+    fn begin_publication(&self) -> io::Result<()>;
 }
 
 impl Default for Materializer {
@@ -412,7 +430,15 @@ impl Materializer {
             inner: Arc::default(),
             umask,
             hardlinks_enabled: !hardlinks_disabled_by_env(),
+            owner: None,
         }
+    }
+
+    /// Names, announces and gates this `Materializer`'s staging and publication for `owner` (see
+    /// [`StagingOwner`]).
+    pub fn with_staging_owner(mut self, owner: Arc<dyn StagingOwner>) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     /// Overrides whether [`Mode::Shared`] may use hardlinks, regardless of [`HARDLINKS_ENV`].
@@ -1521,7 +1547,13 @@ impl PackageMaterializer for Materializer {
     }
 
     fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
-        swap::create_staging(target, self.umask).map_err(FsError::into_io_error)
+        match &self.owner {
+            Some(owner) => swap::create_owned_staging(target, self.umask, owner.tag(), &|path| {
+                owner.announce_staging(path)
+            }),
+            None => swap::create_staging(target, self.umask),
+        }
+        .map_err(FsError::into_io_error)
     }
 
     fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
@@ -1536,6 +1568,9 @@ impl PackageMaterializer for Materializer {
         preserve_dot_entries: bool,
         touch_after_preserve: Option<&str>,
     ) -> io::Result<SwapHandle> {
+        if let Some(owner) = &self.owner {
+            owner.begin_publication()?;
+        }
         swap::stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
             .map(swap::StagedSwap::into_handle)
             .map_err(FsError::into_io_error)
@@ -1546,6 +1581,9 @@ impl PackageMaterializer for Materializer {
         target: &Path,
         preserve_dot_entries: bool,
     ) -> io::Result<Option<SwapHandle>> {
+        if let Some(owner) = &self.owner {
+            owner.begin_publication()?;
+        }
         swap::stage_remove(target, preserve_dot_entries, self.umask)
             .map(|opt| opt.map(swap::StagedSwap::into_handle))
             .map_err(FsError::into_io_error)

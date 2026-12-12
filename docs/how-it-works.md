@@ -64,7 +64,7 @@ When some packages are in neither the Package Store nor npm's cache, the Fast-Pa
 4. While the downloads run, the binary builds a private staging tree beside `node_modules`: it creates the tree's symlinks, and clones or links each package into it as the package reaches the Package Store. The downloads start without waiting for this step. A project whose workspaces have install scripts skips this step, unless scripts are off.
 5. After the last download, the binary checks the install again and runs the Fast-Path Install. It keeps each staged package and symlink that matches what it would place at that path, with the same file modes, and materializes the rest. Nothing reaches `node_modules` before the final swap.
 
-If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
+If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. If the binary runs past its time limit or crashes before it swaps anything into place, the hook removes the staging trees the binary announced, and only those, before npm starts. Once the swap starts, the hook doesn't stop the binary until it is done. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
 
 ### Lockfile entries without a SHA-512
 

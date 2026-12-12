@@ -10,10 +10,10 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{self, BufRead as _, Read as _},
+    io::{self, BufRead as _, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, ExitCode, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -28,7 +28,7 @@ use npm_reflink_core::{
     },
     store::{Integrity, Store},
 };
-use npm_reflink_fs::Materializer;
+use npm_reflink_fs::{Materializer, StagingOwner};
 use stdio::{errln, print_out};
 
 /// Speeds up npm ci and npm install with a machine-wide Package Store.
@@ -251,6 +251,16 @@ struct FastPathArgs {
     /// line. Closing `stdin` before a round is fetched ends the run as a fallback.
     #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin"], requires = "prefetch")]
     prefetch_session: bool,
+
+    /// The nonce the hook chose for this prefetch session's staging trees, 16 to 64 lowercase hex
+    /// digits (passed by `hook.cjs` with `--prefetch-session`). Each staging tree is then named
+    /// `<target>.npm-reflink-tmp-<pid>-<tag>` and announced as `{"notice":"staging","path":…}`
+    /// (relative to `--cwd`) before it is created, so the hook removes exactly those trees when
+    /// the run ends without cleaning up (a signal, a crash). Before the first swap of a live tree,
+    /// the run prints `{"notice":"publishing"}` and publishes only once the hook answers
+    /// `{"publish":true}` on `stdin`: the hook never ends a run that publishes.
+    #[arg(long, value_name = "HEX", requires = "prefetch_session", value_parser = parse_staging_tag)]
+    staging_tag: Option<String>,
 
     /// When some registry packages are in neither the Package Store nor `_cacache`, or some Git
     /// dependencies have no usable Git Memo record, answer `prefetch` with them instead of
@@ -595,7 +605,19 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         };
         run_fast_path_with_git_session(&opts, &materializer, &mut session)
     } else if args.prefetch_session {
-        let mut session = StdioPrefetchSession::start(io::stdout());
+        let (mut session, grants) = StdioPrefetchSession::start(io::stdout());
+        let materializer = match args.staging_tag {
+            Some(tag) => materializer.with_staging_owner(Arc::new(SessionStagingOwner {
+                cwd: opts.cwd.clone(),
+                tag,
+                debug,
+                gate: Mutex::new(PublicationGate {
+                    grants,
+                    granted: None,
+                }),
+            })),
+            None => materializer,
+        };
         run_fast_path_with_prefetch_session(&opts, &materializer, &mut session)
     } else {
         run_fast_path(&opts, &materializer)
@@ -675,14 +697,24 @@ struct StdioPrefetchSession<W> {
 }
 
 impl<W: io::Write> StdioPrefetchSession<W> {
-    fn start(output: W) -> Self {
+    /// Starts reading the hook's lines. Returns the session and the receiver of the hook's
+    /// `{"publish":true}` grants (see [`SessionStagingOwner`]), which disconnects once `stdin`
+    /// closes.
+    fn start(output: W) -> (Self, mpsc::Receiver<()>) {
         let (send, events) = mpsc::channel();
+        let (grant, grants) = mpsc::channel();
         let failed = send.clone();
         // Left running at exit: the run never waits for it after its answer.
         let reader = std::thread::Builder::new()
             .name("prefetch-session".to_owned())
             .spawn(move || {
                 for line in io::stdin().lock().lines() {
+                    if let Ok(line) = &line
+                        && is_publication_grant(line)
+                    {
+                        let _ = grant.send(());
+                        continue;
+                    }
                     let event = line
                         .map_err(GitSessionError::Io)
                         .and_then(|line| parse_prefetch_event(&line));
@@ -696,7 +728,118 @@ impl<W: io::Write> StdioPrefetchSession<W> {
         if let Err(err) = reader {
             let _ = failed.send(Err(GitSessionError::Io(err)));
         }
-        Self { events, output }
+        (Self { events, output }, grants)
+    }
+}
+
+/// Whether `line` is the hook's `{"publish":true}`, which lets a session publish.
+fn is_publication_grant(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
+        value.as_object().is_some_and(|object| {
+            object.len() == 1 && object.get("publish") == Some(&serde_json::Value::Bool(true))
+        })
+    })
+}
+
+/// A `--staging-tag`: 16 to 64 lowercase hex digits.
+fn parse_staging_tag(raw: &str) -> Result<String, String> {
+    if (16..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(raw.to_owned())
+    } else {
+        Err("expected 16 to 64 lowercase hex digits".to_owned())
+    }
+}
+
+/// The hook's side of a prefetch session's staging and publication (`--staging-tag`): announces
+/// each staging tree on `stdout` before it exists, and asks before the first swap.
+#[derive(Debug)]
+struct SessionStagingOwner {
+    cwd: PathBuf,
+    tag: String,
+    debug: bool,
+    gate: Mutex<PublicationGate>,
+}
+
+#[derive(Debug)]
+struct PublicationGate {
+    grants: mpsc::Receiver<()>,
+    /// The hook's answer, once asked.
+    granted: Option<bool>,
+}
+
+impl SessionStagingOwner {
+    fn notice(&self, notice: &serde_json::Value) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{notice}")?;
+        out.flush()
+    }
+}
+
+impl StagingOwner for SessionStagingOwner {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn announce_staging(&self, staging: &Path) -> io::Result<()> {
+        let rel = staging
+            .strip_prefix(&self.cwd)
+            .ok()
+            .and_then(|rel| {
+                rel.components()
+                    .map(|component| match component {
+                        std::path::Component::Normal(part) => part.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|parts| !parts.is_empty())
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "staging tree {} is not a plain path under the project",
+                    staging.display()
+                ))
+            })?;
+        self.notice(&serde_json::json!({ "notice": "staging", "path": rel.join("/") }))
+    }
+
+    fn begin_publication(&self) -> io::Result<()> {
+        let mut gate = self
+            .gate
+            .lock()
+            .map_err(|_| io::Error::other("publication gate poisoned"))?;
+        let granted = match gate.granted {
+            Some(granted) => granted,
+            None => {
+                let asked = std::time::Instant::now();
+                let granted = self
+                    .notice(&serde_json::json!({ "notice": "publishing" }))
+                    .is_ok()
+                    && gate.grants.recv().is_ok();
+                gate.granted = Some(granted);
+                if self.debug {
+                    errln!(
+                        "[npm-reflink] prefetch session: publication {} in {:.2}ms",
+                        if granted { "granted" } else { "refused" },
+                        asked.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if granted {
+                    test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
+                }
+                granted
+            }
+        };
+        if granted {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the hook ended the session before it published",
+            ))
+        }
     }
 }
 
@@ -734,31 +877,52 @@ impl<W: io::Write> PrefetchSession for StdioPrefetchSession<W> {
 
     fn next_event(&mut self) -> Result<PrefetchEvent, GitSessionError> {
         let event = self.events.recv().unwrap_or(Err(GitSessionError::Closed));
-        if matches!(event, Err(GitSessionError::Closed)) {
-            test_session_close_delay();
-        }
+        delay_event_for_tests(&event);
         event
     }
 
     fn poll_event(&mut self) -> Option<Result<PrefetchEvent, GitSessionError>> {
-        self.events.try_recv().ok()
+        let event = self.events.try_recv().ok();
+        if let Some(event) = &event {
+            delay_event_for_tests(event);
+        }
+        event
+    }
+
+    fn round_staged(&mut self) {
+        test_delay("NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS");
     }
 }
 
-/// Test-only delay, in debug builds only: when `NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS` is set, a
-/// prefetch session that sees the hook close `stdin` sleeps that many milliseconds before it
-/// cleans up its staging trees, so a test can check the hook waits for that cleanup. Release builds
-/// ignore the variable.
-fn test_session_close_delay() {
+/// See [`test_delay`].
+fn delay_event_for_tests(event: &Result<PrefetchEvent, GitSessionError>) {
+    if matches!(event, Err(GitSessionError::Closed)) {
+        test_delay("NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS");
+    }
+}
+
+/// Test-only delays of a prefetch session, in debug builds only: sleeps for the milliseconds in
+/// `var`, so a test can hold the session at one step past the hook's timeout. Release builds
+/// ignore the variables. Each delay it applies is logged on `stderr`, so a test can check it held
+/// the session.
+///
+/// - `NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS`: once the hook closed `stdin`, before the session
+///   cleans up its staging trees.
+/// - `NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS`: once the session staged the packages of a round
+///   the hook reported fetched, before it plans again.
+/// - `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS`: once the hook let the session publish, before
+///   its first swap.
+fn test_delay(var: &str) {
     if !cfg!(debug_assertions) {
         return;
     }
-    let Some(ms) = std::env::var("NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS")
+    let Some(ms) = std::env::var(var)
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
     else {
         return;
     };
+    errln!("[npm-reflink] test delay: {var}={ms}");
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
@@ -870,11 +1034,41 @@ fn home_dir_from_env() -> Option<OsString> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command};
+    use super::{Cli, Command, is_publication_grant, parse_staging_tag};
 
     #[test]
     fn cli_command_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn staging_tags_are_lowercase_hex_only() {
+        assert!(parse_staging_tag("0123456789abcdef").is_ok());
+        for bad in [
+            "",
+            "0123456789abcde",
+            "0123456789ABCDEF",
+            "0123456789abcdeg",
+            "../../0123456789ab",
+            "0123456789abcdef-1",
+        ] {
+            assert!(parse_staging_tag(bad).is_err(), "{bad}");
+        }
+        assert!(parse_staging_tag(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn only_an_exact_publish_line_grants_publication() {
+        assert!(is_publication_grant(r#"{"publish":true}"#));
+        for line in [
+            r#"{"publish":false}"#,
+            r#"{"publish":"true"}"#,
+            r#"{"publish":true,"stored":"sha512-AA=="}"#,
+            r#"{"fetched":true}"#,
+            "publish",
+        ] {
+            assert!(!is_publication_grant(line), "{line}");
+        }
     }
 
     #[test]

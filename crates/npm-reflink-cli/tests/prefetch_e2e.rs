@@ -1088,6 +1088,149 @@ fn a_workspace_added_during_the_prefetch_still_falls_back() {
     assert_eq!(workspace_staging_trees(&project), Vec::<String>::new());
 }
 
+/// The session outlives `NPM_REFLINK_TIMEOUT_MS` after the last download (held once it staged
+/// every package, before it plans again), with a recursive workspace glob (`packages/**`) and staging
+/// trees beside the root's and the workspace's `node_modules`. The hook ends it with `SIGTERM`,
+/// then removes exactly the staging trees it announced before npm starts: npm, which would read a
+/// leftover tree under `packages/` as a workspace and fail, gives the outcome and the trees plain
+/// `npm ci` gives.
+#[test]
+fn a_timeout_after_the_downloads_removes_the_staging_trees_before_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(packages_with_workspace_dep(), &[]);
+    let vanilla = f.project("vanilla");
+    nest_in_recursive_workspace(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    let v = run(&mut f.npm(&vanilla, &vanilla_cache, CI), None);
+    assert_ok(&v, "vanilla npm ci");
+    f.take_requests();
+
+    let project = f.project("hooked");
+    nest_in_recursive_workspace(&project);
+    // Unrelated staging-like folders: a dead process's tree beside the workspace's
+    // `node_modules`, and a live one's at the root. The hook must not touch either.
+    let foreign = [
+        project.join("packages/ws/node_modules.npm-reflink-tmp-99999999"),
+        project.join(format!(
+            "node_modules.npm-reflink-tmp-{}",
+            std::process::id()
+        )),
+    ];
+    for dir in &foreign {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let env = [
+        ("NPM_REFLINK_TIMEOUT_MS", "3000"),
+        ("NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS", "8000"),
+    ];
+    let child = f
+        .hooked(&project, &cache, &store, CI, &env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // While the session is held, `ws-dep` is staged inside the glob, with its `package.json`.
+    let start = Instant::now();
+    loop {
+        let trees = workspace_staging_trees(&project);
+        if trees.iter().any(|tree| {
+            tree.starts_with("packages/ws/")
+                && project.join(tree).join("ws-dep/package.json").is_file()
+        }) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no staged ws-dep: {trees:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let h = child.wait_with_output().unwrap();
+    let log = stderr(&h);
+    for dir in &foreign {
+        assert!(dir.is_dir(), "{} was removed\n{log}", dir.display());
+        fs::remove_dir(dir).unwrap();
+    }
+    assert_eq!(h.status.code(), v.status.code(), "{log}");
+    assert!(
+        log.contains("test delay: NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS=8000"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hook fallback: terminated by signal SIGTERM"),
+        "{log}"
+    );
+    assert!(
+        log.contains("prefetch session: removing 2 staging trees the run left behind"),
+        "{log}"
+    );
+    assert!(!log.contains("fast-path status=done"), "{log}");
+    for dir in ["node_modules", "packages/ws/node_modules"] {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join(dir)),
+            &snapshot_tree(&project.join(dir)),
+            false,
+        );
+    }
+    assert_eq!(workspace_staging_trees(&project), Vec::<String>::new());
+}
+
+/// The session outlives `NPM_REFLINK_TIMEOUT_MS` while it publishes (held after the hook let it,
+/// before its first swap): the hook never ends a run between its swaps, so the install finishes on
+/// the Fast-Path with plain `npm ci`'s tree.
+#[test]
+fn a_timeout_while_the_session_publishes_lets_it_finish() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(packages_with_workspace_dep(), &[]);
+    let vanilla = f.project("vanilla");
+    nest_in_recursive_workspace(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    f.take_requests();
+
+    let project = f.project("hooked");
+    nest_in_recursive_workspace(&project);
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let env = [
+        ("NPM_REFLINK_TIMEOUT_MS", "3000"),
+        ("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS", "5000"),
+    ];
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &env), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(
+        log.contains("prefetch session: publication granted in "),
+        "{log}"
+    );
+    assert!(
+        log.contains("test delay: NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS=5000"),
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(
+        log.contains("prefetch session: adopted 5 nodes staged early"),
+        "{log}"
+    );
+    for dir in ["node_modules", "packages/ws/node_modules"] {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join(dir)),
+            &snapshot_tree(&project.join(dir)),
+            true,
+        );
+    }
+    assert_eq!(workspace_staging_trees(&project), Vec::<String>::new());
+}
+
 /// A failed download while the session needs longer to clean up than `NPM_REFLINK_TIMEOUT_MS`:
 /// the hook still waits for it to remove its staging tree before npm starts, instead of ending it
 /// with a signal halfway through.

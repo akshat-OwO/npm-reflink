@@ -8672,7 +8672,14 @@ function installExtractHook(
     // the run then sees `stdin` close when the hook exits, and cleans up before it exits.
     // `release()` ends `stdin` without a signal, `interrupt(signal)` sends one, and `stop(kill)`
     // ends the run and waits for it to exit.
-    const startSession = (flags, detached = false) => {
+    //
+    // With `stagingTag` (passed as `--staging-tag`), the run announces each staging tree before it
+    // creates it (`{"notice":"staging"}`), and asks before its first swap (`{"notice":"publishing"}`).
+    // The hook lets it publish unless it already decided to end the run, and from then on never
+    // ends it with a signal: a run cut short between its swaps would leave a mixed tree. Once a run
+    // that never published has exited, `reclaim()` removes the staging trees it announced and left
+    // behind (it was killed or crashed), so npm never sees them.
+    const startSession = (flags, detached = false, stagingTag = null) => {
       const args = fpArgs.slice();
       const sep = args.indexOf('--');
       args.splice(sep === -1 ? args.length : sep, 0, ...flags);
@@ -8684,6 +8691,13 @@ function installExtractHook(
       let failure = null;
       let exit = null;
       let timer = null;
+      // The staging trees the run announced, as absolute paths.
+      const announced = new Set();
+      // `granted`: the hook let the run publish. `publishing`: it did, and the run hasn't answered
+      // since. `withdrawn`: the hook ends the run, which may then publish nothing.
+      let granted = false;
+      let publishing = false;
+      let withdrawn = false;
       const settle = () => {
         while (waiting.length > 0 && (answers.length > 0 || failure)) {
           waiting.shift()(answers.length > 0 ? answers.shift() : { error: failure });
@@ -8700,6 +8714,66 @@ function installExtractHook(
         settle();
       };
       let child = null;
+      // Ends the run with `SIGTERM`, unless it publishes.
+      const terminate = () => {
+        if (publishing || !child || exit) {
+          return;
+        }
+        withdrawn = true;
+        child.kill('SIGTERM');
+      };
+      // The absolute path of a staging tree the run announced as `rel` (relative to `cwd`), or
+      // `null` unless it is a plain path under `cwd` named with this run's PID and `stagingTag`
+      // (`<name>.npm-reflink-tmp-<pid>-<tag>`, with an optional `-<n>`).
+      const ownedStagingPath = (rel) => {
+        if (typeof rel !== 'string' || rel.length === 0 || rel.length > 4096) {
+          return null;
+        }
+        const parts = rel.split('/');
+        const plain = (part) =>
+          part !== '' &&
+          part !== '.' &&
+          part !== '..' &&
+          !/[\\\0]/.test(part) &&
+          !(process.platform === 'win32' && part.includes(':'));
+        if (!parts.every(plain)) {
+          return null;
+        }
+        const name = parts[parts.length - 1];
+        const marker = `.npm-reflink-tmp-${child.pid}-${stagingTag}`;
+        const at = name.indexOf(marker);
+        if (at <= 0 || !/^(?:-[0-9]+)?$/.test(name.slice(at + marker.length))) {
+          return null;
+        }
+        const root = path.resolve(cwd);
+        const abs = path.resolve(root, ...parts);
+        const back = path.relative(root, abs);
+        if (!back || back.startsWith('..') || path.isAbsolute(back)) {
+          return null;
+        }
+        return abs;
+      };
+      const onNotice = (notice) => {
+        if (!stagingTag || !child) {
+          return;
+        }
+        if (notice.notice === 'staging') {
+          const abs = ownedStagingPath(notice.path);
+          if (abs) {
+            announced.add(abs);
+          } else {
+            debugLog(`prefetch session: ignored a staging notice for ${JSON.stringify(notice.path)}`);
+          }
+        } else if (notice.notice === 'publishing' && !withdrawn && !exit) {
+          granted = true;
+          publishing = true;
+          try {
+            child.stdin.write('{"publish":true}\n');
+          } catch (err) {
+            fail(`write failed (${err && err.message})`);
+          }
+        }
+      };
       try {
         child = spawn(bin, args, {
           stdio: ['pipe', 'pipe', debug ? 'inherit' : 'ignore'],
@@ -8732,12 +8806,18 @@ function installExtractHook(
           buffered += chunk;
           let newline = buffered.indexOf('\n');
           while (newline !== -1) {
-            answered += 1;
             const answer = parseAnswer(buffered.slice(0, newline));
-            showAnswerProgress(answer.result);
-            answers.push(answer);
             buffered = buffered.slice(newline + 1);
             newline = buffered.indexOf('\n');
+            const result = answer.result;
+            if (result && typeof result.notice === 'string' && !Object.hasOwn(result, 'status')) {
+              onNotice(result);
+              continue;
+            }
+            answered += 1;
+            publishing = false;
+            showAnswerProgress(result);
+            answers.push(answer);
           }
           if (buffered.length > 64 * 1024 * 1024) {
             fail('fast-path answer too large (ENOBUFS)');
@@ -8747,14 +8827,13 @@ function installExtractHook(
         });
       }
       // Resolves once the run has exited. With `force`, a run still alive after `timeout` gets
-      // `SIGTERM`. Without it the hook waits for as long as the run takes: a run whose `stdin`
-      // closed is cleaning up (parking or removing its staging trees), and a signal then would
-      // leave them beside the `node_modules` npm is about to build.
+      // `SIGTERM`, unless it publishes. Without it the hook waits for as long as the run takes: a
+      // run whose `stdin` closed is cleaning up (parking or removing its staging trees).
       const exited = (force = true) => {
         if (exit || !child) {
           return Promise.resolve();
         }
-        const killer = force ? setTimeout(() => child.kill('SIGTERM'), timeout) : null;
+        const killer = force ? setTimeout(terminate, timeout) : null;
         return new Promise((resolve) => exitWaiting.push(resolve)).finally(() => {
           if (killer) {
             clearTimeout(killer);
@@ -8772,13 +8851,17 @@ function installExtractHook(
         get failure() {
           return failure;
         },
+        // Whether the run is publishing: the hook let it, and it hasn't answered since.
+        get publishing() {
+          return publishing;
+        },
         next() {
           return new Promise((resolve) => {
             waiting.push(resolve);
             if (!timer && child && !exit) {
               timer = setTimeout(() => {
                 timer = null;
-                child.kill('SIGTERM');
+                terminate();
               }, timeout);
             }
             settle();
@@ -8809,7 +8892,7 @@ function installExtractHook(
           if (child && !exit) {
             try {
               child.stdin.end();
-              child.kill();
+              terminate();
             } catch {
               // It is exiting anyway.
             }
@@ -8821,6 +8904,7 @@ function installExtractHook(
             timer = null;
           }
           if (child && !exit) {
+            withdrawn = true;
             try {
               child.stdin.end();
             } catch {
@@ -8830,7 +8914,8 @@ function installExtractHook(
         },
         // Ends the run (`close()` with `kill`, `release()` otherwise) and resolves once it has
         // exited, so whatever it cleans up is gone before npm starts. A released run sees `stdin`
-        // close and cleans up before it exits, so no timer cuts that cleanup short.
+        // close and cleans up before it exits, so no timer cuts that cleanup short. Then removes
+        // what a run that never published left behind (`reclaim()`).
         async stop(kill) {
           if (kill) {
             this.close();
@@ -8838,9 +8923,16 @@ function installExtractHook(
             this.release();
           }
           await exited(kill);
+          this.reclaim();
         },
+        // Resolves once the run has exited, however long it takes.
+        whenExited() {
+          return exited(false);
+        },
+        // Sends `signal`, unless the run publishes.
         interrupt(signal) {
-          if (child && !exit) {
+          if (child && !exit && !publishing) {
+            withdrawn = true;
             try {
               child.kill(signal);
             } catch {
@@ -8848,12 +8940,38 @@ function installExtractHook(
             }
           }
         },
+        // Once a run that never published has exited, removes each staging tree it announced
+        // that is still there (a signal or a crash ended it before it cleaned up), parked for the
+        // detached remover as the run parks its own. Only directories at the exact paths the run
+        // announced are touched. Returns how many it removed.
+        reclaim() {
+          if (!child || !exit || granted || announced.size === 0) {
+            return 0;
+          }
+          const left = [];
+          for (const abs of announced) {
+            try {
+              if (fs.lstatSync(abs).isDirectory()) {
+                left.push({ aside: abs, record: null });
+              }
+            } catch {
+              // Gone: the run removed or parked it.
+            }
+          }
+          announced.clear();
+          if (left.length > 0) {
+            debugLog(`prefetch session: removing ${left.length} staging trees the run left behind`);
+            discardTrees(fs, path, left, bin);
+          }
+          return left.length;
+        },
       };
     };
 
     // While a prefetch session's last run installs: a signal goes on to that run, which then ends
-    // as a run the hook waits for always has, and ends npm. Returns the function that stops
-    // listening.
+    // as a run the hook waits for always has, and ends npm once the run has exited and the hook
+    // removed what it left behind. A run that publishes gets no signal: it finishes its swaps
+    // first. Returns the function that stops listening.
     const forwardInterrupts = (session) => {
       const onSignal = new Map();
       const stopForwarding = () => {
@@ -8865,13 +8983,16 @@ function installExtractHook(
         const listener = () => {
           stopForwarding();
           session.interrupt(signal);
-          if (process.listenerCount(signal) === 0) {
-            try {
-              process.kill(process.pid, signal);
-            } catch {
-              process.exit(INTERRUPT_SIGNALS[signal]);
+          session.whenExited().then(() => {
+            session.reclaim();
+            if (process.listenerCount(signal) === 0) {
+              try {
+                process.kill(process.pid, signal);
+              } catch {
+                process.exit(INTERRUPT_SIGNALS[signal]);
+              }
             }
-          }
+          });
         };
         onSignal.set(signal, listener);
         process.on(signal, listener);
@@ -9411,8 +9532,16 @@ function installExtractHook(
         return { fallback: 'status=prefetch without packages' };
       }
       const prefetchStart = Date.now();
-      const session = first.earlyStaging
-        ? startSession(['--prefetch-session', ...prefetchArgs], true)
+      // The nonce in the session's staging names, so the hook can remove exactly its trees.
+      const stagingTag = first.earlyStaging
+        ? require('node:crypto').randomBytes(8).toString('hex')
+        : null;
+      const session = stagingTag
+        ? startSession(
+            ['--prefetch-session', '--staging-tag', stagingTag, ...prefetchArgs],
+            true,
+            stagingTag,
+          )
         : null;
       // Whether the session follows the rounds: it stops when it exits before the hook reported
       // a round fetched.
@@ -9485,6 +9614,7 @@ function installExtractHook(
           if (following && session.ended) {
             following = false;
             debugLog(`prefetch: session ended early (${session.failure}), running the Fast-Path again`);
+            session.reclaim();
           }
           let res;
           if (following) {

@@ -192,6 +192,67 @@ pub fn create_staging(target: &Path, umask: Umask) -> Result<PathBuf, FsError> {
     })
 }
 
+/// Like [`create_staging`], for a process that another one may have to clean up after: the hook
+/// ends a prefetch session with a signal when it runs past its timeout. Each name carries `tag`, a
+/// nonce the other process chose (`<name>.npm-reflink-tmp-<pid>-<tag>`, then `-<tag>-<n>`), so no
+/// other directory has it. `announce` receives each candidate path before the directory is
+/// created, so the other process knows every path a kill can leave behind. A candidate that
+/// already exists can only be one this process created and failed to remove, so it stays
+/// announced. An `announce` error creates nothing. `tag` must be ASCII alphanumeric.
+pub fn create_owned_staging(
+    target: &Path,
+    umask: Umask,
+    tag: &str,
+    announce: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf, FsError> {
+    let (parent, name) = validate_target_path(target)?;
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(FsError::InvalidDestination {
+            path: target.to_path_buf(),
+            reason: format!("staging tag `{tag}` is not ASCII alphanumeric"),
+        });
+    }
+    let pid = std::process::id();
+    for attempt in 0..MAX_STAGING_ATTEMPTS {
+        let candidate_name = if attempt == 0 {
+            format!("{name}{SWAP_TMP_MARKER}{pid}-{tag}")
+        } else {
+            format!("{name}{SWAP_TMP_MARKER}{pid}-{tag}-{attempt}")
+        };
+        let candidate = parent.join(candidate_name);
+        announce(&candidate).map_err(|source| FsError::Io {
+            operation: "announce_staging",
+            path: candidate.clone(),
+            source,
+        })?;
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                validate::apply_dir_permissions(&candidate, umask)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(FsError::Io {
+                    operation: "create_dir",
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(FsError::Io {
+        operation: "create_staging",
+        path: target.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted {MAX_STAGING_ATTEMPTS} attempts to create staging dir beside `{}`",
+                target.display()
+            ),
+        ),
+    })
+}
+
 /// Handle representing a single completed swap or displacement whose displaced previous tree has
 /// NOT yet been deleted.
 ///
@@ -901,6 +962,52 @@ mod tests {
         assert!(target.join(".cache").is_dir());
         assert!(!target.join("pkg").exists());
         assert_eq!(mode(&target), 0o750);
+    }
+
+    /// Each candidate is announced before it exists, a leftover with the same tag is skipped
+    /// (still announced), and an announce error or an unsafe tag creates nothing.
+    #[test]
+    fn owned_staging_announces_each_candidate_before_creating_it() {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("node_modules");
+        let pid = std::process::id();
+        let announced = std::sync::Mutex::new(Vec::new());
+        let announce = |path: &Path| {
+            announced
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), path.exists()));
+            Ok(())
+        };
+        let first = create_owned_staging(&target, TEST_UMASK, "ab12", &announce).unwrap();
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            format!("node_modules.npm-reflink-tmp-{pid}-ab12")
+        );
+        let second = create_owned_staging(&target, TEST_UMASK, "ab12", &announce).unwrap();
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            format!("node_modules.npm-reflink-tmp-{pid}-ab12-1")
+        );
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec![
+                (first.clone(), false),
+                (first.clone(), true),
+                (second, false)
+            ]
+        );
+        let refused = |_: &Path| Err(io::Error::other("hook gone"));
+        let other = root.path().join("ws/node_modules");
+        fs::create_dir_all(root.path().join("ws")).unwrap();
+        assert!(create_owned_staging(&other, TEST_UMASK, "ab12", &refused).is_err());
+        assert_eq!(fs::read_dir(root.path().join("ws")).unwrap().count(), 0);
+        for tag in ["", "a/b", "a-b", ".."] {
+            assert!(create_owned_staging(&other, TEST_UMASK, tag, &announce).is_err());
+        }
+        assert_eq!(fs::read_dir(root.path().join("ws")).unwrap().count(), 0);
+        // A dead owner's leftover is still swept by the PID it names.
+        assert!(parse_leading_pid(&format!("{pid}-ab12-1")) == Some(pid));
     }
 
     #[test]
