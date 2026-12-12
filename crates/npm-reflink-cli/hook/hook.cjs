@@ -8748,7 +8748,7 @@ function installExtractHook(
         const root = path.resolve(cwd);
         const abs = path.resolve(root, ...parts);
         const back = path.relative(root, abs);
-        if (!back || back.startsWith('..') || path.isAbsolute(back)) {
+        if (!back || back === '..' || back.startsWith('..' + path.sep) || path.isAbsolute(back)) {
           return null;
         }
         return abs;

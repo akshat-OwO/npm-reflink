@@ -907,13 +907,15 @@ fn packages_with_workspace_dep() -> Vec<Pkg> {
     packages
 }
 
-/// Makes `project` a workspace root with `workspaces: ["packages/**"]` and the workspace
-/// `packages/ws` (`ws-pkg`), which depends on `ws-dep`, locked under the workspace's own
+/// The two leading dots are part of a directory name. Cleanup must distinguish it from a
+/// parent component (`..`) when checking that a staging tree belongs to this project.
+/// Makes `project` a workspace root with `workspaces: ["..packages/**"]` and the workspace
+/// `..packages/ws` (`ws-pkg`), which depends on `ws-dep`, locked under the workspace's own
 /// `node_modules`. The prefetch session stages `ws-dep` in a staging tree beside that
 /// `node_modules`, inside the recursive glob.
 #[cfg(test)]
 fn nest_in_recursive_workspace(project: &Path) {
-    let ws = project.join("packages/ws");
+    let ws = project.join("..packages/ws");
     fs::create_dir_all(&ws).unwrap();
     let manifest = serde_json::json!({
         "name": "ws-pkg",
@@ -933,7 +935,7 @@ fn nest_in_recursive_workspace(project: &Path) {
         .unwrap()
         .remove("ws-dep")
         .unwrap();
-    root["workspaces"] = serde_json::json!(["packages/**"]);
+    root["workspaces"] = serde_json::json!(["..packages/**"]);
     fs::write(&root_path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
     let lock_path = project.join("package-lock.json");
     let mut lock: serde_json::Value =
@@ -944,14 +946,14 @@ fn nest_in_recursive_workspace(project: &Path) {
         .unwrap()
         .remove("ws-dep")
         .unwrap();
-    packages[""]["workspaces"] = serde_json::json!(["packages/**"]);
+    packages[""]["workspaces"] = serde_json::json!(["..packages/**"]);
     let dep = packages.remove("node_modules/ws-dep").unwrap();
-    packages.insert("packages/ws/node_modules/ws-dep".to_owned(), dep);
+    packages.insert("..packages/ws/node_modules/ws-dep".to_owned(), dep);
     packages.insert(
         "node_modules/ws-pkg".to_owned(),
-        serde_json::json!({ "resolved": "packages/ws", "link": true }),
+        serde_json::json!({ "resolved": "..packages/ws", "link": true }),
     );
-    packages.insert("packages/ws".to_owned(), manifest);
+    packages.insert("..packages/ws".to_owned(), manifest);
     fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
 }
 
@@ -960,14 +962,14 @@ fn nest_in_recursive_workspace(project: &Path) {
 fn workspace_staging_trees(project: &Path) -> Vec<String> {
     let mut trees = staging_trees(project);
     trees.extend(
-        staging_trees(&project.join("packages/ws"))
+        staging_trees(&project.join("..packages/ws"))
             .into_iter()
-            .map(|tree| format!("packages/ws/{tree}")),
+            .map(|tree| format!("..packages/ws/{tree}")),
     );
     trees
 }
 
-/// A cold `npm ci` with a recursive workspace glob (`packages/**`) and a package locked under a
+/// A cold `npm ci` with a recursive workspace glob (`..packages/**`) and a package locked under a
 /// workspace's `node_modules`: the session stages that package in a sibling of the workspace's
 /// `node_modules`, inside the glob. The run after the downloads must not read it as a workspace:
 /// it takes the Fast-Path, adopts every staged node, and gives the tree plain `npm ci` gives.
@@ -986,7 +988,7 @@ fn a_recursive_workspace_glob_skips_the_sessions_staging_trees() {
     );
     assert!(
         vanilla
-            .join("packages/ws/node_modules/ws-dep/package.json")
+            .join("..packages/ws/node_modules/ws-dep/package.json")
             .is_file()
     );
     f.take_requests();
@@ -1005,7 +1007,7 @@ fn a_recursive_workspace_glob_skips_the_sessions_staging_trees() {
         log.contains("prefetch session: adopted 5 nodes staged early"),
         "{log}"
     );
-    for dir in ["node_modules", "packages/ws/node_modules"] {
+    for dir in ["node_modules", "..packages/ws/node_modules"] {
         assert_trees_match_npm(
             &snapshot_tree(&vanilla.join(dir)),
             &snapshot_tree(&project.join(dir)),
@@ -1029,7 +1031,7 @@ fn a_workspace_added_during_the_prefetch_still_falls_back() {
         &[("beta-pkg", Serve::Held(Arc::clone(&released)))],
     );
     let add_extra = |project: &Path| {
-        let extra = project.join("packages/extra");
+        let extra = project.join("..packages/extra");
         fs::create_dir_all(&extra).unwrap();
         fs::write(
             extra.join("package.json"),
@@ -1089,10 +1091,10 @@ fn a_workspace_added_during_the_prefetch_still_falls_back() {
 }
 
 /// The session outlives `NPM_REFLINK_TIMEOUT_MS` after the last download (held once it staged
-/// every package, before it plans again), with a recursive workspace glob (`packages/**`) and staging
+/// every package, before it plans again), with a recursive workspace glob (`..packages/**`) and staging
 /// trees beside the root's and the workspace's `node_modules`. The hook ends it with `SIGTERM`,
 /// then removes exactly the staging trees it announced before npm starts: npm, which would read a
-/// leftover tree under `packages/` as a workspace and fail, gives the outcome and the trees plain
+/// leftover tree under `..packages/` as a workspace and fail, gives the outcome and the trees plain
 /// `npm ci` gives.
 #[test]
 fn a_timeout_after_the_downloads_removes_the_staging_trees_before_npm() {
@@ -1112,7 +1114,7 @@ fn a_timeout_after_the_downloads_removes_the_staging_trees_before_npm() {
     // Unrelated staging-like folders: a dead process's tree beside the workspace's
     // `node_modules`, and a live one's at the root. The hook must not touch either.
     let foreign = [
-        project.join("packages/ws/node_modules.npm-reflink-tmp-99999999"),
+        project.join("..packages/ws/node_modules.npm-reflink-tmp-99999999"),
         project.join(format!(
             "node_modules.npm-reflink-tmp-{}",
             std::process::id()
@@ -1138,7 +1140,7 @@ fn a_timeout_after_the_downloads_removes_the_staging_trees_before_npm() {
     loop {
         let trees = workspace_staging_trees(&project);
         if trees.iter().any(|tree| {
-            tree.starts_with("packages/ws/")
+            tree.starts_with("..packages/ws/")
                 && project.join(tree).join("ws-dep/package.json").is_file()
         }) {
             break;
@@ -1169,7 +1171,7 @@ fn a_timeout_after_the_downloads_removes_the_staging_trees_before_npm() {
         "{log}"
     );
     assert!(!log.contains("fast-path status=done"), "{log}");
-    for dir in ["node_modules", "packages/ws/node_modules"] {
+    for dir in ["node_modules", "..packages/ws/node_modules"] {
         assert_trees_match_npm(
             &snapshot_tree(&vanilla.join(dir)),
             &snapshot_tree(&project.join(dir)),
@@ -1221,7 +1223,7 @@ fn a_timeout_while_the_session_publishes_lets_it_finish() {
         log.contains("prefetch session: adopted 5 nodes staged early"),
         "{log}"
     );
-    for dir in ["node_modules", "packages/ws/node_modules"] {
+    for dir in ["node_modules", "..packages/ws/node_modules"] {
         assert_trees_match_npm(
             &snapshot_tree(&vanilla.join(dir)),
             &snapshot_tree(&project.join(dir)),
