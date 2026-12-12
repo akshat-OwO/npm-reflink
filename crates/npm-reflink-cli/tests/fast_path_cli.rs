@@ -20,21 +20,6 @@ mod common;
 use common::*;
 
 #[test]
-fn help_hides_fast_path_subcommand() {
-    let out = Command::new(bin_path()).arg("--help").output().unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("fast-path"),
-        "help output should hide `fast-path`: {stdout}"
-    );
-    assert!(
-        !stdout.contains("reap-trash"),
-        "help output should hide `reap-trash`: {stdout}"
-    );
-}
-
-#[test]
 fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();

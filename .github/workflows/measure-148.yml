@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [base, head, compile-cache]
+        revision: [base, head, uncached]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,7 +61,7 @@ jobs:
             version=$(npm --version)
             export NPM_REFLINK_TEST_NPM_VERSION="$version"
           fi
-          if [[ "$REVISION" == compile-cache ]]; then
+          if [[ "$REVISION" == head ]]; then
             export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile"
           fi
           result=0
@@ -85,15 +85,16 @@ jobs:
               path.write_text(source.replace(anchor, anchor + profile, 1))
           PY
       - name: Rust and V8 coverage
-        if: always() && matrix.revision != 'compile-cache'
+        if: always() && matrix.revision != 'uncached'
         run: |
           npm install --prefix "$RUNNER_TEMP/report" --ignore-scripts --no-audit --no-fund v8-to-istanbul@9
           mkdir "$RUNNER_TEMP/v8"
           result=0
           NODE_V8_COVERAGE="$RUNNER_TEMP/v8" cargo +nightly-2026-11-20 llvm-cov --workspace --branch --no-report --no-fail-fast || result=$?
-          cargo +nightly-2026-11-20 llvm-cov report --branch --summary-only --json --output-path "$RUNNER_TEMP/rust.json"
+          cargo +nightly-2026-11-20 llvm-cov report --branch --json --output-path "$RUNNER_TEMP/rust.json"
           jq '.data[0].totals | {lines,branches}' "$RUNNER_TEMP/rust.json"
           jq -r '.data[0].files[] | select(.filename|contains("/src/")) | [.filename,.summary.lines.covered,.summary.branches.covered] | @tsv' "$RUNNER_TEMP/rust.json"
+          jq -c '.data[0].files[] | select(.filename|endswith("/src/worker.rs")) | [.branches[] | [.[0],.[1],(.[4]>0),(.[5]>0)]]' "$RUNNER_TEMP/rust.json"
           export HOOK_DIR="$RUNNER_TEMP/render"
           HOME="$HOOK_DIR" target/llvm-cov-target/debug/npm-reflink hook path
           cd "$RUNNER_TEMP/report"
@@ -173,5 +174,8 @@ jobs:
               fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path \
               bins_stored_without_execute_bits_keep_npm_modes \
               real_npm_ci_and_install_unnormalized_bin_parity \
+              hook_npm_path_progress_follows_npms_color_setting \
+              nested_restore_orders_hits_and_recovers_from_interrupted_swaps \
+              git_preparation_recovers_before_and_after_publication \
               git_dependencies_take_the_fast_path_once_recorded
           done

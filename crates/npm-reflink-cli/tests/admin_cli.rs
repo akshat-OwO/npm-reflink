@@ -66,6 +66,36 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[test]
+fn cli_without_arguments_is_silent_and_help_lists_public_commands() {
+    let sb = Sandbox::new();
+    let startup = sb.run(&[], &[]);
+    assert!(startup.status.success(), "{startup:?}");
+    assert!(
+        startup.stdout.is_empty() && startup.stderr.is_empty(),
+        "{startup:?}"
+    );
+    let help = sb.ok(&["--help"], &[]);
+    let commands: Vec<_> = help
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for public in ["enable", "disable", "status", "gc", "doctor", "hook"] {
+        assert!(commands.contains(&public), "missing {public}: {help}");
+    }
+    for internal in [
+        "plan",
+        "fast-path",
+        "worker",
+        "reap-trash",
+        "rollback-publication",
+        "relink-bins",
+        "ingest-stream",
+    ] {
+        assert!(!help.contains(internal), "exposed {internal}: {help}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn enable_twice_then_disable_restores_original_bytes() {

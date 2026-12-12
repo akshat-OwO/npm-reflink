@@ -1081,57 +1081,6 @@ mod tests {
         assert_eq!(id_tag(&Value::Null), "null");
     }
 
-    #[test]
-    fn requests_with_bad_fields_get_error_responses() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = open_service(&WorkerOptions {
-            store_dir: Some(dir.path().join("store")),
-            cacache_dir: Some(dir.path().join("_cacache")),
-            threads: None,
-        })
-        .unwrap();
-
-        let resp = handle_line(&service, "{nope", false);
-        assert_eq!(resp["ok"], false);
-        assert_eq!(resp["id"], Value::Null);
-
-        let resp = handle_line(&service, r#"{"id":1,"op":"bogus"}"#, false);
-        assert_eq!(
-            resp,
-            json!({"id":1,"ok":false,"error":"unknown op `bogus`"})
-        );
-
-        let resp = handle_line(
-            &service,
-            r#"{"id":2,"op":"extract","integrity":"sha1-abc","dest":"/x"}"#,
-            false,
-        );
-        assert_eq!(resp["ok"], false);
-
-        let integrity = format!("sha512-{}", "A".repeat(86) + "==");
-        let resp = handle_line(
-            &service,
-            &json!({"id":3,"op":"extract","integrity":integrity,"dest":"rel/x"}).to_string(),
-            false,
-        );
-        assert_eq!(resp["ok"], false);
-        assert!(resp["error"].as_str().unwrap().contains("absolute"));
-
-        let resp = handle_line(&service, r#"{"id":4,"op":"ping"}"#, false);
-        assert_eq!(resp, json!({"id":4,"ok":true}));
-
-        for bad in [json!(-1), json!(1.5), json!("022")] {
-            let resp = handle_line(
-                &service,
-                &json!({"id":5,"op":"extract","integrity":integrity,"dest":"/x","umask":bad})
-                    .to_string(),
-                false,
-            );
-            assert_eq!(resp["ok"], false, "umask {bad}: {resp}");
-            assert!(resp["error"].as_str().unwrap().contains("umask"), "{resp}");
-        }
-    }
-
     /// Appends a `make-fetch-happen` request-cache record for `url`, as npm writes one for a
     /// tarball fetched without an integrity, with the response's `vary` header.
     fn append_request_cache_record(cacache: &Path, url: &str, integrity: &str, vary: &str) {

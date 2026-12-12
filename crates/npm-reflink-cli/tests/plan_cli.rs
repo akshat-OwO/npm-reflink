@@ -21,17 +21,6 @@ fn bin_path() -> PathBuf {
 }
 
 #[test]
-fn help_hides_plan_subcommand() {
-    let out = Command::new(bin_path()).arg("--help").output().unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("plan"),
-        "help output should hide `plan`: {stdout}"
-    );
-}
-
-#[test]
 fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     let empty_home = TempDir::new().unwrap();
 

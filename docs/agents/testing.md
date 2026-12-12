@@ -10,6 +10,8 @@ For a bug, run the smallest reproducer against the broken code. Check that it fa
 - A mock that returns the expected tree, a search for a line of source, or a second copy of the implementation in the assertion proves little. Assert an independent result, such as the target of a competing bin link.
 - Check the failure path too when it matters. For a rejected install, compare the exit code, diagnostic and state left on disk. A missing fixture or an early skip must not satisfy the assertion.
 
+Before keeping a negative assertion, check what happens with empty output. For example, verify that help lists public commands as well as hiding internal ones. Exercise JavaScript entry guards with accepted and rejected inputs. Counting occurrences of a condition in the source cannot tell whether it runs.
+
 ## Pay for real npm only where it adds evidence
 
 Use a table of core cases for parsing, planning, eligibility and cache keys. Use a temporary directory for filesystem behaviour. Run real npm when its resolver, environment, lifecycle scripts, output or resulting tree determines the answer. Prefer the local registry and the smallest fixture that reproduces it.
@@ -18,7 +20,7 @@ Count the processes a change starts, including probes, warm-ups, both sides of a
 
 For a new or expanded end-to-end case, report the extra npm launches and why a cheaper check misses the regression. Compare affected tests before and after with the same npm and runner. Use `cargo nextest run --workspace --no-fail-fast` for the CI workload. Record slow cases separately from elapsed time because tests overlap. Never assert a speed threshold in a test.
 
-When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case.
+When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage without `NODE_COMPILE_CACHE` so cached code cannot distort the report.
 
 ## Make the failure reproducible
 

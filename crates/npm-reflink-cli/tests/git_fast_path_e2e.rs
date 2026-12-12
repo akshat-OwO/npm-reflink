@@ -1339,10 +1339,21 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside(f: &Fixture, vanilla:
     assert!(!dir.join("node_modules/stale").exists(), "{log}");
     assert_project_matches(vanilla, &dir);
 
+    // A stale record must never authorize removing an unrelated directory.
+    // Reuse the reaped child's PID, just like the real record above.
+    let unrelated = f.tmp.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("keep"), b"untouched").unwrap();
+    fs::write(
+        records.join("unrelated.json"),
+        json!({"pid": child.id(), "aside": unrelated}).to_string(),
+    )
+    .unwrap();
     // The next install drops a record whose tree is gone.
     let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
     assert!(!log.contains("retired"), "{log}");
     assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
+    assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"untouched");
 }
 
 /// A record that can't be removed once the install published (`<store>/v2/aside/` turned

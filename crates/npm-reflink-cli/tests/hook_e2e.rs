@@ -1031,22 +1031,20 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
 
 #[cfg(unix)]
 fn run_in_pty(cmd: &Command) -> Option<Output> {
-    spawn_in_pty(cmd, None)?.wait_with_output().ok()
+    Some(spawn_in_pty(cmd, None, None)?.wait_with_output().unwrap())
 }
 
 /// Starts `cmd` on a pseudo-terminal, as [`run_in_pty`] does. With `ctrl_c`, once that file
 /// exists the terminal gets a `^C`, which sends SIGINT to the foreground process group, as
 /// pressing Ctrl-C does. The child exits with npm's code, or `-signal` encoded the way Python's
-/// `sys.exit` does (`254` for SIGINT).
+/// `sys.exit` does (`254` for SIGINT). If requested, signal the registry through
+/// `progress_seen` when the first Adding packages frame reaches the terminal.
 #[cfg(unix)]
-fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Child> {
-    if Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err_and(|_| true)
-    {
-        return None;
-    }
+fn spawn_in_pty(
+    cmd: &Command,
+    ctrl_c: Option<&Path>,
+    progress_seen: Option<&Path>,
+) -> Option<std::process::Child> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
@@ -1062,8 +1060,8 @@ fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Ch
     let py_script = r#"
 import fcntl, os, select, sys, termios
 
-trigger = sys.argv[1]
-argv = sys.argv[2:]
+trigger, progress_seen = sys.argv[1:3]
+argv = sys.argv[3:]
 fd, slave = os.openpty()
 pid = os.fork()
 if pid == 0:
@@ -1080,6 +1078,7 @@ chunks = []
 sent = False
 
 def read_ready(timeout):
+    global progress_seen
     try:
         r, _, _ = select.select([fd], [], [], timeout)
     except InterruptedError:
@@ -1092,6 +1091,11 @@ def read_ready(timeout):
         return False
     if data:
         chunks.append(data)
+        # One frame can span several reads.
+        if progress_seen != "-" and b"Adding packages" in b"".join(chunks):
+            with open(progress_seen, "w"):
+                pass
+            progress_seen = "-"
     return bool(data)
 
 while True:
@@ -1117,6 +1121,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
     py.arg("-c")
         .arg(py_script)
         .arg(ctrl_c.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
+        .arg(progress_seen.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
         .args(&argv)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1133,7 +1138,15 @@ sys.exit(os.waitstatus_to_exitcode(status))
             }
         }
     }
-    py.spawn().ok()
+    match py.spawn() {
+        Ok(child) => Some(child),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() =>
+        {
+            None
+        }
+        Err(err) => panic!("could not start Python PTY helper: {err}"),
+    }
 }
 
 #[test]
@@ -4417,7 +4430,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let trigger = scratch.path().join("press-ctrl-c");
     let mut first = npm();
     first.arg("install");
-    let Some(first) = spawn_in_pty(&first, Some(&trigger)) else {
+    let Some(first) = spawn_in_pty(&first, Some(&trigger), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -4495,7 +4508,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let mut ci = npm();
     ci.env("NPM_REFLINK_FAST_PATH", "0")
         .args(["ci", "--no-color"]);
-    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger)) else {
+    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -10371,7 +10384,7 @@ process.stdout.write(JSON.stringify(out));
 
 /// On npm's path, the progress display takes npm's resolved color: none with `color=false` from
 /// an npmrc, the command line or the environment, even when npm installs without a Fast-Path plan. The
-/// registry answers slowly, so the display has time to show.
+/// registry releases the tarball as soon as the terminal shows the progress line.
 #[cfg(unix)]
 #[test]
 fn hook_npm_path_progress_follows_npms_color_setting() {
@@ -10390,10 +10403,16 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         ("index.js", b"module.exports = 'slow';\n", 0o644),
     ]);
     let tarball = "/slow-pkg/-/slow-pkg-1.0.0.tgz";
+    let seen = scratch.path().join("progress-seen");
+    let marker = seen.clone();
     let registry = LocalTarballRegistry::serve(|_| {
         move |path: &str, _head: &str| {
             (path == tarball).then(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1_500));
+                // Bound the wait so a broken display still returns its output for the assertion.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !marker.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 RegistryReply {
                     headers: Vec::new(),
                     body: tgz.clone(),
@@ -10447,6 +10466,8 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         cmd.env("NPM_REFLINK_FAST_PATH", "0")
             .env("CI", "false")
             .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env_remove("NPM_CONFIG_PROGRESS")
             .env_remove("npm_config_color")
             .env_remove("NPM_CONFIG_COLOR")
             .env_remove("npm_config_progress")
@@ -10454,7 +10475,10 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
             .args(["ci", "--no-audit", "--no-fund"])
             .args(extra)
             .envs(env.iter().copied());
-        run_in_pty(&cmd).map(|out| {
+        spawn_in_pty(&cmd, None, Some(&seen)).map(|child| {
+            let out = child.wait_with_output().unwrap();
+            assert!(seen.exists(), "no progress frame for {extra:?}: {out:?}");
+            fs::remove_file(&seen).unwrap();
             assert!(
                 out.status.success(),
                 "npm ci {extra:?} failed: {}",

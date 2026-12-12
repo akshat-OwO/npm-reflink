@@ -1568,11 +1568,20 @@ fn linked_store_linked_workspace_scripts_match_vanilla() {
         // them in parallel here, so compare them sorted.
         for args in [&["install"][..], &["install", "--ignore-scripts"]] {
             let install = with(args);
-            let v_repeat = h.path(&format!("wsscripts-{tag}-{}-vanilla", args.len()));
+            // Continue the first repeat from the untouched reference above. The
+            // ignore-scripts case still starts from its own plain npm ci.
+            let v_repeat = if args.len() == 1 {
+                vanilla.clone()
+            } else {
+                let dir = h.path(&format!("wsscripts-{tag}-ignore-vanilla"));
+                copy_dir_recursive(&template, &dir);
+                h.vanilla(&dir, &ci);
+                dir
+            };
             let h_repeat = h.path(&format!("wsscripts-{tag}-{}-hooked", args.len()));
+            copy_dir_recursive(&template, &h_repeat);
+            h.vanilla(&h_repeat, &ci);
             for dir in [&v_repeat, &h_repeat] {
-                copy_dir_recursive(&template, dir);
-                h.vanilla(dir, &ci);
                 fs::remove_file(dir.join("scripts.log")).ok();
             }
             h.vanilla(&v_repeat, &install);

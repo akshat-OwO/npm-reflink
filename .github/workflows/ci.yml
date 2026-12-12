@@ -158,6 +158,8 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
 
+      # Share compiled JavaScript across npm processes in this step. The directory
+      # stays on the runner and never enters the Cargo cache or a coverage run.
       # Probe the selected npm once per step. Nextest starts a fresh process for every test.
       # Tests that compare against real npm run against a pinned npm major instead of whatever
       # the runner bundles. npm 10's `--dry-run --json` report has no per-package paths, so the
@@ -168,6 +170,7 @@ jobs:
         run: |
           PATH="$(scripts/e2e/install-npm.sh 10 "$RUNNER_TEMP/npm-10"):$PATH"
           npm_version="$(npm --version)"
+          export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile-$npm_version"
           NPM_REFLINK_TEST_NPM_VERSION="$npm_version" cargo nextest run --workspace --no-fail-fast
 
       - name: Run tests with npm 11
@@ -177,6 +180,7 @@ jobs:
         run: |
           PATH="$(scripts/e2e/install-npm.sh 11 "$RUNNER_TEMP/npm-11"):$PATH"
           npm_version="$(npm --version)"
+          export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile-$npm_version"
           NPM_REFLINK_TEST_NPM_VERSION="$npm_version" cargo nextest run --workspace --no-fail-fast
 
       - name: Run tests with npm@latest
@@ -186,6 +190,7 @@ jobs:
         run: |
           PATH="$(scripts/e2e/install-npm.sh latest "$RUNNER_TEMP/npm-latest"):$PATH"
           npm_version="$(npm --version)"
+          export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile-$npm_version"
           NPM_REFLINK_TEST_NPM_VERSION="$npm_version" cargo nextest run --workspace --no-fail-fast
 
   fs-linux:
