@@ -2568,10 +2568,11 @@ fn store_names(project: &Path) -> Vec<String> {
 }
 
 /// A linked install that reaches Arborist (no lockfile, so it falls back to npm's path) loads the
-/// hook's cached `getKey` and ends in the same tree, store names, Hidden Lockfile and
-/// `package-lock.json` as plain npm (ADR 0008).
+/// hook's cached `getKey` and its skip in `node.js`'s scan of top nodes, and ends in the same tree,
+/// store names, Hidden Lockfile and `package-lock.json` as plain npm (ADR 0008).
+/// `hook_tops_scan_skip_builds_the_same_trees_as_npm` checks the skip's trees node by node.
 #[test]
-fn linked_npm_path_caches_get_key_with_parity() {
+fn linked_npm_path_patches_arborist_with_parity() {
     if !assert_npm_available() {
         return;
     }
@@ -2616,6 +2617,13 @@ fn linked_npm_path_caches_get_key_with_parity() {
     } else {
         assert!(!stderr.contains("hook getKey cache applied"), "{stderr}");
     }
+    // Every npm from 10.0.0 to 12.2.3 ships the scan's text.
+    assert!(
+        stderr.contains("hook tops scan skip applied"),
+        "npm {:?} ships no scan of top nodes the hook knows; add the new text to the hook (ADR \
+         0008) or confirm npm no longer scans every top node:\n{stderr}",
+        npm_version()
+    );
     assert!(!store_names(&vanilla).is_empty());
     assert_eq!(store_names(&vanilla), store_names(&hooked), "store names");
     assert_eq!(
@@ -2623,5 +2631,5 @@ fn linked_npm_path_caches_get_key_with_parity() {
         fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
         "Hidden Lockfile"
     );
-    assert_dir_parity(&vanilla, &hooked, "linked getKey cache");
+    assert_dir_parity(&vanilla, &hooked, "linked Arborist patches");
 }
