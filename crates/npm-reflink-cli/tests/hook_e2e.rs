@@ -1029,7 +1029,7 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn run_in_pty(cmd: &Command) -> Option<Output> {
     Some(spawn_in_pty(cmd, None, None)?.wait_with_output().unwrap())
 }
