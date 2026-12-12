@@ -4143,31 +4143,133 @@ function patchIsolatedReifierSource(source) {
   );
 }
 
-// Puts the patched `isolated-reifier.js` in `require.cache` before the hook loads Arborist, whose
-// `lib/arborist/index.js` requires it at once. Anything unexpected leaves `require.cache` alone,
-// and Node loads npm's file.
-function preloadIsolatedReifier(fs, path, npmDir) {
+// npm's `Node#set root` (`@npmcli/arborist/lib/node.js`) scans every top node of the tree each time
+// a node joins it, looking for nodes that should become its children or fsChildren. Under
+// `install-strategy=linked`, each `node_modules/.store/<key>/node_modules/<pkg>` node has an
+// fsParent but no parent, so it stays a top node. Loading a large linked tree from its Hidden
+// Lockfile then runs the scan's body once per pair of nodes: 23 million times for `gutenberg`'s
+// 12,000 nodes. Each time it builds a string and compares paths that share a 100-character prefix,
+// which keeps Node's main thread busy for over a second on every `npm install` that reaches Arborist
+// in such a project. The hook loads a copy of `node.js` whose scan first skips, without building
+// anything, each top node that neither of the scan's checks can match, under the rules of ADR 0008.
+// The text below is npm's, byte for byte (npm 10.0.0-12.2.3).
+const TOPS_SCAN_TEXT = [
+  '      for (const child of root.tops) {',
+  '        const isChild = child.location === nmloc + child.name',
+  '        const isFsChild =',
+  '          dirname(child.path).startsWith(this.path) &&',
+  '          child !== this &&',
+  '          !child.parent &&',
+  '          (',
+  '            !child.fsParent ||',
+  '            child.fsParent === this ||',
+  '            dirname(this.path).startsWith(child.fsParent.path)',
+  '          )',
+  '',
+  '        if (!isChild && !isFsChild) {',
+  '          continue',
+  '        }',
+].join('\n');
+const TOPS_SCAN_HEADER = '      for (const child of root.tops) {';
+
+// `s.startsWith(prefix)` for two strings, comparing from the end of `prefix`: paths in a tree share
+// a long prefix, so a mismatch shows up within a few characters from the end.
+function npmReflinkStartsWith(s, prefix) {
+  if (s.length < prefix.length) {
+    return false;
+  }
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    if (s.charCodeAt(i) !== prefix.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the scan in `set root` may skip `child`, called with the scan's own `this.path`, `nmloc`
+// and `dirname`: true only when neither check of the matched text can hold, so npm's loop would
+// reach `continue` with nothing else done. The patched `node.js` gets this function's source and
+// `npmReflinkStartsWith`'s appended, so it must use nothing else from the hook.
+// - `isChild` needs `child.location === nmloc + child.name`, so `child.location` starts with
+//   `nmloc`.
+// - `isFsChild` needs `dirname(child.path).startsWith(this.path)`. Node's `path.dirname` returns
+//   `.` or a prefix of its argument, and `.` starts with no string but `` and `.`, so `child.path`
+//   starts with `this.path`.
+// Anything else (a value that isn't a string, a `this.path` of `` or `.`, a `dirname` that isn't
+// Node's) returns false, and npm's checks run as they are.
+function npmReflinkSkipTop(child, thisPath, nmloc, dirname) {
+  const state = npmReflinkSkipTop.state || (npmReflinkSkipTop.state = {});
+  if (state.dirname === undefined) {
+    state.dirname = require('node:path').dirname;
+  }
+  if (
+    dirname !== state.dirname ||
+    typeof thisPath !== 'string' ||
+    typeof nmloc !== 'string' ||
+    thisPath === '' ||
+    thisPath === '.' ||
+    typeof child !== 'object' ||
+    child === null
+  ) {
+    return false;
+  }
+  const childPath = child.path;
+  const location = child.location;
+  if (typeof childPath !== 'string' || typeof location !== 'string') {
+    return false;
+  }
+  return !npmReflinkStartsWith(location, nmloc) && !npmReflinkStartsWith(childPath, thisPath);
+}
+
+// `node.js` with the skip in the scan of top nodes, or `null` when `source` doesn't hold exactly one
+// copy of the scan's text. The skip goes on the scan's first line and the helpers after the last
+// line, so every line number stays the same.
+function patchArboristNodeSource(source) {
+  if (typeof source !== 'string' || source.includes('npmReflink')) {
+    return null;
+  }
+  if (countOf(source, TOPS_SCAN_TEXT) !== 1) {
+    return null;
+  }
+  const at = source.indexOf(TOPS_SCAN_TEXT);
+  const header =
+    `${TOPS_SCAN_HEADER} ` +
+    'if (npmReflinkSkipTop(child, this.path, nmloc, dirname)) { continue }';
+  return (
+    source.slice(0, at) +
+    header +
+    TOPS_SCAN_TEXT.slice(TOPS_SCAN_HEADER.length) +
+    source.slice(at + TOPS_SCAN_TEXT.length) +
+    `\n${npmReflinkStartsWith.toString()}\n${npmReflinkSkipTop.toString()}\n`
+  );
+}
+
+// Puts a patched copy of Arborist's `lib/<rel>` in `require.cache` before the hook loads Arborist,
+// which requires it at once. `label` names the patch in debug output. Anything unexpected leaves
+// `require.cache` alone, and Node loads npm's file.
+function preloadPatchedArboristFile(fs, path, npmDir, rel, patchSource, label) {
+  const name = path.basename(rel);
   let file;
   try {
     const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
-    file = path.join(arboristLib, 'arborist', 'isolated-reifier.js');
+    file = path.join(arboristLib, rel);
   } catch (err) {
-    debugLog(`getKey cache not applied: cannot resolve arborist (${err && err.message})`);
+    debugLog(`${label} not applied: cannot resolve arborist (${err && err.message})`);
     return;
   }
   if (require.cache[file]) {
-    debugLog('getKey cache not applied: isolated-reifier.js already loaded');
+    debugLog(`${label} not applied: ${name} already loaded`);
     return;
   }
   let patched = null;
   try {
-    patched = patchIsolatedReifierSource(fs.readFileSync(file, 'utf8'));
+    patched = patchSource(fs.readFileSync(file, 'utf8'));
   } catch (err) {
-    debugLog(`getKey cache not applied: cannot read isolated-reifier.js (${err && err.message})`);
+    debugLog(`${label} not applied: cannot read ${name} (${err && err.message})`);
     return;
   }
   if (patched === null) {
-    debugLog('getKey cache not applied: unsupported isolated-reifier.js');
+    debugLog(`${label} not applied: unsupported ${name}`);
     return;
   }
   const Module = require('node:module');
@@ -4180,10 +4282,23 @@ function preloadIsolatedReifier(fs, path, npmDir) {
     mod.loaded = true;
   } catch (err) {
     delete require.cache[file];
-    debugLog(`getKey cache not applied: ${err && err.message}`);
+    debugLog(`${label} not applied: ${err && err.message}`);
     return;
   }
-  debugLog('getKey cache applied');
+  debugLog(`${label} applied`);
+}
+
+// `node.js` first: `isolated-reifier.js` and every other Arborist module load it.
+function preloadArboristPatches(fs, path, npmDir) {
+  preloadPatchedArboristFile(fs, path, npmDir, 'node.js', patchArboristNodeSource, 'tops scan skip');
+  preloadPatchedArboristFile(
+    fs,
+    path,
+    npmDir,
+    path.join('arborist', 'isolated-reifier.js'),
+    patchIsolatedReifierSource,
+    'getKey cache',
+  );
 }
 
 // Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
@@ -7439,7 +7554,7 @@ function installExtractHook(
 
   // Loads Arborist, so it comes after the `@npmcli/run-script` and `bin-links` wrappers, and after
   // the Packument Index wrappers, since `isolated-reifier.js` loads `pacote`.
-  preloadIsolatedReifier(fs, path, npmDir);
+  preloadArboristPatches(fs, path, npmDir);
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
 
   // Wrap `Arborist.prototype.reify` so any fallback incremental install (`--install-strategy=nested`,
@@ -10084,8 +10199,8 @@ function installExtractHook(
 
 // For tests: requiring the hook outside npm installs nothing and exposes the config encoder and
 // loader, the build cache key inputs, the build cache planner of npm's path, Resolution Prefetch's
-// `allow-remote` exemption, the `getKey` cache patch, and the progress display's `display.js`
-// patch and line formatting.
+// `allow-remote` exemption, the `getKey` cache and tops scan patches, and the progress display's
+// `display.js` patch and line formatting.
 module.exports = {
   registryExemption,
   encodeConfigValue,
@@ -10101,6 +10216,8 @@ module.exports = {
   resultDeprecations,
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
+  patchArboristNodeSource,
+  TOPS_SCAN_TEXT,
   patchNpmDisplaySource,
   PROGRESS_METHOD_TEXTS,
   createInstallProgress,

@@ -10030,6 +10030,281 @@ process.stdout.write(JSON.stringify(out));
     }
 }
 
+/// The hook patches Arborist's `node.js` only for the exact scan of top nodes it knows (ADR 0008):
+/// the skip goes on the scan's first line, and nothing else moves.
+#[test]
+fn hook_patches_tops_scan_only_for_the_known_text() {
+    const SCRIPT: &str = r#"
+const { patchArboristNodeSource: patch, TOPS_SCAN_TEXT: text } = require(process.argv[1]);
+const sourceOf = (scan) => [
+  "const { dirname } = require('node:path')",
+  'class Node {',
+  '  set root (root) {',
+  "    const nmloc = 'node_modules/'",
+  scan,
+  '  }',
+  '}',
+  '',
+].join('\n');
+const original = sourceOf(text);
+const patched = patch(original);
+const lines = patched === null ? [] : patched.split('\n');
+const skip = ' if (npmReflinkSkipTop(child, this.path, nmloc, dirname)) { continue }';
+process.stdout.write(JSON.stringify({
+  applies: patched !== null,
+  sameLines: original
+    .split('\n')
+    .every((line, i) => line === lines[i] || line + skip === lines[i]),
+  changedLines: original.split('\n').filter((line, i) => line !== lines[i]),
+  repatch: patched === null ? null : patch(patched),
+  rejected: {
+    changedBody: patch(sourceOf(text.replace('child !== this', 'child != this'))),
+    duplicated: patch(sourceOf(`${text}\n${text}`)),
+    noScan: patch(sourceOf('')),
+    notString: patch(undefined),
+  },
+}));
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["applies"], true, "{report}");
+    assert_eq!(report["sameLines"], true, "{report}");
+    assert_eq!(
+        report["changedLines"],
+        serde_json::json!(["      for (const child of root.tops) {"]),
+        "{report}"
+    );
+    assert_eq!(report["repatch"], serde_json::Value::Null, "{report}");
+    for (case, value) in report["rejected"].as_object().unwrap() {
+        assert_eq!(
+            value,
+            &serde_json::Value::Null,
+            "{case} must not be patched"
+        );
+    }
+}
+
+/// With the hook's patched `node.js`, the active npm's Arborist builds the same trees as with its
+/// own: the same parent, fsParent, children, link targets and edges for every node, and the same
+/// top nodes. The trees mix the layouts the scan's two checks tell apart: nodes added before their
+/// parents and fsParents, links over folders that already hold nodes, `.store` nodes under
+/// `install-strategy=linked`, sibling folders where one name extends the other (`/foo` and
+/// `/foo-bar`), and subtrees moved to another root.
+#[test]
+fn hook_tops_scan_skip_builds_the_same_trees_as_npm() {
+    const SCRIPT: &str = r#"
+const path = require('node:path');
+const Module = require('node:module');
+const fs = require('node:fs');
+const [hookFile, arboristLib, mode] = process.argv.slice(1);
+const nodeFile = path.join(arboristLib, 'node.js');
+if (mode === 'patched') {
+  const { patchArboristNodeSource } = require(hookFile);
+  const source = patchArboristNodeSource(fs.readFileSync(nodeFile, 'utf8'));
+  if (source === null) {
+    throw new Error(`the active npm's node.js has no known scan of top nodes: ${nodeFile}`);
+  }
+  const mod = new Module(nodeFile, null);
+  mod.filename = nodeFile;
+  mod.paths = Module._nodeModulePaths(arboristLib);
+  require.cache[nodeFile] = mod;
+  mod._compile(source, nodeFile);
+  mod.loaded = true;
+}
+const Node = require(nodeFile);
+const Link = require(path.join(arboristLib, 'link.js'));
+
+const base = path.resolve('/npm-reflink-tops');
+const at = (rel) => path.join(base, ...rel.split('/'));
+const describe = (root) => {
+  const loc = (node) => (node ? node.location : null);
+  const nodes = [...root.inventory.values()]
+    .sort((a, b) => (a.location < b.location ? -1 : a.location > b.location ? 1 : 0))
+    .map((node) => [
+      node.location,
+      node.isLink,
+      loc(node.target),
+      loc(node.parent),
+      loc(node.fsParent),
+      [...node.children.keys()].sort(),
+      [...node.fsChildren].map(loc).sort(),
+      [...node.edgesOut.values()].map((e) => `${e.type}:${e.name}:${loc(e.to)}`).sort(),
+    ]);
+  return { nodes, tops: [...root.tops].map(loc).sort() };
+};
+const nameOf = (rel) => {
+  const parts = rel.split('/');
+  const last = parts[parts.length - 1];
+  return parts[parts.length - 2] && parts[parts.length - 2].startsWith('@')
+    ? `${parts[parts.length - 2]}/${last}`
+    : last;
+};
+const DEPS = { a: '*', 'a-b': '*', b: '*', '@s/c': '*', foo: '*' };
+// Adds `[kind, rel, target]` steps to a new root, in order, recording any error npm throws.
+const build = (steps) => {
+  const root = new Node({ path: base, pkg: { name: 'root', version: '1.0.0', dependencies: DEPS } });
+  const errors = [];
+  for (const [kind, rel, target] of steps) {
+    try {
+      if (kind === 'link') {
+        new Link({ path: at(rel), realpath: at(target), root });
+      } else {
+        new Node({
+          path: at(rel),
+          pkg: { name: nameOf(rel), version: '1.0.0', dependencies: DEPS },
+          root,
+        });
+      }
+    } catch (err) {
+      errors.push(`${kind} ${rel}: ${err.message}`);
+    }
+  }
+  return { root, errors };
+};
+
+const out = {};
+// A linked layout added leaves first, the way the Hidden Lockfile lists `.store` entries.
+out.linked = describe(build([
+  ['node', 'node_modules/.store/a@1.0.0-k1/node_modules/b'],
+  ['node', 'node_modules/.store/a@1.0.0-k1/node_modules/a'],
+  ['link', 'node_modules/.store/a@1.0.0-k1/node_modules/@s/c', 'node_modules/.store/c@1.0.0-k2/node_modules/@s/c'],
+  ['node', 'node_modules/.store/c@1.0.0-k2/node_modules/@s/c'],
+  ['link', 'node_modules/a', 'node_modules/.store/a@1.0.0-k1/node_modules/a'],
+  ['link', 'node_modules/@s/c', 'node_modules/.store/c@1.0.0-k2/node_modules/@s/c'],
+  ['node', 'packages/foo-bar'],
+  ['node', 'packages/foo/node_modules/a-b'],
+  ['node', 'packages/foo'],
+  ['link', 'node_modules/foo', 'packages/foo'],
+  ['node', 'packages/foo/sub/deep'],
+  ['link', 'packages/foo-bar/node_modules/foo', 'packages/foo'],
+]).root);
+// Nested nodes before their parents, then a link over a folder that already holds nodes.
+out.nested = describe(build([
+  ['node', 'node_modules/a/node_modules/b/node_modules/a-b'],
+  ['node', 'node_modules/a/node_modules/b'],
+  ['node', 'node_modules/a-b/node_modules/b'],
+  ['node', 'node_modules/a'],
+  ['node', 'node_modules/a-b'],
+  ['link', 'node_modules/b', 'node_modules/a/node_modules/b'],
+  ['link', 'node_modules/a-b', 'packages/foo'],
+  ['node', 'packages/foo'],
+]).root);
+// A top node whose location names it a child of the joining node while its path lies elsewhere,
+// as npm's `relpath` gives where `path.relative` ignores case (Windows).
+{
+  const { root } = build([['node', 'lib/B/node_modules/b']]);
+  const top = [...root.tops].find((n) => n.location === 'lib/B/node_modules/b');
+  top.location = 'lib/b/node_modules/b';
+  new Node({ path: at('lib/b'), pkg: { name: 'b', version: '1.0.0' }, root });
+  out.caseFolded = describe(root);
+}
+
+// Seeded random trees: short names that extend each other, every kind of folder, any order.
+let seed = 0x2545f491;
+const rand = (n) => {
+  seed ^= seed << 13;
+  seed ^= seed >>> 17;
+  seed ^= seed << 5;
+  return (seed >>> 0) % n;
+};
+const NAMES = ['a', 'a-b', 'ab', 'b', '@s/c', '@s/c-d', 'foo', 'foo-bar'];
+const randomRel = () => {
+  const parts = [];
+  const depth = 1 + rand(3);
+  for (let i = 0; i < depth; i += 1) {
+    const name = NAMES[rand(NAMES.length)];
+    const kind = rand(5);
+    if (kind === 0) parts.push('packages', name);
+    else if (kind === 1) parts.push('node_modules', '.store', `${name.replace('/', '+')}@1.0.0-k${rand(3)}`, 'node_modules', name);
+    else if (kind === 2 && parts.length) parts.push('lib', name);
+    else parts.push('node_modules', name);
+  }
+  return parts.join('/');
+};
+out.random = [];
+for (let round = 0; round < 40; round += 1) {
+  const rels = [...new Set(Array.from({ length: 30 + rand(40) }, randomRel))];
+  const steps = rels.map((rel) =>
+    rand(4) === 0 ? ['link', rel, rels[rand(rels.length)]] : ['node', rel]);
+  const { root, errors } = build(steps);
+  const before = describe(root);
+  // Move one subtree to a new root and back, so `set root` runs on whole families.
+  const moved = [...root.inventory.values()].filter((n) => n !== root)[rand(root.inventory.size - 1)];
+  let after = null;
+  if (moved) {
+    const other = new Node({ path: base, pkg: { name: 'other', version: '1.0.0' } });
+    after = {};
+    try {
+      moved.root = other;
+      after.away = describe(other);
+      moved.root = root;
+      after.back = describe(root);
+    } catch (err) {
+      // npm throws on some moves, such as a link whose target stayed behind.
+      after.error = err.message;
+    }
+  }
+  out.random.push({ before, after, errors });
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(!require_npm_parity(), "no active npm to load Arborist from");
+        return;
+    };
+    let arborist_lib = npm_dir.join("node_modules/@npmcli/arborist/lib");
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let run = |mode: &str| {
+        let out = Command::new("node")
+            .args(["-e", SCRIPT, hook])
+            .arg(&arborist_lib)
+            .arg(mode)
+            .env_remove("NODE_OPTIONS")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let npm = run("original");
+    let hooked = run("patched");
+    for case in ["linked", "nested"] {
+        assert!(
+            npm[case]["nodes"].as_array().unwrap().len() > 5,
+            "{case}: {}",
+            npm[case]
+        );
+        assert_eq!(hooked[case], npm[case], "{case}");
+    }
+    // npm adopts the case-folded top node as the joining node's child, by location alone.
+    let lib_b = npm["caseFolded"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node[0] == "lib/b")
+        .unwrap();
+    assert_eq!(lib_b[5], serde_json::json!(["b"]), "{}", npm["caseFolded"]);
+    assert_eq!(hooked["caseFolded"], npm["caseFolded"], "caseFolded");
+    let random = npm["random"].as_array().unwrap();
+    assert_eq!(random.len(), 40);
+    for (i, expected) in random.iter().enumerate() {
+        assert_eq!(hooked["random"][i], *expected, "random tree {i}");
+    }
+}
+
 /// A Fast-Path Prefetch keeps at most twice npm's `maxsockets` downloads in flight for each
 /// origin, starts each origin's downloads in the plan's order, runs every download even after one
 /// fails, and reports the outcomes in the plan's order once all have settled, as
