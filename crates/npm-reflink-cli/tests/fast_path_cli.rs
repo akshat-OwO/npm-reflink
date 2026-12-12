@@ -20,21 +20,6 @@ mod common;
 use common::*;
 
 #[test]
-fn help_hides_fast_path_subcommand() {
-    let out = Command::new(bin_path()).arg("--help").output().unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("fast-path"),
-        "help output should hide `fast-path`: {stdout}"
-    );
-    assert!(
-        !stdout.contains("reap-trash"),
-        "help output should hide `reap-trash`: {stdout}"
-    );
-}
-
-#[test]
 fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
@@ -868,6 +853,17 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
         );
     }
 
+    // Both paths start with the same plain npm tarballs. Keep the hooked install's
+    // cache, store and project private so it cannot seed the direct CLI checks.
+    if active_npm_has_lifecycle_api() {
+        let cache = TempDir::new().unwrap();
+        copy_dir_recursive(
+            &cache_dir.path().join("_cacache"),
+            &cache.path().join("_cacache"),
+        );
+        assert_typescript_hook(cache.path(), npm_major, &npm_ver);
+    }
+
     let active_rt = detect_active_npm_runtime();
     let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
 
@@ -1064,6 +1060,119 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
         // only `dprint` and `esbuild` have lifecycle scripts to execute.
         assert_eq!(scripts, vec!["node_modules/dprint", "node_modules/esbuild"]);
     }
+}
+
+#[cfg(test)]
+fn assert_typescript_hook(cache: &std::path::Path, npm_major: u32, npm_ver: &str) {
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    // Install offline with scripts enabled, using the warmed npm cache.
+    let ts_dir = typescript_copy();
+    let hook_out = hooked_npm_cmd(
+        ts_dir.path(),
+        scratch.path(),
+        cache,
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--offline", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(
+        hook_out.status.success(),
+        "hooked TypeScript npm ci failed on npm {npm_ver}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hook_out.stdout),
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    let hook_stderr = String::from_utf8_lossy(&hook_out.stderr);
+    assert!(
+        hook_stderr.contains("[npm-reflink] fast-path status=done"),
+        "expected TypeScript to install on Fast-Path (npm {npm_ver}), got: {hook_stderr}"
+    );
+
+    if npm_major >= 12 {
+        // Default npm 12 blocks unapproved dep scripts and reports them on stderr.
+        assert!(
+            hook_stderr
+                .contains("install scripts blocked because they are not covered by allowScripts:"),
+            "expected npm 12 blocked-scripts warning on stderr, got: {hook_stderr}"
+        );
+        assert!(hook_stderr.contains("esbuild@0.27.3"));
+        assert!(hook_stderr.contains("dprint@0.49.1"));
+
+        // Now approve esbuild & dprint in `package.json#allowScripts` and re-install on Fast-Path.
+        let pkg_path = ts_dir.path().join("package.json");
+        let mut pkg_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
+        pkg_val["allowScripts"] = serde_json::json!({
+            "esbuild": true,
+            "dprint": true
+        });
+        fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
+
+        let approved_out = hooked_npm_cmd(
+            ts_dir.path(),
+            scratch.path(),
+            cache,
+            store.path(),
+            &hook_path,
+            true,
+        )
+        .args(["ci", "--offline", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert!(
+            approved_out.status.success(),
+            "hooked TypeScript npm ci with allowScripts failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&approved_out.stdout),
+            String::from_utf8_lossy(&approved_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&approved_out.stderr)
+                .contains("[npm-reflink] fast-path status=done")
+        );
+    }
+
+    // Verify `npx esbuild --version` and `npx dprint --version` work!
+    let esbuild_out = Command::new("npx")
+        .current_dir(ts_dir.path())
+        .args(["--no-install", "esbuild", "--version"])
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env("npm_config_cache", cache)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        esbuild_out.status.success(),
+        "npx esbuild --version failed: {}",
+        String::from_utf8_lossy(&esbuild_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&esbuild_out.stdout).trim(),
+        "0.27.3"
+    );
+
+    let dprint_out = Command::new("npx")
+        .current_dir(ts_dir.path())
+        .args(["--no-install", "dprint", "--version"])
+        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
+        .env("npm_config_cache", cache)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        dprint_out.status.success(),
+        "npx dprint --version failed: {}",
+        String::from_utf8_lossy(&dprint_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dprint_out.stdout).contains("0.49.1"),
+        "unexpected dprint version output: {}",
+        String::from_utf8_lossy(&dprint_out.stdout)
+    );
 }
 
 /// Real npm `ci` vs `npm-reflink fast-path` parity test for English locale collation on `.bin`

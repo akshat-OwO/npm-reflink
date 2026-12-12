@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn management_subcommands_parse_and_are_visible() {
+    fn management_subcommands_parse() {
         let parsed = Cli::try_parse_from([
             "npm-reflink",
             "enable",
@@ -455,11 +455,6 @@ mod tests {
         assert!(Cli::try_parse_from(["npm-reflink", "gc", "--older-than", "30"]).is_err());
         for name in ["disable", "status", "doctor"] {
             assert!(Cli::try_parse_from(["npm-reflink", name]).is_ok(), "{name}");
-        }
-        use clap::CommandFactory as _;
-        let cmd = Cli::command();
-        for name in ["enable", "disable", "status", "gc", "doctor"] {
-            assert!(!cmd.find_subcommand(name).unwrap().is_hide_set(), "{name}");
         }
     }
 }

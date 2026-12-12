@@ -319,7 +319,7 @@ fn assert_plat_helper(requests: &[String], err: &str) -> usize {
 }
 
 #[test]
-fn unlocked_install_prefetches_each_request_once_and_matches_vanilla() {
+fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     if !assert_npm_available() {
         return;
     }
@@ -368,21 +368,6 @@ fn unlocked_install_prefetches_each_request_once_and_matches_vanilla() {
         err.contains("(1 streamed)"),
         "big-blob wasn't streamed:\n{err}"
     );
-}
-
-#[test]
-fn a_warm_store_downloads_no_tarball() {
-    if !assert_npm_available() {
-        return;
-    }
-    let fx = Fixture::new();
-    let first = fx.project("first");
-    fx.hooked(
-        &first,
-        &fx.cache("first"),
-        &["install", "--no-audit", "--no-fund"],
-    );
-    fx.take_requests();
 
     // Another project and an empty npm cache: only the Package Store has the tarballs.
     let second = fx.project("second");
@@ -397,10 +382,31 @@ fn a_warm_store_downloads_no_tarball() {
         requests.iter().all(|p| !p.ends_with(".tgz")),
         "{requests:?}\n{err}"
     );
-    assert_eq!(lockfile(&first), lockfile(&second));
+    assert_eq!(lockfile(&hooked), lockfile(&second));
     let (hits, prefetched, misses) = extract_counts(&err);
     assert_eq!((prefetched, misses), (0, 0), "{err}");
     assert!(hits > 0, "{err}");
+
+    // Add to the original locked projects. The warm check used a separate project and cache.
+    fx.vanilla(&vanilla, &["install", "extra", "--no-audit", "--no-fund"]);
+    fx.take_requests();
+    // A fresh npm cache: whatever the hook fetches shows in the log.
+    let out = fx.hooked(
+        &hooked,
+        &fx.cache("hooked-add"),
+        &["install", "extra", "--no-audit", "--no-fund"],
+    );
+    let err = stderr(&out);
+    let requests = fx.take_requests();
+    assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
+    // `extra`'s own `shared@^1` is already locked at the root: the walk stops there.
+    assert!(requests.contains(&"/extra".to_owned()), "{requests:?}");
+    assert!(
+        !requests
+            .iter()
+            .any(|p| p.starts_with("/app-a") || p.starts_with("/dev-tool")),
+        "locked packages were prefetched: {requests:?}\n{err}"
+    );
 }
 
 #[test]
@@ -433,43 +439,6 @@ fn package_lock_only_fetches_packuments_but_no_tarball() {
         assert_eq!(n, 1, "{path} requested {n} times\n{err}");
     }
     assert_eq!(lockfile(&vanilla), lockfile(&hooked));
-}
-
-#[test]
-fn installing_a_package_into_a_locked_project_prefetches_only_what_it_adds() {
-    if !assert_npm_available() {
-        return;
-    }
-    let fx = Fixture::new();
-    let vanilla = fx.project("vanilla");
-    fx.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
-    let hooked = fx.project("hooked");
-    fx.hooked(
-        &hooked,
-        &fx.cache("hooked"),
-        &["install", "--no-audit", "--no-fund"],
-    );
-    fx.take_requests();
-
-    fx.vanilla(&vanilla, &["install", "extra", "--no-audit", "--no-fund"]);
-    fx.take_requests();
-    // A fresh npm cache: whatever the hook fetches shows in the log.
-    let out = fx.hooked(
-        &hooked,
-        &fx.cache("hooked-add"),
-        &["install", "extra", "--no-audit", "--no-fund"],
-    );
-    let err = stderr(&out);
-    let requests = fx.take_requests();
-    assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
-    // `extra`'s own `shared@^1` is already locked at the root: the walk stops there.
-    assert!(requests.contains(&"/extra".to_owned()), "{requests:?}");
-    assert!(
-        !requests
-            .iter()
-            .any(|p| p.starts_with("/app-a") || p.starts_with("/dev-tool")),
-        "locked packages were prefetched: {requests:?}\n{err}"
-    );
 }
 
 #[test]

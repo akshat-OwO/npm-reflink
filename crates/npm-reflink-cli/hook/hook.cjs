@@ -10103,6 +10103,7 @@ module.exports = {
   GETKEY_TEXTS,
   patchNpmDisplaySource,
   PROGRESS_METHOD_TEXTS,
+  createInstallProgress,
   fitLine,
   stepDuration,
   formatCount,

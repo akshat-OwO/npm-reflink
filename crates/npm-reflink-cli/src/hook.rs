@@ -271,8 +271,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        HOOK_VERSION, LOADER_TEMPLATE, LOCK_FILENAME, MAIN_TEMPLATE, ensure_hook_file,
-        is_code_cache_of, refresh_stale_hook, render_hook,
+        HOOK_VERSION, LOADER_TEMPLATE, LOCK_FILENAME, ensure_hook_file, is_code_cache_of,
+        refresh_stale_hook, render_hook,
     };
 
     /// The version in the first line of the loader at `path`.
@@ -628,25 +628,62 @@ mod tests {
         }
     }
 
-    /// The loader repeats the main module's opt-out and entry point checks, so that it never skips
-    /// a process the main module would serve.
     #[test]
-    fn loader_and_main_module_check_the_same_opt_out_and_npm_entry_points() {
-        for check in [
-            "if (process.env.NPM_REFLINK === '0') {",
-            "const rawEntry = process.argv[1];",
-            "if (!rawEntry) {",
-            "realEntry = fs.realpathSync(rawEntry);",
-            r"realEntry.replace(/\\/g, '/').toLowerCase() : realEntry;",
-            "if (!normEntry.endsWith('/npm/bin/npm-cli.js') && !normEntry.endsWith('/npm/lib/cli.js')) {",
-        ] {
-            assert_eq!(LOADER_TEMPLATE.matches(check).count(), 1, "loader: {check}");
-            assert_eq!(
-                MAIN_TEMPLATE.matches(check).count(),
-                1,
-                "main module: {check}"
-            );
-        }
+    fn loader_and_main_module_only_read_files_for_npm_entry_points() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/hook");
+        let script = r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+assert.equal(process.argv.length, 3);
+for (const file of process.argv.slice(1)) {
+  const script = new vm.Script(fs.readFileSync(file, 'utf8'), {filename: file});
+  // Stop at the first file read. The loader looks up the main module and
+  // the main module looks up npm's package.json only for npm entry points.
+  for (const [entry, resolved, optOut, expectedReads] of [
+    [undefined, null, false, 0],
+    ['npm', '/npm/bin/npm-cli.js', true, 0],
+    ['npm', '/other/bin/npm-cli.js', false, 0],
+    ['npm', '/npm/bin/npm-cli.js', false, 1],
+    ['npm', '/npm/lib/cli.js', false, 1],
+    ['npm', 'C:\\NPM\\BIN\\NPM-CLI.JS', false, 1],
+  ]) {
+    const reads = [];
+    const requires = [];
+    script.runInNewContext({
+      __dirname: '/hook', module: {},
+      process: {
+        argv: ['node', entry, 'ci'], env: optOut ? {NPM_REFLINK: '0'} : {},
+        platform: resolved?.startsWith('C:') ? 'win32' : 'linux',
+      },
+      require(id) {
+        requires.push(id);
+        if (id !== 'node:fs') return require(id);
+        return {
+          realpathSync: path => path === entry ? resolved : path,
+          readFileSync(path) { reads.push(path); throw new Error('fixture ends here'); },
+        };
+      },
+    });
+    const label = JSON.stringify({file, entry, resolved, optOut, reads});
+    assert.equal(reads.length, expectedReads, label);
+    if (!entry || optOut) assert.deepEqual(requires, [], label);
+  }
+}
+";
+        let result = run_node(
+            &[
+                "-e",
+                script,
+                &format!("{root}/loader.cjs"),
+                &format!("{root}/hook.cjs"),
+            ],
+            &[],
+        );
+        assert!(
+            result.is_some() || std::env::var_os("CI").is_none(),
+            "Node is required in CI"
+        );
     }
 
     /// Runs `node` with `args` and `env`, and returns its stdout, or `None` when `node` is not

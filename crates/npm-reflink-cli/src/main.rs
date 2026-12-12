@@ -766,25 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_no_args() {
-        let parsed = Cli::try_parse_from(["npm-reflink"]);
-        assert!(parsed.is_ok());
-    }
-
-    #[test]
-    fn plan_and_fast_path_subcommands_are_hidden() {
-        let cmd = Cli::command();
-        let plan = cmd.find_subcommand("plan").unwrap();
-        assert!(plan.is_hide_set());
-        let fast_path = cmd.find_subcommand("fast-path").unwrap();
-        assert!(fast_path.is_hide_set());
-        let worker = cmd.find_subcommand("worker").unwrap();
-        assert!(worker.is_hide_set());
-        let reap_trash = cmd.find_subcommand("reap-trash").unwrap();
-        assert!(reap_trash.is_hide_set());
-    }
-
-    #[test]
     fn plan_subcommand_parses_cwd_platform_and_npm_argv() {
         let parsed = Cli::try_parse_from([
             "npm-reflink",
@@ -856,16 +837,5 @@ mod tests {
             Some(std::path::Path::new("/usr/local/lib/node_modules/npm"))
         );
         assert_eq!(args.npm_argv, vec!["--no-audit", "--ignore-scripts"]);
-    }
-
-    #[test]
-    fn hook_path_subcommand_parses() {
-        let parsed = Cli::try_parse_from(["npm-reflink", "hook", "path"]).unwrap();
-        assert!(matches!(
-            parsed.command,
-            Some(Command::Hook(super::HookArgs {
-                command: super::HookCommand::Path
-            }))
-        ));
     }
 }

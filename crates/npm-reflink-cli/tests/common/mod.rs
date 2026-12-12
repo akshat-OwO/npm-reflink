@@ -9,6 +9,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 use flate2::{Compression, write::GzEncoder};
@@ -34,11 +35,21 @@ pub fn require_npm_parity() -> bool {
 }
 
 pub fn npm_version() -> Option<String> {
-    let out = Command::new("npm").arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    // The workflow probes its pinned npm before nextest forks. Under cargo test, each
+    // binary probes once. Overrides to PATH in these fixtures are child-local.
+    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            if let Ok(version) = std::env::var("NPM_REFLINK_TEST_NPM_VERSION") {
+                return Some(version);
+            }
+            let out = Command::new("npm").arg("--version").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        })
+        .clone()
 }
 
 /// Returns `false` (skip) when npm is not on `PATH`, unless parity is required.
@@ -61,6 +72,11 @@ pub fn npm_major_version() -> Option<u32> {
 /// `PATH` is a shim manager like `vp`, `volta`, or `asdf`), mirroring what `hook.cjs` passes
 /// to `npm-reflink fast-path --node ... --npm-dir ...`.
 pub fn detect_active_npm_runtime() -> Option<(PathBuf, PathBuf)> {
+    static RUNTIME: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    RUNTIME.get_or_init(probe_npm_runtime).clone()
+}
+
+fn probe_npm_runtime() -> Option<(PathBuf, PathBuf)> {
     let node_out = Command::new("node")
         .args(["-p", "process.execPath"])
         .output()

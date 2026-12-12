@@ -1029,24 +1029,25 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn run_in_pty(cmd: &Command) -> Option<Output> {
-    spawn_in_pty(cmd, None)?.wait_with_output().ok()
+    match spawn_in_pty(cmd, None, None)?.wait_with_output() {
+        Ok(output) => Some(output),
+        Err(err) => panic!("could not collect Python PTY helper output: {err}"),
+    }
 }
 
 /// Starts `cmd` on a pseudo-terminal, as [`run_in_pty`] does. With `ctrl_c`, once that file
 /// exists the terminal gets a `^C`, which sends SIGINT to the foreground process group, as
 /// pressing Ctrl-C does. The child exits with npm's code, or `-signal` encoded the way Python's
-/// `sys.exit` does (`254` for SIGINT).
+/// `sys.exit` does (`254` for SIGINT). If requested, signal the registry through
+/// `progress_seen` when the first Adding packages frame reaches the terminal.
 #[cfg(unix)]
-fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Child> {
-    if Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err_and(|_| true)
-    {
-        return None;
-    }
+fn spawn_in_pty(
+    cmd: &Command,
+    ctrl_c: Option<&Path>,
+    progress_seen: Option<&Path>,
+) -> Option<std::process::Child> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
@@ -1062,8 +1063,8 @@ fn spawn_in_pty(cmd: &Command, ctrl_c: Option<&Path>) -> Option<std::process::Ch
     let py_script = r#"
 import fcntl, os, select, sys, termios
 
-trigger = sys.argv[1]
-argv = sys.argv[2:]
+trigger, progress_seen = sys.argv[1:3]
+argv = sys.argv[3:]
 fd, slave = os.openpty()
 pid = os.fork()
 if pid == 0:
@@ -1080,6 +1081,7 @@ chunks = []
 sent = False
 
 def read_ready(timeout):
+    global progress_seen
     try:
         r, _, _ = select.select([fd], [], [], timeout)
     except InterruptedError:
@@ -1092,6 +1094,11 @@ def read_ready(timeout):
         return False
     if data:
         chunks.append(data)
+        # One frame can span several reads.
+        if progress_seen != "-" and b"Adding packages" in b"".join(chunks):
+            with open(progress_seen, "w"):
+                pass
+            progress_seen = "-"
     return bool(data)
 
 while True:
@@ -1117,6 +1124,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
     py.arg("-c")
         .arg(py_script)
         .arg(ctrl_c.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
+        .arg(progress_seen.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
         .args(&argv)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1133,7 +1141,15 @@ sys.exit(os.waitstatus_to_exitcode(status))
             }
         }
     }
-    py.spawn().ok()
+    match py.spawn() {
+        Ok(child) => Some(child),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() =>
+        {
+            None
+        }
+        Err(err) => panic!("could not start Python PTY helper: {err}"),
+    }
 }
 
 #[test]
@@ -1265,6 +1281,11 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 false,
             );
             c.args(["ci", "--no-audit", "--no-fund"]).args(extra);
+            c.env_remove("NO_COLOR")
+                .env_remove("FORCE_COLOR")
+                .env_remove("npm_config_color")
+                .env_remove("NPM_CONFIG_COLOR")
+                .env("TERM", "xterm-256color");
             if no_color {
                 c.env("NO_COLOR", "1");
             }
@@ -3584,157 +3605,6 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
     );
 }
 
-#[test]
-fn hook_typescript_fast_path_esbuild_and_dprint_work() {
-    if !assert_npm_available() {
-        return;
-    }
-    if skip_without_npm_lifecycle_api("hook_typescript_fast_path_esbuild_and_dprint_work") {
-        return;
-    }
-
-    let npm_ver = npm_version().unwrap();
-    let npm_major = npm_major_version().unwrap_or(11);
-    let scratch = TempDir::new().unwrap();
-    let store = TempDir::new().unwrap();
-    let cache = TempDir::new().unwrap();
-    let hook_path = write_isolated_hook(scratch.path());
-
-    // 1. Warm isolated `_cacache` once with vanilla `npm ci --ignore-scripts`.
-    let warmup_dir = typescript_copy();
-    let warm_out = isolated_npm_cmd(warmup_dir.path(), scratch.path(), cache.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    if !warm_out.status.success() {
-        let stderr = String::from_utf8_lossy(&warm_out.stderr);
-        if !require_npm_parity()
-            && (stderr.contains("ENOTFOUND")
-                || stderr.contains("EAI_AGAIN")
-                || stderr.contains("ETIMEDOUT")
-                || stderr.contains("ECONNREFUSED")
-                || stderr.contains("network"))
-        {
-            eprintln!(
-                "hook_typescript_fast_path_esbuild_and_dprint_work: skipping (offline/network error on npm {npm_ver}): {stderr}"
-            );
-            return;
-        }
-        panic!(
-            "warmup vanilla npm ci failed on TypeScript (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&warm_out.stdout),
-            stderr
-        );
-    }
-
-    // 2. Install TypeScript via hooked `npm ci` WITHOUT `--ignore-scripts` (completely offline
-    //    using the warmed `_cacache`).
-    let ts_dir = typescript_copy();
-    let hook_out = hooked_npm_cmd(
-        ts_dir.path(),
-        scratch.path(),
-        cache.path(),
-        store.path(),
-        &hook_path,
-        true,
-    )
-    .args(["ci", "--offline", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(
-        hook_out.status.success(),
-        "hooked TypeScript npm ci failed on npm {npm_ver}:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&hook_out.stdout),
-        String::from_utf8_lossy(&hook_out.stderr)
-    );
-    let hook_stderr = String::from_utf8_lossy(&hook_out.stderr);
-    assert!(
-        hook_stderr.contains("[npm-reflink] fast-path status=done"),
-        "expected TypeScript to install on Fast-Path (npm {npm_ver}), got: {hook_stderr}"
-    );
-
-    if npm_major >= 12 {
-        // Default npm 12 blocks unapproved dep scripts and reports them on stderr.
-        assert!(
-            hook_stderr
-                .contains("install scripts blocked because they are not covered by allowScripts:"),
-            "expected npm 12 blocked-scripts warning on stderr, got: {hook_stderr}"
-        );
-        assert!(hook_stderr.contains("esbuild@0.27.3"));
-        assert!(hook_stderr.contains("dprint@0.49.1"));
-
-        // Now approve esbuild & dprint in `package.json#allowScripts` and re-install on Fast-Path.
-        let pkg_path = ts_dir.path().join("package.json");
-        let mut pkg_val: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
-        pkg_val["allowScripts"] = serde_json::json!({
-            "esbuild": true,
-            "dprint": true
-        });
-        fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
-
-        let approved_out = hooked_npm_cmd(
-            ts_dir.path(),
-            scratch.path(),
-            cache.path(),
-            store.path(),
-            &hook_path,
-            true,
-        )
-        .args(["ci", "--offline", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-        assert!(
-            approved_out.status.success(),
-            "hooked TypeScript npm ci with allowScripts failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&approved_out.stdout),
-            String::from_utf8_lossy(&approved_out.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&approved_out.stderr)
-                .contains("[npm-reflink] fast-path status=done")
-        );
-    }
-
-    // 3. Verify `npx esbuild --version` and `npx dprint --version` work!
-    let esbuild_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "esbuild", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache.path())
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        esbuild_out.status.success(),
-        "npx esbuild --version failed: {}",
-        String::from_utf8_lossy(&esbuild_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&esbuild_out.stdout).trim(),
-        "0.27.3"
-    );
-
-    let dprint_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "dprint", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache.path())
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        dprint_out.status.success(),
-        "npx dprint --version failed: {}",
-        String::from_utf8_lossy(&dprint_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&dprint_out.stdout).contains("0.49.1"),
-        "unexpected dprint version output: {}",
-        String::from_utf8_lossy(&dprint_out.stdout)
-    );
-}
-
 /// A failed install must roll back only its own publication. Here the first install's required
 /// dependency script blocks until a second `npm ci --ignore-scripts` has published a new tree on
 /// the Fast-Path, then fails. The second install's tree and Hidden Lockfile must survive.
@@ -4563,7 +4433,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let trigger = scratch.path().join("press-ctrl-c");
     let mut first = npm();
     first.arg("install");
-    let Some(first) = spawn_in_pty(&first, Some(&trigger)) else {
+    let Some(first) = spawn_in_pty(&first, Some(&trigger), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -4641,7 +4511,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let mut ci = npm();
     ci.env("NPM_REFLINK_FAST_PATH", "0")
         .args(["ci", "--no-color"]);
-    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger)) else {
+    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -9679,6 +9549,8 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
         (v_dir, h_dir, hidden)
     };
 
+    // Keep the matching-format installs for the warm rewrite checks below.
+    let mut installed = BTreeMap::new();
     for command in ["ci", "install"] {
         let args = [command, "--install-strategy=hoisted"];
         for (pkg_fmt, lock_fmt) in [
@@ -9690,7 +9562,7 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             (TAB, SP2),
             (CRLF, SP2),
         ] {
-            let (_v, h_dir, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
+            let (v_dir, h_dir, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
             let (indent, newline) = pkg_fmt;
             assert!(
                 hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
@@ -9713,6 +9585,9 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
                 saved_lock.ends_with(&format!("}}{lock_newline}")),
                 "{saved_lock:?}"
             );
+            if command == "install" && pkg_fmt == lock_fmt {
+                installed.insert(pkg_fmt, (v_dir, h_dir));
+            }
         }
     }
 
@@ -9733,7 +9608,7 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
     // `npm install` after only `package.json` was reformatted rewrites both in the new format.
     let install = ["install", "--install-strategy=hoisted"];
     for (from, to) in [(SP2, TAB), (TAB, CRLF), (SP4, SP2)] {
-        let (v_dir, h_dir, _) = compare(&install, from, from, "done");
+        let (v_dir, h_dir) = installed.remove(&from).unwrap();
         for dir in [v_dir.path(), h_dir.path()] {
             write_package_json(dir, to);
         }
@@ -10436,7 +10311,10 @@ fn hook_routes_the_active_npm_spinner_through_its_progress_display() {
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
-const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount } = require(process.argv[1]);
+const dir = path.dirname(process.argv[1]);
+const main = fs.readdirSync(dir).find(name => /^hook-main-[0-9a-f]+\.cjs$/.test(name));
+const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount, createInstallProgress } =
+  require(path.join(dir, main));
 const file = path.join(process.argv[2], 'lib', 'utils', 'display.js');
 const source = fs.readFileSync(file, 'utf8');
 const patched = patch(source);
@@ -10461,14 +10339,27 @@ out.rejected = patch('class Display {}\nmodule.exports = Display\n');
 out.fit = [fitLine('abcdef', 4), fitLine('\x1b[1mabcdef\x1b[22m', 4), fitLine('abc', 80)];
 out.durations = [42, 4150, 12900, 125000].map(stepDuration);
 out.counts = [0, 999, 1204, 1000000].map(formatCount);
+// A Fast-Path handoff with a printed step makes the display visible immediately.
+// Redraw after an npm write without waiting for a timer or a slow install.
+const ui = createInstallProgress(Date.now());
+ui.configure({show: true, color: false});
+ui.adopt({steps: [{text: 'Reading lockfile', ms: 1}], printed: 1});
+ui.start('Adding packages', {total: 2400});
+ui.update({done: 1200});
+ui.write(() => {});
+ui.update({done: 2401});
+ui.write(() => {});
+ui.close();
 process.stdout.write(JSON.stringify(out));
 "#;
     let Some((_, npm_dir)) = detect_active_npm_runtime() else {
         panic!("no active npm on PATH");
     };
-    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let home = TempDir::new().unwrap();
+    let hook = write_isolated_hook(home.path());
     let out = Command::new("node")
-        .args(["-e", SCRIPT, hook])
+        .args(["-e", SCRIPT])
+        .arg(hook)
         .arg(&npm_dir)
         .env_remove("NODE_OPTIONS")
         .output()
@@ -10478,6 +10369,16 @@ process.stdout.write(JSON.stringify(out));
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let frames = String::from_utf8(out.stderr).unwrap();
+    for expected in [
+        "━━━━━━━━━━━━────────────  1,200/2,400",
+        "━━━━━━━━━━━━━━━━━━━━━━━━  2,400/2,400",
+    ] {
+        assert!(
+            frames.contains(expected),
+            "missing {expected:?} in {frames:?}"
+        );
+    }
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["applies"], true, "{report}");
     assert_eq!(report["sameLineCount"], true, "{report}");
@@ -10512,7 +10413,7 @@ process.stdout.write(JSON.stringify(out));
 
 /// On npm's path, the progress display takes npm's resolved color: none with `color=false` from
 /// an npmrc, the command line or the environment, even when npm installs without a Fast-Path plan. The
-/// registry answers slowly, so the display has time to show.
+/// registry releases the tarball as soon as the terminal shows the progress line.
 #[cfg(unix)]
 #[test]
 fn hook_npm_path_progress_follows_npms_color_setting() {
@@ -10531,10 +10432,16 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         ("index.js", b"module.exports = 'slow';\n", 0o644),
     ]);
     let tarball = "/slow-pkg/-/slow-pkg-1.0.0.tgz";
+    let seen = scratch.path().join("progress-seen");
+    let marker = seen.clone();
     let registry = LocalTarballRegistry::serve(|_| {
         move |path: &str, _head: &str| {
             (path == tarball).then(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1_500));
+                // Bound the wait so a broken display still returns its output for the assertion.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !marker.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 RegistryReply {
                     headers: Vec::new(),
                     body: tgz.clone(),
@@ -10588,6 +10495,8 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         cmd.env("NPM_REFLINK_FAST_PATH", "0")
             .env("CI", "false")
             .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env_remove("NPM_CONFIG_PROGRESS")
             .env_remove("npm_config_color")
             .env_remove("NPM_CONFIG_COLOR")
             .env_remove("npm_config_progress")
@@ -10595,7 +10504,10 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
             .args(["ci", "--no-audit", "--no-fund"])
             .args(extra)
             .envs(env.iter().copied());
-        run_in_pty(&cmd).map(|out| {
+        spawn_in_pty(&cmd, None, Some(&seen)).map(|child| {
+            let out = child.wait_with_output().unwrap();
+            assert!(seen.exists(), "no progress frame for {extra:?}: {out:?}");
+            fs::remove_file(&seen).unwrap();
             assert!(
                 out.status.success(),
                 "npm ci {extra:?} failed: {}",

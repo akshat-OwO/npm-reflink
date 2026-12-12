@@ -31,7 +31,7 @@ fn closed_pipe() -> Stdio {
     Stdio::from(writer)
 }
 
-/// A command with a sandboxed `HOME` and Package Store and nothing else from this environment.
+/// A command with a sandboxed `HOME` and Package Store, inheriting only LLVM profiling.
 fn sandboxed(home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(bin_path());
     cmd.args(args)
@@ -43,6 +43,9 @@ fn sandboxed(home: &Path, args: &[&str]) -> Command {
         .env("NPM_REFLINK_DIR", home.join("store"))
         .env("npm_config_userconfig", home.join("none.npmrc"))
         .env("npm_config_globalconfig", home.join("none-global.npmrc"));
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     cmd
 }
 
