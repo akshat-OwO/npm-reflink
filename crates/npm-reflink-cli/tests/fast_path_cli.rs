@@ -1077,6 +1077,7 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
     }
 }
 
+#[cfg(test)]
 fn assert_typescript_hook(cache: &std::path::Path, npm_major: u32, npm_ver: &str) {
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
