@@ -117,12 +117,15 @@ function requestOrigin(url) {
   }
 }
 
-// Runs `task` on every item and resolves as `Promise.allSettled` would: one
+// Runs `task(item, release)` on every item and resolves as `Promise.allSettled` would: one
 // `{ status, value | reason }` per item, in the order of `items`, once every task has settled.
 // A failure doesn't stop the rest. Items with the same `keyOf` share `limit` lanes and start in
-// their order in `items`, each as soon as an earlier one settles.
+// their order in `items`. A task frees its lane when it calls `release` or settles, whichever
+// comes first, so the next item can start while the task still finishes work that holds no
+// socket. Calling `release` again, or after the task settles, does nothing.
 async function settleBounded(items, limit, keyOf, task) {
   const outcomes = new Array(items.length);
+  const running = [];
   const groups = new Map();
   items.forEach((item, i) => {
     const key = keyOf(item);
@@ -139,11 +142,20 @@ async function settleBounded(items, limit, keyOf, task) {
     const lane = async () => {
       while (next < indices.length) {
         const i = indices[next++];
-        try {
-          outcomes[i] = { status: 'fulfilled', value: await task(items[i]) };
-        } catch (reason) {
-          outcomes[i] = { status: 'rejected', reason };
-        }
+        let release;
+        const released = new Promise((resolve) => {
+          release = () => resolve();
+        });
+        const settled = (async () => task(items[i], release))().then(
+          (value) => {
+            outcomes[i] = { status: 'fulfilled', value };
+          },
+          (reason) => {
+            outcomes[i] = { status: 'rejected', reason };
+          },
+        );
+        running.push(settled);
+        await Promise.race([released, settled]);
       }
     };
     for (let n = Math.min(limit, indices.length); n > 0; n--) {
@@ -151,6 +163,8 @@ async function settleBounded(items, limit, keyOf, task) {
     }
   }
   await Promise.all(lanes);
+  // Every item has started; wait for the ones that freed their lane early.
+  await Promise.all(running);
   return outcomes;
 }
 
@@ -2883,8 +2897,19 @@ function retireTreesAside(fs, path, bin) {
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
 // and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
 // how it got there (`streamed`, `cacache` or `present`); rejects when the download fails, or when
-// neither the stream nor `_cacache` yields the Store Entry.
-async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integrity }) {
+// neither the stream nor `_cacache` yields the Store Entry. Calls `onDownloaded` once, as soon as
+// pacote is done with the download (it succeeded or failed), before any wait for ingestion: the
+// socket is free by then.
+async function downloadIntoStore({
+  spawn,
+  bin,
+  pacote,
+  worker,
+  spec,
+  opts,
+  integrity,
+  onDownloaded,
+}) {
   // The `ingest-stream` run of the latest attempt (pacote calls the handler again on a retry).
   let streaming = null;
   const handler = (stream) =>
@@ -2979,7 +3004,13 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
         reject(err);
       });
     });
-  await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  try {
+    await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  } finally {
+    if (onDownloaded) {
+      onDownloaded();
+    }
+  }
   const streamed = streaming ? await streaming : null;
   if (streamed && streamed.ok && (streamed.ingested === 'streamed' || streamed.ingested === 'present')) {
     return streamed.ingested;
@@ -8816,7 +8847,8 @@ function installExtractHook(
     // A `cacheOnly` request has no SHA-512 in the lockfile (only a `sha1-` integrity, or none),
     // which `ingest-stream` needs: pacote checks the integrity Arborist would pass, if any, and
     // writes `_cacache`, where the next Fast-Path run finds the SHA-512 and ingests the package.
-    const fetchIntoStore = async (ctx, worker, req) => {
+    // Calls `onDownloaded` once pacote is done with the download, before waiting for ingestion.
+    const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
       if (req.cacheOnly) {
         try {
           await fetchIntoCache(ctx.pacote, `${req.name}@${req.resolved}`, {
@@ -8831,6 +8863,8 @@ function installExtractHook(
             throw err;
           }
           throw new Error(`${req.location}: ${err && err.message}`);
+        } finally {
+          onDownloaded();
         }
         noteTimeline('lastStored');
         return false;
@@ -8850,6 +8884,7 @@ function installExtractHook(
             retry: { ...ctx.opts.retry, retries: 0 },
           },
           integrity: req.integrity,
+          onDownloaded,
         });
         noteTimeline('lastStored');
         return how === 'streamed';
@@ -9006,8 +9041,8 @@ function installExtractHook(
             requests,
             prefetchLimit(ctx.opts),
             (req) => requestOrigin(req.resolved),
-            async (req) => {
-              const wasStreamed = await fetchIntoStore(ctx, worker, req);
+            async (req, release) => {
+              const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
               streamed += wasStreamed ? 1 : 0;
               progress.tick(req.name);
             },
@@ -9324,8 +9359,8 @@ function installExtractHook(
           requests,
           prefetchLimit(ctx.opts),
           (req) => requestOrigin(req.resolved),
-          async (req) => {
-            const wasStreamed = await fetchIntoStore(ctx, worker, req);
+          async (req, release) => {
+            const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
             streamed += wasStreamed ? 1 : 0;
             progress.tick(req.name);
           },
@@ -10074,4 +10109,5 @@ module.exports = {
   prefetchLimit,
   requestOrigin,
   settleBounded,
+  downloadIntoStore,
 };
