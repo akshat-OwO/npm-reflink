@@ -10155,6 +10155,276 @@ process.stdout.write(JSON.stringify(out));
     }
 }
 
+/// A Fast-Path Prefetch keeps at most twice npm's `maxsockets` downloads in flight for each
+/// origin, starts each origin's downloads in the plan's order, runs every download even after one
+/// fails, and reports the outcomes in the plan's order once all have settled, as
+/// `Promise.allSettled` did.
+#[test]
+fn prefetch_bounds_the_downloads_in_flight_for_each_origin() {
+    const SCRIPT: &str = r#"
+const { settleBounded, prefetchLimit, requestOrigin } = require(process.argv[1]);
+const items = [];
+for (let i = 0; i < 10; i++) items.push({ i, resolved: `https://a.test/p${i}.tgz` });
+for (let i = 10; i < 14; i++) items.push({ i, resolved: `http://b.test:8080/p${i}.tgz` });
+items.splice(3, 0, items.pop());
+const inFlight = new Map();
+const peak = new Map();
+const started = [];
+let settled = 0;
+// No task finishes until both origins have filled their lanes: one origin must not wait for the
+// other to drain.
+let open;
+const gate = new Promise((resolve) => {
+  open = resolve;
+});
+const task = async (item) => {
+  const key = requestOrigin(item.resolved);
+  started.push(item.i);
+  inFlight.set(key, (inFlight.get(key) || 0) + 1);
+  peak.set(key, Math.max(peak.get(key) || 0, inFlight.get(key)));
+  await gate;
+  await new Promise((resolve) => setTimeout(resolve, (item.i * 7) % 5));
+  inFlight.set(key, inFlight.get(key) - 1);
+  settled += 1;
+  if (item.i === 2 || item.i === 12) throw new Error(`failed ${item.i}`);
+  return item.i;
+};
+const run = settleBounded(items, 3, (item) => requestOrigin(item.resolved), task);
+let startedBeforeAnySettled;
+setImmediate(() => {
+  startedBeforeAnySettled = [...started];
+  open();
+});
+run.then((outcomes) => {
+  process.stdout.write(JSON.stringify({
+    startedBeforeAnySettled,
+    settledBeforeResolve: settled,
+    peak: Object.fromEntries(peak),
+    startedA: started.filter((i) => i < 10),
+    startedB: started.filter((i) => i >= 10),
+    outcomes: outcomes.map((o) => (o.status === 'fulfilled' ? o.value : o.reason.message)),
+    statuses: outcomes.map((o) => o.status),
+    limits: [{ maxSockets: 15 }, { maxSockets: 4 }, {}, { maxSockets: 0 }, { maxSockets: Infinity }, null]
+      .map((opts) => String(prefetchLimit(opts))),
+    origins: ['https://registry.npmjs.org/a/-/a-1.0.0.tgz', 'http://localhost:4873/b.tgz', 'not a url']
+      .map(requestOrigin),
+  }));
+});
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // Both origins fill their three lanes before any task settles.
+    assert_eq!(
+        report["startedBeforeAnySettled"],
+        serde_json::json!([0, 1, 2, 13, 10, 11]),
+        "{report}"
+    );
+    assert_eq!(report["settledBeforeResolve"], 14, "{report}");
+    assert_eq!(
+        report["peak"],
+        serde_json::json!({ "https://a.test": 3, "http://b.test:8080": 3 }),
+        "{report}"
+    );
+    assert_eq!(
+        report["startedA"],
+        serde_json::json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        "{report}"
+    );
+    // Item 13 comes fourth in the plan, before 10 to 12.
+    assert_eq!(
+        report["startedB"],
+        serde_json::json!([13, 10, 11, 12]),
+        "{report}"
+    );
+    assert_eq!(
+        report["outcomes"],
+        serde_json::json!([
+            0,
+            1,
+            "failed 2",
+            13,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            "failed 12"
+        ]),
+        "{report}"
+    );
+    assert_eq!(report["statuses"][2], "rejected", "{report}");
+    assert_eq!(
+        report["limits"],
+        serde_json::json!(["30", "8", "30", "30", "Infinity", "30"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["origins"],
+        serde_json::json!(["https://registry.npmjs.org", "http://localhost:4873", ""]),
+        "{report}"
+    );
+}
+
+/// A prefetch download frees its lane as soon as npm's pacote is done with it, before the Package
+/// Store ingests it, so slow ingestion never holds back a queued download while its socket is free.
+/// The prefetch still waits for every ingestion before it resolves. A task that calls `release`
+/// twice frees one lane, and a failed download frees its lane too.
+#[test]
+fn prefetch_frees_a_lane_once_pacote_finishes_a_download() {
+    const SCRIPT: &str = r#"
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const [hookPath, npmDir] = process.argv.slice(1);
+const { settleBounded, prefetchLimit, requestOrigin, downloadIntoStore } = require(hookPath);
+const pacote = require(require.resolve('pacote', { paths: [npmDir] }));
+const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitFor = async (test) => {
+  for (const deadline = Date.now() + 10000; !test() && Date.now() < deadline; ) await tick(10);
+};
+
+// One lane: a task that releases twice still lets only one more task start.
+const releases = async () => {
+  const started = [];
+  const finish = [];
+  let finishAll = false;
+  const run = settleBounded([0, 1, 2], 1, () => '', async (i, release) => {
+    started.push(i);
+    if (i === 0) {
+      release();
+      release();
+    }
+    if (!finishAll) await new Promise((resolve) => (finish[i] = resolve));
+  });
+  await tick(20);
+  const afterDoubleRelease = [...started];
+  if (finish[1]) finish[1]();
+  await tick(20);
+  const afterSecondSettled = [...started];
+  finishAll = true;
+  finish.forEach((resolve) => resolve && resolve());
+  await run;
+  return { afterDoubleRelease, afterSecondSettled };
+};
+
+const bodies = [0, 1, 2, 3].map((i) => Buffer.from(`tarball ${i}\n`.repeat(4096)));
+const sri = (bytes) => `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`;
+const requested = [];
+const server = http.createServer((req, res) => {
+  const i = Number(/p(\d)/.exec(req.url)[1]);
+  requested.push(i);
+  res.end(bodies[i]);
+});
+server.listen(0, '127.0.0.1', async () => {
+  const lanes = await releases();
+  const { port } = server.address();
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-reflink-lanes-'));
+  const opts = { cache, maxSockets: 1, retry: { retries: 0 }, allowRemote: 'all' };
+  let unblock;
+  const blocked = new Promise((resolve) => {
+    unblock = resolve;
+  });
+  const ingesting = [];
+  const worker = {
+    request: async (msg) => {
+      ingesting.push(msg.integrity);
+      await blocked;
+      return { ok: true, ingested: 'cacache' };
+    },
+  };
+  // Item 1's integrity doesn't match its bytes: pacote fails it after the download.
+  const items = bodies.map((bytes, i) => ({
+    i,
+    resolved: `http://127.0.0.1:${port}/p${i}.tgz`,
+    integrity: sri(i === 1 ? Buffer.from('other') : bytes),
+  }));
+  let settled = false;
+  const run = settleBounded(items, prefetchLimit(opts), (item) => requestOrigin(item.resolved), (item, release) =>
+    downloadIntoStore({
+      spawn: () => {
+        throw new Error('no ingest-stream for a small tarball');
+      },
+      bin: 'npm-reflink',
+      pacote,
+      worker,
+      spec: `p${item.i}@${item.resolved}`,
+      opts: { ...opts, resolved: item.resolved },
+      integrity: item.integrity,
+      onDownloaded: release,
+    }),
+  ).then((outcomes) => {
+    settled = true;
+    return outcomes;
+  });
+  await waitFor(() => ingesting.length === 3);
+  await tick(50);
+  // pacote may ask again after an integrity error, so count which tarballs were asked for.
+  const whileBlocked = { requested: [...new Set(requested)].sort(), ingesting: ingesting.length, settled };
+  unblock();
+  const outcomes = await run;
+  server.close();
+  fs.rmSync(cache, { recursive: true, force: true });
+  process.stdout.write(JSON.stringify({
+    lanes,
+    limit: prefetchLimit(opts),
+    whileBlocked,
+    outcomes: outcomes.map((o) => (o.status === 'fulfilled' ? o.value : o.reason.code || o.reason.message)),
+  }));
+});
+"#;
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        eprintln!("skipping: no active npm");
+        return;
+    };
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .arg(&npm_dir)
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["lanes"],
+        serde_json::json!({ "afterDoubleRelease": [0, 1], "afterSecondSettled": [0, 1, 2] }),
+        "{report}"
+    );
+    // `maxsockets=1` gives two lanes. With every ingestion held, all four downloads still reach
+    // the server, and the prefetch waits for the three that need ingesting.
+    assert_eq!(report["limit"], 2, "{report}");
+    assert_eq!(
+        report["whileBlocked"],
+        serde_json::json!({ "requested": [0, 1, 2, 3], "ingesting": 3, "settled": false }),
+        "{report}"
+    );
+    assert_eq!(
+        report["outcomes"],
+        serde_json::json!(["cacache", "EINTEGRITY", "cacache", "cacache"]),
+        "{report}"
+    );
+}
+
 /// On a terminal, npm's spinner draws through npm-reflink's progress display: the hook patches
 /// the four methods of `class Progress` in the active npm's `lib/utils/display.js`, only for
 /// method texts it knows (ADR 0008, ADR 0009). While a display is open, each call goes to it;

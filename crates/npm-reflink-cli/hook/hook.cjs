@@ -97,6 +97,77 @@ function logPrefetchTimeline(start, count) {
   }
 }
 
+// How many prefetch downloads to keep in flight for one origin: twice npm's `maxsockets`, so
+// npm's agent always has the next request ready when a socket frees up, without building
+// thousands of requests on the main thread before the first one goes out.
+function prefetchLimit(opts) {
+  const sockets = opts && opts.maxSockets;
+  if (typeof sockets !== 'number' || !(sockets > 0)) {
+    return 30;
+  }
+  return Number.isFinite(sockets) ? Math.ceil(sockets) * 2 : Infinity;
+}
+
+// The pool a request takes a socket from: npm's agent caps sockets for each origin.
+function requestOrigin(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+// Runs `task(item, release)` on every item and resolves as `Promise.allSettled` would: one
+// `{ status, value | reason }` per item, in the order of `items`, once every task has settled.
+// A failure doesn't stop the rest. Items with the same `keyOf` share `limit` lanes and start in
+// their order in `items`. A task frees its lane when it calls `release` or settles, whichever
+// comes first, so the next item can start while the task still finishes work that holds no
+// socket. Calling `release` again, or after the task settles, does nothing.
+async function settleBounded(items, limit, keyOf, task) {
+  const outcomes = new Array(items.length);
+  const running = [];
+  const groups = new Map();
+  items.forEach((item, i) => {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) {
+      group.push(i);
+    } else {
+      groups.set(key, [i]);
+    }
+  });
+  const lanes = [];
+  for (const indices of groups.values()) {
+    let next = 0;
+    const lane = async () => {
+      while (next < indices.length) {
+        const i = indices[next++];
+        let release;
+        const released = new Promise((resolve) => {
+          release = () => resolve();
+        });
+        const settled = (async () => task(items[i], release))().then(
+          (value) => {
+            outcomes[i] = { status: 'fulfilled', value };
+          },
+          (reason) => {
+            outcomes[i] = { status: 'rejected', reason };
+          },
+        );
+        running.push(settled);
+        await Promise.race([released, settled]);
+      }
+    };
+    for (let n = Math.min(limit, indices.length); n > 0; n--) {
+      lanes.push(lane());
+    }
+  }
+  await Promise.all(lanes);
+  // Every item has started; wait for the ones that freed their lane early.
+  await Promise.all(running);
+  return outcomes;
+}
+
 function debugLog(msg) {
   if (isDebugEnabled()) {
     try {
@@ -2826,8 +2897,19 @@ function retireTreesAside(fs, path, bin) {
 // Downloads the registry or remote tarball `spec` through npm's pacote, which verifies `integrity`
 // and writes `_cacache` as npm's own fetch would, and gets it into the Package Store. Resolves to
 // how it got there (`streamed`, `cacache` or `present`); rejects when the download fails, or when
-// neither the stream nor `_cacache` yields the Store Entry.
-async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integrity }) {
+// neither the stream nor `_cacache` yields the Store Entry. Calls `onDownloaded` once, as soon as
+// pacote is done with the download (it succeeded or failed), before any wait for ingestion: the
+// socket is free by then.
+async function downloadIntoStore({
+  spawn,
+  bin,
+  pacote,
+  worker,
+  spec,
+  opts,
+  integrity,
+  onDownloaded,
+}) {
   // The `ingest-stream` run of the latest attempt (pacote calls the handler again on a retry).
   let streaming = null;
   const handler = (stream) =>
@@ -2922,7 +3004,13 @@ async function downloadIntoStore({ spawn, bin, pacote, worker, spec, opts, integ
         reject(err);
       });
     });
-  await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  try {
+    await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  } finally {
+    if (onDownloaded) {
+      onDownloaded();
+    }
+  }
   const streamed = streaming ? await streaming : null;
   if (streamed && streamed.ok && (streamed.ingested === 'streamed' || streamed.ingested === 'present')) {
     return streamed.ingested;
@@ -8759,7 +8847,8 @@ function installExtractHook(
     // A `cacheOnly` request has no SHA-512 in the lockfile (only a `sha1-` integrity, or none),
     // which `ingest-stream` needs: pacote checks the integrity Arborist would pass, if any, and
     // writes `_cacache`, where the next Fast-Path run finds the SHA-512 and ingests the package.
-    const fetchIntoStore = async (ctx, worker, req) => {
+    // Calls `onDownloaded` once pacote is done with the download, before waiting for ingestion.
+    const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
       if (req.cacheOnly) {
         try {
           await fetchIntoCache(ctx.pacote, `${req.name}@${req.resolved}`, {
@@ -8774,6 +8863,8 @@ function installExtractHook(
             throw err;
           }
           throw new Error(`${req.location}: ${err && err.message}`);
+        } finally {
+          onDownloaded();
         }
         noteTimeline('lastStored');
         return false;
@@ -8793,6 +8884,7 @@ function installExtractHook(
             retry: { ...ctx.opts.retry, retries: 0 },
           },
           integrity: req.integrity,
+          onDownloaded,
         });
         noteTimeline('lastStored');
         return how === 'streamed';
@@ -8941,26 +9033,35 @@ function installExtractHook(
         progress.tickGit();
       };
       const stopListening = listenForInterrupt(answer);
-      // Wait for every task, so none still runs beside npm after a fallback.
-      const run = () =>
-        Promise.allSettled([
-          ...requests.map((req) =>
-            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
+      // Wait for every task, so none still runs beside npm after a fallback. The outcomes keep
+      // the order of the tasks, so the first failure among them is the one reported.
+      const run = async () => {
+        const [fetched, others] = await Promise.all([
+          settleBounded(
+            requests,
+            prefetchLimit(ctx.opts),
+            (req) => requestOrigin(req.resolved),
+            async (req, release) => {
+              const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
               streamed += wasStreamed ? 1 : 0;
               progress.tick(req.name);
-            }),
+            },
           ),
-          ...(probes.length > 0
-            ? [
-                probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
-                  if (res.fallback) {
-                    throw new Error(res.fallback);
-                  }
-                }),
-              ]
-            : []),
-          ...prepares.map(prepareOne),
+          Promise.allSettled([
+            ...(probes.length > 0
+              ? [
+                  probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
+                    if (res.fallback) {
+                      throw new Error(res.fallback);
+                    }
+                  }),
+                ]
+              : []),
+            ...prepares.map(prepareOne),
+          ]),
         ]);
+        return [...fetched, ...others];
+      };
       const outcomes = prepares.length > 0 ? await withProcessEnv(ctx.env, run) : await run();
       stopListening();
       progress.done();
@@ -9251,14 +9352,18 @@ function installExtractHook(
         }
         const progress = prefetchProgress(requests.length);
         const stopListening = listenForInterrupt(answer);
-        // Wait for every fetch, so none still runs beside npm after a fallback.
-        const outcomes = await Promise.allSettled(
-          requests.map((req) =>
-            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
-              streamed += wasStreamed ? 1 : 0;
-              progress.tick(req.name);
-            }),
-          ),
+        // Wait for every fetch, so none still runs beside npm after a fallback. npm's agent opens
+        // at most `maxsockets` connections to each origin anyway; building only the next few
+        // requests puts the first one on the wire sooner.
+        const outcomes = await settleBounded(
+          requests,
+          prefetchLimit(ctx.opts),
+          (req) => requestOrigin(req.resolved),
+          async (req, release) => {
+            const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
+            streamed += wasStreamed ? 1 : 0;
+            progress.tick(req.name);
+          },
         );
         stopListening();
         progress.done();
@@ -10001,4 +10106,8 @@ module.exports = {
   fitLine,
   stepDuration,
   formatCount,
+  prefetchLimit,
+  requestOrigin,
+  settleBounded,
+  downloadIntoStore,
 };
