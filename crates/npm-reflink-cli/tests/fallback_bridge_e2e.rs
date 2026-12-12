@@ -534,10 +534,38 @@ fn rebuild_keeps_npm_alive_for_late_bridge_answers() {
         &env.hook,
         true,
     );
-    let mut cmd = env.with_env(cmd, &[]);
-    // Debug builds of the worker answer each `bridge` this late.
-    cmd.env("NPM_REFLINK_TEST_BRIDGE_DELAY_MS", "1000");
-    let out = cmd.output().unwrap();
+    // Sleeping in every worker thread can starve the last extract. By the time it
+    // finishes, every bridge may already have replied. Gate only the bridge writes
+    // in this isolated hook. The requests are pending, but the worker is free to
+    // finish extracts. The unref'ed timer cannot keep npm alive in place of hold().
+    let main = fs::read_dir(env.hook.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("hook-main-")
+                && p.extension().is_some_and(|ext| ext == "cjs")
+        })
+        .unwrap();
+    let hook = fs::read_to_string(&main).unwrap();
+    let send = r"child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);";
+    assert_eq!(hook.matches(send).count(), 1, "worker transport changed");
+    let gated = r"
+        const send = () => child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
+        if (msg.op === 'bridge') {
+          const gate = setInterval(() => {
+            if (!holds) return;
+            clearInterval(gate);
+            send();
+          }, 10);
+          gate.unref();
+        } else {
+          send();
+        }";
+    fs::write(main, hook.replace(send, gated)).unwrap();
+    let out = env.with_env(cmd, &[]).output().unwrap();
     assert_ok(&out, "cold hooked npm ci with late bridge answers");
     let err = stderr(&out);
     assert!(err.contains("fast-path status=fallback"), "{err}");

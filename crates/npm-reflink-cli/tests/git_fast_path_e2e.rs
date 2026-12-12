@@ -417,12 +417,21 @@ impl Fixture {
     }
 }
 
-/// The vanilla project: npm writes the lockfile, then installs from it with `npm ci`.
+/// Cases that need only the lockfile can skip a second clone and prepare in `npm ci`.
+#[cfg(test)]
+#[cfg(unix)]
+fn vanilla_lockfile(f: &Fixture, name: &str) -> PathBuf {
+    let vanilla = f.project(name, true);
+    f.vanilla(&vanilla, &["install"]);
+    f.codeload_requests();
+    vanilla
+}
+
+/// Capture a separate clean install when the test compares trees, scripts or output.
 #[cfg(test)]
 #[cfg(unix)]
 fn vanilla_reference(f: &Fixture, name: &str) -> (PathBuf, Output) {
-    let vanilla = f.project(name, true);
-    f.vanilla(&vanilla, &["install"]);
+    let vanilla = vanilla_lockfile(f, name);
     fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
     let out = f.vanilla(&vanilla, &["ci"]);
     f.codeload_requests();
@@ -975,7 +984,7 @@ fn git_dependency_preparation_follows_npm() {
         return;
     }
     let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let vanilla = vanilla_lockfile(&f, "vanilla");
 
     // `build.js` exits 1 after counting the run.
     let failing_vanilla = f.project("failing-vanilla", true);
@@ -1204,7 +1213,7 @@ fn an_interrupted_preparation_puts_the_old_tree_back() {
         return;
     }
     let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let vanilla = vanilla_lockfile(&f, "vanilla");
     let dir = f.project("interrupted", true);
     f.copy_lockfile(&vanilla, &dir);
     fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
@@ -1532,7 +1541,7 @@ fn equivalent_git_specs_keep_the_fast_path() {
         return;
     }
     let f = Fixture::new();
-    let (source, _) = vanilla_reference(&f, "source");
+    let source = vanilla_lockfile(&f, "source");
     let seed = f.project("seed", true);
     f.copy_lockfile(&source, &seed);
     f.hooked(&seed, PRIVATE, &[]);
@@ -1581,7 +1590,7 @@ fn git_fast_path_matches_npm_under_umask_and_concurrent_installs() {
         return;
     }
     let f = Fixture::new();
-    let (lockfile_source, _) = vanilla_reference(&f, "lockfile-source");
+    let lockfile_source = vanilla_lockfile(&f, "lockfile-source");
     let seed = f.project("seed", true);
     f.copy_lockfile(&lockfile_source, &seed);
     f.hooked(&seed, PRIVATE, &[]);
@@ -2060,7 +2069,7 @@ fn git_dependency_retained_from_ignore_scripts_is_isolated_for_root_postinstall(
         return;
     }
     let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let vanilla = vanilla_lockfile(&f, "vanilla");
 
     // Seed the Git Memo with `--ignore-scripts`.
     let seed = f.project("seed-ign", true);

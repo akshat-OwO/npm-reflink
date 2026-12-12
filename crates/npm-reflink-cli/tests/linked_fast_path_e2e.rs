@@ -2247,16 +2247,22 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
             ("ci without resolved, Extract Hook", &bare, "ci", false),
             ("install without a lockfile", &fresh, "install", false),
         ];
+        // The Fast-Path and Extract Hook variants differ only on the hooked side.
+        // Keep one read-only plain tree per command and template within this strategy.
+        let mut references = BTreeMap::new();
         for (run, src, command, fast_path) in runs {
             let by_manifest = src == bare.as_path();
             let label = format!("{strategy} {run}");
             eprintln!("run: {label}");
             let slug = label.replace([' ', ','], "-");
-            let vanilla = h.path(&format!("{slug}-vanilla"));
+            let vanilla = references.entry((src, command)).or_insert_with(|| {
+                let dir = h.path(&format!("{slug}-vanilla"));
+                copy_dir_recursive(src, &dir);
+                h.vanilla(&dir, &[command, "--no-audit", "--no-fund"]);
+                dir
+            });
             let hooked = h.path(&format!("{slug}-hooked"));
-            copy_dir_recursive(src, &vanilla);
             copy_dir_recursive(src, &hooked);
-            h.vanilla(&vanilla, &[command, "--no-audit", "--no-fund"]);
             let mut cmd = hooked_npm_cmd(&hooked, h.tmp.path(), &cache, &h.store, &h.hook, true);
             if !fast_path {
                 cmd.env("NPM_REFLINK_FAST_PATH", "0");
@@ -2284,8 +2290,8 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
                 );
             }
 
-            assert_dir_parity(&vanilla, &hooked, &label);
-            assert_exec_bits_match(&vanilla, &hooked, &label);
+            assert_dir_parity(vanilla, &hooked, &label);
+            assert_exec_bits_match(vanilla, &hooked, &label);
 
             // The fixture must keep testing bins that lose their links: npm leaves them as the
             // tarball stores them, unless it extracts the package by manifest. Under `linked`,
@@ -2349,10 +2355,8 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
         if strategy == "hoisted" || modern {
             let empty_cache = h.path(&format!("mode-{strategy}-empty-cache"));
             let warm_bare = h.path(&format!("mode-{strategy}-warm-bare-empty-cache"));
-            let vanilla_bare = h.path(&format!("mode-{strategy}-vanilla-bare-empty-cache"));
+            let vanilla_bare = &references[&(bare.as_path(), "ci")];
             copy_dir_recursive(&bare, &warm_bare);
-            copy_dir_recursive(&bare, &vanilla_bare);
-            h.vanilla(&vanilla_bare, &["ci", "--no-audit", "--no-fund"]);
             let out = hooked_npm_cmd(
                 &warm_bare,
                 h.tmp.path(),
@@ -2374,12 +2378,12 @@ fn bins_stored_without_execute_bits_keep_npm_modes() {
                 "{strategy}: warm Store with empty npm cache must stay on Fast-Path:\n{stderr}"
             );
             assert_dir_parity(
-                &vanilla_bare,
+                vanilla_bare,
                 &warm_bare,
                 &format!("{strategy} warm empty-cache"),
             );
             assert_exec_bits_match(
-                &vanilla_bare,
+                vanilla_bare,
                 &warm_bare,
                 &format!("{strategy} warm empty-cache"),
             );

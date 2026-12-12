@@ -620,10 +620,7 @@ fn handle_request(
             },
             Err(msg) => error_response(id.clone(), &msg),
         },
-        "bridge" => {
-            test_bridge_delay();
-            bridge_response(service, request, id)
-        }
+        "bridge" => bridge_response(service, request, id),
         "packument-index" => {
             let integrity = match parse_integrity(request) {
                 Ok(integrity) => integrity,
@@ -1013,22 +1010,6 @@ fn test_stall(step: BuildRestoreStep) {
         return;
     }
     let ms = ms.parse::<u64>().unwrap_or(600_000);
-    thread::sleep(std::time::Duration::from_millis(ms));
-}
-
-/// Test-only delay for `bridge`, in debug builds only: when `NPM_REFLINK_TEST_BRIDGE_DELAY_MS` is
-/// set, sleeps that many milliseconds before answering, so the answer arrives after npm has
-/// nothing else in flight. Release builds ignore the variable.
-fn test_bridge_delay() {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    let Some(ms) = std::env::var("NPM_REFLINK_TEST_BRIDGE_DELAY_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-    else {
-        return;
-    };
     thread::sleep(std::time::Duration::from_millis(ms));
 }
 

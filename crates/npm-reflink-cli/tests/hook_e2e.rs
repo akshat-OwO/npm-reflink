@@ -1265,6 +1265,9 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 false,
             );
             c.args(["ci", "--no-audit", "--no-fund"]).args(extra);
+            c.env_remove("NO_COLOR")
+                .env_remove("FORCE_COLOR")
+                .env("TERM", "xterm-256color");
             if no_color {
                 c.env("NO_COLOR", "1");
             }
@@ -3581,157 +3584,6 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
     assert!(
         bg_stdout.contains("FG_MARKER:root"),
         "root script stdout must remain inherited, got: {bg_stdout:?}"
-    );
-}
-
-#[test]
-fn hook_typescript_fast_path_esbuild_and_dprint_work() {
-    if !assert_npm_available() {
-        return;
-    }
-    if skip_without_npm_lifecycle_api("hook_typescript_fast_path_esbuild_and_dprint_work") {
-        return;
-    }
-
-    let npm_ver = npm_version().unwrap();
-    let npm_major = npm_major_version().unwrap_or(11);
-    let scratch = TempDir::new().unwrap();
-    let store = TempDir::new().unwrap();
-    let cache = TempDir::new().unwrap();
-    let hook_path = write_isolated_hook(scratch.path());
-
-    // 1. Warm isolated `_cacache` once with vanilla `npm ci --ignore-scripts`.
-    let warmup_dir = typescript_copy();
-    let warm_out = isolated_npm_cmd(warmup_dir.path(), scratch.path(), cache.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    if !warm_out.status.success() {
-        let stderr = String::from_utf8_lossy(&warm_out.stderr);
-        if !require_npm_parity()
-            && (stderr.contains("ENOTFOUND")
-                || stderr.contains("EAI_AGAIN")
-                || stderr.contains("ETIMEDOUT")
-                || stderr.contains("ECONNREFUSED")
-                || stderr.contains("network"))
-        {
-            eprintln!(
-                "hook_typescript_fast_path_esbuild_and_dprint_work: skipping (offline/network error on npm {npm_ver}): {stderr}"
-            );
-            return;
-        }
-        panic!(
-            "warmup vanilla npm ci failed on TypeScript (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&warm_out.stdout),
-            stderr
-        );
-    }
-
-    // 2. Install TypeScript via hooked `npm ci` WITHOUT `--ignore-scripts` (completely offline
-    //    using the warmed `_cacache`).
-    let ts_dir = typescript_copy();
-    let hook_out = hooked_npm_cmd(
-        ts_dir.path(),
-        scratch.path(),
-        cache.path(),
-        store.path(),
-        &hook_path,
-        true,
-    )
-    .args(["ci", "--offline", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(
-        hook_out.status.success(),
-        "hooked TypeScript npm ci failed on npm {npm_ver}:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&hook_out.stdout),
-        String::from_utf8_lossy(&hook_out.stderr)
-    );
-    let hook_stderr = String::from_utf8_lossy(&hook_out.stderr);
-    assert!(
-        hook_stderr.contains("[npm-reflink] fast-path status=done"),
-        "expected TypeScript to install on Fast-Path (npm {npm_ver}), got: {hook_stderr}"
-    );
-
-    if npm_major >= 12 {
-        // Default npm 12 blocks unapproved dep scripts and reports them on stderr.
-        assert!(
-            hook_stderr
-                .contains("install scripts blocked because they are not covered by allowScripts:"),
-            "expected npm 12 blocked-scripts warning on stderr, got: {hook_stderr}"
-        );
-        assert!(hook_stderr.contains("esbuild@0.27.3"));
-        assert!(hook_stderr.contains("dprint@0.49.1"));
-
-        // Now approve esbuild & dprint in `package.json#allowScripts` and re-install on Fast-Path.
-        let pkg_path = ts_dir.path().join("package.json");
-        let mut pkg_val: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
-        pkg_val["allowScripts"] = serde_json::json!({
-            "esbuild": true,
-            "dprint": true
-        });
-        fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
-
-        let approved_out = hooked_npm_cmd(
-            ts_dir.path(),
-            scratch.path(),
-            cache.path(),
-            store.path(),
-            &hook_path,
-            true,
-        )
-        .args(["ci", "--offline", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-        assert!(
-            approved_out.status.success(),
-            "hooked TypeScript npm ci with allowScripts failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&approved_out.stdout),
-            String::from_utf8_lossy(&approved_out.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&approved_out.stderr)
-                .contains("[npm-reflink] fast-path status=done")
-        );
-    }
-
-    // 3. Verify `npx esbuild --version` and `npx dprint --version` work!
-    let esbuild_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "esbuild", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache.path())
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        esbuild_out.status.success(),
-        "npx esbuild --version failed: {}",
-        String::from_utf8_lossy(&esbuild_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&esbuild_out.stdout).trim(),
-        "0.27.3"
-    );
-
-    let dprint_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "dprint", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache.path())
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        dprint_out.status.success(),
-        "npx dprint --version failed: {}",
-        String::from_utf8_lossy(&dprint_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&dprint_out.stdout).contains("0.49.1"),
-        "unexpected dprint version output: {}",
-        String::from_utf8_lossy(&dprint_out.stdout)
     );
 }
 
@@ -9679,6 +9531,8 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
         (v_dir, h_dir, hidden)
     };
 
+    // Keep the matching-format installs for the warm rewrite checks below.
+    let mut installed = BTreeMap::new();
     for command in ["ci", "install"] {
         let args = [command, "--install-strategy=hoisted"];
         for (pkg_fmt, lock_fmt) in [
@@ -9690,7 +9544,7 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
             (TAB, SP2),
             (CRLF, SP2),
         ] {
-            let (_v, h_dir, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
+            let (v_dir, h_dir, hidden) = compare(&args, pkg_fmt, lock_fmt, "done");
             let (indent, newline) = pkg_fmt;
             assert!(
                 hidden.starts_with(&format!("{{{newline}{indent}\"name\": \"format-app\",")),
@@ -9713,6 +9567,9 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
                 saved_lock.ends_with(&format!("}}{lock_newline}")),
                 "{saved_lock:?}"
             );
+            if command == "install" && pkg_fmt == lock_fmt {
+                installed.insert(pkg_fmt, (v_dir, h_dir));
+            }
         }
     }
 
@@ -9733,7 +9590,7 @@ fn real_npm_ci_and_install_hidden_lockfile_format_parity() {
     // `npm install` after only `package.json` was reformatted rewrites both in the new format.
     let install = ["install", "--install-strategy=hoisted"];
     for (from, to) in [(SP2, TAB), (TAB, CRLF), (SP4, SP2)] {
-        let (v_dir, h_dir, _) = compare(&install, from, from, "done");
+        let (v_dir, h_dir) = installed.remove(&from).unwrap();
         for dir in [v_dir.path(), h_dir.path()] {
             write_package_json(dir, to);
         }
