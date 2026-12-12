@@ -22,6 +22,8 @@ Apply these invariants to every Rust change; read `docs/agents/rust.md` when add
 
 ## Working here
 
+Before proposing or benchmarking an optimization, check [.out-of-scope/](.out-of-scope/) and skip approaches already ruled out there.
+
 - Read [the testing guide](docs/agents/testing.md) before adding, changing or removing any test, running real npm tests, or calling a failure pre-existing. Identify the regression a test catches, control races and justify extra npm runs.
 - Read `docs/agents/performance.md` before benchmarking or claiming a speedup.
 - Read `docs/agents/pull-requests.md` before filing an issue, opening, babysitting or merging a PR.
