@@ -1267,6 +1267,8 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
             c.args(["ci", "--no-audit", "--no-fund"]).args(extra);
             c.env_remove("NO_COLOR")
                 .env_remove("FORCE_COLOR")
+                .env_remove("npm_config_color")
+                .env_remove("NPM_CONFIG_COLOR")
                 .env("TERM", "xterm-256color");
             if no_color {
                 c.env("NO_COLOR", "1");
