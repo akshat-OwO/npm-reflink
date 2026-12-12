@@ -1,0 +1,146 @@
+# Temporary evidence for #148. Remove before merging.
+name: Measure suite changes
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: measure-148-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  coverage:
+    if: github.head_ref == 't3/speed-up-ci-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [base, head]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.revision == 'base' && github.event.pull_request.base.sha || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+      - run: |
+          rustup toolchain install --profile minimal
+          rustup toolchain install nightly-2026-11-20 --profile minimal --component llvm-tools-preview
+          scripts/e2e/install-npm.sh 11 "$RUNNER_TEMP/npm" >> "$GITHUB_PATH"
+      - name: Count launches and record nextest durations
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          cargo test --workspace --no-run
+          mkdir "$RUNNER_TEMP/trace"
+          cc -O2 -DREAL_NODE="\"$(command -v node)\"" -DCOUNT_FILE="\"$RUNNER_TEMP/count\"" -x c -o "$RUNNER_TEMP/trace/node" - <<'C'
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stdlib.h>
+          int main(int argc, char **argv) {
+            const char *arg = argc > 1 ? argv[1] : "";
+            const char *name = strrchr(arg, '/');
+            name = name ? name + 1 : arg;
+            if (!strcmp(name,"npm") || !strcmp(name,"npm-cli.js") || !strcmp(name,"npx") || !strcmp(name,"npx-cli.js")) {
+              FILE *log = fopen(COUNT_FILE,"a");
+              const char *test = getenv("NEXTEST_TEST_NAME");
+              fprintf(log,"%s\n",test ? test : "setup");
+              fclose(log);
+            }
+            execv(REAL_NODE,argv);
+            return 1;
+          }
+          C
+          export COUNT_FILE="$RUNNER_TEMP/count"
+          export PATH="$RUNNER_TEMP/trace:$PATH"
+          if [[ "$REVISION" == head ]]; then
+            version=$(npm --version)
+            export NPM_REFLINK_TEST_NPM_VERSION="$version"
+          fi
+          result=0
+          cargo nextest run --workspace --no-fail-fast || result=$?
+          sort "$COUNT_FILE" | uniq -c | sort -rn
+          wc -l "$COUNT_FILE"
+          exit "$result"
+      - name: Rust and V8 coverage
+        if: always()
+        run: |
+          npm install --prefix "$RUNNER_TEMP/report" --ignore-scripts --no-audit --no-fund v8-to-istanbul@9
+          mkdir "$RUNNER_TEMP/v8"
+          result=0
+          NODE_V8_COVERAGE="$RUNNER_TEMP/v8" cargo +nightly-2026-11-20 llvm-cov --workspace --branch --no-report --no-fail-fast || result=$?
+          cargo +nightly-2026-11-20 llvm-cov report --branch --summary-only --json --output-path "$RUNNER_TEMP/rust.json"
+          jq '.data[0].totals | {lines,branches}' "$RUNNER_TEMP/rust.json"
+          jq -r '.data[0].files[] | select(.filename|contains("npm-reflink-cli/src/")) | [.filename,.summary.lines.covered] | @tsv' "$RUNNER_TEMP/rust.json"
+          export HOOK_DIR="$RUNNER_TEMP/render"
+          HOME="$HOOK_DIR" target/llvm-cov-target/debug/npm-reflink hook path
+          cd "$RUNNER_TEMP/report"
+          node <<'JS'
+          const fs = require('node:fs'), path = require('node:path')
+          const dir = path.join(process.env.HOOK_DIR,'.npm-reflink')
+          const file = path.join(dir, fs.readdirSync(dir).find(n => /^hook-main-.*\.cjs$/.test(n)))
+          const source = fs.readFileSync(file,'utf8')
+          const wrapped = '(function (exports, require, module, __filename, __dirname) { ' + source + '\n})'
+          const hits = new Set(), lines = new Set()
+          const lineCount = source.split("\n").length
+          async function report() {
+            let runs = 0
+            for (const name of fs.readdirSync('../v8')) {
+              const raw = fs.readFileSync('../v8/'+name,'utf8')
+              if (!raw.includes('hook-main-')) continue
+              for (const script of JSON.parse(raw).result) {
+                if (!/\/hook-main-[0-9a-f]+\.cjs$/.test(script.url)) continue
+                const length = script.functions[0].ranges[0].endOffset
+                const text = [wrapped, source].find(t => t.length === length)
+                if (!text) continue
+                const v = require('v8-to-istanbul')(file,0,{source:text})
+                await v.load()
+                v.applyCoverage(script.functions)
+                const data = Object.values(v.toIstanbul())[0]
+                for (const [id,count] of Object.entries(data.s)) {
+                  const line = data.statementMap[id].start.line
+                  if (line > lineCount) continue
+                  lines.add(line)
+                  if (count) hits.add(line)
+                }
+                runs++
+                v.destroy()
+              }
+            }
+            console.log({runs,lines:lines.size,covered:hits.size})
+            if (!runs || !hits.size) process.exitCode=1
+          }
+          report()
+          JS
+          exit "$result"
+  stability:
+    if: github.head_ref == 't3/speed-up-ci-tests'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, npm: '10'}
+          - {os: ubuntu-24.04-arm, npm: '11'}
+          - {os: macos-latest, npm: latest}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          PATH="$(scripts/e2e/install-npm.sh ${{ matrix.npm }} "$RUNNER_TEMP/npm"):$PATH"
+          cargo test --workspace
+          for pass in 1 2 3; do
+            cargo test -p npm-reflink-cli --tests -- \
+              rebuild_keeps_npm_alive_for_late_bridge_answers \
+              warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla \
+              fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path \
+              bins_stored_without_execute_bits_keep_npm_modes \
+              real_npm_ci_and_install_unnormalized_bin_parity \
+              git_dependencies_take_the_fast_path_once_recorded
+          done
