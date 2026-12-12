@@ -1031,7 +1031,10 @@ fn hook_broken_binary_and_has_install_script_fallback_cleanly() {
 
 #[cfg(all(test, unix))]
 fn run_in_pty(cmd: &Command) -> Option<Output> {
-    Some(spawn_in_pty(cmd, None, None)?.wait_with_output().unwrap())
+    match spawn_in_pty(cmd, None, None)?.wait_with_output() {
+        Ok(output) => Some(output),
+        Err(err) => panic!("could not collect Python PTY helper output: {err}"),
+    }
 }
 
 /// Starts `cmd` on a pseudo-terminal, as [`run_in_pty`] does. With `ctrl_c`, once that file
