@@ -97,6 +97,63 @@ function logPrefetchTimeline(start, count) {
   }
 }
 
+// How many prefetch downloads to keep in flight for one origin: twice npm's `maxsockets`, so
+// npm's agent always has the next request ready when a socket frees up, without building
+// thousands of requests on the main thread before the first one goes out.
+function prefetchLimit(opts) {
+  const sockets = opts && opts.maxSockets;
+  if (typeof sockets !== 'number' || !(sockets > 0)) {
+    return 30;
+  }
+  return Number.isFinite(sockets) ? Math.ceil(sockets) * 2 : Infinity;
+}
+
+// The pool a request takes a socket from: npm's agent caps sockets for each origin.
+function requestOrigin(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+// Runs `task` on every item and resolves as `Promise.allSettled` would: one
+// `{ status, value | reason }` per item, in the order of `items`, once every task has settled.
+// A failure doesn't stop the rest. Items with the same `keyOf` share `limit` lanes and start in
+// their order in `items`, each as soon as an earlier one settles.
+async function settleBounded(items, limit, keyOf, task) {
+  const outcomes = new Array(items.length);
+  const groups = new Map();
+  items.forEach((item, i) => {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) {
+      group.push(i);
+    } else {
+      groups.set(key, [i]);
+    }
+  });
+  const lanes = [];
+  for (const indices of groups.values()) {
+    let next = 0;
+    const lane = async () => {
+      while (next < indices.length) {
+        const i = indices[next++];
+        try {
+          outcomes[i] = { status: 'fulfilled', value: await task(items[i]) };
+        } catch (reason) {
+          outcomes[i] = { status: 'rejected', reason };
+        }
+      }
+    };
+    for (let n = Math.min(limit, indices.length); n > 0; n--) {
+      lanes.push(lane());
+    }
+  }
+  await Promise.all(lanes);
+  return outcomes;
+}
+
 function debugLog(msg) {
   if (isDebugEnabled()) {
     try {
@@ -8941,26 +8998,35 @@ function installExtractHook(
         progress.tickGit();
       };
       const stopListening = listenForInterrupt(answer);
-      // Wait for every task, so none still runs beside npm after a fallback.
-      const run = () =>
-        Promise.allSettled([
-          ...requests.map((req) =>
-            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
+      // Wait for every task, so none still runs beside npm after a fallback. The outcomes keep
+      // the order of the tasks, so the first failure among them is the one reported.
+      const run = async () => {
+        const [fetched, others] = await Promise.all([
+          settleBounded(
+            requests,
+            prefetchLimit(ctx.opts),
+            (req) => requestOrigin(req.resolved),
+            async (req) => {
+              const wasStreamed = await fetchIntoStore(ctx, worker, req);
               streamed += wasStreamed ? 1 : 0;
               progress.tick(req.name);
-            }),
+            },
           ),
-          ...(probes.length > 0
-            ? [
-                probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
-                  if (res.fallback) {
-                    throw new Error(res.fallback);
-                  }
-                }),
-              ]
-            : []),
-          ...prepares.map(prepareOne),
+          Promise.allSettled([
+            ...(probes.length > 0
+              ? [
+                  probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
+                    if (res.fallback) {
+                      throw new Error(res.fallback);
+                    }
+                  }),
+                ]
+              : []),
+            ...prepares.map(prepareOne),
+          ]),
         ]);
+        return [...fetched, ...others];
+      };
       const outcomes = prepares.length > 0 ? await withProcessEnv(ctx.env, run) : await run();
       stopListening();
       progress.done();
@@ -9251,14 +9317,18 @@ function installExtractHook(
         }
         const progress = prefetchProgress(requests.length);
         const stopListening = listenForInterrupt(answer);
-        // Wait for every fetch, so none still runs beside npm after a fallback.
-        const outcomes = await Promise.allSettled(
-          requests.map((req) =>
-            fetchIntoStore(ctx, worker, req).then((wasStreamed) => {
-              streamed += wasStreamed ? 1 : 0;
-              progress.tick(req.name);
-            }),
-          ),
+        // Wait for every fetch, so none still runs beside npm after a fallback. npm's agent opens
+        // at most `maxsockets` connections to each origin anyway; building only the next few
+        // requests puts the first one on the wire sooner.
+        const outcomes = await settleBounded(
+          requests,
+          prefetchLimit(ctx.opts),
+          (req) => requestOrigin(req.resolved),
+          async (req) => {
+            const wasStreamed = await fetchIntoStore(ctx, worker, req);
+            streamed += wasStreamed ? 1 : 0;
+            progress.tick(req.name);
+          },
         );
         stopListening();
         progress.done();
@@ -10001,4 +10071,7 @@ module.exports = {
   fitLine,
   stepDuration,
   formatCount,
+  prefetchLimit,
+  requestOrigin,
+  settleBounded,
 };
