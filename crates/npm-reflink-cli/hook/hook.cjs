@@ -8670,7 +8670,8 @@ function installExtractHook(
     // Starts a long-running `npm-reflink fast-path` with `flags` (see `startGitSession`). With
     // `detached`, the run gets its own process group, so a terminal's Ctrl-C reaches only the hook:
     // the run then sees `stdin` close when the hook exits, and cleans up before it exits.
-    // `release()` ends `stdin` without a signal, and `interrupt(signal)` sends one.
+    // `release()` ends `stdin` without a signal, `interrupt(signal)` sends one, and `stop(kill)`
+    // ends the run and waits for it to exit.
     const startSession = (flags, detached = false) => {
       const args = fpArgs.slice();
       const sep = args.indexOf('--');
@@ -8758,6 +8759,13 @@ function installExtractHook(
         get answered() {
           return answered;
         },
+        // Whether the run has exited, or failed to start.
+        get ended() {
+          return Boolean(exit) || failure !== null;
+        },
+        get failure() {
+          return failure;
+        },
         next() {
           return new Promise((resolve) => {
             waiting.push(resolve);
@@ -8813,6 +8821,16 @@ function installExtractHook(
               // It is exiting anyway.
             }
           }
+        },
+        // Ends the run (`close()` with `kill`, `release()` otherwise) and resolves once it has
+        // exited, so whatever it cleans up is gone before npm starts.
+        async stop(kill) {
+          if (kill) {
+            this.close();
+          } else {
+            this.release();
+          }
+          await exited();
         },
         interrupt(signal) {
           if (child && !exit) {
@@ -9368,65 +9386,47 @@ function installExtractHook(
     };
 
     // Partial Fast-Path Install of a lockfile without Git dependencies: some registry packages
-    // are in neither the Package Store nor `_cacache`. Fetch only those (see `fetchIntoStore`)
-    // in one `fast-path --prefetch-session` run, which plans while npm's config loads, answers
-    // what to fetch, and materializes each package into its staging trees as soon as the hook
-    // reports it stored. Once a round is fetched, the run plans again and installs, adopting what
-    // it staged. A round that fetched packages without a SHA-512 in the lockfile (`cacheOnly`)
-    // plans again with the prefetch on: the plan holds those packages only now, and with them
-    // what only they depend on (an `install-strategy=linked` plan leaves that out), which the
-    // next round fetches. A request repeated in a later round falls back. Resolves to
-    // `{ result, warnings, downloaded }` or `{ fallback }`. Nothing in `node_modules` has changed
-    // until then.
+    // are in neither the Package Store nor `_cacache`. Fetch only those (see `fetchIntoStore`),
+    // starting with the requests of `first` as soon as npm's config loads. When `first` allows
+    // `earlyStaging`, one `fast-path --prefetch-session` run, started at once, plans that round
+    // beside the downloads and materializes each package into its staging trees as soon as the
+    // hook reports it stored. Once a round is fetched, the run plans again and installs, adopting
+    // what it staged. Without it (a workspace with install scripts, while scripts run), or once
+    // that run has exited early, the hook runs the Fast-Path again after each round. A round that
+    // fetched packages without a SHA-512 in the lockfile (`cacheOnly`) plans again with the
+    // prefetch on: the plan holds those packages only now, and with them what only they depend
+    // on (an `install-strategy=linked` plan leaves that out), which the next round fetches. A
+    // request repeated in a later round falls back. Resolves to `{ result, warnings, downloaded }`
+    // or `{ fallback }`, once the session has exited: npm never starts beside it. Nothing in
+    // `node_modules` has changed until then.
     const prefetchFastPath = async (first) => {
       if (!Array.isArray(first.prefetch) || first.prefetch.length === 0) {
         return { fallback: 'status=prefetch without packages' };
       }
       const prefetchStart = Date.now();
-      const session = startSession(['--prefetch-session', ...prefetchArgs], true);
-      // Set while the run decides on its own, before an answer: a fallback then stops it before
-      // it can publish. Between answers it only waits for the hook, so closing `stdin` lets it
+      const session = first.earlyStaging
+        ? startSession(['--prefetch-session', ...prefetchArgs], true)
+        : null;
+      // Whether the session follows the rounds: it stops when it exits before the hook reported
+      // a round fetched.
+      let following = Boolean(session);
+      // Set while the session's run decides on its own, after a round: a fallback then stops it
+      // before it can publish. Otherwise it only waits for the hook, and closing `stdin` lets it
       // clean up.
-      let running = true;
+      let running = false;
       try {
-        const [loaded, opening] = await Promise.all([
-          loadNpmContext({ fs, path, npmDir, npmVersion, command: parsed.command }).then(
-            (ctx) => ({ ctx }),
-            (err) => ({ err }),
-          ),
-          session.next(),
-        ]);
-        running = false;
-        const { ctx } = loaded;
-        let res = opening;
-        let worker = null;
+        let ctx;
+        try {
+          ctx = await loadNpmContext({ fs, path, npmDir, npmVersion, command: parsed.command });
+        } catch (err) {
+          return { fallback: `prefetch: npm config unavailable (${err && err.message})` };
+        }
+        const worker = prefetchWorker(ctx);
         const asked = new Set();
+        let answer = first;
         let downloaded = 0;
         let rounds = 0;
         for (;;) {
-          if (!res.result) {
-            return { fallback: res.error };
-          }
-          const answer = res.result;
-          const { status } = answer;
-          if (status === 'done' || status === 'noop') {
-            const exited = await session.finish();
-            if (exited.error) {
-              return { fallback: exited.error };
-            }
-            if (rounds > 1) {
-              debugLog(`prefetch: ${downloaded} packages in ${Date.now() - prefetchStart}ms in all`);
-            }
-            return { result: answer, warnings: [], downloaded };
-          }
-          if (status !== 'prefetch') {
-            reportReasons(answer);
-            return { fallback: `status=${status} reason=${answer.reason || 'unknown'}` };
-          }
-          if (loaded.err) {
-            return { fallback: `prefetch: npm config unavailable (${loaded.err && loaded.err.message})` };
-          }
-          worker = worker || prefetchWorker(ctx);
           const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];
           if (requests.length === 0) {
             return { fallback: 'status=prefetch without packages' };
@@ -9455,7 +9455,7 @@ function installExtractHook(
             async (req, release) => {
               const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
               streamed += wasStreamed ? 1 : 0;
-              if (!req.cacheOnly) {
+              if (following && !req.cacheOnly) {
                 session.send({ stored: req.integrity });
               }
               progress.tick(req.name);
@@ -9474,26 +9474,56 @@ function installExtractHook(
           }
           downloaded += requests.length;
           rounds += 1;
-          if (ui) {
-            ui.start('Installing from store');
+          const cacheOnly = requests.some((req) => req.cacheOnly);
+          if (following && session.ended) {
+            following = false;
+            debugLog(`prefetch: session ended early (${session.failure}), running the Fast-Path again`);
           }
-          const runStart = Date.now();
-          running = true;
-          session.send({ fetched: true });
-          const stopForwarding = forwardInterrupts(session);
-          res = await session.next();
-          stopForwarding();
-          running = false;
-          if (debug) {
-            const runStatus = res.result && typeof res.result.status === 'string' ? res.result.status : 'error';
-            debugLog(`timeline fast-path start=${runStart} end=${Date.now()} status=${runStatus}`);
+          let res;
+          if (following) {
+            if (ui) {
+              ui.start('Installing from store');
+            }
+            const runStart = Date.now();
+            running = true;
+            session.send(cacheOnly ? { fetched: true, cacheOnly: true } : { fetched: true });
+            const stopForwarding = forwardInterrupts(session);
+            res = await session.next();
+            stopForwarding();
+            running = false;
+            if (debug) {
+              const runStatus = res.result && typeof res.result.status === 'string' ? res.result.status : 'error';
+              debugLog(`timeline fast-path start=${runStart} end=${Date.now()} status=${runStatus}`);
+            }
+          } else {
+            res = runFastPath(cacheOnly ? prefetchArgs : []);
           }
+          if (!res.result) {
+            return { fallback: res.error || res.spawnError };
+          }
+          const { status } = res.result;
+          if (status === 'done' || status === 'noop') {
+            if (following) {
+              const exited = await session.finish();
+              if (exited.error) {
+                return { fallback: exited.error };
+              }
+            }
+            if (rounds > 1) {
+              debugLog(`prefetch: ${downloaded} packages in ${Date.now() - prefetchStart}ms in all`);
+            }
+            return { result: res.result, warnings: [], downloaded };
+          }
+          if (cacheOnly && status === 'prefetch') {
+            answer = res.result;
+            continue;
+          }
+          reportReasons(res.result);
+          return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
         }
       } finally {
-        if (running) {
-          session.close();
-        } else {
-          session.release();
+        if (session) {
+          await session.stop(running);
         }
       }
     };

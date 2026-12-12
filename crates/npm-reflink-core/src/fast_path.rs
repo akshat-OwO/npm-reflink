@@ -807,6 +807,11 @@ pub struct FastPathResult {
     /// With [`FastPathStatus::Prefetch`], the registry packages the hook must fetch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<PrefetchRequest>,
+    /// With [`FastPathStatus::Prefetch`], whether a prefetch session (`--prefetch-session`) can
+    /// stage packages while the hook fetches them. Without it, the hook fetches and then runs the
+    /// Fast-Path again, with no session to plan beside the downloads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub early_staging: bool,
     /// Displaced `node_modules` trees parked in `<store>/v2/trash/` for detached removal by the
     /// CLI after locks drop. Not serialized to `hook.cjs`.
     #[serde(skip)]
@@ -910,6 +915,10 @@ pub trait GitSession {
     fn exchange(&mut self, answer: &FastPathResult) -> Result<GitKeys, GitSessionError>;
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -952,6 +961,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
@@ -995,6 +1005,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
@@ -1032,6 +1043,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: None,
             hidden_lockfile_save: None,
@@ -1352,6 +1364,11 @@ fn run_fast_path_inner(
 ) -> Result<FastPathResult, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
+    // A prefetch session's opening run: it plans the round the hook already fetches, and never
+    // changes the tree.
+    let plan_only = early
+        .as_deref()
+        .is_some_and(prefetch_session::EarlyStaging::plan_only);
 
     // 1. Evaluate eligibility and load lockfile + manifests + npm config once.
     let t_plan = Instant::now();
@@ -1472,7 +1489,7 @@ fn run_fast_path_inner(
     //    If the no-op check fails and an existing tree is present (anything beyond what npm itself
     //    ignores, such as user dot-dirs like `.cache`), hand off to vanilla `npm` before mutating
     //    anything so unchanged packages keep script-generated build outputs.
-    if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() {
+    if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() && !plan_only {
         let t_noop = Instant::now();
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
@@ -1710,12 +1727,15 @@ fn run_fast_path_inner(
                 result.git_nodes = nodes;
                 result
             }
-            GitResolution::NoGit if requests.is_empty() => break integrities,
+            GitResolution::NoGit if requests.is_empty() && !plan_only => break integrities,
             GitResolution::NoGit => {
                 prefetch_answer(&plan, elapsed, requests, Vec::new(), Vec::new())
             }
             GitResolution::Keyed(keyed)
-                if requests.is_empty() && prepare.is_empty() && keyed.probes.is_empty() =>
+                if requests.is_empty()
+                    && prepare.is_empty()
+                    && keyed.probes.is_empty()
+                    && !plan_only =>
             {
                 resolve_found_git_nodes(&mut plan, &keyed.found);
                 break collect_unique_integrities(&plan)?;
@@ -1751,19 +1771,32 @@ fn run_fast_path_inner(
             timings.emit_debug(answer.status, None, elapsed);
         }
         let Some(session) = session.as_deref_mut() else {
+            let mut answer = answer;
             if answer.status == FastPathStatus::Prefetch
                 && in_place.is_none()
+                && answer.git_prepare.is_empty()
+                && answer.git_probe.is_empty()
+            {
+                // A session stages only into fresh trees: an in-place update and Git dependencies
+                // keep the run per round.
+                answer.early_staging =
+                    prefetch_session::can_stage_early(&opts.cwd, &plan, &manifests);
+            }
+            if answer.status == FastPathStatus::Prefetch
                 && let Some(early) = early.as_deref_mut()
             {
-                early.plan_round(&prefetch_session::RoundPlan {
-                    cwd: &opts.cwd,
-                    plan: &plan,
-                    manifests: &manifests,
-                    store: &store,
-                    required_nm_roots: &required_nm_roots,
-                    present: &ensured,
-                    root_scripts: root_has_project_scripts(&manifests.root, &opts.cwd),
-                });
+                if answer.early_staging {
+                    early.plan_round(&prefetch_session::RoundPlan {
+                        cwd: &opts.cwd,
+                        plan: &plan,
+                        store: &store,
+                        required_nm_roots: &required_nm_roots,
+                        present: &ensured,
+                        root_scripts: root_has_project_scripts(&manifests.root, &opts.cwd),
+                    });
+                } else {
+                    early.discard();
+                }
             }
             return Ok(answer);
         };

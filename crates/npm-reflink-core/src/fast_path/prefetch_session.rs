@@ -2,11 +2,15 @@
 //! into the staging trees as soon as the hook reports it stored, while the other downloads
 //! continue, instead of materializing every package after the last one arrives.
 //!
+//! The hook starts fetching the first round from the answer of its own first run, so the session
+//! never holds a download back: its opening run plans that round beside the downloads, without
+//! answering it and without installing.
+//!
 //! Each round still runs the whole Fast-Path again ([`run_fast_path_inner`]): it plans, checks the
 //! Package Store, resolves the scripts and decides as a run after a prefetch always did. Only its
 //! Materialization step changes: it adopts each package and link staged early that matches what
-//! that run would create at the same path (the same Store Entry and mutability, or the same link
-//! target), removes the others, and materializes the rest. Nothing reaches `node_modules` before
+//! that run would create at the same path (the same Store Entry, mutability and npm `umask`, or
+//! the same link target), removes the others, and materializes the rest. Nothing reaches `node_modules` before
 //! the run's own swap, so a fallback still leaves `node_modules` unchanged.
 
 use std::{
@@ -41,8 +45,9 @@ pub const PREFETCH_SESSION_REASON: &str = "prefetch-session";
 pub enum PrefetchEvent {
     /// This Store Entry is now in the Package Store.
     Stored(Integrity),
-    /// Every request of the last answer was fetched (and stored, unless `cache_only`).
-    Fetched,
+    /// Every request of the round was fetched (and stored, unless `cache_only`). `cache_only`:
+    /// some of them were, so the next run plans with the prefetch on.
+    Fetched { cache_only: bool },
 }
 
 /// The hook's side of a prefetch session (`fast-path --prefetch-session`).
@@ -57,12 +62,14 @@ pub trait PrefetchSession {
     fn poll_event(&mut self) -> Option<Result<PrefetchEvent, GitSessionError>>;
 }
 
-/// [`super::run_fast_path`] with every prefetch round in this one run: each
-/// [`FastPathStatus::Prefetch`] answer goes to `session`, and the packages the hook reports
-/// stored are materialized into private staging trees while it fetches the rest. The run after
-/// the last round adopts them (see the module docs). Never returns
-/// [`FastPathStatus::Prefetch`]: a session that ends before the hook reported a round fetched
-/// falls back with [`PREFETCH_SESSION_REASON`].
+/// [`super::run_fast_path`] with every prefetch round in this one run, started once the hook's
+/// own run answered [`FastPathStatus::Prefetch`] with [`FastPathResult::early_staging`]. The hook
+/// fetches that answer's requests at once: the opening run plans the same round beside the
+/// downloads, and answers nothing. Each later [`FastPathStatus::Prefetch`] answer goes to
+/// `session`. The packages the hook reports stored are materialized into private staging trees
+/// while it fetches the rest, and the run after the last round adopts them (see the module docs).
+/// Never returns [`FastPathStatus::Prefetch`]: a session that ends before the hook reported a
+/// round fetched falls back with [`PREFETCH_SESSION_REASON`].
 ///
 /// As with a run per round, a round that fetched `cache_only` packages plans again with the
 /// prefetch on, and the round after any other runs with it off, so anything still missing falls
@@ -78,27 +85,34 @@ pub fn run_fast_path_with_prefetch_session(
     round.prefetch = true;
     let mut result = loop {
         let answer = run_fast_path_inner(&round, materializer, None, Some(&mut early))?;
-        if answer.status != FastPathStatus::Prefetch {
-            break answer;
-        }
-        let again = answer.prefetch.iter().any(|req| req.cache_only);
-        if let Err(err) = session.answer(&answer) {
-            break FastPathResult::fallback(
-                format!("{PREFETCH_SESSION_REASON}: {err}"),
-                start.elapsed(),
-            );
+        let opening = early.end_opening();
+        if !opening {
+            if answer.status != FastPathStatus::Prefetch {
+                break answer;
+            }
+            if let Err(err) = session.answer(&answer) {
+                break FastPathResult::fallback(
+                    format!("{PREFETCH_SESSION_REASON}: {err}"),
+                    start.elapsed(),
+                );
+            }
+        } else if answer.status != FastPathStatus::Prefetch {
+            // The hook fetches its round anyway. The run after it decides.
+            early.discard();
         }
         let round_start = Instant::now();
         let before = early.staged();
-        // Links, and packages already in the Package Store, stage while the first downloads
-        // start.
+        // Links, and packages already in the Package Store, stage while the downloads run.
         early.stage(&[]);
-        if let Err(err) = follow_round(session, &mut early) {
-            break FastPathResult::fallback(
-                format!("{PREFETCH_SESSION_REASON}: {err}"),
-                start.elapsed(),
-            );
-        }
+        let cache_only = match follow_round(session, &mut early) {
+            Ok(cache_only) => cache_only,
+            Err(err) => {
+                break FastPathResult::fallback(
+                    format!("{PREFETCH_SESSION_REASON}: {err}"),
+                    start.elapsed(),
+                );
+            }
+        };
         if opts.debug {
             debug_log(format_args!(
                 "[npm-reflink] prefetch session: staged {} nodes during a {:.2}ms round",
@@ -106,7 +120,7 @@ pub fn run_fast_path_with_prefetch_session(
                 ms(round_start.elapsed()),
             ));
         }
-        round.prefetch = again;
+        round.prefetch = cache_only;
     };
     // Whatever the last run did not adopt, such as the trees of a run that fell back.
     let parked = early.finish();
@@ -119,29 +133,30 @@ pub fn run_fast_path_with_prefetch_session(
     Ok(result)
 }
 
-/// Stages what the hook reports stored until it reports the round fetched. Events that arrive
-/// while a batch materializes are staged together.
+/// Stages what the hook reports stored until it reports the round fetched, and returns whether
+/// that round fetched `cache_only` packages. Events that arrive while a batch materializes are
+/// staged together.
 fn follow_round(
     session: &mut dyn PrefetchSession,
     early: &mut EarlyStaging<'_>,
-) -> Result<(), GitSessionError> {
+) -> Result<bool, GitSessionError> {
     loop {
         let mut stored = Vec::new();
-        let mut fetched = false;
+        let mut fetched = None;
         let mut event = Some(session.next_event());
         while let Some(next) = event {
             match next? {
                 PrefetchEvent::Stored(integrity) => stored.push(integrity),
-                PrefetchEvent::Fetched => {
-                    fetched = true;
+                PrefetchEvent::Fetched { cache_only } => {
+                    fetched = Some(cache_only);
                     break;
                 }
             }
             event = session.poll_event();
         }
         early.stage(&stored);
-        if fetched {
-            return Ok(());
+        if let Some(cache_only) = fetched {
+            return Ok(cache_only);
         }
     }
 }
@@ -152,6 +167,8 @@ pub(super) struct EarlyStaging<'m> {
     materializer: &'m dyn PackageMaterializer,
     defer_delete: bool,
     debug: bool,
+    /// Until the opening run returns: it plans the round the hook already fetches.
+    opening: bool,
     state: Option<Staged>,
     parked: Parked,
 }
@@ -195,11 +212,11 @@ enum StagedNode {
     Package {
         integrity: Integrity,
         mutable: bool,
+        /// The npm `umask` its file modes were set under.
+        npm_umask: Umask,
     },
     /// A link to the plan's `link_target`.
-    Link {
-        target: String,
-    },
+    Link { target: String },
 }
 
 /// The nodes of the latest round's plan, and which of their Store Entries are present.
@@ -283,10 +300,9 @@ pub(super) struct Adopted {
 }
 
 /// What a round needs from the run that answers its prefetch.
-pub(super) struct RoundPlan<'a, 'm> {
+pub(super) struct RoundPlan<'a> {
     pub(super) cwd: &'a Path,
     pub(super) plan: &'a Plan,
-    pub(super) manifests: &'a ProjectManifests<'m>,
     pub(super) store: &'a Store,
     pub(super) required_nm_roots: &'a BTreeSet<String>,
     /// The Store Entries the run found present.
@@ -316,30 +332,32 @@ impl<'m> EarlyStaging<'m> {
             materializer,
             defer_delete,
             debug,
+            opening: true,
             state: None,
             parked: Parked::default(),
         }
+    }
+
+    /// Whether the run in progress is the opening one, which plans the round the hook already
+    /// fetches: it answers that round even when nothing is missing any more, and never installs.
+    pub(super) fn plan_only(&self) -> bool {
+        self.opening
+    }
+
+    /// Ends the opening run, and returns whether it was the opening one.
+    fn end_opening(&mut self) -> bool {
+        std::mem::replace(&mut self.opening, false)
     }
 
     fn staged(&self) -> usize {
         self.state.as_ref().map_or(0, |state| state.done.len())
     }
 
-    /// Takes the plan of the round a run is about to answer. Keeps what earlier rounds staged that
-    /// still fits this plan, and removes the rest.
-    pub(super) fn plan_round(&mut self, round: &RoundPlan<'_, '_>) {
+    /// Takes the plan of the round a run is about to answer (one [`can_stage_early`] accepts).
+    /// Keeps what earlier rounds staged that still fits this plan, and removes the rest.
+    pub(super) fn plan_round(&mut self, round: &RoundPlan<'_>) {
         let plan = round.plan;
-        // A workspace's install script makes every package mutable, but only once the run
-        // resolves the Script Policy: leave such installs to the last run.
-        let workspace_scripts = !plan.ignore_scripts
-            && round.manifests.workspaces.iter().any(|(rel, ws)| {
-                !ws.resolve_install_scripts(&round.cwd.join(rel), true)
-                    .is_empty()
-            });
-        if workspace_scripts {
-            self.discard();
-            return;
-        }
+        let npm_umask = Umask::new(plan.npm_umask);
         let planned: BTreeMap<&str, &PlannedNode> = plan
             .nodes
             .iter()
@@ -383,7 +401,7 @@ impl<'m> EarlyStaging<'m> {
             available: BTreeSet::new(),
             waiting: BTreeSet::new(),
             all_mutable: !plan.ignore_scripts && round.root_scripts,
-            npm_umask: Umask::new(plan.npm_umask),
+            npm_umask,
             prepared: false,
         };
         // A plan that grew (after `cache_only` fetches) can move a few nodes: under
@@ -394,7 +412,10 @@ impl<'m> EarlyStaging<'m> {
                     .roots
                     .keys()
                     .all(|rel| round.required_nm_roots.contains(rel));
-            let unfit = unfit_nodes(&state.done, &planned, |_, _| true);
+            // Modes set under another npm `umask` (the config changed between two plans) don't fit.
+            let unfit = unfit_nodes(&state.done, &planned, |_, staged| {
+                staged_under(staged, npm_umask)
+            });
             if !fits || !self.prune(&unfit) {
                 self.discard();
             }
@@ -568,6 +589,7 @@ impl<'m> EarlyStaging<'m> {
                             .map(|()| StagedNode::Package {
                                 integrity: *integrity,
                                 mutable: *mutable,
+                                npm_umask,
                             }),
                         (Create::Link { relative }, TargetKind::Link { link_target }) => {
                             create_dir_symlink(Path::new(relative), &ready.dst)
@@ -597,8 +619,8 @@ impl<'m> EarlyStaging<'m> {
     }
 
     /// Hands the staging trees to a run's Materialization, keeping each staged node that the run
-    /// would create at its path (`mutable` gives the mutability it decided for each package), and
-    /// removing the others. Returns `None` once it discarded the trees instead, and the run then
+    /// would create at its path (`mutable` gives the mutability it decided for each package, and
+    /// the plan's npm `umask` the modes), and removing the others. Returns `None` once it discarded the trees instead, and the run then
     /// stages everything itself.
     pub(super) fn adopt(
         &mut self,
@@ -617,8 +639,11 @@ impl<'m> EarlyStaging<'m> {
                 .roots
                 .keys()
                 .all(|rel| required_nm_roots.contains(rel));
+        let npm_umask = Umask::new(plan.npm_umask);
         let unfit = unfit_nodes(&state.done, &planned, |node, staged| match staged {
-            StagedNode::Package { mutable: was, .. } => mutable(node) == *was,
+            StagedNode::Package { mutable: was, .. } => {
+                mutable(node) == *was && staged_under(staged, npm_umask)
+            }
             StagedNode::Link { .. } => true,
         });
         if !fits || !self.prune(&unfit) {
@@ -689,7 +714,7 @@ impl<'m> EarlyStaging<'m> {
         }
         if self.debug {
             debug_log(format_args!(
-                "[npm-reflink] prefetch session: removed {} staged nodes the plan moved",
+                "[npm-reflink] prefetch session: removed {} staged nodes that no longer fit",
                 unfit.len()
             ));
         }
@@ -698,7 +723,7 @@ impl<'m> EarlyStaging<'m> {
 
     /// Parks the staging trees for a detached remover, or removes them now when they can't be
     /// parked.
-    fn discard(&mut self) {
+    pub(super) fn discard(&mut self) {
         let Some(state) = self.state.take() else {
             return;
         };
@@ -734,6 +759,26 @@ impl Drop for EarlyStaging<'_> {
                 let _ = self.materializer.abort_staging(&staged);
             }
         }
+    }
+}
+
+/// Whether a prefetch session can stage `plan`'s packages while the hook fetches them. A
+/// workspace's install script makes every package mutable, but only once the run resolves the
+/// Script Policy: such installs (with scripts on) are left to the run after the downloads, and the
+/// hook then starts no session.
+pub(super) fn can_stage_early(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<'_>) -> bool {
+    plan.ignore_scripts
+        || manifests
+            .workspaces
+            .iter()
+            .all(|(rel, ws)| ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+}
+
+/// Whether a staged package's modes were set under `npm_umask`. Links have no modes of their own.
+fn staged_under(staged: &StagedNode, npm_umask: Umask) -> bool {
+    match staged {
+        StagedNode::Package { npm_umask: was, .. } => *was == npm_umask,
+        StagedNode::Link { .. } => true,
     }
 }
 
@@ -864,6 +909,7 @@ mod tests {
         let staged = |integrity: Integrity| StagedNode::Package {
             integrity,
             mutable: false,
+            npm_umask: Umask::new(0o022),
         };
         let done: BTreeMap<String, StagedNode> = [
             ("node_modules/a".to_owned(), staged(a)),
@@ -932,6 +978,61 @@ mod tests {
                 (node.path == "node_modules/a")
                     == matches!(staged, StagedNode::Package { mutable: true, .. })
             }),
+            ["node_modules/a", "node_modules/a/node_modules/b"]
+        );
+    }
+
+    /// A plan whose npm `umask` changed since a package was staged (`.npmrc` edited between two
+    /// rounds, or before the last run) gets that package afresh, and everything staged inside it.
+    #[test]
+    fn staged_packages_fit_only_the_same_npm_umask() {
+        let a = Integrity::from_sha512_bytes([1; 64]);
+        let b = Integrity::from_sha512_bytes([2; 64]);
+        let staged = |integrity: Integrity, umask: u32| StagedNode::Package {
+            integrity,
+            mutable: false,
+            npm_umask: Umask::new(umask),
+        };
+        let done: BTreeMap<String, StagedNode> = [
+            ("node_modules/a".to_owned(), staged(a, 0o000)),
+            ("node_modules/a/node_modules/b".to_owned(), staged(b, 0o077)),
+            (
+                "node_modules/l".to_owned(),
+                StagedNode::Link {
+                    target: "packages/l".to_owned(),
+                },
+            ),
+        ]
+        .into();
+        let nodes = [
+            package_with("node_modules/a", &a),
+            package_with("node_modules/a/node_modules/b", &b),
+            node(
+                "node_modules/l",
+                PlannedNodeKind::Link {
+                    link_target: "packages/l".to_owned(),
+                },
+            ),
+        ];
+        let planned: BTreeMap<&str, &PlannedNode> =
+            nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+        let under = |umask: u32| {
+            unfit_nodes(&done, &planned, |_, node| {
+                staged_under(node, Umask::new(umask))
+            })
+        };
+        assert_eq!(
+            under(0o000),
+            ["node_modules/a/node_modules/b"],
+            "b was staged under another umask"
+        );
+        assert_eq!(
+            under(0o077),
+            ["node_modules/a", "node_modules/a/node_modules/b"],
+            "b goes with a"
+        );
+        assert_eq!(
+            under(0o022),
             ["node_modules/a", "node_modules/a/node_modules/b"]
         );
     }
@@ -1066,6 +1167,7 @@ mod tests {
                         StagedNode::Package {
                             integrity: a,
                             mutable: false,
+                            npm_umask: Umask::new(0o022),
                         },
                     )
                 })

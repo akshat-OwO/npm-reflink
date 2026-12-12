@@ -747,6 +747,164 @@ fn an_interrupted_prefetch_removes_its_staging_tree() {
     }
 }
 
+/// An `umask` edit in `.npmrc` while the prefetch downloads (`0000` to `0022`, under a process
+/// umask of `0002`): the packages staged under the old mask no longer fit the plan of the run
+/// after the downloads, which materializes them again. Every package gets the modes plain
+/// `npm ci` gives under the mask that run reads.
+#[cfg(unix)]
+#[test]
+fn packages_staged_under_another_umask_are_not_adopted() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let f = Fixture::new(
+        basic_packages(),
+        &[("beta-pkg", Serve::Held(Arc::clone(&released)))],
+    );
+    let vanilla = f.project("vanilla");
+    let npmrc = fs::read_to_string(vanilla.join(".npmrc")).unwrap();
+    fs::write(vanilla.join(".npmrc"), format!("{npmrc}umask=0022\n")).unwrap();
+    let vanilla_cache = f.dir("vanilla-cache");
+    released.store(true, Ordering::Relaxed);
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), Some("0002")),
+        "vanilla npm ci",
+    );
+    released.store(false, Ordering::Relaxed);
+
+    let project = f.project("hooked");
+    fs::write(project.join(".npmrc"), format!("{npmrc}umask=0000\n")).unwrap();
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let child = under_umask(&f.hooked(&project, &cache, &store, CI, &[]), "0002")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the session staged the stored packages under `umask=0000`, group-writable.
+    let start = Instant::now();
+    loop {
+        let trees = staging_trees(&project);
+        if trees
+            .iter()
+            .any(|tree| project.join(tree).join("alpha-pkg/package.json").is_file())
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no staging tree with alpha-pkg: {trees:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::write(project.join(".npmrc"), format!("{npmrc}umask=0022\n")).unwrap();
+    released.store(true, Ordering::Relaxed);
+    let out = child.wait_with_output().unwrap();
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(
+        log.contains("prefetch session: removed 3 staged nodes that no longer fit"),
+        "{log}"
+    );
+    assert!(
+        log.contains("prefetch session: adopted 0 nodes staged early"),
+        "{log}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    let mode = fs::metadata(project.join("node_modules/alpha-pkg/index.js"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644, "{mode:o}");
+    assert_eq!(staging_trees(&project), Vec::<String>::new());
+}
+
+/// A workspace with an install script, while scripts run, makes every package mutable only once
+/// the run resolves the Script Policy: the hook starts no prefetch session and runs the Fast-Path
+/// again after the downloads, as before early staging. The tree and the script's output match
+/// plain `npm ci`.
+#[test]
+fn a_workspace_with_install_scripts_prefetches_without_a_session() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let add_workspace = |project: &Path| {
+        let ws = project.join("packages/ws");
+        fs::create_dir_all(&ws).unwrap();
+        let manifest = serde_json::json!({
+            "name": "ws-pkg",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'ok')\"",
+            },
+        });
+        fs::write(
+            ws.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let root_path = project.join("package.json");
+        let mut root: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+        root["workspaces"] = serde_json::json!(["packages/ws"]);
+        fs::write(&root_path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        let lock_path = project.join("package-lock.json");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let packages = lock["packages"].as_object_mut().unwrap();
+        packages[""]["workspaces"] = serde_json::json!(["packages/ws"]);
+        packages.insert(
+            "node_modules/ws-pkg".to_owned(),
+            serde_json::json!({ "resolved": "packages/ws", "link": true }),
+        );
+        packages.insert(
+            "packages/ws".to_owned(),
+            serde_json::json!({ "name": "ws-pkg", "version": "1.0.0", "hasInstallScript": true }),
+        );
+        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    };
+    let ci: &[&str] = &["ci", "--no-audit", "--no-fund"];
+    let vanilla = f.project("vanilla");
+    add_workspace(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, ci), None),
+        "vanilla npm ci",
+    );
+    f.take_requests();
+
+    let project = f.project("hooked");
+    add_workspace(&project);
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let out = run(&mut f.hooked(&project, &cache, &store, ci, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("hook prefetch: 3 packages in "), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("prefetch session"), "{log}");
+    assert_eq!(
+        fs::read_to_string(project.join("packages/ws/built.txt")).ok(),
+        fs::read_to_string(vanilla.join("packages/ws/built.txt")).ok(),
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_eq!(staging_trees(&project), Vec::<String>::new());
+}
+
 /// [`basic_packages`] plus `old-pkg`, locked with only a `sha1-` integrity, and `bare-pkg`, locked
 /// without one.
 #[cfg(test)]

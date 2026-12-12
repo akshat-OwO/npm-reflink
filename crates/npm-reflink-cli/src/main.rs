@@ -242,11 +242,13 @@ struct FastPathArgs {
     git_session: bool,
 
     /// Keep one run open for every Fast-Path Prefetch round of a lockfile without Git
-    /// dependencies (passed by `hook.cjs` after a run answered `prefetch`): print each `prefetch`
-    /// answer as one JSON line, and read from `stdin` one JSON line per Store Entry the hook
-    /// stored (`{"stored":"<integrity>"}`), which the run materializes into its staging trees at
-    /// once, then `{"fetched":true}` once the round is fetched. Closing `stdin` before that ends
-    /// the run as a fallback.
+    /// dependencies (passed by `hook.cjs` after a run answered `prefetch` with `earlyStaging`).
+    /// The hook fetches that answer's round at once, which this run plans again without
+    /// answering it. It reads from `stdin` one JSON line per Store Entry the hook stored
+    /// (`{"stored":"<integrity>"}`), which the run materializes into its staging trees at once,
+    /// then `{"fetched":true}` (with `"cacheOnly":true` when the round fetched packages without a
+    /// SHA-512) once the round is fetched. It prints the answer of each later round as one JSON
+    /// line. Closing `stdin` before a round is fetched ends the run as a fallback.
     #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin"], requires = "prefetch")]
     prefetch_session: bool,
 
@@ -698,7 +700,8 @@ impl<W: io::Write> StdioPrefetchSession<W> {
     }
 }
 
-/// One line from the hook: `{"stored":"<integrity>"}` or `{"fetched":true}`.
+/// One line from the hook: `{"stored":"<integrity>"}`, or `{"fetched":true}` with
+/// `"cacheOnly":true` when the round fetched packages without a SHA-512.
 fn parse_prefetch_event(line: &str) -> Result<PrefetchEvent, GitSessionError> {
     let invalid = || GitSessionError::Invalid(format!("unknown event: {line}"));
     let value: serde_json::Value =
@@ -710,7 +713,13 @@ fn parse_prefetch_event(line: &str) -> Result<PrefetchEvent, GitSessionError> {
             .map_err(|err| GitSessionError::Invalid(err.to_string()));
     }
     match value.get("fetched") {
-        Some(serde_json::Value::Bool(true)) => Ok(PrefetchEvent::Fetched),
+        Some(serde_json::Value::Bool(true)) => Ok(PrefetchEvent::Fetched {
+            cache_only: match value.get("cacheOnly") {
+                None => false,
+                Some(serde_json::Value::Bool(cache_only)) => *cache_only,
+                Some(_) => return Err(invalid()),
+            },
+        }),
         _ => Err(invalid()),
     }
 }
