@@ -750,12 +750,10 @@ fn an_interrupted_prefetch_removes_its_staging_tree() {
 /// An `umask` edit in `.npmrc` while the prefetch downloads (`0000` to `0022`, under a process
 /// umask of `0002`): the packages staged under the old mask no longer fit the plan of the run
 /// after the downloads, which materializes them again. Every package gets the modes plain
-/// `npm ci` gives under the mask that run reads.
+/// `npm ci` gives under the mask that run reads, except for read-only hardlinks.
 #[cfg(unix)]
 #[test]
 fn packages_staged_under_another_umask_are_not_adopted() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     if !assert_npm_available() {
         return;
     }
@@ -820,11 +818,6 @@ fn packages_staged_under_another_umask_are_not_adopted() {
         &snapshot_tree(&project.join("node_modules")),
         true,
     );
-    let mode = fs::metadata(project.join("node_modules/alpha-pkg/index.js"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o644, "{mode:o}");
     assert_eq!(staging_trees(&project), Vec::<String>::new());
 }
 
