@@ -66,6 +66,21 @@ jobs:
           sort "$COUNT_FILE" | uniq -c | sort -rn
           wc -l "$COUNT_FILE"
           exit "$result"
+      # Apply the same test-only profile routing to the base, keeping the CLI
+      # and the empty-directory assertion unchanged.
+      - name: Route base CLI profiles out of the sandbox
+        if: always() && matrix.revision == 'base'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for test in ['admin_cli', 'closed_pipes']:
+              path = Path(f'crates/npm-reflink-cli/tests/{test}.rs')
+              source = path.read_text()
+              anchor = '.env_clear()'
+              assert anchor in source
+              profile = '.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|p| ("LLVM_PROFILE_FILE", p)))'
+              path.write_text(source.replace(anchor, anchor + profile, 1))
+          PY
       - name: Rust and V8 coverage
         if: always()
         run: |
@@ -75,7 +90,7 @@ jobs:
           NODE_V8_COVERAGE="$RUNNER_TEMP/v8" cargo +nightly-2026-11-20 llvm-cov --workspace --branch --no-report --no-fail-fast || result=$?
           cargo +nightly-2026-11-20 llvm-cov report --branch --summary-only --json --output-path "$RUNNER_TEMP/rust.json"
           jq '.data[0].totals | {lines,branches}' "$RUNNER_TEMP/rust.json"
-          jq -r '.data[0].files[] | select(.filename|contains("npm-reflink-cli/src/")) | [.filename,.summary.lines.covered] | @tsv' "$RUNNER_TEMP/rust.json"
+          jq -r '.data[0].files[] | select(.filename|contains("/src/")) | [.filename,.summary.lines.covered,.summary.branches.covered] | @tsv' "$RUNNER_TEMP/rust.json"
           export HOOK_DIR="$RUNNER_TEMP/render"
           HOME="$HOOK_DIR" target/llvm-cov-target/debug/npm-reflink hook path
           cd "$RUNNER_TEMP/report"
@@ -85,6 +100,14 @@ jobs:
           const file = path.join(dir, fs.readdirSync(dir).find(n => /^hook-main-.*\.cjs$/.test(n)))
           const source = fs.readFileSync(file,'utf8')
           const wrapped = '(function (exports, require, module, __filename, __dirname) { ' + source + '\n})'
+          // The late bridge fixture instruments one statement. Include that run
+          // while excluding injected lines from the product coverage totals.
+          const fixture = fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE,'crates/npm-reflink-cli/tests/fallback_bridge_e2e.rs'),'utf8')
+          const send = fixture.match(/let send = r"([^"]+)";/)?.[1]
+          const gate = fixture.match(/let gated = r"([^"]+)";/)?.[1]
+          const gated = gate && send ? wrapped.replace(send, () => gate) : null
+          const gateLine = send ? wrapped.slice(0,wrapped.indexOf(send)).split('\n').length : 0
+          const extra = gate ? gate.split('\n').length - 1 : 0
           const hits = new Set(), lines = new Set()
           const lineCount = source.split("\n").length
           async function report() {
@@ -95,14 +118,18 @@ jobs:
               for (const script of JSON.parse(raw).result) {
                 if (!/\/hook-main-[0-9a-f]+\.cjs$/.test(script.url)) continue
                 const length = script.functions[0].ranges[0].endOffset
-                const text = [wrapped, source].find(t => t.length === length)
+                const text = [wrapped, source, gated].find(t => t?.length === length)
                 if (!text) continue
                 const v = require('v8-to-istanbul')(file,0,{source:text})
                 await v.load()
                 v.applyCoverage(script.functions)
                 const data = Object.values(v.toIstanbul())[0]
                 for (const [id,count] of Object.entries(data.s)) {
-                  const line = data.statementMap[id].start.line
+                  let line = data.statementMap[id].start.line
+                  if (text === gated && line >= gateLine) {
+                    if (line <= gateLine + extra) continue
+                    line -= extra
+                  }
                   if (line > lineCount) continue
                   lines.add(line)
                   if (count) hits.add(line)
@@ -111,6 +138,7 @@ jobs:
                 v.destroy()
               }
             }
+            console.log('Uncovered hook lines', [...lines].filter(n => !hits.has(n)).join(','))
             console.log({runs,lines:lines.size,covered:hits.size})
             if (!runs || !hits.size) process.exitCode=1
           }

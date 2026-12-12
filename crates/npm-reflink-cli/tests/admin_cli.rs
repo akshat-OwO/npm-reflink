@@ -27,7 +27,7 @@ impl Sandbox {
         Self { _tmp: tmp, home }
     }
 
-    /// Runs the binary with only the given variables plus a sandboxed `HOME`.
+    /// Runs the binary in a sandbox with explicit settings and optional LLVM profiling.
     fn run(&self, args: &[&str], vars: &[(&str, &Path)]) -> Output {
         let mut cmd = Command::new(bin_path());
         cmd.args(args)
@@ -36,6 +36,11 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "/bin/zsh");
+        // Without LLVM's output path the instrumented CLI writes default.profraw
+        // into the sandbox, and the coverage report misses the child process.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
         for (key, value) in vars {
             cmd.env(key, value);
         }
