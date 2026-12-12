@@ -733,12 +733,33 @@ impl<W: io::Write> PrefetchSession for StdioPrefetchSession<W> {
     }
 
     fn next_event(&mut self) -> Result<PrefetchEvent, GitSessionError> {
-        self.events.recv().unwrap_or(Err(GitSessionError::Closed))
+        let event = self.events.recv().unwrap_or(Err(GitSessionError::Closed));
+        if matches!(event, Err(GitSessionError::Closed)) {
+            test_session_close_delay();
+        }
+        event
     }
 
     fn poll_event(&mut self) -> Option<Result<PrefetchEvent, GitSessionError>> {
         self.events.try_recv().ok()
     }
+}
+
+/// Test-only delay, in debug builds only: when `NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS` is set, a
+/// prefetch session that sees the hook close `stdin` sleeps that many milliseconds before it
+/// cleans up its staging trees, so a test can check the hook waits for that cleanup. Release builds
+/// ignore the variable.
+fn test_session_close_delay() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(ms) = std::env::var("NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return;
+    };
+    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 fn is_sync_delete_enabled_in(env: &BTreeMap<String, String>) -> bool {

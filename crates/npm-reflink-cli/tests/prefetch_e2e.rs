@@ -898,6 +898,242 @@ fn a_workspace_with_install_scripts_prefetches_without_a_session() {
     assert_eq!(staging_trees(&project), Vec::<String>::new());
 }
 
+/// [`basic_packages`] plus `ws-dep`, which [`nest_in_recursive_workspace`] moves into a
+/// workspace.
+#[cfg(test)]
+fn packages_with_workspace_dep() -> Vec<Pkg> {
+    let mut packages = basic_packages();
+    packages.push(Pkg::plain("ws-dep"));
+    packages
+}
+
+/// Makes `project` a workspace root with `workspaces: ["packages/**"]` and the workspace
+/// `packages/ws` (`ws-pkg`), which depends on `ws-dep`, locked under the workspace's own
+/// `node_modules`. The prefetch session stages `ws-dep` in a staging tree beside that
+/// `node_modules`, inside the recursive glob.
+#[cfg(test)]
+fn nest_in_recursive_workspace(project: &Path) {
+    let ws = project.join("packages/ws");
+    fs::create_dir_all(&ws).unwrap();
+    let manifest = serde_json::json!({
+        "name": "ws-pkg",
+        "version": "1.0.0",
+        "dependencies": { "ws-dep": "^1.0.0" },
+    });
+    fs::write(
+        ws.join("package.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let root_path = project.join("package.json");
+    let mut root: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+    root["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ws-dep")
+        .unwrap();
+    root["workspaces"] = serde_json::json!(["packages/**"]);
+    fs::write(&root_path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+    let lock_path = project.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    packages[""]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ws-dep")
+        .unwrap();
+    packages[""]["workspaces"] = serde_json::json!(["packages/**"]);
+    let dep = packages.remove("node_modules/ws-dep").unwrap();
+    packages.insert("packages/ws/node_modules/ws-dep".to_owned(), dep);
+    packages.insert(
+        "node_modules/ws-pkg".to_owned(),
+        serde_json::json!({ "resolved": "packages/ws", "link": true }),
+    );
+    packages.insert("packages/ws".to_owned(), manifest);
+    fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+}
+
+/// The staging trees beside the root's and every workspace's `node_modules`.
+#[cfg(test)]
+fn workspace_staging_trees(project: &Path) -> Vec<String> {
+    let mut trees = staging_trees(project);
+    trees.extend(
+        staging_trees(&project.join("packages/ws"))
+            .into_iter()
+            .map(|tree| format!("packages/ws/{tree}")),
+    );
+    trees
+}
+
+/// A cold `npm ci` with a recursive workspace glob (`packages/**`) and a package locked under a
+/// workspace's `node_modules`: the session stages that package in a sibling of the workspace's
+/// `node_modules`, inside the glob. The run after the downloads must not read it as a workspace:
+/// it takes the Fast-Path, adopts every staged node, and gives the tree plain `npm ci` gives.
+#[test]
+fn a_recursive_workspace_glob_skips_the_sessions_staging_trees() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(packages_with_workspace_dep(), &[]);
+    let vanilla = f.project("vanilla");
+    nest_in_recursive_workspace(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    assert!(
+        vanilla
+            .join("packages/ws/node_modules/ws-dep/package.json")
+            .is_file()
+    );
+    f.take_requests();
+
+    let project = f.project("hooked");
+    nest_in_recursive_workspace(&project);
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("hook prefetch: 4 packages in "), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    // Every package, and the workspace's link, was staged during the downloads and adopted.
+    assert!(
+        log.contains("prefetch session: adopted 5 nodes staged early"),
+        "{log}"
+    );
+    for dir in ["node_modules", "packages/ws/node_modules"] {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join(dir)),
+            &snapshot_tree(&project.join(dir)),
+            true,
+        );
+    }
+    assert_eq!(workspace_staging_trees(&project), Vec::<String>::new());
+}
+
+/// A real workspace added inside the recursive glob while the prefetch downloads still reaches
+/// the run after the downloads, which falls back before `node_modules` changes. npm then gives
+/// the outcome it gives that project without the hook, and no staging tree is left.
+#[test]
+fn a_workspace_added_during_the_prefetch_still_falls_back() {
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let f = Fixture::new(
+        packages_with_workspace_dep(),
+        &[("beta-pkg", Serve::Held(Arc::clone(&released)))],
+    );
+    let add_extra = |project: &Path| {
+        let extra = project.join("packages/extra");
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(
+            extra.join("package.json"),
+            r#"{"name":"extra-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+    };
+    let vanilla = f.project("vanilla");
+    nest_in_recursive_workspace(&vanilla);
+    add_extra(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    released.store(true, Ordering::Relaxed);
+    let v = run(&mut f.npm(&vanilla, &vanilla_cache, CI), None);
+    released.store(false, Ordering::Relaxed);
+    f.take_requests();
+
+    let project = f.project("hooked");
+    nest_in_recursive_workspace(&project);
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    let child = f
+        .hooked(&project, &cache, &store, CI, &[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the session created its staging trees and the held download started.
+    let beta = f.pkg("beta-pkg").tarball_path();
+    let start = Instant::now();
+    loop {
+        let trees = workspace_staging_trees(&project);
+        let requested = f.requests.lock().unwrap().contains(&beta);
+        if requested && trees.len() == 2 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "staging trees: {trees:?}, beta requested: {requested}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    add_extra(&project);
+    released.store(true, Ordering::Relaxed);
+    let h = child.wait_with_output().unwrap();
+    let log = stderr(&h);
+    assert_eq!(h.status.code(), v.status.code(), "{log}\n{}", stderr(&v));
+    assert!(
+        log.contains("workspaces are out of sync with lockfile"),
+        "{log}"
+    );
+    assert!(!log.contains("fast-path status=done"), "{log}");
+    assert_eq!(
+        project.join("node_modules").exists(),
+        vanilla.join("node_modules").exists()
+    );
+    assert_eq!(workspace_staging_trees(&project), Vec::<String>::new());
+}
+
+/// A failed download while the session needs longer to clean up than `NPM_REFLINK_TIMEOUT_MS`:
+/// the hook still waits for it to remove its staging tree before npm starts, instead of ending it
+/// with a signal halfway through.
+#[test]
+fn a_failed_prefetch_waits_for_a_slow_cleanup() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fast_retries: &[(&str, &str)] = &[
+        ("npm_config_fetch_retry_mintimeout", "10"),
+        ("npm_config_fetch_retry_maxtimeout", "100"),
+    ];
+    let f = Fixture::new(basic_packages(), &[("beta-pkg", Serve::NotFound)]);
+    let vanilla = f.project("vanilla");
+    let vanilla_cache = f.dir("vanilla-cache");
+    f.seed_cache(&vanilla_cache, &["alpha-pkg", "@demo/tool"]);
+    let v = run(
+        f.npm(&vanilla, &vanilla_cache, CI)
+            .envs(fast_retries.iter().copied()),
+        None,
+    );
+    assert!(!v.status.success(), "vanilla npm ci should fail with E404");
+
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let mut env = fast_retries.to_vec();
+    env.extend([
+        ("NPM_REFLINK_TIMEOUT_MS", "1500"),
+        ("NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS", "4000"),
+    ]);
+    let h = run(&mut f.hooked(&project, &cache, &store, CI, &env), None);
+    let log = stderr(&h);
+    assert_eq!(h.status.code(), v.status.code(), "{log}");
+    assert!(
+        log.contains("hook fallback: prefetch failed (E404)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("prefetch session: discarded 2 nodes staged early"),
+        "{log}"
+    );
+    assert_eq!(staging_trees(&project), Vec::<String>::new());
+}
+
 /// [`basic_packages`] plus `old-pkg`, locked with only a `sha1-` integrity, and `bare-pkg`, locked
 /// without one.
 #[cfg(test)]

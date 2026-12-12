@@ -281,6 +281,20 @@ enum TargetKind {
     },
 }
 
+/// `path` relative to `root` as a POSIX path, when `path` is strictly under `root` and every
+/// component is plain UTF-8.
+fn relative_posix_path_under(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// The nearest planned node above a node, which Materialization must create first: a cloned
 /// directory takes its whole path, so a parent package can't be cloned around a nested one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +361,21 @@ impl<'m> EarlyStaging<'m> {
     /// Ends the opening run, and returns whether it was the opening one.
     fn end_opening(&mut self) -> bool {
         std::mem::replace(&mut self.opening, false)
+    }
+
+    /// The staging trees created so far, as POSIX paths relative to the project root. They are
+    /// this process's own: a run's workspace discovery skips exactly these paths, since npm never
+    /// sees them, and a glob such as `packages/**` would otherwise read the packages staged under
+    /// a workspace's `node_modules` sibling as workspaces.
+    pub(super) fn owned_paths(&self) -> BTreeSet<String> {
+        let Some(state) = &self.state else {
+            return BTreeSet::new();
+        };
+        state
+            .roots
+            .values()
+            .filter_map(|staged| relative_posix_path_under(&state.cwd, staged))
+            .collect()
     }
 
     fn staged(&self) -> usize {
@@ -1130,6 +1159,57 @@ mod tests {
         }
         fn umask(&self) -> Umask {
             Umask::new(0o022)
+        }
+    }
+
+    #[test]
+    fn owned_paths_are_the_staging_roots_relative_to_the_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().join("project");
+        let store = Store::new(tmp.path().join("store"));
+        let materializer = NoMaterializer;
+        let mut early = EarlyStaging::new(&materializer, false, false);
+        assert!(early.owned_paths().is_empty());
+        let roots: BTreeMap<String, PathBuf> = [
+            (
+                "node_modules".to_owned(),
+                cwd.join("node_modules.npm-reflink-tmp-1"),
+            ),
+            (
+                "packages/a/node_modules".to_owned(),
+                cwd.join("packages/a/node_modules.npm-reflink-tmp-1-2"),
+            ),
+            // Not under the project: never a workspace candidate.
+            ("elsewhere".to_owned(), tmp.path().join("other")),
+        ]
+        .into();
+        early.state = Some(Staged {
+            _guard: store.read_guard().unwrap(),
+            store,
+            cwd: cwd.clone(),
+            roots,
+            done: BTreeMap::new(),
+            broken: false,
+            round: Round {
+                targets: Vec::new(),
+                by_integrity: BTreeMap::new(),
+                available: BTreeSet::new(),
+                waiting: BTreeSet::new(),
+                all_mutable: false,
+                npm_umask: Umask::new(0o022),
+                prepared: false,
+            },
+        });
+        assert_eq!(
+            early.owned_paths().into_iter().collect::<Vec<_>>(),
+            [
+                "node_modules.npm-reflink-tmp-1",
+                "packages/a/node_modules.npm-reflink-tmp-1-2",
+            ]
+        );
+        // The trees are not on disk; drop them from the state so `Drop` has nothing to remove.
+        if let Some(state) = &mut early.state {
+            state.roots.clear();
         }
     }
 

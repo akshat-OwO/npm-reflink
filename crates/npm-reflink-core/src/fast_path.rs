@@ -29,8 +29,8 @@ use crate::{
     eligibility::{
         AllReasons, DerivedIntegrity, Eligibility, FirstReason, IneligibleReason, InstallCommand,
         IntegrityDirs, LockfileSave, NpmConfig, NpmRuntime, Plan, PlannedNode, PlannedNodeKind,
-        Platform, ReasonSink, UnplannedScriptEntry, evaluate_dir_collect,
-        evaluate_dir_with_integrity_dirs, evaluate_lockfile_raw, group_reasons, node_modules_depth,
+        Platform, ReasonSink, UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_skipping,
+        evaluate_lockfile_raw, group_reasons, node_modules_depth,
     },
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
@@ -1051,10 +1051,11 @@ impl FastPathResult {
         }
     }
 
-    /// Attaches every reason [`all_reasons`] finds, under `NPM_REFLINK_DEBUG=1` only.
-    fn with_all_reasons(mut self, opts: &FastPathOptions) -> Self {
+    /// Attaches every reason [`all_reasons`] finds, under `NPM_REFLINK_DEBUG=1` only. Workspace
+    /// discovery skips `owned`, the staging trees this process holds.
+    fn with_all_reasons(mut self, opts: &FastPathOptions, owned: &BTreeSet<String>) -> Self {
         if opts.debug {
-            let reasons = all_reasons(opts);
+            let reasons = all_reasons_skipping(opts, owned);
             self.reason_count = reasons.len();
             self.reasons = group_reasons(&reasons)
                 .iter()
@@ -1073,6 +1074,12 @@ impl FastPathResult {
 /// (`cache-miss`, `existing-tree`, `unsafe-commit`, and dependency script checks that read
 /// Store Entries) are not included.
 pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
+    all_reasons_skipping(opts, &BTreeSet::new())
+}
+
+/// [`all_reasons`], whose workspace discovery skips `owned`, the staging trees this process
+/// holds.
+fn all_reasons_skipping(opts: &FastPathOptions, owned: &BTreeSet<String>) -> Vec<IneligibleReason> {
     let (mut sink, evaluated) = evaluate_dir_collect(
         &opts.cwd,
         opts.command.as_deref(),
@@ -1082,6 +1089,7 @@ pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
         opts.home.as_deref(),
         opts.runtime.as_ref(),
         &opts.integrity_dirs(),
+        owned,
     );
     if let (Some(config), Some(manifests)) = (&evaluated.config, &evaluated.manifests) {
         let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
@@ -1369,10 +1377,16 @@ fn run_fast_path_inner(
     let plan_only = early
         .as_deref()
         .is_some_and(prefetch_session::EarlyStaging::plan_only);
+    // The staging trees a prefetch session already created: workspace discovery must not read
+    // the packages staged in them as workspaces.
+    let owned = early
+        .as_deref()
+        .map(prefetch_session::EarlyStaging::owned_paths)
+        .unwrap_or_default();
 
     // 1. Evaluate eligibility and load lockfile + manifests + npm config once.
     let t_plan = Instant::now();
-    let evaluated = evaluate_dir_with_integrity_dirs(
+    let evaluated = evaluate_dir_skipping(
         &opts.cwd,
         opts.command.as_deref(),
         &opts.npm_argv,
@@ -1381,6 +1395,7 @@ fn run_fast_path_inner(
         opts.home.as_deref(),
         opts.runtime.as_ref(),
         &opts.integrity_dirs(),
+        &owned,
     );
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
@@ -1405,7 +1420,7 @@ fn run_fast_path_inner(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
             }
-            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts));
+            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned));
         }
     };
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
@@ -1464,7 +1479,7 @@ fn run_fast_path_inner(
             let _ =
                 isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true);
         }
-        return Ok(emit_fallback(&code, &timings).with_all_reasons(opts));
+        return Ok(emit_fallback(&code, &timings).with_all_reasons(opts, &owned));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
@@ -1478,7 +1493,9 @@ fn run_fast_path_inner(
             || (plan.command == InstallCommand::Install
                 && has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots)))
     {
-        return Ok(emit_fallback(&fetch.reason.to_string(), &timings).with_all_reasons(opts));
+        return Ok(
+            emit_fallback(&fetch.reason.to_string(), &timings).with_all_reasons(opts, &owned)
+        );
     }
 
     // Set when the Fast-Path updates the existing tree in place instead of replacing it.

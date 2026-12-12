@@ -2643,6 +2643,36 @@ pub fn evaluate_dir_with_integrity_dirs(
     runtime: Option<&NpmRuntime>,
     dirs: &IntegrityDirs,
 ) -> EvaluatedDir {
+    evaluate_dir_skipping(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        dirs,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`evaluate_dir_with_integrity_dirs`], whose workspace discovery skips `owned`: the staging
+/// trees this process holds (see [`ProjectManifests::load_from_dir_skipping`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the staging trees to skip"
+)]
+pub(crate) fn evaluate_dir_skipping(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
+    owned: &BTreeSet<String>,
+) -> EvaluatedDir {
     evaluate_dir_in(
         cwd,
         explicit_command,
@@ -2652,6 +2682,7 @@ pub fn evaluate_dir_with_integrity_dirs(
         home,
         runtime,
         dirs,
+        owned,
         &mut FirstReason,
     )
 }
@@ -2686,15 +2717,17 @@ pub fn evaluate_dir_all_reasons(
         home,
         runtime,
         &IntegrityDirs::default(),
+        &BTreeSet::new(),
     );
     (all.reasons, evaluated)
 }
 
 /// [`evaluate_dir_all_reasons`], also returning the entries with install scripts that a reason
-/// kept out of the plan.
+/// kept out of the plan. Workspace discovery skips `owned` (see [`evaluate_dir_skipping`]).
 #[allow(
     clippy::too_many_arguments,
-    reason = "the public wrapper's arguments plus the integrity lookup directories"
+    reason = "the public wrapper's arguments plus the integrity lookup directories and the \
+              staging trees to skip"
 )]
 pub(crate) fn evaluate_dir_collect(
     cwd: &Path,
@@ -2705,6 +2738,7 @@ pub(crate) fn evaluate_dir_collect(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
     dirs: &IntegrityDirs,
+    owned: &BTreeSet<String>,
 ) -> (AllReasons, EvaluatedDir) {
     let mut all = AllReasons::default();
     let evaluated = evaluate_dir_in(
@@ -2716,6 +2750,7 @@ pub(crate) fn evaluate_dir_collect(
         home,
         runtime,
         dirs,
+        owned,
         &mut all,
     );
     if let Eligibility::Ineligible(stop) = &evaluated.decision {
@@ -2738,6 +2773,7 @@ fn evaluate_dir_in<S: ReasonSink>(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
     dirs: &IntegrityDirs,
+    owned: &BTreeSet<String>,
     sink: &mut S,
 ) -> EvaluatedDir {
     let ineligible = |reason: IneligibleReason| EvaluatedDir {
@@ -2817,7 +2853,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         }
     };
 
-    let manifests = match ProjectManifests::load_from_dir(cwd) {
+    let manifests = match ProjectManifests::load_from_dir_skipping(cwd, owned) {
         Ok(m) => m,
         Err(err) => {
             return ineligible(IneligibleReason::InvalidManifest {

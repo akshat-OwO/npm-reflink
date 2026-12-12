@@ -1501,6 +1501,17 @@ impl ProjectManifests<'static> {
     /// Loads the root `package.json` and discovers every workspace `package.json` under `cwd`,
     /// mirroring `@npmcli/map-workspaces/lib/index.js#L89-L172`.
     pub fn load_from_dir(cwd: &Path) -> Result<Self, LockfileError> {
+        Self::load_from_dir_skipping(cwd, &BTreeSet::new())
+    }
+
+    /// [`Self::load_from_dir`], without the directories in `owned`: POSIX paths relative to `cwd`
+    /// of staging trees this process created and still holds (a prefetch session's early
+    /// staging). npm never sees them, because they are gone or swapped into `node_modules` before
+    /// it runs, so discovery skips exactly those paths and everything under them.
+    pub(crate) fn load_from_dir_skipping(
+        cwd: &Path,
+        owned: &BTreeSet<String>,
+    ) -> Result<Self, LockfileError> {
         let root_path = cwd.join("package.json");
         let root_raw = fs::read_to_string(&root_path).map_err(|source| LockfileError::Read {
             path: root_path.clone(),
@@ -1512,7 +1523,7 @@ impl ProjectManifests<'static> {
         let mut workspaces = BTreeMap::new();
         if let Some(ws_field) = &root.workspaces {
             let patterns: Vec<&str> = ws_field.patterns().iter().map(Cow::as_ref).collect();
-            let discovered = discover_workspace_dirs(cwd, &patterns)?;
+            let discovered = discover_workspace_dirs(cwd, &patterns, owned)?;
             let mut seen_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
             for rel_dir in discovered {
@@ -1900,9 +1911,11 @@ pub(crate) fn matches_workspace_patterns(ws: &WorkspacePatterns, rel_path: &str)
 }
 
 /// Discovers candidate workspace directories under `cwd` matching `raw_patterns`.
+/// Skips the directories in `owned` (see [`ProjectManifests::load_from_dir_skipping`]).
 fn discover_workspace_dirs(
     cwd: &Path,
     raw_patterns: &[&str],
+    owned: &BTreeSet<String>,
 ) -> Result<Vec<String>, LockfileError> {
     let ws = parse_workspace_patterns(raw_patterns);
     if ws.patterns.is_empty() {
@@ -1911,7 +1924,7 @@ fn discover_workspace_dirs(
 
     // Determine whether we need recursive traversal (`**` or multiple segments) vs targeted depth.
     let mut matches = Vec::new();
-    walk_dirs_for_workspaces(cwd, Path::new(""), &ws, &mut matches)?;
+    walk_dirs_for_workspaces(cwd, Path::new(""), &ws, owned, &mut matches)?;
     matches.sort();
     matches.dedup();
     Ok(matches)
@@ -1921,6 +1934,7 @@ fn walk_dirs_for_workspaces(
     base: &Path,
     rel: &Path,
     ws: &WorkspacePatterns,
+    owned: &BTreeSet<String>,
     out: &mut Vec<String>,
 ) -> Result<(), LockfileError> {
     let current = if rel.as_os_str().is_empty() {
@@ -1969,6 +1983,9 @@ fn walk_dirs_for_workspaces(
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (child_posix, child_rel) in subdirs {
+        if owned.contains(&child_posix) {
+            continue;
+        }
         if ws.negated.iter().any(|neg| glob_matches(neg, &child_posix)) {
             continue;
         }
@@ -1984,7 +2001,7 @@ fn walk_dirs_for_workspaces(
             .iter()
             .any(|pat| glob_could_match_descendant(pat, &child_posix))
         {
-            walk_dirs_for_workspaces(base, &child_rel, ws, out)?;
+            walk_dirs_for_workspaces(base, &child_rel, ws, owned, out)?;
         }
     }
 
@@ -2775,5 +2792,64 @@ mod tests {
             &ws,
             "packages/node_modules/foo"
         ));
+    }
+
+    /// A recursive glob skips exactly the staging trees the caller owns, and everything under
+    /// them, but still finds a directory with a similar name that it doesn't own.
+    #[test]
+    fn workspace_discovery_skips_only_owned_staging_trees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path();
+        let write = |rel: &str, name: &str| {
+            let dir = cwd.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+        };
+        fs::write(
+            cwd.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/**"]}"#,
+        )
+        .unwrap();
+        write("packages/ws", "ws");
+        write("packages/ws/node_modules/dep", "dep");
+        write("packages/ws/node_modules.npm-reflink-tmp-7/dep", "dep");
+        write(
+            "packages/ws/node_modules.npm-reflink-tmp-7/@s/scoped",
+            "@s/scoped",
+        );
+        write("packages/ws/node_modules.npm-reflink-tmp-8/other", "other");
+
+        let all = ProjectManifests::load_from_dir(cwd).unwrap();
+        assert_eq!(
+            all.workspaces
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "packages/ws",
+                "packages/ws/node_modules.npm-reflink-tmp-7/@s/scoped",
+                "packages/ws/node_modules.npm-reflink-tmp-7/dep",
+                "packages/ws/node_modules.npm-reflink-tmp-8/other",
+            ]
+        );
+
+        let owned: BTreeSet<String> =
+            ["packages/ws/node_modules.npm-reflink-tmp-7".to_owned()].into();
+        let skipped = ProjectManifests::load_from_dir_skipping(cwd, &owned).unwrap();
+        assert_eq!(
+            skipped
+                .workspaces
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "packages/ws",
+                "packages/ws/node_modules.npm-reflink-tmp-8/other",
+            ]
+        );
     }
 }

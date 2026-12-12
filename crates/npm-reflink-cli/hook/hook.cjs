@@ -8746,14 +8746,20 @@ function installExtractHook(
           settle();
         });
       }
-      const exited = () => {
+      // Resolves once the run has exited. With `force`, a run still alive after `timeout` gets
+      // `SIGTERM`. Without it the hook waits for as long as the run takes: a run whose `stdin`
+      // closed is cleaning up (parking or removing its staging trees), and a signal then would
+      // leave them beside the `node_modules` npm is about to build.
+      const exited = (force = true) => {
         if (exit || !child) {
           return Promise.resolve();
         }
-        const killer = setTimeout(() => child.kill('SIGTERM'), timeout);
-        return new Promise((resolve) => exitWaiting.push(resolve)).finally(() =>
-          clearTimeout(killer),
-        );
+        const killer = force ? setTimeout(() => child.kill('SIGTERM'), timeout) : null;
+        return new Promise((resolve) => exitWaiting.push(resolve)).finally(() => {
+          if (killer) {
+            clearTimeout(killer);
+          }
+        });
       };
       return {
         get answered() {
@@ -8823,14 +8829,15 @@ function installExtractHook(
           }
         },
         // Ends the run (`close()` with `kill`, `release()` otherwise) and resolves once it has
-        // exited, so whatever it cleans up is gone before npm starts.
+        // exited, so whatever it cleans up is gone before npm starts. A released run sees `stdin`
+        // close and cleans up before it exits, so no timer cuts that cleanup short.
         async stop(kill) {
           if (kill) {
             this.close();
           } else {
             this.release();
           }
-          await exited();
+          await exited(kill);
         },
         interrupt(signal) {
           if (child && !exit) {
