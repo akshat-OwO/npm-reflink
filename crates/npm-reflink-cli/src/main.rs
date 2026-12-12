@@ -10,9 +10,10 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{self, Read as _},
+    io::{self, BufRead as _, Read as _},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, ExitCode, Stdio},
+    sync::mpsc,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -21,10 +22,11 @@ use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
         DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
-        PublishedTree, SYNC_DELETE_ENV, all_reasons, is_debug_enabled_in, rollback_publication,
-        run_fast_path, run_fast_path_with_git_session,
+        PrefetchEvent, PrefetchSession, PublishedTree, SYNC_DELETE_ENV, all_reasons,
+        is_debug_enabled_in, rollback_publication, run_fast_path, run_fast_path_with_git_session,
+        run_fast_path_with_prefetch_session,
     },
-    store::Store,
+    store::{Integrity, Store},
 };
 use npm_reflink_fs::Materializer;
 use stdio::{errln, print_out};
@@ -239,6 +241,15 @@ struct FastPathArgs {
     #[arg(long)]
     git_session: bool,
 
+    /// Keep one run open for every Fast-Path Prefetch round of a lockfile without Git
+    /// dependencies (passed by `hook.cjs` after a run answered `prefetch`): print each `prefetch`
+    /// answer as one JSON line, and read from `stdin` one JSON line per Store Entry the hook
+    /// stored (`{"stored":"<integrity>"}`), which the run materializes into its staging trees at
+    /// once, then `{"fetched":true}` once the round is fetched. Closing `stdin` before that ends
+    /// the run as a fallback.
+    #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin"], requires = "prefetch")]
+    prefetch_session: bool,
+
     /// When some registry packages are in neither the Package Store nor `_cacache`, or some Git
     /// dependencies have no usable Git Memo record, answer `prefetch` with them instead of
     /// falling back (passed by `hook.cjs`, which fetches and prepares them with npm's pacote,
@@ -247,7 +258,8 @@ struct FastPathArgs {
     prefetch: bool,
 
     /// Draw the install's progress on this file descriptor, a terminal (passed by `hook.cjs` as
-    /// its stderr). Ignored with `--git-session`, whose hook draws its own.
+    /// its stderr). Ignored with `--git-session` and `--prefetch-session`, whose hook draws its
+    /// own.
     #[arg(long, value_name = "FD")]
     progress_fd: Option<u32>,
 
@@ -544,7 +556,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     });
     let defer_delete = !is_sync_delete_enabled_in(&resolved.env);
     let display = match args.progress_fd {
-        Some(fd) if !args.git_session => progress::TtyProgress::open(
+        Some(fd) if !args.git_session && !args.prefetch_session => progress::TtyProgress::open(
             fd,
             args.progress_since,
             args.progress_columns,
@@ -580,6 +592,9 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             output: io::stdout(),
         };
         run_fast_path_with_git_session(&opts, &materializer, &mut session)
+    } else if args.prefetch_session {
+        let mut session = StdioPrefetchSession::start(io::stdout());
+        run_fast_path_with_prefetch_session(&opts, &materializer, &mut session)
     } else {
         run_fast_path(&opts, &materializer)
     };
@@ -647,6 +662,73 @@ impl<R: io::BufRead, W: io::Write> GitSession for StdioGitSession<R, W> {
             return Err(GitSessionError::Closed);
         }
         serde_json::from_str(&line).map_err(|err| GitSessionError::Invalid(err.to_string()))
+    }
+}
+
+/// The `--prefetch-session` protocol: each answer is one JSON line on `output`. A thread reads the
+/// hook's events from `stdin`, so the run materializes while the hook keeps writing.
+struct StdioPrefetchSession<W> {
+    events: mpsc::Receiver<Result<PrefetchEvent, GitSessionError>>,
+    output: W,
+}
+
+impl<W: io::Write> StdioPrefetchSession<W> {
+    fn start(output: W) -> Self {
+        let (send, events) = mpsc::channel();
+        let failed = send.clone();
+        // Left running at exit: the run never waits for it after its answer.
+        let reader = std::thread::Builder::new()
+            .name("prefetch-session".to_owned())
+            .spawn(move || {
+                for line in io::stdin().lock().lines() {
+                    let event = line
+                        .map_err(GitSessionError::Io)
+                        .and_then(|line| parse_prefetch_event(&line));
+                    let invalid = event.is_err();
+                    if send.send(event).is_err() || invalid {
+                        return;
+                    }
+                }
+                let _ = send.send(Err(GitSessionError::Closed));
+            });
+        if let Err(err) = reader {
+            let _ = failed.send(Err(GitSessionError::Io(err)));
+        }
+        Self { events, output }
+    }
+}
+
+/// One line from the hook: `{"stored":"<integrity>"}` or `{"fetched":true}`.
+fn parse_prefetch_event(line: &str) -> Result<PrefetchEvent, GitSessionError> {
+    let invalid = || GitSessionError::Invalid(format!("unknown event: {line}"));
+    let value: serde_json::Value =
+        serde_json::from_str(line).map_err(|err| GitSessionError::Invalid(err.to_string()))?;
+    if let Some(stored) = value.get("stored") {
+        let integrity = stored.as_str().ok_or_else(invalid)?;
+        return Integrity::parse(integrity)
+            .map(PrefetchEvent::Stored)
+            .map_err(|err| GitSessionError::Invalid(err.to_string()));
+    }
+    match value.get("fetched") {
+        Some(serde_json::Value::Bool(true)) => Ok(PrefetchEvent::Fetched),
+        _ => Err(invalid()),
+    }
+}
+
+impl<W: io::Write> PrefetchSession for StdioPrefetchSession<W> {
+    fn answer(&mut self, answer: &FastPathResult) -> Result<(), GitSessionError> {
+        let json = serde_json::to_string(answer).map_err(io::Error::other)?;
+        writeln!(self.output, "{json}")?;
+        self.output.flush()?;
+        Ok(())
+    }
+
+    fn next_event(&mut self) -> Result<PrefetchEvent, GitSessionError> {
+        self.events.recv().unwrap_or(Err(GitSessionError::Closed))
+    }
+
+    fn poll_event(&mut self) -> Option<Result<PrefetchEvent, GitSessionError>> {
+        self.events.try_recv().ok()
     }
 }
 

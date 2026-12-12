@@ -11,7 +11,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use common::*;
@@ -125,6 +129,9 @@ enum Serve {
     Tarball,
     NotFound,
     Corrupt,
+    /// The tarball, once the flag is set (or after 60 seconds). The registry answers one request
+    /// at a time, so every later request waits too.
+    Held(Arc<AtomicBool>),
 }
 
 /// A request's path and its sorted, lowercased `pacote-*` header lines.
@@ -179,6 +186,15 @@ impl Fixture {
                         let mut corrupt = body.clone();
                         corrupt.reverse();
                         Some(corrupt)
+                    }
+                    (Serve::Held(released), body) => {
+                        let start = Instant::now();
+                        while !released.load(Ordering::Relaxed)
+                            && start.elapsed() < Duration::from_secs(60)
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Some(body.clone())
                     }
                 }
                 .map(|body| RegistryReply {
@@ -498,6 +514,14 @@ fn cold_install_prefetches_every_package() {
         "{log}"
     );
     assert!(log.contains("fast-path status=done"), "{log}");
+    // Every package was materialized while the downloads ran, and the run after them adopted it.
+    assert!(
+        log.contains(&format!(
+            "prefetch session: adopted {} nodes staged early",
+            f.packages.len()
+        )),
+        "{log}"
+    );
     assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
@@ -583,6 +607,143 @@ fn failed_prefetch_falls_back_to_npm_with_its_error() {
             project.join("node_modules").exists(),
             vanilla.join("node_modules").exists()
         );
+        // The packages already stored were staged while the download ran, and the run removed
+        // its staging tree before it exited.
+        assert!(
+            log.contains("prefetch session: discarded 2 nodes staged early"),
+            "{log}"
+        );
+        assert_eq!(staging_trees(&project), Vec::<String>::new());
+    }
+}
+
+/// The Fast-Path's staging trees in `dir`.
+#[cfg(test)]
+fn staging_trees(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".npm-reflink-tmp-"))
+        .collect()
+}
+
+/// A package nested below another stages once its parent has: here the nested `beta-pkg` is in
+/// npm's cache from the start, and `alpha-pkg`, whose directory holds it, arrives later. The run
+/// after the downloads adopts both, and the tree matches npm's.
+#[test]
+fn a_nested_package_stages_after_the_package_around_it() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let nest = |project: &Path| {
+        let lock_path = project.join("package-lock.json");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let packages = lock["packages"].as_object_mut().unwrap();
+        let beta = packages.remove("node_modules/beta-pkg").unwrap();
+        packages.insert(
+            "node_modules/alpha-pkg/node_modules/beta-pkg".to_owned(),
+            beta,
+        );
+        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    };
+    let vanilla = f.project("vanilla");
+    nest(&vanilla);
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &run(&mut f.npm(&vanilla, &vanilla_cache, CI), None),
+        "vanilla npm ci",
+    );
+    assert!(
+        vanilla
+            .join("node_modules/alpha-pkg/node_modules/beta-pkg/package.json")
+            .is_file()
+    );
+    f.take_requests();
+
+    let project = f.project("hooked");
+    nest(&project);
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["beta-pkg"]);
+    let out = run(&mut f.hooked(&project, &cache, &store, CI, &[]), None);
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr(&out);
+    assert!(log.contains("hook prefetch: 2 packages in "), "{log}");
+    assert!(
+        log.contains("prefetch session: adopted 3 nodes staged early"),
+        "{log}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&project.join("node_modules")),
+        true,
+    );
+    assert_eq!(staging_trees(&project), Vec::<String>::new());
+}
+
+/// Ctrl-C while the prefetch downloads (SIGINT to npm's process group, as a terminal sends it)
+/// ends npm by the signal, with `node_modules` unchanged. The Fast-Path run, in its own process
+/// group, removes the staging tree it was filling once the hook is gone.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_prefetch_removes_its_staging_tree() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let f = Fixture::new(
+        basic_packages(),
+        &[("beta-pkg", Serve::Held(Arc::clone(&released)))],
+    );
+    let project = f.project("hooked");
+    let cache = f.dir("cache");
+    let store = f.dir("store");
+    f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
+    let mut child = f
+        .hooked(&project, &cache, &store, CI, &[])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    // Wait until the run staged the stored packages and the held download started.
+    let beta = f.pkg("beta-pkg").tarball_path();
+    let start = Instant::now();
+    let staged = loop {
+        let trees = staging_trees(&project);
+        let requested = f.requests.lock().unwrap().contains(&beta);
+        if requested
+            && let Some(tree) = trees.first()
+            && project.join(tree).join("alpha-pkg/package.json").is_file()
+        {
+            break tree.clone();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no staging tree with alpha-pkg: {trees:?}, beta requested: {requested}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let status = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = child.wait().unwrap();
+    released.store(true, Ordering::Relaxed);
+    assert_eq!(exit.signal(), Some(2), "{exit:?}");
+    assert!(!project.join("node_modules").exists());
+    let start = Instant::now();
+    while project.join(&staged).exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{staged} is still there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

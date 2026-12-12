@@ -50,6 +50,12 @@ use crate::{
     umask::Umask,
 };
 
+mod prefetch_session;
+
+pub use prefetch_session::{
+    PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,
+};
+
 /// Environment variable that enables per-phase timing diagnostics on `stderr`.
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 
@@ -1316,7 +1322,7 @@ pub fn run_fast_path(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, None)
+    run_fast_path_inner(opts, materializer, None, None)
 }
 
 /// [`run_fast_path`], asking `session` for the Git Memo keys, the sources of hosted Git
@@ -1333,13 +1339,16 @@ pub fn run_fast_path_with_git_session(
     materializer: &dyn PackageMaterializer,
     session: &mut dyn GitSession,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, Some(session))
+    run_fast_path_inner(opts, materializer, Some(session), None)
 }
 
+/// `early`, in a prefetch session: takes the plan of each round this run answers, and hands the
+/// packages staged during the downloads to this run's Materialization.
 fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
     mut session: Option<&mut dyn GitSession>,
+    mut early: Option<&mut prefetch_session::EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -1742,6 +1751,20 @@ fn run_fast_path_inner(
             timings.emit_debug(answer.status, None, elapsed);
         }
         let Some(session) = session.as_deref_mut() else {
+            if answer.status == FastPathStatus::Prefetch
+                && in_place.is_none()
+                && let Some(early) = early.as_deref_mut()
+            {
+                early.plan_round(&prefetch_session::RoundPlan {
+                    cwd: &opts.cwd,
+                    plan: &plan,
+                    manifests: &manifests,
+                    store: &store,
+                    required_nm_roots: &required_nm_roots,
+                    present: &ensured,
+                    root_scripts: root_has_project_scripts(&manifests.root, &opts.cwd),
+                });
+            }
             return Ok(answer);
         };
         probed |= !answer.git_probe.is_empty();
@@ -1950,11 +1973,40 @@ fn run_fast_path_inner(
     let mut published_trees: Vec<PublishedTree>;
 
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
-    //    `node_modules` entries), before touching any live directory.
+    //    `node_modules` entries), before touching any live directory. In a prefetch session, take
+    //    over the trees staged during the downloads when every package in them is one this run
+    //    materializes at that path.
+    let all_mutable = !plan.ignore_scripts
+        && (root_has_project_scripts(&manifests.root, &opts.cwd)
+            || resolved_scripts
+                .script_plan
+                .iter()
+                .any(|script| script.is_workspace));
     let mut staging_guard = StagingGuard::new(materializer);
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut staged_early: BTreeSet<String> = BTreeSet::new();
+    if let Some(adopted) = early.and_then(|early| {
+        early.adopt(&plan, &required_nm_roots, |node| {
+            all_mutable || node.mutable || resolved_scripts.extra_mutable_paths.contains(&node.path)
+        })
+    }) {
+        for (nm_rel, staged) in adopted.roots {
+            staging_guard.track(nm_rel.clone(), staged.clone());
+            staged_nm_roots.insert(nm_rel, staged);
+        }
+        staged_early = adopted.done;
+        if opts.debug {
+            debug_log(format_args!(
+                "[npm-reflink] prefetch session: adopted {} nodes staged early",
+                staged_early.len()
+            ));
+        }
+    }
 
     for nm_rel in &required_nm_roots {
+        if staged_nm_roots.contains_key(nm_rel) {
+            continue;
+        }
         let target_nm = opts.cwd.join(nm_rel);
         let staged =
             materializer
@@ -1974,12 +2026,6 @@ fn run_fast_path_inner(
     //    `postinstall`), materialize every package with private inodes (`all_mutable = true`:
     //    `FICLONE` on Linux Btrfs/XFS, copy on ext4) so in-place dependency patches neither fail
     //    with `EACCES` nor modify a shared Store Entry during a privileged install.
-    let all_mutable = !plan.ignore_scripts
-        && (root_has_project_scripts(&manifests.root, &opts.cwd)
-            || resolved_scripts
-                .script_plan
-                .iter()
-                .any(|script| script.is_workspace));
     let t_mat = Instant::now();
     let entries = materialize_plan_nodes(
         &opts.cwd,
@@ -1989,6 +2035,7 @@ fn run_fast_path_inner(
         &staged_nm_roots,
         &resolved_scripts.extra_mutable_paths,
         all_mutable,
+        &staged_early,
         materializer,
     )?;
     timings.materialize = t_mat.elapsed();
@@ -2407,6 +2454,7 @@ fn publish_in_place(
         &staged_nm_roots,
         &BTreeSet::new(),
         false,
+        &BTreeSet::new(),
         materializer,
     )?;
     timings.materialize = t_mat.elapsed();
@@ -5663,6 +5711,7 @@ fn materialize_plan_nodes(
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     extra_mutable_paths: &BTreeSet<String>,
     all_mutable: bool,
+    staged_early: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<BTreeMap<Integrity, StoreEntry>, FastPathError> {
     // Resolve every unique integrity once. If any entry is read-only and this store publishes
@@ -5709,13 +5758,18 @@ fn materialize_plan_nodes(
         "Linking",
         plan.nodes
             .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .filter(|node| {
+                !matches!(node.kind, PlannedNodeKind::Bundled { .. })
+                    && !staged_early.contains(&node.path)
+            })
             .count(),
     );
     for node in &plan.nodes {
         // Bundled children (`inDepBundle`) are already unpacked inside their enclosing bundler's
-        // Store Entry at an earlier depth, so they are never materialized independently.
-        if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
+        // Store Entry at an earlier depth, so they are never materialized independently. A
+        // prefetch session already staged the nodes in `staged_early`.
+        if matches!(node.kind, PlannedNodeKind::Bundled { .. }) || staged_early.contains(&node.path)
+        {
             continue;
         }
         by_depth
