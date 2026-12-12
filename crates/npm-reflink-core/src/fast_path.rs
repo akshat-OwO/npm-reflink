@@ -29,8 +29,8 @@ use crate::{
     eligibility::{
         AllReasons, DerivedIntegrity, Eligibility, FirstReason, IneligibleReason, InstallCommand,
         IntegrityDirs, LockfileSave, NpmConfig, NpmRuntime, Plan, PlannedNode, PlannedNodeKind,
-        Platform, ReasonSink, UnplannedScriptEntry, evaluate_dir_collect,
-        evaluate_dir_with_integrity_dirs, evaluate_lockfile_raw, group_reasons, node_modules_depth,
+        Platform, ReasonSink, UnplannedScriptEntry, evaluate_dir_collect, evaluate_dir_skipping,
+        evaluate_lockfile_raw, group_reasons, node_modules_depth,
     },
     git_cache::{GitKeyInputs, GitMemo, GitSource},
     hidden_lockfile::{
@@ -48,6 +48,12 @@ use crate::{
     progress,
     store::{EntryKind, Integrity, PlainCopier, Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
+};
+
+mod prefetch_session;
+
+pub use prefetch_session::{
+    PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,
 };
 
 /// Environment variable that enables per-phase timing diagnostics on `stderr`.
@@ -801,6 +807,11 @@ pub struct FastPathResult {
     /// With [`FastPathStatus::Prefetch`], the registry packages the hook must fetch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<PrefetchRequest>,
+    /// With [`FastPathStatus::Prefetch`], whether a prefetch session (`--prefetch-session`) can
+    /// stage packages while the hook fetches them. Without it, the hook fetches and then runs the
+    /// Fast-Path again, with no session to plan beside the downloads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub early_staging: bool,
     /// Displaced `node_modules` trees parked in `<store>/v2/trash/` for detached removal by the
     /// CLI after locks drop. Not serialized to `hook.cjs`.
     #[serde(skip)]
@@ -904,6 +915,10 @@ pub trait GitSession {
     fn exchange(&mut self, answer: &FastPathResult) -> Result<GitKeys, GitSessionError>;
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -946,6 +961,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
@@ -989,6 +1005,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
@@ -1026,6 +1043,7 @@ impl FastPathResult {
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
+            early_staging: false,
             deferred_trash: None,
             lockfile_save: None,
             hidden_lockfile_save: None,
@@ -1033,10 +1051,11 @@ impl FastPathResult {
         }
     }
 
-    /// Attaches every reason [`all_reasons`] finds, under `NPM_REFLINK_DEBUG=1` only.
-    fn with_all_reasons(mut self, opts: &FastPathOptions) -> Self {
+    /// Attaches every reason [`all_reasons`] finds, under `NPM_REFLINK_DEBUG=1` only. Workspace
+    /// discovery skips `owned`, the staging trees this process holds.
+    fn with_all_reasons(mut self, opts: &FastPathOptions, owned: &BTreeSet<String>) -> Self {
         if opts.debug {
-            let reasons = all_reasons(opts);
+            let reasons = all_reasons_skipping(opts, owned);
             self.reason_count = reasons.len();
             self.reasons = group_reasons(&reasons)
                 .iter()
@@ -1055,6 +1074,12 @@ impl FastPathResult {
 /// (`cache-miss`, `existing-tree`, `unsafe-commit`, and dependency script checks that read
 /// Store Entries) are not included.
 pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
+    all_reasons_skipping(opts, &BTreeSet::new())
+}
+
+/// [`all_reasons`], whose workspace discovery skips `owned`, the staging trees this process
+/// holds.
+fn all_reasons_skipping(opts: &FastPathOptions, owned: &BTreeSet<String>) -> Vec<IneligibleReason> {
     let (mut sink, evaluated) = evaluate_dir_collect(
         &opts.cwd,
         opts.command.as_deref(),
@@ -1064,6 +1089,7 @@ pub fn all_reasons(opts: &FastPathOptions) -> Vec<IneligibleReason> {
         opts.home.as_deref(),
         opts.runtime.as_ref(),
         &opts.integrity_dirs(),
+        owned,
     );
     if let (Some(config), Some(manifests)) = (&evaluated.config, &evaluated.manifests) {
         let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
@@ -1316,7 +1342,7 @@ pub fn run_fast_path(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, None)
+    run_fast_path_inner(opts, materializer, None, None)
 }
 
 /// [`run_fast_path`], asking `session` for the Git Memo keys, the sources of hosted Git
@@ -1333,20 +1359,34 @@ pub fn run_fast_path_with_git_session(
     materializer: &dyn PackageMaterializer,
     session: &mut dyn GitSession,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, Some(session))
+    run_fast_path_inner(opts, materializer, Some(session), None)
 }
 
+/// `early`, in a prefetch session: takes the plan of each round this run answers, and hands the
+/// packages staged during the downloads to this run's Materialization.
 fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
     mut session: Option<&mut dyn GitSession>,
+    mut early: Option<&mut prefetch_session::EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
+    // A prefetch session's opening run: it plans the round the hook already fetches, and never
+    // changes the tree.
+    let plan_only = early
+        .as_deref()
+        .is_some_and(prefetch_session::EarlyStaging::plan_only);
+    // The staging trees a prefetch session already created: workspace discovery must not read
+    // the packages staged in them as workspaces.
+    let owned = early
+        .as_deref()
+        .map(prefetch_session::EarlyStaging::owned_paths)
+        .unwrap_or_default();
 
     // 1. Evaluate eligibility and load lockfile + manifests + npm config once.
     let t_plan = Instant::now();
-    let evaluated = evaluate_dir_with_integrity_dirs(
+    let evaluated = evaluate_dir_skipping(
         &opts.cwd,
         opts.command.as_deref(),
         &opts.npm_argv,
@@ -1355,6 +1395,7 @@ fn run_fast_path_inner(
         opts.home.as_deref(),
         opts.runtime.as_ref(),
         &opts.integrity_dirs(),
+        &owned,
     );
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
@@ -1379,7 +1420,7 @@ fn run_fast_path_inner(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
             }
-            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts));
+            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned));
         }
     };
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
@@ -1438,7 +1479,7 @@ fn run_fast_path_inner(
             let _ =
                 isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true);
         }
-        return Ok(emit_fallback(&code, &timings).with_all_reasons(opts));
+        return Ok(emit_fallback(&code, &timings).with_all_reasons(opts, &owned));
     }
 
     let required_nm_roots = collect_top_nm_roots(&plan);
@@ -1452,7 +1493,9 @@ fn run_fast_path_inner(
             || (plan.command == InstallCommand::Install
                 && has_existing_tree_to_reconcile(&opts.cwd, &manifests, &required_nm_roots)))
     {
-        return Ok(emit_fallback(&fetch.reason.to_string(), &timings).with_all_reasons(opts));
+        return Ok(
+            emit_fallback(&fetch.reason.to_string(), &timings).with_all_reasons(opts, &owned)
+        );
     }
 
     // Set when the Fast-Path updates the existing tree in place instead of replacing it.
@@ -1463,7 +1506,7 @@ fn run_fast_path_inner(
     //    If the no-op check fails and an existing tree is present (anything beyond what npm itself
     //    ignores, such as user dot-dirs like `.cache`), hand off to vanilla `npm` before mutating
     //    anything so unchanged packages keep script-generated build outputs.
-    if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() {
+    if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() && !plan_only {
         let t_noop = Instant::now();
         let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
@@ -1701,12 +1744,15 @@ fn run_fast_path_inner(
                 result.git_nodes = nodes;
                 result
             }
-            GitResolution::NoGit if requests.is_empty() => break integrities,
+            GitResolution::NoGit if requests.is_empty() && !plan_only => break integrities,
             GitResolution::NoGit => {
                 prefetch_answer(&plan, elapsed, requests, Vec::new(), Vec::new())
             }
             GitResolution::Keyed(keyed)
-                if requests.is_empty() && prepare.is_empty() && keyed.probes.is_empty() =>
+                if requests.is_empty()
+                    && prepare.is_empty()
+                    && keyed.probes.is_empty()
+                    && !plan_only =>
             {
                 resolve_found_git_nodes(&mut plan, &keyed.found);
                 break collect_unique_integrities(&plan)?;
@@ -1742,6 +1788,33 @@ fn run_fast_path_inner(
             timings.emit_debug(answer.status, None, elapsed);
         }
         let Some(session) = session.as_deref_mut() else {
+            let mut answer = answer;
+            if answer.status == FastPathStatus::Prefetch
+                && in_place.is_none()
+                && answer.git_prepare.is_empty()
+                && answer.git_probe.is_empty()
+            {
+                // A session stages only into fresh trees: an in-place update and Git dependencies
+                // keep the run per round.
+                answer.early_staging =
+                    prefetch_session::can_stage_early(&opts.cwd, &plan, &manifests);
+            }
+            if answer.status == FastPathStatus::Prefetch
+                && let Some(early) = early.as_deref_mut()
+            {
+                if answer.early_staging {
+                    early.plan_round(&prefetch_session::RoundPlan {
+                        cwd: &opts.cwd,
+                        plan: &plan,
+                        store: &store,
+                        required_nm_roots: &required_nm_roots,
+                        present: &ensured,
+                        root_scripts: root_has_project_scripts(&manifests.root, &opts.cwd),
+                    });
+                } else {
+                    early.discard();
+                }
+            }
             return Ok(answer);
         };
         probed |= !answer.git_probe.is_empty();
@@ -1950,11 +2023,40 @@ fn run_fast_path_inner(
     let mut published_trees: Vec<PublishedTree>;
 
     // 5. Stage EVERY tree first (root `node_modules` and any workspace that has nested
-    //    `node_modules` entries), before touching any live directory.
+    //    `node_modules` entries), before touching any live directory. In a prefetch session, take
+    //    over the trees staged during the downloads when every package in them is one this run
+    //    materializes at that path.
+    let all_mutable = !plan.ignore_scripts
+        && (root_has_project_scripts(&manifests.root, &opts.cwd)
+            || resolved_scripts
+                .script_plan
+                .iter()
+                .any(|script| script.is_workspace));
     let mut staging_guard = StagingGuard::new(materializer);
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut staged_early: BTreeSet<String> = BTreeSet::new();
+    if let Some(adopted) = early.and_then(|early| {
+        early.adopt(&plan, &required_nm_roots, |node| {
+            all_mutable || node.mutable || resolved_scripts.extra_mutable_paths.contains(&node.path)
+        })
+    }) {
+        for (nm_rel, staged) in adopted.roots {
+            staging_guard.track(nm_rel.clone(), staged.clone());
+            staged_nm_roots.insert(nm_rel, staged);
+        }
+        staged_early = adopted.done;
+        if opts.debug {
+            debug_log(format_args!(
+                "[npm-reflink] prefetch session: adopted {} nodes staged early",
+                staged_early.len()
+            ));
+        }
+    }
 
     for nm_rel in &required_nm_roots {
+        if staged_nm_roots.contains_key(nm_rel) {
+            continue;
+        }
         let target_nm = opts.cwd.join(nm_rel);
         let staged =
             materializer
@@ -1974,12 +2076,6 @@ fn run_fast_path_inner(
     //    `postinstall`), materialize every package with private inodes (`all_mutable = true`:
     //    `FICLONE` on Linux Btrfs/XFS, copy on ext4) so in-place dependency patches neither fail
     //    with `EACCES` nor modify a shared Store Entry during a privileged install.
-    let all_mutable = !plan.ignore_scripts
-        && (root_has_project_scripts(&manifests.root, &opts.cwd)
-            || resolved_scripts
-                .script_plan
-                .iter()
-                .any(|script| script.is_workspace));
     let t_mat = Instant::now();
     let entries = materialize_plan_nodes(
         &opts.cwd,
@@ -1989,6 +2085,7 @@ fn run_fast_path_inner(
         &staged_nm_roots,
         &resolved_scripts.extra_mutable_paths,
         all_mutable,
+        &staged_early,
         materializer,
     )?;
     timings.materialize = t_mat.elapsed();
@@ -2407,6 +2504,7 @@ fn publish_in_place(
         &staged_nm_roots,
         &BTreeSet::new(),
         false,
+        &BTreeSet::new(),
         materializer,
     )?;
     timings.materialize = t_mat.elapsed();
@@ -5663,6 +5761,7 @@ fn materialize_plan_nodes(
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     extra_mutable_paths: &BTreeSet<String>,
     all_mutable: bool,
+    staged_early: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<BTreeMap<Integrity, StoreEntry>, FastPathError> {
     // Resolve every unique integrity once. If any entry is read-only and this store publishes
@@ -5709,13 +5808,18 @@ fn materialize_plan_nodes(
         "Linking",
         plan.nodes
             .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .filter(|node| {
+                !matches!(node.kind, PlannedNodeKind::Bundled { .. })
+                    && !staged_early.contains(&node.path)
+            })
             .count(),
     );
     for node in &plan.nodes {
         // Bundled children (`inDepBundle`) are already unpacked inside their enclosing bundler's
-        // Store Entry at an earlier depth, so they are never materialized independently.
-        if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
+        // Store Entry at an earlier depth, so they are never materialized independently. A
+        // prefetch session already staged the nodes in `staged_early`.
+        if matches!(node.kind, PlannedNodeKind::Bundled { .. }) || staged_early.contains(&node.path)
+        {
             continue;
         }
         by_depth
