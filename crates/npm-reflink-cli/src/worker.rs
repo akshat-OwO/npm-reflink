@@ -620,10 +620,7 @@ fn handle_request(
             },
             Err(msg) => error_response(id.clone(), &msg),
         },
-        "bridge" => {
-            test_bridge_delay();
-            bridge_response(service, request, id)
-        }
+        "bridge" => bridge_response(service, request, id),
         "packument-index" => {
             let integrity = match parse_integrity(request) {
                 Ok(integrity) => integrity,
@@ -1016,22 +1013,6 @@ fn test_stall(step: BuildRestoreStep) {
     thread::sleep(std::time::Duration::from_millis(ms));
 }
 
-/// Test-only delay for `bridge`, in debug builds only: when `NPM_REFLINK_TEST_BRIDGE_DELAY_MS` is
-/// set, sleeps that many milliseconds before answering, so the answer arrives after npm has
-/// nothing else in flight. Release builds ignore the variable.
-fn test_bridge_delay() {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    let Some(ms) = std::env::var("NPM_REFLINK_TEST_BRIDGE_DELAY_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-    else {
-        return;
-    };
-    thread::sleep(std::time::Duration::from_millis(ms));
-}
-
 /// Formats a request id for staging names, keeping only characters safe in a file name.
 fn id_tag(id: &Value) -> String {
     let raw = match id {
@@ -1098,57 +1079,6 @@ mod tests {
         assert_eq!(id_tag(&json!(17)), "17");
         assert_eq!(id_tag(&json!("a/../b c")), "abc");
         assert_eq!(id_tag(&Value::Null), "null");
-    }
-
-    #[test]
-    fn requests_with_bad_fields_get_error_responses() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = open_service(&WorkerOptions {
-            store_dir: Some(dir.path().join("store")),
-            cacache_dir: Some(dir.path().join("_cacache")),
-            threads: None,
-        })
-        .unwrap();
-
-        let resp = handle_line(&service, "{nope", false);
-        assert_eq!(resp["ok"], false);
-        assert_eq!(resp["id"], Value::Null);
-
-        let resp = handle_line(&service, r#"{"id":1,"op":"bogus"}"#, false);
-        assert_eq!(
-            resp,
-            json!({"id":1,"ok":false,"error":"unknown op `bogus`"})
-        );
-
-        let resp = handle_line(
-            &service,
-            r#"{"id":2,"op":"extract","integrity":"sha1-abc","dest":"/x"}"#,
-            false,
-        );
-        assert_eq!(resp["ok"], false);
-
-        let integrity = format!("sha512-{}", "A".repeat(86) + "==");
-        let resp = handle_line(
-            &service,
-            &json!({"id":3,"op":"extract","integrity":integrity,"dest":"rel/x"}).to_string(),
-            false,
-        );
-        assert_eq!(resp["ok"], false);
-        assert!(resp["error"].as_str().unwrap().contains("absolute"));
-
-        let resp = handle_line(&service, r#"{"id":4,"op":"ping"}"#, false);
-        assert_eq!(resp, json!({"id":4,"ok":true}));
-
-        for bad in [json!(-1), json!(1.5), json!("022")] {
-            let resp = handle_line(
-                &service,
-                &json!({"id":5,"op":"extract","integrity":integrity,"dest":"/x","umask":bad})
-                    .to_string(),
-                false,
-            );
-            assert_eq!(resp["ok"], false, "umask {bad}: {resp}");
-            assert!(resp["error"].as_str().unwrap().contains("umask"), "{resp}");
-        }
     }
 
     /// Appends a `make-fetch-happen` request-cache record for `url`, as npm writes one for a

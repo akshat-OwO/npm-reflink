@@ -417,12 +417,21 @@ impl Fixture {
     }
 }
 
-/// The vanilla project: npm writes the lockfile, then installs from it with `npm ci`.
+/// Cases that need only the lockfile can skip a second clone and prepare in `npm ci`.
+#[cfg(test)]
+#[cfg(unix)]
+fn vanilla_lockfile(f: &Fixture, name: &str) -> PathBuf {
+    let vanilla = f.project(name, true);
+    f.vanilla(&vanilla, &["install"]);
+    f.codeload_requests();
+    vanilla
+}
+
+/// Capture a separate clean install when the test compares trees, scripts or output.
 #[cfg(test)]
 #[cfg(unix)]
 fn vanilla_reference(f: &Fixture, name: &str) -> (PathBuf, Output) {
-    let vanilla = f.project(name, true);
-    f.vanilla(&vanilla, &["install"]);
+    let vanilla = vanilla_lockfile(f, name);
     fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
     let out = f.vanilla(&vanilla, &["ci"]);
     f.codeload_requests();
@@ -975,7 +984,7 @@ fn git_dependency_preparation_follows_npm() {
         return;
     }
     let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let vanilla = vanilla_lockfile(&f, "vanilla");
 
     // `build.js` exits 1 after counting the run.
     let failing_vanilla = f.project("failing-vanilla", true);
@@ -1189,26 +1198,38 @@ fn git_preparation_sees_the_trees_npm_ci_empties() {
     }
 }
 
+// All three interruptions use the same repositories, lockfile and plain npm tree.
+// Each needs a cold store so that the prepare script reaches its own barrier.
+#[cfg(test)]
+#[cfg(unix)]
+#[test]
+fn git_preparation_recovers_before_and_after_publication() {
+    if skip() {
+        return;
+    }
+    let mut f = Fixture::new();
+    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    an_interrupted_preparation_puts_the_old_tree_back(&f, &vanilla);
+    f.store = f.tmp.path().join("killed-store");
+    the_next_install_retires_a_tree_a_killed_one_left_aside(&f, &vanilla);
+    f.store = f.tmp.path().join("published-store");
+    a_cleanup_error_after_publishing_keeps_the_fast_path(&f, &vanilla);
+}
+
 /// An interrupt while the old tree waits aside puts it back before the install ends: `npm ci`
 /// would not have emptied it yet either.
 #[cfg(test)]
 #[cfg(unix)]
-#[test]
-fn an_interrupted_preparation_puts_the_old_tree_back() {
+fn an_interrupted_preparation_puts_the_old_tree_back(f: &Fixture, vanilla: &Path) {
     use std::{
         os::unix::process::CommandExt as _,
         thread,
         time::{Duration, Instant},
     };
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
     let dir = f.project("interrupted", true);
-    f.copy_lockfile(&vanilla, &dir);
+    f.copy_lockfile(vanilla, &dir);
     fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
-    let started = f.tmp.path().join("prepare-started");
+    let started = f.tmp.path().join("interrupt-started");
     let mut cmd = f.hooked_cmd(
         &dir,
         PRIVATE,
@@ -1248,22 +1269,16 @@ fn an_interrupted_preparation_puts_the_old_tree_back() {
 /// `<store>/v2/aside/`; the next install retires it, as the killed `npm ci` would have.
 #[cfg(test)]
 #[cfg(unix)]
-#[test]
-fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
+fn the_next_install_retires_a_tree_a_killed_one_left_aside(f: &Fixture, vanilla: &Path) {
     use std::{
         os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
         thread,
         time::{Duration, Instant},
     };
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
     let dir = f.project("killed", true);
-    f.copy_lockfile(&vanilla, &dir);
+    f.copy_lockfile(vanilla, &dir);
     fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
-    let started = f.tmp.path().join("prepare-started");
+    let started = f.tmp.path().join("kill-started");
     let mut cmd = f.hooked_cmd(
         &dir,
         PRIVATE,
@@ -1299,7 +1314,7 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
     if enforced {
         // While the project can't be read, another install keeps the record to retry later.
         let other = f.project("other", true);
-        f.copy_lockfile(&vanilla, &other);
+        f.copy_lockfile(vanilla, &other);
         set_mode(&dir, 0o000);
         let log = stderr(&f.hooked(&other, PRIVATE, &[]));
         set_mode(&dir, 0o755);
@@ -1322,12 +1337,23 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
     assert!(!dir.join("node_modules/stale").exists(), "{log}");
-    assert_project_matches(&vanilla, &dir);
+    assert_project_matches(vanilla, &dir);
 
+    // A stale record must never authorize removing an unrelated directory.
+    // Reuse the reaped child's PID, just like the real record above.
+    let unrelated = f.tmp.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("keep"), b"untouched").unwrap();
+    fs::write(
+        records.join("unrelated.json"),
+        json!({"pid": child.id(), "aside": unrelated}).to_string(),
+    )
+    .unwrap();
     // The next install drops a record whose tree is gone.
     let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
     assert!(!log.contains("retired"), "{log}");
     assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
+    assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"untouched");
 }
 
 /// A record that can't be removed once the install published (`<store>/v2/aside/` turned
@@ -1335,18 +1361,12 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside() {
 /// npm. The next install drops the record.
 #[cfg(test)]
 #[cfg(unix)]
-#[test]
-fn a_cleanup_error_after_publishing_keeps_the_fast_path() {
+fn a_cleanup_error_after_publishing_keeps_the_fast_path(f: &Fixture, vanilla: &Path) {
     use std::{
         os::unix::fs::PermissionsExt as _,
         thread,
         time::{Duration, Instant},
     };
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
     let set_mode = |p: &Path, mode: u32| {
         fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -1360,9 +1380,9 @@ fn a_cleanup_error_after_publishing_keeps_the_fast_path() {
         return;
     }
     let dir = f.project("published", true);
-    f.copy_lockfile(&vanilla, &dir);
+    f.copy_lockfile(vanilla, &dir);
     fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
-    let started = f.tmp.path().join("prepare-started");
+    let started = f.tmp.path().join("publish-started");
     let release = f.tmp.path().join("prepare-release");
     let mut cmd = f.hooked_cmd(
         &dir,
@@ -1396,7 +1416,7 @@ fn a_cleanup_error_after_publishing_keeps_the_fast_path() {
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
     assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
-    assert_project_matches(&vanilla, &dir);
+    assert_project_matches(vanilla, &dir);
 
     let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
     assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
@@ -1521,67 +1541,17 @@ fn git_edge_to_another_repository_falls_back_to_npm() {
     assert_project_matches(&vanilla_install, &warm);
 }
 
-/// The hosted dependency spelled the other ways npm reads as the same repository (`hosted.ssh()`
-/// in `dep-valid.js`), in both `package.json` and the root lockfile entry: each still takes the
-/// Fast-Path, and matches plain npm.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn equivalent_git_specs_keep_the_fast_path() {
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let (source, _) = vanilla_reference(&f, "source");
-    let seed = f.project("seed", true);
-    f.copy_lockfile(&source, &seed);
-    f.hooked(&seed, PRIVATE, &[]);
-    wait_for_git_records(&f.store, 2);
-    f.codeload_requests();
-
-    let lock = fs::read_to_string(source.join("package-lock.json")).unwrap();
-    let shortcut = "\"hosted\": \"github:fixture/hosted#";
-    assert_eq!(lock.matches(shortcut).count(), 1, "{lock}");
-    for (i, form) in [
-        "fixture/hosted#",
-        "git+ssh://git@github.com/fixture/hosted.git#",
-        "git+ssh://git@github.com:fixture/hosted.git#",
-        "git+https://github.com/fixture/hosted#",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let respell = |dir: &Path| {
-            let to = format!("\"hosted\": \"{form}");
-            let manifest = f.package_json.replace(shortcut, &to);
-            assert_ne!(manifest, f.package_json);
-            fs::write(dir.join("package.json"), manifest).unwrap();
-            fs::write(dir.join("package-lock.json"), lock.replace(shortcut, &to)).unwrap();
-        };
-        let vanilla = f.project(&format!("vanilla-{i}"), true);
-        respell(&vanilla);
-        f.vanilla(&vanilla, &["ci"]);
-        f.codeload_requests();
-        let hooked = f.project(&format!("hooked-{i}"), true);
-        respell(&hooked);
-        let log = stderr(&f.hooked(&hooked, OFFLINE, &[]));
-        assert!(log.contains("fast-path status=done "), "{form}: {log}");
-        assert_eq!(f.codeload_requests(), 1, "{form}: {log}");
-        assert_project_matches(&vanilla, &hooked);
-    }
-}
-
 /// Warm installs under umask `002` and `022`, several at once against one store, each matching
 /// plain npm under the same umask.
 #[cfg(test)]
 #[cfg(unix)]
 #[test]
-fn git_fast_path_matches_npm_under_umask_and_concurrent_installs() {
+fn warm_git_installs_match_npm_across_umasks_concurrency_and_equivalent_specs() {
     if skip() {
         return;
     }
     let f = Fixture::new();
-    let (lockfile_source, _) = vanilla_reference(&f, "lockfile-source");
+    let lockfile_source = vanilla_lockfile(&f, "lockfile-source");
     let seed = f.project("seed", true);
     f.copy_lockfile(&lockfile_source, &seed);
     f.hooked(&seed, PRIVATE, &[]);
@@ -1644,6 +1614,48 @@ fn git_fast_path_matches_npm_under_umask_and_concurrent_installs() {
         assert_project_matches(&vanilla, project);
     }
     assert_eq!(git_record_count(&f.store), 2);
+
+    // The concurrent readers leave the same two records for the alternate spellings.
+    f.codeload_requests();
+    assert_equivalent_git_specs(&f, &lockfile_source);
+}
+
+/// The hosted dependency spelled the other ways npm reads as the same repository (`hosted.ssh()`
+/// in `dep-valid.js`), in both `package.json` and the root lockfile entry: each still takes the
+/// Fast-Path, and matches plain npm.
+#[cfg(test)]
+#[cfg(unix)]
+fn assert_equivalent_git_specs(f: &Fixture, source: &Path) {
+    let lock = fs::read_to_string(source.join("package-lock.json")).unwrap();
+    let shortcut = "\"hosted\": \"github:fixture/hosted#";
+    assert_eq!(lock.matches(shortcut).count(), 1, "{lock}");
+    for (i, form) in [
+        "fixture/hosted#",
+        "git+ssh://git@github.com/fixture/hosted.git#",
+        "git+ssh://git@github.com:fixture/hosted.git#",
+        "git+https://github.com/fixture/hosted#",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let respell = |dir: &Path| {
+            let to = format!("\"hosted\": \"{form}");
+            let manifest = f.package_json.replace(shortcut, &to);
+            assert_ne!(manifest, f.package_json);
+            fs::write(dir.join("package.json"), manifest).unwrap();
+            fs::write(dir.join("package-lock.json"), lock.replace(shortcut, &to)).unwrap();
+        };
+        let vanilla = f.project(&format!("vanilla-{i}"), true);
+        respell(&vanilla);
+        f.vanilla(&vanilla, &["ci"]);
+        f.codeload_requests();
+        let hooked = f.project(&format!("hooked-{i}"), true);
+        respell(&hooked);
+        let log = stderr(&f.hooked(&hooked, OFFLINE, &[]));
+        assert!(log.contains("fast-path status=done "), "{form}: {log}");
+        assert_eq!(f.codeload_requests(), 1, "{form}: {log}");
+        assert_project_matches(&vanilla, &hooked);
+    }
 }
 
 /// The `fast-path` side of the protocol: with Git dependencies and a Git Memo, it asks for their
@@ -2060,7 +2072,7 @@ fn git_dependency_retained_from_ignore_scripts_is_isolated_for_root_postinstall(
         return;
     }
     let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
+    let vanilla = vanilla_lockfile(&f, "vanilla");
 
     // Seed the Git Memo with `--ignore-scripts`.
     let seed = f.project("seed-ign", true);

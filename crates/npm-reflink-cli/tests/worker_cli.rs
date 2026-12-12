@@ -512,18 +512,43 @@ fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
 
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
 
-    let resp = worker
-        .call(&json!({"id": 1, "op": "extract", "integrity": "sha1-AAAA", "dest": nm.join("x")}));
-    assert_eq!(resp["ok"], false, "{resp}");
-    let resp = worker.call(
-        &json!({"id": 2, "op": "extract", "integrity": integrity.to_sri(), "dest": "relative/x"}),
-    );
-    assert_eq!(resp["ok"], false, "{resp}");
-    let resp = worker.call(&json!({"id": 3, "op": "launch-missiles"}));
-    assert_eq!(resp["ok"], false, "{resp}");
+    // Reject malformed requests without publishing a destination or poisoning the
+    // protocol. A ping and a concurrent batch on this same worker must still succeed.
     worker.send("{not json");
     let resp = worker.recv(1);
     assert_eq!(resp["null"]["ok"], false);
+    assert_eq!(resp["null"]["id"], Value::Null);
+    assert_eq!(
+        worker.call(&json!({"id": 1, "op": "bogus"})),
+        json!({"id": 1, "ok": false, "error": "unknown op `bogus`"})
+    );
+    let dest = nm.join("x");
+    let invalid =
+        worker.call(&json!({"id": 2, "op": "extract", "integrity": "sha1-AAAA", "dest": dest}));
+    assert_eq!(invalid["ok"], false, "{invalid}");
+    for (field, value, reason) in [
+        ("dest", json!("relative/x"), "absolute"),
+        ("umask", json!(-1), "umask"),
+        ("umask", json!(1.5), "umask"),
+        ("umask", json!("022"), "umask"),
+        ("manifestBins", json!(["cli.js", false]), "manifestBins"),
+    ] {
+        let mut request =
+            json!({"id": 3, "op": "extract", "integrity": integrity.to_sri(), "dest": dest});
+        request[field] = value;
+        let resp = worker.call(&request);
+        assert_eq!(resp["id"], 3, "{request}: {resp}");
+        assert_eq!(resp["ok"], false, "{request}: {resp}");
+        assert!(
+            resp["error"].as_str().unwrap().contains(reason),
+            "{request}: {resp}"
+        );
+    }
+    assert!(!dest.exists());
+    assert_eq!(
+        worker.call(&json!({"id": 4, "op": "ping"})),
+        json!({"id": 4, "ok": true})
+    );
 
     let count = 64;
     let batch: String = (0..count)
@@ -604,7 +629,22 @@ fn worker_builds_packument_index_sync_and_deferred() {
     }));
     assert_eq!(resp, json!({ "id": 3, "ok": true, "queued": true }));
 
+    // A later request for the same digest supplies the usable cache path.
+    // It must not cancel the earlier request to repair an existing index.
+    let index = pstore.index_path(&int1);
+    let original = fs::read(&index).unwrap();
+    fs::remove_file(&index).unwrap();
+    fs::write(&index, b"corrupt").unwrap();
+    for (id, path, force) in [(4, tmp.path().join("empty"), true), (5, cacache, false)] {
+        let reply = worker.call(&json!({
+            "id": id, "op": "packument-index", "integrity": int1.to_sri(),
+            "cachePath": path, "force": force,
+        }));
+        assert_eq!(reply, json!({"id": id, "ok": true, "queued": true}));
+    }
+    assert_eq!(fs::read(&index).unwrap(), b"corrupt");
     worker.finish();
+    assert_eq!(fs::read(&index).unwrap(), original);
     assert!(pstore.index_path(&int2).is_file());
     let parsed: Value =
         serde_json::from_slice(&fs::read(pstore.index_path(&int2)).unwrap()).unwrap();

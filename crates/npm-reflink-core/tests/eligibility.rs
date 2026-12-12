@@ -69,10 +69,7 @@ mod helpers {
     }
 
     pub(super) fn npm_available() -> bool {
-        let available = Command::new("npm")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let available = npm_version_on_path().is_some();
         assert!(
             available || !path_parity_required(),
             "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
@@ -108,10 +105,18 @@ mod helpers {
 
     /// The version of `npm` on `PATH`, or `None` when it cannot run.
     pub(super) fn npm_version_on_path() -> Option<String> {
-        let out = Command::new("npm").arg("--version").output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                if let Ok(version) = std::env::var("NPM_REFLINK_TEST_NPM_VERSION") {
+                    return Some(version);
+                }
+                let out = Command::new("npm").arg("--version").output().ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            })
+            .clone()
     }
 
     /// Runs `npm <args>` in `cwd` with isolated user and global config files and cache directory.
@@ -468,13 +473,24 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
 
     for version in ["11.21.3", "12.2.3"] {
         let (_npm, runtime) = modern_linked_npm_runtime(version);
-        for argv in [&["ci"][..], &["install"], &["ci", "--omit=optional"]] {
+        let darwin = Platform::new("darwin", "arm64", None::<String>);
+        let mut cases = vec![
+            (darwin.clone(), &["ci"][..]),
+            (darwin.clone(), &["install"]),
+            (darwin, &["ci", "--omit=optional"]),
+        ];
+        if version == "12.2.3" {
+            let linux = Platform::new("linux", "x64", None::<String>);
+            cases.extend([(linux.clone(), &["ci"][..]), (linux, &["install"][..])]);
+        }
+        for (platform, argv) in cases {
+            let os = platform.os.clone();
             let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
             let decision = evaluate_dir_with_integrity_dirs(
                 checkout.path(),
                 None,
                 &argv,
-                Platform::new("darwin", "arm64", None::<String>),
+                platform,
                 &empty_env(),
                 None,
                 Some(&runtime),
@@ -483,7 +499,7 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
             .decision;
             let Eligibility::Eligible(plan) = decision else {
                 panic!(
-                    "npm {version} {argv:?}: expected Gutenberg to be eligible, got {decision:?}"
+                    "npm {version} {os} {argv:?}: expected Gutenberg to be eligible, got {decision:?}"
                 );
             };
             let linked = plan.linked.as_deref().expect("a linked plan");
@@ -491,26 +507,24 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
             let paths: BTreeSet<&str> = plan.nodes.iter().map(|n| n.path.as_str()).collect();
             assert!(
                 paths.contains("node_modules/@wordpress/scripts"),
-                "npm {version} {argv:?}"
+                "npm {version} {os} {argv:?}"
             );
             assert!(
                 !paths.contains("packages/scripts/node_modules/@wordpress/env"),
-                "npm {version} {argv:?}"
+                "npm {version} {os} {argv:?}"
             );
             assert!(
                 paths.contains("packages/wp-build/node_modules/@wordpress/theme"),
-                "npm {version} {argv:?}"
+                "npm {version} {os} {argv:?}"
             );
         }
     }
 }
 
-/// Regression guard: every golden real-world fixture must stay on the Fast-Path Install across
+/// Regression guard: the TypeScript and workspace fixtures must stay on the Fast-Path Install across
 /// both macOS (`darwin/arm64`) and Linux (`linux/x64`) for both `npm ci` and `npm install`.
 #[test]
-fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
-    use npm_reflink_core::integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest};
-
+fn typescript_and_workspace_stay_on_fast_path_across_platforms_and_commands() {
     let platforms = [
         Platform::new("darwin", "arm64", None::<String>),
         Platform::new("linux", "x64", None::<String>),
@@ -543,60 +557,6 @@ fn golden_fixtures_stay_on_fast_path_across_platforms_and_commands() {
                     platform.cpu
                 );
             }
-        }
-    }
-
-    let (checkout, packages) = gutenberg_checkout();
-    let store = checkout.path().join(".store");
-    let memo = IntegrityMemo::new(&store);
-    for entry in packages.values() {
-        let Some(sha1) = entry["integrity"]
-            .as_str()
-            .and_then(Sha1Digest::parse_sri_only)
-        else {
-            continue;
-        };
-        memo.put(
-            &MemoKey::Sha1(sha1),
-            FoundIntegrity {
-                sha512: npm_reflink_core::store::Integrity::from_sha512_bytes([7; 64]),
-                sha1: Some(sha1),
-            },
-        )
-        .unwrap();
-    }
-    let dirs = IntegrityDirs {
-        store_dir: Some(store),
-        cacache_dir: None,
-        fetch_misses: false,
-    };
-    let (_npm, runtime) = modern_linked_npm_runtime("12.2.3");
-    for platform in &platforms {
-        for argv in commands {
-            let argv_owned: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
-            let decision = evaluate_dir_with_integrity_dirs(
-                checkout.path(),
-                None,
-                &argv_owned,
-                platform.clone(),
-                &empty_env(),
-                None,
-                Some(&runtime),
-                &dirs,
-            )
-            .decision;
-            let Eligibility::Eligible(plan) = decision else {
-                panic!(
-                    "gutenberg ({}/{} {argv:?}): regressed off Fast-Path: {decision:?}",
-                    platform.os, platform.cpu
-                );
-            };
-            assert!(
-                plan.linked.is_some() && !plan.nodes.is_empty(),
-                "gutenberg ({}/{} {argv:?}): expected non-empty linked plan",
-                platform.os,
-                platform.cpu
-            );
         }
     }
 }

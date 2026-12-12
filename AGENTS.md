@@ -22,7 +22,7 @@ Apply these invariants to every Rust change; read `docs/agents/rust.md` when add
 
 ## Working here
 
-- Read `docs/agents/testing.md` before running or writing tests that drive real npm, or before calling a failure pre-existing.
+- Read [the testing guide](docs/agents/testing.md) before adding, changing or removing any test, running real npm tests, or calling a failure pre-existing. Identify the regression a test catches, control races and justify extra npm runs.
 - Read `docs/agents/performance.md` before benchmarking or claiming a speedup.
 - Read `docs/agents/pull-requests.md` before filing an issue, opening, babysitting or merging a PR.
 - **zsh traps:** when the shell is zsh (the macOS default), quote globs (`--include='*.rs'`), since an unmatched one aborts the command. Write `${var}` before a colon, since `$var:r` is a modifier. Use an array or `bash -c` when a variable must split into words.

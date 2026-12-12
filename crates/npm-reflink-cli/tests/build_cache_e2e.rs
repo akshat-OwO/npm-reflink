@@ -1019,8 +1019,8 @@ fn position(haystack: &str, needle: &str) -> usize {
 // `test_stall` in `worker.rs`), so the tests that use it run only in debug builds too.
 #[cfg(debug_assertions)]
 #[test]
-fn nested_hit_restores_after_its_ancestor() {
-    let test = "nested_hit_restores_after_its_ancestor";
+fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
+    let test = "nested_restore_orders_hits_and_recovers_from_interrupted_swaps";
     if skip(test) {
         return;
     }
@@ -1075,36 +1075,8 @@ fn nested_hit_restores_after_its_ancestor() {
     );
     assert_eq!(env.log_lines().len(), 6, "a hit runs no install script");
     env.parity(&vanilla, dir);
-}
 
-// `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` works only in debug builds of the worker (see
-// `test_stall` in `worker.rs`), so the tests that use it run only in debug builds too.
-#[cfg(debug_assertions)]
-#[test]
-fn interrupted_restore_puts_the_nested_tree_back() {
-    let test = "interrupted_restore_puts_the_nested_tree_back";
-    if skip(test) {
-        return;
-    }
-    let inner = built_pkg("fixture-inner", "1.0.0", json!({}));
-    let inner_next = built_pkg("fixture-inner", "2.0.0", json!({}));
-    let outer = built_pkg(
-        "fixture-outer",
-        "1.0.0",
-        json!({ "fixture-inner": "^2.0.0" }),
-    );
-    let env = Env::new(&[&inner, &inner_next, &outer]);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    nested_project(&env, dir, &inner, &inner_next, &outer);
-
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    assert_ok(&env.hooked(dir), "cold hooked npm ci");
-    assert_eq!(env.built_entries(), 3);
-    assert_eq!(env.log_lines().len(), 6);
-
+    // The warm hit ran no scripts. Interrupt the same restores on either side of the swap.
     let interrupted = |step: &str| {
         let mut cmd = env.hooked_cmd(dir);
         cmd.env("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL", step)
