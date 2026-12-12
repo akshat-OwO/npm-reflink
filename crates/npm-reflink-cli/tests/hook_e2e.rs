@@ -10279,6 +10279,82 @@ run.then((outcomes) => {
     );
 }
 
+/// A Fast-Path Prefetch starts each origin's downloads spread over the plan, every eighth one and
+/// then the same from the next offset, so neighbours in the plan don't all download at once. The
+/// outcomes still come back in the plan's order, so the first failure in the plan is the one
+/// reported even when a download that started earlier failed too.
+#[test]
+fn prefetch_starts_downloads_spread_over_the_plan() {
+    const SCRIPT: &str = r#"
+const { settleBounded, spreadStarts, requestOrigin } = require(process.argv[1]);
+const range = (n) => [...Array(n).keys()];
+const items = [];
+for (let i = 0; i < 20; i++) items.push({ i, resolved: `https://a.test/p${i}.tgz` });
+for (let i = 20; i < 23; i++) items.push({ i, resolved: `http://b.test/p${i}.tgz` });
+// Interleave the origins in the plan: each origin's spread is over its own items.
+items.splice(5, 0, items.pop());
+const started = [];
+const task = async (item) => {
+  started.push(item.i);
+  await new Promise((resolve) => setTimeout(resolve, 1));
+  if (item.i === 3 || item.i === 8) throw new Error(`failed ${item.i}`);
+  return item.i;
+};
+settleBounded(items, 2, (item) => requestOrigin(item.resolved), task, spreadStarts).then((outcomes) => {
+  process.stdout.write(JSON.stringify({
+    spread20: spreadStarts(range(20)),
+    spread3: spreadStarts(range(3)),
+    spread0: spreadStarts([]),
+    spreadIndices: spreadStarts([4, 7, 9, 11, 12, 15, 16, 18, 19, 21]),
+    startedA: started.filter((i) => i < 20),
+    startedB: started.filter((i) => i >= 20),
+    outcomes: outcomes.map((o) => (o.status === 'fulfilled' ? o.value : o.reason.message)),
+    firstFailure: outcomes.find((o) => o.status === 'rejected').reason.message,
+  }));
+});
+"#;
+    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let out = Command::new("node")
+        .args(["-e", SCRIPT, hook])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let spread20 = serde_json::json!([
+        0, 8, 16, 1, 9, 17, 2, 10, 18, 3, 11, 19, 4, 12, 5, 13, 6, 14, 7, 15
+    ]);
+    assert_eq!(report["spread20"], spread20, "{report}");
+    // Fewer items than the stride keep the plan's order.
+    assert_eq!(report["spread3"], serde_json::json!([0, 1, 2]), "{report}");
+    assert_eq!(report["spread0"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["spreadIndices"],
+        serde_json::json!([4, 19, 7, 21, 9, 11, 12, 15, 16, 18]),
+        "{report}"
+    );
+    assert_eq!(report["startedA"], spread20, "{report}");
+    assert_eq!(
+        report["startedB"],
+        serde_json::json!([22, 20, 21]),
+        "{report}"
+    );
+    // Item 8 starts and fails before item 3, but 3 comes first in the plan.
+    assert_eq!(report["firstFailure"], "failed 3", "{report}");
+    assert_eq!(
+        report["outcomes"],
+        serde_json::json!([
+            0, 1, 2, "failed 3", 4, 22, 5, 6, 7, "failed 8", 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            19, 20, 21
+        ]),
+        "{report}"
+    );
+}
+
 /// A prefetch download frees its lane as soon as npm's pacote is done with it, before the Package
 /// Store ingests it, so slow ingestion never holds back a queued download while its socket is free.
 /// The prefetch still waits for every ingestion before it resolves. A task that calls `release`

@@ -117,13 +117,34 @@ function requestOrigin(url) {
   }
 }
 
+// How far apart `spreadStarts` puts neighbours in the plan.
+const PREFETCH_STRIDE = 8;
+
+// The order to start `indices` in: every `PREFETCH_STRIDE`th one, then the same from the next
+// offset. A plan lists related packages side by side, such as one tool's platform binaries, and
+// their tarballs are often all large or all small. Started in plan order, a run of large ones
+// shares the link while every socket waits on them, then the small ones that remain leave it
+// idle, since each costs a round trip more than its bytes. Spread out, the large downloads overlap
+// the small ones over the whole prefetch. Tarball sizes aren't known before the download, so
+// the order depends only on the position in the plan.
+function spreadStarts(indices) {
+  const out = [];
+  for (let offset = 0; offset < PREFETCH_STRIDE; offset++) {
+    for (let i = offset; i < indices.length; i += PREFETCH_STRIDE) {
+      out.push(indices[i]);
+    }
+  }
+  return out;
+}
+
 // Runs `task(item, release)` on every item and resolves as `Promise.allSettled` would: one
 // `{ status, value | reason }` per item, in the order of `items`, once every task has settled.
 // A failure doesn't stop the rest. Items with the same `keyOf` share `limit` lanes and start in
-// their order in `items`. A task frees its lane when it calls `release` or settles, whichever
-// comes first, so the next item can start while the task still finishes work that holds no
-// socket. Calling `release` again, or after the task settles, does nothing.
-async function settleBounded(items, limit, keyOf, task) {
+// the order `startOrder` gives their indices in `items` (by default, their order in `items`). A
+// task frees its lane when it calls `release` or settles, whichever comes first, so the next item
+// can start while the task still finishes work that holds no socket. Calling `release` again, or
+// after the task settles, does nothing.
+async function settleBounded(items, limit, keyOf, task, startOrder = (indices) => indices) {
   const outcomes = new Array(items.length);
   const running = [];
   const groups = new Map();
@@ -137,7 +158,8 @@ async function settleBounded(items, limit, keyOf, task) {
     }
   });
   const lanes = [];
-  for (const indices of groups.values()) {
+  for (const group of groups.values()) {
+    const indices = startOrder(group);
     let next = 0;
     const lane = async () => {
       while (next < indices.length) {
@@ -9046,6 +9068,7 @@ function installExtractHook(
               streamed += wasStreamed ? 1 : 0;
               progress.tick(req.name);
             },
+            spreadStarts,
           ),
           Promise.allSettled([
             ...(probes.length > 0
@@ -9354,7 +9377,8 @@ function installExtractHook(
         const stopListening = listenForInterrupt(answer);
         // Wait for every fetch, so none still runs beside npm after a fallback. npm's agent opens
         // at most `maxsockets` connections to each origin anyway; building only the next few
-        // requests puts the first one on the wire sooner.
+        // requests puts the first one on the wire sooner. The downloads start spread over the
+        // plan (`spreadStarts`), and the outcomes keep the plan's order.
         const outcomes = await settleBounded(
           requests,
           prefetchLimit(ctx.opts),
@@ -9364,6 +9388,7 @@ function installExtractHook(
             streamed += wasStreamed ? 1 : 0;
             progress.tick(req.name);
           },
+          spreadStarts,
         );
         stopListening();
         progress.done();
@@ -10109,5 +10134,6 @@ module.exports = {
   prefetchLimit,
   requestOrigin,
   settleBounded,
+  spreadStarts,
   downloadIntoStore,
 };
