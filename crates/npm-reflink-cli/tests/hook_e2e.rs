@@ -10311,7 +10311,10 @@ fn hook_routes_the_active_npm_spinner_through_its_progress_display() {
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
-const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount } = require(process.argv[1]);
+const dir = path.dirname(process.argv[1]);
+const main = fs.readdirSync(dir).find(name => /^hook-main-[0-9a-f]+\.cjs$/.test(name));
+const { patchNpmDisplaySource: patch, fitLine, stepDuration, formatCount, createInstallProgress } =
+  require(path.join(dir, main));
 const file = path.join(process.argv[2], 'lib', 'utils', 'display.js');
 const source = fs.readFileSync(file, 'utf8');
 const patched = patch(source);
@@ -10336,14 +10339,27 @@ out.rejected = patch('class Display {}\nmodule.exports = Display\n');
 out.fit = [fitLine('abcdef', 4), fitLine('\x1b[1mabcdef\x1b[22m', 4), fitLine('abc', 80)];
 out.durations = [42, 4150, 12900, 125000].map(stepDuration);
 out.counts = [0, 999, 1204, 1000000].map(formatCount);
+// A Fast-Path handoff with a printed step makes the display visible immediately.
+// Redraw after an npm write without waiting for a timer or a slow install.
+const ui = createInstallProgress(Date.now());
+ui.configure({show: true, color: false});
+ui.adopt({steps: [{text: 'Reading lockfile', ms: 1}], printed: 1});
+ui.start('Adding packages', {total: 2400});
+ui.update({done: 1200});
+ui.write(() => {});
+ui.update({done: 2401});
+ui.write(() => {});
+ui.close();
 process.stdout.write(JSON.stringify(out));
 "#;
     let Some((_, npm_dir)) = detect_active_npm_runtime() else {
         panic!("no active npm on PATH");
     };
-    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let home = TempDir::new().unwrap();
+    let hook = write_isolated_hook(home.path());
     let out = Command::new("node")
-        .args(["-e", SCRIPT, hook])
+        .args(["-e", SCRIPT])
+        .arg(hook)
         .arg(&npm_dir)
         .env_remove("NODE_OPTIONS")
         .output()
@@ -10353,6 +10369,16 @@ process.stdout.write(JSON.stringify(out));
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let frames = String::from_utf8(out.stderr).unwrap();
+    for expected in [
+        "━━━━━━━━━━━━────────────  1,200/2,400",
+        "━━━━━━━━━━━━━━━━━━━━━━━━  2,400/2,400",
+    ] {
+        assert!(
+            frames.contains(expected),
+            "missing {expected:?} in {frames:?}"
+        );
+    }
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["applies"], true, "{report}");
     assert_eq!(report["sameLineCount"], true, "{report}");
