@@ -87,6 +87,20 @@ pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
 /// script would run (or npm 12+ unreviewed-script reporting is required).
 pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 
+/// Reason string returned when a post-resolve Fast-Path Install (see
+/// [`FastPathOptions::resolved_lockfile`]) would have to run a dependency or workspace lifecycle
+/// script, or link bins between scripts: Arborist's reify runs them instead.
+pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
+
+/// Reason string returned when a post-resolve Fast-Path Install finds that npm would rewrite the
+/// lockfile Arborist resolved (for example in another format), so the Fast-Path can't prove it
+/// installs the tree Arborist saves.
+pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
+
+/// Reason string returned when a post-resolve Fast-Path Install's plan would install a package
+/// Arborist marked inert (see [`ResolvedLockfile::inert`]).
+pub const POST_RESOLVE_INERT_REASON: &str = "post-resolve-inert";
+
 /// Reason string returned when a no-op `npm install` can't put the existing Hidden Lockfile into
 /// the format npm would write it in. npm then saves it, as it does on every install.
 pub const HIDDEN_LOCKFILE_FORMAT_REASON: &str = "hidden-lockfile-format";
@@ -829,6 +843,27 @@ pub struct FastPathResult {
     /// hook keeps when it prunes failed optional dependencies from the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_lockfile_format: Option<JsonFormat>,
+    /// On a fallback of an `npm install` whose lockfile is missing or out of sync with the
+    /// manifests and nothing else: the hook may let Arborist resolve the tree and run the
+    /// Fast-Path again on the lockfile it would save (see [`FastPathOptions::resolved_lockfile`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub post_resolve: bool,
+    /// With [`FastPathOptions::resolved_lockfile`] and [`FastPathStatus::Done`], what the install
+    /// changed, for the diff the hook hands npm's `reify-output.js`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ResultDiff>,
+}
+
+/// The locations an install added, changed, and removed, each counted in npm's summary as
+/// [`FastPathResult::added`], [`FastPathResult::changed`], and [`FastPathResult::removed`]. Under
+/// `install-strategy=linked`, they are store package locations
+/// (`node_modules/.store/<key>/node_modules/<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultDiff {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 /// A Git dependency of the plan, as the hook needs it to build its Git Memo key: the extract spec
@@ -966,6 +1001,8 @@ impl FastPathResult {
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1010,6 +1047,8 @@ impl FastPathResult {
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1048,6 +1087,8 @@ impl FastPathResult {
             lockfile_save: None,
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
         }
     }
 
@@ -1191,7 +1232,12 @@ fn check_script_policy_preflight<S: ReasonSink>(
     //     (`lib/commands/ci.js`, `lib/commands/install.js`). Fall back BEFORE touching
     //     `node_modules` so vanilla npm preserves pre-reify ordering and never runs `preinstall`
     //     twice on fallback.
-    if npm_major >= 12 && !policy.ignore_scripts() && manifests.root.has_preinstall_script() {
+    //     After Arborist resolved (`resolved_lockfile`), npm already ran it.
+    if npm_major >= 12
+        && !opts.post_resolve()
+        && !policy.ignore_scripts()
+        && manifests.root.has_preinstall_script()
+    {
         sink.report(script_policy_reason(ROOT_PREINSTALL_REASON, None))?;
     }
 
@@ -1265,6 +1311,61 @@ pub struct FastPathOptions {
     /// that run falls back on any remaining miss; a session falls back on anything still missing
     /// after the hook answered a prefetch for it.
     pub prefetch: bool,
+    /// A post-resolve Fast-Path Install: the lockfile npm's Arborist resolved for this `npm
+    /// install` and is about to save, installed in place of the project's `package-lock.json`
+    /// (missing or out of sync). Arborist saves the lockfile and npm runs the root's lifecycle
+    /// scripts, so the run falls back on any dependency or workspace script
+    /// ([`POST_RESOLVE_SCRIPTS_REASON`]), checks no root script, and reports [`ResultDiff`].
+    pub resolved_lockfile: Option<Arc<ResolvedLockfile>>,
+}
+
+/// The lockfile npm's Arborist resolved, as the hook hands it to a post-resolve Fast-Path Install
+/// (see [`FastPathOptions::resolved_lockfile`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedLockfile {
+    /// `package-lock.json` as Arborist would save it.
+    pub text: Arc<str>,
+    /// The resolved tree's nodes whose manifest carries `_integrity`, by lockfile location: the
+    /// ones Arborist resolved from a packument, not loaded from the lockfile. Under
+    /// `install-strategy=linked`, `#saveLinkedHiddenLockfile` records a store package's
+    /// `integrity` only from its manifest, so the Hidden Lockfile has it for these nodes alone.
+    pub manifest_integrity: BTreeMap<String, String>,
+    /// The lockfile locations Arborist marked inert (optional packages this platform or engine
+    /// can't install, with everything only they depend on), which reify skips. A plan that would
+    /// install one of them disagrees with Arborist, so the run falls back
+    /// ([`POST_RESOLVE_INERT_REASON`]).
+    pub inert: BTreeSet<String>,
+}
+
+/// The tree facts after the NUL in the hook's [`ResolvedLockfile`] payload.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolvedTreeFacts {
+    #[serde(default)]
+    manifest_integrity: BTreeMap<String, String>,
+    #[serde(default)]
+    inert: BTreeSet<String>,
+}
+
+/// A malformed [`ResolvedLockfile`] payload.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid resolved tree facts: {0}")]
+pub struct ResolvedLockfileError(#[from] serde_json::Error);
+
+impl ResolvedLockfile {
+    /// Parses the hook's payload: the lockfile text, then optionally a NUL and a JSON object with
+    /// [`Self::manifest_integrity`] and [`Self::inert`]. A JSON text never contains a raw NUL.
+    pub fn parse(raw: &str) -> Result<Self, ResolvedLockfileError> {
+        let (text, facts) = match raw.split_once('\0') {
+            Some((text, facts)) => (text, serde_json::from_str(facts)?),
+            None => (raw, ResolvedTreeFacts::default()),
+        };
+        Ok(Self {
+            text: Arc::from(text),
+            manifest_integrity: facts.manifest_integrity,
+            inert: facts.inert,
+        })
+    }
 }
 
 impl FastPathOptions {
@@ -1273,8 +1374,59 @@ impl FastPathOptions {
             store_dir: self.store_dir.clone(),
             cacache_dir: self.cacache_dir.clone(),
             fetch_misses: self.prefetch,
+            resolved_lockfile: self.resolved_lockfile.as_ref().map(|r| Arc::clone(&r.text)),
         }
     }
+
+    /// Whether this run installs a lockfile Arborist resolved (see [`Self::resolved_lockfile`]).
+    fn post_resolve(&self) -> bool {
+        self.resolved_lockfile.is_some()
+    }
+}
+
+/// Whether `plan` installs a package from any of the lockfile `locations`: under
+/// `install-strategy=linked`, a store package built from one of them.
+fn plans_any(plan: &Plan, locations: &BTreeSet<String>) -> bool {
+    if locations.is_empty() {
+        return false;
+    }
+    match plan.linked.as_deref() {
+        Some(linked) => linked
+            .source_lockfile_paths
+            .values()
+            .chain(linked.shared_source_paths.values().flatten())
+            .any(|source| locations.contains(source)),
+        None => plan
+            .nodes
+            .iter()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+            .any(|node| locations.contains(&node.path)),
+    }
+}
+
+/// Fills [`LinkedPlanMeta::store_integrity`] from the resolved nodes' manifest integrity. npm's
+/// isolated tree builds a store package from the first node with its key that its traversal
+/// reaches, the one [`LinkedPlanMeta::source_lockfile_paths`] names, so copies sharing the key
+/// don't count.
+fn fill_store_integrity(
+    linked: &mut crate::linked::LinkedPlanMeta,
+    manifest_integrity: &BTreeMap<String, String>,
+) {
+    linked.store_integrity = linked
+        .source_lockfile_paths
+        .iter()
+        .filter_map(|(location, source)| {
+            Some((location.clone(), manifest_integrity.get(source)?.clone()))
+        })
+        .collect();
+}
+
+/// With [`FastPathOptions::resolved_lockfile`], a no-op result that npm's reify would follow with
+/// scripts or bin phases: the run falls back before it changes `node_modules`.
+fn post_resolve_noop_declines(opts: &FastPathOptions, res: &FastPathResult) -> bool {
+    opts.post_resolve()
+        && res.status == FastPathStatus::Noop
+        && (!res.scripts.is_empty() || !res.script_plan.is_empty() || !res.bin_phases.is_empty())
 }
 
 /// Per-phase timings emitted under `NPM_REFLINK_DEBUG=1`.
@@ -1399,6 +1551,14 @@ fn run_fast_path_inner(
     );
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
+    let resolvable = evaluated.resolvable;
+    if opts.debug
+        && let Some(why) = evaluated.unresolvable_because
+    {
+        debug_log(format_args!(
+            "[npm-reflink] post-resolve fast-path: off ({why})"
+        ));
+    }
     if opts.debug && lookup.total() > 0 {
         debug_log(format_args!(
             "[npm-reflink] integrity lookup: memo={} packument={} tarball={} sha1={} miss={} \
@@ -1420,7 +1580,10 @@ fn run_fast_path_inner(
             if opts.debug {
                 timings.emit_debug(FastPathStatus::Fallback, Some(&reason_str), elapsed);
             }
-            return Ok(FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned));
+            let mut result =
+                FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned);
+            result.post_resolve = resolvable;
+            return Ok(result);
         }
     };
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
@@ -1460,6 +1623,22 @@ fn run_fast_path_inner(
         }
         FastPathResult::fallback(reason, elapsed)
     };
+
+    // Arborist saves the lockfile it resolved as it is. A plan that npm would save differently
+    // means the plan and Arborist's tree may disagree.
+    if opts.post_resolve() && (plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some()) {
+        return Ok(emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON, &timings));
+    }
+    if let Some(resolved) = opts.resolved_lockfile.as_deref()
+        && plans_any(&plan, &resolved.inert)
+    {
+        return Ok(emit_fallback(POST_RESOLVE_INERT_REASON, &timings));
+    }
+    if let Some(resolved) = opts.resolved_lockfile.as_deref()
+        && let Some(linked) = plan.linked.as_deref_mut()
+    {
+        fill_store_integrity(linked, &resolved.manifest_integrity);
+    }
 
     // 1a-1d. Script Policy checks that need vanilla npm, before anything is touched.
     if let Err(reason) = check_script_policy_preflight(
@@ -1524,6 +1703,9 @@ fn run_fast_path_inner(
                 Some(materializer),
             )
         {
+            if post_resolve_noop_declines(opts, &res) {
+                return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+            }
             let need_isolate = !materializer.hardlinks_enabled()
                 || (!plan.ignore_scripts
                     && (root_has_project_scripts(&manifests.root, &opts.cwd)
@@ -1892,6 +2074,13 @@ fn run_fast_path_inner(
     if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
         return Ok(emit_fallback(NO_ROLLBACK_IDENTITY_REASON, &timings));
     }
+    if opts.post_resolve()
+        && (!resolved_scripts.scripts.is_empty()
+            || !resolved_scripts.script_plan.is_empty()
+            || !resolved_scripts.bin_phases.is_empty())
+    {
+        return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+    }
     // 4c. npm extracts a registry package without `resolved` by its registry manifest, whose bins
     //     pacote marks executable: read them from the manifest-bins memo or npm's cached
     //     packument, or leave it to npm.
@@ -2011,6 +2200,7 @@ fn run_fast_path_inner(
         }
         let mut result =
             FastPathResult::done(&plan, 0, elapsed, Vec::new(), Vec::new(), Vec::new());
+        result.diff = opts.post_resolve().then(ResultDiff::default);
         if !parked.is_empty() {
             result.deferred_trash = Some(DeferredTrash {
                 store_root: store.root().to_path_buf(),
@@ -2304,24 +2494,18 @@ fn run_fast_path_inner(
         materializer.umask(),
         &opts.cwd,
     );
-    let added = if plan.is_linked() {
-        // Mirrors `reify-output.js#L75`: under `linked`, only materialized store package nodes
-        // (`isInStore && !isLink`) increment `summary.added`.
-        plan.nodes
-            .iter()
-            .filter(|node| {
-                !matches!(
-                    node.kind,
-                    PlannedNodeKind::Link { .. } | PlannedNodeKind::Bundled { .. }
-                )
-            })
-            .count()
-    } else {
-        plan.nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-            .count()
-    };
+    // Mirrors `reify-output.js#L75`: under `linked`, only materialized store package nodes
+    // (`isInStore && !isLink`) increment `summary.added`.
+    let counted = plan.nodes.iter().filter(|node| match node.kind {
+        PlannedNodeKind::Bundled { .. } => false,
+        PlannedNodeKind::Link { .. } => !plan.is_linked(),
+        _ => true,
+    });
+    let diff = opts.post_resolve().then(|| ResultDiff {
+        added: counted.clone().map(|node| node.path.clone()).collect(),
+        ..ResultDiff::default()
+    });
+    let added = counted.count();
     let mut result = FastPathResult::done(
         &plan,
         added,
@@ -2331,6 +2515,7 @@ fn run_fast_path_inner(
         resolved_scripts.unreviewed_scripts,
     );
     result.bin_phases = resolved_scripts.bin_phases;
+    result.diff = diff;
     result.published_trees = published_trees;
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
     result.deprecations = plan_deprecations(&plan);
@@ -2708,6 +2893,13 @@ fn publish_in_place(
     );
     result.removed = delta.removed.len();
     result.changed = delta.changed.len();
+    if opts.post_resolve() {
+        result.diff = Some(ResultDiff {
+            added: delta.added.iter().cloned().collect(),
+            changed: delta.changed.iter().cloned().collect(),
+            removed: delta.removed.iter().cloned().collect(),
+        });
+    }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     if !parked.is_empty() {
@@ -2975,6 +3167,13 @@ fn publish_linked_in_place(
         Vec::new(),
     );
     result.changed = delta.changed.len();
+    if opts.post_resolve() {
+        result.diff = Some(ResultDiff {
+            added: delta.added.iter().cloned().collect(),
+            changed: delta.changed.iter().cloned().collect(),
+            removed: Vec::new(),
+        });
+    }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     if !parked.is_empty() {
@@ -4931,6 +5130,20 @@ fn revalidate_under_lock(
             None,
         )
     {
+        if post_resolve_noop_declines(opts, &res) {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(POST_RESOLVE_SCRIPTS_REASON),
+                    elapsed,
+                );
+            }
+            return Ok(Some(FastPathResult::fallback(
+                POST_RESOLVE_SCRIPTS_REASON,
+                elapsed,
+            )));
+        }
         let need_isolate = !materializer.hardlinks_enabled()
             || (!plan.ignore_scripts
                 && (root_has_project_scripts(&manifests.root, &opts.cwd)
@@ -6416,6 +6629,147 @@ impl Drop for PublishTransaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_lockfile_payload_splits_the_tree_facts_off_the_lockfile() {
+        let plain = ResolvedLockfile::parse("{\"lockfileVersion\": 3}\n").unwrap();
+        assert_eq!(&*plain.text, "{\"lockfileVersion\": 3}\n");
+        assert!(plain.manifest_integrity.is_empty() && plain.inert.is_empty());
+
+        let facts = ResolvedLockfile::parse(
+            "{}\n\0{\"manifestIntegrity\":{\"node_modules/a\":\"sha512-a\"},\"inert\":[\"node_modules/@esbuild/aix-ppc64\"]}",
+        )
+        .unwrap();
+        assert_eq!(&*facts.text, "{}\n");
+        assert_eq!(
+            facts.manifest_integrity,
+            BTreeMap::from([("node_modules/a".to_owned(), "sha512-a".to_owned())])
+        );
+        assert_eq!(
+            facts.inert,
+            BTreeSet::from(["node_modules/@esbuild/aix-ppc64".to_owned()])
+        );
+        assert_eq!(
+            ResolvedLockfile::parse("{}\0{}").unwrap().text.as_ref(),
+            "{}",
+            "every fact is optional"
+        );
+        assert!(ResolvedLockfile::parse("{}\0[1]").is_err());
+        assert!(ResolvedLockfile::parse("{}\0").is_err());
+        assert!(
+            ResolvedLockfile::parse("{}\0{\"node_modules/a\":\"sha512-a\"}").is_err(),
+            "an unknown fact means the hook and binary disagree"
+        );
+    }
+
+    #[test]
+    fn plans_any_checks_planned_packages_and_linked_store_sources() {
+        const SRI: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let lock_raw = format!(
+            r#"{{"name":"p","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{
+  "":{{"name":"p","version":"1.0.0","dependencies":{{"a":"^1.0.0"}},"optionalDependencies":{{"plat":"^1.0.0"}}}},
+  "node_modules/a":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz","integrity":"{SRI}"}},
+  "node_modules/plat":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/plat/-/plat-1.0.0.tgz","integrity":"{SRI}","optional":true,"os":["linux"]}}
+}}}}"#
+        );
+        let lock = crate::lockfile::Lockfile::parse(&lock_raw).unwrap();
+        let manifests = crate::lockfile::ProjectManifests {
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(
+                r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0"},"optionalDependencies":{"plat":"^1.0.0"}}"#,
+            )
+            .unwrap()
+            .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let cfg = NpmConfig::new(crate::eligibility::Platform::new(
+            "darwin",
+            "arm64",
+            None::<String>,
+        ));
+        let Eligibility::Eligible(mut plan) =
+            Eligibility::evaluate("install", &[], &cfg, &lock, &manifests)
+        else {
+            panic!("expected eligible");
+        };
+        let set = |paths: &[&str]| -> BTreeSet<String> {
+            paths.iter().map(|p| (*p).to_owned()).collect()
+        };
+        assert!(!plans_any(&plan, &set(&[])));
+        assert!(plans_any(&plan, &set(&["node_modules/a"])));
+        assert!(
+            !plans_any(&plan, &set(&["node_modules/plat"])),
+            "Arborist marks a Linux-only optional package inert on macOS, and the plan leaves it out"
+        );
+
+        plan.linked = Some(Box::new(crate::linked::LinkedPlanMeta {
+            store_containers: BTreeSet::new(),
+            source_lockfile_paths: BTreeMap::from([(
+                "node_modules/.store/a@1.0.0-x/node_modules/a".to_owned(),
+                "node_modules/a".to_owned(),
+            )]),
+            store_node_modules_dirs: BTreeMap::new(),
+            store_links: BTreeSet::new(),
+            store_package_link_paths: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            shared_source_paths: BTreeMap::from([(
+                "node_modules/.store/a@1.0.0-x/node_modules/a".to_owned(),
+                set(&["node_modules/x/node_modules/a"]),
+            )]),
+            store_integrity: BTreeMap::new(),
+        }));
+        assert!(plans_any(&plan, &set(&["node_modules/a"])));
+        assert!(plans_any(&plan, &set(&["node_modules/x/node_modules/a"])));
+        assert!(!plans_any(
+            &plan,
+            &set(&["node_modules/.store/a@1.0.0-x/node_modules/a"])
+        ));
+    }
+
+    #[test]
+    fn store_integrity_comes_from_the_manifest_of_the_store_package_source() {
+        const A: &str = "node_modules/.store/a@1.0.0-x/node_modules/a";
+        const B: &str = "node_modules/.store/b@1.0.0-y/node_modules/b";
+        let mut linked = crate::linked::LinkedPlanMeta {
+            store_containers: BTreeSet::new(),
+            source_lockfile_paths: BTreeMap::from([
+                (A.to_owned(), "node_modules/a".to_owned()),
+                (B.to_owned(), "node_modules/b".to_owned()),
+            ]),
+            store_node_modules_dirs: BTreeMap::new(),
+            store_links: BTreeSet::new(),
+            store_package_link_paths: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            shared_source_paths: BTreeMap::from([(
+                B.to_owned(),
+                BTreeSet::from(["node_modules/x/node_modules/b".to_owned()]),
+            )]),
+            store_integrity: BTreeMap::new(),
+        };
+        let manifests = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        fill_store_integrity(&mut linked, &manifests(&[("node_modules/a", "sha512-a")]));
+        assert_eq!(
+            linked.store_integrity,
+            BTreeMap::from([(A.to_owned(), "sha512-a".to_owned())])
+        );
+        // Only the copy npm builds the store package from decides.
+        fill_store_integrity(
+            &mut linked,
+            &manifests(&[("node_modules/x/node_modules/b", "sha512-b")]),
+        );
+        assert!(linked.store_integrity.is_empty());
+        fill_store_integrity(&mut linked, &manifests(&[("node_modules/b", "sha512-b")]));
+        assert_eq!(
+            linked.store_integrity,
+            BTreeMap::from([(B.to_owned(), "sha512-b".to_owned())])
+        );
+    }
 
     #[test]
     fn npm12_skips_linked_workspace_scripts_unless_all_scripts_are_allowed() {

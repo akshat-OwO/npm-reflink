@@ -385,7 +385,12 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     assert_eq!(lockfile(&hooked), lockfile(&second));
     let (hits, prefetched, misses) = extract_counts(&err);
     assert_eq!((prefetched, misses), (0, 0), "{err}");
-    assert!(hits > 0, "{err}");
+    // The post-resolve Fast-Path Install builds the tree Arborist resolved from the Package
+    // Store; otherwise the Extract Hook serves each tarball from it.
+    assert!(
+        hits > 0 || err.contains("post-resolve fast-path: status=done"),
+        "{err}"
+    );
 
     // Add to the original locked projects. The warm check used a separate project and cache.
     fx.vanilla(&vanilla, &["install", "extra", "--no-audit", "--no-fund"]);

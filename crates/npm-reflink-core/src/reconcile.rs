@@ -1092,6 +1092,8 @@ mod tests {
                     ),
                 ]
                 .into(),
+                shared_source_paths: BTreeMap::new(),
+                store_integrity: BTreeMap::new(),
                 workspaces: [(
                     "packages/ws".to_owned(),
                     LinkedWorkspaceMeta {

@@ -22,9 +22,9 @@ use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
         DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
-        PrefetchEvent, PrefetchSession, PublishedTree, SYNC_DELETE_ENV, all_reasons,
-        is_debug_enabled_in, rollback_publication, run_fast_path, run_fast_path_with_git_session,
-        run_fast_path_with_prefetch_session,
+        PrefetchEvent, PrefetchSession, PublishedTree, ResolvedLockfile, SYNC_DELETE_ENV,
+        all_reasons, is_debug_enabled_in, rollback_publication, run_fast_path,
+        run_fast_path_with_git_session, run_fast_path_with_prefetch_session,
     },
     store::{Integrity, Store},
 };
@@ -289,6 +289,13 @@ struct FastPathArgs {
     #[arg(long, requires = "progress_fd")]
     progress_resumed: bool,
 
+    /// Read from `stdin` the lockfile npm's Arborist resolved for this `npm install` and is about
+    /// to save, and install it in place of the project's `package-lock.json` (passed by `hook.cjs`
+    /// after `buildIdealTree`). Falls back on any dependency or workspace lifecycle script, leaves
+    /// the root's scripts and the lockfile to npm, and lists what changed in the answer's `diff`.
+    #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin", "prefetch_session"])]
+    resolved_lockfile_stdin: bool,
+
     /// Raw npm arguments passed after `--` (for example `-- --no-audit`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     npm_argv: Vec<String>,
@@ -501,6 +508,7 @@ fn run_plan_all_reasons(
         debug: false,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
     let reasons = all_reasons(&opts);
     let status = if reasons.is_empty() {
@@ -553,6 +561,22 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         None
     };
+    let resolved_lockfile = if args.resolved_lockfile_stdin {
+        let mut raw = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut raw) {
+            errln!("npm-reflink fast-path: cannot read the resolved lockfile: {err}");
+            return ExitCode::FAILURE;
+        }
+        match ResolvedLockfile::parse(&raw) {
+            Ok(resolved) => Some(Arc::new(resolved)),
+            Err(err) => {
+                errln!("npm-reflink fast-path: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
     // Off the install's path: comparing the hook renders it, about half a millisecond.
@@ -595,6 +619,7 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         git,
         defer_delete,
         prefetch: args.prefetch,
+        resolved_lockfile,
     };
 
     let materializer = Materializer::new();

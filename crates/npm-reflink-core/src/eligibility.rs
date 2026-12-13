@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -2563,6 +2564,14 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     /// What the local integrity lookup did for entries without a SHA-512.
     pub integrity_lookup: LookupStats,
+    /// Set on an `npm install` that is ineligible only because its lockfile is missing or out of
+    /// sync with the manifests, with supported flags and config: once npm's Arborist resolves the
+    /// tree, the Fast-Path may install the lockfile it would save (see
+    /// [`IntegrityDirs::resolved_lockfile`]).
+    pub resolvable: bool,
+    /// Why an otherwise [`Self::resolvable`] install isn't: its existing tree has a lockfile the
+    /// in-place update leaves to npm (see [`in_place_blocker`]).
+    pub unresolvable_because: Option<&'static str>,
 }
 
 /// Where an evaluation looks up SHA-512 digests for lockfile entries without one: the Package
@@ -2577,6 +2586,10 @@ pub struct IntegrityDirs {
     /// Plan a registry entry with `resolved` whose SHA-512 neither source has as an
     /// [`IntegrityFetch`] instead of reporting it. Only a run that can answer `prefetch` sets it.
     pub fetch_misses: bool,
+    /// The lockfile npm's Arborist resolved and would save, evaluated in place of the one on disk
+    /// (which may be missing or out of sync). The project's manifests and config still come from
+    /// disk.
+    pub resolved_lockfile: Option<Arc<str>>,
 }
 
 impl IntegrityDirs {
@@ -2812,6 +2825,8 @@ fn evaluate_dir_in<S: ReasonSink>(
         manifests: None,
         argv: Vec::new(),
         integrity_lookup: LookupStats::default(),
+        resolvable: false,
+        unresolvable_because: None,
     };
 
     let (command, args) = match explicit_command {
@@ -2859,19 +2874,23 @@ fn evaluate_dir_in<S: ReasonSink>(
         }
     };
 
-    let lock_raw = match fs::read_to_string(&lock_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return ineligible(IneligibleReason::MissingLockfile {
-                path: lock_path.display().to_string(),
-            });
-        }
-        Err(err) => {
-            return ineligible(IneligibleReason::InvalidLockfile {
-                detail: err.to_string(),
-            });
-        }
-    };
+    let resolved = dirs.resolved_lockfile.as_deref();
+    let lock_raw =
+        match resolved.map_or_else(|| fs::read_to_string(&lock_path), |raw| Ok(raw.to_owned())) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut evaluated = ineligible(IneligibleReason::MissingLockfile {
+                    path: lock_path.display().to_string(),
+                });
+                evaluated.resolvable = install_flags_and_config_supported(&command, &args, &config);
+                return evaluated;
+            }
+            Err(err) => {
+                return ineligible(IneligibleReason::InvalidLockfile {
+                    detail: err.to_string(),
+                });
+            }
+        };
 
     let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
         Ok(lock) => lock,
@@ -2921,7 +2940,9 @@ fn evaluate_dir_in<S: ReasonSink>(
         &mut lookup,
     ) {
         Ok(mut plan) => {
-            let needs_write = plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some();
+            // Arborist saves a lockfile it resolved itself.
+            let needs_write = resolved.is_none()
+                && (plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some());
             if let Some(file) = lock_path.file_name() {
                 let file = file.to_string_lossy().into_owned();
                 if let Some(save) = plan.lockfile_save.as_mut() {
@@ -2981,6 +3002,22 @@ fn evaluate_dir_in<S: ReasonSink>(
         }
         Err(reason) => Eligibility::Ineligible(reason),
     };
+    // A lockfile out of sync with the manifests is all that stops this `npm install`: the flags
+    // and config were checked before the sync.
+    let mut resolvable = resolved.is_none()
+        && InstallCommand::parse(&command) == Some(InstallCommand::Install)
+        && matches!(
+            decision,
+            Eligibility::Ineligible(
+                IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::WorkspaceOutOfSync { .. }
+            )
+        );
+    let mut unresolvable_because = None;
+    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile, &config) {
+        resolvable = false;
+        unresolvable_because = Some(why);
+    }
     // Only a collecting sink gets past an unsupported flag, so a real install keeps its arguments
     // as given.
     let argv = cli.normalized.take().unwrap_or(args.args);
@@ -2991,7 +3028,71 @@ fn evaluate_dir_in<S: ReasonSink>(
         manifests: Some(manifests),
         argv,
         integrity_lookup: lookup.stats,
+        resolvable,
+        unresolvable_because,
     }
+}
+
+/// Why updating the existing `node_modules` in place would go to npm whatever Arborist resolves,
+/// judged from the project's current lockfile, whose entries an update mostly keeps: an orphaned
+/// `extraneous` entry, or on npm 11 and later, a package `bin` that npm normalizes only when it
+/// links it. A post-resolve Fast-Path Install would decline over such a tree only after Arborist
+/// serialized the lockfile and the Fast-Path planned it, so npm installs it from the start, as
+/// before. Without a `node_modules`, the Fast-Path installs a fresh tree, which handles both.
+fn in_place_blocker(
+    cwd: &Path,
+    lockfile: &Lockfile<'_>,
+    config: &NpmConfig,
+) -> Option<&'static str> {
+    fs::symlink_metadata(cwd.join("node_modules")).ok()?;
+    let packages = lockfile.packages.as_ref()?;
+    if crate::extraneous::orphaned(packages).map_or(true, |orphans| !orphans.is_empty()) {
+        return Some("the lockfile has extraneous entries");
+    }
+    // npm 10's `Node` normalizes every `bin` on load, so the in-place update handles it.
+    if config.node_constructor_normalizes_bin() == Some(true) {
+        return None;
+    }
+    let unnormalized = packages.iter().any(|(path, entry)| {
+        let Some((_, name)) = path.rsplit_once("node_modules/") else {
+            return false;
+        };
+        !entry.link
+            && !entry.in_bundle
+            && matches!(
+                entry.classify_bin(Some(name)),
+                BinNormalization::NeedsNormalization { normalized, raw_map_unsorted }
+                    if raw_map_unsorted.as_ref() != Some(&normalized)
+            )
+    });
+    unnormalized.then_some("the lockfile has `bin` entries npm normalizes")
+}
+
+/// Whether `command` is `install` and its flags and effective npm config are all supported, so
+/// that only a missing lockfile keeps it off the Fast-Path Install.
+fn install_flags_and_config_supported(
+    command: &str,
+    args: &CommandArgs,
+    config: &NpmConfig,
+) -> bool {
+    if InstallCommand::parse(command) != Some(InstallCommand::Install) {
+        return false;
+    }
+    let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
+    let mut cli = CliArgv {
+        args: &argv_refs,
+        command_at: args.command_at,
+        nopt: args.nopt,
+        normalized: None,
+    };
+    parse_cli_flags_in(
+        &mut FirstReason,
+        &mut cli,
+        config.defines_script_policy_keys(),
+        config.npm_major,
+    )
+    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, InstallCommand::Install))
+    .is_ok()
 }
 
 /// Plans `command` again against `lockfile_raw`, an in-memory lockfile, reusing the npm config and

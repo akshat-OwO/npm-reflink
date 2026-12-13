@@ -764,6 +764,9 @@ fn format_linked_hidden_lockfile(
                         entry.insert(key.to_owned(), val.clone());
                     }
                 }
+                if let Some(integrity) = linked.store_integrity.get(&node.path) {
+                    entry.insert("integrity".to_owned(), Value::String(integrity.clone()));
+                }
                 apply_hidden_entry_bin(
                     &mut entry,
                     &node.bins,

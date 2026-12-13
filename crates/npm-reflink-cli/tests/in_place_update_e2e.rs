@@ -132,7 +132,26 @@ mod in_place {
             deps: &[],
             bin: None,
         },
+        // Optionally depends on [`FOREIGN`], which only AIX can install.
+        Pkg {
+            name: PICKS_FOREIGN,
+            version: "1.0.0",
+            deps: &[],
+            bin: None,
+        },
+        Pkg {
+            name: FOREIGN,
+            version: "1.0.0",
+            deps: &[],
+            bin: None,
+        },
     ];
+
+    /// A package with the optional dependency [`FOREIGN`].
+    const PICKS_FOREIGN: &str = "picks-foreign";
+
+    /// A package whose manifest says it runs on AIX alone, so Arborist marks it inert here.
+    const FOREIGN: &str = "foreign-os";
 
     /// The package whose manifest declares an `install` script that writes `installed.txt`.
     const SCRIPTED: &str = "scripted";
@@ -155,6 +174,19 @@ mod in_place {
         ("parent", "1.1.0"),
         ("holder", "^1.0.0"),
         ("shared", "^2.0.0"),
+    ];
+
+    /// [`NEW`] with a package whose optional dependency this platform can't install, as most real
+    /// projects have (`esbuild`'s platform packages, for example).
+    const NEW_WITH_FOREIGN: &[(&str, &str)] = &[
+        ("keep", "^1.0.0"),
+        ("changer", "2.0.0"),
+        ("added", "^1.0.0"),
+        ("@scope/extra", "^1.0.0"),
+        ("parent", "1.1.0"),
+        ("holder", "^1.0.0"),
+        ("shared", "^2.0.0"),
+        (PICKS_FOREIGN, "^1.0.0"),
     ];
 
     const ONE_TOOL: &[(&str, &str)] = &[("keep", "^1.0.0"), ("tool-a", "^1.0.0")];
@@ -183,6 +215,12 @@ mod in_place {
                 });
                 if let Some(bin) = pkg.bin {
                     manifest["bin"] = json!({ bin: "cli.js" });
+                }
+                if pkg.name == PICKS_FOREIGN {
+                    manifest["optionalDependencies"] = json!({ FOREIGN: "^1.0.0" });
+                }
+                if pkg.name == FOREIGN {
+                    manifest["os"] = json!(["aix"]);
                 }
                 if pkg.name == SCRIPTED {
                     manifest["scripts"] = json!({
@@ -264,6 +302,19 @@ mod in_place {
         }
 
         fn npm(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+            let out = self.npm_output(dir, hooked, args);
+            assert!(
+                out.status.success(),
+                "npm {args:?} (hooked={hooked}) failed in `{}`:\nstdout:\n{}\nstderr:\n{}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        }
+
+        /// [`Harness::npm`], whether it succeeds or not.
+        fn npm_output(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
             let cache = dir.with_extension("cache");
             let mut cmd = if hooked {
                 hooked_npm_cmd(
@@ -277,15 +328,7 @@ mod in_place {
             } else {
                 isolated_npm_cmd(dir, self.tmp.path(), &cache)
             };
-            let out = cmd.args(args).output().unwrap();
-            assert!(
-                out.status.success(),
-                "npm {args:?} (hooked={hooked}) failed in `{}`:\nstdout:\n{}\nstderr:\n{}",
-                dir.display(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            out
+            cmd.args(args).output().unwrap()
         }
 
         /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`.
@@ -791,5 +834,296 @@ mod in_place {
                 "build output of a kept store entry"
             );
         }
+    }
+
+    /// `files` without its lockfile: switching an installed project to it leaves the project's
+    /// lockfile out of sync with `package.json`.
+    fn manifest_only(files: &Files) -> Files {
+        files
+            .iter()
+            .filter(|(rel, _)| rel != "package-lock.json")
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the post-resolve Fast-Path Install (Arborist resolves, the Fast-Path installs)
+    /// installed the hooked run's tree.
+    fn post_resolved(stderr: &str) -> bool {
+        stderr.contains("post-resolve fast-path: status=done")
+            && stderr.contains("fast-path status=done")
+    }
+
+    /// Whether the post-resolve Fast-Path Install takes a tree of `strategy` with the active npm.
+    fn resolves_with_fast_path(strategy: Strategy) -> bool {
+        strategy == Strategy::Hoisted || active_npm_supports_linked_in_place()
+    }
+
+    /// Installs `from` with vanilla and hooked npm under `strategy` and adds build output to
+    /// `keep`. Then switches both to `to`'s `package.json` alone, so the lockfile is out of date,
+    /// and runs `npm install` twice. The first must resolve with npm and update the tree in place
+    /// with the Fast-Path, leaving what vanilla npm leaves (the lockfile Arborist saves
+    /// included); the second must be a no-op where npm's is up to date.
+    fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, to: &Files) {
+        let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+        let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
+        for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
+            write_project(dir, from);
+            h.npm(dir, is_hooked, &["ci"]);
+            add_build_output(dir);
+            write_project(dir, &manifest_only(to));
+        }
+
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        // npm 10's linked trees aren't eligible for any reason, so nothing arms there.
+        assert_eq!(
+            fast_stderr.contains("post-resolve fast-path"),
+            resolves_with_fast_path(strategy),
+            "{label}: the out-of-date lockfile must arm the post-resolve Fast-Path:\n{fast_stderr}"
+        );
+        let resolved = post_resolved(&fast_stderr)
+            && fast_stderr.contains("[npm-reflink] in-place update: added=");
+        assert_eq!(
+            resolved,
+            resolves_with_fast_path(strategy),
+            "{label}: post-resolve in-place update:\n{fast_stderr}"
+        );
+        assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+        assert_projects_match(&vanilla, &hooked);
+        for dir in [&vanilla, &hooked] {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
+                "built\n",
+                "{label}: build output of a kept package"
+            );
+        }
+
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        if summary(&plain) == "up to date" && resolves_with_fast_path(strategy) {
+            // A linked Hidden Lockfile records `integrity` for the store packages Arborist
+            // resolved from a packument, which npm's next reify drops again (it loads every node
+            // from the lockfile), so that install rewrites it without touching a package.
+            let noop = fast_stderr.contains("fast-path status=noop")
+                || (strategy == Strategy::Linked
+                    && fast_stderr
+                        .contains("[npm-reflink] in-place update: added=0 changed=0 removed=0 "));
+            assert!(
+                noop,
+                "{label}: the next install must be a no-op:\n{fast_stderr}"
+            );
+        }
+        assert_eq!(summary(&fast), summary(&plain), "{label}: second summary");
+        assert_projects_match(&vanilla, &hooked);
+    }
+
+    /// `npm install` after `package.json` changed (#146): npm's Arborist resolves the new tree,
+    /// and the Fast-Path updates `node_modules` in place, adding, replacing (one nested package
+    /// moves to the root) and removing packages, scoped ones included, and leaving out the
+    /// optional package Arborist marks inert on this platform, while Arborist saves the lockfile.
+    /// Every file, both lockfiles and the summary match vanilla npm's.
+    #[test]
+    fn post_resolve_update_matches_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = h.project_files("gen-new", NEW_WITH_FOREIGN);
+        check_resolve_in(&h, Strategy::Hoisted, "resolve-old-to-new", &old, &new);
+        check_resolve_in(
+            &h,
+            Strategy::Linked,
+            "resolve-linked-old-to-new",
+            &old,
+            &new,
+        );
+    }
+
+    /// `npm install` without a lockfile or `node_modules`, with every package in the Package
+    /// Store: Arborist resolves and writes `package-lock.json`, and the Fast-Path installs the
+    /// whole tree, `hoisted` and `linked`.
+    #[test]
+    fn post_resolve_without_lockfile_matches_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let new = h.project_files("gen-new", NEW_WITH_FOREIGN);
+        // Fills the Package Store.
+        let warm = h.dir("warm");
+        write_project(&warm, &new);
+        h.npm(&warm, true, &["ci"]);
+        for strategy in [Strategy::Hoisted, Strategy::Linked] {
+            let label = match strategy {
+                Strategy::Hoisted => "nolock",
+                Strategy::Linked => "nolock-linked",
+            };
+            let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+            let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
+            for dir in [&vanilla, &hooked] {
+                write_project(dir, &manifest_only(&new));
+            }
+            let plain = h.npm(&vanilla, false, &["install"]);
+            let fast = h.npm(&hooked, true, &["install"]);
+            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+            assert_eq!(
+                post_resolved(&fast_stderr),
+                resolves_with_fast_path(strategy),
+                "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
+            );
+            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+            assert_projects_match(&vanilla, &hooked);
+        }
+    }
+
+    /// A package the new tree adds runs an install script (or npm 12 reports it), so the
+    /// post-resolve Fast-Path declines before it changes anything, and npm's reify installs the
+    /// tree Arborist already resolved: the same tree, lockfiles, summary and script output as
+    /// vanilla npm, with the kept package's build output.
+    #[test]
+    fn post_resolve_leaves_an_install_script_to_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.project_files("gen-plain", &[("keep", "^1.0.0")]);
+        let two = h.project_files("gen-scripted", &[("keep", "^1.0.0"), (SCRIPTED, "^1.0.0")]);
+        let mut dirs = Vec::new();
+        for (name, is_hooked) in [("scripted-vanilla", false), ("scripted-hooked", true)] {
+            let dir = h.dir(name);
+            write_project(&dir, &one);
+            h.npm(&dir, is_hooked, &["ci"]);
+            add_build_output(&dir);
+            write_project(&dir, &manifest_only(&two));
+            let out = h.npm(&dir, is_hooked, &["install"]);
+            if is_hooked {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("post-resolve fast-path: fallback: status=fallback")
+                        && !stderr.contains("post-resolve fast-path: status="),
+                    "expected the post-resolve Fast-Path to decline:\n{stderr}"
+                );
+            }
+            dirs.push((dir, out));
+        }
+        let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
+            unreachable!()
+        };
+        assert_eq!(summary(fast), summary(plain));
+        assert_projects_match(vanilla, hooked);
+        for dir in [vanilla, hooked] {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
+                "built\n",
+                "build output of a kept package"
+            );
+        }
+        assert_eq!(
+            hooked
+                .join("node_modules")
+                .join(SCRIPTED)
+                .join("installed.txt")
+                .exists(),
+            vanilla
+                .join("node_modules")
+                .join(SCRIPTED)
+                .join("installed.txt")
+                .exists(),
+            "the install script ran as with vanilla npm"
+        );
+    }
+
+    /// A fresh Hidden Lockfile whose link points at a missing target makes npm's `loadActual`
+    /// throw `EMISSINGTARGET` during reify. The post-resolve Fast-Path must leave that file to
+    /// npm's loader, so the hooked install fails as vanilla npm's does, without touching
+    /// `node_modules` or the lockfile.
+    #[test]
+    fn post_resolve_keeps_a_hidden_lockfile_error() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = h.project_files("gen-new", NEW);
+        let mut runs = Vec::new();
+        for (name, is_hooked) in [("missing-vanilla", false), ("missing-hooked", true)] {
+            let dir = h.dir(name);
+            write_project(&dir, &old);
+            h.npm(&dir, is_hooked, &["ci"]);
+            let hidden = dir.join("node_modules/.package-lock.json");
+            let mut data: Value =
+                serde_json::from_str(&fs::read_to_string(&hidden).unwrap()).unwrap();
+            data["packages"]["node_modules/dangling"] =
+                json!({ "resolved": "dangling-target", "link": true });
+            std::os::unix::fs::symlink("../dangling-target", dir.join("node_modules/dangling"))
+                .unwrap();
+            fs::write(
+                &hidden,
+                format!("{}\n", serde_json::to_string_pretty(&data).unwrap()),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&hidden)
+                .unwrap()
+                .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+                .unwrap();
+            write_project(&dir, &manifest_only(&new));
+            let before = snapshot_tree(&dir.join("node_modules"));
+            let out = h.npm_output(&dir, is_hooked, &["install"]);
+            runs.push((dir, out, before));
+        }
+        let [(vanilla, plain, plain_before), (hooked, fast, fast_before)] = &runs[..] else {
+            unreachable!()
+        };
+        let plain_stderr = String::from_utf8_lossy(&plain.stderr);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        let errors = |stderr: &str| -> Vec<String> {
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            fast.status.code(),
+            plain.status.code(),
+            "exit code\nvanilla: {plain_stderr}\nhooked: {fast_stderr}"
+        );
+        assert_eq!(errors(&fast_stderr), errors(&plain_stderr), "npm errors");
+        if !plain.status.success() {
+            // npm 10's loader throws a `TypeError` on the dangling link instead.
+            assert!(
+                plain_stderr.contains("EMISSINGTARGET")
+                    || plain_stderr
+                        .contains("Cannot read properties of undefined (reading 'extraneous')"),
+                "vanilla npm's error:\n{plain_stderr}"
+            );
+            assert!(
+                fast_stderr.contains(
+                    "post-resolve fast-path: fallback: Hidden Lockfile needs npm's loader"
+                ),
+                "the post-resolve Fast-Path must leave the Hidden Lockfile to npm:\n{fast_stderr}"
+            );
+            for (dir, before) in [(vanilla, plain_before), (hooked, fast_before)] {
+                assert_eq!(
+                    &snapshot_tree(&dir.join("node_modules")),
+                    before,
+                    "node_modules must be left as it was"
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+                    old.iter()
+                        .find(|(rel, _)| rel == "package-lock.json")
+                        .map(|(_, text)| text.clone())
+                        .unwrap(),
+                    "the lockfile must be left as it was"
+                );
+            }
+        }
+        assert_projects_match(vanilla, hooked);
     }
 }

@@ -64,6 +64,16 @@ pub struct LinkedPlanMeta {
     /// Every non-extraneous workspace in the project, keyed by workspace relative path (e.g.
     /// `"packages/ws-a"`). Includes undeclared workspaces that have no root symlink on disk.
     pub workspaces: BTreeMap<String, LinkedWorkspaceMeta>,
+    /// Maps a store package location to the other hoisted lockfile paths that share its store key
+    /// (the same package, version and dependency subtree), beyond the one in
+    /// [`Self::source_lockfile_paths`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_source_paths: BTreeMap<String, BTreeSet<String>>,
+    /// The `integrity` the linked Hidden Lockfile records for a store package location. Empty
+    /// unless a post-resolve Fast-Path Install fills it from the nodes Arborist resolved from a
+    /// packument (see `ResolvedLockfile::manifest_integrity`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub store_integrity: BTreeMap<String, String>,
 }
 
 /// Workspace metadata needed for linked Hidden Lockfile formatting, no-op freshness checks, and
@@ -856,6 +866,7 @@ pub(crate) fn build_linked_plan(
     // Materialize unique store packages (`isolated-reifier.js#L393-L401`).
     let mut store_containers: BTreeSet<String> = BTreeSet::new();
     let mut source_lockfile_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut shared_source_paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut store_node_modules_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut store_loc_by_key: BTreeMap<String, String> = BTreeMap::new();
     let mut store_node_by_key: BTreeMap<String, PlannedNode> = BTreeMap::new();
@@ -866,10 +877,16 @@ pub(crate) fn build_linked_plan(
             .get(&ext_id)
             .cloned()
             .unwrap_or_else(|| compute_store_key(ext_id, &nodes));
-        if store_loc_by_key.contains_key(&key) {
+        let gnode = &nodes[ext_id];
+        if let Some(location) = store_loc_by_key.get(&key) {
+            if let Some(idx) = gnode.hoisted_plan_idx {
+                shared_source_paths
+                    .entry(location.clone())
+                    .or_default()
+                    .insert(hoisted.nodes[idx].path.clone());
+            }
             continue;
         }
-        let gnode = &nodes[ext_id];
         let Some(hoisted_idx) = gnode.hoisted_plan_idx else {
             continue;
         };
@@ -1148,6 +1165,8 @@ pub(crate) fn build_linked_plan(
         store_links,
         store_package_link_paths,
         workspaces: workspaces_meta,
+        shared_source_paths,
+        store_integrity: BTreeMap::new(),
     }));
     Ok(hoisted)
 }

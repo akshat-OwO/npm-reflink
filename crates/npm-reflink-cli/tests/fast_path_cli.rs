@@ -2054,6 +2054,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
 
     // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
@@ -2401,6 +2402,7 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
 
     for _round in 0..4 {
@@ -2782,6 +2784,7 @@ fn install_revalidates_tree_published_while_staging() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
 
     let generated = project.path().join("node_modules/builder-dep/generated.js");
@@ -3004,6 +3007,7 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
     let materializer = GcDuringMaterialize {
         inner: Materializer::new(),
@@ -3108,6 +3112,7 @@ fn dependency_free_install_needs_no_writable_store() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
 
     let set_mode = |mode| {
@@ -3232,6 +3237,7 @@ fn bench_typescript_fast_path() {
         git: None,
         defer_delete: false,
         prefetch: false,
+        resolved_lockfile: None,
     };
     let materializer = Materializer::new();
     let mut noop_lib_ms = Vec::new();
@@ -3419,6 +3425,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
         git: None,
         defer_delete: true,
         prefetch: false,
+        resolved_lockfile: None,
     };
     let lib_res = run_fast_path(&opts, &Materializer::new()).unwrap();
     assert_eq!(lib_res.status, FastPathStatus::Done);

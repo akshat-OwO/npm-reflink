@@ -469,6 +469,7 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
         store_dir: Some(store),
         cacache_dir: None,
         fetch_misses: false,
+        resolved_lockfile: None,
     };
 
     for version in ["11.21.3", "12.2.3"] {
@@ -504,6 +505,22 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
             };
             let linked = plan.linked.as_deref().expect("a linked plan");
             assert!(!linked.store_containers.is_empty());
+            // Copies of a package that share a store key (an alias such as `string-width-cjs`
+            // included) are recorded beside the one that supplied its metadata.
+            assert!(
+                !linked.shared_source_paths.is_empty(),
+                "npm {version} {os} {argv:?}"
+            );
+            for (location, shared) in &linked.shared_source_paths {
+                let source = &linked.source_lockfile_paths[location];
+                assert!(!shared.is_empty() && !shared.contains(source), "{location}");
+            }
+            assert!(
+                linked.shared_source_paths
+                    ["node_modules/.store/string-width@4.2.3-pOafJdpX49YZnEiEQKTeCw/node_modules/string-width"]
+                    .contains("node_modules/string-width-cjs"),
+                "npm {version} {os} {argv:?}"
+            );
             let paths: BTreeSet<&str> = plan.nodes.iter().map(|n| n.path.as_str()).collect();
             assert!(
                 paths.contains("node_modules/@wordpress/scripts"),
@@ -4274,6 +4291,7 @@ fn an_entry_without_a_sha512_behind_a_git_dependency_is_not_fetched_first() {
                 store_dir: Some(store.clone()),
                 cacache_dir: Some(cacache.clone()),
                 fetch_misses,
+                resolved_lockfile: None,
             };
             let decision = evaluate_dir_with_integrity_dirs(
                 dir,
@@ -7060,4 +7078,147 @@ fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_uns
         ),
         "{decision:?}"
     );
+}
+
+/// `npm install` with a lockfile that is missing or out of sync with `package.json`, and flags and
+/// config the Fast-Path supports, is `resolvable`: once Arborist resolves, the Fast-Path may
+/// install the lockfile it would save. `npm ci`, an unsupported flag, named packages and any other
+/// blocker are not. With that resolved lockfile in hand, the project evaluates as eligible.
+#[test]
+fn resolvable_install_and_resolved_lockfile() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let eval = |dir: &std::path::Path, argv: &[&str], resolved: Option<&str>| {
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        let dirs = IntegrityDirs {
+            resolved_lockfile: resolved.map(std::sync::Arc::from),
+            ..IntegrityDirs::default()
+        };
+        evaluate_dir_with_integrity_dirs(
+            dir,
+            None,
+            &argv,
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &dirs,
+        )
+    };
+
+    let out_of_sync = fixtures_dir().join("out-of-sync");
+    let evaluated = eval(&out_of_sync, &["install"], None);
+    assert!(matches!(
+        evaluated.decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+    ));
+    assert!(
+        evaluated.resolvable,
+        "an out-of-date lockfile on npm install"
+    );
+    assert!(!eval(&out_of_sync, &["ci"], None).resolvable, "npm ci");
+    assert!(
+        !eval(&out_of_sync, &["install", "--force"], None).resolvable,
+        "an unsupported flag"
+    );
+    assert!(
+        !eval(&out_of_sync, &["install", "lodash@4"], None).resolvable,
+        "named packages"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    helpers::copy_dir_recursive(&fixtures_dir().join("typescript"), tmp.path());
+    let lock_path = tmp.path().join("package-lock.json");
+    let lock_raw = fs::read_to_string(&lock_path).unwrap();
+    fs::remove_file(&lock_path).unwrap();
+    let missing = eval(tmp.path(), &["install"], None);
+    assert!(matches!(
+        missing.decision,
+        Eligibility::Ineligible(IneligibleReason::MissingLockfile { .. })
+    ));
+    assert!(missing.resolvable, "a missing lockfile on npm install");
+    assert!(!eval(tmp.path(), &["install", "--force"], None).resolvable);
+    assert!(!eval(tmp.path(), &["ci"], None).resolvable);
+
+    let resolved = eval(tmp.path(), &["install"], Some(&lock_raw));
+    assert!(
+        matches!(resolved.decision, Eligibility::Eligible(_)),
+        "the resolved lockfile stands in for the missing one: {:?}",
+        resolved.decision
+    );
+    assert!(!resolved.resolvable);
+    assert!(
+        !lock_path.exists(),
+        "evaluating never writes the resolved lockfile"
+    );
+
+    // A resolved lockfile that is itself out of sync stays ineligible, and is not resolvable again.
+    let stale = fs::read_to_string(out_of_sync.join("package-lock.json")).unwrap();
+    let again = eval(&out_of_sync, &["install"], Some(&stale));
+    assert!(matches!(again.decision, Eligibility::Ineligible(_)));
+    assert!(!again.resolvable);
+}
+
+/// Over an existing `node_modules`, an out-of-date lockfile the in-place update would leave to
+/// npm anyway (an orphaned `extraneous` entry, or a `bin` npm normalizes only when it links it)
+/// isn't resolvable, so npm installs from the start instead of after a declined post-resolve
+/// run. Without a `node_modules`, the Fast-Path installs a fresh tree, which handles both.
+#[test]
+fn in_place_blockers_keep_an_existing_tree_with_npm() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let evaluate = |dir: &std::path::Path| {
+        evaluate_dir_with_integrity_dirs(
+            dir,
+            None,
+            &["install".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &IntegrityDirs::default(),
+        )
+    };
+    let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let cases = [
+        (
+            "node_modules/tool",
+            json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz", "integrity": sri, "bin": { "tool": "./cli.js" } }),
+            "the lockfile has `bin` entries npm normalizes",
+        ),
+        (
+            "node_modules/lost/node_modules/orphan",
+            json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/orphan/-/orphan-1.0.0.tgz", "integrity": sri, "extraneous": true }),
+            "the lockfile has extraneous entries",
+        ),
+    ];
+    for (path, entry, why) in cases {
+        let tmp = TempDir::new().unwrap();
+        helpers::copy_dir_recursive(&fixtures_dir().join("out-of-sync"), tmp.path());
+        let lock_path = tmp.path().join("package-lock.json");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        lock["packages"][path] = entry;
+        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+
+        let fresh = evaluate(tmp.path());
+        assert!(fresh.resolvable, "{why}: no node_modules yet");
+        assert_eq!(fresh.unresolvable_because, None);
+
+        fs::create_dir(tmp.path().join("node_modules")).unwrap();
+        let existing = evaluate(tmp.path());
+        assert!(!existing.resolvable, "{why}: over an existing tree");
+        assert_eq!(existing.unresolvable_because, Some(why));
+    }
+
+    // A normalized `bin` keeps an existing tree resolvable.
+    let tmp = TempDir::new().unwrap();
+    helpers::copy_dir_recursive(&fixtures_dir().join("out-of-sync"), tmp.path());
+    let lock_path = tmp.path().join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+    lock["packages"]["node_modules/tool"] = json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz", "integrity": sri, "bin": { "tool": "cli.js" } });
+    fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    fs::create_dir(tmp.path().join("node_modules")).unwrap();
+    let evaluated = evaluate(tmp.path());
+    assert!(evaluated.resolvable);
+    assert_eq!(evaluated.unresolvable_because, None);
 }

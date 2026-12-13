@@ -514,15 +514,24 @@ impl LinkedHarness {
 
     /// Runs npm with the hook, which may fail.
     fn hooked_output(&self, dir: &Path, args: &[&str]) -> Output {
+        self.hooked_output_with_env(dir, args, &[])
+    }
+
+    fn hooked_output_with_env(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let cache = self.path("shared-hook-cache");
         hooked_npm_cmd(dir, self.tmp.path(), &cache, &self.store, &self.hook, true)
             .args(args)
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }
 
     fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
-        let out = self.hooked_output(dir, args);
+        self.hooked_with_env(dir, args, &[])
+    }
+
+    fn hooked_with_env(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let out = self.hooked_output_with_env(dir, args, env);
         assert!(
             out.status.success(),
             "hooked npm {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -2685,7 +2694,13 @@ fn linked_npm_path_caches_get_key_with_parity() {
     fs::write(vanilla.join("package.json"), &updated_pkg).unwrap();
     fs::write(hooked.join("package.json"), &updated_pkg).unwrap();
     h.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
-    let update_out = h.hooked(&hooked, &["install", "--no-audit", "--no-fund"]);
+    // The post-resolve Fast-Path Install would take this update without `loadActual`; with it off,
+    // npm's reify does, which is what this step checks.
+    let update_out = h.hooked_with_env(
+        &hooked,
+        &["install", "--no-audit", "--no-fund"],
+        &[("NPM_REFLINK_POST_RESOLVE", "0")],
+    );
     let update_stderr = String::from_utf8_lossy(&update_out.stderr);
     if expects_load_actual_skip {
         assert!(
