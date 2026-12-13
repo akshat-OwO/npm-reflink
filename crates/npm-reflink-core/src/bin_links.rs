@@ -100,6 +100,14 @@ impl PlannedBinLink {
         self.workspace_target.is_some() && !plan.is_store_link(&self.node_path)
     }
 
+    /// The bin's target file under `cwd`, inside [`Self::package_rel`].
+    pub fn target_path(&self, cwd: &Path) -> PathBuf {
+        join_posix(
+            &join_posix(cwd, self.package_rel()),
+            &self.target_rel_in_pkg,
+        )
+    }
+
     /// Whether the `.bin` entry at `cwd` already points where this link would.
     pub fn is_in_place(&self, cwd: &Path) -> bool {
         fs::read_link(join_posix(cwd, &self.link_rel_path))
@@ -686,6 +694,55 @@ fn fix_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     }
 
     ensure_executable_without_mutating_store(path, umask)
+}
+
+/// What [`relink_bins`] (through `fix_bin_target`) would do to an existing bin target file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinTargetFix {
+    /// Leaves it as it is.
+    None,
+    /// Changes its mode in place; `mode` is its current mode (permission bits).
+    Chmod { mode: u32 },
+    /// Replaces it with a new file (a rewritten hashbang, or a private copy of a hardlinked
+    /// file), leaving its current inode alone.
+    Replace,
+}
+
+/// What `fix_bin_target` would do to the bin target at `path` under `umask`, without changing
+/// it, so a caller can record what it needs to put the file back.
+pub fn bin_target_fix(path: &Path, umask: Umask) -> Result<BinTargetFix, BinLinksError> {
+    if is_windows_hashbang_file(path)? {
+        return Ok(BinTargetFix::Replace);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let meta = fs::metadata(path).map_err(|source| BinLinksError::Io {
+            operation: "metadata",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Ok(BinTargetFix::None);
+        }
+        let mode = meta.permissions().mode();
+        if meta.nlink() > 1 {
+            return Ok(if mode & 0o111 == 0o111 {
+                BinTargetFix::None
+            } else {
+                BinTargetFix::Replace
+            });
+        }
+        if mode & 0o777 != umask.exec_mode() {
+            return Ok(BinTargetFix::Chmod {
+                mode: mode & 0o7777,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = umask;
+    Ok(BinTargetFix::None)
 }
 
 /// Mirrors `bin-links/lib/fix-bin.js#L11-L29` (`isWindowsHashBang` / `isWindowsHashbangFile`).

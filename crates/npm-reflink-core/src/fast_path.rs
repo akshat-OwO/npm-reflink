@@ -2179,7 +2179,7 @@ fn run_fast_path_inner(
             return Ok(res);
         }
         let mut publish_tx = PublishTransaction::new(materializer);
-        begin_publication();
+        begin_publication(&opts.cwd)?;
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
             if let Some(handle) =
@@ -2372,7 +2372,7 @@ fn run_fast_path_inner(
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer);
-        begin_publication();
+        begin_publication(&opts.cwd)?;
 
         // Phase 1a: Swap/displace workspace nested `node_modules`.
         for ws_rel in manifests.workspaces.keys() {
@@ -2804,7 +2804,7 @@ fn publish_in_place(
     let t_swap = Instant::now();
     let mut publish_tx = PublishTransaction::new(materializer);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    begin_publication();
+    begin_publication(cwd)?;
     for loc in delta.top_materialized() {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -3056,7 +3056,7 @@ fn publish_linked_in_place(
     let mut publish_tx = PublishTransaction::new(materializer);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let materialized = delta.materialized();
-    begin_publication();
+    begin_publication(cwd)?;
     for loc in &materialized {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -6628,6 +6628,34 @@ impl Drop for StagingGuard<'_> {
 struct PublishTransaction<'a> {
     materializer: &'a dyn PackageMaterializer,
     swaps: Vec<SwapHandle>,
+    /// Files outside every swapped tree that the run changes in place (bin targets), with what
+    /// puts each one back. A rollback restores them before it undoes the swaps.
+    restores: Vec<FileRestore>,
+}
+
+/// How a rollback puts back a file the run changed in place.
+#[derive(Debug)]
+enum FileRestore {
+    /// Sets the mode of `path` (following symlinks, as the `chmod` did) back to `mode`.
+    Mode { path: PathBuf, mode: u32 },
+    /// Renames `backup`, a hardlink to the file `path` was before the run replaced it, back
+    /// over `path`. The commit removes `backup`.
+    Inode { path: PathBuf, backup: PathBuf },
+}
+
+impl FileRestore {
+    fn restore(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Mode { path, mode } => {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(*mode))
+            }
+            #[cfg(not(unix))]
+            Self::Mode { .. } => Ok(()),
+            Self::Inode { path, backup } => fs::rename(backup, path),
+        }
+    }
 }
 
 impl<'a> PublishTransaction<'a> {
@@ -6635,6 +6663,7 @@ impl<'a> PublishTransaction<'a> {
         Self {
             materializer,
             swaps: Vec::new(),
+            restores: Vec::new(),
         }
     }
 
@@ -6642,7 +6671,58 @@ impl<'a> PublishTransaction<'a> {
         self.swaps.push(handle);
     }
 
+    /// The trees this transaction swapped in or created, which a rollback replaces whole.
+    fn swapped_trees(&self) -> BTreeSet<PathBuf> {
+        self.swaps
+            .iter()
+            .filter(|handle| !matches!(handle.kind, SwapHandleKind::DisplacedForRemoval { .. }))
+            .map(|handle| handle.target.clone())
+            .collect()
+    }
+
+    /// Records what puts the bin target `path` back before `fix_bin_target` changes it, unless
+    /// it lies in a tree in `swapped` (a rollback replaces that whole) or stays as it is.
+    fn guard_bin_target(
+        &mut self,
+        path: &Path,
+        swapped: &BTreeSet<PathBuf>,
+        umask: Umask,
+    ) -> Result<(), FastPathError> {
+        if path.ancestors().any(|dir| swapped.contains(dir)) {
+            return Ok(());
+        }
+        let restore = match crate::bin_links::bin_target_fix(path, umask)? {
+            crate::bin_links::BinTargetFix::None => return Ok(()),
+            crate::bin_links::BinTargetFix::Chmod { mode } => FileRestore::Mode {
+                path: path.to_path_buf(),
+                mode,
+            },
+            crate::bin_links::BinTargetFix::Replace => {
+                let Some(parent) = path.parent() else {
+                    return Ok(());
+                };
+                let backup = in_place_temp(parent, IN_PLACE_OLD_MARKER);
+                fs::hard_link(path, &backup).map_err(|source| FastPathError::Io {
+                    operation: "hard_link",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                FileRestore::Inode {
+                    path: path.to_path_buf(),
+                    backup,
+                }
+            }
+        };
+        self.restores.push(restore);
+        Ok(())
+    }
+
     fn commit(mut self, store: Option<&Store>, defer_delete: bool) -> Vec<OsString> {
+        for restore in self.restores.drain(..) {
+            if let FileRestore::Inode { backup, .. } = restore {
+                let _ = fs::remove_file(backup);
+            }
+        }
         let mut parked = Vec::new();
         for handle in self.swaps.drain(..) {
             if defer_delete
@@ -6694,6 +6774,11 @@ fn should_detach_delete(displaced: &Path) -> bool {
 
 impl Drop for PublishTransaction<'_> {
     fn drop(&mut self) {
+        for restore in self.restores.drain(..).rev() {
+            if restore.restore().is_err() {
+                PUBLICATION.store(PUBLICATION_INCOMPLETE, Ordering::SeqCst);
+            }
+        }
         for handle in self.swaps.drain(..).rev() {
             if self.materializer.rollback_swap(handle).is_err() {
                 PUBLICATION.store(PUBLICATION_INCOMPLETE, Ordering::SeqCst);
@@ -6709,8 +6794,8 @@ const PUBLICATION_UNTOUCHED: u8 = 0;
 const PUBLICATION_BEGUN: u8 = 1;
 const PUBLICATION_INCOMPLETE: u8 = 2;
 
-/// Called once, when a run first changes a live tree (see [`set_publication_listener`]).
-static PUBLICATION_LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// Asked once, before a run first changes a live tree (see [`set_publication_listener`]).
+static PUBLICATION_LISTENER: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
 
 /// What a run that returned an error left in the live trees ([`publication_outcome`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6724,9 +6809,10 @@ pub enum PublicationOutcome {
 }
 
 /// Installs the process's publication listener, which runs once, just before a run first swaps,
-/// moves aside or replaces anything in a live `node_modules` (the hook's post-resolve run learns
-/// from it that it may no longer end the run). Returns `false` when one is already installed.
-pub fn set_publication_listener(listener: Box<dyn Fn() + Send + Sync>) -> bool {
+/// moves aside or replaces anything in a live `node_modules`, and says whether the run may (the
+/// hook's post-resolve run asks the hook, which then never ends the run). A run it refuses
+/// returns an error before it changes anything. Returns `false` when one is already installed.
+pub fn set_publication_listener(listener: Box<dyn Fn() -> bool + Send + Sync>) -> bool {
     PUBLICATION_LISTENER.set(listener).is_ok()
 }
 
@@ -6741,8 +6827,9 @@ pub fn publication_outcome() -> PublicationOutcome {
     }
 }
 
-/// Marks the start of a publication, before a run's first change to a live tree.
-fn begin_publication() {
+/// Marks the start of a publication, before a run's first change to a live tree under `cwd`.
+/// Fails, leaving the trees untouched, when the publication listener refuses.
+fn begin_publication(cwd: &Path) -> Result<(), FastPathError> {
     if PUBLICATION
         .compare_exchange(
             PUBLICATION_UNTOUCHED,
@@ -6752,9 +6839,16 @@ fn begin_publication() {
         )
         .is_ok()
         && let Some(listener) = PUBLICATION_LISTENER.get()
+        && !listener()
     {
-        listener();
+        PUBLICATION.store(PUBLICATION_UNTOUCHED, Ordering::SeqCst);
+        return Err(FastPathError::Io {
+            operation: "begin_publication",
+            path: cwd.to_path_buf(),
+            source: io::Error::other("the hook ended the run before it published"),
+        });
     }
+    Ok(())
 }
 
 /// Test-only fault injection for in-place publication, in debug builds only, as
@@ -6837,7 +6931,28 @@ fn relink_bins_in(
 ) -> Result<BTreeSet<PathBuf>, FastPathError> {
     let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut asides = BTreeSet::new();
-    for bin in crate::bin_links::bins_to_relink(cwd, bins)? {
+    let pending = crate::bin_links::bins_to_relink(cwd, bins)?;
+    // `relink_bins` fixes the target of each link it creates, which may be a file of a kept
+    // package or workspace that no rollback of a swap puts back. Any bin at the path of a pending
+    // one may end up linked.
+    if !pending.is_empty() {
+        let swapped = publish_tx.swapped_trees();
+        let pending_links: BTreeSet<&str> = pending
+            .iter()
+            .map(|bin| bin.link_rel_path.as_str())
+            .collect();
+        let mut guarded = BTreeSet::new();
+        for bin in bins
+            .iter()
+            .filter(|bin| pending_links.contains(bin.link_rel_path.as_str()))
+        {
+            let target = bin.target_path(cwd);
+            if guarded.insert(target.clone()) && fs::metadata(&target).is_ok() {
+                publish_tx.guard_bin_target(&target, &swapped, umask)?;
+            }
+        }
+    }
+    for bin in pending {
         let link = join_posix(cwd, &bin.link_rel_path);
         if links.contains_key(&link) {
             continue;
@@ -7634,6 +7749,210 @@ mod tests {
         // Real package directory -> existing tree.
         fs::create_dir(nm.join("left-pad")).unwrap();
         assert!(dir_has_existing_tree(&nm));
+    }
+
+    /// An in-place update relinks the bins of a kept workspace and a kept package, which
+    /// rewrites the workspace script's CRLF hashbang and marks both scripts executable, and then
+    /// fails at the Hidden Lockfile. The rollback puts back the `.bin` entries and each script's
+    /// bytes, mode and inode. A package the run swapped in is left to the swap's rollback, so no
+    /// backup is made inside it. A commit keeps the fixed scripts and removes the backups.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_bin_targets_outside_swapped_trees() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        /// Swaps and removals as plain renames; the Hidden Lockfile's swap fails when `fail`.
+        struct Renames {
+            fail: bool,
+        }
+
+        impl PackageMaterializer for Renames {
+            fn materialize_package(
+                &self,
+                _entry: &StoreEntry,
+                _dst: &Path,
+                _mutable: bool,
+                _npm_umask: Umask,
+            ) -> io::Result<()> {
+                unreachable!()
+            }
+            fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+                unreachable!()
+            }
+            fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+                unreachable!()
+            }
+            fn stage_swap(
+                &self,
+                staging: &Path,
+                target: &Path,
+                _preserve_dot_entries: bool,
+                _touch_after_preserve: Option<&str>,
+            ) -> io::Result<SwapHandle> {
+                if self.fail {
+                    return Err(io::Error::other("Hidden Lockfile swap failed"));
+                }
+                fs::rename(staging, target)?;
+                Ok(SwapHandle {
+                    target: target.to_path_buf(),
+                    kind: SwapHandleKind::Created {
+                        staging: staging.to_path_buf(),
+                    },
+                })
+            }
+            fn stage_remove(
+                &self,
+                _target: &Path,
+                _preserve_dot_entries: bool,
+            ) -> io::Result<Option<SwapHandle>> {
+                unreachable!()
+            }
+            fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+                match handle.kind {
+                    SwapHandleKind::DisplacedForRemoval { displaced } => fs::remove_file(displaced),
+                    _ => Ok(()),
+                }
+            }
+            fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+                match handle.kind {
+                    SwapHandleKind::Created { .. } => {
+                        if fs::symlink_metadata(&handle.target)?.is_dir() {
+                            fs::remove_dir_all(&handle.target)
+                        } else {
+                            fs::remove_file(&handle.target)
+                        }
+                    }
+                    SwapHandleKind::DisplacedForRemoval { displaced } => {
+                        fs::rename(displaced, &handle.target)
+                    }
+                    SwapHandleKind::Replaced { .. } => unreachable!(),
+                }
+            }
+            fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn umask(&self) -> Umask {
+                Umask::new(0o022)
+            }
+        }
+
+        const CRLF: &[u8] = b"#!/usr/bin/env node\r\nconsole.log('ws');\r\n";
+        // `fix-bin.js` rewrites only the hashbang line.
+        const FIXED_CRLF: &[u8] = b"#!/usr/bin/env node\nconsole.log('ws');\r\n";
+        const LF: &[u8] = b"#!/usr/bin/env node\nconsole.log('kept');\n";
+        let umask = Umask::new(0o022);
+        let bin = |name: &str, node_path: &str, workspace: Option<&str>| PlannedBinLink {
+            link_rel_path: format!("node_modules/.bin/{name}"),
+            bin_dir_rel: "node_modules/.bin".to_owned(),
+            symlink_target: format!("../{}/cli.js", &node_path["node_modules/".len()..]),
+            node_path: node_path.to_owned(),
+            target_rel_in_pkg: "cli.js".to_owned(),
+            workspace_target: workspace.map(str::to_owned),
+            store_target: None,
+        };
+        let bins = [
+            bin("ws-tool", "node_modules/ws", Some("packages/ws")),
+            bin("kept", "node_modules/kept", None),
+            bin("fresh", "node_modules/fresh", None),
+        ];
+        let leftovers = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".npm-reflink-"))
+                .collect()
+        };
+
+        for commit in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let cwd = tmp.path();
+            let nm = cwd.join("node_modules");
+            let ws = cwd.join("packages/ws");
+            for dir in [&ws, &nm.join(".bin"), &nm.join("kept"), &nm.join("fresh")] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            std::os::unix::fs::symlink("../packages/ws", nm.join("ws")).unwrap();
+            for (path, bytes) in [
+                (ws.join("cli.js"), CRLF),
+                (nm.join("kept/cli.js"), LF),
+                (nm.join("fresh/cli.js"), CRLF),
+            ] {
+                fs::write(&path, bytes).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            // A command a removed package declared: the relink replaces it.
+            std::os::unix::fs::symlink("../gone/cli.js", nm.join(".bin/ws-tool")).unwrap();
+            let ws_ino = fs::metadata(ws.join("cli.js")).unwrap().ino();
+
+            let m = Renames { fail: !commit };
+            let mut created = CreatedDirs {
+                dirs: Vec::new(),
+                armed: true,
+            };
+            let mut tx = PublishTransaction::new(&m);
+            // The run swapped `fresh` in: its rollback removes the package whole.
+            tx.push(SwapHandle {
+                target: nm.join("fresh"),
+                kind: SwapHandleKind::Created {
+                    staging: nm.join(".fresh-staging"),
+                },
+            });
+            relink_bins_in(cwd, &bins, umask, &mut created, &mut tx).unwrap();
+            for (path, bytes) in [
+                (ws.join("cli.js"), FIXED_CRLF),
+                (nm.join("kept/cli.js"), LF),
+                (nm.join("fresh/cli.js"), FIXED_CRLF),
+            ] {
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o755,
+                    "{}",
+                    path.display()
+                );
+            }
+            assert_eq!(leftovers(&nm.join("fresh")), Vec::<String>::new());
+
+            let hidden = publish_hidden_lockfile_in(&m, &mut tx, &nm, "{}\n", umask);
+            if commit {
+                hidden.unwrap();
+                tx.commit(None, false);
+                assert_eq!(fs::read(ws.join("cli.js")).unwrap(), FIXED_CRLF);
+                assert_eq!(
+                    fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                    Path::new("../ws/cli.js")
+                );
+            } else {
+                assert!(hidden.is_err());
+                drop(tx);
+                assert_eq!(
+                    fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                    Path::new("../gone/cli.js"),
+                    "the replaced `.bin` entry is back"
+                );
+                assert!(fs::symlink_metadata(nm.join(".bin/kept")).is_err());
+                for (path, bytes) in [(ws.join("cli.js"), CRLF), (nm.join("kept/cli.js"), LF)] {
+                    assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                        0o644,
+                        "{}",
+                        path.display()
+                    );
+                }
+                assert_eq!(fs::metadata(ws.join("cli.js")).unwrap().ino(), ws_ino);
+                assert!(!nm.join("fresh").exists());
+            }
+            for dir in [&ws, &nm.join("kept"), &nm.join(".bin"), &nm] {
+                assert_eq!(leftovers(dir), Vec::<String>::new(), "{}", dir.display());
+            }
+        }
     }
 
     #[cfg(unix)]

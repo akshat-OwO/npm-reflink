@@ -294,6 +294,10 @@ struct FastPathArgs {
     /// to save, and install it in place of the project's `package-lock.json` (passed by `hook.cjs`
     /// after `buildIdealTree`). Falls back on any dependency or workspace lifecycle script, leaves
     /// the root's scripts and the lockfile to npm, and lists what changed in the answer's `diff`.
+    /// The lockfile comes as its length in bytes on a line of its own, then the bytes. Before its
+    /// first change to `node_modules`, the run prints `{"notice":"publishing"}` and changes it
+    /// only once the hook answers `{"publish":true}` on `stdin`; anything else, `stdin` closing
+    /// included, ends the run without changing it.
     #[arg(long, conflicts_with_all = ["git_session", "git_keys_stdin", "prefetch_session"])]
     resolved_lockfile_stdin: bool,
 
@@ -563,11 +567,14 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         None
     };
     let resolved_lockfile = if args.resolved_lockfile_stdin {
-        let mut raw = String::new();
-        if let Err(err) = io::stdin().read_to_string(&mut raw) {
-            errln!("npm-reflink fast-path: cannot read the resolved lockfile: {err}");
-            return ExitCode::FAILURE;
-        }
+        // `Stdin` buffers for the whole process, so the grant is read past the frame later.
+        let raw = match read_framed(&mut io::stdin().lock()) {
+            Ok(raw) => raw,
+            Err(err) => {
+                errln!("npm-reflink fast-path: cannot read the resolved lockfile: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         match ResolvedLockfile::parse(&raw) {
             Ok(resolved) => Some(Arc::new(resolved)),
             Err(err) => {
@@ -578,17 +585,29 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         None
     };
-    // The hook ends a post-resolve run only before it changes `node_modules`, and fails the
-    // install when the run stops after that without putting everything back (see
-    // `runPostResolve` in `hook.cjs`).
     let post_resolve = resolved_lockfile.is_some();
-    if post_resolve {
-        set_publication_listener(Box::new(|| {
-            let _ = print_out("{\"notice\":\"publishing\"}\n", ExitCode::SUCCESS);
-        }));
-    }
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
+    // The hook ends a post-resolve run only before it lets the run change `node_modules`, and
+    // fails the install when the run stops after that without putting everything back (see
+    // `runPostResolve` in `hook.cjs`).
+    if post_resolve {
+        set_publication_listener(Box::new(move || {
+            let asked = std::time::Instant::now();
+            let granted = ask_to_publish() && await_grant(&mut io::stdin().lock());
+            if debug {
+                errln!(
+                    "[npm-reflink] post-resolve: publication {} in {:.2}ms",
+                    if granted { "granted" } else { "refused" },
+                    asked.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if granted {
+                test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
+            }
+            granted
+        }));
+    }
     // Off the install's path: comparing the hook renders it, about half a millisecond.
     let hook_refresh = resolved.home.clone().and_then(|home| {
         let env: BTreeMap<String, String> = ["NODE_OPTIONS", "NPM_REFLINK_BIN"]
@@ -778,6 +797,44 @@ impl<W: io::Write> StdioPrefetchSession<W> {
     }
 }
 
+/// Reads one frame of `--resolved-lockfile-stdin`: its length in bytes in decimal on a line of
+/// its own, then that many bytes of UTF-8. `stdin` stays open after it, for the hook's grant.
+fn read_framed(input: &mut impl io::BufRead) -> io::Result<String> {
+    let mut header = String::new();
+    input.read_line(&mut header)?;
+    let len: usize = header.trim_end_matches('\n').parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected a length line, got {header:?}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    let read = input.take(len as u64).read_to_end(&mut bytes)?;
+    if read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("expected {len} bytes, got {read}"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Prints `{"notice":"publishing"}`, which asks the hook to let the run publish.
+fn ask_to_publish() -> bool {
+    let mut out = io::stdout().lock();
+    out.write_all(b"{\"notice\":\"publishing\"}\n")
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+/// Waits for the hook's answer to `{"notice":"publishing"}`: whether its next line on `input` is
+/// `{"publish":true}`. Anything else, `stdin` closing included, refuses.
+fn await_grant(input: &mut impl io::BufRead) -> bool {
+    let mut line = String::new();
+    matches!(input.read_line(&mut line), Ok(n) if n > 0)
+        && is_publication_grant(line.trim_end_matches('\n'))
+}
+
 /// Whether `line` is the hook's `{"publish":true}`, which lets a session publish.
 fn is_publication_grant(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
@@ -956,8 +1013,8 @@ fn delay_event_for_tests(event: &Result<PrefetchEvent, GitSessionError>) {
 ///   cleans up its staging trees.
 /// - `NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS`: once the session staged the packages of a round
 ///   the hook reported fetched, before it plans again.
-/// - `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS`: once the hook let the session publish, before
-///   its first swap.
+/// - `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS`: once the hook let the session (or a
+///   `--resolved-lockfile-stdin` run) publish, before its first swap.
 fn test_delay(var: &str) {
     if !cfg!(debug_assertions) {
         return;

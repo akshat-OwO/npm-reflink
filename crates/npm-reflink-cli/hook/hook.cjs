@@ -5096,6 +5096,48 @@ function postResolveNormalizeBins(result, tree, normalize) {
   }
 }
 
+// Post-resolve Fast-Path Install: the hook's side of the run's publication grant, which works
+// like the prefetch session's. The run asks before it first changes `node_modules`
+// (`{"notice":"publishing"}`) and waits for the answer. `ask()` grants (`grant()`) unless the run
+// was withdrawn: it clears the timer first, so from then on nothing ends the run. `withdraw()`
+// (or the timeout, through `refuse()`) ends a run that hasn't been granted, which then can't
+// have changed anything. Each returns whether the run is granted (`ask`) or withdrawn.
+function postResolveGrant({ timeout, grant, refuse, timers = { setTimeout, clearTimeout } }) {
+  let granted = false;
+  let withdrawn = false;
+  let timedOut = false;
+  const timer = timers.setTimeout(() => {
+    timedOut = true;
+    if (!granted && !withdrawn) {
+      withdrawn = true;
+      refuse();
+    }
+  }, timeout);
+  return {
+    get granted() {
+      return granted;
+    },
+    get timedOut() {
+      return timedOut;
+    },
+    ask() {
+      if (!granted && !withdrawn) {
+        timers.clearTimeout(timer);
+        granted = true;
+        grant();
+      }
+      return granted;
+    },
+    withdraw() {
+      timers.clearTimeout(timer);
+      if (!granted) {
+        withdrawn = true;
+      }
+      return withdrawn;
+    },
+  };
+}
+
 // Post-resolve Fast-Path Install: the diff npm's `reify-output.js` (and the install UI) reads
 // after reify, built from the locations the `fast-path` answer `result` lists as added, changed
 // and removed, so npm counts exactly the answer's `added`, `changed` and `removed`. Each added or
@@ -9255,10 +9297,13 @@ function installExtractHook(
     // Runs `npm-reflink fast-path` on the resolved lockfile `input`: `{ result }` with its answer,
     // `{ error }` when reify must install (the run changed nothing in `node_modules`, or put back
     // what it changed), or `{ unsettled }` when the run may have left `node_modules` part updated.
-    // Before its answer, the run writes `{"notice":"publishing"}` on a line of its own before it
-    // first changes `node_modules`, and `{"notice":"rolledBack"}` once it put everything back after
-    // an error. From the first notice on, the hook never ends the run. npm's event loop keeps
-    // running meanwhile, so the audit proceeds.
+    // The hook writes `input` as its byte length on a line of its own and then the bytes, and
+    // keeps `stdin` open. Before the run first changes `node_modules`, it writes
+    // `{"notice":"publishing"}` on a line of its own and waits for the hook's `{"publish":true}`
+    // (`postResolveGrant`); after an error, `{"notice":"rolledBack"}` once it put everything back.
+    // Once the hook grants, it never ends the run. A timeout before that closes `stdin`, so a run
+    // waiting for the grant ends without changing anything, and sends `SIGTERM` to one still at
+    // work a moment later. npm's event loop keeps running meanwhile, so the audit proceeds.
     const runPostResolve = (input) =>
       new Promise((resolve) => {
         const debug = isDebugEnabled();
@@ -9305,19 +9350,29 @@ function installExtractHook(
         let partial = '';
         let size = 0;
         let overflow = false;
-        let timedOut = false;
-        const timer = setTimeout(() => {
-          timedOut = true;
-          if (!publishing) {
-            child.kill('SIGTERM');
+        let killer = null;
+        // Ends a run the hook never granted: closing `stdin` refuses the grant it waits for or
+        // will ask for, and `SIGTERM` stops one that never asks.
+        const end = () => {
+          child.stdin.end();
+          if (!killer) {
+            killer = setTimeout(() => child.kill('SIGTERM'), 1000);
           }
-        }, postResolve.timeout);
+        };
+        const gate = postResolveGrant({
+          timeout: postResolve.timeout,
+          grant: () => {
+            publishing = true;
+            child.stdin.end('{"publish":true}\n');
+          },
+          refuse: end,
+        });
         child.stdout.setEncoding('utf8');
         child.stdout.on('data', (chunk) => {
           size += chunk.length;
           if (size > 64 * 1024 * 1024) {
-            if (!overflow && !publishing) {
-              child.kill('SIGTERM');
+            if (!overflow && gate.withdraw()) {
+              end();
             }
             overflow = true;
             return;
@@ -9327,7 +9382,7 @@ function installExtractHook(
           for (const line of lines) {
             const trimmed = line.trim();
             if (trimmed === '{"notice":"publishing"}') {
-              publishing = true;
+              gate.ask();
             } else if (trimmed === '{"notice":"rolledBack"}') {
               rolledBack = true;
             } else {
@@ -9335,15 +9390,20 @@ function installExtractHook(
             }
           }
         });
+        const stop = () => {
+          gate.withdraw();
+          clearTimeout(killer);
+          child.stdin.destroy();
+        };
         child.on('error', (err) => {
-          clearTimeout(timer);
+          stop();
           fail(`spawn error (${err && (err.code || err.message)})`);
         });
         child.on('close', (code, signal) => {
-          clearTimeout(timer);
+          stop();
           if (overflow) {
             fail('fast-path answer too large');
-          } else if (timedOut && signal) {
+          } else if (gate.timedOut && (signal || code !== 0)) {
             fail(`fast-path timed out after ${postResolve.timeout} ms`);
           } else if (signal) {
             fail(`terminated by signal ${signal}`);
@@ -9373,7 +9433,8 @@ function installExtractHook(
         });
         // The run may answer before it reads everything.
         child.stdin.on('error', () => {});
-        child.stdin.end(input);
+        child.stdin.write(`${Buffer.byteLength(input)}\n`);
+        child.stdin.write(input);
       });
 
     const wrappedReify = async function npmReflinkReify(options = {}) {
@@ -12351,6 +12412,7 @@ module.exports = {
   postResolveOptionsDecline,
   postResolveTreeDecline,
   postResolveDiff,
+  postResolveGrant,
   postResolveTreeFacts,
   postResolveNormalizeBins,
   handOffQuickAudit,

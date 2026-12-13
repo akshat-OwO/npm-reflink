@@ -11337,6 +11337,101 @@ assert.equal(AuditReport.load, original, 'restored after the hand-off');
     );
 }
 
+/// The post-resolve run asks before it first changes `node_modules`, and the hook's timeout may
+/// fire while that notice still waits unread on the pipe. The timeout then refuses the grant, so
+/// the notice read afterwards can't grant it. A notice read first grants and clears the timer, so
+/// the timeout can't end the run between its swaps. Withdrawing (as an oversized answer does)
+/// refuses a run not yet granted, and leaves a granted one alone.
+#[test]
+fn hook_post_resolve_grant_never_races_the_timeout() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveGrant } = require(process.argv[1]);
+
+// Timers the test fires by hand.
+const fake = () => {
+  const pending = new Map();
+  let next = 0;
+  return {
+    setTimeout(fn) {
+      next += 1;
+      pending.set(next, fn);
+      return next;
+    },
+    clearTimeout(id) {
+      pending.delete(id);
+    },
+    fire() {
+      for (const [id, fn] of [...pending]) {
+        pending.delete(id);
+        fn();
+      }
+    },
+    get size() {
+      return pending.size;
+    },
+  };
+};
+const open = () => {
+  const timers = fake();
+  const log = [];
+  const gate = postResolveGrant({
+    timeout: 1000,
+    grant: () => log.push('grant'),
+    refuse: () => log.push('refuse'),
+    timers,
+  });
+  return { timers, log, gate };
+};
+
+// The timeout fires first, with the notice still unread: refused, and the notice can't grant.
+{
+  const { timers, log, gate } = open();
+  timers.fire();
+  assert.deepEqual(log, ['refuse']);
+  assert.equal(gate.timedOut, true);
+  assert.equal(gate.ask(), false);
+  assert.equal(gate.granted, false);
+  assert.deepEqual(log, ['refuse']);
+}
+
+// The notice comes first: granted once, the timer cleared, and nothing can refuse it after.
+{
+  const { timers, log, gate } = open();
+  assert.equal(gate.ask(), true);
+  assert.equal(timers.size, 0, 'the grant clears the timer');
+  timers.fire();
+  assert.equal(gate.ask(), true);
+  assert.equal(gate.withdraw(), false);
+  assert.deepEqual(log, ['grant']);
+  assert.equal(gate.timedOut, false);
+}
+
+// Withdrawn before it asks: never granted, and the timeout refuses nothing more.
+{
+  const { timers, log, gate } = open();
+  assert.equal(gate.withdraw(), true);
+  assert.equal(timers.size, 0);
+  assert.equal(gate.ask(), false);
+  assert.deepEqual(log, []);
+}
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let out = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .args(["-e", SCRIPT])
+        .arg(&hook)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "post-resolve grant test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 /// The linked `loadActual` skip reads the Hidden Lockfile only to prove npm's loader would not
 /// throw on it: a link to a missing target (`EMISSINGTARGET`), a link to a link, an unsupported
 /// `lockfileVersion` (`ELOCKFILEVERSION`), and any key or value shape npm 10.9 to 12.2 never
