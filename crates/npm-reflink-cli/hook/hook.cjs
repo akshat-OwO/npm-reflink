@@ -4381,8 +4381,12 @@ function reifyStatementBlock(body, guard, close = '\n    }\n') {
 //     `includeRootDeps` (false without workspace filters) and as the `Diff.calculate` fallback;
 //   - `#buildLinkedActualForDiff` reads only root properties and replaces the children.
 // Any other reference, in these methods or elsewhere, rejects: a new consumer would see only the
-// root. npm 10.0.0 has no `#buildLinkedActualForDiff` and rejects. Read-only feature check; it
-// does not patch Arborist's source.
+// root. The `#linkedActualForDiff` wrapper must also cover every diff, so its whole lifecycle is
+// audited the same way: the class field, one build in `if (linked)` immediately before the diff
+// and `#reifyPackages` (whose bundle and shrinkwrap reloads call `[_diffTrees]` again), one reset
+// after them, a builder that always returns the wrapper, and read-only uses in `[_diffTrees]`.
+// npm 10.0.0 has no `#buildLinkedActualForDiff` and rejects. Read-only feature check; it does not
+// patch Arborist's source.
 function reifyIgnoresLinkedActualChildren(text) {
   if (typeof text !== 'string') {
     return false;
@@ -4409,7 +4413,11 @@ function reifyIgnoresLinkedActualChildren(text) {
   for (let k = 0; k < spans.length; k += 1) {
     outside += code.slice(spans[k].end, k + 1 < spans.length ? spans[k + 1].start : code.length);
   }
-  if (/\bactualTree\b/.test(outside)) {
+  if (
+    /\bactualTree\b/.test(outside) ||
+    !outsideKeepsLinkedLifecycle(outside) ||
+    !diffTreesCallersAudited(code, reify, diffTrees)
+  ) {
     return false;
   }
   return (
@@ -4425,14 +4433,69 @@ const REIFY_LINKED_DEFINITION = new RegExp(
     String.raw`\(options\.installStrategy \|\| this\.options\.installStrategy\) === 'linked'\n`,
 );
 
-// `if (linked) {` whose direct child, after any lines nested deeper, builds the diff wrapper.
+// npm's `if (linked) { ... }` block, statement for statement, followed directly by the diff and
+// `#reifyPackages`: npm 10.9 logs a warning, npm 11 and later keep `isolatedTree` and the audit
+// tree and wrap the diff in `try`. Comment-only lines are blank after `stripJsComments`. Any other
+// statement (an early `return`, a reset of the wrapper) fails to match.
 const REIFY_LINKED_BUILD_CALL = new RegExp(
-  String.raw`\n {4}if \(linked\) \{\n(?:(?: {6}[^\n]*)?\n)*?` +
+  String.raw`\n {4}if \(linked\) \{\n\n*` +
+    String.raw`(?: {6}log\.warn\('reify', 'The "linked" install strategy is EXPERIMENTAL and may contain bugs\.'\)\n)?` +
+    String.raw` {6}this\.idealTree = await this\.createIsolatedTree\(\)\n` +
+    String.raw`(?: {6}isolatedTree = this\.idealTree\n)?` +
     String.raw` {6}if \(this\.actualTree\) \{\n` +
     String.raw` {8}this\.#linkedActualForDiff = this\.#buildLinkedActualForDiff\(\n` +
-    String.raw` {10}this\.idealTree, this\.actualTree\n {8}\)\n {6}\}\n`,
+    String.raw` {10}this\.idealTree, this\.actualTree\n {8}\)\n {6}\}\n\n*` +
+    String.raw`(?: {6}this\.#linkedIdealForAudit = oldTree\n)?` +
+    String.raw` {4}\}\n(?: {4}try \{\n {6}| {4})await this\[_diffTrees\]\(\)\n` +
+    String.raw` {4,6}await this(?:\.#reifyPackages|\[_reifyPackages\])\(\)\n`,
   'g',
 );
+
+// The wrapper's class field: outside `reify()`, `[_diffTrees]` and `#buildLinkedActualForDiff`,
+// it is the only text naming `#linkedActualForDiff`.
+const REIFY_LINKED_FIELD = '\n  #linkedActualForDiff = null\n';
+
+function outsideKeepsLinkedLifecycle(outside) {
+  const at = outside.indexOf(REIFY_LINKED_FIELD);
+  if (at === -1 || outside.indexOf(REIFY_LINKED_FIELD, at + 1) !== -1) {
+    return false;
+  }
+  const rest = outside.slice(0, at) + outside.slice(at + REIFY_LINKED_FIELD.length - 1);
+  return !/#linkedActualForDiff\b/.test(rest);
+}
+
+// Besides `reify()`, npm calls `[_diffTrees]` only from its bundle and shrinkwrap reloads, which
+// run inside `#reifyPackages` while the wrapper is still set (npm 12 has no shrinkwrap reload).
+const REIFY_DIFF_RELOADS = [
+  '\n  [_loadShrinkwrapsAndUpdateTrees] () {\n',
+  '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n',
+];
+
+// Every `_diffTrees` in the file is the symbol, the method header, the one call in `reify()`
+// (checked by `reifyBodyReadsOnlyRoot`) or a plain `this[_diffTrees]()` in a reload. A call
+// anywhere else, or `reify()` running a reload itself, could diff after the wrapper is cleared.
+function diffTreesCallersAudited(code, reify, diffTrees) {
+  if (/\b_load(?:Shrinkwraps|Bundles)AndUpdateTrees\b/.test(reify.body)) {
+    return false;
+  }
+  const reloads = REIFY_DIFF_RELOADS.map((header) => reifyMethodSpan(code, header));
+  const within = (span, at) => span !== null && at > span.start && at < span.end;
+  let symbols = 0;
+  for (const m of code.matchAll(/\b_diffTrees\b/g)) {
+    if (/^\nconst _diffTrees = Symbol(?:\.for)?\('diffTrees'\)\n/.test(code.slice(m.index - 7))) {
+      symbols += 1;
+    } else if (m.index === diffTrees.start + '\n  ['.length || within(reify, m.index)) {
+      continue;
+    } else if (
+      code.slice(m.index - 'this['.length, m.index + '_diffTrees]()'.length) !==
+        'this[_diffTrees]()' ||
+      !reloads.some((span) => within(span, m.index))
+    ) {
+      return false;
+    }
+  }
+  return symbols === 1;
+}
 
 // npm's `[_diffTrees]` definition of `includeRootDeps`: false unless `--workspaces=false` or a
 // workspace filter with `--include-workspace-root`.
@@ -4456,23 +4519,23 @@ function reifyBodyReadsOnlyRoot(body) {
   let before = body.slice(0, at);
   const after = body.slice(at + assign.length);
 
-  // The wrapper must replace `actualTree` for every linked install, before the diff runs, and
-  // only be cleared after it.
+  // The wrapper must replace `actualTree` for every linked install, directly before the diff and
+  // `#reifyPackages`, and be cleared only after both. The build and the reset are the only uses.
   const builds = [...before.matchAll(REIFY_LINKED_BUILD_CALL)];
-  const diffCalls = [...before.matchAll(/\n {4,6}await this\[_diffTrees\]\(\)\n/g)];
-  const diffCall = diffCalls.length === 1 ? diffCalls[0].index : -1;
-  if (builds.length !== 1 || diffCall < builds[0].index) {
+  const diffCalls = [...body.matchAll(/\b_diffTrees\b/g)];
+  if (builds.length !== 1 || diffCalls.length !== 1) {
     return false;
   }
-  for (const m of body.matchAll(/this\.#linkedActualForDiff\s*=(?!=)/g)) {
-    const value = m.index + m[0].length;
-    const isBuild = body.startsWith(' this.#buildLinkedActualForDiff(\n', value);
-    const isReset = body.startsWith(' null\n', value);
-    if (!isBuild && !(isReset && m.index > diffCall)) {
-      return false;
-    }
+  const buildEnd = builds[0].index + builds[0][0].length;
+  if (diffCalls[0].index < builds[0].index || diffCalls[0].index >= buildEnd) {
+    return false;
   }
-  before = before.slice(0, builds[0].index) + before.slice(builds[0].index + builds[0][0].length);
+  const resets = [...body.matchAll(/\n {4,6}this\.#linkedActualForDiff = null\n/g)];
+  const uses = [...body.matchAll(/#linkedActualForDiff\b/g)];
+  if (resets.length !== 1 || resets[0].index < buildEnd - 1 || uses.length !== 2) {
+    return false;
+  }
+  before = before.slice(0, builds[0].index) + before.slice(buildEnd);
 
   const reconcile = reifyStatementBlock(
     before,
@@ -4499,6 +4562,8 @@ function reifyBodyReadsOnlyRoot(body) {
 }
 
 function diffTreesReadsOnlyRoot(body) {
+  // Every use of the wrapper is one of the audited reads below; an assignment rejects.
+  const wrapperUses = [...body.matchAll(/#linkedActualForDiff\b/g)].length;
   let rest = body;
   const global = reifyStatementBlock(
     rest,
@@ -4518,15 +4583,18 @@ function diffTreesReadsOnlyRoot(body) {
   if (fallback.count !== 1) {
     return false;
   }
-  rest = fallback.rest;
-  rest = dropAll(
-    rest,
+  const guard = dropAll(
+    fallback.rest,
     /\bif \(!this\.#linkedActualForDiff\) \{\n\s*const actual = this\.actualTree\.children\.get\(ws\)\n/g,
-  ).rest;
-  rest = rest.replace(
-    'const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]\n',
-    '',
   );
+  const trees = dropAll(
+    guard.rest,
+    /\bconst trees = this\.#linkedActualForDiff \? \[this\.idealTree\] : \[this\.idealTree, this\.actualTree\]\n/g,
+  );
+  if (wrapperUses !== fallback.count + guard.count + trees.count) {
+    return false;
+  }
+  rest = trees.rest;
   // npm 10.9 reads the actual root's edges whenever `includeRootDeps`, which is false for an
   // install without `--workspaces=false` or a workspace filter.
   if (body.includes(DIFF_TREES_INCLUDE_ROOT_DEPS)) {
@@ -4535,10 +4603,25 @@ function diffTreesReadsOnlyRoot(body) {
       /\n {6}if \(includeRootDeps\) \{\n\s*for \(const tree of \[this\.idealTree, this\.actualTree\]\) \{\n/g,
     ).rest;
   }
-  return !/\bactualTree\b/.test(rest);
+  return !/\bactualTree\b/.test(rest) && !/#linkedActualForDiff\b/.test(rest);
 }
 
 function builderReadsOnlyRoot(body) {
+  // The builder must always hand back the wrapper it built: a falsy result would expose the
+  // root-only `actualTree` to `Diff.calculate`.
+  if (
+    /#linkedActualForDiff\b/.test(body) ||
+    [...body.matchAll(/\breturn\b/g)].length !== 1 ||
+    !body.endsWith('\n    return wrapper')
+  ) {
+    return false;
+  }
+  for (const m of body.matchAll(/\bwrapper\s*=(?!=)/g)) {
+    const value = body.slice(m.index + m[0].length);
+    if (!/^ new Isolated(?:Link|Node)\(actualTree\)\n/.test(value)) {
+      return false;
+    }
+  }
   if (
     !body.includes('const combined = new Map()') ||
     !body.includes('for (const child of idealTree.children.values())') ||

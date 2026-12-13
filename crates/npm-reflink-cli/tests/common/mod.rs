@@ -174,6 +174,78 @@ pub fn active_npm_supports_modern_linked_layout() -> bool {
     })
 }
 
+/// SHA-256, with CRLF normalized to LF, of each Arborist `reify.js` whose `actualTree` uses and
+/// `#linkedActualForDiff` lifecycle were audited by hand for the linked `loadActual` skip. The hook
+/// must accept each of them. npm 11.19.1 and 11.21.3 ship the same file.
+pub const VERIFIED_LINKED_REIFY_SHA256: [(&str, &str); 3] = [
+    (
+        "10.9.11",
+        "0844a72ed24a983e7da2424688c805b0b3bf5e65fb375bc1cab1d87805ca8cef",
+    ),
+    (
+        "11.19.1, 11.21.3",
+        "bcd9de86dc8bdb70797bf9ee2e5a73f1eab653dd7446e0c3ca09eab5e3d29dcd",
+    ),
+    (
+        "12.2.3",
+        "d43747975102489ed4f7579e779e68c099688f16192b4f8b9599eaf647112766",
+    ),
+];
+
+/// The active npm's Arborist `reify.js`.
+pub fn active_npm_reify_js_path() -> Option<PathBuf> {
+    let (_node, npm_dir) = detect_active_npm_runtime()?;
+    let path = npm_dir.join("node_modules/@npmcli/arborist/lib/arborist/reify.js");
+    path.is_file().then_some(path)
+}
+
+/// SHA-256 of `text` with CRLF line endings normalized to LF, as lowercase hex.
+pub fn lf_sha256_hex(text: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(text.replace("\r\n", "\n").as_bytes());
+    digest.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+/// The audited npm versions whose `reify.js` is `text`, if any.
+pub fn verified_linked_reify(text: &str) -> Option<&'static str> {
+    let digest = lf_sha256_hex(text);
+    VERIFIED_LINKED_REIFY_SHA256
+        .iter()
+        .find(|(_, sha)| *sha == digest)
+        .map(|(versions, _)| *versions)
+}
+
+/// Whether `hook.cjs`'s `reifyIgnoresLinkedActualChildren` accepts the `reify.js` at `path`.
+pub fn hook_accepts_linked_reify(path: &Path) -> bool {
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let out = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .args([
+            "-e",
+            "const fs = require('node:fs');\
+             const { reifyIgnoresLinkedActualChildren } = require(process.argv[1]);\
+             process.stdout.write(String(\
+               reifyIgnoresLinkedActualChildren(fs.readFileSync(process.argv[2], 'utf8'))))",
+        ])
+        .arg(&hook)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "probe reify.js: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match out.stdout.as_slice() {
+        b"true" => true,
+        b"false" => false,
+        other => panic!("probe printed {:?}", String::from_utf8_lossy(other)),
+    }
+}
+
 /// Whether the active npm's Arborist forwards root `overrides` across workspace links
 /// (npm 11.18.0+ and npm 12.0.0+).
 pub fn active_npm_forwards_workspace_overrides() -> bool {

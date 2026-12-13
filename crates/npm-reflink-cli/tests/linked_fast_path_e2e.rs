@@ -2567,14 +2567,22 @@ fn store_names(project: &Path) -> Vec<String> {
     names
 }
 
+/// Whether the hook should skip linked `loadActual` on the active npm: its `reify.js` passes the
+/// hook's audit. Every hand-audited build must pass, so a broken audit can't silently turn the
+/// skip off; any other build may pass or fall back to npm's own `loadActual`.
 #[cfg(test)]
-fn active_npm_has_linked_actual_for_diff() -> bool {
-    let Some((_node, npm_dir)) = common::detect_active_npm_runtime() else {
+fn active_npm_skips_linked_load_actual() -> bool {
+    let Some(reify_js) = common::active_npm_reify_js_path() else {
         return false;
     };
-    let reify_js = npm_dir.join("node_modules/@npmcli/arborist/lib/arborist/reify.js");
-    fs::read_to_string(reify_js)
-        .is_ok_and(|src| src.contains("#buildLinkedActualForDiff (idealTree, actualTree)"))
+    let accepted = common::hook_accepts_linked_reify(&reify_js);
+    if let Some(versions) = common::verified_linked_reify(&fs::read_to_string(&reify_js).unwrap()) {
+        assert!(
+            accepted,
+            "the hook rejects the audited reify.js of npm {versions}"
+        );
+    }
+    accepted
 }
 
 /// A linked install that reaches Arborist (no lockfile, then an out-of-date lockfile update over
@@ -2627,11 +2635,12 @@ fn linked_npm_path_caches_get_key_with_parity() {
     } else {
         assert!(!stderr.contains("hook getKey cache applied"), "{stderr}");
     }
-    let expects_load_actual_skip = active_npm_has_linked_actual_for_diff();
+    // An unfamiliar `reify.js` falls back to npm's own `loadActual`; parity still applies below.
+    let expects_load_actual_skip = active_npm_skips_linked_load_actual();
     if expects_load_actual_skip {
         assert!(
             stderr.contains("hook linked loadActual skipped: unfiltered linked reify"),
-            "npm {:?} ships #buildLinkedActualForDiff but the hook did not skip linked \
+            "npm {:?} passes the reify.js audit but the hook did not skip linked \
              loadActual:\n{stderr}",
             npm_version()
         );
@@ -2675,6 +2684,11 @@ fn linked_npm_path_caches_get_key_with_parity() {
         assert!(
             update_stderr.contains("hook linked loadActual skipped: unfiltered linked reify"),
             "linked update over existing tree did not skip loadActual:\n{update_stderr}"
+        );
+    } else {
+        assert!(
+            !update_stderr.contains("hook linked loadActual skipped"),
+            "{update_stderr}"
         );
     }
     assert_eq!(

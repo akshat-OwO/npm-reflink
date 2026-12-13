@@ -10561,6 +10561,7 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
 fn hook_linked_load_actual_skip_guards_and_feature_check() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
@@ -10628,6 +10629,12 @@ class Reifier {
     const registry = 'https://registry.npmjs.org/'
     return this.buildIdealTree({ ...options, registry })
       .then(() => this.loadActual({ ignoreMissing: true }))
+  }
+
+  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {
+    if (depth > 0) {
+      this[_diffTrees]()
+    }
   }
 
   [_diffTrees] () {
@@ -10710,6 +10717,35 @@ class Reifier {
 
 const loadTreesCall = '    await this[_loadTrees](options)\n';
 const assignIdeal = '    this.actualTree = this.idealTree\n';
+const diffTreesHeader = '  [_diffTrees] () {\n';
+const loadTreesHeader = '  [_loadTrees] (options) {\n';
+const reset = 'this.#linkedActualForDiff = null';
+// Changes to the wrapper's lifecycle that leave the root-only `actualTree` visible to a diff, or
+// that the audit doesn't know: reject on the fixture and on the active npm's `reify.js`.
+function lifecycleMutations(source) {
+  return [
+    // Pullfrog's case: the wrapper cleared as `[_diffTrees]` starts.
+    edit(source, diffTreesHeader, `${diffTreesHeader}    ${reset}\n`),
+    // Cleared or diffed from another method.
+    edit(source, loadTreesHeader, `${loadTreesHeader}    ${reset}\n`),
+    edit(source, diffTreesHeader, `  #dropWrapper () {\n    ${reset}\n  }\n\n${diffTreesHeader}`),
+    edit(source, loadTreesHeader, `${loadTreesHeader}    this[_diffTrees]()\n`),
+    // The builder returning something other than the wrapper.
+    edit(
+      source,
+      '    const combined = new Map()\n',
+      '    const combined = new Map()\n    if (!idealTree.children.size) return null\n',
+    ),
+    // An early return in `if (linked)` before the wrapper is built.
+    edit(
+      source,
+      '      if (this.actualTree) {\n',
+      '      if (this.options.dryRun) return\n      if (this.actualTree) {\n',
+    ),
+    // `reify()` declared without npm's space before `(`: an unfamiliar source.
+    edit(source, 'async reify (options = {}) {', 'async reify(options = {}) {'),
+  ];
+}
 // Applies `from` -> `to` to `source`, failing if `from` is missing so a stale case can't pass.
 function edit(source, from, to) {
   assert.ok(source.includes(from), `missing ${JSON.stringify(from)}`);
@@ -10796,13 +10832,42 @@ for (const bad of [
     'actual: this.#linkedActualForDiff || this.actualTree,',
     'actual: this.actualTree,',
   ),
-  // The wrapper built only for some linked installs, or dropped before the diff.
+  // The wrapper built only for some linked installs, or dropped before the diff or before
+  // `#reifyPackages`, whose bundle reloads diff again.
   edit(baseReify, '    if (linked) {\n', '    if (linked && this.options.audit) {\n'),
   edit(
     baseReify,
     '      await this[_diffTrees]()\n',
     '      this.#linkedActualForDiff = null\n      await this[_diffTrees]()\n',
   ),
+  edit(
+    baseReify,
+    '      await this.#reifyPackages()\n',
+    `      ${reset}\n      await this.#reifyPackages()\n`,
+  ),
+  edit(baseReify, '    try {\n', '    if (this.options.dryRun) return\n    try {\n'),
+  edit(
+    baseReify,
+    '      await this[_diffTrees]()\n',
+    '      if (this.options.dryRun) return\n      await this[_diffTrees]()\n',
+  ),
+  // A second reset, a field that starts set, a missing reset, a builder that clears its wrapper,
+  // a write in `[_diffTrees]`, or a reload run after the reset.
+  edit(baseReify, '    this.idealTree = null\n', `    this.idealTree = null\n    ${reset}\n`),
+  edit(baseReify, '  #linkedActualForDiff = null\n', '  #linkedActualForDiff = undefined\n'),
+  edit(baseReify, `    } finally {\n      ${reset}\n    }\n`, '    } finally {\n    }\n'),
+  edit(baseReify, '    return wrapper\n', '    wrapper = null\n    return wrapper\n'),
+  edit(
+    baseReify,
+    '    this.diff = Diff.calculate({\n',
+    '    this.#linkedActualForDiff ||= null\n    this.diff = Diff.calculate({\n',
+  ),
+  edit(
+    baseReify,
+    '    this.idealTree = null\n',
+    '    this.idealTree = null\n    this[_loadBundlesAndUpdateTrees](1)\n',
+  ),
+  ...lifecycleMutations(baseReify),
   // Comment syntax inside a comment, string, regex or template must not hide code.
   edit(baseReify, loadTreesCall, `${loadTreesCall}    // /*\n    this.actualTree.children.size\n    // */\n`),
   edit(baseReify, loadTreesCall, `${loadTreesCall}    const u = 'http://x'; this.actualTree.children.size\n`),
@@ -10829,28 +10894,30 @@ for (const bad of [
   assert.equal(reifyIgnoresLinkedActualChildren(bad), false, bad);
 }
 
-// The active npm's own `reify.js`, as shipped and with the same kind of new consumer added.
+// The active npm's own `reify.js`. A hand-audited build (by LF-normalized SHA-256) must pass. Any
+// build that passes must reject the same mutations; an unfamiliar build may instead fall back.
 const npmDir = process.argv[2];
 if (npmDir) {
+  const verified = JSON.parse(process.argv[3]);
   const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
   const realReify = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
-  const hasBuilder = realReify.includes('#buildLinkedActualForDiff (idealTree, actualTree)');
-  assert.equal(
-    reifyIgnoresLinkedActualChildren(realReify),
-    hasBuilder,
-    'feature detector must match #buildLinkedActualForDiff presence on active npm',
-  );
-  if (hasBuilder) {
+  const digest = crypto.createHash('sha256').update(realReify.replace(/\r\n/g, '\n')).digest('hex');
+  const accepted = reifyIgnoresLinkedActualChildren(realReify);
+  if (Object.hasOwn(verified, digest)) {
+    assert.equal(accepted, true, `the audited reify.js of npm ${verified[digest]} must pass`);
+  }
+  if (accepted) {
     for (const bad of [
       edit(realReify, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
       edit(
         realReify,
-        '  [_loadTrees] (options) {\n',
-        '  [_loadTrees] (options) {\n    void this.actualTree?.inventory.size\n',
+        loadTreesHeader,
+        `${loadTreesHeader}    void this.actualTree?.inventory.size\n`,
       ),
       edit(realReify, `\n${assignIdeal}`, `\n    void this.actualTree.children.size\n${assignIdeal}`),
+      ...lifecycleMutations(realReify),
     ]) {
-      assert.equal(reifyIgnoresLinkedActualChildren(bad), false, 'real reify.js with a new consumer');
+      assert.equal(reifyIgnoresLinkedActualChildren(bad), false, `real reify.js mutated:\n${bad}`);
     }
   }
 }
@@ -10906,7 +10973,13 @@ assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
     let mut cmd = Command::new("node");
     cmd.args(["-e", SCRIPT]).arg(&hook);
     if let Some((_node, npm_dir)) = common::detect_active_npm_runtime() {
-        cmd.arg(npm_dir);
+        let verified: serde_json::Map<String, serde_json::Value> =
+            common::VERIFIED_LINKED_REIFY_SHA256
+                .iter()
+                .map(|(versions, sha)| ((*sha).to_owned(), (*versions).into()))
+                .collect();
+        cmd.arg(npm_dir)
+            .arg(serde_json::Value::Object(verified).to_string());
     }
     let out = cmd.output().expect("run node");
     assert!(
