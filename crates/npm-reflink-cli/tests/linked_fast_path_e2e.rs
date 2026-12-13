@@ -2703,3 +2703,112 @@ fn linked_npm_path_caches_get_key_with_parity() {
     );
     assert_dir_parity(&vanilla, &hooked, "linked update with loadActual skip");
 }
+
+/// Lists `stderr`'s `npm error` lines without the debug log path, which names each run's cache.
+#[cfg(test)]
+fn npm_error_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
+        .collect()
+}
+
+/// A fresh Hidden Lockfile whose link points at a missing target makes plain npm's linked
+/// `update` fail with `EMISSINGTARGET` before it changes `node_modules`. The hook's linked
+/// `loadActual` skip must hand that file to npm's loader so the hooked run fails the same way.
+#[test]
+fn linked_update_keeps_hidden_lockfile_missing_target_error() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("missing-target-tpl");
+    fs::create_dir_all(&template).unwrap();
+    h.write_npmrc(&template, "install-strategy=linked\n");
+    fs::write(
+        template.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "linked-missing-target",
+            "version": "1.0.0",
+            "dependencies": { "diamond-top": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let vanilla = h.path("missing-target-vanilla");
+    let hooked = h.path("missing-target-hooked");
+    copy_dir_recursive(&template, &vanilla);
+    copy_dir_recursive(&template, &hooked);
+    h.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
+    h.hooked(&hooked, &["install", "--no-audit", "--no-fund"]);
+
+    // Pullfrog's case: `node_modules/gone` exists, as a symlink whose store entry was deleted, and
+    // the Hidden Lockfile, newer than every directory, links it to that missing entry.
+    let gone = "node_modules/.store/gone@1.0.0-0123456789abcdef/node_modules/gone";
+    for project in [&vanilla, &hooked] {
+        let hidden = project.join("node_modules/.package-lock.json");
+        let mut data: Value = serde_json::from_str(&fs::read_to_string(&hidden).unwrap()).unwrap();
+        data["packages"]["node_modules/gone"] = json!({ "resolved": gone, "link": true });
+        std::os::unix::fs::symlink(
+            gone.trim_start_matches("node_modules/"),
+            project.join("node_modules/gone"),
+        )
+        .unwrap();
+        fs::write(
+            &hidden,
+            format!("{}\n", serde_json::to_string_pretty(&data).unwrap()),
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&hidden)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    let v_out = h.vanilla_output(&vanilla, &["update", "--no-audit", "--no-fund"]);
+    let h_out = h.hooked_output(&hooked, &["update", "--no-audit", "--no-fund"]);
+    let v_err = String::from_utf8_lossy(&v_out.stderr);
+    let h_err = String::from_utf8_lossy(&h_out.stderr);
+    if active_npm_reads_linked_hidden_lockfile() {
+        assert!(
+            !v_out.status.success() && v_err.contains("EMISSINGTARGET"),
+            "plain npm {:?} must reject the fresh Hidden Lockfile:\n{v_err}",
+            npm_version()
+        );
+    }
+    assert_eq!(
+        v_out.status.code(),
+        h_out.status.code(),
+        "exit code\nvanilla: {v_err}\nhooked: {h_err}"
+    );
+    assert_eq!(
+        npm_error_lines(&v_err),
+        npm_error_lines(&h_err),
+        "npm errors"
+    );
+    if !v_out.status.success() {
+        assert!(
+            !h_err.contains("hook linked loadActual skipped"),
+            "the hook skipped a Hidden Lockfile npm rejects:\n{h_err}"
+        );
+        if active_npm_skips_linked_load_actual() {
+            assert!(
+                h_err
+                    .contains("linked loadActual skip fell back: Hidden Lockfile needs npm loader"),
+                "{h_err}"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
+        "Hidden Lockfile"
+    );
+    assert_dir_parity(
+        &vanilla,
+        &hooked,
+        "linked update with a missing link target",
+    );
+}

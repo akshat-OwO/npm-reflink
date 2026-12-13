@@ -4760,11 +4760,135 @@ function canSkipLinkedLoadActual(arb, options = {}) {
   return typeof arb.path === 'string' && arb.path.length > 0;
 }
 
-// Loads only the root `Node` of `arb.path` (without reading the Hidden Lockfile or walking
-// `node_modules`) for unfiltered `install-strategy=linked` `reify()`, where Arborist immediately
-// rebuilds the diff actual tree from `idealTree` + disk and overwrites `arb.actualTree`.
-// Returns `null` when `arb.path` is a symlink or a required Arborist internal isn't available, so
-// the caller falls back to npm's full `loadActual()`.
+function isPlainJsonObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// A `resolved` that is already a normalized relative path: `/`-separated segments that are not
+// empty, `.` or `..` and hold no `\` or `:`. Arborist's `relpath(root, resolve(root, resolved))`
+// returns such a string unchanged on POSIX and Windows.
+const CANONICAL_RELATIVE_LOCATION =
+  /^(?!\.\.?(?:\/|$))[^/\\:]+(?:\/(?!\.\.?(?:\/|$))[^/\\:]+)*$/;
+
+// The dependency maps Arborist's `Node` turns into `Edge`s.
+const LOCKFILE_EDGE_FIELDS = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'devDependencies',
+];
+
+// Whether `new Node({ pkg: meta })` in `load-virtual.js` and the `@npmcli/package-json`
+// `syncNormalize` it runs accept a non-link Hidden Lockfile entry without throwing: a string
+// `name` and `version` (npm 11+ interpolates both), string `bin` array items (`path.basename`),
+// and dependency maps of string specs whose `acceptDependencies[name]` lookup (`|| {}`, so
+// `Object.prototype` names too) is a string or missing (`Edge` throws otherwise).
+function hiddenLockfileEntryLoadsCleanly(meta) {
+  if (meta.name !== undefined && typeof meta.name !== 'string') {
+    return false;
+  }
+  if (meta.version !== undefined && typeof meta.version !== 'string') {
+    return false;
+  }
+  if (Array.isArray(meta.bin) && meta.bin.some((bin) => typeof bin !== 'string')) {
+    return false;
+  }
+  const accepts = meta.acceptDependencies || {};
+  for (const field of LOCKFILE_EDGE_FIELDS) {
+    const deps = meta[field];
+    if (deps === undefined) {
+      continue;
+    }
+    if (!isPlainJsonObject(deps)) {
+      return false;
+    }
+    for (const name of Object.keys(deps)) {
+      if (typeof deps[name] !== 'string') {
+        return false;
+      }
+      const accept = accepts[name];
+      if (accept !== undefined && typeof accept !== 'string') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether npm 10.9 to 12.2's `loadActual()` reads the Hidden Lockfile text `text` of the project
+// at `rootPath` without throwing, so the root-only loader may skip reading it. `''` is a missing
+// or empty file, which `Shrinkwrap.load` ignores. Anything else must be the shape npm writes: a v2
+// or v3 lockfile (npm 12 throws `ELOCKFILEVERSION` above v4) whose `packages` entries are objects
+// that `hiddenLockfileEntryLoadsCleanly` accepts, and whose every link resolves to a non-link entry
+// or the root, as `#resolveLinks` requires (a missing target throws `EMISSINGTARGET`, a link to a
+// link a `TypeError`). On `false` npm's own loader runs: it throws when the file is fresh and
+// ignores it when it is stale.
+function hiddenLockfileLoadsCleanly(text, rootPath, path) {
+  if (text === '') {
+    return true;
+  }
+  let data;
+  try {
+    data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+  } catch {
+    return false;
+  }
+  if (!isPlainJsonObject(data)) {
+    return false;
+  }
+  if (data.lockfileVersion !== 2 && data.lockfileVersion !== 3) {
+    return false;
+  }
+  const packages = data.packages;
+  if (!isPlainJsonObject(packages)) {
+    return false;
+  }
+  const nodes = new Set(['']);
+  const links = [];
+  for (const location of Object.keys(packages)) {
+    const meta = packages[location];
+    if (!isPlainJsonObject(meta)) {
+      return false;
+    }
+    if (!location) {
+      continue;
+    }
+    if (meta.link) {
+      if (typeof meta.resolved !== 'string') {
+        return false;
+      }
+      links.push(meta.resolved);
+    } else {
+      if (!hiddenLockfileEntryLoadsCleanly(meta)) {
+        return false;
+      }
+      nodes.add(location);
+    }
+  }
+  for (const resolved of links) {
+    const target = CANONICAL_RELATIVE_LOCATION.test(resolved)
+      ? resolved
+      : path.relative(rootPath, path.resolve(rootPath, resolved)).replace(/\\/g, '/');
+    if (!nodes.has(target)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reads the Hidden Lockfile of `rootPath` for `hiddenLockfileLoadsCleanly`: `''` when it is
+// missing, `null` when it can't be read.
+function readHiddenLockfile(fs, path, rootPath) {
+  return fs.promises
+    .readFile(path.join(rootPath, 'node_modules', '.package-lock.json'), 'utf8')
+    .catch((err) => (err && err.code === 'ENOENT' ? '' : null));
+}
+
+// Loads only the root `Node` of `arb.path` (without walking `node_modules`) for unfiltered
+// `install-strategy=linked` `reify()`, where Arborist immediately rebuilds the diff actual tree
+// from `idealTree` + disk and overwrites `arb.actualTree`. Returns `null` when `arb.path` is a
+// symlink, a required Arborist internal isn't available, or the Hidden Lockfile could make npm's
+// loader throw, so the caller falls back to npm's full `loadActual()`.
 async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
   if (!cache.loaded) {
     cache.loaded = true;
@@ -4826,13 +4950,25 @@ async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
     realpath: real,
     loadOverrides: true,
   };
-  try {
-    params.pkg = await cache.readPkg(real);
-  } catch (err) {
-    params.error = err;
+  const [pkg, hiddenLockfile] = await Promise.all([
+    cache.readPkg(real).then(
+      (content) => ({ content }),
+      (error) => ({ failed: true, error }),
+    ),
+    readHiddenLockfile(fs, path, arb.path),
+  ]);
+  if (pkg.failed) {
+    params.error = pkg.error;
+  } else {
+    params.pkg = pkg.content;
   }
   const root = new cache.Node(params);
+  // npm checks overrides before it reads the Hidden Lockfile, so `EOVERRIDE` wins.
   root.assertRootOverrides();
+  if (hiddenLockfile === null || !hiddenLockfileLoadsCleanly(hiddenLockfile, arb.path, path)) {
+    debugLog('linked loadActual skip fell back: Hidden Lockfile needs npm loader');
+    return null;
+  }
   arb.actualTree = root;
   return root;
 }
@@ -11123,6 +11259,8 @@ module.exports = {
   GETKEY_TEXTS,
   reifyIgnoresLinkedActualChildren,
   canSkipLinkedLoadActual,
+  hiddenLockfileLoadsCleanly,
+  readHiddenLockfile,
   patchNpmDisplaySource,
   PROGRESS_METHOD_TEXTS,
   createInstallProgress,

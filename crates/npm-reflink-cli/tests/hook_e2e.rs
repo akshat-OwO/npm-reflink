@@ -11091,3 +11091,212 @@ assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+/// The linked `loadActual` skip reads the Hidden Lockfile only to prove npm's loader would not
+/// throw on it: a link to a missing target (`EMISSINGTARGET`), a link to a link, an unsupported
+/// `lockfileVersion` (`ELOCKFILEVERSION`) or metadata `Node` and `Edge` reject must fall back to
+/// npm's `loadActual()`. With an active npm, every case also runs npm's real `loadActual()` on a
+/// fresh copy of the file, which must not throw for any file the hook accepts.
+#[test]
+fn hook_hidden_lockfile_check_falls_back_where_npm_loader_throws() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { hiddenLockfileLoadsCleanly, readHiddenLockfile } = require(process.argv[1]);
+const npmDir = process.argv[2];
+
+const root = '/tmp/proj';
+const check = (data) => hiddenLockfileLoadsCleanly(JSON.stringify(data), root, path.posix);
+// A hoisted layout with one linked package, so every npm from 10.9 on reads it when fresh.
+const T = 'vendor/a';
+const base = () => ({
+  name: 'proj',
+  lockfileVersion: 3,
+  requires: true,
+  packages: {
+    [T]: { name: 'a', version: '1.0.0', dependencies: { b: '^1.0.0' } },
+    'node_modules/b': { version: '1.0.0' },
+    'node_modules/a': { resolved: T, link: true },
+  },
+});
+const withPackages = (extra) => {
+  const data = base();
+  Object.assign(data.packages, extra);
+  return data;
+};
+const withEntry = (fields) => {
+  const data = base();
+  Object.assign(data.packages[T], fields);
+  return data;
+};
+
+// [name, Hidden Lockfile, whether the hook may skip reading it]
+const cases = [
+  ['valid linked lockfile', base(), true],
+  ['lockfileVersion 2', { ...base(), lockfileVersion: 2 }, true],
+  ['link to the root', withPackages({ 'node_modules/r': { resolved: '', link: true } }), true],
+  ['acceptDependencies string', withEntry({ acceptDependencies: { b: '^1' } }), true],
+  ['missing link target', withPackages({ 'node_modules/z': { resolved: 'vendor/z', link: true } }), false],
+  ['missing linked store target', withPackages({ 'node_modules/z': { resolved: 'node_modules/.store/z@1.0.0-x/node_modules/z', link: true } }), false],
+  ['link to itself', withPackages({ 'node_modules/s': { resolved: 'node_modules/s', link: true } }), false],
+  ['link to an earlier link', withPackages({ 'node_modules/c': { resolved: 'node_modules/a', link: true } }), false],
+  ['link to a later link', { ...base(), packages: { 'node_modules/c': { resolved: 'node_modules/a', link: true }, ...base().packages } }, false],
+  ['link outside the root', withPackages({ 'node_modules/o': { resolved: '..', link: true } }), false],
+  ['link target named __proto__', withPackages({ 'node_modules/p': { resolved: '__proto__', link: true } }), false],
+  ['link without resolved', withPackages({ 'node_modules/a': { link: true } }), false],
+  ['link with numeric resolved', withPackages({ 'node_modules/a': { resolved: 5, link: true } }), false],
+  ['lockfileVersion 1', { ...base(), lockfileVersion: 1 }, false],
+  ['lockfileVersion 4', { ...base(), lockfileVersion: 4 }, false],
+  ['lockfileVersion 5', { ...base(), lockfileVersion: 5 }, false],
+  ['lockfileVersion "5"', { ...base(), lockfileVersion: '5' }, false],
+  ['lockfileVersion 5 without packages', { lockfileVersion: 5 }, false],
+  ['no lockfileVersion', (({ lockfileVersion, ...rest }) => rest)(base()), false],
+  ['no packages', { lockfileVersion: 3 }, false],
+  ['null packages', { lockfileVersion: 3, packages: null }, false],
+  ['array packages', { lockfileVersion: 3, packages: [] }, false],
+  ['null entry', withPackages({ 'node_modules/q': null }), false],
+  ['numeric entry', withPackages({ 'node_modules/q': 5 }), false],
+  ['string entry', withPackages({ 'node_modules/q': 'x' }), false],
+  ['null root entry', withPackages({ '': null }), false],
+  ['numeric dependency spec', withEntry({ dependencies: { b: 1 } }), false],
+  ['null optional dependency spec', withEntry({ optionalDependencies: { b: null } }), false],
+  ['object peer dependency spec', withEntry({ peerDependencies: { b: {} } }), false],
+  ['numeric acceptDependencies', withEntry({ acceptDependencies: { b: 5 } }), false],
+  ['dependency named constructor', withEntry({ dependencies: { constructor: '^1.0.0' } }), false],
+  ['object name', withEntry({ name: { toString: 1, valueOf: 1 } }), false],
+  ['numeric bin item', withEntry({ bin: [5] }), false],
+  ['null document', null, false],
+  ['array document', [], false],
+];
+for (const [name, data, expected] of cases) {
+  assert.equal(check(data), expected, name);
+}
+// npm's reader: missing and empty files are ignored, unparsable text is left to npm.
+assert.equal(hiddenLockfileLoadsCleanly('', root, path.posix), true, 'empty file');
+assert.equal(hiddenLockfileLoadsCleanly('\ufeff' + JSON.stringify(base()), root, path.posix), true, 'BOM');
+assert.equal(hiddenLockfileLoadsCleanly('{"packages":', root, path.posix), false, 'truncated JSON');
+assert.equal(hiddenLockfileLoadsCleanly('<<<<<<< HEAD\n{}', root, path.posix), false, 'conflict markers');
+
+// Link targets resolve as Arborist's `relpath(root, resolve(root, resolved))`, on POSIX and
+// Windows, whether or not `resolved` is already canonical.
+const relpath = (p, r, resolved) => p.relative(r, p.resolve(r, resolved)).replace(/\\/g, '/');
+const S = 'node_modules/.store/a@1.0.0-x/node_modules/a';
+const spellings = [
+  [path.posix, '/tmp/proj', [
+    S, `./${S}`, `${S}/`, `node_modules/x/../${S.slice('node_modules/'.length)}`,
+    `/tmp/proj/${S}`, 'node_modules//.store/a@1.0.0-x/node_modules/a', 'node_modules\\.store\\a',
+    '../proj/node_modules/a', 'node_modules/..', '.', 'a:b/c',
+  ]],
+  [path.win32, 'C:\\proj', [
+    S, S.replace(/\//g, '\\'), `.\\${S}`, 'node_modules\\x\\..\\.store\\a@1.0.0-x\\node_modules\\a',
+    `C:\\proj\\${S}`, 'C:\\other\\x', '..\\proj\\node_modules\\a', 'C:node_modules\\a', 'node_modules/..',
+  ]],
+];
+for (const [p, r, resolveds] of spellings) {
+  for (const resolved of resolveds) {
+    const target = relpath(p, r, resolved);
+    const linkTo = (location) => JSON.stringify({
+      lockfileVersion: 3,
+      packages: { [location]: { version: '1.0.0' }, 'node_modules/l': { resolved, link: true } },
+    });
+    if (target === '') {
+      assert.equal(hiddenLockfileLoadsCleanly(linkTo('x'), r, p), true, `${resolved} is the root`);
+      continue;
+    }
+    assert.equal(hiddenLockfileLoadsCleanly(linkTo(target), r, p), true, `${resolved} -> ${target}`);
+    if (target !== resolved) {
+      assert.equal(hiddenLockfileLoadsCleanly(linkTo(resolved), r, p), false, `${resolved} is not ${target}`);
+    }
+  }
+}
+
+(async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'hidden-lockfile-'));
+  try {
+    const project = path.join(tmp, 'read');
+    fs.mkdirSync(path.join(project, 'node_modules'), { recursive: true });
+    assert.equal(await readHiddenLockfile(fs, path, project), '', 'ENOENT');
+    const hidden = path.join(project, 'node_modules', '.package-lock.json');
+    fs.writeFileSync(hidden, '');
+    assert.equal(await readHiddenLockfile(fs, path, project), '', 'empty file');
+    fs.writeFileSync(hidden, '{"lockfileVersion":3}');
+    assert.equal(await readHiddenLockfile(fs, path, project), '{"lockfileVersion":3}');
+    fs.rmSync(hidden);
+    fs.mkdirSync(hidden);
+    assert.equal(await readHiddenLockfile(fs, path, project), null, 'EISDIR');
+
+    if (!npmDir) {
+      return;
+    }
+    // npm's real loader on each case, laid out so the Hidden Lockfile is fresh where it can be:
+    // a directory per entry, a symlink per link, and a lockfile mtime after all of them.
+    const Arborist = require(path.join(npmDir, 'node_modules/@npmcli/arborist'));
+    const threw = new Set();
+    for (const [index, [name, data]] of cases.entries()) {
+      const dir = path.join(tmp, String(index));
+      fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'proj', version: '1.0.0', dependencies: { a: '^1.0.0' } }));
+      const packages = data && typeof data.packages === 'object' && data.packages ? data.packages : {};
+      const links = [];
+      for (const [location, meta] of Object.entries(packages)) {
+        if (!location || location.startsWith('..')) continue;
+        if (meta && meta.link && typeof meta.resolved === 'string' && meta.resolved) {
+          links.push([location, meta.resolved]);
+        } else {
+          fs.mkdirSync(path.join(dir, location), { recursive: true });
+        }
+      }
+      for (const [location, resolved] of links) {
+        const at = path.join(dir, location);
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        try {
+          fs.symlinkSync(path.relative(path.dirname(at), path.resolve(dir, resolved)), at);
+        } catch {}
+      }
+      const file = path.join(dir, 'node_modules', '.package-lock.json');
+      const text = JSON.stringify(data);
+      fs.writeFileSync(file, text);
+      const later = new Date(Date.now() + 3600e3);
+      fs.utimesSync(file, later, later);
+      let error = null;
+      try {
+        await new Arborist({ path: dir }).loadActual();
+      } catch (err) {
+        error = err;
+        threw.add(name);
+      }
+      if (hiddenLockfileLoadsCleanly(text, dir, path)) {
+        assert.equal(error, null, `${name}: npm threw ${error && (error.code || error.message)} on a lockfile the hook skips`);
+      }
+    }
+    // Every npm from 10.9 on throws on these, so the fixtures are fresh and the check above ran.
+    for (const name of ['valid linked lockfile', 'missing link target', 'link to an earlier link', 'numeric dependency spec']) {
+      assert.equal(threw.has(name), name !== 'valid linked lockfile', `npm loader on ${name}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let mut cmd = Command::new("node");
+    cmd.env_remove("NODE_OPTIONS")
+        .args(["-e", SCRIPT])
+        .arg(&hook);
+    if let Some((_node, npm_dir)) = common::detect_active_npm_runtime() {
+        cmd.arg(npm_dir);
+    }
+    let out = cmd.output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Hidden Lockfile check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

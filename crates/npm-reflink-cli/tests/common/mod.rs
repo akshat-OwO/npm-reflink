@@ -174,6 +174,16 @@ pub fn active_npm_supports_modern_linked_layout() -> bool {
     })
 }
 
+/// Whether the active npm's Hidden Lockfile freshness check walks `node_modules/.store` (npm
+/// 11.x+), so a fresh linked Hidden Lockfile reaches `loadVirtual`. Older npm finds the `.store`
+/// entries missing from `node_modules` and ignores the file.
+pub fn active_npm_reads_linked_hidden_lockfile() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/@npmcli/arborist/lib/shrinkwrap.js"))
+            .is_ok_and(|text| text.contains(r"\/\.store\/"))
+    })
+}
+
 /// SHA-256, with CRLF normalized to LF, of each Arborist `reify.js` whose `actualTree` uses and
 /// `#linkedActualForDiff` lifecycle were audited by hand for the linked `loadActual` skip. The hook
 /// must accept each of them. npm 11.19.1 and 11.21.3 ship the same file.
