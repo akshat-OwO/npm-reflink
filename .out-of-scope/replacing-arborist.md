@@ -1,6 +1,6 @@
 # Replacing Arborist with a Custom Dependency Resolver
 
-When `package.json` and `package-lock.json` are out of sync, or no lockfile exists, `npm install` lets npm's Arborist resolve the dependency graph (with the Packument Index and Resolution Prefetch), hands the resolved tree to the Fast-Path Install (#162; with #160 skipping Arborist's discarded `loadActual` walk on `install-strategy=linked`), and lets Arborist save `package-lock.json`. Resolving installs the post-resolve Fast-Path doesn't handle (such as `npm install <pkg>`, `npm update`, or added/replaced packages with install scripts) still reify through Arborist with the Extract Hook. This project does not replace Arborist with its own dependency resolver in Rust to close the remaining gap to `pnpm` or `bun`.
+When `package.json` and `package-lock.json` are out of sync, or no lockfile exists, `npm install` lets npm's Arborist resolve the dependency graph (with the Packument Index and Resolution Prefetch), hands the resolved tree to the Fast-Path Install (#162), and lets Arborist save `package-lock.json`. Resolving installs the post-resolve Fast-Path doesn't handle (such as `npm install <pkg>`, `npm update`, or added/replaced packages with install scripts) still reify through Arborist with the Extract Hook, with #160 skipping Arborist's discarded `loadActual` walk on eligible `install-strategy=linked` installs. This project does not replace Arborist with its own dependency resolver in Rust to close the remaining gap to `pnpm` or `bun`.
 
 ## Why this is out of scope
 
