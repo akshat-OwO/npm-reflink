@@ -6653,7 +6653,23 @@ impl FileRestore {
             }
             #[cfg(not(unix))]
             Self::Mode { .. } => Ok(()),
-            Self::Inode { path, backup } => fs::rename(backup, path),
+            Self::Inode { path, backup } => {
+                // POSIX `rename(2)` is a no-op when both paths already name the same inode (e.g.
+                // rollback ran after creating the hardlink backup but before replacing `path`),
+                // which would leave the backup file behind. Unlink the backup in that case.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if let (Ok(path_meta), Ok(backup_meta)) =
+                        (fs::symlink_metadata(path), fs::symlink_metadata(backup))
+                        && path_meta.dev() == backup_meta.dev()
+                        && path_meta.ino() == backup_meta.ino()
+                    {
+                        return fs::remove_file(backup);
+                    }
+                }
+                fs::rename(backup, path)
+            }
         }
     }
 }
@@ -7953,6 +7969,33 @@ mod tests {
                 assert_eq!(leftovers(dir), Vec::<String>::new(), "{}", dir.display());
             }
         }
+
+        // Rollback after creating the hardlink backup, before `fix_bin_target` replaces the
+        // target: both paths still name the same inode, so rollback must remove the backup
+        // instead of leaving it behind via POSIX no-op `rename(2)`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("packages/ws");
+        fs::create_dir_all(&ws).unwrap();
+        let cli = ws.join("cli.js");
+        fs::write(&cli, CRLF).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+        let cli_ino = fs::metadata(&cli).unwrap().ino();
+        let m = Renames { fail: true };
+        let mut tx = PublishTransaction::new(&m);
+        tx.guard_bin_target(&cli, &BTreeSet::new(), umask).unwrap();
+        assert_eq!(leftovers(&ws).len(), 1, "backup hardlink was created");
+        drop(tx);
+        assert_eq!(
+            leftovers(&ws),
+            Vec::<String>::new(),
+            "same-inode backup must be removed on rollback"
+        );
+        assert_eq!(fs::read(&cli).unwrap(), CRLF);
+        assert_eq!(fs::metadata(&cli).unwrap().ino(), cli_ino);
+        assert_eq!(
+            fs::metadata(&cli).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
     }
 
     #[cfg(unix)]

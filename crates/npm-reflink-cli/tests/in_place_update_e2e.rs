@@ -1728,9 +1728,29 @@ mod in_place {
             write!(stdin, "{}\n{lock}", lock.len()).unwrap();
             stdin.flush().unwrap();
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            let mut asked = String::new();
-            stdout.read_line(&mut asked).unwrap();
-            let stderr = || fs::read_to_string(&log).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut asked = String::new();
+                let res = stdout.read_line(&mut asked).map(|_| (asked, stdout));
+                let _ = tx.send(res);
+            });
+            let stderr = || fs::read_to_string(&log).unwrap_or_default();
+            let (asked, mut stdout) = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(res) => {
+                    reader.join().unwrap();
+                    res.unwrap()
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdin);
+                    let _ = reader.join();
+                    panic!(
+                        "{label}: timed out waiting for publication notice ({err}):\n{}",
+                        stderr()
+                    );
+                }
+            };
             assert_eq!(
                 asked,
                 "{\"notice\":\"publishing\"}\n",
@@ -1741,8 +1761,27 @@ mod in_place {
                 stdin.write_all(b"{\"publish\":true}\n").unwrap();
             }
             drop(stdin);
-            let mut answer = String::new();
-            stdout.read_to_string(&mut answer).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut answer = String::new();
+                let res = stdout.read_to_string(&mut answer).map(|_| answer);
+                let _ = tx.send(res);
+            });
+            let answer = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(res) => {
+                    reader.join().unwrap();
+                    res.unwrap()
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    panic!(
+                        "{label}: timed out waiting for fast-path answer ({err}):\n{}",
+                        stderr()
+                    );
+                }
+            };
             let status = child.wait().unwrap();
             let stderr = stderr();
             if grant {
