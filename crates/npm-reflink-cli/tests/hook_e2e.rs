@@ -10555,8 +10555,8 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
 }
 
 /// The linked `loadActual` skip accepts only an unfiltered local `install-strategy=linked`
-/// `reify()` on a `reify.js` whose `#buildLinkedActualForDiff` discards `actualTree`'s children
-/// and overwrites `this.actualTree = this.idealTree`.
+/// `reify()` on a `reify.js` whose every `actualTree` reference is an audited root-only site, and
+/// falls back when a new consumer appears anywhere in the file.
 #[test]
 fn hook_linked_load_actual_skip_guards_and_feature_check() {
     const SCRIPT: &str = r#"
@@ -10568,86 +10568,268 @@ const {
   canSkipLinkedLoadActual,
 } = require(process.argv[1]);
 
-const baseReify = [
-  'class Reifier {',
-  '  async reify () {',
-  '    this.#linkedActualForDiff = this.#buildLinkedActualForDiff(',
-  '      this.idealTree, this.actualTree',
-  '    )',
-  '    this.diff = Diff.calculate({',
-  '      actual: this.#linkedActualForDiff || this.actualTree,',
-  '      ideal: this.idealTree,',
-  '    })',
-  '    this.actualTree = this.idealTree',
-  '  }',
-  '  #buildLinkedActualForDiff (idealTree, actualTree) {',
-  '    const combined = new Map()',
-  '    for (const child of idealTree.children.values()) {',
-  '      combined.set(child.path, child)',
-  '    }',
-  '    const origGet = actualTree.children.get.bind(actualTree.children)',
-  '    combined.get = (k) => origGet(k)',
-  '    const wrapper = actualTree.isLink ? new IsolatedLink(actualTree) : new IsolatedNode(actualTree)',
-  '    wrapper.binPaths = actualTree.binPaths',
-  '    wrapper.children = combined',
-  '    wrapper.edgesOut = actualTree.edgesOut',
-  '    // The actualTree.fsChildren comment must not trip the check.',
-  '    wrapper.fsChildren = new Set()',
-  '    wrapper.integrity = actualTree.integrity',
-  '    wrapper.inventory = actualTree.inventory',
-  '    return wrapper',
-  '  }',
-  '}',
-].join('\n');
+// Mirrors the `actualTree` sites audited in npm 10.9.11, 11.19.1, 11.21.3 and 12.2.3 `reify.js`.
+const baseReify = String.raw`'use strict'
+const _loadTrees = Symbol('loadTrees')
+const _diffTrees = Symbol('diffTrees')
+// A line comment naming this.actualTree.children must not reject.
+/* A block comment naming actualTree.inventory.values() must not reject. */
+class Reifier {
+  #linkedActualForDiff = null
+
+  async reify (options = {}) {
+    const linked = !this.options.global &&
+      (options.installStrategy || this.options.installStrategy) === 'linked'
+    await this[_loadTrees](options)
+
+    const oldTree = this.idealTree
+    if (linked) {
+      // swap out the tree with the isolated tree
+      this.idealTree = await this.createIsolatedTree()
+      if (this.actualTree) {
+        this.#linkedActualForDiff = this.#buildLinkedActualForDiff(
+          this.idealTree, this.actualTree
+        )
+      }
+    }
+    try {
+      await this[_diffTrees]()
+      await this.#reifyPackages()
+    } finally {
+      this.#linkedActualForDiff = null
+    }
+
+    // Then we move the entire idealTree over to this.actualTree, and
+    // save the hidden lockfile.
+    if (this.diff && this.diff.filterSet.size && !linked) {
+      for (const [loc] of this.idealTree.inventory.entries()) {
+        const actual = this.actualTree.inventory.get(loc)
+        if (actual) {
+          actual.root = this.idealTree
+        }
+      }
+      for (const [loc, actual] of this.actualTree.inventory.entries()) {
+        actual.root = this.idealTree
+      }
+    }
+
+    this.actualTree = this.idealTree
+    this.idealTree = null
+
+    if (!this.options.global && !this.options.dryRun) {
+      await this.actualTree.meta.save()
+      const { path, package: pkg } = this.actualTree.target
+      log.info('run', pkg._id, path)
+    }
+    return treeCheck(this.actualTree)
+  }
+
+  [_loadTrees] (options) {
+    const registry = 'https://registry.npmjs.org/'
+    return this.buildIdealTree({ ...options, registry })
+      .then(() => this.loadActual({ ignoreMissing: true }))
+  }
+
+  [_diffTrees] () {
+    const includeWorkspaces = this.options.workspacesEnabled
+    const includeRootDeps = !includeWorkspaces
+      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0
+
+    const filterNodes = []
+    if (this.options.global && this.explicitRequests.size) {
+      const idealTree = this.idealTree.target
+      const actualTree = this.actualTree.target
+      for (const { name } of this.explicitRequests) {
+        const actual = actualTree.children.get(name)
+        if (actual) {
+          filterNodes.push(actual)
+        }
+      }
+    } else {
+      if (includeWorkspaces) {
+        for (const ws of this.options.workspaces) {
+          // Those nodes have root===actualTree, not root===linkedActualForDiff.
+          if (!this.#linkedActualForDiff) {
+            const actual = this.actualTree.children.get(ws)
+            if (actual) {
+              filterNodes.push(actual)
+            }
+          }
+        }
+      }
+      if (includeRootDeps) {
+        // Skip the actual tree under the linked diff wrapper.
+        const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]
+        for (const tree of trees) {
+          for (const { type, to } of tree.edgesOut.values()) {
+            if (type !== 'workspace' && to) {
+              filterNodes.push(to)
+            }
+          }
+        }
+      }
+    }
+
+    this.diff = Diff.calculate({
+      filterNodes,
+      actual: this.#linkedActualForDiff || this.actualTree,
+      ideal: this.idealTree,
+    })
+  }
+
+  #storeKey (node) {
+    const storeRe = /^(.*\/\.store\/.+?)\/node_modules\//
+    return node.location.replace(/\\/g, '/').match(storeRe)
+  }
+
+  #buildLinkedActualForDiff (idealTree, actualTree) {
+    const combined = new Map()
+    for (const child of idealTree.children.values()) {
+      combined.set(child.path, child)
+    }
+    const origGet = actualTree.children.get.bind(actualTree.children)
+    combined.get = (k) => origGet(k)
+    let wrapper
+    /* istanbul ignore next - untested! */
+    if (actualTree.isLink) {
+      wrapper = new IsolatedLink(actualTree)
+    } else {
+      wrapper = new IsolatedNode(actualTree)
+    }
+    wrapper.binPaths = actualTree.binPaths
+    wrapper.children = combined
+    wrapper.edgesOut = actualTree.edgesOut
+    // The actualTree.fsChildren comment must not reject.
+    wrapper.fsChildren = new Set()
+    wrapper.integrity = actualTree.integrity
+    wrapper.inventory = actualTree.inventory
+    return wrapper
+  }
+}
+`;
+
+const loadTreesCall = '    await this[_loadTrees](options)\n';
+const assignIdeal = '    this.actualTree = this.idealTree\n';
+// Applies `from` -> `to` to `source`, failing if `from` is missing so a stale case can't pass.
+function edit(source, from, to) {
+  assert.ok(source.includes(from), `missing ${JSON.stringify(from)}`);
+  return source.replace(from, to);
+}
 
 assert.equal(reifyIgnoresLinkedActualChildren(baseReify), true);
+assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(/\n/g, '\r\n')), true);
 assert.equal(reifyIgnoresLinkedActualChildren(''), false);
 assert.equal(reifyIgnoresLinkedActualChildren(null), false);
 assert.equal(
   reifyIgnoresLinkedActualChildren(baseReify.replace('#buildLinkedActualForDiff', '#other')),
   false,
 );
-assert.equal(
-  reifyIgnoresLinkedActualChildren(
-    baseReify.replace('wrapper.fsChildren = new Set()', 'wrapper.fsChildren = actualTree.fsChildren'),
+
+// Other shapes seen in audited releases still pass: a comment naming `actualTree` after the
+// load, npm 10.9's `linked` definition and its root-deps loop behind `includeRootDeps`.
+const npm109RootDeps = edit(
+  baseReify,
+  '        const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]\n        for (const tree of trees) {\n',
+  '        for (const tree of [this.idealTree, this.actualTree]) {\n',
+);
+for (const ok of [
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    /* this.actualTree.children */\n`),
+  edit(
+    baseReify,
+    'const linked = !this.options.global &&\n      (options.installStrategy',
+    'const linked = (options.installStrategy',
   ),
-  false,
-);
-assert.equal(
-  reifyIgnoresLinkedActualChildren(
-    baseReify.replace(
-      'const combined = new Map()',
-      'const combined = new Map(); for (const c of actualTree.children.values()) {}',
-    ),
-  ),
-  false,
-);
-assert.equal(
-  reifyIgnoresLinkedActualChildren(
-    baseReify.replace(
-      'const combined = new Map()',
-      'const combined = new Map(); actualTree.inventory.get("foo")',
-    ),
-  ),
-  false,
-);
-assert.equal(
-  reifyIgnoresLinkedActualChildren(baseReify.replace('this.actualTree = this.idealTree', '')),
-  false,
-);
-assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(/\n/g, '\r\n')), true);
-for (const [from, to] of [
-  ['const combined = new Map()', 'const combined = new Map(); const { fsChildren } = actualTree'],
-  ['wrapper.integrity = actualTree.integrity', 'wrapper.integrity = actualTree?.integrity'],
-  ['wrapper.inventory = actualTree.inventory', 'wrapper.inventory = actualTree.inventory.values()'],
-  ['wrapper.edgesOut = actualTree.edgesOut', 'wrapper.edgesOut = actualTree["children"]'],
-  ['new IsolatedNode(actualTree)', 'new IsolatedNode(actualTree, actualTree.fsChildren)'],
+  npm109RootDeps,
 ]) {
-  assert.ok(baseReify.includes(from), from);
-  assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(from, to)), false, to);
+  assert.equal(reifyIgnoresLinkedActualChildren(ok), true, ok);
 }
 
-// Real npm check when an npm dir is provided.
+// A consumer of `actualTree` the audit didn't cover would see only the root: reject.
+for (const bad of [
+  // Pullfrog's case: a read right after the trees load, outside `#buildLinkedActualForDiff`.
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
+  // A read in another method, or a new method.
+  edit(
+    baseReify,
+    "    const registry = 'https://registry.npmjs.org/'\n",
+    "    const registry = 'https://registry.npmjs.org/'; const kids = this.actualTree.children\n",
+  ),
+  edit(
+    baseReify,
+    '  [_diffTrees] () {\n',
+    '  #countActual () {\n    return this.actualTree.inventory.size\n  }\n\n  [_diffTrees] () {\n',
+  ),
+  // A read before `this.actualTree = this.idealTree`.
+  edit(
+    baseReify,
+    '      await this.#reifyPackages()\n',
+    '      await this.#reifyPackages()\n      this.actualTree.children.size\n',
+  ),
+  edit(baseReify, assignIdeal, `    void this.actualTree.children\n${assignIdeal}`),
+  // `this.actualTree` replaced again after the ideal tree, or replaced only sometimes.
+  edit(baseReify, '    this.idealTree = null\n', '    this.idealTree = null\n    this.actualTree = oldTree\n'),
+  edit(baseReify, assignIdeal, `    if (!linked) {\n  ${assignIdeal}    }\n`),
+  // Guards dropped from the reconciliation block and the `[_diffTrees]` sites.
+  edit(
+    baseReify,
+    'if (this.diff && this.diff.filterSet.size && !linked) {',
+    'if (this.diff && this.diff.filterSet.size) {',
+  ),
+  edit(baseReify, 'if (!this.#linkedActualForDiff) {', 'if (true) {'),
+  edit(
+    baseReify,
+    'this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]',
+    '[this.idealTree, this.actualTree]',
+  ),
+  edit(
+    npm109RootDeps,
+    '      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0\n',
+    '      || this.options.workspaces.length > 0\n',
+  ),
+  edit(
+    baseReify,
+    '    const filterNodes = []\n',
+    '    const filterNodes = [this.actualTree.target]\n',
+  ),
+  edit(
+    baseReify,
+    'actual: this.#linkedActualForDiff || this.actualTree,',
+    'actual: this.actualTree,',
+  ),
+  // The wrapper built only for some linked installs, or dropped before the diff.
+  edit(baseReify, '    if (linked) {\n', '    if (linked && this.options.audit) {\n'),
+  edit(
+    baseReify,
+    '      await this[_diffTrees]()\n',
+    '      this.#linkedActualForDiff = null\n      await this[_diffTrees]()\n',
+  ),
+  // Comment syntax inside a comment, string, regex or template must not hide code.
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    // /*\n    this.actualTree.children.size\n    // */\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const u = 'http://x'; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const re = /\\/\\//; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const t = \`\${'//'}\`; this.actualTree.children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    this['actualTree'].children.size\n`),
+  edit(baseReify, loadTreesCall, `${loadTreesCall}    const { actualTree } = this\n`),
+  `${baseReify}/* unterminated`,
+  `${baseReify}const s = 'unterminated\n`,
+  // `#buildLinkedActualForDiff` reading more than the root.
+  edit(baseReify, 'wrapper.fsChildren = new Set()', 'wrapper.fsChildren = actualTree.fsChildren'),
+  edit(
+    baseReify,
+    'const combined = new Map()',
+    'const combined = new Map(); for (const c of actualTree.children.values()) {}',
+  ),
+  edit(baseReify, 'const combined = new Map()', 'const combined = new Map(); actualTree.inventory.get("foo")'),
+  edit(baseReify, 'const combined = new Map()', 'const combined = new Map(); const { fsChildren } = actualTree'),
+  edit(baseReify, 'wrapper.integrity = actualTree.integrity', 'wrapper.integrity = actualTree?.integrity'),
+  edit(baseReify, 'wrapper.inventory = actualTree.inventory', 'wrapper.inventory = actualTree.inventory.values()'),
+  edit(baseReify, 'wrapper.edgesOut = actualTree.edgesOut', 'wrapper.edgesOut = actualTree["children"]'),
+  edit(baseReify, 'new IsolatedNode(actualTree)', 'new IsolatedNode(actualTree, actualTree.fsChildren)'),
+]) {
+  assert.equal(reifyIgnoresLinkedActualChildren(bad), false, bad);
+}
+
+// The active npm's own `reify.js`, as shipped and with the same kind of new consumer added.
 const npmDir = process.argv[2];
 if (npmDir) {
   const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
@@ -10658,6 +10840,19 @@ if (npmDir) {
     hasBuilder,
     'feature detector must match #buildLinkedActualForDiff presence on active npm',
   );
+  if (hasBuilder) {
+    for (const bad of [
+      edit(realReify, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
+      edit(
+        realReify,
+        '  [_loadTrees] (options) {\n',
+        '  [_loadTrees] (options) {\n    void this.actualTree?.inventory.size\n',
+      ),
+      edit(realReify, `\n${assignIdeal}`, `\n    void this.actualTree.children.size\n${assignIdeal}`),
+    ]) {
+      assert.equal(reifyIgnoresLinkedActualChildren(bad), false, 'real reify.js with a new consumer');
+    }
+  }
 }
 
 // Runtime eligibility guard checks.

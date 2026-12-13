@@ -4186,33 +4186,359 @@ function preloadIsolatedReifier(fs, path, npmDir) {
   debugLog('getKey cache applied');
 }
 
-// Whether Arborist's `reify.js` discards `actualTree`'s children during `install-strategy=linked`
-// via `#buildLinkedActualForDiff` and replaces `this.actualTree` with `this.idealTree` at the end.
-// Verified on npm 10.9.11, 11.21.3, and 12.2.3; npm 10.0.0 lacks `#buildLinkedActualForDiff` and
-// returns false. Read-only feature check — does not patch Arborist's source.
+// Keywords after which a `/` starts a regular expression literal instead of a division.
+const REGEX_AFTER_KEYWORDS = new Set([
+  'await',
+  'case',
+  'delete',
+  'do',
+  'else',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'return',
+  'throw',
+  'typeof',
+  'void',
+  'yield',
+]);
+
+// Returns `source` with `//` and `/* */` comments removed (a multi-line block comment keeps its
+// newlines) and trailing spaces trimmed from every line. Strings, templates and regular
+// expressions are copied as-is, so a `//` inside one can't hide the code after it. Returns null
+// when the source ends inside a string, template, regular expression, comment or open brace.
+function stripJsComments(source) {
+  const n = source.length;
+  const special = /[/'"`{}]/g;
+  const braces = [];
+  let out = '';
+  let i = 0;
+  while (i < n) {
+    special.lastIndex = i;
+    const found = special.exec(source);
+    if (!found) {
+      out += source.slice(i);
+      break;
+    }
+    out += source.slice(i, found.index);
+    i = found.index;
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      const nl = source.indexOf('\n', i);
+      i = nl === -1 ? n : nl;
+    } else if (c === '/' && next === '*') {
+      const close = source.indexOf('*/', i + 2);
+      if (close === -1) {
+        return null;
+      }
+      const comment = source.slice(i, close + 2);
+      out += comment.includes('\n') ? comment.replace(/[^\n]/g, '') : ' ';
+      i = close + 2;
+    } else if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < n && source[j] !== c) {
+        if (source[j] === '\n') {
+          return null;
+        }
+        j += source[j] === '\\' ? 2 : 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '`' || (c === '}' && braces[braces.length - 1] === '`')) {
+      if (c === '}') {
+        braces.pop();
+      }
+      let j = i + 1;
+      while (j < n && source[j] !== '`' && !(source[j] === '$' && source[j + 1] === '{')) {
+        j += source[j] === '\\' ? 2 : 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      if (source[j] === '`') {
+        out += source.slice(i, j + 1);
+        i = j + 1;
+      } else {
+        braces.push('`');
+        out += source.slice(i, j + 2);
+        i = j + 2;
+      }
+    } else if (c === '/' && regexMayStartAfter(out)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n && (inClass || source[j] !== '/')) {
+        if (source[j] === '\n') {
+          return null;
+        }
+        if (source[j] === '\\') {
+          j += 1;
+        } else if (source[j] === '[') {
+          inClass = true;
+        } else if (source[j] === ']') {
+          inClass = false;
+        }
+        j += 1;
+      }
+      if (j >= n) {
+        return null;
+      }
+      j += 1;
+      while (j < n && /[a-z]/i.test(source[j])) {
+        j += 1;
+      }
+      out += source.slice(i, j);
+      i = j;
+    } else {
+      if (c === '{') {
+        braces.push('{');
+      } else if (c === '}' && braces.pop() !== '{') {
+        return null;
+      }
+      out += c;
+      i += 1;
+    }
+  }
+  if (braces.length !== 0) {
+    return null;
+  }
+  return out.replace(/[ \t]+$/gm, '');
+}
+
+// Whether a `/` after the code in `out` starts a regular expression rather than a division:
+// after an operator, an opening bracket, a statement boundary or a keyword such as `return`.
+function regexMayStartAfter(out) {
+  let k = out.length - 1;
+  while (k >= 0 && /\s/.test(out[k])) {
+    k -= 1;
+  }
+  if (k < 0) {
+    return true;
+  }
+  if (/[\w$#]/.test(out[k])) {
+    let start = k;
+    while (start > 0 && /[\w$#]/.test(out[start - 1])) {
+      start -= 1;
+    }
+    return REGEX_AFTER_KEYWORDS.has(out.slice(start, k + 1));
+  }
+  return '(,=:[!&|?{};+-*%<>~^'.includes(out[k]);
+}
+
+// The body of the class method whose header line is `header`, which must appear exactly once,
+// starting with the header's newline. npm's `reify.js` indents methods by two spaces, so the
+// first `\n  }\n` after the header closes the body.
+function reifyMethodSpan(code, header) {
+  const start = code.indexOf(header);
+  if (start === -1 || code.indexOf(header, start + 1) !== -1) {
+    return null;
+  }
+  const bodyStart = start + header.length;
+  const end = code.indexOf('\n  }\n', bodyStart - 1);
+  if (end === -1) {
+    return null;
+  }
+  return { start, end: end + '\n  }'.length, body: code.slice(bodyStart - 1, end) };
+}
+
+// Removes every match of `re` (global) from `text`; returns the rest and the match count.
+function dropAll(text, re) {
+  let count = 0;
+  const rest = text.replace(re, () => {
+    count += 1;
+    return '';
+  });
+  return { rest, count };
+}
+
+// The block of the 4-space-indented statement whose opening line matches `guard` within a method
+// body, up to its closing `\n    }` line (or `\n    } else {`). Returns null when absent.
+function reifyStatementBlock(body, guard, close = '\n    }\n') {
+  const m = guard.exec(body);
+  if (!m) {
+    return null;
+  }
+  const from = m.index + m[0].length;
+  const end = body.indexOf(close, from - 1);
+  if (end === -1) {
+    return null;
+  }
+  return { start: m.index, end: end + close.length, block: body.slice(from, end) };
+}
+
+// Whether Arborist's `reify.js` only reads the root of `this.actualTree` during an unfiltered,
+// non-global `install-strategy=linked` reify. The linked loadActual skip hands reify a root-only
+// `actualTree`, so every `actualTree` reference in the whole file, comments aside, must be one
+// of the sites audited on npm 10.9.11, 11.19.1, 11.21.3 and 12.2.3:
+//   - `reify()` passes it to `#buildLinkedActualForDiff` inside `if (linked)`, and reads it in
+//     the `filterSet.size && !linked` reconciliation block, which linked installs skip;
+//   - after `this.actualTree = this.idealTree`, `reify()` reads only the ideal tree;
+//   - `[_diffTrees]` reads it in the global block, under `!this.#linkedActualForDiff`, behind
+//     `includeRootDeps` (false without workspace filters) and as the `Diff.calculate` fallback;
+//   - `#buildLinkedActualForDiff` reads only root properties and replaces the children.
+// Any other reference, in these methods or elsewhere, rejects: a new consumer would see only the
+// root. npm 10.0.0 has no `#buildLinkedActualForDiff` and rejects. Read-only feature check; it
+// does not patch Arborist's source.
 function reifyIgnoresLinkedActualChildren(text) {
   if (typeof text !== 'string') {
     return false;
   }
   // Line endings don't change what the code does; accept a CRLF checkout too.
-  const source = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
-  if (
-    !source.includes('this.#linkedActualForDiff = this.#buildLinkedActualForDiff(') ||
-    !source.includes('actual: this.#linkedActualForDiff || this.actualTree,') ||
-    !source.includes('this.actualTree = this.idealTree')
-  ) {
+  const code = stripJsComments(text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text);
+  if (code === null) {
     return false;
   }
-  const marker = '  #buildLinkedActualForDiff (idealTree, actualTree) {\n';
-  const start = source.indexOf(marker);
-  if (start === -1 || source.indexOf(marker, start + marker.length) !== -1) {
+  const reify = reifyMethodSpan(code, '\n  async reify (options = {}) {\n');
+  const diffTrees = reifyMethodSpan(code, '\n  [_diffTrees] () {\n');
+  const builder = reifyMethodSpan(
+    code,
+    '\n  #buildLinkedActualForDiff (idealTree, actualTree) {\n',
+  );
+  if (!reify || !diffTrees || !builder) {
     return false;
   }
-  const end = source.indexOf('\n  }\n', start + marker.length);
-  if (end === -1) {
+  const spans = [reify, diffTrees, builder].sort((a, b) => a.start - b.start);
+  if (spans[0].end > spans[1].start || spans[1].end > spans[2].start) {
     return false;
   }
-  const body = source.slice(start + marker.length, end);
+  let outside = code.slice(0, spans[0].start);
+  for (let k = 0; k < spans.length; k += 1) {
+    outside += code.slice(spans[k].end, k + 1 < spans.length ? spans[k + 1].start : code.length);
+  }
+  if (/\bactualTree\b/.test(outside)) {
+    return false;
+  }
+  return (
+    reifyBodyReadsOnlyRoot(reify.body) &&
+    diffTreesReadsOnlyRoot(diffTrees.body) &&
+    builderReadsOnlyRoot(builder.body)
+  );
+}
+
+// `linked` as npm 10.9 (no `!this.options.global &&`) and npm 11 and later define it in `reify()`.
+const REIFY_LINKED_DEFINITION = new RegExp(
+  String.raw`\n {4}const linked = (?:!this\.options\.global &&\s+)?` +
+    String.raw`\(options\.installStrategy \|\| this\.options\.installStrategy\) === 'linked'\n`,
+);
+
+// `if (linked) {` whose direct child, after any lines nested deeper, builds the diff wrapper.
+const REIFY_LINKED_BUILD_CALL = new RegExp(
+  String.raw`\n {4}if \(linked\) \{\n(?:(?: {6}[^\n]*)?\n)*?` +
+    String.raw` {6}if \(this\.actualTree\) \{\n` +
+    String.raw` {8}this\.#linkedActualForDiff = this\.#buildLinkedActualForDiff\(\n` +
+    String.raw` {10}this\.idealTree, this\.actualTree\n {8}\)\n {6}\}\n`,
+  'g',
+);
+
+// npm's `[_diffTrees]` definition of `includeRootDeps`: false unless `--workspaces=false` or a
+// workspace filter with `--include-workspace-root`.
+const DIFF_TREES_INCLUDE_ROOT_DEPS = [
+  '',
+  '    const includeWorkspaces = this.options.workspacesEnabled',
+  '    const includeRootDeps = !includeWorkspaces',
+  '      || this.options.includeWorkspaceRoot && this.options.workspaces.length > 0',
+  '',
+].join('\n');
+
+function reifyBodyReadsOnlyRoot(body) {
+  if (!REIFY_LINKED_DEFINITION.test(body)) {
+    return false;
+  }
+  const assign = '\n    this.actualTree = this.idealTree\n';
+  const at = body.indexOf(assign);
+  if (at === -1 || body.indexOf(assign, at + 1) !== -1) {
+    return false;
+  }
+  let before = body.slice(0, at);
+  const after = body.slice(at + assign.length);
+
+  // The wrapper must replace `actualTree` for every linked install, before the diff runs, and
+  // only be cleared after it.
+  const builds = [...before.matchAll(REIFY_LINKED_BUILD_CALL)];
+  const diffCalls = [...before.matchAll(/\n {4,6}await this\[_diffTrees\]\(\)\n/g)];
+  const diffCall = diffCalls.length === 1 ? diffCalls[0].index : -1;
+  if (builds.length !== 1 || diffCall < builds[0].index) {
+    return false;
+  }
+  for (const m of body.matchAll(/this\.#linkedActualForDiff\s*=(?!=)/g)) {
+    const value = m.index + m[0].length;
+    const isBuild = body.startsWith(' this.#buildLinkedActualForDiff(\n', value);
+    const isReset = body.startsWith(' null\n', value);
+    if (!isBuild && !(isReset && m.index > diffCall)) {
+      return false;
+    }
+  }
+  before = before.slice(0, builds[0].index) + before.slice(builds[0].index + builds[0][0].length);
+
+  const reconcile = reifyStatementBlock(
+    before,
+    /\n {4}if \(this\.diff && this\.diff\.filterSet\.size && !linked\) \{\n/,
+  );
+  if (reconcile) {
+    let block = reconcile.block;
+    block = dropAll(block, /\bthis\.actualTree\.inventory\.get\(loc\)/g).rest;
+    block = dropAll(block, /\bthis\.actualTree\.inventory\.entries\(\)/g).rest;
+    if (/\bactualTree\b/.test(block)) {
+      return false;
+    }
+    before = before.slice(0, reconcile.start) + before.slice(reconcile.end);
+  }
+  if (/\bactualTree\b/.test(before)) {
+    return false;
+  }
+
+  let rest = after;
+  rest = dropAll(rest, /\bthis\.actualTree\.meta\.save\(\)/g).rest;
+  rest = dropAll(rest, /\bthis\.actualTree\.target\b/g).rest;
+  rest = dropAll(rest, /\btreeCheck\(this\.actualTree\)/g).rest;
+  return !/\bactualTree\b/.test(rest);
+}
+
+function diffTreesReadsOnlyRoot(body) {
+  let rest = body;
+  const global = reifyStatementBlock(
+    rest,
+    /\n {4}if \(this\.options\.global && this\.explicitRequests\.size\) \{\n/,
+    '\n    } else {\n',
+  );
+  if (global) {
+    let block = global.block;
+    block = dropAll(block, /\bconst actualTree = this\.actualTree\.target\n/g).rest;
+    block = dropAll(block, /\bactualTree\.children\.get\(name\)/g).rest;
+    if (/\bactualTree\b/.test(block)) {
+      return false;
+    }
+    rest = rest.slice(0, global.start) + rest.slice(global.end);
+  }
+  const fallback = dropAll(rest, /\bactual: this\.#linkedActualForDiff \|\| this\.actualTree,/g);
+  if (fallback.count !== 1) {
+    return false;
+  }
+  rest = fallback.rest;
+  rest = dropAll(
+    rest,
+    /\bif \(!this\.#linkedActualForDiff\) \{\n\s*const actual = this\.actualTree\.children\.get\(ws\)\n/g,
+  ).rest;
+  rest = rest.replace(
+    'const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]\n',
+    '',
+  );
+  // npm 10.9 reads the actual root's edges whenever `includeRootDeps`, which is false for an
+  // install without `--workspaces=false` or a workspace filter.
+  if (body.includes(DIFF_TREES_INCLUDE_ROOT_DEPS)) {
+    rest = dropAll(
+      rest,
+      /\n {6}if \(includeRootDeps\) \{\n\s*for \(const tree of \[this\.idealTree, this\.actualTree\]\) \{\n/g,
+    ).rest;
+  }
+  return !/\bactualTree\b/.test(rest);
+}
+
+function builderReadsOnlyRoot(body) {
   if (
     !body.includes('const combined = new Map()') ||
     !body.includes('for (const child of idealTree.children.values())') ||
@@ -4221,18 +4547,16 @@ function reifyIgnoresLinkedActualChildren(text) {
   ) {
     return false;
   }
-  // Strip single-line comments so comments mentioning `actualTree` don't affect the check, then
-  // remove each use the root-only tree satisfies. Any other use of `actualTree` (a destructure, a
-  // call, `?.`, `[...]`, a deeper property such as `actualTree.inventory.values()`) rejects.
-  const code = body.replace(/\/\/[^\n]*/g, '');
-  const rest = code
+  // Remove each use the root-only tree satisfies. Any other use of `actualTree` (a destructure,
+  // a call, `?.`, `[...]`, a deeper property such as `actualTree.inventory.values()`) rejects.
+  const rest = body
     .replace(/\bactualTree\.children\.get\.bind\(actualTree\.children\)/g, '')
     .replace(/\bnew Isolated(?:Link|Node)\(actualTree\)/g, '')
     .replace(
       /\bactualTree\.(?:isLink|binPaths|edgesOut|integrity|inventory)\b(?!\s*(?:\??\.|\[|\())/g,
       '',
     );
-  return rest !== code && !/\bactualTree\b/.test(rest);
+  return rest !== body && !/\bactualTree\b/.test(rest);
 }
 
 // Whether an `Arborist.prototype.reify(options)` call is an unfiltered local `linked` install
