@@ -4808,24 +4808,47 @@ function isStringMap(value) {
   return true;
 }
 
-// `license` and `funding` as `metaFieldFromPkg` copies them from a manifest: a string, a
-// `{ type, url }`-style object, or a list of either.
-function isStringOrStringMapList(value) {
-  if (typeof value === 'string' || isStringMap(value)) {
+// Whether `value` (a parsed JSON value) has no `Object.prototype` member name as an object key
+// anywhere inside it. Used for manifest metadata fields that npm copies verbatim without reading.
+function hasNoProtoKeys(value) {
+  if (value === null || typeof value !== 'object') {
     return true;
   }
-  if (!Array.isArray(value)) {
-    return false;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!hasNoProtoKeys(item)) {
+        return false;
+      }
+    }
+    return true;
   }
-  for (const item of value) {
-    if (typeof item !== 'string' && !isStringMap(item)) {
+  for (const key of Object.keys(value)) {
+    if (OBJECT_PROTOTYPE_KEYS.has(key) || !hasNoProtoKeys(value[key])) {
       return false;
     }
   }
   return true;
 }
 
-// `{ [peer]: { optional: true } }`.
+// `license` and `funding` as `metaFieldFromPkg` copies them from a manifest: a string, an object
+// (such as `{ type, url }`, possibly with extra manifest fields), or a list of either.
+function isStringOrSafeObjectList(value) {
+  if (typeof value === 'string' || (isPlainJsonObject(value) && hasNoProtoKeys(value))) {
+    return true;
+  }
+  if (!Array.isArray(value)) {
+    return false;
+  }
+  for (const item of value) {
+    if (typeof item !== 'string' && !(isPlainJsonObject(item) && hasNoProtoKeys(item))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `{ [peer]: { optional?: boolean, ... } }`: npm copies `peerDependenciesMeta` verbatim from
+// manifests (preserving extra fields such as `reason`), and Arborist only reads `meta.optional`.
 function isPeerDependenciesMeta(value) {
   if (!isPlainJsonObject(value)) {
     return false;
@@ -4835,17 +4858,18 @@ function isPeerDependenciesMeta(value) {
     if (OBJECT_PROTOTYPE_KEYS.has(name) || !isPlainJsonObject(meta)) {
       return false;
     }
-    for (const key of Object.keys(meta)) {
-      if (OBJECT_PROTOTYPE_KEYS.has(key) || typeof meta[key] !== 'boolean') {
-        return false;
-      }
+    if (meta.optional !== undefined && typeof meta.optional !== 'boolean') {
+      return false;
+    }
+    if (!hasNoProtoKeys(meta)) {
+      return false;
     }
   }
   return true;
 }
 
-// A workspace pattern list, or `{ packages, nohoist? }` (`@npmcli/map-workspaces` throws on an
-// object without a `packages` array).
+// A workspace pattern list, or `{ packages, ... }` (`@npmcli/map-workspaces` reads `packages` and
+// throws on an object without a `packages` array; extra manifest fields are preserved verbatim).
 function isWorkspaces(value) {
   if (isStringArray(value)) {
     return true;
@@ -4853,12 +4877,7 @@ function isWorkspaces(value) {
   if (!isPlainJsonObject(value) || !isStringArray(value.packages)) {
     return false;
   }
-  for (const key of Object.keys(value)) {
-    if ((key !== 'packages' && key !== 'nohoist') || !isStringArray(value[key])) {
-      return false;
-    }
-  }
-  return true;
+  return hasNoProtoKeys(value);
 }
 
 // npm 12's `patched` record: `{ path, integrity }`.
@@ -4962,7 +4981,7 @@ function hiddenLockfileEntryLoadsCleanly(meta, isRoot = false) {
         break;
       case 'license':
       case 'funding':
-        if (!isStringOrStringMapList(value)) {
+        if (!isStringOrSafeObjectList(value)) {
           return false;
         }
         break;
