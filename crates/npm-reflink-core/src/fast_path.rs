@@ -1728,6 +1728,9 @@ fn run_fast_path_inner(
                     && (root_has_project_scripts(&manifests.root, &opts.cwd)
                         || !res.script_plan.is_empty()));
             if res.status == FastPathStatus::Noop {
+                if opts.post_resolve() && need_isolate {
+                    return Ok(emit_fallback(POST_RESOLVE_SCRIPTS_REASON, &timings));
+                }
                 if need_isolate {
                     let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                     isolate_hardlinked_packages(
@@ -1739,14 +1742,17 @@ fn run_fast_path_inner(
                     )?;
                 }
                 link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-                sync_noop_hidden_lockfile(
+                if !sync_noop_hidden_lockfile(
                     &opts.cwd,
                     &lockfile_raw,
                     &plan,
                     &manifests,
                     &mut res,
                     materializer.umask(),
-                )?;
+                    opts.post_resolve(),
+                )? {
+                    return Ok(emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON, &timings));
+                }
             }
             return Ok(res);
         }
@@ -4571,6 +4577,22 @@ fn build_noop_or_fallback(
     // lock.
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),
+        // Post-resolve runs must stay read-only before publication is granted; decline so npm's
+        // reify rewrites the Hidden Lockfile instead of mutating it without a grant.
+        Ok(true) if opts.post_resolve() => {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                    elapsed,
+                );
+            }
+            return Some(FastPathResult::fallback(
+                HIDDEN_LOCKFILE_FORMAT_REASON,
+                elapsed,
+            ));
+        }
         Ok(true) => {
             let guard = match lock_with {
                 Some(materializer) => {
@@ -5215,6 +5237,20 @@ fn revalidate_under_lock(
                 && (root_has_project_scripts(&manifests.root, &opts.cwd)
                     || !res.script_plan.is_empty()));
         if res.status == FastPathStatus::Noop {
+            if opts.post_resolve() && need_isolate {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(POST_RESOLVE_SCRIPTS_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    POST_RESOLVE_SCRIPTS_REASON,
+                    elapsed,
+                )));
+            }
             if need_isolate {
                 let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                 let _ = isolate_hardlinked_packages(
@@ -5226,22 +5262,37 @@ fn revalidate_under_lock(
                 );
             }
             link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-            sync_noop_hidden_lockfile(
+            if !sync_noop_hidden_lockfile(
                 &opts.cwd,
                 lockfile_raw,
                 plan,
                 manifests,
                 &mut res,
                 materializer.umask(),
-            )?;
+                opts.post_resolve(),
+            )? {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    HIDDEN_LOCKFILE_FORMAT_REASON,
+                    elapsed,
+                )));
+            }
         }
         return Ok(Some(res));
     }
     let reason = if is_install
         && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
     {
-        if !materializer.hardlinks_enabled()
-            || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+        if !opts.post_resolve()
+            && (!materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
         {
             let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
             let _ =
@@ -5272,9 +5323,10 @@ fn sync_noop_hidden_lockfile(
     manifests: &crate::lockfile::ProjectManifests<'_>,
     res: &mut FastPathResult,
     umask: Umask,
-) -> Result<(), FastPathError> {
+    post_resolve: bool,
+) -> Result<bool, FastPathError> {
     if !plan.has_unnormalized_bins || plan.nodes.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
@@ -5284,14 +5336,17 @@ fn sync_noop_hidden_lockfile(
     )?;
     let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
     if fs::read_to_string(&hidden_path).ok().as_deref() == Some(expected.as_str()) {
-        return Ok(());
+        return Ok(true);
+    }
+    if post_resolve {
+        return Ok(false);
     }
     if res.script_plan.is_empty() {
         write_hidden_lockfile(&hidden_path, &expected, umask)?;
     } else {
         res.hidden_lockfile_save = Some(expected);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Returns `true` when the root manifest declares any lifecycle script that npm runs during

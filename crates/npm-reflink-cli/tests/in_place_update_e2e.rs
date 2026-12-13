@@ -1807,6 +1807,79 @@ mod in_place {
                 );
             }
         }
+
+        // A post-resolve no-op whose Hidden Lockfile needs reformatting must stay read-only and
+        // decline rather than rewriting the Hidden Lockfile without a publication grant.
+        let dir = h.dir("noop-compact-hidden");
+        write_project(&dir, &old);
+        h.npm(&dir, true, &["ci"]);
+        let old_lock = old
+            .iter()
+            .find(|(rel, _)| rel == "package-lock.json")
+            .map(|(_, text)| text.clone())
+            .unwrap();
+        fs::remove_file(dir.join("package-lock.json")).unwrap();
+        let hidden_path = dir.join("node_modules/.package-lock.json");
+        let parsed_hidden: Value =
+            serde_json::from_str(&fs::read_to_string(&hidden_path).unwrap()).unwrap();
+        let compact_hidden = serde_json::to_string(&parsed_hidden).unwrap();
+        fs::write(&hidden_path, &compact_hidden).unwrap();
+        let log = dir.with_extension("stderr");
+        let mut child = fast_path_cli_cmd(
+            &dir,
+            &h.tmp.path().join("store"),
+            &dir.with_extension("cache"),
+            h.tmp.path(),
+            Some((&node, &npm_dir)),
+            &["--command", "install", "--resolved-lockfile-stdin"],
+            true,
+        )
+        .env("HOME", h.tmp.path().join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            write!(stdin, "{}\n{old_lock}", old_lock.len()).unwrap();
+            stdin.flush().unwrap();
+        }
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut answer = String::new();
+            let res = stdout.read_to_string(&mut answer).map(|_| answer);
+            let _ = tx.send(res);
+        });
+        let answer = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(res) => {
+                reader.join().unwrap();
+                res.unwrap()
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                panic!(
+                    "noop-compact-hidden: timed out waiting for answer ({err}):\n{}",
+                    fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+        };
+        let status = child.wait().unwrap();
+        let stderr = fs::read_to_string(&log).unwrap_or_default();
+        assert!(status.success(), "noop-compact-hidden:\n{stderr}");
+        let parsed: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            parsed["status"], "fallback",
+            "noop-compact-hidden:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&hidden_path).unwrap(),
+            compact_hidden,
+            "post-resolve no-op must not rewrite the Hidden Lockfile without a grant"
+        );
     }
 
     /// The post-resolve run fails at the Hidden Lockfile and rolls back: npm's reify installs the
