@@ -12,8 +12,9 @@
 //!   different version, a different integrity (or `resolved` without integrities), or a missing
 //!   `.bin` link makes it a change.
 //!
-//! The first version covers `install-strategy=hoisted` trees whose changes run no lifecycle
-//! script and touch no bundled dependency. Everything else falls back to npm.
+//! It covers `install-strategy=hoisted` trees whose changes run no lifecycle script and touch no
+//! bundled dependency, and `install-strategy=linked` trees ([`plan_linked_reconcile`]), where npm
+//! decides from what exists on disk instead. Everything else falls back to npm.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -102,6 +103,9 @@ fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
 /// while holding the project lock, so the tree can't change before the update publishes.
 pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     check_plan_supported(plan)?;
+    if plan.is_linked() {
+        return Err("install-strategy=linked updates through `plan_linked_reconcile`".to_owned());
+    }
     // npm replaces a symlinked `node_modules` with a folder and leaves its target alone; the
     // update would write into the target.
     if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
@@ -231,16 +235,411 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     Ok(delta)
 }
 
-/// The plans the first version of the in-place update leaves to npm.
+/// What an in-place update of an existing `install-strategy=linked` tree changes, as npm's reify
+/// decides it (`npm/cli` `v11.19.0` and later, through `v12.2.3`).
+///
+/// npm diffs the isolated ideal tree (every `.store` package and every link, flat) against a
+/// copy of itself holding only what exists on disk (`reify.js` `#buildLinkedActualForDiff`), so
+/// it never removes anything through the diff: a store package or link is `ADD`ed when it is
+/// missing, and a store package that exists is `CHANGE`d only when one of the `.bin` paths of the
+/// links to it is missing (`diff.js` `getAction`, where neither side has an integrity). It then
+/// sweeps whatever the new tree doesn't use (`#cleanOrphanedStoreEntries`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkedReconcile {
+    /// Store packages (`node_modules/.store/<key>/node_modules/<name>`) missing on disk (`ADD`).
+    pub added: BTreeSet<String>,
+    /// Store packages on disk that npm extracts again (`CHANGE`), because a `.bin` path of a link
+    /// to them is missing.
+    pub changed: BTreeSet<String>,
+    /// Links missing, dangling, or resolving somewhere else, which npm creates again (`ADD`).
+    pub links: BTreeSet<String>,
+    /// `.store` entries no store package uses, and top-level entries (symlinks into the project)
+    /// no link uses, which the sweep removes.
+    pub orphans: BTreeSet<String>,
+    /// `@scope` folders an orphan lives in, removed if the sweep leaves them empty.
+    pub scopes: BTreeSet<String>,
+    /// Each top-level `.bin` folder the sweep cleans, with the bin names of the links beside it,
+    /// for [`stale_bins`] once the update has linked its bins.
+    pub bin_dirs: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl LinkedReconcile {
+    /// Store packages the update materializes: every added or changed one.
+    pub fn materialized(&self) -> BTreeSet<&str> {
+        self.added
+            .iter()
+            .chain(&self.changed)
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// Folder of the `linked` store, relative to the project.
+const STORE_REL: &str = "node_modules/.store";
+
+/// Decides whether the Fast-Path can update the existing `install-strategy=linked` tree at `cwd`
+/// in place to `plan`, and what changes (see [`LinkedReconcile`]). `Err` says why npm must
+/// install instead.
+///
+/// Like [`plan_reconcile`], call it only for `npm install` over an existing tree that the no-op
+/// check found out of date, while holding the project lock. It reads every store package, link,
+/// top-level `node_modules` and `.bin` folder of the tree, and none of the packages' files.
+pub fn plan_linked_reconcile(cwd: &Path, plan: &Plan) -> Result<LinkedReconcile, String> {
+    check_plan_supported(plan)?;
+    let Some(linked) = plan.linked.as_deref() else {
+        return Err("the plan isn't install-strategy=linked".to_owned());
+    };
+    // npm replaces a symlinked `node_modules` with a folder and leaves its target alone; the
+    // update would write into the target.
+    if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
+        return Err("node_modules is not a folder".to_owned());
+    }
+    // Rejects any bin name or target that would leave its folder, before paths are built from them.
+    plan_bin_links(plan).map_err(|err| err.to_string())?;
+
+    let mut dirs = RealDirs {
+        cwd,
+        seen: BTreeMap::new(),
+    };
+    let mut delta = LinkedReconcile::default();
+
+    for node in &plan.nodes {
+        match &node.kind {
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {
+                dirs.parent_exists(&node.path)?;
+                if let Some(changed) = store_package_action(cwd, linked, node)? {
+                    let set = if changed {
+                        &mut delta.changed
+                    } else {
+                        &mut delta.added
+                    };
+                    set.insert(node.path.clone());
+                }
+            }
+            PlannedNodeKind::Link { link_target } => {
+                dirs.parent_exists(&node.path)?;
+                if !link_in_place(cwd, &node.path, link_target)? {
+                    delta.links.insert(node.path.clone());
+                }
+            }
+            PlannedNodeKind::Bundled { .. } => {
+                return Err(format!("`{}` is a bundled dependency", node.path));
+            }
+        }
+    }
+
+    // `#cleanOrphanedStoreEntries`: every `.store` entry, one level into `@scope` folders, that
+    // names no store package of the new tree.
+    let valid_keys: BTreeSet<&str> = linked
+        .store_containers
+        .iter()
+        .filter_map(|container| container.strip_prefix("node_modules/.store/"))
+        .collect();
+    if dirs.exists(STORE_REL)? {
+        for (name, file_type) in read_names(&cwd.join(STORE_REL))? {
+            if !name.starts_with('@') {
+                if !valid_keys.contains(name.as_str()) {
+                    delta.orphans.insert(format!("{STORE_REL}/{name}"));
+                }
+                continue;
+            }
+            // npm reads a scope through a symlink, which the sweep would then delete through.
+            if file_type.is_symlink() {
+                return Err(format!("`{STORE_REL}/{name}` is a symlink"));
+            }
+            if !file_type.is_dir() {
+                continue;
+            }
+            for (child, _) in read_names(&cwd.join(STORE_REL).join(&name))? {
+                let key = format!("{name}/{child}");
+                if !valid_keys.contains(key.as_str()) {
+                    delta.orphans.insert(format!("{STORE_REL}/{key}"));
+                    delta.scopes.insert(format!("{STORE_REL}/{name}"));
+                }
+            }
+        }
+    }
+
+    // `#cleanOrphanedTopLevelLinks` and `#cleanStaleBinLinks` over the project's and every
+    // workspace's `node_modules`: the entries and bin names of the links that live there.
+    let mut top: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    top.entry("node_modules".to_owned()).or_default();
+    for ws_rel in linked.workspaces.keys() {
+        top.entry(format!("{ws_rel}/node_modules")).or_default();
+    }
+    for node in &plan.nodes {
+        if !matches!(node.kind, PlannedNodeKind::Link { .. }) || node.path.contains("/.store/") {
+            continue;
+        }
+        let Some(idx) = node.path.rfind("node_modules/") else {
+            continue;
+        };
+        let dir = format!("{}node_modules", &node.path[..idx]);
+        let rest = &node.path[idx + "node_modules/".len()..];
+        let mut segments = rest.split('/');
+        let first = segments.next().unwrap_or_default();
+        let entry = match segments.next() {
+            Some(name) if first.starts_with('@') => format!("{first}/{name}"),
+            _ => first.to_owned(),
+        };
+        let (entries, bins) = top.entry(dir).or_default();
+        entries.insert(entry);
+        bins.extend(node.bins.keys().cloned());
+    }
+    let project = lexical_normalize(cwd);
+    for (dir, (valid, bins)) in top {
+        let bin_dir = format!("{dir}/.bin");
+        if dirs.exists(&dir)? {
+            for (name, file_type) in read_names(&cwd.join(&dir))? {
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !name.starts_with('@') {
+                    if !valid.contains(&name) && is_orphan(&project, &dir, &name, file_type, cwd)? {
+                        delta.orphans.insert(format!("{dir}/{name}"));
+                    }
+                    continue;
+                }
+                if file_type.is_symlink() {
+                    return Err(format!("`{dir}/{name}` is a symlink"));
+                }
+                if !file_type.is_dir() {
+                    continue;
+                }
+                for (child, child_type) in read_names(&cwd.join(&dir).join(&name))? {
+                    let key = format!("{name}/{child}");
+                    if !valid.contains(&key) && is_orphan(&project, &dir, &key, child_type, cwd)? {
+                        delta.orphans.insert(format!("{dir}/{key}"));
+                        delta.scopes.insert(format!("{dir}/{name}"));
+                    }
+                }
+            }
+            // npm's `rm` of a folder in `.bin` fails with a warning; leave that to npm.
+            if dirs.exists(&bin_dir)? {
+                for (name, file_type) in read_names(&cwd.join(&bin_dir))? {
+                    if file_type.is_dir() {
+                        return Err(format!("`{bin_dir}/{name}` is a folder"));
+                    }
+                }
+            }
+        }
+        delta.bin_dirs.insert(bin_dir, bins);
+    }
+
+    // Every `.bin` folder the update links into must be a real one.
+    let materialized = delta.materialized();
+    for bin in
+        crate::bin_links::plan_rebuild_bins(plan, &materialized).map_err(|err| err.to_string())?
+    {
+        dirs.exists(&bin.bin_dir_rel)?;
+    }
+    Ok(delta)
+}
+
+/// `getAction` for a store package of the new tree: `None` keeps it, `Some(false)` adds it, and
+/// `Some(true)` changes it.
+fn store_package_action(
+    cwd: &Path,
+    linked: &crate::linked::LinkedPlanMeta,
+    node: &PlannedNode,
+) -> Result<Option<bool>, String> {
+    match fs::symlink_metadata(cwd.join(&node.path)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+        Err(err) => return Err(format!("`{}` can't be read ({err})", node.path)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("store package `{}` is not a folder", node.path));
+        }
+        Ok(_) => {}
+    }
+    // `isolated-reifier.js` `#processDeps` gives the store package the `.bin` paths of every link
+    // to it, and `getAction` checks each with `existsSync`, which follows the link.
+    let links = linked
+        .store_package_link_paths
+        .get(&node.path)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let bins_exist = links
+        .iter()
+        .filter_map(|link| split_nm_dir_and_entry(link))
+        .all(|(nm_dir, _)| {
+            node.bins
+                .keys()
+                .all(|name| fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok())
+        });
+    Ok((!bins_exist).then_some(true))
+}
+
+/// Whether npm keeps the link at `path` to `target` (`#buildLinkedActualForDiff`): it exists, a
+/// store link's target exists, and both resolve to the same folder. npm removes anything else at
+/// `path` and links it again.
+fn link_in_place(cwd: &Path, path: &str, target: &str) -> Result<bool, String> {
+    let link_abs = cwd.join(path);
+    match fs::symlink_metadata(&link_abs) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("`{path}` can't be read ({err})")),
+        // npm removes it, such as a package folder an install with another strategy left.
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            return Err(format!("`{path}` is not a link"));
+        }
+        Ok(_) => {}
+    }
+    // The link text npm writes resolves to the target lexically, since the caller found every
+    // folder above `path` to be a real one: a link that exists with it needs no `realpath`.
+    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let expected = crate::bin_links::relative_posix_path(parent, target);
+    if fs::read_link(&link_abs).is_ok_and(|text| text == Path::new(&expected)) {
+        return Ok(fs::metadata(&link_abs).is_ok());
+    }
+    let Ok(link_real) = fs::canonicalize(&link_abs) else {
+        return Ok(false);
+    };
+    let target_abs = cwd.join(target);
+    match fs::canonicalize(&target_abs) {
+        Ok(target_real) => Ok(link_real == target_real),
+        Err(_) if target.starts_with("node_modules/.store/") => Ok(false),
+        // npm's `realpathSync` throws.
+        Err(_) => Err(format!("the target of link `{path}` is missing")),
+    }
+}
+
+/// `isOrphan` in `#cleanOrphanedTopLevelLinks` for the entry `key` of the top-level folder `dir`:
+/// a symlink resolving inside the project. npm also removes a package folder there, which a
+/// `hoisted` install leaves; that switch of strategies is left to npm.
+fn is_orphan(
+    project: &Path,
+    dir: &str,
+    key: &str,
+    file_type: fs::FileType,
+    cwd: &Path,
+) -> Result<bool, String> {
+    let path = cwd.join(dir).join(key);
+    if file_type.is_dir() {
+        if fs::metadata(path.join("package.json")).is_ok() {
+            return Err(format!("`{dir}/{key}` is a package folder npm removes"));
+        }
+        return Ok(false);
+    }
+    if !file_type.is_symlink() {
+        return Ok(false);
+    }
+    let target = fs::read_link(&path).map_err(|err| format!("`{dir}/{key}` ({err})"))?;
+    let inside = |project: &Path| {
+        let link_dir = match key.rsplit_once('/') {
+            Some((scope, _)) => project.join(dir).join(scope),
+            None => project.join(dir),
+        };
+        let resolved = lexical_normalize(&link_dir.join(&target));
+        resolved != project && resolved.starts_with(project)
+    };
+    if !target.is_absolute() {
+        return Ok(inside(project));
+    }
+    // npm compares an absolute target with its own project path, which may differ from `cwd` by
+    // symlinks: decide only when both spellings agree.
+    let real = fs::canonicalize(project).map_err(|err| format!("the project ({err})"))?;
+    match (inside(project), inside(&real)) {
+        (a, b) if a == b => Ok(a),
+        _ => Err(format!("`{dir}/{key}` links to an absolute path")),
+    }
+}
+
+/// The `.bin` entries npm's sweep removes after a `linked` install (`reify.js`
+/// `#cleanStaleBinLinks`): in each folder of `bin_dirs`, an entry whose name (without `.cmd` or
+/// `.ps1`) no link beside it declares, or that resolves to nothing.
+pub fn stale_bins(
+    cwd: &Path,
+    bin_dirs: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<Vec<String>, String> {
+    let mut stale = Vec::new();
+    for (bin_dir, valid) in bin_dirs {
+        let abs = cwd.join(bin_dir);
+        if fs::symlink_metadata(&abs).is_err() {
+            continue;
+        }
+        for (name, _) in read_names(&abs)? {
+            let base = name
+                .strip_suffix(".cmd")
+                .or_else(|| name.strip_suffix(".ps1"))
+                .unwrap_or(&name);
+            if !valid.contains(base) || fs::metadata(abs.join(&name)).is_err() {
+                stale.push(format!("{bin_dir}/{name}"));
+            }
+        }
+    }
+    stale.sort();
+    Ok(stale)
+}
+
+/// The names and types of the entries of the folder at `dir`.
+fn read_names(dir: &Path) -> Result<Vec<(String, fs::FileType)>, String> {
+    let entries = fs::read_dir(dir).map_err(|err| format!("`{}` ({err})", dir.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("`{}` ({err})", dir.display()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(format!("`{}` has a name that isn't UTF-8", dir.display()));
+        };
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("`{}/{name}` ({err})", dir.display()))?;
+        names.push((name, file_type));
+    }
+    Ok(names)
+}
+
+/// Checks, once per folder, that every folder an update writes under is a real one: npm writes
+/// through a symlinked folder, and the update would then change what it points at.
+struct RealDirs<'a> {
+    cwd: &'a Path,
+    /// Whether each folder checked so far exists.
+    seen: BTreeMap<String, bool>,
+}
+
+impl RealDirs<'_> {
+    /// Whether the folder at `rel` (POSIX, relative to `cwd`) exists, once it and each folder
+    /// above it that exists is known to be a real folder.
+    fn exists(&mut self, rel: &str) -> Result<bool, String> {
+        let mut end = 0;
+        for segment in rel.split('/') {
+            end += segment.len();
+            let prefix = &rel[..end];
+            end += 1;
+            let exists = match self.seen.get(prefix) {
+                Some(&exists) => exists,
+                None => {
+                    let exists = match fs::symlink_metadata(self.cwd.join(prefix)) {
+                        Ok(meta) if meta.is_dir() => true,
+                        Ok(_) => return Err(format!("`{prefix}` is not a folder")),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(err) => return Err(format!("`{prefix}` can't be read ({err})")),
+                    };
+                    self.seen.insert(prefix.to_owned(), exists);
+                    exists
+                }
+            };
+            if !exists {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Self::exists`] for the folder holding `rel`.
+    fn parent_exists(&mut self, rel: &str) -> Result<bool, String> {
+        match rel.rsplit_once('/') {
+            Some((parent, _)) => self.exists(parent),
+            None => Ok(true),
+        }
+    }
+}
+
+/// The plans the in-place update leaves to npm, whatever the install strategy.
 fn check_plan_supported(plan: &Plan) -> Result<(), String> {
     if !cfg!(unix) {
         return Err("in-place updates need Unix symlinks".to_owned());
     }
     if plan.command != InstallCommand::Install {
         return Err("only `npm install` updates a tree in place".to_owned());
-    }
-    if plan.is_linked() {
-        return Err("install-strategy=linked".to_owned());
     }
     if plan.has_unnormalized_bins || !plan.raw_bin_diff_checks.is_empty() {
         return Err("the lockfile has `bin` entries npm normalizes".to_owned());
@@ -600,6 +999,343 @@ mod tests {
         assert!(!same_bits(None, None, Some("u"), Some("v")));
         assert!(same_bits(None, None, None, None));
         assert!(!same_bits(None, None, Some("u"), None));
+    }
+
+    /// A `linked` tree: `a` (bin `a`) depends on `@s/b`, the root depends on both and on the
+    /// workspace `packages/ws` (bin `ws-tool`).
+    mod linked {
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+        use crate::{
+            eligibility::{InstallStrategy, Platform},
+            linked::{LinkedPlanMeta, LinkedWorkspaceMeta},
+        };
+
+        const A: &str = "node_modules/.store/a@1.0.0-AAA/node_modules/a";
+        const B: &str = "node_modules/.store/@s/b@1.0.0-BBB/node_modules/@s/b";
+        const A_DEP: &str = "node_modules/.store/a@1.0.0-AAA/node_modules/@s/b";
+
+        fn bins(names: &[&str]) -> BTreeMap<String, String> {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), "cli.js".to_owned()))
+                .collect()
+        }
+
+        fn node(path: &str, kind: PlannedNodeKind, bin_names: &[&str]) -> PlannedNode {
+            PlannedNode {
+                path: path.to_owned(),
+                name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+                version: Some("1.0.0".to_owned()),
+                kind,
+                mutable: false,
+                in_bundle: false,
+                has_bundle_dependencies: false,
+                optional: false,
+                dev: false,
+                peer: false,
+                dev_optional: false,
+                optional_set: Vec::new(),
+                bins: bins(bin_names),
+            }
+        }
+
+        fn package(path: &str, bin_names: &[&str]) -> PlannedNode {
+            node(
+                path,
+                PlannedNodeKind::Package {
+                    integrity: "sha512-AAAA".to_owned(),
+                    resolved: Some(format!("https://registry.test/{path}.tgz")),
+                    derived: None,
+                },
+                bin_names,
+            )
+        }
+
+        fn link(path: &str, target: &str, bin_names: &[&str]) -> PlannedNode {
+            node(
+                path,
+                PlannedNodeKind::Link {
+                    link_target: target.to_owned(),
+                },
+                bin_names,
+            )
+        }
+
+        fn plan() -> Plan {
+            let nodes = vec![
+                package(A, &["a"]),
+                package(B, &[]),
+                link("node_modules/a", A, &["a"]),
+                link("node_modules/@s/b", B, &[]),
+                link(A_DEP, B, &[]),
+                link("node_modules/ws", "packages/ws", &["ws-tool"]),
+            ];
+            let linked = LinkedPlanMeta {
+                store_containers: [
+                    "node_modules/.store/a@1.0.0-AAA",
+                    "node_modules/.store/@s/b@1.0.0-BBB",
+                ]
+                .map(str::to_owned)
+                .into(),
+                source_lockfile_paths: BTreeMap::new(),
+                store_node_modules_dirs: BTreeMap::new(),
+                store_links: ["node_modules/a", "node_modules/@s/b", A_DEP]
+                    .map(str::to_owned)
+                    .into(),
+                store_package_link_paths: [
+                    (A.to_owned(), vec!["node_modules/a".to_owned()]),
+                    (
+                        B.to_owned(),
+                        vec![A_DEP.to_owned(), "node_modules/@s/b".to_owned()],
+                    ),
+                ]
+                .into(),
+                workspaces: [(
+                    "packages/ws".to_owned(),
+                    LinkedWorkspaceMeta {
+                        name: "ws".to_owned(),
+                        version: Some("1.0.0".to_owned()),
+                        declared_at_root: true,
+                        rebuild_link_location: "node_modules/ws".to_owned(),
+                    },
+                )]
+                .into(),
+            };
+            Plan {
+                command: InstallCommand::Install,
+                lockfile_version: 3,
+                install_strategy: InstallStrategy::Linked,
+                ignore_scripts: false,
+                rebuild_bundle: true,
+                foreground_scripts: false,
+                strict_allow_scripts: false,
+                dangerously_allow_all_scripts: false,
+                color: false,
+                loglevel: "notice".to_owned(),
+                progress: false,
+                script_shell: None,
+                npm_umask: 0,
+                legacy_peer_deps: false,
+                omit: BTreeSet::new(),
+                platform: Platform::new("darwin", "arm64", None::<String>),
+                nodes,
+                linked: Some(Box::new(linked)),
+                prefetch: BTreeMap::new(),
+                registry_manifests: BTreeMap::new(),
+                integrity_fetches: BTreeMap::new(),
+                omitted: Default::default(),
+                inert: Default::default(),
+                deprecations: BTreeMap::new(),
+                lockfile_save: None,
+                noop_lockfile_save: None,
+                has_unnormalized_bins: false,
+                node_constructor_normalizes_bin: false,
+                raw_bin_diff_checks: Box::default(),
+                orphaned_extraneous: Vec::new(),
+            }
+        }
+
+        fn write_package(dir: &Path, rel: &str) {
+            let pkg = dir.join(rel);
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("package.json"), "{}").unwrap();
+            fs::write(pkg.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+        }
+
+        /// Links `rel` to `target` (both relative to `dir`) with a relative symlink, as npm does.
+        fn write_link(dir: &Path, rel: &str, target: &str) {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            fs::create_dir_all(dir.join(parent)).unwrap();
+            let text = crate::bin_links::relative_posix_path(parent, target);
+            symlink(text, dir.join(rel)).unwrap();
+        }
+
+        /// The tree npm leaves for [`plan`].
+        fn write_tree(dir: &Path) {
+            write_package(dir, A);
+            write_package(dir, B);
+            write_package(dir, "packages/ws");
+            write_link(dir, "node_modules/a", A);
+            write_link(dir, "node_modules/@s/b", B);
+            write_link(dir, A_DEP, B);
+            write_link(dir, "node_modules/ws", "packages/ws");
+            write_link(dir, "node_modules/.bin/a", "node_modules/a/cli.js");
+            write_link(dir, "node_modules/.bin/ws-tool", "node_modules/ws/cli.js");
+            write_link(
+                dir,
+                "node_modules/.store/a@1.0.0-AAA/node_modules/.bin/a",
+                &format!("{A}/cli.js"),
+            );
+        }
+
+        fn strings(items: &[&str]) -> BTreeSet<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        }
+
+        #[test]
+        fn keeps_a_tree_in_place_and_sweeps_what_it_no_longer_uses() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_tree(dir);
+            // What the new tree no longer uses: a store entry, a scoped one, and their links.
+            let gone = "node_modules/.store/gone@1.0.0-GGG/node_modules/gone";
+            let old = "node_modules/.store/@old/x@1.0.0-XXX/node_modules/@old/x";
+            write_package(dir, gone);
+            write_package(dir, old);
+            write_link(dir, "node_modules/gone", gone);
+            write_link(dir, "node_modules/@old/x", old);
+            write_link(dir, "node_modules/.bin/gone", "node_modules/gone/cli.js");
+            // What the sweep leaves: dot entries, a folder that isn't a package, a link out of
+            // the project, and a file.
+            fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
+            fs::create_dir_all(dir.join("node_modules/notes")).unwrap();
+            fs::write(dir.join("node_modules/readme.txt"), "").unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path(), dir.join("node_modules/external")).unwrap();
+            // npm removes anything in `.store` it doesn't name, files included.
+            fs::write(dir.join("node_modules/.store/stray"), "").unwrap();
+
+            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
+            assert_eq!(delta.added, BTreeSet::new());
+            assert_eq!(delta.changed, BTreeSet::new());
+            assert_eq!(delta.links, BTreeSet::new());
+            assert_eq!(
+                delta.orphans,
+                strings(&[
+                    "node_modules/.store/@old/x@1.0.0-XXX",
+                    "node_modules/.store/gone@1.0.0-GGG",
+                    "node_modules/.store/stray",
+                    "node_modules/@old/x",
+                    "node_modules/gone",
+                ])
+            );
+            assert_eq!(
+                delta.scopes,
+                strings(&["node_modules/.store/@old", "node_modules/@old"])
+            );
+            assert_eq!(
+                delta.bin_dirs,
+                [
+                    ("node_modules/.bin".to_owned(), strings(&["a", "ws-tool"])),
+                    ("packages/ws/node_modules/.bin".to_owned(), BTreeSet::new()),
+                ]
+                .into()
+            );
+            assert_eq!(
+                stale_bins(dir, &delta.bin_dirs).unwrap(),
+                vec!["node_modules/.bin/gone".to_owned()]
+            );
+        }
+
+        #[test]
+        fn adds_missing_entries_and_changes_a_store_package_missing_a_bin() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_tree(dir);
+            // `a`'s root bin is gone: npm extracts `a` again.
+            fs::remove_file(dir.join("node_modules/.bin/a")).unwrap();
+            // `@s/b` is gone: npm adds it, and both links to it with it.
+            fs::remove_dir_all(dir.join("node_modules/.store/@s/b@1.0.0-BBB")).unwrap();
+            // The workspace link points at another folder.
+            fs::remove_file(dir.join("node_modules/ws")).unwrap();
+            write_package(dir, "packages/other");
+            write_link(dir, "node_modules/ws", "packages/other");
+
+            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
+            assert_eq!(delta.added, strings(&[B]));
+            assert_eq!(delta.changed, strings(&[A]));
+            assert_eq!(
+                delta.links,
+                strings(&[A_DEP, "node_modules/@s/b", "node_modules/ws"])
+            );
+            assert_eq!(delta.orphans, BTreeSet::new());
+            assert_eq!(
+                delta.materialized(),
+                [A, B].into_iter().collect::<BTreeSet<_>>()
+            );
+        }
+
+        #[test]
+        fn a_dangling_bin_or_one_no_link_declares_is_stale() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_tree(dir);
+            fs::remove_file(dir.join("packages/ws/cli.js")).unwrap();
+            write_link(dir, "node_modules/.bin/a.cmd", "node_modules/a/cli.js");
+            write_link(dir, "node_modules/.bin/other", "node_modules/a/cli.js");
+            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
+            assert_eq!(
+                stale_bins(dir, &delta.bin_dirs).unwrap(),
+                vec![
+                    "node_modules/.bin/other".to_owned(),
+                    "node_modules/.bin/ws-tool".to_owned(),
+                ]
+            );
+        }
+
+        #[test]
+        fn leaves_trees_it_would_write_through_or_strategy_switches_to_npm() {
+            type BreakTree = fn(&Path);
+            let cases: [(&str, BreakTree); 7] = [
+                // The sweep would delete through a scope no package lives in.
+                ("`node_modules/.store/@zz` is a symlink", |dir| {
+                    fs::create_dir(dir.join("zz")).unwrap();
+                    symlink(dir.join("zz"), dir.join("node_modules/.store/@zz")).unwrap();
+                }),
+                ("node_modules is not a folder", |dir| {
+                    let elsewhere = dir.join("elsewhere");
+                    fs::rename(dir.join("node_modules"), &elsewhere).unwrap();
+                    symlink(&elsewhere, dir.join("node_modules")).unwrap();
+                }),
+                // A package folder from a `hoisted` install where a link goes.
+                ("`node_modules/a` is not a link", |dir| {
+                    fs::remove_file(dir.join("node_modules/a")).unwrap();
+                    write_package(dir, "node_modules/a");
+                }),
+                // ...or beside the links.
+                (
+                    "`node_modules/hoisted` is a package folder npm removes",
+                    |dir| {
+                        write_package(dir, "node_modules/hoisted");
+                    },
+                ),
+                ("`node_modules/.store/@s` is not a folder", |dir| {
+                    let store = dir.join("node_modules/.store");
+                    fs::rename(store.join("@s"), dir.join("scope")).unwrap();
+                    symlink(dir.join("scope"), store.join("@s")).unwrap();
+                }),
+                (
+                    "`node_modules/.store/a@1.0.0-AAA/node_modules` is not a folder",
+                    |dir| {
+                        let nm = dir.join("node_modules/.store/a@1.0.0-AAA/node_modules");
+                        fs::rename(&nm, dir.join("a-nm")).unwrap();
+                        symlink(dir.join("a-nm"), &nm).unwrap();
+                    },
+                ),
+                ("`node_modules/.bin/a` is a folder", |dir| {
+                    fs::remove_file(dir.join("node_modules/.bin/a")).unwrap();
+                    fs::create_dir(dir.join("node_modules/.bin/a")).unwrap();
+                }),
+            ];
+            for (want, break_tree) in cases {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                write_tree(dir);
+                plan_linked_reconcile(dir, &plan()).unwrap();
+                break_tree(dir);
+                let err = plan_linked_reconcile(dir, &plan()).unwrap_err();
+                assert!(err.contains(want), "expected `{want}`, got `{err}`");
+            }
+        }
+
+        #[test]
+        fn hoisted_planning_refuses_a_linked_plan() {
+            let tmp = tempfile::tempdir().unwrap();
+            write_tree(tmp.path());
+            assert!(plan_reconcile(tmp.path(), &plan()).is_err());
+        }
     }
 
     #[test]

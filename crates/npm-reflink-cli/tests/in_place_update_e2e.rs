@@ -118,7 +118,24 @@ mod in_place {
             deps: &[],
             bin: Some("tool"),
         },
+        // Links `tool-a` into its own `.bin` under `install-strategy=linked`.
+        Pkg {
+            name: "uses-tool",
+            version: "1.0.0",
+            deps: &[("tool-a", "^1.0.0")],
+            bin: None,
+        },
+        // Has an `install` script (see [`SCRIPTED`]).
+        Pkg {
+            name: SCRIPTED,
+            version: "1.0.0",
+            deps: &[],
+            bin: None,
+        },
     ];
+
+    /// The package whose manifest declares an `install` script that writes `installed.txt`.
+    const SCRIPTED: &str = "scripted";
 
     const OLD: &[(&str, &str)] = &[
         ("keep", "^1.0.0"),
@@ -167,6 +184,11 @@ mod in_place {
                 if let Some(bin) = pkg.bin {
                     manifest["bin"] = json!({ bin: "cli.js" });
                 }
+                if pkg.name == SCRIPTED {
+                    manifest["scripts"] = json!({
+                        "install": "node -e \"require('fs').writeFileSync('installed.txt', '')\""
+                    });
+                }
                 let pkg_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
                 let index = format!("module.exports = '{}@{}';\n", pkg.name, pkg.version);
                 let cli = format!("#!/usr/bin/env node\nconsole.log('{}');\n", pkg.name);
@@ -204,6 +226,16 @@ mod in_place {
         hook: PathBuf,
     }
 
+    /// The install strategy a project's `.npmrc` sets.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Strategy {
+        Hoisted,
+        Linked,
+    }
+
+    /// A project's files: each path relative to the project, and its contents.
+    type Files = Vec<(String, String)>;
+
     impl Harness {
         fn new() -> Self {
             let tmp = TempDir::new().unwrap();
@@ -217,13 +249,17 @@ mod in_place {
         }
 
         fn dir(&self, name: &str) -> PathBuf {
+            self.dir_for(name, Strategy::Hoisted)
+        }
+
+        fn dir_for(&self, name: &str, strategy: Strategy) -> PathBuf {
             let dir = self.tmp.path().join(name);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join(".npmrc"),
-                format!("registry={}/\n", self.registry.url("")),
-            )
-            .unwrap();
+            let mut npmrc = format!("registry={}/\n", self.registry.url(""));
+            if strategy == Strategy::Linked {
+                npmrc.push_str("install-strategy=linked\n");
+            }
+            fs::write(dir.join(".npmrc"), npmrc).unwrap();
             dir
         }
 
@@ -253,25 +289,19 @@ mod in_place {
         }
 
         /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`.
-        fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> (String, String) {
+        fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
             self.project_files_with(name, deps, false)
         }
 
         /// [`Harness::project_files`], with the workspace [`write_workspace`] writes when
         /// `workspace` is set.
-        fn project_files_with(
-            &self,
-            name: &str,
-            deps: &[(&str, &str)],
-            workspace: bool,
-        ) -> (String, String) {
+        fn project_files_with(&self, name: &str, deps: &[(&str, &str)], workspace: bool) -> Files {
             let dir = self.dir(name);
-            let deps: serde_json::Map<String, Value> = deps
-                .iter()
-                .map(|(name, range)| ((*name).to_owned(), json!(range)))
-                .collect();
-            let mut manifest =
-                json!({ "name": "in-place", "version": "1.0.0", "dependencies": deps });
+            let mut manifest = json!({
+                "name": "in-place",
+                "version": "1.0.0",
+                "dependencies": deps_json(deps),
+            });
             if workspace {
                 manifest["workspaces"] = json!(["packages/*"]);
                 write_workspace(&dir);
@@ -282,11 +312,64 @@ mod in_place {
             )
             .unwrap();
             self.npm(&dir, false, &["install", "--package-lock-only"]);
-            (
-                fs::read_to_string(dir.join("package.json")).unwrap(),
-                fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+            read_files(&dir, &["package.json", "package-lock.json"])
+        }
+
+        /// The files of a project that depends on `keep` and has the workspace `packages/ws`
+        /// (see [`write_workspace`]) depending on `ws_deps`, with the lockfile vanilla npm writes.
+        fn workspace_files(&self, name: &str, ws_deps: &[(&str, &str)]) -> Files {
+            let dir = self.dir(name);
+            write_workspace(&dir);
+            let ws_manifest = json!({
+                "name": "ws",
+                "version": "1.0.0",
+                "bin": { "ws-tool": "cli.js" },
+                "dependencies": deps_json(ws_deps),
+            });
+            fs::write(
+                dir.join("packages/ws/package.json"),
+                serde_json::to_string_pretty(&ws_manifest).unwrap() + "\n",
+            )
+            .unwrap();
+            let manifest = json!({
+                "name": "in-place",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "keep": "^1.0.0" },
+            });
+            fs::write(
+                dir.join("package.json"),
+                serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+            )
+            .unwrap();
+            self.npm(&dir, false, &["install", "--package-lock-only"]);
+            read_files(
+                &dir,
+                &[
+                    "package.json",
+                    "package-lock.json",
+                    "packages/ws/package.json",
+                    "packages/ws/cli.js",
+                ],
             )
         }
+    }
+
+    fn deps_json(deps: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+        deps.iter()
+            .map(|(name, range)| ((*name).to_owned(), json!(range)))
+            .collect()
+    }
+
+    fn read_files(dir: &Path, rels: &[&str]) -> Files {
+        rels.iter()
+            .map(|rel| {
+                (
+                    (*rel).to_owned(),
+                    fs::read_to_string(dir.join(rel)).unwrap(),
+                )
+            })
+            .collect()
     }
 
     /// The workspace `packages/ws`, which declares the `ws-tool` command.
@@ -308,13 +391,17 @@ mod in_place {
         .unwrap();
     }
 
-    fn write_project(dir: &Path, (manifest, lock): &(String, String)) {
-        fs::write(dir.join("package.json"), manifest).unwrap();
-        fs::write(dir.join("package-lock.json"), lock).unwrap();
+    fn write_project(dir: &Path, files: &Files) {
+        for (rel, contents) in files {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
     }
 
-    /// Writes build output into `node_modules/keep` and then touches the Hidden Lockfile, as an
-    /// install script would before npm saves it.
+    /// Writes build output into `node_modules/keep` (its store entry under
+    /// `install-strategy=linked`) and then touches the Hidden Lockfile, as an install script would
+    /// before npm saves it.
     fn add_build_output(dir: &Path) {
         let build = dir.join("node_modules/keep/build");
         fs::create_dir_all(&build).unwrap();
@@ -345,11 +432,13 @@ mod in_place {
     }
 
     fn assert_projects_match(vanilla: &Path, hooked: &Path) {
-        assert_trees_match_npm(
-            &snapshot_tree(&vanilla.join("node_modules")),
-            &snapshot_tree(&hooked.join("node_modules")),
-            false,
-        );
+        for tree in ["node_modules", "packages/ws/node_modules"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&vanilla.join(tree)),
+                &snapshot_tree(&hooked.join(tree)),
+                false,
+            );
+        }
         for file in [
             "package.json",
             "package-lock.json",
@@ -363,29 +452,47 @@ mod in_place {
         }
     }
 
-    /// Installs `from` with vanilla and hooked npm, adds build output to `keep`, and then
-    /// [`check_next`] to `to`. Returns the vanilla and hooked projects.
-    fn check_update(
+    /// [`check_update_in`] a `hoisted` project.
+    fn check_update(h: &Harness, label: &str, from: &Files, to: &Files) -> (PathBuf, PathBuf) {
+        check_update_in(h, Strategy::Hoisted, label, from, to)
+    }
+
+    /// Installs `from` with vanilla and hooked npm under `strategy`, adds build output to `keep`,
+    /// and then [`check_next`] to `to`. Returns the vanilla and hooked projects.
+    fn check_update_in(
         h: &Harness,
+        strategy: Strategy,
         label: &str,
-        from: &(String, String),
-        to: &(String, String),
+        from: &Files,
+        to: &Files,
     ) -> (PathBuf, PathBuf) {
-        let vanilla = h.dir(&format!("{label}-vanilla"));
-        let hooked = h.dir(&format!("{label}-hooked"));
+        let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+        let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
         for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
             write_project(dir, from);
             h.npm(dir, is_hooked, &["ci"]);
             add_build_output(dir);
         }
-        check_next(h, label, &vanilla, &hooked, to);
+        check_next(h, strategy, label, &vanilla, &hooked, to);
         (vanilla, hooked)
     }
 
+    /// Whether the Fast-Path updates a tree of `strategy` in place with the active npm.
+    fn updates_in_place(strategy: Strategy) -> bool {
+        strategy == Strategy::Hoisted || active_npm_supports_linked_in_place()
+    }
+
     /// Switches both installed projects to `to` and runs `npm install` twice. Each run must leave
-    /// what vanilla npm leaves. The first must update in place, and the second must be a no-op
-    /// where npm's is up to date.
-    fn check_next(h: &Harness, label: &str, vanilla: &Path, hooked: &Path, to: &(String, String)) {
+    /// what vanilla npm leaves. Where the Fast-Path [`updates_in_place`], the first must update in
+    /// place, and the second must be a no-op where npm's is up to date.
+    fn check_next(
+        h: &Harness,
+        strategy: Strategy,
+        label: &str,
+        vanilla: &Path,
+        hooked: &Path,
+        to: &Files,
+    ) {
         for dir in [vanilla, hooked] {
             write_project(dir, to);
         }
@@ -395,9 +502,10 @@ mod in_place {
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
         let in_place = fast_stderr.contains("[npm-reflink] in-place update: added=")
             && fast_stderr.contains("fast-path status=done");
-        assert!(
+        assert_eq!(
             in_place,
-            "{label}: expected an in-place Fast-Path update:\n{fast_stderr}"
+            updates_in_place(strategy),
+            "{label}: in-place Fast-Path update:\n{fast_stderr}"
         );
         assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
         assert_projects_match(vanilla, hooked);
@@ -413,7 +521,7 @@ mod in_place {
         let plain = h.npm(vanilla, false, &["install"]);
         let fast = h.npm(hooked, true, &["install"]);
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-        if summary(&plain) == "up to date" {
+        if summary(&plain) == "up to date" && updates_in_place(strategy) {
             assert!(
                 fast_stderr.contains("fast-path status=noop"),
                 "{label}: the next install must be a no-op:\n{fast_stderr}"
@@ -449,7 +557,14 @@ mod in_place {
         let (vanilla, hooked) = check_update(&h, "add-tool", &one, &two);
         // Removing the added package retires `.bin/tool` with it, though the kept package declares
         // it too. npm's next install then replaces the kept package to link it again.
-        check_next(&h, "remove-taken-tool", &vanilla, &hooked, &one);
+        check_next(
+            &h,
+            Strategy::Hoisted,
+            "remove-taken-tool",
+            &vanilla,
+            &hooked,
+            &one,
+        );
         // After `npm ci`, the command is the kept package's, which sorts first.
         check_update(&h, "remove-tool", &two, &one);
     }
@@ -549,6 +664,131 @@ mod in_place {
                 0o644,
                 "{}",
                 cli.display()
+            );
+        }
+    }
+
+    /// `install-strategy=linked`: npm keeps every store entry still on disk (build output
+    /// included), adds the missing ones, re-points the links, and sweeps the store entries, links
+    /// (and empty `@scope` folders) and `.bin` entries the new tree doesn't use. Its summary counts
+    /// only the store packages it adds or extracts again.
+    #[test]
+    fn linked_in_place_update_matches_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = h.project_files("gen-new", NEW);
+        check_update_in(&h, Strategy::Linked, "linked-old-to-new", &old, &new);
+        check_update_in(&h, Strategy::Linked, "linked-new-to-old", &new, &old);
+    }
+
+    /// npm's rebuild links the bins of every link again with `force`, and its sweep removes the
+    /// ones no link declares. A store entry npm keeps is still extracted again (`CHANGE`) when a
+    /// new dependent's store entry lacks the `.bin` link to it, which the summary counts.
+    #[test]
+    fn linked_in_place_update_links_bins_as_npm_does() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.project_files("gen-one", ONE_TOOL);
+        let two = h.project_files("gen-two", TWO_TOOLS);
+        let uses = h.project_files(
+            "gen-uses",
+            &[
+                ("keep", "^1.0.0"),
+                ("tool-a", "^1.0.0"),
+                ("uses-tool", "^1.0.0"),
+            ],
+        );
+        let (vanilla, hooked) =
+            check_update_in(&h, Strategy::Linked, "linked-add-tool", &one, &two);
+        check_next(
+            &h,
+            Strategy::Linked,
+            "linked-remove-tool",
+            &vanilla,
+            &hooked,
+            &one,
+        );
+        check_next(
+            &h,
+            Strategy::Linked,
+            "linked-uses-tool",
+            &vanilla,
+            &hooked,
+            &uses,
+        );
+    }
+
+    /// A workspace's links live in its own `node_modules`, which npm updates and sweeps as the
+    /// project's: a changed and an added dependency, a removed one and a removed scoped one.
+    #[test]
+    fn linked_in_place_update_relinks_a_workspace_as_npm_does() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.workspace_files(
+            "gen-ws-one",
+            &[
+                ("changer", "1.0.0"),
+                ("gone", "^1.0.0"),
+                ("@gone/pkg", "^1.0.0"),
+            ],
+        );
+        let two = h.workspace_files("gen-ws-two", &[("changer", "2.0.0"), ("added", "^1.0.0")]);
+        check_update_in(&h, Strategy::Linked, "linked-ws-one-to-two", &one, &two);
+        check_update_in(&h, Strategy::Linked, "linked-ws-two-to-one", &two, &one);
+    }
+
+    /// npm runs (or reports) the install script of a store package it adds, so the update falls
+    /// back before it changes `node_modules`, and npm's install keeps the other store entries.
+    #[test]
+    fn linked_in_place_update_leaves_an_install_script_to_npm() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = h.project_files("gen-plain", &[("keep", "^1.0.0")]);
+        let two = h.project_files("gen-scripted", &[("keep", "^1.0.0"), (SCRIPTED, "^1.0.0")]);
+        let mut dirs = Vec::new();
+        for (name, is_hooked) in [("scripted-vanilla", false), ("scripted-hooked", true)] {
+            let dir = h.dir_for(name, Strategy::Linked);
+            write_project(&dir, &one);
+            h.npm(&dir, is_hooked, &["ci"]);
+            add_build_output(&dir);
+            write_project(&dir, &two);
+            let out = h.npm(&dir, is_hooked, &["install"]);
+            if is_hooked {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("fast-path status=fallback")
+                        && !stderr.contains("in-place update: added="),
+                    "expected a fallback to npm:\n{stderr}"
+                );
+                if active_npm_supports_linked_in_place() {
+                    assert!(
+                        stderr.contains("in-place update: store package `")
+                            && stderr.contains("` has install scripts"),
+                        "expected the update to refuse the install script:\n{stderr}"
+                    );
+                }
+            }
+            dirs.push((dir, out));
+        }
+        let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
+            unreachable!()
+        };
+        assert_eq!(summary(fast), summary(plain));
+        assert_projects_match(vanilla, hooked);
+        for dir in [vanilla, hooked] {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
+                "built\n",
+                "build output of a kept store entry"
             );
         }
     }

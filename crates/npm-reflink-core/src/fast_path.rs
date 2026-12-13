@@ -2344,8 +2344,24 @@ fn run_fast_path_inner(
 struct InPlace {
     /// The whole plan: the new tree's `.bin` links and Hidden Lockfile come from it.
     full: Box<Plan>,
-    delta: crate::reconcile::Reconcile,
+    delta: InPlaceDelta,
     _lock: Box<dyn Send>,
+}
+
+/// What an in-place update changes, by install strategy.
+enum InPlaceDelta {
+    Hoisted(crate::reconcile::Reconcile),
+    Linked(crate::reconcile::LinkedReconcile),
+}
+
+impl InPlaceDelta {
+    /// Locations the update materializes.
+    fn materialized(&self) -> BTreeSet<&str> {
+        match self {
+            Self::Hoisted(delta) => delta.materialized(),
+            Self::Linked(delta) => delta.materialized(),
+        }
+    }
 }
 
 /// Name every in-place staging and displaced directory starts with. The leading dot keeps npm
@@ -2376,17 +2392,42 @@ fn plan_in_place(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
-) -> Result<(crate::reconcile::Reconcile, Box<dyn Send>), String> {
+) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
     if !materializer.hardlinks_enabled() {
         return Err("hardlinks are off, so kept packages need private files".to_owned());
     }
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
     }
+    if plan.is_linked() {
+        if !opts
+            .runtime
+            .as_ref()
+            .is_some_and(NpmRuntime::supports_linked_in_place)
+        {
+            return Err("this npm updates a linked tree differently".to_owned());
+        }
+        // npm rebuilds every link it keeps, which runs (or reports) the install scripts of the
+        // store package behind it.
+        if !plan.ignore_scripts
+            && let Some(node) = plan.nodes.iter().find(|node| {
+                matches!(
+                    node.kind,
+                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+                ) && (node.mutable || opts.cwd.join(&node.path).join("binding.gyp").is_file())
+            })
+        {
+            return Err(format!("store package `{}` has install scripts", node.path));
+        }
+    }
     let lock = materializer
         .acquire_project_lock(&opts.cwd.join("node_modules"))
         .map_err(|err| format!("the project lock is unavailable ({err})"))?;
-    let delta = crate::reconcile::plan_reconcile(&opts.cwd, plan)?;
+    let delta = if plan.is_linked() {
+        InPlaceDelta::Linked(crate::reconcile::plan_linked_reconcile(&opts.cwd, plan)?)
+    } else {
+        InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
+    };
     Ok((delta, lock))
 }
 
@@ -2462,6 +2503,23 @@ fn publish_in_place(
     let InPlace {
         full, delta, _lock, ..
     } = in_place;
+    let delta = match delta {
+        InPlaceDelta::Hoisted(delta) => delta,
+        InPlaceDelta::Linked(delta) => {
+            return publish_linked_in_place(
+                opts,
+                materializer,
+                LinkedInPlace { full, delta, _lock },
+                plan,
+                entries,
+                store,
+                lockfile_raw,
+                manifests,
+                timings,
+                total_start,
+            );
+        }
+    };
     let cwd = &opts.cwd;
     let umask = materializer.umask();
     let io_err = |operation: &'static str, path: &Path| {
@@ -2649,6 +2707,273 @@ fn publish_in_place(
         Vec::new(),
     );
     result.removed = delta.removed.len();
+    result.changed = delta.changed.len();
+    result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
+    result.deprecations = plan_deprecations(plan);
+    if !parked.is_empty() {
+        result.deferred_trash = Some(DeferredTrash {
+            store_root: store.root().to_path_buf(),
+            entries: parked,
+        });
+    }
+    Ok(result)
+}
+
+/// An in-place update of an existing `install-strategy=linked` tree, under the project lock.
+struct LinkedInPlace {
+    full: Box<Plan>,
+    delta: crate::reconcile::LinkedReconcile,
+    _lock: Box<dyn Send>,
+}
+
+/// Publishes an in-place update of a `linked` tree (see [`crate::reconcile::LinkedReconcile`]),
+/// in the order npm's reify leaves the same tree: every added or changed store package
+/// (materialized in parallel beside the live tree, `plan` holds only those) and every new or
+/// re-pointed link is swapped into place, and every orphaned `.store` entry and top-level link
+/// moved aside, all rolled back together on error. Then the links' `.bin` entries are linked as
+/// npm's rebuild does, the stale ones moved aside, everything moved aside deleted, and the Hidden
+/// Lockfile written last. Kept store packages, and the files their scripts built, stay as they
+/// are.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "publication reuses the run's resolved Store Entries, store, lockfile, and timings"
+)]
+fn publish_linked_in_place(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    in_place: LinkedInPlace,
+    plan: &Plan,
+    entries: BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+    lockfile_raw: &str,
+    manifests: &ProjectManifests<'_>,
+    mut timings: PhaseTimings,
+    total_start: Instant,
+) -> Result<FastPathResult, FastPathError> {
+    let LinkedInPlace { full, delta, _lock } = in_place;
+    let cwd = &opts.cwd;
+    let umask = materializer.umask();
+    let io_err = |operation: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |source| FastPathError::Io {
+            operation,
+            path,
+            source,
+        }
+    };
+    let invalid = |path: PathBuf, why: &str| FastPathError::Io {
+        operation: "stage_swap",
+        path,
+        source: io::Error::new(io::ErrorKind::InvalidInput, why.to_owned()),
+    };
+
+    // Declared first so it drops last: the rollback below restores the old entries before the
+    // folders created for the new ones are removed.
+    let mut created = CreatedDirs {
+        dirs: Vec::new(),
+        armed: true,
+    };
+    let mut staging_guard = StagingGuard::new(materializer);
+
+    // 1. Materialize every added or changed store package into one staging root inside
+    //    `node_modules`, in parallel.
+    let t_mat = Instant::now();
+    let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if !plan.nodes.is_empty() {
+        let live_nm = cwd.join("node_modules");
+        let staged = in_place_temp(&live_nm, IN_PLACE_TMP_MARKER);
+        fs::create_dir(&staged).map_err(io_err("create_dir", &staged))?;
+        set_dir_mode(&staged, umask)?;
+        staging_guard.track("root:node_modules".to_owned(), staged.clone());
+        staged_nm_roots.insert("node_modules".to_owned(), staged);
+    }
+    let entries = materialize_plan_nodes(
+        cwd,
+        plan,
+        entries,
+        store,
+        &staged_nm_roots,
+        &BTreeSet::new(),
+        false,
+        &BTreeSet::new(),
+        materializer,
+    )?;
+    timings.materialize = t_mat.elapsed();
+
+    // 2. Swap each store package into its `.store/<key>/node_modules`, then each new or
+    //    re-pointed link into place (`reify.js` `#extractOrLink` removes whatever is at a link's
+    //    path first), and move each orphan aside.
+    let t_swap = Instant::now();
+    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let materialized = delta.materialized();
+    for loc in &materialized {
+        let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
+        let live = cwd.join(loc);
+        let Some(parent) = live.parent() else {
+            return Err(invalid(live, "package has no parent"));
+        };
+        created.ensure(parent, umask)?;
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        fs::rename(&staged, &beside).map_err(io_err("rename", &staged))?;
+        staging_guard.track((*loc).to_owned(), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(loc);
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
+    let targets: BTreeMap<&str, &str> = full
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            PlannedNodeKind::Link { link_target } => {
+                Some((node.path.as_str(), link_target.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    for loc in &delta.links {
+        let Some(link_target) = targets.get(loc.as_str()) else {
+            return Err(invalid(cwd.join(loc), "link is not in the plan"));
+        };
+        let live = cwd.join(loc);
+        let Some(parent) = live.parent() else {
+            return Err(invalid(live, "link has no parent"));
+        };
+        created.ensure(parent, umask)?;
+        let parent_posix = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        create_dir_symlink(
+            Path::new(&relative_posix_path(parent_posix, link_target)),
+            &beside,
+        )?;
+        staging_guard.track(format!("link:{loc}"), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(&format!("link:{loc}"));
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
+    let mut move_aside =
+        |rel: &str, publish_tx: &mut PublishTransaction<'_>| -> Result<(), FastPathError> {
+            let live = cwd.join(rel);
+            let Some(parent) = live.parent().map(Path::to_path_buf) else {
+                return Ok(());
+            };
+            let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
+            fs::rename(&live, &aside).map_err(io_err("rename", &live))?;
+            publish_tx.push(SwapHandle {
+                target: live,
+                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
+            });
+            touched_dirs.insert(parent);
+            Ok(())
+        };
+    for rel in &delta.orphans {
+        move_aside(rel, &mut publish_tx)?;
+    }
+    timings.swap = t_swap.elapsed();
+
+    // 3. `.bin`: `reify.js` `[_build]` rebuilds the added and changed store packages and every
+    //    link (each one's parent is the project), so their bins are linked again with `force`;
+    //    a link already in place stays, and its target is left as it is. The sweep then removes
+    //    every `.bin` entry no link declares, or that resolves to nothing.
+    let t_bins = Instant::now();
+    let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &materialized)?;
+    relink_bins(cwd, &rebuilt_bins, umask)?;
+    let stale =
+        crate::reconcile::stale_bins(cwd, &delta.bin_dirs).map_err(|why| FastPathError::Io {
+            operation: "read_dir",
+            path: cwd.join("node_modules"),
+            source: io::Error::other(why),
+        })?;
+    for rel in &stale {
+        move_aside(rel, &mut publish_tx)?;
+    }
+    timings.bin_links = t_bins.elapsed();
+
+    // 4. Everything is in place: delete (or park) what was moved aside, the empty staging root,
+    //    and the `@scope` folders the sweep emptied.
+    let t_commit = Instant::now();
+    let parked = publish_tx.commit(Some(store), opts.defer_delete);
+    created.armed = false;
+    drop(staging_guard);
+    for scope in &delta.scopes {
+        let _ = fs::remove_dir(cwd.join(scope));
+    }
+    for dir in &touched_dirs {
+        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
+    }
+    timings.swap += t_commit.elapsed();
+
+    // 5. The Hidden Lockfile, last and atomically, then refreshed so every folder the update
+    //    touched is no newer than it.
+    let t_hidden = Instant::now();
+    let hidden_json = format_hidden_lockfile(lockfile_raw, &full, manifests)?;
+    let root_nm = cwd.join("node_modules");
+    let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
+    write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
+    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    if let Err(source) = fs::rename(&tmp_hidden, &hidden_path) {
+        let _ = fs::remove_file(&tmp_hidden);
+        return Err(FastPathError::Io {
+            operation: "rename",
+            path: hidden_path,
+            source,
+        });
+    }
+    touch_file_now(&hidden_path)?;
+    timings.hidden_lockfile = t_hidden.elapsed();
+    drop(_lock);
+    // `reify-output.js` counts each added or changed store package; npm's linked diff never
+    // removes anything.
+    progress::done(progress::StepKind::Link, || {
+        format!(
+            "Updated node_modules · {} added, {} changed",
+            delta.added.len(),
+            delta.changed.len(),
+        )
+    });
+
+    // 6. Touch the materialized Store Entries for LRU garbage collection.
+    let t_touch = Instant::now();
+    entries
+        .par_iter()
+        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
+            store.touch(entry)?;
+            Ok(())
+        })?;
+    timings.touch = t_touch.elapsed();
+
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        debug_log(format_args!(
+            "[npm-reflink] in-place update: added={} changed={} removed=0 kept={} links={} \
+             orphans={} stale_bins={}",
+            delta.added.len(),
+            delta.changed.len(),
+            full.nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+                .count()
+                - materialized.len(),
+            delta.links.len(),
+            delta.orphans.len(),
+            stale.len(),
+        ));
+        timings.emit_debug(FastPathStatus::Done, None, elapsed);
+    }
+    let mut result = FastPathResult::done(
+        &full,
+        delta.added.len(),
+        elapsed,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     result.changed = delta.changed.len();
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);

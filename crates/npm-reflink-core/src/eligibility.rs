@@ -471,6 +471,35 @@ impl NpmRuntime {
         rebuild.contains("NODE_PATH")
     }
 
+    /// Whether the active npm updates an existing `install-strategy=linked` tree the way
+    /// [`crate::reconcile::plan_linked_reconcile`] mirrors (`npm/cli` `v11.19.0` and later): the
+    /// diff against the ideal store entries found on disk (`#buildLinkedActualForDiff`, with
+    /// `#linkTargetMismatch`), the sweep of orphaned store entries, top-level links and `.bin`
+    /// entries afterwards (`#cleanOrphanedStoreEntries`), and an install summary that counts the
+    /// added store packages (`reify-output.js`). Older npm 11 releases and npm 10 lack the sweep.
+    pub fn supports_linked_in_place(&self) -> bool {
+        let Ok(reify) = fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/reify.js"),
+        ) else {
+            return false;
+        };
+        let markers = [
+            "#buildLinkedActualForDiff",
+            "#linkTargetMismatch",
+            "#cleanOrphanedStoreEntries",
+            "#cleanOrphanedTopLevelLinks",
+            "#cleanStaleBinLinks",
+            "isStaleRealPkg",
+            "child.resolved?.startsWith('file:.store/') && !existsSync(child.realpath)",
+        ];
+        if !markers.iter().all(|marker| reify.contains(marker)) {
+            return false;
+        }
+        fs::read_to_string(self.npm_dir.join("lib/utils/reify-output.js"))
+            .is_ok_and(|output| output.contains("d.ideal.isInStore && !d.ideal.isLink"))
+    }
+
     /// Whether the active npm's `npm ci` prunes the lockfile entries marked `extraneous`, or
     /// `None` when unknown.
     ///

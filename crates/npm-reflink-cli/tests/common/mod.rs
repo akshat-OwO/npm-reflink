@@ -174,6 +174,19 @@ pub fn active_npm_supports_modern_linked_layout() -> bool {
     })
 }
 
+/// Whether the Fast-Path updates an existing `install-strategy=linked` tree in place with the
+/// active npm, which sweeps orphaned store entries, links and bins after its own update.
+pub fn active_npm_supports_linked_in_place() -> bool {
+    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
+        let runtime = npm_reflink_core::eligibility::NpmRuntime {
+            node_exec_path,
+            npm_dir,
+            node_version: None,
+        };
+        runtime.supports_modern_linked_layout() && runtime.supports_linked_in_place()
+    })
+}
+
 /// Whether the active npm's Hidden Lockfile freshness check walks `node_modules/.store` (npm
 /// 11.x+), so a fresh linked Hidden Lockfile reaches `loadVirtual`. Older npm finds the `.store`
 /// entries missing from `node_modules` and ignores the file.
