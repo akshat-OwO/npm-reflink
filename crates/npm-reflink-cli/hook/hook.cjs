@@ -4778,34 +4778,238 @@ const LOCKFILE_EDGE_FIELDS = [
   'devDependencies',
 ];
 
-// Whether `new Node({ pkg: meta })` in `load-virtual.js` and the `@npmcli/package-json`
-// `syncNormalize` it runs accept a non-link Hidden Lockfile entry without throwing: a string
-// `name` and `version` (npm 11+ interpolates both), string `bin` array items (`path.basename`),
-// and dependency maps of string specs whose `acceptDependencies[name]` lookup (`|| {}`, so
-// `Object.prototype` names too) is a string or missing (`Edge` throws otherwise).
-function hiddenLockfileEntryLoadsCleanly(meta) {
-  if (meta.name !== undefined && typeof meta.name !== 'string') {
+// `Object.prototype` member names. npm reads lockfile maps with plain lookups (`accepts[name]`,
+// `meta.optional`), so such a key either resolves to an inherited function or shadows one, and an
+// own `toString` or `valueOf` makes the object throw wherever npm turns it into a string.
+const OBJECT_PROTOTYPE_KEYS = new Set(Object.getOwnPropertyNames(Object.prototype));
+
+function isStringArray(value) {
+  if (!Array.isArray(value)) {
     return false;
   }
-  if (meta.version !== undefined && typeof meta.version !== 'string') {
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A plain object of string values, none keyed by an `Object.prototype` member name.
+function isStringMap(value) {
+  if (!isPlainJsonObject(value)) {
     return false;
   }
-  if (Array.isArray(meta.bin) && meta.bin.some((bin) => typeof bin !== 'string')) {
+  for (const key of Object.keys(value)) {
+    if (OBJECT_PROTOTYPE_KEYS.has(key) || typeof value[key] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `license` and `funding` as `metaFieldFromPkg` copies them from a manifest: a string, a
+// `{ type, url }`-style object, or a list of either.
+function isStringOrStringMapList(value) {
+  if (typeof value === 'string' || isStringMap(value)) {
+    return true;
+  }
+  if (!Array.isArray(value)) {
     return false;
   }
+  for (const item of value) {
+    if (typeof item !== 'string' && !isStringMap(item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `{ [peer]: { optional: true } }`.
+function isPeerDependenciesMeta(value) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const name of Object.keys(value)) {
+    const meta = value[name];
+    if (OBJECT_PROTOTYPE_KEYS.has(name) || !isPlainJsonObject(meta)) {
+      return false;
+    }
+    for (const key of Object.keys(meta)) {
+      if (OBJECT_PROTOTYPE_KEYS.has(key) || typeof meta[key] !== 'boolean') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A workspace pattern list, or `{ packages, nohoist? }` (`@npmcli/map-workspaces` throws on an
+// object without a `packages` array).
+function isWorkspaces(value) {
+  if (isStringArray(value)) {
+    return true;
+  }
+  if (!isPlainJsonObject(value) || !isStringArray(value.packages)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if ((key !== 'packages' && key !== 'nohoist') || !isStringArray(value[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// npm 12's `patched` record: `{ path, integrity }`.
+function isPatchRecord(value) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if ((key !== 'path' && key !== 'integrity') || typeof value[key] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The manifest fields npm 12's extension provenance lists the changed names of.
+const EXTENSION_PROVENANCE_FIELDS = new Set([
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+]);
+
+// npm 12's `packageExtensionsApplied` (`idKey` `selector`) or `npmExtensionApplied`
+// (`extensionPoint`): `{ [idKey]: string, [field]?: string[] }`.
+function isExtensionProvenance(value, idKey) {
+  if (!isPlainJsonObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (key === idKey) {
+      if (typeof value[key] !== 'string') {
+        return false;
+      }
+    } else if (!EXTENSION_PROVENANCE_FIELDS.has(key) || !isStringArray(value[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether a non-link Hidden Lockfile entry has only the keys and value shapes that
+// `Shrinkwrap.metaFromNode` writes in npm 10.9 to 12.2: the `pkgMetaKeys` it copies from the
+// manifest (`metaFieldFromPkg` drops falsy values and empty objects and turns a license object
+// into its `type`), its `nodeMetaKeys` (`hasShrinkwrap` before npm 12, `patched` and the extension
+// provenance from npm 12), `name`, `devDependencies`, `resolved` and the dependency flags, plus the
+// hashes npm 12 records on the root entry (`isRoot`). Anything else may make npm's loader throw
+// (`new Node`, `Edge`, `consistentResolve` and `Shrinkwrap.add` turn values into strings, and
+// `Edge` throws on a non-string spec or `acceptDependencies[name]`), so the caller falls back.
+function hiddenLockfileEntryLoadsCleanly(meta, isRoot = false) {
+  for (const key of Object.keys(meta)) {
+    const value = meta[key];
+    switch (key) {
+      case 'name':
+      case 'version':
+      case 'resolved':
+      case 'integrity':
+      case 'deprecated':
+        if (typeof value !== 'string') {
+          return false;
+        }
+        break;
+      case 'dev':
+      case 'optional':
+      case 'peer':
+      case 'devOptional':
+      case 'extraneous':
+      case 'inBundle':
+      case 'hasInstallScript':
+      case 'hasShrinkwrap':
+        if (typeof value !== 'boolean') {
+          return false;
+        }
+        break;
+      case 'dependencies':
+      case 'optionalDependencies':
+      case 'peerDependencies':
+      case 'devDependencies':
+      case 'acceptDependencies':
+      case 'bin':
+        if (!isStringMap(value)) {
+          return false;
+        }
+        break;
+      case 'engines':
+        if (typeof value !== 'string' && !isStringMap(value) && !isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'os':
+      case 'cpu':
+      case 'libc':
+        if (typeof value !== 'string' && !isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'bundleDependencies':
+        if (!isStringArray(value)) {
+          return false;
+        }
+        break;
+      case 'license':
+      case 'funding':
+        if (!isStringOrStringMapList(value)) {
+          return false;
+        }
+        break;
+      case 'peerDependenciesMeta':
+        if (!isPeerDependenciesMeta(value)) {
+          return false;
+        }
+        break;
+      case 'workspaces':
+        if (!isWorkspaces(value)) {
+          return false;
+        }
+        break;
+      case 'patched':
+        if (!isPatchRecord(value)) {
+          return false;
+        }
+        break;
+      case 'packageExtensionsApplied':
+        if (!isExtensionProvenance(value, 'selector')) {
+          return false;
+        }
+        break;
+      case 'npmExtensionApplied':
+        if (!isExtensionProvenance(value, 'extensionPoint')) {
+          return false;
+        }
+        break;
+      case 'packageExtensionsHash':
+      case 'npmExtensionHash':
+        if (!isRoot || typeof value !== 'string') {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  // `Edge` reads `acceptDependencies[name]` for every edge (`|| {}`, so `Object.prototype` names
+  // too) and throws unless it is a string or missing.
   const accepts = meta.acceptDependencies || {};
   for (const field of LOCKFILE_EDGE_FIELDS) {
     const deps = meta[field];
     if (deps === undefined) {
       continue;
     }
-    if (!isPlainJsonObject(deps)) {
-      return false;
-    }
     for (const name of Object.keys(deps)) {
-      if (typeof deps[name] !== 'string') {
-        return false;
-      }
       const accept = accepts[name];
       if (accept !== undefined && typeof accept !== 'string') {
         return false;
@@ -4815,14 +5019,80 @@ function hiddenLockfileEntryLoadsCleanly(meta) {
   return true;
 }
 
+// Whether a link entry has only what `metaFromNode` writes for a link (`link: true` and a string
+// `resolved`), and at most the dependency flags older npm wrote on links.
+function hiddenLockfileLinkLoadsCleanly(meta) {
+  if (typeof meta.resolved !== 'string') {
+    return false;
+  }
+  for (const key of Object.keys(meta)) {
+    switch (key) {
+      case 'link':
+        if (meta.link !== true) {
+          return false;
+        }
+        break;
+      case 'resolved':
+        break;
+      case 'dev':
+      case 'optional':
+      case 'peer':
+      case 'devOptional':
+      case 'extraneous':
+      case 'inBundle':
+        if (typeof meta[key] !== 'boolean') {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+// Whether the top level of a Hidden Lockfile has only the keys npm 10.9 to 12.2 write there:
+// `name` and `version` carried over from `package-lock.json`, `lockfileVersion` 2 or 3 (npm 12
+// pins Hidden Lockfiles to 3 and throws `ELOCKFILEVERSION` above 4), `requires` and `packages`.
+// npm deletes `dependencies` from every Hidden Lockfile it writes.
+function hiddenLockfileTopLevelLoadsCleanly(data) {
+  if (data.lockfileVersion !== 2 && data.lockfileVersion !== 3) {
+    return false;
+  }
+  if (!isPlainJsonObject(data.packages)) {
+    return false;
+  }
+  for (const key of Object.keys(data)) {
+    switch (key) {
+      case 'name':
+      case 'version':
+        if (typeof data[key] !== 'string') {
+          return false;
+        }
+        break;
+      case 'requires':
+        if (typeof data.requires !== 'boolean') {
+          return false;
+        }
+        break;
+      case 'lockfileVersion':
+      case 'packages':
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 // Whether npm 10.9 to 12.2's `loadActual()` reads the Hidden Lockfile text `text` of the project
 // at `rootPath` without throwing, so the root-only loader may skip reading it. `''` is a missing
-// or empty file, which `Shrinkwrap.load` ignores. Anything else must be the shape npm writes: a v2
-// or v3 lockfile (npm 12 throws `ELOCKFILEVERSION` above v4) whose `packages` entries are objects
-// that `hiddenLockfileEntryLoadsCleanly` accepts, and whose every link resolves to a non-link entry
-// or the root, as `#resolveLinks` requires (a missing target throws `EMISSINGTARGET`, a link to a
-// link a `TypeError`). On `false` npm's own loader runs: it throws when the file is fresh and
-// ignores it when it is stale.
+// or empty file, which `Shrinkwrap.load` ignores. Anything else must have the schema npm writes
+// (`hiddenLockfileTopLevelLoadsCleanly`, `hiddenLockfileEntryLoadsCleanly` for the root entry and
+// every non-link entry, `hiddenLockfileLinkLoadsCleanly` for links), and every link must resolve
+// to a non-link entry or the root, as `#resolveLinks` requires (a missing target throws
+// `EMISSINGTARGET`, a link to a link a `TypeError`). On `false` npm's own loader runs: it throws
+// when the file is fresh and ignores it when it is stale.
 function hiddenLockfileLoadsCleanly(text, rootPath, path) {
   if (text === '') {
     return true;
@@ -4833,16 +5103,10 @@ function hiddenLockfileLoadsCleanly(text, rootPath, path) {
   } catch {
     return false;
   }
-  if (!isPlainJsonObject(data)) {
-    return false;
-  }
-  if (data.lockfileVersion !== 2 && data.lockfileVersion !== 3) {
+  if (!isPlainJsonObject(data) || !hiddenLockfileTopLevelLoadsCleanly(data)) {
     return false;
   }
   const packages = data.packages;
-  if (!isPlainJsonObject(packages)) {
-    return false;
-  }
   const nodes = new Set(['']);
   const links = [];
   for (const location of Object.keys(packages)) {
@@ -4851,10 +5115,11 @@ function hiddenLockfileLoadsCleanly(text, rootPath, path) {
       return false;
     }
     if (!location) {
-      continue;
-    }
-    if (meta.link) {
-      if (typeof meta.resolved !== 'string') {
+      if (!hiddenLockfileEntryLoadsCleanly(meta, true)) {
+        return false;
+      }
+    } else if (meta.link !== undefined) {
+      if (!hiddenLockfileLinkLoadsCleanly(meta)) {
         return false;
       }
       links.push(meta.resolved);

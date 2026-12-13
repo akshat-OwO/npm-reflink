@@ -11094,9 +11094,11 @@ assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
 
 /// The linked `loadActual` skip reads the Hidden Lockfile only to prove npm's loader would not
 /// throw on it: a link to a missing target (`EMISSINGTARGET`), a link to a link, an unsupported
-/// `lockfileVersion` (`ELOCKFILEVERSION`) or metadata `Node` and `Edge` reject must fall back to
-/// npm's `loadActual()`. With an active npm, every case also runs npm's real `loadActual()` on a
-/// fresh copy of the file, which must not throw for any file the hook accepts.
+/// `lockfileVersion` (`ELOCKFILEVERSION`), and any key or value shape npm 10.9 to 12.2 never
+/// write (such as an object `resolved`, which `Shrinkwrap.add` can't turn into a string) must fall
+/// back to npm's `loadActual()`, while every shape npm writes must still skip it. With an active
+/// npm, every case also runs npm's real `loadActual()` on a fresh copy of the file, which must not
+/// throw for any file the hook accepts.
 #[test]
 fn hook_hidden_lockfile_check_falls_back_where_npm_loader_throws() {
     const SCRIPT: &str = r#"
@@ -11131,6 +11133,16 @@ const withEntry = (fields) => {
   Object.assign(data.packages[T], fields);
   return data;
 };
+// A linked-strategy store package and its `.store/<key>` container entry.
+const S = 'node_modules/.store/c@1.0.0-x/node_modules/c';
+const withStore = (fields) => withPackages({
+  'node_modules/.store/c@1.0.0-x': {},
+  [S]: { version: '1.0.0', resolved: 'https://registry.npmjs.org/c/-/c-1.0.0.tgz', integrity: 'sha512-AAAA', ...fields },
+  'node_modules/c': { resolved: S, link: true },
+});
+const withRoot = (fields) => withPackages({ '': { name: 'proj', version: '1.0.0', ...fields } });
+// An object npm can't turn into a string: `Cannot convert object to primitive value`.
+const TRAP = { toString: 1, valueOf: 1 };
 
 // [name, Hidden Lockfile, whether the hook may skip reading it]
 const cases = [
@@ -11138,6 +11150,70 @@ const cases = [
   ['lockfileVersion 2', { ...base(), lockfileVersion: 2 }, true],
   ['link to the root', withPackages({ 'node_modules/r': { resolved: '', link: true } }), true],
   ['acceptDependencies string', withEntry({ acceptDependencies: { b: '^1' } }), true],
+  ['linked store package', withStore({}), true],
+  ['rich registry entry', withStore({
+    license: 'MIT', deprecated: 'use d', hasInstallScript: true, hasShrinkwrap: true,
+    dev: true, optional: true, peer: true, devOptional: true, inBundle: true, extraneous: true,
+    engines: { node: '>=18', npm: '>=9' }, os: ['darwin', 'linux'], cpu: ['arm64'], libc: ['glibc'],
+    bin: { c: 'bin/c.js' }, funding: { type: 'github', url: 'https://github.com/sponsors/c' },
+    dependencies: { b: '^1.0.0' }, optionalDependencies: { d: '^1.0.0' },
+    peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: { optional: true } },
+    bundleDependencies: ['b'], acceptDependencies: { b: '^1' },
+  }), true],
+  ['funding string', withStore({ funding: 'https://example.com/fund' }), true],
+  ['funding list', withStore({ funding: ['https://example.com/fund', { type: 'opencollective', url: 'https://opencollective.com/c' }] }), true],
+  ['legacy engines and os', withStore({ engines: ['node >= 0.8'], os: 'darwin' }), true],
+  ['license object without type', withStore({ license: { url: 'https://example.com/license' } }), true],
+  ['workspace entry', withEntry({ workspaces: ['packages/*'], devDependencies: { b: '^1.0.0' } }), true],
+  ['npm 12 patch and extension records', withStore({
+    patched: { path: 'patches/c.patch', integrity: 'sha512-BBBB' },
+    packageExtensionsApplied: { selector: 'c@1', dependencies: ['b'], peerDependenciesMeta: ['e'] },
+    npmExtensionApplied: { extensionPoint: 'transformManifest', optionalDependencies: ['d'] },
+  }), true],
+  ['root entry', withRoot({ workspaces: { packages: ['vendor/*'] }, dependencies: { a: '^1.0.0' }, packageExtensionsHash: 'sha512-CCCC', npmExtensionHash: 'sha512-DDDD' }), true],
+  ['link with dependency flags', withPackages({ 'node_modules/a': { resolved: T, link: true, dev: true, optional: false } }), true],
+  ['top level without name', (({ name, ...rest }) => ({ ...rest, version: '1.0.0' }))(base()), true],
+  // Pullfrog's case: without an `integrity`, `Shrinkwrap.add` matches the entry's `resolved`
+  // against `/^file:/` and throws.
+  ['object resolved on a store entry', withStore({ resolved: TRAP, integrity: undefined }), false],
+  ['object resolved with integrity', withStore({ resolved: TRAP }), false],
+  ['object resolved on a hoisted entry', withEntry({ resolved: TRAP }), false],
+  ['object integrity', withStore({ integrity: TRAP }), false],
+  ['object version', withStore({ version: TRAP }), false],
+  ['object license', withStore({ license: TRAP }), false],
+  ['object deprecated', withStore({ deprecated: TRAP }), false],
+  ['object engines', withStore({ engines: TRAP }), false],
+  ['numeric engine range', withStore({ engines: { node: 18 } }), false],
+  ['object funding', withStore({ funding: TRAP }), false],
+  ['object in funding list', withStore({ funding: ['https://example.com/fund', TRAP] }), false],
+  ['object bin', withStore({ bin: TRAP }), false],
+  ['numeric bin path', withStore({ bin: { c: 5 } }), false],
+  ['object os', withStore({ os: TRAP }), false],
+  ['numeric os item', withStore({ os: [5] }), false],
+  ['object cpu', withStore({ cpu: TRAP }), false],
+  ['boolean bundleDependencies', withStore({ bundleDependencies: true }), false],
+  ['object peerDependenciesMeta entry', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: TRAP } }), false],
+  ['null peerDependenciesMeta entry', withStore({ peerDependencies: { e: '^1.0.0' }, peerDependenciesMeta: { e: null } }), false],
+  ['object workspaces', withEntry({ workspaces: TRAP }), false],
+  ['workspaces without packages', withRoot({ workspaces: { nohoist: ['**'] } }), false],
+  ['string hasInstallScript', withStore({ hasInstallScript: 'yes' }), false],
+  ['object patched', withStore({ patched: TRAP }), false],
+  ['object extension selector', withStore({ packageExtensionsApplied: { selector: TRAP } }), false],
+  ['extension hash off the root', withStore({ packageExtensionsHash: 'sha512-CCCC' }), false],
+  ['unknown entry field', withStore({ foo: 'x' }), false],
+  ['bundledDependencies spelling', withStore({ bundledDependencies: ['b'] }), false],
+  ['object root name', withRoot({ name: TRAP }), false],
+  ['object root workspaces', withRoot({ workspaces: TRAP }), false],
+  ['link root entry', withPackages({ '': { resolved: T, link: true } }), false],
+  ['link with an object field', withPackages({ 'node_modules/a': { resolved: T, link: true, extra: TRAP } }), false],
+  ['link with a name', withPackages({ 'node_modules/a': { resolved: T, link: true, name: 'a' } }), false],
+  ['link with an object flag', withPackages({ 'node_modules/a': { resolved: T, link: true, dev: TRAP } }), false],
+  ['link set to 1', withPackages({ 'node_modules/a': { resolved: T, link: 1 } }), false],
+  ['object top-level name', { ...base(), name: TRAP }, false],
+  ['numeric top-level version', { ...base(), version: 1 }, false],
+  ['string requires', { ...base(), requires: 'true' }, false],
+  ['top-level dependencies', { ...base(), dependencies: {} }, false],
+  ['unknown top-level field', { ...base(), resolved: 'x' }, false],
   ['missing link target', withPackages({ 'node_modules/z': { resolved: 'vendor/z', link: true } }), false],
   ['missing linked store target', withPackages({ 'node_modules/z': { resolved: 'node_modules/.store/z@1.0.0-x/node_modules/z', link: true } }), false],
   ['link to itself', withPackages({ 'node_modules/s': { resolved: 'node_modules/s', link: true } }), false],
@@ -11182,16 +11258,16 @@ assert.equal(hiddenLockfileLoadsCleanly('<<<<<<< HEAD\n{}', root, path.posix), f
 // Link targets resolve as Arborist's `relpath(root, resolve(root, resolved))`, on POSIX and
 // Windows, whether or not `resolved` is already canonical.
 const relpath = (p, r, resolved) => p.relative(r, p.resolve(r, resolved)).replace(/\\/g, '/');
-const S = 'node_modules/.store/a@1.0.0-x/node_modules/a';
+const A = 'node_modules/.store/a@1.0.0-x/node_modules/a';
 const spellings = [
   [path.posix, '/tmp/proj', [
-    S, `./${S}`, `${S}/`, `node_modules/x/../${S.slice('node_modules/'.length)}`,
-    `/tmp/proj/${S}`, 'node_modules//.store/a@1.0.0-x/node_modules/a', 'node_modules\\.store\\a',
+    A, `./${A}`, `${A}/`, `node_modules/x/../${A.slice('node_modules/'.length)}`,
+    `/tmp/proj/${A}`, 'node_modules//.store/a@1.0.0-x/node_modules/a', 'node_modules\\.store\\a',
     '../proj/node_modules/a', 'node_modules/..', '.', 'a:b/c',
   ]],
   [path.win32, 'C:\\proj', [
-    S, S.replace(/\//g, '\\'), `.\\${S}`, 'node_modules\\x\\..\\.store\\a@1.0.0-x\\node_modules\\a',
-    `C:\\proj\\${S}`, 'C:\\other\\x', '..\\proj\\node_modules\\a', 'C:node_modules\\a', 'node_modules/..',
+    A, A.replace(/\//g, '\\'), `.\\${A}`, 'node_modules\\x\\..\\.store\\a@1.0.0-x\\node_modules\\a',
+    `C:\\proj\\${A}`, 'C:\\other\\x', '..\\proj\\node_modules\\a', 'C:node_modules\\a', 'node_modules/..',
   ]],
 ];
 for (const [p, r, resolveds] of spellings) {
@@ -11234,6 +11310,7 @@ for (const [p, r, resolveds] of spellings) {
     // a directory per entry, a symlink per link, and a lockfile mtime after all of them.
     const Arborist = require(path.join(npmDir, 'node_modules/@npmcli/arborist'));
     const threw = new Set();
+    const fresh = new Set();
     for (const [index, [name, data]] of cases.entries()) {
       const dir = path.join(tmp, String(index));
       fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
@@ -11262,7 +11339,10 @@ for (const [p, r, resolveds] of spellings) {
       fs.utimesSync(file, later, later);
       let error = null;
       try {
-        await new Arborist({ path: dir }).loadActual();
+        const tree = await new Arborist({ path: dir }).loadActual();
+        if (tree.meta && tree.meta.loadedFromDisk) {
+          fresh.add(name);
+        }
       } catch (err) {
         error = err;
         threw.add(name);
@@ -11272,8 +11352,12 @@ for (const [p, r, resolveds] of spellings) {
       }
     }
     // Every npm from 10.9 on throws on these, so the fixtures are fresh and the check above ran.
-    for (const name of ['valid linked lockfile', 'missing link target', 'link to an earlier link', 'numeric dependency spec']) {
+    for (const name of ['valid linked lockfile', 'missing link target', 'link to an earlier link', 'numeric dependency spec', 'object resolved on a hoisted entry']) {
       assert.equal(threw.has(name), name !== 'valid linked lockfile', `npm loader on ${name}`);
+    }
+    // npm 11 and later also read the `.store` layout (npm 10.9 finds its Hidden Lockfile stale).
+    if (fresh.has('linked store package')) {
+      assert.ok(threw.has('object resolved on a store entry'), 'npm loader on object resolved on a store entry');
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
