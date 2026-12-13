@@ -2621,29 +2621,88 @@ fn create_in_place_staging(
             })
     };
     let staged = create(live_nm)?;
-    if same_filesystem(live_nm, &staged) {
+    if same_mount(live_nm, &staged) {
         return Ok(staged);
     }
     let _ = materializer.abort_staging(&staged);
     create(&live_nm.join(IN_PLACE_STAGE))
 }
 
-/// Whether `staged` is on the filesystem `live` is on, or will be: `true` when `live` doesn't
-/// exist (it is created in the parent `staged` is in) or the platform has no device numbers.
-fn same_filesystem(live: &Path, staged: &Path) -> bool {
+/// Whether `staged` (created directly in `live`'s parent) is on the same mount as `live`, so
+/// `rename(2)` between them will not fail with `EXDEV`. Returns `true` when `live` doesn't exist
+/// yet (it will be created in `staged`'s parent) or the platform has no mount distinction.
+fn same_mount(live: &Path, staged: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        match (fs::metadata(live), fs::metadata(staged)) {
-            (Ok(live), Ok(staged)) => live.dev() == staged.dev(),
-            _ => true,
+        let Ok(live_meta) = fs::metadata(live) else {
+            return true;
+        };
+        let Ok(staged_meta) = fs::metadata(staged) else {
+            return true;
+        };
+        if live_meta.dev() != staged_meta.dev() {
+            return false;
         }
+        // On Linux, a bind mount of `live` onto a directory from the same backing filesystem
+        // shares its parent's `st_dev` yet still returns `EXDEV` on `rename(2)` across the mount
+        // boundary. Check `/proc/self/mountinfo` so bind-mounted `node_modules` stage inside it.
+        #[cfg(target_os = "linux")]
+        {
+            if let (Ok(canon), Ok(mountinfo)) = (
+                fs::canonicalize(live),
+                fs::read_to_string("/proc/self/mountinfo"),
+            ) && mountinfo_has_mount_point(&mountinfo, &canon)
+            {
+                return false;
+            }
+        }
+        true
     }
     #[cfg(not(unix))]
     {
         let _ = (live, staged);
         true
     }
+}
+
+/// Whether `mountinfo` (Linux `/proc/self/mountinfo` format) lists `target` as a mount point.
+///
+/// Each line has `<mount_id> <parent_id> <major:minor> <root> <mount_point> ...` with spaces,
+/// tabs, newlines, and backslashes in `<mount_point>` octal-escaped by the kernel (`\040`, etc.).
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_has_mount_point(mountinfo: &str, target: &Path) -> bool {
+    let target_bytes = target.as_os_str().as_encoded_bytes();
+    mountinfo.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .is_some_and(|field| unescape_mountinfo_field(field) == target_bytes)
+    })
+}
+
+/// Reverses Linux `seq_escape` octal escapes (`\NNN`) in a `/proc/self/mountinfo` path field.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_field(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Takes the project lock and plans the in-place update of the existing tree, or says why npm
@@ -8102,6 +8161,32 @@ mod tests {
             fs::metadata(&cli).unwrap().permissions().mode() & 0o7777,
             0o644
         );
+    }
+
+    #[test]
+    fn mountinfo_detects_same_device_bind_mounts_and_escaped_paths() {
+        let mountinfo = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+95 22 8:1 /srv/nm /workspace/app/node_modules rw,relatime - ext4 /dev/sda1 rw
+96 22 8:1 /srv/nm2 /workspace/my\\040app/node_modules rw,relatime - ext4 /dev/sda1 rw
+97 22 8:1 /srv/other /workspace/app/node_modules_other rw,relatime - ext4 /dev/sda1 rw
+";
+        assert!(mountinfo_has_mount_point(
+            mountinfo,
+            Path::new("/workspace/app/node_modules")
+        ));
+        assert!(mountinfo_has_mount_point(
+            mountinfo,
+            Path::new("/workspace/my app/node_modules")
+        ));
+        assert!(!mountinfo_has_mount_point(
+            mountinfo,
+            Path::new("/workspace/app")
+        ));
+        assert!(!mountinfo_has_mount_point(
+            mountinfo,
+            Path::new("/workspace/other/node_modules")
+        ));
     }
 
     #[cfg(unix)]
