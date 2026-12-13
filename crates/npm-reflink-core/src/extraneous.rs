@@ -724,6 +724,52 @@ pub(crate) fn edit_lockfile(
     stringify_nice(&value, SW_KEY_ORDER, format).map_err(|err| err.to_string())
 }
 
+/// Rewrites or removes `"bin"` in `packages` for every location in `bin_edits` with surgical
+/// byte-level edits, leaving every other byte of `text` as it is. `text` must already be what npm
+/// saves apart from these entries, in npm's format and key order with `nl` newlines, as
+/// [`edit_lockfile`]'s output is.
+pub(crate) fn edit_lockfile_bins(
+    text: &str,
+    bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
+    nl: &str,
+) -> Result<String, String> {
+    let b = text.as_bytes();
+    let start = skip_ws(b, 0);
+    if b.get(start) != Some(&b'{') {
+        return Err("the lockfile is not a JSON object".to_owned());
+    }
+    let (top, _) = object_members(b, start)?;
+    let packages_member = top
+        .iter()
+        .find(|m| m.key == "packages")
+        .ok_or("the lockfile has no `packages`")?;
+    let (entries, _) = object_members(b, packages_member.value_start)?;
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut applied = 0usize;
+    for entry_member in &entries {
+        if let Some(replacement) = bin_edits.get(&entry_member.key) {
+            applied += 1;
+            apply_entry_bin_edit(text, b, entry_member, replacement.as_ref(), nl, &mut edits)?;
+        }
+    }
+    if applied != bin_edits.len() {
+        return Err("`packages` lists a `bin` entry twice or misses one".to_owned());
+    }
+    edits.sort_by_key(|e| e.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for edit in edits {
+        if edit.start < at {
+            return Err("overlapping lockfile edits".to_owned());
+        }
+        out.push_str(&text[at..edit.start]);
+        out.push_str(&edit.with);
+        at = edit.end;
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
 /// Emits the byte-range edit that normalizes or removes `"bin"` inside one `packages[loc]` entry.
 fn apply_entry_bin_edit(
     raw: &str,

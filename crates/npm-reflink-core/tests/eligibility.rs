@@ -11,6 +11,7 @@ use npm_reflink_core::{
         OmitType, PlannedNodeKind, Platform, evaluate_dir, evaluate_dir_all_reasons,
         evaluate_dir_with_integrity_dirs, group_reasons,
     },
+    json_format::JsonFormat,
     lockfile::{Lockfile, ProjectManifests},
 };
 use serde_json::json;
@@ -470,6 +471,7 @@ fn golden_gutenberg_is_eligible_on_modern_linked_npm() {
         cacache_dir: None,
         fetch_misses: false,
         resolved_lockfile: None,
+        resolved_key_orders: None,
     };
 
     for version in ["11.21.3", "12.2.3"] {
@@ -4292,6 +4294,7 @@ fn an_entry_without_a_sha512_behind_a_git_dependency_is_not_fetched_first() {
                 cacache_dir: Some(cacache.clone()),
                 fetch_misses,
                 resolved_lockfile: None,
+                resolved_key_orders: None,
             };
             let decision = evaluate_dir_with_integrity_dirs(
                 dir,
@@ -6635,6 +6638,194 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile() {
     }
 }
 
+/// After an in-place update, npm 11+ saves the normalized `bin` of each package it linked (added or
+/// replaced) and every kept package's `bin` as the lockfile has it. `in_place_lockfile_save` adds
+/// exactly the materialized packages' `materialize_bin_edits` to the no-op save: none gives the
+/// no-op save, all of them the fresh one, in the lockfile's format or `package.json`'s.
+#[test]
+fn in_place_lockfile_save_normalizes_only_the_linked_packages_bins() {
+    let (_install, runtime) = npm_runtime_with_version("11.21.3");
+    let arborist_dir = runtime
+        .npm_dir
+        .join("node_modules/@npmcli/arborist/lib/arborist");
+    fs::create_dir_all(&arborist_dir).unwrap();
+    fs::write(arborist_dir.join("reify.js"), "#saveLinkedHiddenLockfile").unwrap();
+    fs::write(
+        arborist_dir.join("isolated-reifier.js"),
+        "isUndeclaredWorkspaceLink peerDependenciesMeta",
+    )
+    .unwrap();
+    fs::write(arborist_dir.join("rebuild.js"), "NODE_PATH").unwrap();
+    let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let entry = |name: &str, bin: &str| {
+        format!(
+            r#"    "node_modules/{name}": {{
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz",
+      "integrity": "{sri}",
+      "bin": {bin}
+    }}"#
+        )
+    };
+    let lock = format!(
+        r#"{{
+  "name": "bin-app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "bin-app",
+      "version": "1.0.0",
+      "dependencies": {{
+        "dotted": "1.0.0",
+        "plain": "1.0.0",
+        "stringy": "1.0.0",
+        "unsorted": "1.0.0"
+      }}
+    }},
+{},
+{},
+{},
+{}
+  }}
+}}
+"#,
+        entry("dotted", "{\n        \"dotted\": \"./cli.js\"\n      }"),
+        entry("plain", "{\n        \"plain\": \"cli.js\"\n      }"),
+        entry("stringy", r#""./bin/cli.js""#),
+        entry(
+            "unsorted",
+            "{\n        \"z\": \"./z.js\",\n        \"a\": \"a.js\"\n      }"
+        ),
+    );
+    let manifest = |indent: &str| {
+        format!(
+            "{{\n{indent}\"name\": \"bin-app\",\n{indent}\"version\": \"1.0.0\",\n{indent}\"dependencies\": {{\n{indent}{indent}\"dotted\": \"1.0.0\",\n{indent}{indent}\"plain\": \"1.0.0\",\n{indent}{indent}\"stringy\": \"1.0.0\",\n{indent}{indent}\"unsorted\": \"1.0.0\"\n{indent}}}\n}}\n"
+        )
+    };
+    let plan_for_lock = |lock: &str, indent: &str, args: &[&str]| {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("package.json"), manifest(indent)).unwrap();
+        fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        match evaluate_dir(
+            dir.path(),
+            &owned,
+            Platform::new("darwin", "arm64", None::<String>),
+            &empty_env(),
+            None,
+            Some(&runtime),
+        ) {
+            Eligibility::Eligible(plan) => plan,
+            other => panic!("expected an eligible plan: {other:?}"),
+        }
+    };
+    let plan_for = |indent: &str, args: &[&str]| plan_for_lock(&lock, indent, args);
+    let set = |locs: &[&'static str]| locs.iter().copied().collect::<BTreeSet<&str>>();
+    const ALL: [&str; 3] = [
+        "node_modules/dotted",
+        "node_modules/stringy",
+        "node_modules/unsorted",
+    ];
+
+    // The lockfile's format. npm sorts a raw `bin`'s keys whatever it links (the no-op save), and
+    // each materialized package alone gets its normalized `bin`. Normalized ones need no edit.
+    let plan = plan_for("  ", &["install"]);
+    let noop = plan.noop_lockfile_save.clone().expect("raw keys sorted");
+    assert!(
+        noop.contents
+            .contains("\"a\": \"a.js\",\n        \"z\": \"./z.js\""),
+        "{}",
+        noop.contents
+    );
+    assert_eq!(
+        plan.materialize_bin_edits
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ALL
+    );
+    let kept = plan
+        .in_place_lockfile_save(&lock, &set(&["node_modules/plain"]), &JsonFormat::default())
+        .unwrap();
+    assert_eq!(
+        kept.as_ref(),
+        Some(&*noop),
+        "a kept package changes nothing more"
+    );
+    let one = plan
+        .in_place_lockfile_save(
+            &lock,
+            &set(&["node_modules/dotted"]),
+            &JsonFormat::default(),
+        )
+        .unwrap()
+        .expect("a save");
+    assert!(
+        one.contents.contains(r#""dotted": "cli.js""#),
+        "{}",
+        one.contents
+    );
+    assert!(
+        one.contents.contains(r#""bin": "./bin/cli.js""#),
+        "{}",
+        one.contents
+    );
+    assert!(
+        one.contents.contains(r#""z": "./z.js""#),
+        "{}",
+        one.contents
+    );
+    assert_eq!(
+        one.contents
+            .replace(r#""dotted": "cli.js""#, r#""dotted": "./cli.js""#),
+        noop.contents,
+        "only the linked package's `bin` changes"
+    );
+    let all = plan
+        .in_place_lockfile_save(&lock, &set(&ALL), &JsonFormat::default())
+        .unwrap()
+        .expect("a save");
+    assert_eq!(
+        all,
+        *plan.lockfile_save.clone().unwrap(),
+        "every package linked: the fresh save"
+    );
+
+    // `package.json` indents with tabs: npm re-saves in its format whatever it links.
+    let tabs = plan_for("\t", &["install"]);
+    let noop = tabs.noop_lockfile_save.clone().expect("a format save");
+    assert!(noop.contents.contains("\t\t\"node_modules/dotted\""));
+    assert_eq!(
+        tabs.in_place_lockfile_save(&lock, &set(&[]), &JsonFormat::default())
+            .unwrap()
+            .as_ref(),
+        Some(&*noop)
+    );
+    let all = tabs
+        .in_place_lockfile_save(&lock, &set(&ALL), &JsonFormat::default())
+        .unwrap()
+        .expect("a save");
+    assert_eq!(all, *tabs.lockfile_save.clone().unwrap());
+
+    // `install-strategy=linked` links copies of the nodes, so its saves need no such edit (and
+    // it leaves a string `bin` to npm).
+    let object_bins = lock.replace(
+        r#""bin": "./bin/cli.js""#,
+        "\"bin\": {\n        \"stringy\": \"./bin/cli.js\"\n      }",
+    );
+    assert!(
+        plan_for_lock(
+            &object_bins,
+            "  ",
+            &["install", "--install-strategy=linked"]
+        )
+        .materialize_bin_edits
+        .is_empty()
+    );
+}
+
 #[test]
 fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes() {
     let (_install, runtime) = npm_runtime_with_version("11.21.3");
@@ -7091,6 +7282,7 @@ fn resolvable_install_and_resolved_lockfile() {
         let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
         let dirs = IntegrityDirs {
             resolved_lockfile: resolved.map(std::sync::Arc::from),
+            resolved_key_orders: None,
             ..IntegrityDirs::default()
         };
         evaluate_dir_with_integrity_dirs(
@@ -7158,10 +7350,11 @@ fn resolvable_install_and_resolved_lockfile() {
     assert!(!again.resolvable);
 }
 
-/// Over an existing `node_modules`, an out-of-date lockfile the in-place update would leave to
-/// npm anyway (an orphaned `extraneous` entry, or a `bin` npm normalizes only when it links it)
-/// isn't resolvable, so npm installs from the start instead of after a declined post-resolve
-/// run. Without a `node_modules`, the Fast-Path installs a fresh tree, which handles both.
+/// Over an existing `node_modules`, an out-of-date lockfile stays resolvable whatever its `bin`
+/// entries and extraneous entries look like: the in-place update supports both. Only a Hidden
+/// Lockfile that lists an extraneous entry whose parent folder has no entry makes npm read the
+/// tree from disk (`assertNoNewer` finds the folder missing), which the update leaves to npm, so
+/// npm installs from the start instead of after a declined post-resolve run.
 #[test]
 fn in_place_blockers_keep_an_existing_tree_with_npm() {
     let platform = Platform::new("darwin", "arm64", None::<String>);
@@ -7178,47 +7371,56 @@ fn in_place_blockers_keep_an_existing_tree_with_npm() {
         )
     };
     let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    const ORPHAN: &str = "node_modules/lost/node_modules/orphan";
     let cases = [
         (
             "node_modules/tool",
             json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz", "integrity": sri, "bin": { "tool": "./cli.js" } }),
-            "the lockfile has `bin` entries npm normalizes",
         ),
         (
-            "node_modules/lost/node_modules/orphan",
+            ORPHAN,
             json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/orphan/-/orphan-1.0.0.tgz", "integrity": sri, "extraneous": true }),
-            "the lockfile has extraneous entries",
         ),
     ];
-    for (path, entry, why) in cases {
+    for (path, entry) in cases {
         let tmp = TempDir::new().unwrap();
         helpers::copy_dir_recursive(&fixtures_dir().join("out-of-sync"), tmp.path());
         let lock_path = tmp.path().join("package-lock.json");
         let mut lock: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
-        lock["packages"][path] = entry;
+        lock["packages"][path] = entry.clone();
         fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
 
         let fresh = evaluate(tmp.path());
-        assert!(fresh.resolvable, "{why}: no node_modules yet");
+        assert!(fresh.resolvable, "{path}: no node_modules yet");
         assert_eq!(fresh.unresolvable_because, None);
 
         fs::create_dir(tmp.path().join("node_modules")).unwrap();
         let existing = evaluate(tmp.path());
-        assert!(!existing.resolvable, "{why}: over an existing tree");
-        assert_eq!(existing.unresolvable_because, Some(why));
-    }
+        assert!(existing.resolvable, "{path}: over an existing tree");
+        assert_eq!(existing.unresolvable_because, None);
 
-    // A normalized `bin` keeps an existing tree resolvable.
-    let tmp = TempDir::new().unwrap();
-    helpers::copy_dir_recursive(&fixtures_dir().join("out-of-sync"), tmp.path());
-    let lock_path = tmp.path().join("package-lock.json");
-    let mut lock: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
-    lock["packages"]["node_modules/tool"] = json!({ "version": "1.0.0", "resolved": "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz", "integrity": sri, "bin": { "tool": "cli.js" } });
-    fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
-    fs::create_dir(tmp.path().join("node_modules")).unwrap();
-    let evaluated = evaluate(tmp.path());
-    assert!(evaluated.resolvable);
-    assert_eq!(evaluated.unresolvable_because, None);
+        // A Hidden Lockfile that lists the orphan (as a `hoisted` install writes it) blocks; one
+        // that doesn't (a `linked` install's) leaves the tree resolvable.
+        let hidden = tmp.path().join("node_modules/.package-lock.json");
+        let listed = json!({ "name": "x", "lockfileVersion": 3, "requires": true, "packages": { path: entry } });
+        fs::write(&hidden, serde_json::to_string_pretty(&listed).unwrap()).unwrap();
+        let listing = evaluate(tmp.path());
+        if path == ORPHAN {
+            assert!(!listing.resolvable, "a Hidden Lockfile listing the orphan");
+            assert_eq!(
+                listing.unresolvable_because,
+                Some("the Hidden Lockfile lists extraneous entries npm never installs")
+            );
+        } else {
+            assert!(listing.resolvable, "{path}: a Hidden Lockfile listing it");
+        }
+        let unlisted =
+            json!({ "name": "x", "lockfileVersion": 3, "requires": true, "packages": {} });
+        fs::write(&hidden, serde_json::to_string_pretty(&unlisted).unwrap()).unwrap();
+        assert!(
+            evaluate(tmp.path()).resolvable,
+            "{path}: a Hidden Lockfile without it"
+        );
+    }
 }

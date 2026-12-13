@@ -11108,6 +11108,8 @@ const {
   postResolveTreeDecline,
   postResolveDiff,
   postResolveTreeFacts,
+  postResolveNormalizeBins,
+  handOffQuickAudit,
 } = require(process.argv[1]);
 
 const env = { npm_command: 'install' };
@@ -11239,6 +11241,86 @@ assert.deepEqual(postResolveTreeFacts(resolved, { linked: true }), {
   inert: ['node_modules/locked'],
 });
 assert.deepEqual(postResolveTreeFacts(resolved), { inert: ['node_modules/locked'] });
+
+// A node resolved from a packument keeps its manifest's dependency order, which npm's linked
+// store keys follow; the lockfile sorts it (`Shrinkwrap.keyOrder` keys first). Only nodes whose
+// order differs are passed on, with every map they have.
+class Shrinkwrap {
+  static get keyOrder() {
+    return ['name', 'version'];
+  }
+}
+const ordered = makeTree([
+  node('node_modules/form-data', {
+    package: {
+      dependencies: { hasown: '^2', asynckit: '^0.4' },
+      peerDependenciesMeta: { x: { optional: true } },
+    },
+  }),
+  node('node_modules/sorted', { package: { dependencies: { a: '1', B: '1', c: '1' } } }),
+  node('node_modules/pref', { package: { dependencies: { name: '1', version: '1', a: '1' } } }),
+  node('node_modules/unpref', { package: { dependencies: { a: '1', name: '1' } } }),
+  node('node_modules/ln', { isLink: true, package: { dependencies: { b: '1', a: '1' } } }),
+  node('packages/ws', { isWorkspace: true, package: { dependencies: { b: '1', a: '1' } } }),
+], {}, { constructor: Shrinkwrap });
+assert.deepEqual(postResolveTreeFacts(ordered, { linked: true }), {
+  manifestIntegrity: {},
+  inert: [],
+  depOrder: {
+    'node_modules/form-data': {
+      dependencies: ['hasown', 'asynckit'],
+      peerDependenciesMeta: ['x'],
+    },
+    'node_modules/unpref': { dependencies: ['a', 'name'] },
+  },
+});
+assert.deepEqual(postResolveTreeFacts(ordered), { inert: [] });
+
+// `bin-links` normalizes the `bin` of each package reify links: the added and changed ones that
+// aren't links or top nodes.
+const normalize = (pkg) => {
+  pkg.bin = Object.fromEntries(Object.entries(pkg.bin).map(([k, v]) => [k, v.replace(/^\.\//, '')]));
+  return pkg;
+};
+const linkedBins = makeTree([
+  node('node_modules/added', { package: { bin: { a: './a.js' } } }),
+  node('node_modules/changed', { package: { bin: { c: './c.js' } } }),
+  node('node_modules/kept', { package: { bin: { k: './k.js' } } }),
+  node('node_modules/ln', { isLink: true, package: { bin: { l: './l.js' } } }),
+  node('node_modules/top', { isTop: true, package: { bin: { t: './t.js' } } }),
+  node('node_modules/none', { package: {} }),
+]);
+postResolveNormalizeBins(
+  {
+    diff: {
+      added: ['node_modules/added', 'node_modules/ln', 'node_modules/top', 'node_modules/none', 'node_modules/gone'],
+      changed: ['node_modules/changed'],
+    },
+  },
+  linkedBins,
+  normalize,
+);
+const binOf = (loc) => linkedBins.inventory.get(loc).package.bin;
+assert.deepEqual(binOf('node_modules/added'), { a: 'a.js' });
+assert.deepEqual(binOf('node_modules/changed'), { c: 'c.js' });
+assert.deepEqual(binOf('node_modules/kept'), { k: './k.js' });
+assert.deepEqual(binOf('node_modules/ln'), { l: './l.js' });
+assert.deepEqual(binOf('node_modules/top'), { t: './t.js' });
+assert.equal(binOf('node_modules/none'), undefined);
+
+// A declined post-resolve run hands its quick audit to reify's next `AuditReport.load` of the same
+// tree, once, instead of auditing again.
+let loads = 0;
+const AuditReport = { load: () => { loads++; return Promise.resolve('fresh'); } };
+const original = AuditReport.load;
+const pending = Promise.resolve('pending');
+handOffQuickAudit(AuditReport, resolved, pending);
+assert.notEqual(AuditReport.load(clean, {}), pending, 'another tree audits as before');
+assert.notEqual(AuditReport.load(resolved, { filterSet: new Set() }), pending, 'a filtered audit');
+assert.equal(loads, 2);
+assert.equal(AuditReport.load(resolved, {}), pending);
+assert.equal(loads, 2, 'no second request');
+assert.equal(AuditReport.load, original, 'restored after the hand-off');
 "#;
 
     let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");

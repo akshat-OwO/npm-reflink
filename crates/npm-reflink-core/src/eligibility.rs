@@ -1614,6 +1614,7 @@ impl Eligibility {
             platform,
             lockfile,
             None,
+            None,
             manifests,
             None,
             &mut FirstReason,
@@ -1743,6 +1744,14 @@ pub struct Plan {
     /// listed in a `hoisted` install's Hidden Lockfile as npm lists them. Never serialized.
     #[serde(skip)]
     pub orphaned_extraneous: Vec<String>,
+    /// The `bin` rewrites `npm install` saves in `package-lock.json` only for the packages it
+    /// links, by lockfile location: on npm 11 and later, `bin-links` normalizes the `bin` of each
+    /// package it adds or replaces (`link-bins.js` mutates `node.package`), while a package it
+    /// keeps saves the lockfile's own `bin`. `lockfile_save` applies them all and
+    /// `noop_lockfile_save` none; an in-place update applies those of the packages it
+    /// materializes. `None` removes `bin`. Never serialized.
+    #[serde(skip)]
+    pub materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>>,
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -1784,6 +1793,39 @@ pub struct LockfileSave {
 }
 
 impl Plan {
+    /// The `package-lock.json` `npm install` saves after updating the existing tree in place,
+    /// where it links (and so normalizes the `bin` of) only the packages at `materialized`: the
+    /// no-op save (or the lockfile as it is, `lockfile_raw`) with their
+    /// [`Self::materialize_bin_edits`]. `None` when npm leaves the lockfile as it is.
+    pub fn in_place_lockfile_save(
+        &self,
+        lockfile_raw: &str,
+        materialized: &BTreeSet<&str>,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<Option<LockfileSave>, String> {
+        let edits: BTreeMap<String, Option<BTreeMap<String, String>>> = self
+            .materialize_bin_edits
+            .iter()
+            .filter(|(loc, _)| materialized.contains(loc.as_str()))
+            .map(|(loc, edit)| (loc.clone(), edit.clone()))
+            .collect();
+        let noop = self.noop_lockfile_save.as_deref();
+        if edits.is_empty() {
+            return Ok(noop.cloned());
+        }
+        let Some(fresh) = self.lockfile_save.as_deref() else {
+            return Err("a `bin` edit without a lockfile save".to_owned());
+        };
+        let base = noop.map_or(lockfile_raw, |save| save.contents.as_str());
+        let base = base.strip_prefix('\u{feff}').unwrap_or(base);
+        let contents = crate::extraneous::edit_lockfile_bins(base, &edits, format.newline())?;
+        Ok(Some(LockfileSave {
+            file: fresh.file.clone(),
+            contents,
+            reason: fresh.reason,
+        }))
+    }
+
     /// Whether this plan materializes npm's `install-strategy=linked` (`node_modules/.store`)
     /// layout.
     pub fn is_linked(&self) -> bool {
@@ -2590,6 +2632,10 @@ pub struct IntegrityDirs {
     /// (which may be missing or out of sync). The project's manifests and config still come from
     /// disk.
     pub resolved_lockfile: Option<Arc<str>>,
+    /// With [`Self::resolved_lockfile`], the dependency key order of each resolved node whose
+    /// order in Arborist's memory differs from the lockfile's, which `install-strategy=linked`
+    /// store keys follow (see [`crate::linked::ManifestKeyOrder`]).
+    pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
 }
 
 impl IntegrityDirs {
@@ -2934,6 +2980,7 @@ fn evaluate_dir_in<S: ReasonSink>(
         &config.platform,
         &lockfile,
         Some(&lock_raw),
+        dirs.resolved_key_orders.as_deref(),
         &manifests,
         Some(cwd),
         sink,
@@ -3014,7 +3061,7 @@ fn evaluate_dir_in<S: ReasonSink>(
             )
         );
     let mut unresolvable_because = None;
-    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile, &config) {
+    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile) {
         resolvable = false;
         unresolvable_because = Some(why);
     }
@@ -3034,38 +3081,25 @@ fn evaluate_dir_in<S: ReasonSink>(
 }
 
 /// Why updating the existing `node_modules` in place would go to npm whatever Arborist resolves,
-/// judged from the project's current lockfile, whose entries an update mostly keeps: an orphaned
-/// `extraneous` entry, or on npm 11 and later, a package `bin` that npm normalizes only when it
-/// links it. A post-resolve Fast-Path Install would decline over such a tree only after Arborist
-/// serialized the lockfile and the Fast-Path planned it, so npm installs it from the start, as
-/// before. Without a `node_modules`, the Fast-Path installs a fresh tree, which handles both.
-fn in_place_blocker(
-    cwd: &Path,
-    lockfile: &Lockfile<'_>,
-    config: &NpmConfig,
-) -> Option<&'static str> {
-    fs::symlink_metadata(cwd.join("node_modules")).ok()?;
+/// judged before Arborist resolves anything: the Hidden Lockfile lists an extraneous entry whose
+/// parent folder has no entry. npm never installs one (see [`crate::extraneous::orphaned`]), so
+/// that entry is missing from disk, and `assertNoNewer` makes npm read the whole tree from disk
+/// instead of the Hidden Lockfile (as `crate::reconcile` refuses to). Only a `hoisted` Hidden
+/// Lockfile lists one. A post-resolve Fast-Path Install would decline only after Arborist
+/// resolved and the Fast-Path planned, so npm installs from the start. Reads the Hidden Lockfile
+/// only when the lockfile has such an entry.
+fn in_place_blocker(cwd: &Path, lockfile: &Lockfile<'_>) -> Option<&'static str> {
     let packages = lockfile.packages.as_ref()?;
-    if crate::extraneous::orphaned(packages).map_or(true, |orphans| !orphans.is_empty()) {
-        return Some("the lockfile has extraneous entries");
-    }
-    // npm 10's `Node` normalizes every `bin` on load, so the in-place update handles it.
-    if config.node_constructor_normalizes_bin() == Some(true) {
-        return None;
-    }
-    let unnormalized = packages.iter().any(|(path, entry)| {
-        let Some((_, name)) = path.rsplit_once("node_modules/") else {
-            return false;
-        };
-        !entry.link
-            && !entry.in_bundle
-            && matches!(
-                entry.classify_bin(Some(name)),
-                BinNormalization::NeedsNormalization { normalized, raw_map_unsorted }
-                    if raw_map_unsorted.as_ref() != Some(&normalized)
-            )
-    });
-    unnormalized.then_some("the lockfile has `bin` entries npm normalizes")
+    let orphans = match crate::extraneous::orphaned(packages) {
+        Ok(orphans) if orphans.is_empty() => return None,
+        Ok(orphans) => orphans,
+        Err(_) => return Some("the lockfile has extraneous entries npm can't install"),
+    };
+    let hidden = fs::read_to_string(cwd.join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)).ok()?;
+    orphans
+        .iter()
+        .any(|loc| serde_json::to_string(loc).is_ok_and(|key| hidden.contains(&format!("{key}:"))))
+        .then_some("the Hidden Lockfile lists extraneous entries npm never installs")
 }
 
 /// Whether `command` is `install` and its flags and effective npm config are all supported, so
@@ -3126,6 +3160,7 @@ pub(crate) fn evaluate_lockfile_raw(
         &config.platform,
         &lockfile,
         Some(lockfile_raw),
+        dirs.resolved_key_orders.as_deref(),
         manifests,
         Some(cwd),
         &mut FirstReason,
@@ -3387,6 +3422,7 @@ fn evaluate_inner<S: ReasonSink>(
     platform: &Platform,
     lockfile: &Lockfile<'_>,
     lockfile_raw: Option<&str>,
+    key_orders: Option<&BTreeMap<String, crate::linked::ManifestKeyOrder>>,
     manifests: &ProjectManifests<'_>,
     cwd: Option<&Path>,
     sink: &mut S,
@@ -4605,6 +4641,19 @@ fn evaluate_inner<S: ReasonSink>(
         LockfileSaves::default()
     };
 
+    // `fresh_bin_edits` holds every edit of `always_bin_edits` (a planned node's normalized `bin`
+    // replaces a kept raw one), so a save for some materialized packages is the no-op save plus
+    // their entries here.
+    let materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> =
+        if saves.fresh.is_some() {
+            fresh_bin_edits
+                .into_iter()
+                .filter(|(loc, edit)| always_bin_edits.get(loc) != Some(edit))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -4636,9 +4685,17 @@ fn evaluate_inner<S: ReasonSink>(
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
+        materialize_bin_edits,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
-        match crate::linked::build_linked_plan(plan, lockfile_raw, lockfile, manifests, cwd) {
+        match crate::linked::build_linked_plan(
+            plan,
+            lockfile_raw,
+            key_orders,
+            lockfile,
+            manifests,
+            cwd,
+        ) {
             Ok(mut linked_plan) => {
                 if !linked_raw_bin_nodes.is_empty()
                     && let Some(linked_meta) = linked_plan.linked.as_ref()

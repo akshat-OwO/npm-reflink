@@ -93,6 +93,28 @@ pub struct LinkedWorkspaceMeta {
     pub rebuild_link_location: String,
 }
 
+/// The key order of a resolved node's dependency maps in Arborist's memory, where it differs
+/// from the lockfile's. A node Arborist resolved from a packument keeps its manifest's order
+/// (`hasown, asynckit, ...`), which orders its `edgesOut`, and so the depth-first walk of npm's
+/// store key, while the lockfile it saves sorts every map. A post-resolve Fast-Path Install
+/// therefore takes the order from the hook (see `ResolvedLockfile::dep_order`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestKeyOrder {
+    /// `dependencies` keys.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// `optionalDependencies` keys.
+    #[serde(default)]
+    pub optional_dependencies: Vec<String>,
+    /// `peerDependencies` keys.
+    #[serde(default)]
+    pub peer_dependencies: Vec<String>,
+    /// `peerDependenciesMeta` keys.
+    #[serde(default)]
+    pub peer_dependencies_meta: Vec<String>,
+}
+
 /// Key order of the dependency maps inside a single `package.json` or `package-lock.json` entry.
 #[derive(Debug, Default)]
 struct DepKeyOrder {
@@ -291,6 +313,7 @@ impl GraphNode {
 pub(crate) fn build_linked_plan(
     mut hoisted: Plan,
     lockfile_raw: Option<&str>,
+    key_orders: Option<&BTreeMap<String, ManifestKeyOrder>>,
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
     cwd: Option<&Path>,
@@ -344,7 +367,18 @@ pub(crate) fn build_linked_plan(
         })?;
 
     // Parse exact JSON key orders (and check for npm 12 `patched` lockfile entries).
-    let lock_orders = parse_lockfile_dep_orders(lockfile_raw);
+    let mut lock_orders = parse_lockfile_dep_orders(lockfile_raw);
+    for (loc, order) in key_orders.into_iter().flatten() {
+        let entry = lock_orders.entry(loc.clone()).or_default();
+        entry.dependencies.clone_from(&order.dependencies);
+        entry
+            .optional_dependencies
+            .clone_from(&order.optional_dependencies);
+        entry.peer_dependencies.clone_from(&order.peer_dependencies);
+        entry
+            .peer_dependencies_meta
+            .clone_from(&order.peer_dependencies_meta);
+    }
     for (loc, order) in &lock_orders {
         if order.has_patched {
             return Err(IneligibleReason::UnsupportedConfigOption {

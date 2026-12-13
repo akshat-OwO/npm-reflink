@@ -153,10 +153,18 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         })
         .collect();
 
+    // An extraneous entry whose parent folder has no entry is never installed, and npm's diff
+    // never visits it (it is an `fsChild`), so it isn't removed. A Hidden Lockfile that lists it
+    // lists a folder missing from disk, which `assert_no_newer` refuses as npm does.
+    let orphans: BTreeSet<&str> = plan
+        .orphaned_extraneous
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut delta = Reconcile::default();
     for (loc, entry) in old {
         let loc = loc.as_ref();
-        if desired.contains_key(loc) || workspace_targets.contains(loc) {
+        if desired.contains_key(loc) || workspace_targets.contains(loc) || orphans.contains(loc) {
             continue;
         }
         if !loc.split('/').any(|seg| seg == "node_modules") {
@@ -641,20 +649,16 @@ fn check_plan_supported(plan: &Plan) -> Result<(), String> {
     if plan.command != InstallCommand::Install {
         return Err("only `npm install` updates a tree in place".to_owned());
     }
-    if plan.has_unnormalized_bins || !plan.raw_bin_diff_checks.is_empty() {
-        return Err("the lockfile has `bin` entries npm normalizes".to_owned());
+    // npm 11.0 to 11.19 check the `.bin` paths of a kept package's raw `bin` keys
+    // (`diff.js` `getAction`), which the reconcile doesn't.
+    if !plan.raw_bin_diff_checks.is_empty() {
+        return Err("this npm checks a kept package's raw `bin` keys".to_owned());
     }
-    if !plan.orphaned_extraneous.is_empty() {
-        return Err("the lockfile has extraneous entries".to_owned());
-    }
-    // npm saves `package-lock.json` after the update. Only a save that is the same whether npm
-    // materializes everything or nothing is known here.
-    let same_save = match (&plan.lockfile_save, &plan.noop_lockfile_save) {
-        (None, None) => true,
-        (Some(fresh), Some(noop)) => fresh.file == noop.file && fresh.contents == noop.contents,
-        _ => false,
-    };
-    if !same_save {
+    // npm saves `package-lock.json` after the update with the `bin` of each package it links
+    // normalized and every other one as the lockfile has it (`Plan::materialize_bin_edits`).
+    // A `linked` tree links store packages copied from the tree it saves, which keeps every raw
+    // `bin` whatever the update links, so such an edit there is unexpected.
+    if plan.is_linked() && !plan.materialize_bin_edits.is_empty() {
         return Err("npm saves package-lock.json differently after an update".to_owned());
     }
     if let Some(node) = plan.nodes.iter().find(|node| {
@@ -1136,6 +1140,7 @@ mod tests {
                 node_constructor_normalizes_bin: false,
                 raw_bin_diff_checks: Box::default(),
                 orphaned_extraneous: Vec::new(),
+                materialize_bin_edits: BTreeMap::new(),
             }
         }
 
@@ -1337,6 +1342,84 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             write_tree(tmp.path());
             assert!(plan_reconcile(tmp.path(), &plan()).is_err());
+        }
+
+        /// The `bin` entries npm normalizes only when it links a package are the update's to
+        /// handle (`Plan::materialize_bin_edits`), on any tree. npm 11.0 to 11.19's raw `.bin`
+        /// check stays npm's, and a `linked` tree whose lockfile saves would differ is
+        /// unexpected.
+        #[test]
+        fn normalized_bins_update_in_place_but_raw_bin_checks_go_to_npm() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_tree(dir);
+            let mut unnormalized = plan();
+            unnormalized.has_unnormalized_bins = true;
+            plan_linked_reconcile(dir, &unnormalized).unwrap();
+
+            let mut raw_checks = plan();
+            raw_checks.raw_bin_diff_checks =
+                vec![("node_modules/.bin".to_owned(), "./a".to_owned())].into_boxed_slice();
+            let err = plan_linked_reconcile(dir, &raw_checks).unwrap_err();
+            assert!(err.contains("raw `bin` keys"), "{err}");
+
+            let mut edited = plan();
+            edited
+                .materialize_bin_edits
+                .insert("node_modules/a".to_owned(), Some(bins(&["a"])));
+            let err = plan_linked_reconcile(dir, &edited).unwrap_err();
+            assert!(err.contains("package-lock.json differently"), "{err}");
+        }
+
+        /// A `hoisted` tree whose lockfile has an extraneous entry under a folder with no entry
+        /// (npm never installs it, and its diff never visits it): the update neither installs
+        /// nor removes it. A Hidden Lockfile listing it lists a folder missing from disk, so npm
+        /// reads the tree from disk instead, and the update leaves it to npm.
+        #[test]
+        fn hoisted_orphans_stay_out_of_the_update() {
+            const ORPHAN: &str = "node_modules/lost/node_modules/orphan";
+            let mut hoisted = plan();
+            hoisted.install_strategy = InstallStrategy::Hoisted;
+            hoisted.linked = None;
+            hoisted.nodes = vec![package("node_modules/a", &[])];
+            hoisted.orphaned_extraneous = vec![ORPHAN.to_owned()];
+            let entry = |version: &str| {
+                serde_json::json!({
+                    "version": version,
+                    "resolved": "https://registry.test/node_modules/a.tgz",
+                    "integrity": "sha512-AAAA",
+                })
+            };
+            for listed in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                write_package(dir, "node_modules/a");
+                let mut packages = serde_json::Map::new();
+                packages.insert("node_modules/a".to_owned(), entry("0.9.0"));
+                if listed {
+                    packages.insert(ORPHAN.to_owned(), entry("1.0.0"));
+                }
+                let hidden = serde_json::json!({
+                    "name": "p",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": packages,
+                });
+                fs::write(
+                    dir.join(HIDDEN_LOCKFILE_REL),
+                    serde_json::to_string_pretty(&hidden).unwrap(),
+                )
+                .unwrap();
+                let result = plan_reconcile(dir, &hoisted);
+                if listed {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("doesn't match its Hidden Lockfile"), "{err}");
+                } else {
+                    let delta = result.unwrap();
+                    assert_eq!(delta.changed, strings(&["node_modules/a"]));
+                    assert!(delta.added.is_empty() && delta.removed.is_empty());
+                }
+            }
         }
     }
 

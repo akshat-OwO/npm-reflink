@@ -30,6 +30,18 @@ mod in_place {
         bin: Option<&'static str>,
     }
 
+    /// Packages whose manifest declares their command's target as `./cli.js`. npm normalizes the
+    /// `bin` (to `cli.js`) when it reads the packument and when it links the package, so a
+    /// lockfile an older npm saved can keep the raw one (see [`Harness::project_files`]), which
+    /// npm then saves normalized only for the packages it links. [`OLD`] and [`NEW`] keep one,
+    /// replace one and add one.
+    const DOTTED_BIN: &[&str] = &["dotkeep", "dotbin", "dotadd"];
+
+    /// The package whose packument lists its dependencies as published, `via` before `leaf`,
+    /// where `via` depends on `leaf` too: npm's `linked` store key walks them in that order (and
+    /// meets `leaf` through `via`), while the lockfile npm saves sorts them.
+    const ORDERER: &str = "orderer";
+
     const PACKAGES: &[Pkg] = &[
         Pkg {
             name: "keep",
@@ -145,6 +157,50 @@ mod in_place {
             deps: &[],
             bin: None,
         },
+        // See [`DOTTED_BIN`].
+        Pkg {
+            name: "dotkeep",
+            version: "1.0.0",
+            deps: &[],
+            bin: Some("dotkeep"),
+        },
+        Pkg {
+            name: "dotbin",
+            version: "1.0.0",
+            deps: &[],
+            bin: Some("dotbin"),
+        },
+        Pkg {
+            name: "dotbin",
+            version: "2.0.0",
+            deps: &[],
+            bin: Some("dotbin"),
+        },
+        Pkg {
+            name: "dotadd",
+            version: "1.0.0",
+            deps: &[],
+            bin: Some("dotadd"),
+        },
+        // See [`ORDERER`].
+        Pkg {
+            name: ORDERER,
+            version: "1.0.0",
+            deps: &[("via", "^1.0.0"), ("leaf", "^1.0.0")],
+            bin: None,
+        },
+        Pkg {
+            name: "via",
+            version: "1.0.0",
+            deps: &[("leaf", "^1.0.0")],
+            bin: None,
+        },
+        Pkg {
+            name: "leaf",
+            version: "1.0.0",
+            deps: &[],
+            bin: None,
+        },
     ];
 
     /// A package with the optional dependency [`FOREIGN`].
@@ -164,6 +220,8 @@ mod in_place {
         ("parent", "1.0.0"),
         ("holder", "^1.0.0"),
         ("shared", "^2.0.0"),
+        ("dotkeep", "^1.0.0"),
+        ("dotbin", "1.0.0"),
     ];
 
     const NEW: &[(&str, &str)] = &[
@@ -174,6 +232,10 @@ mod in_place {
         ("parent", "1.1.0"),
         ("holder", "^1.0.0"),
         ("shared", "^2.0.0"),
+        ("dotkeep", "^1.0.0"),
+        ("dotbin", "2.0.0"),
+        ("dotadd", "^1.0.0"),
+        (ORDERER, "^1.0.0"),
     ];
 
     /// [`NEW`] with a package whose optional dependency this platform can't install, as most real
@@ -186,6 +248,10 @@ mod in_place {
         ("parent", "1.1.0"),
         ("holder", "^1.0.0"),
         ("shared", "^2.0.0"),
+        ("dotkeep", "^1.0.0"),
+        ("dotbin", "2.0.0"),
+        ("dotadd", "^1.0.0"),
+        (ORDERER, "^1.0.0"),
         (PICKS_FOREIGN, "^1.0.0"),
     ];
 
@@ -214,7 +280,12 @@ mod in_place {
                     "dependencies": deps,
                 });
                 if let Some(bin) = pkg.bin {
-                    manifest["bin"] = json!({ bin: "cli.js" });
+                    let target = if DOTTED_BIN.contains(&pkg.name) {
+                        "./cli.js"
+                    } else {
+                        "cli.js"
+                    };
+                    manifest["bin"] = json!({ bin: target });
                 }
                 if pkg.name == PICKS_FOREIGN {
                     manifest["optionalDependencies"] = json!({ FOREIGN: "^1.0.0" });
@@ -249,10 +320,16 @@ mod in_place {
                 packument["dist-tags"]["latest"] = json!(pkg.version);
             }
             for (name, packument) in packuments {
-                routes.insert(
-                    format!("/{}", name.replace('/', "%2f")),
-                    serde_json::to_vec(&packument).unwrap(),
-                );
+                let mut text = serde_json::to_string(&packument).unwrap();
+                if name == ORDERER {
+                    // `serde_json` sorts a map's keys: list them as published instead.
+                    text = text.replace(
+                        r#""dependencies":{"leaf":"^1.0.0","via":"^1.0.0"}"#,
+                        r#""dependencies":{"via":"^1.0.0","leaf":"^1.0.0"}"#,
+                    );
+                    assert!(text.contains(r#"{"via":"^1.0.0","leaf""#), "{text}");
+                }
+                routes.insert(format!("/{}", name.replace('/', "%2f")), text.into_bytes());
             }
             routes
         })
@@ -331,7 +408,8 @@ mod in_place {
             cmd.args(args).output().unwrap()
         }
 
-        /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`.
+        /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`, with the raw
+        /// `bin` of each [`DOTTED_BIN`] package.
         fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
             self.project_files_with(name, deps, false)
         }
@@ -355,7 +433,14 @@ mod in_place {
             )
             .unwrap();
             self.npm(&dir, false, &["install", "--package-lock-only"]);
-            read_files(&dir, &["package.json", "package-lock.json"])
+            let mut files = read_files(&dir, &["package.json", "package-lock.json"]);
+            for name in DOTTED_BIN {
+                files[1].1 = files[1].1.replace(
+                    &format!("\"{name}\": \"cli.js\""),
+                    &format!("\"{name}\": \"./cli.js\""),
+                );
+            }
+            files
         }
 
         /// The files of a project that depends on `keep` and has the workspace `packages/ws`
@@ -859,8 +944,8 @@ mod in_place {
     }
 
     /// Installs `from` with vanilla and hooked npm under `strategy` and adds build output to
-    /// `keep`. Then switches both to `to`'s `package.json` alone, so the lockfile is out of date,
-    /// and runs `npm install` twice. The first must resolve with npm and update the tree in place
+    /// `keep`. Then switches both to `to`, whose `package.json` the project's lockfile is out of
+    /// date with, and runs `npm install` twice. The first must resolve with npm and update the tree in place
     /// with the Fast-Path, leaving what vanilla npm leaves (the lockfile Arborist saves
     /// included); the second must be a no-op where npm's is up to date.
     fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, to: &Files) {
@@ -870,7 +955,7 @@ mod in_place {
             write_project(dir, from);
             h.npm(dir, is_hooked, &["ci"]);
             add_build_output(dir);
-            write_project(dir, &manifest_only(to));
+            write_project(dir, to);
         }
 
         let plain = h.npm(&vanilla, false, &["install"]);
@@ -923,7 +1008,9 @@ mod in_place {
     /// and the Fast-Path updates `node_modules` in place, adding, replacing (one nested package
     /// moves to the root) and removing packages, scoped ones included, and leaving out the
     /// optional package Arborist marks inert on this platform, while Arborist saves the lockfile.
-    /// Every file, both lockfiles and the summary match vanilla npm's.
+    /// Every file, both lockfiles and the summary match vanilla npm's: the `bin` npm normalizes
+    /// only for the packages it links (see [`DOTTED_BIN`]), and the `linked` store key of a
+    /// package whose packument lists its dependencies unsorted (see [`ORDERER`]).
     #[test]
     fn post_resolve_update_matches_npm() {
         if !assert_npm_available() {
@@ -931,15 +1018,27 @@ mod in_place {
         }
         let h = Harness::new();
         let old = h.project_files("gen-old", OLD);
-        let new = h.project_files("gen-new", NEW_WITH_FOREIGN);
-        check_resolve_in(&h, Strategy::Hoisted, "resolve-old-to-new", &old, &new);
-        check_resolve_in(
-            &h,
-            Strategy::Linked,
-            "resolve-linked-old-to-new",
-            &old,
-            &new,
-        );
+        let new = manifest_only(&h.project_files("gen-new", NEW_WITH_FOREIGN));
+        // [`NEW`]'s lockfile, with its raw `bin`s, and one more dependency: Arborist takes the
+        // packages it replaces and adds from that lockfile, `bin` as it is.
+        let next = {
+            let mut deps = NEW.to_vec();
+            deps.push(("leaf", "^1.0.0"));
+            let mut files = manifest_only(&h.project_files("gen-next", &deps));
+            files.extend(
+                h.project_files("gen-lock", NEW)
+                    .into_iter()
+                    .filter(|(rel, _)| rel == "package-lock.json"),
+            );
+            files
+        };
+        for (strategy, label) in [
+            (Strategy::Hoisted, "resolve"),
+            (Strategy::Linked, "resolve-linked"),
+        ] {
+            check_resolve_in(&h, strategy, &format!("{label}-old-to-new"), &old, &new);
+            check_resolve_in(&h, strategy, &format!("{label}-raw-bins"), &old, &next);
+        }
     }
 
     /// `npm install` without a lockfile or `node_modules`, with every package in the Package
@@ -1125,5 +1224,108 @@ mod in_place {
             }
         }
         assert_projects_match(vanilla, hooked);
+    }
+
+    /// `files` with an `extraneous` lockfile entry under a folder the lockfile doesn't list, as
+    /// npm keeps one after it removes the parent. npm never installs it, and keeps it in the
+    /// lockfile it saves.
+    fn with_orphan(files: &Files) -> Files {
+        files
+            .iter()
+            .map(|(rel, text)| {
+                if rel != "package-lock.json" {
+                    return (rel.clone(), text.clone());
+                }
+                let start = text.find("    \"node_modules/keep\": {").unwrap();
+                let len = text[start..].find("\n    }").unwrap() + "\n    }".len();
+                let keep = &text[start..start + len];
+                let orphan = keep
+                    .replace(
+                        "\"node_modules/keep\"",
+                        "\"node_modules/lost/node_modules/keep\"",
+                    )
+                    .replace(
+                        "\n      \"license\"",
+                        "\n      \"extraneous\": true,\n      \"license\"",
+                    );
+                assert!(orphan.contains("\"extraneous\": true"), "{orphan}");
+                let at = start + len;
+                let text = format!("{},\n{orphan}{}", &text[..at], &text[at..]);
+                (rel.clone(), text)
+            })
+            .collect()
+    }
+
+    /// An orphaned `extraneous` entry (see [`with_orphan`]) stays out of npm's diff. A `linked`
+    /// Hidden Lockfile leaves it out, so the Fast-Path updates the tree in place, before npm
+    /// resolves and after. A `hoisted` one lists it, which makes npm read `node_modules` again,
+    /// so the update leaves the tree to npm, and an out-of-date lockfile doesn't arm the
+    /// post-resolve Fast-Path.
+    #[test]
+    fn in_place_update_keeps_an_orphaned_entry_as_npm_does() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let one = with_orphan(&h.project_files("gen-one", ONE_TOOL));
+        let two = with_orphan(&h.project_files("gen-two", TWO_TOOLS));
+        check_update_in(&h, Strategy::Linked, "orphan-linked", &one, &two);
+        check_resolve_in(
+            &h,
+            Strategy::Linked,
+            "orphan-resolve-linked",
+            &one,
+            &manifest_only(&two),
+        );
+
+        for (label, to, refusal) in [
+            (
+                "orphan",
+                two.clone(),
+                "in-place update: node_modules doesn't match its Hidden Lockfile",
+            ),
+            (
+                "orphan-resolve",
+                manifest_only(&two),
+                "post-resolve fast-path: off (the Hidden Lockfile lists extraneous entries npm \
+                 never installs)",
+            ),
+        ] {
+            let mut dirs = Vec::new();
+            for (side, is_hooked) in [("vanilla", false), ("hooked", true)] {
+                let dir = h.dir(&format!("{label}-{side}"));
+                write_project(&dir, &one);
+                h.npm(&dir, is_hooked, &["ci"]);
+                assert!(
+                    fs::read_to_string(dir.join("node_modules/.package-lock.json"))
+                        .unwrap()
+                        .contains("\"node_modules/lost/node_modules/keep\""),
+                    "{label}: npm lists the orphaned entry in a hoisted Hidden Lockfile"
+                );
+                write_project(&dir, &to);
+                let out = h.npm(&dir, is_hooked, &["install"]);
+                if is_hooked {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        stderr.contains(refusal)
+                            && stderr.contains("fast-path status=fallback")
+                            && !stderr.contains("in-place update: added="),
+                        "{label}: expected the update to leave the tree to npm:\n{stderr}"
+                    );
+                }
+                dirs.push((dir, out));
+            }
+            let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
+                unreachable!()
+            };
+            assert_eq!(summary(fast), summary(plain), "{label}: summary");
+            assert_projects_match(vanilla, hooked);
+            assert!(
+                fs::read_to_string(vanilla.join("package-lock.json"))
+                    .unwrap()
+                    .contains("\"node_modules/lost/node_modules/keep\""),
+                "{label}: npm keeps the orphaned entry"
+            );
+        }
     }
 }

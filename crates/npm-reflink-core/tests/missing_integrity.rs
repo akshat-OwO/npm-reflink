@@ -74,6 +74,7 @@ impl Project {
             cacache_dir: Some(self.cacache.clone()),
             fetch_misses: false,
             resolved_lockfile: None,
+            resolved_key_orders: None,
         }
     }
 

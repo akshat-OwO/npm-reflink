@@ -93,8 +93,8 @@ pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
 
 /// Reason string returned when a post-resolve Fast-Path Install finds that npm would rewrite the
-/// lockfile Arborist resolved (for example in another format), so the Fast-Path can't prove it
-/// installs the tree Arborist saves.
+/// lockfile Arborist resolved beyond the `bin` of the packages it links (for example in another
+/// format), so the Fast-Path can't prove it installs the tree Arborist saves.
 pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
 
 /// Reason string returned when a post-resolve Fast-Path Install's plan would install a package
@@ -1335,6 +1335,10 @@ pub struct ResolvedLockfile {
     /// install one of them disagrees with Arborist, so the run falls back
     /// ([`POST_RESOLVE_INERT_REASON`]).
     pub inert: BTreeSet<String>,
+    /// Under `install-strategy=linked`, the dependency key order of each resolved node whose
+    /// order in Arborist's memory differs from the lockfile's (a node resolved from a packument
+    /// keeps its manifest's order), by lockfile location. npm's store keys follow it.
+    pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
 }
 
 /// The tree facts after the NUL in the hook's [`ResolvedLockfile`] payload.
@@ -1345,6 +1349,8 @@ struct ResolvedTreeFacts {
     manifest_integrity: BTreeMap<String, String>,
     #[serde(default)]
     inert: BTreeSet<String>,
+    #[serde(default)]
+    dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
 }
 
 /// A malformed [`ResolvedLockfile`] payload.
@@ -1364,6 +1370,7 @@ impl ResolvedLockfile {
             text: Arc::from(text),
             manifest_integrity: facts.manifest_integrity,
             inert: facts.inert,
+            dep_order: Arc::new(facts.dep_order),
         })
     }
 }
@@ -1375,6 +1382,11 @@ impl FastPathOptions {
             cacache_dir: self.cacache_dir.clone(),
             fetch_misses: self.prefetch,
             resolved_lockfile: self.resolved_lockfile.as_ref().map(|r| Arc::clone(&r.text)),
+            resolved_key_orders: self
+                .resolved_lockfile
+                .as_ref()
+                .filter(|r| !r.dep_order.is_empty())
+                .map(|r| Arc::clone(&r.dep_order)),
         }
     }
 
@@ -1624,9 +1636,11 @@ fn run_fast_path_inner(
         FastPathResult::fallback(reason, elapsed)
     };
 
-    // Arborist saves the lockfile it resolved as it is. A plan that npm would save differently
-    // means the plan and Arborist's tree may disagree.
-    if opts.post_resolve() && (plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some()) {
+    // Arborist saves the lockfile it resolved as it is, apart from the `bin` that `bin-links`
+    // normalizes on each package it links (`Plan::materialize_bin_edits`), which the hook applies
+    // to the packages this run reports added or changed. A plan that npm would save differently
+    // even without linking anything means the plan and Arborist's tree may disagree.
+    if opts.post_resolve() && plan.noop_lockfile_save.is_some() {
         return Ok(emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON, &timings));
     }
     if let Some(resolved) = opts.resolved_lockfile.as_deref()
@@ -2515,6 +2529,10 @@ fn run_fast_path_inner(
         resolved_scripts.unreviewed_scripts,
     );
     result.bin_phases = resolved_scripts.bin_phases;
+    if diff.is_some() {
+        // Arborist saves the lockfile.
+        result.lockfile_save = None;
+    }
     result.diff = diff;
     result.published_trees = published_trees;
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&plan, &manifests).into_owned());
@@ -2716,6 +2734,34 @@ fn publish_in_place(
         }
     };
 
+    // The `package-lock.json` npm saves after this update, before anything changes. After a
+    // post-resolve run, Arborist saves its own.
+    let lockfile_save = if opts.post_resolve() {
+        None
+    } else {
+        match full.in_place_lockfile_save(
+            lockfile_raw,
+            &delta.materialized(),
+            &manifests.root_format,
+        ) {
+            Ok(save) => save,
+            Err(why) => {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    debug_log(format_args!(
+                        "[npm-reflink] in-place update: package-lock.json: {why}"
+                    ));
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(EXISTING_TREE_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(FastPathResult::fallback(EXISTING_TREE_REASON, elapsed));
+            }
+        }
+    };
+
     // Declared first so it drops last: the rollback below restores the old packages before the
     // directories created for the new ones are removed.
     let mut created = CreatedDirs {
@@ -2835,9 +2881,15 @@ fn publish_in_place(
     timings.swap += t_commit.elapsed();
 
     // 5. The Hidden Lockfile, last and atomically, then refreshed so every directory the update
-    //    touched is no newer than it (`assertNoNewer`).
+    //    touched is no newer than it (`assertNoNewer`). npm records the normalized `bin` of the
+    //    packages it linked, and the lockfile's own of every package it kept.
     let t_hidden = Instant::now();
-    let hidden_json = format_hidden_lockfile(lockfile_raw, &full, manifests)?;
+    let hidden_json = format_hidden_lockfile_with_mode(
+        lockfile_raw,
+        &full,
+        manifests,
+        HiddenBinMode::Materialized(&materialized),
+    )?;
     let root_nm = cwd.join("node_modules");
     let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
     write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
@@ -2893,6 +2945,7 @@ fn publish_in_place(
     );
     result.removed = delta.removed.len();
     result.changed = delta.changed.len();
+    result.lockfile_save = lockfile_save;
     if opts.post_resolve() {
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
@@ -3102,9 +3155,16 @@ fn publish_linked_in_place(
     timings.swap += t_commit.elapsed();
 
     // 5. The Hidden Lockfile, last and atomically, then refreshed so every folder the update
-    //    touched is no newer than it.
+    //    touched is no newer than it. npm records the normalized `bin` of the store packages it
+    //    linked (`bin-links` normalizes the copy each store node holds), and the lockfile's own
+    //    of every store package it kept.
     let t_hidden = Instant::now();
-    let hidden_json = format_hidden_lockfile(lockfile_raw, &full, manifests)?;
+    let hidden_json = format_hidden_lockfile_with_mode(
+        lockfile_raw,
+        &full,
+        manifests,
+        HiddenBinMode::Materialized(&materialized),
+    )?;
     let root_nm = cwd.join("node_modules");
     let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
     write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
@@ -3168,6 +3228,8 @@ fn publish_linked_in_place(
     );
     result.changed = delta.changed.len();
     if opts.post_resolve() {
+        // Arborist saves the lockfile.
+        result.lockfile_save = None;
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
             changed: delta.changed.iter().cloned().collect(),
@@ -6649,6 +6711,22 @@ mod tests {
             facts.inert,
             BTreeSet::from(["node_modules/@esbuild/aix-ppc64".to_owned()])
         );
+        let ordered = ResolvedLockfile::parse(
+            "{}\0{\"depOrder\":{\"node_modules/form-data\":{\"dependencies\":[\"hasown\",\"asynckit\"],\"peerDependenciesMeta\":[\"x\"]}}}",
+        )
+        .unwrap();
+        assert_eq!(
+            ordered.dep_order.get("node_modules/form-data"),
+            Some(&crate::linked::ManifestKeyOrder {
+                dependencies: vec!["hasown".to_owned(), "asynckit".to_owned()],
+                peer_dependencies_meta: vec!["x".to_owned()],
+                ..Default::default()
+            })
+        );
+        assert!(
+            ResolvedLockfile::parse("{}\0{\"depOrder\":{\"a\":{\"devDependencies\":[]}}}").is_err(),
+            "an unknown dependency map means the hook and binary disagree"
+        );
         assert_eq!(
             ResolvedLockfile::parse("{}\0{}").unwrap().text.as_ref(),
             "{}",
@@ -6877,6 +6955,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -7080,6 +7159,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let deprecation = |id: &str, message: &str| Deprecation {
             id: id.to_owned(),
@@ -7165,6 +7245,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
         let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
             location: location.to_owned(),
@@ -7314,6 +7395,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -7640,6 +7722,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let isolator = CopyIsolator {
@@ -7918,6 +8001,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let mut entry_by_path = BTreeMap::new();
@@ -8069,6 +8153,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         };
 
         let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();

@@ -4893,10 +4893,14 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
 // leave out too. Under `install-strategy=linked`, `manifestIntegrity` maps each node whose
 // manifest carries `_integrity` (Arborist resolved it from a packument rather than loading it
 // from the lockfile) to it: `#saveLinkedHiddenLockfile` records a store package's `integrity`
-// only from there.
+// only from there. `depOrder` (also `linked` only, and only when not empty) maps each node whose
+// dependency maps are in another key order than the lockfile saves them (a packument's manifest
+// keeps its publisher's order) to that order (`postResolveDepOrder`).
 function postResolveTreeFacts(tree, { linked = false } = {}) {
   const inert = [];
   const manifestIntegrity = {};
+  const depOrder = {};
+  const compareKeys = linked ? lockfileKeyCompare(tree) : null;
   for (const node of tree.inventory.values()) {
     if (node === tree || node.isProjectRoot) {
       continue;
@@ -4909,8 +4913,111 @@ function postResolveTreeFacts(tree, { linked = false } = {}) {
     if (linked && typeof integrity === 'string' && integrity) {
       manifestIntegrity[location] = integrity;
     }
+    const order = linked && !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
+    if (order) {
+      depOrder[location] = order;
+    }
   }
-  return linked ? { manifestIntegrity, inert } : { inert };
+  if (!linked) {
+    return { inert };
+  }
+  return Object.keys(depOrder).length > 0
+    ? { manifestIntegrity, inert, depOrder }
+    : { manifestIntegrity, inert };
+}
+
+// The dependency maps of a node whose `edgesOut` order the store key of an
+// `install-strategy=linked` package follows (`isolated-reifier.js` `getKey` walks them depth
+// first, visiting each package once).
+const POST_RESOLVE_DEP_ORDER_FIELDS = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+];
+
+// How `json-stringify-nice` orders the keys of an object in the lockfile `tree.meta` saves: the
+// `Shrinkwrap.keyOrder` keys first, in that order, then the rest by `localeCompare(b, 'en')`.
+// The dependency maps hold values of one kind, so the object-or-not grouping never applies.
+function lockfileKeyCompare(tree) {
+  const Shrinkwrap = tree && tree.meta && tree.meta.constructor;
+  const prefKeys = Shrinkwrap && Array.isArray(Shrinkwrap.keyOrder) ? Shrinkwrap.keyOrder : [];
+  const collator = new Intl.Collator('en');
+  return (a, b) => {
+    const ia = prefKeys.indexOf(a);
+    const ib = prefKeys.indexOf(b);
+    if (ia !== -1 || ib !== -1) {
+      return ia === -1 ? 1 : ib === -1 ? -1 : ia - ib;
+    }
+    return collator.compare(a, b);
+  };
+}
+
+// The key order of `node.package`'s dependency maps when any of them differs from the order the
+// lockfile saves (`compareKeys`), or `null`. Arborist builds a node it loads from the lockfile
+// from the saved, sorted maps, and keeps the manifest's own order for a node it resolves from a
+// packument (`form-data@4.0.7` lists `hasown` before `asynckit`).
+function postResolveDepOrder(node, compareKeys) {
+  const pkg = node && node.package;
+  if (!isPlainJsonObject(pkg)) {
+    return null;
+  }
+  let differs = false;
+  const order = {};
+  for (const field of POST_RESOLVE_DEP_ORDER_FIELDS) {
+    const map = pkg[field];
+    if (!isPlainJsonObject(map)) {
+      continue;
+    }
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      continue;
+    }
+    order[field] = keys;
+    for (let i = 1; i < keys.length && !differs; i++) {
+      differs = compareKeys(keys[i - 1], keys[i]) > 0;
+    }
+  }
+  return differs ? order : null;
+}
+
+// Post-resolve Fast-Path Install declined after it started the quick audit of `tree` (`audit`,
+// from `AuditReport.load`): reify's `[_submitQuickAudit]` audits that same tree with the same
+// options next (`this.idealTree`, or under `install-strategy=linked` the tree it keeps for the
+// audit), so its next `AuditReport.load` of `tree` returns `audit` instead of auditing again. A
+// workspace filter (`options.filterSet`) would audit less, but the post-resolve Fast-Path never
+// takes one.
+function handOffQuickAudit(AuditReport, tree, audit) {
+  const load = AuditReport.load;
+  AuditReport.load = function loadOnce(auditTree, options) {
+    if (auditTree !== tree || (options && options.filterSet)) {
+      return load.apply(this, arguments);
+    }
+    AuditReport.load = load;
+    return audit;
+  };
+}
+
+// Post-resolve Fast-Path Install, `hoisted`: reify's `[_build]` links the bins of every package it
+// adds or replaces, and `bin-links` normalizes each one's `node.package.bin` in place
+// (`link-bins.js`), which the lockfile Arborist saves then records. The Fast-Path linked the
+// same packages (`result.diff`), so their nodes get the same normalization before
+// `tree.meta.save()`. Under `install-strategy=linked`, npm links copies of the nodes, and the
+// lockfile keeps every `bin` as it is. `normalize` is `npm-normalize-package-bin`.
+function postResolveNormalizeBins(result, tree, normalize) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  for (const key of ['added', 'changed']) {
+    const locations = Array.isArray(lists[key]) ? lists[key] : [];
+    for (const location of locations) {
+      const node = typeof location === 'string' ? tree.inventory.get(location) : null;
+      // `rebuild.js` queues a node whose package has a `bin`, and `bin-links` links nothing
+      // (and changes nothing) for a top node.
+      if (!node || node.isLink || node.isTop || !node.package || !node.package.bin) {
+        continue;
+      }
+      normalize(node.package);
+    }
+  }
 }
 
 // Post-resolve Fast-Path Install: the diff npm's `reify-output.js` (and the install UI) reads
@@ -8978,6 +9085,19 @@ function installExtractHook(
         }
         const facts = postResolveTreeFacts(tree, { linked });
         lockText += `\0${JSON.stringify(facts)}`;
+        // What `bin-links` normalizes each `hoisted` package it links with
+        // (`postResolveNormalizeBins`).
+        let normalizeBin = null;
+        if (!linked && opts.binLinks !== false) {
+          try {
+            const binLinksDir = path.dirname(require.resolve('bin-links', { paths: [npmDir] }));
+            normalizeBin = require(
+              require.resolve('npm-normalize-package-bin', { paths: [binLinksDir] }),
+            );
+          } catch (err) {
+            return why_(`bin-links: ${err && err.message}`);
+          }
+        }
         // reify's `[_submitQuickAudit]` audits the resolved tree while it installs.
         let audit = null;
         if (arb.options.audit !== false) {
@@ -8989,7 +9109,7 @@ function installExtractHook(
             return why_(`audit: ${err && err.message}`);
           }
         }
-        return { lockText, saveFormat, audit };
+        return { lockText, saveFormat, audit, normalizeBin };
       };
       let prepared;
       try {
@@ -9000,14 +9120,22 @@ function installExtractHook(
       if (prepared.why) {
         return decline(prepared.why);
       }
-      const { lockText, saveFormat, audit } = prepared;
+      const { lockText, saveFormat, audit, normalizeBin } = prepared;
+      // reify audits the same tree again (`[_submitQuickAudit]`) once the run declines: it gets
+      // the audit already under way instead of sending the request twice.
+      const declineAfterAudit = (why) => {
+        if (audit) {
+          handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
+        }
+        return decline(why);
+      };
       const answer = await runPostResolve(lockText);
       if (answer.error) {
-        return decline(answer.error);
+        return declineAfterAudit(answer.error);
       }
       const result = answer.result;
       if (result.status !== 'done' && result.status !== 'noop') {
-        return decline(`status=${result.status} reason=${result.reason || 'unknown'}`);
+        return declineAfterAudit(`status=${result.status} reason=${result.reason || 'unknown'}`);
       }
       const count = (n) => (typeof n === 'number' && n >= 0 ? n : 0);
       debugLog(
@@ -9021,6 +9149,9 @@ function installExtractHook(
         for (const { id, message } of resultDeprecations(result)) {
           log.warn('deprecated', `${id}: ${message}`);
         }
+      }
+      if (normalizeBin) {
+        postResolveNormalizeBins(result, tree, normalizeBin);
       }
       // reify's `[_saveIdealTree]`, with no package named, removed or updated: only the lockfile.
       const usePackageLock =
@@ -12093,6 +12224,8 @@ module.exports = {
   postResolveTreeDecline,
   postResolveDiff,
   postResolveTreeFacts,
+  postResolveNormalizeBins,
+  handOffQuickAudit,
   hiddenLockfileLoadsCleanly,
   readHiddenLockfile,
   patchNpmDisplaySource,

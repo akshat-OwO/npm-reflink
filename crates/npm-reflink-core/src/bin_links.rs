@@ -908,6 +908,7 @@ mod tests {
             node_constructor_normalizes_bin: false,
             raw_bin_diff_checks: Box::default(),
             orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
         }
     }
 

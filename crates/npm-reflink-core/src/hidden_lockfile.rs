@@ -99,7 +99,7 @@ pub enum HiddenLockfileError {
 
 /// How [`format_hidden_lockfile_with_mode`] serializes package `bin` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HiddenBinMode {
+pub(crate) enum HiddenBinMode<'a> {
     /// Materialization (`npm ci` and fresh `npm install`): write npm-normalized `bin` for every
     /// node passed through `bin-links`, omitting `"bin"` when normalization empties it.
     Normalize,
@@ -107,6 +107,25 @@ pub(crate) enum HiddenBinMode {
     /// raw `bin` values while still stripping empty `""` / `{}` / `[]` as `Shrinkwrap.metaFromNode`
     /// does.
     PreserveRaw,
+    /// A `hoisted` in-place update: `bin-links` ran on the packages at these locations, the ones
+    /// added or replaced, and every other one keeps its raw `bin` (unless npm's `Node` normalized
+    /// every `bin` on load, see `Plan::node_constructor_normalizes_bin`).
+    Materialized(&'a BTreeSet<&'a str>),
+}
+
+impl HiddenBinMode<'_> {
+    /// Whether the Hidden Lockfile records `node`'s normalized `bin` in this mode.
+    fn normalizes(self, plan: &Plan, node: &crate::eligibility::PlannedNode) -> bool {
+        match self {
+            Self::Normalize => normalizes_bin_on_materialize(node),
+            Self::PreserveRaw => false,
+            Self::Materialized(materialized) => {
+                normalizes_bin_on_materialize(node)
+                    && (plan.node_constructor_normalizes_bin
+                        || materialized.contains(node.path.as_str()))
+            }
+        }
+    }
 }
 
 /// Formats `node_modules/.package-lock.json` matching npm 11's `Shrinkwrap#toString` output
@@ -169,8 +188,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                 })?;
                 if let Some(obj) = entry.as_object_mut() {
                     let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
-                        || (bin_mode == HiddenBinMode::Normalize
-                            && normalizes_bin_on_materialize(node));
+                        || bin_mode.normalizes(plan, node);
                     apply_hidden_entry_bin(obj, &node.bins, normalize);
                 }
                 packages.insert(node.path.clone(), entry);
@@ -767,11 +785,7 @@ fn format_linked_hidden_lockfile(
                 if let Some(integrity) = linked.store_integrity.get(&node.path) {
                     entry.insert("integrity".to_owned(), Value::String(integrity.clone()));
                 }
-                apply_hidden_entry_bin(
-                    &mut entry,
-                    &node.bins,
-                    bin_mode == HiddenBinMode::Normalize && normalizes_bin_on_materialize(node),
-                );
+                apply_hidden_entry_bin(&mut entry, &node.bins, bin_mode.normalizes(plan, node));
                 if node.optional {
                     entry.insert("optional".to_owned(), Value::Bool(true));
                 }
