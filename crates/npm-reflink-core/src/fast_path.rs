@@ -2649,10 +2649,9 @@ fn same_mount(live: &Path, staged: &Path) -> bool {
         // boundary. Check `/proc/self/mountinfo` so bind-mounted `node_modules` stage inside it.
         #[cfg(target_os = "linux")]
         {
-            if let (Ok(canon), Ok(mountinfo)) = (
-                fs::canonicalize(live),
-                fs::read_to_string("/proc/self/mountinfo"),
-            ) && mountinfo_has_mount_point(&mountinfo, &canon)
+            if let (Ok(canon), Ok(mountinfo)) =
+                (fs::canonicalize(live), fs::read("/proc/self/mountinfo"))
+                && mountinfo_has_mount_point(&mountinfo, &canon)
             {
                 return false;
             }
@@ -2666,15 +2665,16 @@ fn same_mount(live: &Path, staged: &Path) -> bool {
     }
 }
 
-/// Whether `mountinfo` (Linux `/proc/self/mountinfo` format) lists `target` as a mount point.
+/// Whether `mountinfo` (raw bytes of Linux `/proc/self/mountinfo`) lists `target` as a mount point.
 ///
 /// Each line has `<mount_id> <parent_id> <major:minor> <root> <mount_point> ...` with spaces,
-/// tabs, newlines, and backslashes in `<mount_point>` octal-escaped by the kernel (`\040`, etc.).
+/// tabs, newlines, and backslashes in `<mount_point>` octal-escaped by the kernel (`\040`, etc.),
+/// while arbitrary non-UTF-8 path bytes are emitted raw.
 #[cfg(any(target_os = "linux", test))]
-fn mountinfo_has_mount_point(mountinfo: &str, target: &Path) -> bool {
+fn mountinfo_has_mount_point(mountinfo: &[u8], target: &Path) -> bool {
     let target_bytes = target.as_os_str().as_encoded_bytes();
-    mountinfo.lines().any(|line| {
-        line.split(' ')
+    mountinfo.split(|&b| b == b'\n').any(|line| {
+        line.split(|&b| b == b' ')
             .nth(4)
             .is_some_and(|field| unescape_mountinfo_field(field) == target_bytes)
     })
@@ -2682,8 +2682,7 @@ fn mountinfo_has_mount_point(mountinfo: &str, target: &Path) -> bool {
 
 /// Reverses Linux `seq_escape` octal escapes (`\NNN`) in a `/proc/self/mountinfo` path field.
 #[cfg(any(target_os = "linux", test))]
-fn unescape_mountinfo_field(field: &str) -> Vec<u8> {
-    let bytes = field.as_bytes();
+fn unescape_mountinfo_field(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -8165,26 +8164,39 @@ mod tests {
 
     #[test]
     fn mountinfo_detects_same_device_bind_mounts_and_escaped_paths() {
-        let mountinfo = "\
+        let mut mountinfo = b"\
 22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+94 22 8:1 /srv/raw /mnt/\xff/unrelated rw,relatime - ext4 /dev/sda1 rw
 95 22 8:1 /srv/nm /workspace/app/node_modules rw,relatime - ext4 /dev/sda1 rw
 96 22 8:1 /srv/nm2 /workspace/my\\040app/node_modules rw,relatime - ext4 /dev/sda1 rw
 97 22 8:1 /srv/other /workspace/app/node_modules_other rw,relatime - ext4 /dev/sda1 rw
-";
+"
+        .to_vec();
+        mountinfo.extend_from_slice(
+            b"98 22 8:1 /srv/raw2 /workspace/\xfe/node_modules rw,relatime - ext4 /dev/sda1 rw\n",
+        );
         assert!(mountinfo_has_mount_point(
-            mountinfo,
+            &mountinfo,
             Path::new("/workspace/app/node_modules")
         ));
         assert!(mountinfo_has_mount_point(
-            mountinfo,
+            &mountinfo,
             Path::new("/workspace/my app/node_modules")
         ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert!(mountinfo_has_mount_point(
+                &mountinfo,
+                Path::new(std::ffi::OsStr::from_bytes(b"/workspace/\xfe/node_modules"))
+            ));
+        }
         assert!(!mountinfo_has_mount_point(
-            mountinfo,
+            &mountinfo,
             Path::new("/workspace/app")
         ));
         assert!(!mountinfo_has_mount_point(
-            mountinfo,
+            &mountinfo,
             Path::new("/workspace/other/node_modules")
         ));
     }
