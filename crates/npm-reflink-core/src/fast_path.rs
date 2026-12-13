@@ -2601,6 +2601,51 @@ fn in_place_temp(dir: &Path, marker: &str) -> PathBuf {
     ))
 }
 
+/// Creates the staging root an in-place update materializes the packages of `live_nm` into, with
+/// [`PackageMaterializer::create_staging`], so a hook that ends the run before it publishes knows
+/// the path and nothing appears in a live tree before then. It goes beside `live_nm`
+/// (`node_modules.npm-reflink-tmp-<pid>…`), or inside it (`.npm-reflink-stage.npm-reflink-tmp-…`)
+/// when `live_nm` is on another filesystem than its parent (a mounted `node_modules`), where the
+/// packages couldn't be renamed into place from beside it.
+fn create_in_place_staging(
+    materializer: &dyn PackageMaterializer,
+    live_nm: &Path,
+) -> Result<PathBuf, FastPathError> {
+    let create = |target: &Path| {
+        materializer
+            .create_staging(target)
+            .map_err(|source| FastPathError::Io {
+                operation: "create_staging",
+                path: target.to_path_buf(),
+                source,
+            })
+    };
+    let staged = create(live_nm)?;
+    if same_filesystem(live_nm, &staged) {
+        return Ok(staged);
+    }
+    let _ = materializer.abort_staging(&staged);
+    create(&live_nm.join(IN_PLACE_STAGE))
+}
+
+/// Whether `staged` is on the filesystem `live` is on, or will be: `true` when `live` doesn't
+/// exist (it is created in the parent `staged` is in) or the platform has no device numbers.
+fn same_filesystem(live: &Path, staged: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (fs::metadata(live), fs::metadata(staged)) {
+            (Ok(live), Ok(staged)) => live.dev() == staged.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (live, staged);
+        true
+    }
+}
+
 /// Takes the project lock and plans the in-place update of the existing tree, or says why npm
 /// must install instead.
 fn plan_in_place(
@@ -2784,17 +2829,14 @@ fn publish_in_place(
     };
     let mut staging_guard = StagingGuard::new(materializer);
 
-    // 1. Materialize every added or changed package into a staging root inside each
-    //    `node_modules` it lands in.
+    // 1. Materialize every added or changed package into a staging root beside each
+    //    `node_modules` it lands in (see `create_in_place_staging`). A `node_modules` that doesn't
+    //    exist yet is created only once the run publishes (step 2).
     let t_mat = Instant::now();
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
         for nm_rel in collect_top_nm_roots(plan) {
-            let live_nm = cwd.join(&nm_rel);
-            created.ensure(&live_nm, umask)?;
-            let staged = in_place_temp(&live_nm, IN_PLACE_TMP_MARKER);
-            fs::create_dir(&staged).map_err(io_err("create_dir", &staged))?;
-            set_dir_mode(&staged, umask)?;
+            let staged = create_in_place_staging(materializer, &cwd.join(&nm_rel))?;
             staging_guard.track(format!("root:{nm_rel}"), staged.clone());
             staged_nm_roots.insert(nm_rel, staged);
         }
@@ -2922,6 +2964,9 @@ fn publish_in_place(
     for dir in &touched_dirs {
         let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
     }
+    for nm_rel in staged_nm_roots.keys() {
+        let _ = materializer.sweep_stale_siblings(&cwd.join(nm_rel));
+    }
     // Refreshed so every directory the update touched (the commit included) is no newer than the
     // Hidden Lockfile (`assertNoNewer`). On failure, the next install reads `node_modules` itself.
     let _ = touch_file_now(&hidden_path);
@@ -3036,15 +3081,12 @@ fn publish_linked_in_place(
     };
     let mut staging_guard = StagingGuard::new(materializer);
 
-    // 1. Materialize every added or changed store package into one staging root inside
-    //    `node_modules`, in parallel.
+    // 1. Materialize every added or changed store package into one staging root beside
+    //    `node_modules` (see `create_in_place_staging`), in parallel.
     let t_mat = Instant::now();
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
-        let live_nm = cwd.join("node_modules");
-        let staged = in_place_temp(&live_nm, IN_PLACE_TMP_MARKER);
-        fs::create_dir(&staged).map_err(io_err("create_dir", &staged))?;
-        set_dir_mode(&staged, umask)?;
+        let staged = create_in_place_staging(materializer, &cwd.join("node_modules"))?;
         staging_guard.track("root:node_modules".to_owned(), staged.clone());
         staged_nm_roots.insert("node_modules".to_owned(), staged);
     }
@@ -3195,6 +3237,9 @@ fn publish_linked_in_place(
     }
     for dir in &touched_dirs {
         let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
+    }
+    if staged_nm_roots.contains_key("node_modules") {
+        let _ = materializer.sweep_stale_siblings(&cwd.join("node_modules"));
     }
     // Refreshed so every folder the update touched (the commit included) is no newer than the
     // Hidden Lockfile. On failure, the next install reads `node_modules` itself.

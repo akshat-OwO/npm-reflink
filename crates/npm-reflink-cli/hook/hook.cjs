@@ -2757,6 +2757,63 @@ function putTreesBack(fs, trees) {
   }
 }
 
+// The absolute path of a staging tree a `fast-path` run with `--staging-tag` announced as `rel`
+// (`{"notice":"staging"}`, relative to `cwd`), or `null` unless it is a plain path under `cwd`
+// named with the run's `pid` and `tag` (`<name>.npm-reflink-tmp-<pid>-<tag>`, with an optional
+// `-<n>`).
+function ownedStagingPath(path, cwd, rel, pid, tag) {
+  if (typeof rel !== 'string' || rel.length === 0 || rel.length > 4096 || !pid || !tag) {
+    return null;
+  }
+  const parts = rel.split('/');
+  const plain = (part) =>
+    part !== '' &&
+    part !== '.' &&
+    part !== '..' &&
+    !/[\\\0]/.test(part) &&
+    !(process.platform === 'win32' && part.includes(':'));
+  if (!parts.every(plain)) {
+    return null;
+  }
+  const name = parts[parts.length - 1];
+  const marker = `.npm-reflink-tmp-${pid}-${tag}`;
+  const at = name.indexOf(marker);
+  if (at <= 0 || !/^(?:-[0-9]+)?$/.test(name.slice(at + marker.length))) {
+    return null;
+  }
+  const root = path.resolve(cwd);
+  const abs = path.resolve(root, ...parts);
+  const back = path.relative(root, abs);
+  if (!back || back === '..' || back.startsWith('..' + path.sep) || path.isAbsolute(back)) {
+    return null;
+  }
+  return abs;
+}
+
+// Once a `fast-path` run that never published has exited, removes each staging tree in
+// `announced` (absolute paths from `ownedStagingPath`) that is still there (a signal or a crash
+// ended the run before it cleaned up), parked for the detached remover as the run parks its own.
+// Only directories at the exact paths the run announced are touched. Clears `announced` and
+// returns how many it removed.
+function reclaimStaging(fs, path, announced, bin, label) {
+  const left = [];
+  for (const abs of announced) {
+    try {
+      if (fs.lstatSync(abs).isDirectory()) {
+        left.push({ aside: abs, record: null });
+      }
+    } catch {
+      // Gone: the run removed or parked it.
+    }
+  }
+  announced.clear();
+  if (left.length > 0) {
+    debugLog(`${label}: removing ${left.length} staging trees the run left behind`);
+    discardTrees(fs, path, left, bin);
+  }
+  return left.length;
+}
+
 // Deletes trees `moveTreesAside` moved once the install published, as the Fast-Path deletes the
 // tree it displaces: parked under `<store>/v2/trash/` for a detached `npm-reflink reap-trash`
 // (which `npm-reflink gc` also sweeps), or deleted here when that isn't possible. A tree's record
@@ -9303,7 +9360,10 @@ function installExtractHook(
     // (`postResolveGrant`); after an error, `{"notice":"rolledBack"}` once it put everything back.
     // Once the hook grants, it never ends the run. A timeout before that closes `stdin`, so a run
     // waiting for the grant ends without changing anything, and sends `SIGTERM` to one still at
-    // work a moment later. npm's event loop keeps running meanwhile, so the audit proceeds.
+    // work a moment later. npm's event loop keeps running meanwhile, so the audit proceeds. The
+    // run announces each staging tree before it creates it (`{"notice":"staging"}`, named with
+    // `--staging-tag`), so once a run that never published has exited, the hook removes the ones
+    // a signal or a crash left behind before reify installs.
     const runPostResolve = (input) =>
       new Promise((resolve) => {
         const debug = isDebugEnabled();
@@ -9336,9 +9396,15 @@ function installExtractHook(
             finish({ error: rolledBack ? `${why}, rolled back` : why });
           }
         };
+        const stagingTag = require('node:crypto').randomBytes(16).toString('hex');
+        const args = postResolve.args.slice();
+        const sep = args.indexOf('--');
+        args.splice(sep === -1 ? args.length : sep, 0, '--staging-tag', stagingTag);
+        // The staging trees the run announced, as absolute paths.
+        const announced = new Set();
         let child;
         try {
-          child = spawn(bin, postResolve.args, {
+          child = spawn(bin, args, {
             stdio: ['pipe', 'pipe', debug ? 'inherit' : 'ignore'],
             windowsHide: true,
           });
@@ -9385,6 +9451,24 @@ function installExtractHook(
               gate.ask();
             } else if (trimmed === '{"notice":"rolledBack"}') {
               rolledBack = true;
+            } else if (trimmed.startsWith('{"notice":"staging"')) {
+              let notice = null;
+              try {
+                notice = JSON.parse(trimmed);
+              } catch {
+                // Not a notice: ignored like any other stray line.
+              }
+              const abs =
+                notice && notice.notice === 'staging'
+                  ? ownedStagingPath(path, postResolve.cwd, notice.path, child.pid, stagingTag)
+                  : null;
+              if (abs) {
+                announced.add(abs);
+              } else {
+                debugLog(
+                  `post-resolve fast-path: ignored a staging notice ${JSON.stringify(trimmed)}`,
+                );
+              }
             } else {
               answerText += `${line}\n`;
             }
@@ -9401,6 +9485,10 @@ function installExtractHook(
         });
         child.on('close', (code, signal) => {
           stop();
+          // The run has exited: what it announced and left is no longer being written to.
+          if (!publishing && announced.size > 0) {
+            reclaimStaging(fs, path, announced, bin, 'post-resolve fast-path');
+          }
           if (overflow) {
             fail('fast-path answer too large');
           } else if (gate.timedOut && (signal || code !== 0)) {
@@ -10659,7 +10747,7 @@ function installExtractHook(
       const args = fpArgs.filter((arg) => arg !== '--fallback-on-root-scripts');
       const sep = args.indexOf('--');
       args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
-      return { args, timeout };
+      return { args, timeout, cwd };
     };
 
     // Under NPM_REFLINK_DEBUG=1 the binary also lists every reason it found, grouped. A single
@@ -10756,43 +10844,12 @@ function installExtractHook(
         withdrawn = true;
         child.kill('SIGTERM');
       };
-      // The absolute path of a staging tree the run announced as `rel` (relative to `cwd`), or
-      // `null` unless it is a plain path under `cwd` named with this run's PID and `stagingTag`
-      // (`<name>.npm-reflink-tmp-<pid>-<tag>`, with an optional `-<n>`).
-      const ownedStagingPath = (rel) => {
-        if (typeof rel !== 'string' || rel.length === 0 || rel.length > 4096) {
-          return null;
-        }
-        const parts = rel.split('/');
-        const plain = (part) =>
-          part !== '' &&
-          part !== '.' &&
-          part !== '..' &&
-          !/[\\\0]/.test(part) &&
-          !(process.platform === 'win32' && part.includes(':'));
-        if (!parts.every(plain)) {
-          return null;
-        }
-        const name = parts[parts.length - 1];
-        const marker = `.npm-reflink-tmp-${child.pid}-${stagingTag}`;
-        const at = name.indexOf(marker);
-        if (at <= 0 || !/^(?:-[0-9]+)?$/.test(name.slice(at + marker.length))) {
-          return null;
-        }
-        const root = path.resolve(cwd);
-        const abs = path.resolve(root, ...parts);
-        const back = path.relative(root, abs);
-        if (!back || back === '..' || back.startsWith('..' + path.sep) || path.isAbsolute(back)) {
-          return null;
-        }
-        return abs;
-      };
       const onNotice = (notice) => {
         if (!stagingTag || !child) {
           return;
         }
         if (notice.notice === 'staging') {
-          const abs = ownedStagingPath(notice.path);
+          const abs = ownedStagingPath(path, cwd, notice.path, child.pid, stagingTag);
           if (abs) {
             announced.add(abs);
           } else {
@@ -10982,22 +11039,7 @@ function installExtractHook(
           if (!child || !exit || granted || announced.size === 0) {
             return 0;
           }
-          const left = [];
-          for (const abs of announced) {
-            try {
-              if (fs.lstatSync(abs).isDirectory()) {
-                left.push({ aside: abs, record: null });
-              }
-            } catch {
-              // Gone: the run removed or parked it.
-            }
-          }
-          announced.clear();
-          if (left.length > 0) {
-            debugLog(`prefetch session: removing ${left.length} staging trees the run left behind`);
-            discardTrees(fs, path, left, bin);
-          }
-          return left.length;
+          return reclaimStaging(fs, path, announced, bin, 'prefetch session');
         },
       };
     };

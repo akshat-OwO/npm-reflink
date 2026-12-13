@@ -1673,11 +1673,40 @@ mod in_place {
         }
     }
 
+    /// The `--staging-tag` the tests that drive a post-resolve run themselves pass.
+    const STAGING_TAG: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Every staging or displaced tree (`.npm-reflink-tmp-`, `.npm-reflink-old-`) in the project
+    /// at `dir`, relative to `dir`.
+    fn reflink_temps(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(".npm-reflink-tmp-") || name.contains(".npm-reflink-old-") {
+                    let rel = path.strip_prefix(root).unwrap();
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
     /// The post-resolve run (`--resolved-lockfile-stdin`) asks before it first changes
     /// `node_modules` and waits for the hook's grant, as `runPostResolve` in `hook.cjs` drives it.
-    /// When `stdin` closes instead (the hook's timeout fired before it read the question), the
-    /// run ends without an answer and leaves `node_modules` exactly as it was, with no staging
-    /// tree left behind. Granted, it updates the tree.
+    /// Before that, it creates nothing in `node_modules`, and each staging tree it creates is one
+    /// it announced (`--staging-tag`) beside it, so the hook can remove what a kill leaves. When
+    /// `stdin` closes instead (the hook's timeout fired before it read the question), the run
+    /// ends without an answer and leaves `node_modules` exactly as it was, with no staging tree
+    /// left behind. Granted, it updates the tree.
     #[test]
     fn post_resolve_run_publishes_only_once_granted() {
         use std::{
@@ -1715,7 +1744,13 @@ mod in_place {
                 &dir.with_extension("cache"),
                 h.tmp.path(),
                 Some((&node, &npm_dir)),
-                &["--command", "install", "--resolved-lockfile-stdin"],
+                &[
+                    "--command",
+                    "install",
+                    "--resolved-lockfile-stdin",
+                    "--staging-tag",
+                    STAGING_TAG,
+                ],
                 true,
             )
             .env("HOME", h.tmp.path().join("home"))
@@ -1724,38 +1759,74 @@ mod in_place {
             .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
+            let marker = format!(".npm-reflink-tmp-{}-{STAGING_TAG}", child.id());
             let mut stdin = child.stdin.take().unwrap();
             write!(stdin, "{}\n{lock}", lock.len()).unwrap();
             stdin.flush().unwrap();
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
             let (tx, rx) = std::sync::mpsc::channel();
+            // Every staging notice, then the question.
             let reader = std::thread::spawn(move || {
-                let mut asked = String::new();
-                let res = stdout.read_line(&mut asked).map(|_| (asked, stdout));
+                let mut announced = Vec::new();
+                let res = loop {
+                    let mut line = String::new();
+                    match stdout.read_line(&mut line) {
+                        Ok(n) if n > 0 && line.starts_with("{\"notice\":\"staging\"") => {
+                            announced.push(line);
+                        }
+                        Ok(_) => break Ok((line, announced, stdout)),
+                        Err(err) => break Err(err),
+                    }
+                };
                 let _ = tx.send(res);
             });
             let stderr = || fs::read_to_string(&log).unwrap_or_default();
-            let (asked, mut stdout) = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                Ok(res) => {
-                    reader.join().unwrap();
-                    res.unwrap()
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(stdin);
-                    let _ = reader.join();
-                    panic!(
-                        "{label}: timed out waiting for publication notice ({err}):\n{}",
-                        stderr()
-                    );
-                }
-            };
+            let (asked, announced, mut stdout) =
+                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    Ok(res) => {
+                        reader.join().unwrap();
+                        res.unwrap()
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(stdin);
+                        let _ = reader.join();
+                        panic!(
+                            "{label}: timed out waiting for publication notice ({err}):\n{}",
+                            stderr()
+                        );
+                    }
+                };
             assert_eq!(
                 asked,
                 "{\"notice\":\"publishing\"}\n",
                 "{label}: the run asks first:\n{}",
                 stderr()
+            );
+            let announced: Vec<String> = announced
+                .iter()
+                .map(|line| {
+                    let notice: Value = serde_json::from_str(line).unwrap();
+                    notice["path"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            assert!(
+                !announced.is_empty()
+                    && announced
+                        .iter()
+                        .all(|rel| rel.starts_with(&format!("node_modules{marker}"))),
+                "{label}: each staging tree is announced beside node_modules: {announced:?}"
+            );
+            assert_eq!(
+                reflink_temps(&dir),
+                announced,
+                "{label}: the run created only the staging trees it announced"
+            );
+            assert_eq!(
+                snapshot_tree(&dir.join("node_modules")),
+                before,
+                "{label}: nothing changes in node_modules before the grant"
             );
             if grant {
                 stdin.write_all(b"{\"publish\":true}\n").unwrap();
@@ -1806,6 +1877,11 @@ mod in_place {
                     "{label}: node_modules must be left as it was"
                 );
             }
+            assert_eq!(
+                reflink_temps(&dir),
+                Vec::<String>::new(),
+                "{label}: the run removes its staging trees"
+            );
         }
 
         // A post-resolve no-op whose Hidden Lockfile needs reformatting must stay read-only and
@@ -1966,5 +2042,68 @@ mod in_place {
         );
         h.npm(&stopped, true, &["install"]);
         assert_projects_match(&vanilla, &stopped);
+    }
+
+    /// The hook's timeout ends a post-resolve run that staged its packages and never asked to
+    /// publish with `SIGTERM`, which skips the run's own cleanup. The hook then removes every
+    /// staging tree the run announced before npm's reify installs: hoisted and `linked` updates
+    /// in place and a fresh install all leave what vanilla npm leaves, with no staging tree
+    /// beside or inside a `node_modules`.
+    #[test]
+    fn post_resolve_removes_what_a_run_it_ended_staged() {
+        if !assert_npm_available() || !cfg!(debug_assertions) {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = manifest_only(&h.project_files("gen-new", NEW));
+        // Fills the Package Store, so the fresh install is a post-resolve one too.
+        let warm = h.dir("ended-warm");
+        write_project(&warm, &new);
+        h.npm(&warm, true, &["install"]);
+        for (label, strategy, fresh) in [
+            ("ended", Strategy::Hoisted, false),
+            ("ended-linked", Strategy::Linked, false),
+            ("ended-fresh", Strategy::Hoisted, true),
+        ] {
+            if !resolves_with_fast_path(strategy) {
+                continue;
+            }
+            let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+            let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
+            for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
+                if !fresh {
+                    write_project(dir, &old);
+                    h.npm(dir, is_hooked, &["ci"]);
+                }
+                write_project(dir, &new);
+            }
+            let plain = h.npm(&vanilla, false, &["install"]);
+            let fast = h
+                .npm_cmd(&hooked, true)
+                .env("NPM_REFLINK_TIMEOUT_MS", "3000")
+                .env("NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS", "60000")
+                .arg("install")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&fast.stderr);
+            assert_eq!(
+                reflink_temps(&hooked),
+                Vec::<String>::new(),
+                "{label}: no staging tree is left:\n{stderr}"
+            );
+            assert!(
+                fast.status.success()
+                    && stderr.contains("test delay: NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS")
+                    && stderr.contains(
+                        "post-resolve fast-path: fallback: fast-path timed out after 3000 ms"
+                    )
+                    && stderr.contains("post-resolve fast-path: removing ")
+                    && !stderr.contains("post-resolve: publication granted"),
+                "{label}: the hook ends the run, removes its staging trees and npm installs:\n{stderr}"
+            );
+            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+            assert_projects_match(&vanilla, &hooked);
+        }
     }
 }
