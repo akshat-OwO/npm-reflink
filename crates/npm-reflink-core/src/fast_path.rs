@@ -1670,7 +1670,10 @@ fn run_fast_path_inner(
             IneligibleReason::ScriptPolicy { code, .. } => code,
             other => other.to_string(),
         };
-        if plan.command == InstallCommand::Install && code == ROOT_PREINSTALL_REASON {
+        if !opts.post_resolve()
+            && plan.command == InstallCommand::Install
+            && code == ROOT_PREINSTALL_REASON
+        {
             let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
             let _ =
                 isolate_hardlinked_packages(&opts.cwd, &plan, store.as_ref(), materializer, true);
@@ -1778,9 +1781,12 @@ fn run_fast_path_inner(
                     // Before handing off to vanilla npm (which retains unchanged packages from an
                     // earlier `--ignore-scripts` install), break any Store Entry hardlinks when
                     // hardlinks are disabled or project lifecycle scripts will run so those
-                    // scripts see private writable files.
-                    if !materializer.hardlinks_enabled()
-                        || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &manifests))
+                    // scripts see private writable files. Post-resolve runs must stay read-only
+                    // before publication is granted; the hook runs `isolate-tree` itself.
+                    if !opts.post_resolve()
+                        && (!materializer.hardlinks_enabled()
+                            || (!plan.ignore_scripts
+                                && project_has_any_scripts(&opts.cwd, &manifests)))
                     {
                         let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                         let _ = isolate_hardlinked_packages(
