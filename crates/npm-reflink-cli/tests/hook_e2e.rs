@@ -10553,3 +10553,171 @@ fn hook_npm_path_progress_follows_npms_color_setting() {
         );
     }
 }
+
+/// The linked `loadActual` skip accepts only an unfiltered local `install-strategy=linked`
+/// `reify()` on a `reify.js` whose `#buildLinkedActualForDiff` discards `actualTree`'s children
+/// and overwrites `this.actualTree = this.idealTree`.
+#[test]
+fn hook_linked_load_actual_skip_guards_and_feature_check() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  reifyIgnoresLinkedActualChildren,
+  canSkipLinkedLoadActual,
+} = require(process.argv[1]);
+
+const baseReify = [
+  'class Reifier {',
+  '  async reify () {',
+  '    this.#linkedActualForDiff = this.#buildLinkedActualForDiff(',
+  '      this.idealTree, this.actualTree',
+  '    )',
+  '    this.diff = Diff.calculate({',
+  '      actual: this.#linkedActualForDiff || this.actualTree,',
+  '      ideal: this.idealTree,',
+  '    })',
+  '    this.actualTree = this.idealTree',
+  '  }',
+  '  #buildLinkedActualForDiff (idealTree, actualTree) {',
+  '    const combined = new Map()',
+  '    for (const child of idealTree.children.values()) {',
+  '      combined.set(child.path, child)',
+  '    }',
+  '    const origGet = actualTree.children.get.bind(actualTree.children)',
+  '    combined.get = (k) => origGet(k)',
+  '    const wrapper = actualTree.isLink ? new IsolatedLink(actualTree) : new IsolatedNode(actualTree)',
+  '    wrapper.binPaths = actualTree.binPaths',
+  '    wrapper.children = combined',
+  '    wrapper.edgesOut = actualTree.edgesOut',
+  '    // The actualTree.fsChildren comment must not trip the check.',
+  '    wrapper.fsChildren = new Set()',
+  '    wrapper.integrity = actualTree.integrity',
+  '    wrapper.inventory = actualTree.inventory',
+  '    return wrapper',
+  '  }',
+  '}',
+].join('\n');
+
+assert.equal(reifyIgnoresLinkedActualChildren(baseReify), true);
+assert.equal(reifyIgnoresLinkedActualChildren(''), false);
+assert.equal(reifyIgnoresLinkedActualChildren(null), false);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(baseReify.replace('#buildLinkedActualForDiff', '#other')),
+  false,
+);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(
+    baseReify.replace('wrapper.fsChildren = new Set()', 'wrapper.fsChildren = actualTree.fsChildren'),
+  ),
+  false,
+);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(
+    baseReify.replace(
+      'const combined = new Map()',
+      'const combined = new Map(); for (const c of actualTree.children.values()) {}',
+    ),
+  ),
+  false,
+);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(
+    baseReify.replace(
+      'const combined = new Map()',
+      'const combined = new Map(); actualTree.inventory.get("foo")',
+    ),
+  ),
+  false,
+);
+assert.equal(
+  reifyIgnoresLinkedActualChildren(baseReify.replace('this.actualTree = this.idealTree', '')),
+  false,
+);
+assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(/\n/g, '\r\n')), true);
+for (const [from, to] of [
+  ['const combined = new Map()', 'const combined = new Map(); const { fsChildren } = actualTree'],
+  ['wrapper.integrity = actualTree.integrity', 'wrapper.integrity = actualTree?.integrity'],
+  ['wrapper.inventory = actualTree.inventory', 'wrapper.inventory = actualTree.inventory.values()'],
+  ['wrapper.edgesOut = actualTree.edgesOut', 'wrapper.edgesOut = actualTree["children"]'],
+  ['new IsolatedNode(actualTree)', 'new IsolatedNode(actualTree, actualTree.fsChildren)'],
+]) {
+  assert.ok(baseReify.includes(from), from);
+  assert.equal(reifyIgnoresLinkedActualChildren(baseReify.replace(from, to)), false, to);
+}
+
+// Real npm check when an npm dir is provided.
+const npmDir = process.argv[2];
+if (npmDir) {
+  const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+  const realReify = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
+  const hasBuilder = realReify.includes('#buildLinkedActualForDiff (idealTree, actualTree)');
+  assert.equal(
+    reifyIgnoresLinkedActualChildren(realReify),
+    hasBuilder,
+    'feature detector must match #buildLinkedActualForDiff presence on active npm',
+  );
+}
+
+// Runtime eligibility guard checks.
+const baseArb = {
+  path: '/tmp/proj',
+  options: {
+    installStrategy: 'linked',
+    global: false,
+    packageLockOnly: false,
+    workspaces: [],
+    workspacesEnabled: true,
+  },
+};
+assert.equal(canSkipLinkedLoadActual(baseArb, {}), true);
+assert.equal(
+  canSkipLinkedLoadActual(
+    { ...baseArb, options: { ...baseArb.options, installStrategy: 'hoisted' } },
+    { installStrategy: 'linked' },
+  ),
+  true,
+);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, installStrategy: 'hoisted' } }, {}),
+  false,
+);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, global: true } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { global: true }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, packageLockOnly: true } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { packageLockOnly: true }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, workspacesEnabled: false } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { workspacesEnabled: false }), false);
+assert.equal(
+  canSkipLinkedLoadActual({ ...baseArb, options: { ...baseArb.options, workspaces: ['pkg-a'] } }, {}),
+  false,
+);
+assert.equal(canSkipLinkedLoadActual(baseArb, { workspaces: ['pkg-a'] }), false);
+assert.equal(canSkipLinkedLoadActual({ ...baseArb, actualTree: {} }, {}), false);
+assert.equal(canSkipLinkedLoadActual({ ...baseArb, path: '' }, {}), false);
+"#;
+
+    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let mut cmd = Command::new("node");
+    cmd.args(["-e", SCRIPT]).arg(&hook);
+    if let Some((_node, npm_dir)) = common::detect_active_npm_runtime() {
+        cmd.arg(npm_dir);
+    }
+    let out = cmd.output().expect("run node");
+    assert!(
+        out.status.success(),
+        "guard test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

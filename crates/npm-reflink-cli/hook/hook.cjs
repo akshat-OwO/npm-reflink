@@ -4186,6 +4186,164 @@ function preloadIsolatedReifier(fs, path, npmDir) {
   debugLog('getKey cache applied');
 }
 
+// Whether Arborist's `reify.js` discards `actualTree`'s children during `install-strategy=linked`
+// via `#buildLinkedActualForDiff` and replaces `this.actualTree` with `this.idealTree` at the end.
+// Verified on npm 10.9.11, 11.21.3, and 12.2.3; npm 10.0.0 lacks `#buildLinkedActualForDiff` and
+// returns false. Read-only feature check — does not patch Arborist's source.
+function reifyIgnoresLinkedActualChildren(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  // Line endings don't change what the code does; accept a CRLF checkout too.
+  const source = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  if (
+    !source.includes('this.#linkedActualForDiff = this.#buildLinkedActualForDiff(') ||
+    !source.includes('actual: this.#linkedActualForDiff || this.actualTree,') ||
+    !source.includes('this.actualTree = this.idealTree')
+  ) {
+    return false;
+  }
+  const marker = '  #buildLinkedActualForDiff (idealTree, actualTree) {\n';
+  const start = source.indexOf(marker);
+  if (start === -1 || source.indexOf(marker, start + marker.length) !== -1) {
+    return false;
+  }
+  const end = source.indexOf('\n  }\n', start + marker.length);
+  if (end === -1) {
+    return false;
+  }
+  const body = source.slice(start + marker.length, end);
+  if (
+    !body.includes('const combined = new Map()') ||
+    !body.includes('for (const child of idealTree.children.values())') ||
+    !body.includes('wrapper.children = combined') ||
+    !body.includes('wrapper.fsChildren = new Set()')
+  ) {
+    return false;
+  }
+  // Strip single-line comments so comments mentioning `actualTree` don't affect the check, then
+  // remove each use the root-only tree satisfies. Any other use of `actualTree` (a destructure, a
+  // call, `?.`, `[...]`, a deeper property such as `actualTree.inventory.values()`) rejects.
+  const code = body.replace(/\/\/[^\n]*/g, '');
+  const rest = code
+    .replace(/\bactualTree\.children\.get\.bind\(actualTree\.children\)/g, '')
+    .replace(/\bnew Isolated(?:Link|Node)\(actualTree\)/g, '')
+    .replace(
+      /\bactualTree\.(?:isLink|binPaths|edgesOut|integrity|inventory)\b(?!\s*(?:\??\.|\[|\())/g,
+      '',
+    );
+  return rest !== code && !/\bactualTree\b/.test(rest);
+}
+
+// Whether an `Arborist.prototype.reify(options)` call is an unfiltered local `linked` install
+// whose `loadActual()` tree children will be discarded by `#buildLinkedActualForDiff`.
+function canSkipLinkedLoadActual(arb, options = {}) {
+  if (!arb || typeof arb !== 'object') {
+    return false;
+  }
+  const base = arb.options && typeof arb.options === 'object' ? arb.options : {};
+  const call = options && typeof options === 'object' ? options : {};
+  if (base.global || call.global) {
+    return false;
+  }
+  const strategy = call.installStrategy || base.installStrategy;
+  if (strategy !== 'linked') {
+    return false;
+  }
+  if (base.packageLockOnly || call.packageLockOnly) {
+    return false;
+  }
+  if (
+    base.workspacesEnabled === false ||
+    call.workspacesEnabled === false ||
+    (Array.isArray(base.workspaces) && base.workspaces.length > 0) ||
+    (Array.isArray(call.workspaces) && call.workspaces.length > 0)
+  ) {
+    return false;
+  }
+  if (arb.actualTree) {
+    return false;
+  }
+  return typeof arb.path === 'string' && arb.path.length > 0;
+}
+
+// Loads only the root `Node` of `arb.path` (without reading the Hidden Lockfile or walking
+// `node_modules`) for unfiltered `install-strategy=linked` `reify()`, where Arborist immediately
+// rebuilds the diff actual tree from `idealTree` + disk and overwrites `arb.actualTree`.
+// Returns `null` when `arb.path` is a symlink or a required Arborist internal isn't available, so
+// the caller falls back to npm's full `loadActual()`.
+async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
+  if (!cache.loaded) {
+    cache.loaded = true;
+    try {
+      cache.Node = require(path.join(arboristLib, 'node.js'));
+      cache.realpath = require(path.join(arboristLib, 'realpath.js'));
+      // Read the root `package.json` with the module `load-actual.js` itself requires, resolved
+      // from its directory: npm 10.9 uses `read-package-json-fast`, npm 11 and 12 use
+      // `@npmcli/package-json`, and npm 10.9 ships both.
+      const loaderDir = path.join(arboristLib, 'arborist');
+      const loaderSource = fs.readFileSync(path.join(loaderDir, 'load-actual.js'), 'utf8');
+      if (/\brequire\('@npmcli\/package-json'\)/.test(loaderSource)) {
+        const PackageJson = require(
+          require.resolve('@npmcli/package-json', { paths: [loaderDir] }),
+        );
+        if (PackageJson && typeof PackageJson.normalize === 'function') {
+          cache.readPkg = async (dir) => {
+            try {
+              return (await PackageJson.normalize(dir)).content;
+            } catch (err) {
+              // As `load-actual.js` does with `@npmcli/package-json`.
+              if (err && err.code === 'EJSONPARSE') {
+                err.path = path.join(dir, 'package.json');
+              }
+              throw err;
+            }
+          };
+        }
+      } else if (/\brequire\('read-package-json-fast'\)/.test(loaderSource)) {
+        const rpj = require(require.resolve('read-package-json-fast', { paths: [loaderDir] }));
+        if (typeof rpj === 'function') {
+          cache.readPkg = (dir) => rpj(path.join(dir, 'package.json'));
+        }
+      }
+    } catch (err) {
+      debugLog(`linked loadActual skip unavailable: ${err && err.message}`);
+      cache.Node = null;
+      cache.realpath = null;
+      cache.readPkg = null;
+    }
+  }
+  if (
+    typeof cache.Node !== 'function' ||
+    typeof cache.realpath !== 'function' ||
+    typeof cache.readPkg !== 'function'
+  ) {
+    return null;
+  }
+  const rpcache = arb[Symbol.for('realpathCache')] || new Map();
+  const stcache = arb[Symbol.for('statCache')] || new Map();
+  const real = await cache.realpath(arb.path, rpcache, stcache);
+  if (path.normalize(arb.path) !== real) {
+    return null;
+  }
+  const params = {
+    installLinks: arb.installLinks,
+    legacyPeerDeps: arb.legacyPeerDeps,
+    path: arb.path,
+    realpath: real,
+    loadOverrides: true,
+  };
+  try {
+    params.pkg = await cache.readPkg(real);
+  } catch (err) {
+    params.error = err;
+  }
+  const root = new cache.Node(params);
+  root.assertRootOverrides();
+  arb.actualTree = root;
+  return root;
+}
+
 // Extract Hook: wraps npm's bundled `pacote.extract` so registry tarballs with a SHA-512 integrity
 // are served from the Package Store (or bridged from `_cacache`) by `npm-reflink worker`. On a
 // miss, npm extracts the package itself and the worker ingests it before the promise resolves, so
@@ -7446,6 +7604,10 @@ function installExtractHook(
   // positional args, `npm update`, etc.) that retains existing hardlinked packages isolates their
   // Store-backed files before Arborist runs project lifecycle scripts or returns under
   // `NPM_REFLINK_HARDLINKS=0`.
+  // Also wraps `Arborist.prototype.loadActual` so unfiltered `install-strategy=linked` `reify()`
+  // loads only the root node instead of parsing the entire Hidden Lockfile and scanning every
+  // `.store` entry into an `actualTree` whose children `#buildLinkedActualForDiff` immediately
+  // discards.
   (function patchArboristReify() {
     let Arborist;
     try {
@@ -7458,6 +7620,72 @@ function installExtractHook(
     if (typeof originalReify !== 'function' || originalReify.npmReflinkReifyHook) {
       return;
     }
+    const originalLoadActual = proto && proto.loadActual;
+    const linkedReifyPending = new WeakSet();
+    const linkedActualPromises = new WeakMap();
+    const rootLoaderCache = { loaded: false, Node: null, realpath: null, readPkg: null };
+    let linkedSkipSupport = null;
+
+    if (typeof originalLoadActual === 'function' && !originalLoadActual.npmReflinkLoadActualHook) {
+      const wrappedLoadActual = function npmReflinkLoadActual(loadOpts = {}) {
+        if (this.actualTree) {
+          return Promise.resolve(this.actualTree);
+        }
+        const inflight = linkedActualPromises.get(this);
+        if (inflight) {
+          return inflight;
+        }
+        if (
+          !linkedReifyPending.has(this) ||
+          (loadOpts &&
+            (loadOpts.root ||
+              loadOpts.global ||
+              loadOpts.forceActual ||
+              loadOpts.filter ||
+              loadOpts.transplantFilter))
+        ) {
+          return originalLoadActual.call(this, loadOpts);
+        }
+        linkedReifyPending.delete(this);
+        const promise = (async () => {
+          let root = null;
+          let overrideErr = null;
+          try {
+            root = await loadRootOnlyActualTree(this, {
+              fs,
+              path,
+              arboristLib,
+              cache: rootLoaderCache,
+            });
+          } catch (err) {
+            if (err && err.code === 'EOVERRIDE') {
+              overrideErr = err;
+            } else {
+              debugLog(`linked loadActual skip fell back: ${err && err.message}`);
+            }
+          }
+          if (overrideErr) {
+            throw overrideErr;
+          }
+          if (root) {
+            debugLog('linked loadActual skipped: unfiltered linked reify');
+            return root;
+          }
+          return originalLoadActual.call(this, loadOpts);
+        })();
+        linkedActualPromises.set(this, promise);
+        const clearInflight = () => {
+          if (linkedActualPromises.get(this) === promise) {
+            linkedActualPromises.delete(this);
+          }
+        };
+        promise.then(clearInflight, clearInflight);
+        return promise;
+      };
+      wrappedLoadActual.npmReflinkLoadActualHook = true;
+      proto.loadActual = wrappedLoadActual;
+    }
+
     const wrappedReify = async function npmReflinkReify(options = {}) {
       try {
         const opts = { ...this.options, ...options };
@@ -7470,8 +7698,40 @@ function installExtractHook(
         debugLog(`isolate-tree before reify failed: ${err && err.message}`);
       }
       extractedIntegrity.clear();
+      let skippedLinkedActual = false;
+      if (
+        arboristLib &&
+        typeof originalLoadActual === 'function' &&
+        canSkipLinkedLoadActual(this, options)
+      ) {
+        if (linkedSkipSupport === null) {
+          try {
+            const reifySource = fs.readFileSync(
+              path.join(arboristLib, 'arborist', 'reify.js'),
+              'utf8',
+            );
+            linkedSkipSupport = reifyIgnoresLinkedActualChildren(reifySource);
+            if (!linkedSkipSupport) {
+              debugLog('linked loadActual skip unavailable: unsupported reify.js');
+            }
+          } catch (err) {
+            linkedSkipSupport = false;
+            debugLog(`linked loadActual skip unavailable: ${err && err.message}`);
+          }
+        }
+        if (linkedSkipSupport) {
+          linkedReifyPending.add(this);
+          skippedLinkedActual = true;
+        }
+      }
       // npm doesn't wait for bridging: the worker finishes what is still queued after npm exits.
-      return originalReify.call(this, options);
+      try {
+        return await originalReify.call(this, options);
+      } finally {
+        if (skippedLinkedActual) {
+          linkedReifyPending.delete(this);
+        }
+      }
     };
     wrappedReify.npmReflinkReifyHook = true;
     proto.reify = wrappedReify;
@@ -10368,6 +10628,8 @@ module.exports = {
   resultDeprecations,
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
+  reifyIgnoresLinkedActualChildren,
+  canSkipLinkedLoadActual,
   patchNpmDisplaySource,
   PROGRESS_METHOD_TEXTS,
   createInstallProgress,

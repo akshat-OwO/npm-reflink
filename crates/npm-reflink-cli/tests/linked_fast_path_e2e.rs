@@ -2567,9 +2567,20 @@ fn store_names(project: &Path) -> Vec<String> {
     names
 }
 
-/// A linked install that reaches Arborist (no lockfile, so it falls back to npm's path) loads the
-/// hook's cached `getKey` and ends in the same tree, store names, Hidden Lockfile and
-/// `package-lock.json` as plain npm (ADR 0008).
+#[cfg(test)]
+fn active_npm_has_linked_actual_for_diff() -> bool {
+    let Some((_node, npm_dir)) = common::detect_active_npm_runtime() else {
+        return false;
+    };
+    let reify_js = npm_dir.join("node_modules/@npmcli/arborist/lib/arborist/reify.js");
+    fs::read_to_string(reify_js)
+        .is_ok_and(|src| src.contains("#buildLinkedActualForDiff (idealTree, actualTree)"))
+}
+
+/// A linked install that reaches Arborist (no lockfile, then an out-of-date lockfile update over
+/// the existing linked tree and Hidden Lockfile) loads the hook's cached `getKey` (ADR 0008),
+/// skips `loadActual`'s discarded tree walk on unfiltered linked `reify()`, and ends in the same
+/// tree, store names, Hidden Lockfile and `package-lock.json` as plain npm.
 #[test]
 fn linked_npm_path_caches_get_key_with_parity() {
     if !assert_npm_available() {
@@ -2616,6 +2627,20 @@ fn linked_npm_path_caches_get_key_with_parity() {
     } else {
         assert!(!stderr.contains("hook getKey cache applied"), "{stderr}");
     }
+    let expects_load_actual_skip = active_npm_has_linked_actual_for_diff();
+    if expects_load_actual_skip {
+        assert!(
+            stderr.contains("hook linked loadActual skipped: unfiltered linked reify"),
+            "npm {:?} ships #buildLinkedActualForDiff but the hook did not skip linked \
+             loadActual:\n{stderr}",
+            npm_version()
+        );
+    } else {
+        assert!(
+            !stderr.contains("hook linked loadActual skipped"),
+            "{stderr}"
+        );
+    }
     assert!(!store_names(&vanilla).is_empty());
     assert_eq!(store_names(&vanilla), store_names(&hooked), "store names");
     assert_eq!(
@@ -2624,4 +2649,43 @@ fn linked_npm_path_caches_get_key_with_parity() {
         "Hidden Lockfile"
     );
     assert_dir_parity(&vanilla, &hooked, "linked getKey cache");
+
+    // Incremental `update` over the populated linked tree and Hidden Lockfile: add a dependency
+    // with a bin and remove `dev-tool` so `package.json` and `package-lock.json` are out of sync.
+    let updated_pkg = serde_json::to_string_pretty(&json!({
+        "name": "linked-getkey",
+        "version": "1.0.0",
+        "dependencies": {
+            "@scope/lib": "^1.0.0",
+            "diamond-top": "^1.0.0",
+            "cyc-a": "^1.0.0",
+            "opt-consumer": "^1.0.0",
+            "opt-peer": "^1.0.0",
+            "my-alias": "npm:real-pkg@^1.0.0",
+            "pw-core": "^1.0.0"
+        }
+    }))
+    .unwrap();
+    fs::write(vanilla.join("package.json"), &updated_pkg).unwrap();
+    fs::write(hooked.join("package.json"), &updated_pkg).unwrap();
+    h.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
+    let update_out = h.hooked(&hooked, &["install", "--no-audit", "--no-fund"]);
+    let update_stderr = String::from_utf8_lossy(&update_out.stderr);
+    if expects_load_actual_skip {
+        assert!(
+            update_stderr.contains("hook linked loadActual skipped: unfiltered linked reify"),
+            "linked update over existing tree did not skip loadActual:\n{update_stderr}"
+        );
+    }
+    assert_eq!(
+        store_names(&vanilla),
+        store_names(&hooked),
+        "updated store names"
+    );
+    assert_eq!(
+        fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
+        "updated Hidden Lockfile"
+    );
+    assert_dir_parity(&vanilla, &hooked, "linked update with loadActual skip");
 }
