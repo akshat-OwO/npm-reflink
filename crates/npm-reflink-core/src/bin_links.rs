@@ -382,15 +382,11 @@ pub fn relink_bins(
 ) -> Result<usize, BinLinksError> {
     let mut relinked = 0;
     for bin in bins {
-        validate_relink(bin)?;
+        if !needs_relink(cwd, bin)? {
+            continue;
+        }
         let pkg_root = join_posix(cwd, bin.package_rel());
         let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-        if !bin_target_exists(&pkg_root, &target_abs, bin)? {
-            continue;
-        }
-        if bin.is_in_place(cwd) {
-            continue;
-        }
         let link_abs = join_posix(cwd, &bin.link_rel_path);
         let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
         if fs::symlink_metadata(&bin_dir).is_err() {
@@ -420,6 +416,31 @@ pub fn relink_bins(
         relinked += 1;
     }
     Ok(relinked)
+}
+
+/// The bins of `bins` that [`relink_bins`] would link at `cwd` as it stands: each one whose target
+/// file exists and whose `.bin` entry isn't already in place. An in-place update moves aside what
+/// is at each one's path first, so it can put it back.
+pub fn bins_to_relink<'a>(
+    cwd: &Path,
+    bins: &'a [PlannedBinLink],
+) -> Result<Vec<&'a PlannedBinLink>, BinLinksError> {
+    let mut pending = Vec::new();
+    for bin in bins {
+        if needs_relink(cwd, bin)? {
+            pending.push(bin);
+        }
+    }
+    Ok(pending)
+}
+
+/// Whether [`relink_bins`] links `bin` at `cwd`: it is a bin [`plan_bin_links`] would plan, its
+/// target file exists, and its `.bin` entry isn't already in place.
+fn needs_relink(cwd: &Path, bin: &PlannedBinLink) -> Result<bool, BinLinksError> {
+    validate_relink(bin)?;
+    let pkg_root = join_posix(cwd, bin.package_rel());
+    let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+    Ok(bin_target_exists(&pkg_root, &target_abs, bin)? && !bin.is_in_place(cwd))
 }
 
 /// Fixes the target of each bin in `bins` that exists in the live tree at `cwd`, as `bin-links`

@@ -203,7 +203,7 @@ mod in_place {
         },
     ];
 
-    /// A package with the optional dependency [`FOREIGN`].
+    /// A package with the optional dependency [`FOREIGN`]. Both declare `funding`.
     const PICKS_FOREIGN: &str = "picks-foreign";
 
     /// A package whose manifest says it runs on AIX alone, so Arborist marks it inert here.
@@ -292,6 +292,10 @@ mod in_place {
                 }
                 if pkg.name == FOREIGN {
                     manifest["os"] = json!(["aix"]);
+                }
+                // npm 11 and later leave the inert one out of the install's funding count.
+                if pkg.name == PICKS_FOREIGN || pkg.name == FOREIGN {
+                    manifest["funding"] = json!(format!("https://example.com/fund/{}", pkg.name));
                 }
                 if pkg.name == SCRIPTED {
                     manifest["scripts"] = json!({
@@ -392,8 +396,32 @@ mod in_place {
 
         /// [`Harness::npm`], whether it succeeds or not.
         fn npm_output(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+            self.npm_cmd(dir, hooked).args(args).output().unwrap()
+        }
+
+        /// [`Harness::npm`] with npm's `fund` config on, so npm reports how many packages of the
+        /// installed tree are looking for funding.
+        fn npm_funded(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+            let out = self
+                .npm_cmd(dir, hooked)
+                .env("npm_config_fund", "true")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "npm {args:?} (hooked={hooked}) failed in `{}`:\nstdout:\n{}\nstderr:\n{}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        }
+
+        /// The npm command each run of `dir` uses, with npm-reflink's hook when `hooked`.
+        fn npm_cmd(&self, dir: &Path, hooked: bool) -> std::process::Command {
             let cache = dir.with_extension("cache");
-            let mut cmd = if hooked {
+            if hooked {
                 hooked_npm_cmd(
                     dir,
                     self.tmp.path(),
@@ -404,8 +432,7 @@ mod in_place {
                 )
             } else {
                 isolated_npm_cmd(dir, self.tmp.path(), &cache)
-            };
-            cmd.args(args).output().unwrap()
+            }
         }
 
         /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`, with the raw
@@ -557,6 +584,15 @@ mod in_place {
         line.rsplit_once(" in ")
             .map_or(line, |(head, _)| head)
             .to_owned()
+    }
+
+    /// npm's funding lines (`N packages are looking for funding`).
+    fn funding(out: &Output) -> Vec<String> {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.contains("looking for funding"))
+            .map(str::to_owned)
+            .collect()
     }
 
     fn assert_projects_match(vanilla: &Path, hooked: &Path) {
@@ -958,9 +994,21 @@ mod in_place {
             write_project(dir, to);
         }
 
-        let plain = h.npm(&vanilla, false, &["install"]);
-        let fast = h.npm(&hooked, true, &["install"]);
+        // With `fund` on, npm counts the funded packages of the tree reify returns.
+        let plain = h.npm_funded(&vanilla, false, &["install"]);
+        let fast = h.npm_funded(&hooked, true, &["install"]);
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        assert_eq!(funding(&fast), funding(&plain), "{label}: funding");
+        if to
+            .iter()
+            .any(|(rel, text)| rel == "package.json" && text.contains(PICKS_FOREIGN))
+        {
+            assert!(
+                !funding(&plain).is_empty(),
+                "{label}: vanilla npm reports funding:\n{}",
+                String::from_utf8_lossy(&plain.stdout)
+            );
+        }
         // npm 10's linked trees aren't eligible for any reason, so nothing arms there.
         assert_eq!(
             fast_stderr.contains("post-resolve fast-path"),
@@ -1327,5 +1375,209 @@ mod in_place {
                 "{label}: npm keeps the orphaned entry"
             );
         }
+    }
+
+    /// The root's `os` rules this platform out, and the Hidden Lockfile isn't JSON. npm's reify
+    /// reads that file without throwing and then fails resolving the tree (`EBADPLATFORM`). The
+    /// post-resolve Fast-Path must leave the whole reify to npm before it resolves anything:
+    /// Arborist keeps the tree it resolved even when it then throws, and a reify on top of it
+    /// would install that tree instead of failing.
+    #[test]
+    fn post_resolve_keeps_a_root_platform_error() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let manifest = json!({
+            "name": "in-place",
+            "version": "1.0.0",
+            "os": ["aix"],
+            "dependencies": { "keep": "^1.0.0" },
+        });
+        let mut runs = Vec::new();
+        for (name, is_hooked) in [("platform-vanilla", false), ("platform-hooked", true)] {
+            let dir = h.dir(name);
+            fs::write(
+                dir.join("package.json"),
+                serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+            )
+            .unwrap();
+            fs::create_dir_all(dir.join("node_modules")).unwrap();
+            fs::write(dir.join("node_modules/.package-lock.json"), "{ not json\n").unwrap();
+            let before = snapshot_tree(&dir.join("node_modules"));
+            let out = h.npm_output(&dir, is_hooked, &["install"]);
+            runs.push((dir, out, before));
+        }
+        let [(vanilla, plain, _), (hooked, fast, fast_before)] = &runs[..] else {
+            unreachable!()
+        };
+        let plain_stderr = String::from_utf8_lossy(&plain.stderr);
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        assert!(
+            !plain.status.success() && plain_stderr.contains("EBADPLATFORM"),
+            "vanilla npm's error:\n{plain_stderr}"
+        );
+        assert_eq!(
+            fast.status.code(),
+            plain.status.code(),
+            "exit code\nvanilla: {plain_stderr}\nhooked: {fast_stderr}"
+        );
+        let errors = |stderr: &str| -> Vec<String> {
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(errors(&fast_stderr), errors(&plain_stderr), "npm errors");
+        assert!(
+            fast_stderr
+                .contains("post-resolve fast-path: fallback: Hidden Lockfile needs npm's loader"),
+            "the post-resolve Fast-Path must leave the Hidden Lockfile to npm:\n{fast_stderr}"
+        );
+        assert_eq!(
+            &snapshot_tree(&hooked.join("node_modules")),
+            fast_before,
+            "node_modules must be left as it was"
+        );
+        for dir in [vanilla, hooked] {
+            assert!(
+                !dir.join("package-lock.json").exists(),
+                "no lockfile is saved"
+            );
+        }
+    }
+
+    /// Runs `npm-reflink fast-path` for `npm install` in `dir` as the hook would, with
+    /// `NPM_REFLINK_TEST_FAULT` set to `fault`.
+    fn fast_path_install(h: &Harness, dir: &Path, fault: &str) -> Output {
+        let (node, npm_dir) = detect_active_npm_runtime().expect("active npm runtime");
+        let mut cmd = fast_path_cli_cmd(
+            dir,
+            &h.tmp.path().join("store"),
+            &dir.with_extension("cache"),
+            h.tmp.path(),
+            Some((&node, &npm_dir)),
+            &["--command", "install"],
+            true,
+        );
+        cmd.env("HOME", h.tmp.path().join("home"))
+            .env("NPM_REFLINK_TEST_FAULT", fault);
+        cmd.output().unwrap()
+    }
+
+    /// An in-place update whose Hidden Lockfile can't be swapped in, after every package, link and
+    /// `.bin` entry is in place, rolls all of them back: `node_modules` (the old Hidden Lockfile,
+    /// `.bin` and a kept package's build output included) is left exactly as it was, with nothing
+    /// of the run's left over, and the run fails without an answer.
+    #[test]
+    fn in_place_update_rolls_back_when_the_hidden_lockfile_fails() {
+        if !assert_npm_available() || !cfg!(debug_assertions) {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = h.project_files("gen-new", NEW);
+        // Fills the Package Store with every package of the update.
+        let warm = h.dir("rollback-warm");
+        write_project(&warm, &new);
+        h.npm(&warm, true, &["ci"]);
+        for strategy in [Strategy::Hoisted, Strategy::Linked] {
+            if !updates_in_place(strategy) {
+                continue;
+            }
+            let label = match strategy {
+                Strategy::Hoisted => "rollback",
+                Strategy::Linked => "rollback-linked",
+            };
+            let dir = h.dir_for(label, strategy);
+            write_project(&dir, &old);
+            h.npm(&dir, true, &["ci"]);
+            add_build_output(&dir);
+            write_project(&dir, &new);
+            let before = snapshot_tree(&dir.join("node_modules"));
+            assert!(
+                before.keys().any(|rel| rel.starts_with(".bin/")),
+                "{label}: the tree links commands"
+            );
+
+            let failed = fast_path_install(&h, &dir, "in-place-hidden-lockfile");
+            let stderr = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{label}:\n{stderr}");
+            assert!(
+                stderr.contains("injected fault") && failed.stdout.is_empty(),
+                "{label}: the run fails at the Hidden Lockfile, without an answer:\n{stderr}"
+            );
+            assert_eq!(
+                snapshot_tree(&dir.join("node_modules")),
+                before,
+                "{label}: node_modules must be left as it was"
+            );
+        }
+    }
+
+    /// The post-resolve run fails at the Hidden Lockfile and rolls back: npm's reify installs the
+    /// tree instead, as vanilla npm does. A run that stops after it committed (killed, say)
+    /// fails the install instead: npm never reifies over a tree the run changed, and leaves
+    /// `package-lock.json` alone. Running the install again leaves what vanilla npm leaves.
+    #[test]
+    fn post_resolve_never_reifies_over_a_run_that_stopped_publishing() {
+        if !assert_npm_available() || !cfg!(debug_assertions) {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        let new = manifest_only(&h.project_files("gen-new", NEW));
+        let vanilla = h.dir("stopped-vanilla");
+        write_project(&vanilla, &old);
+        h.npm(&vanilla, false, &["ci"]);
+        write_project(&vanilla, &new);
+        let plain = h.npm(&vanilla, false, &["install"]);
+
+        let rolled_back = h.dir("stopped-rolled-back");
+        let stopped = h.dir("stopped-committed");
+        for dir in [&rolled_back, &stopped] {
+            write_project(dir, &old);
+            h.npm(dir, true, &["ci"]);
+            write_project(dir, &new);
+        }
+        let npm_with_fault = |dir: &Path, fault: &str| {
+            h.npm_cmd(dir, true)
+                .env("NPM_REFLINK_TEST_FAULT", fault)
+                .arg("install")
+                .output()
+                .unwrap()
+        };
+
+        let fast = npm_with_fault(&rolled_back, "in-place-hidden-lockfile");
+        let stderr = String::from_utf8_lossy(&fast.stderr);
+        assert!(
+            fast.status.success()
+                && stderr.contains(
+                    "post-resolve fast-path: fallback: fast-path exited with status 1, rolled back"
+                )
+                && !stderr.contains("post-resolve fast-path: status="),
+            "the rolled-back run declines and npm installs:\n{stderr}"
+        );
+        assert_eq!(summary(&fast), summary(&plain), "summary");
+        assert_projects_match(&vanilla, &rolled_back);
+
+        let lock_before = fs::read_to_string(stopped.join("package-lock.json")).unwrap();
+        let fast = npm_with_fault(&stopped, "in-place-committed");
+        let stderr = String::from_utf8_lossy(&fast.stderr);
+        assert!(
+            !fast.status.success()
+                && stderr.contains("the Fast-Path Install stopped while it updated node_modules")
+                && stderr.contains("fast-path exited with status 86")
+                && !stderr.contains("post-resolve fast-path: fallback"),
+            "the install fails without npm's reify:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(stopped.join("package-lock.json")).unwrap(),
+            lock_before,
+            "package-lock.json is left alone"
+        );
+        h.npm(&stopped, true, &["install"]);
+        assert_projects_match(&vanilla, &stopped);
     }
 }

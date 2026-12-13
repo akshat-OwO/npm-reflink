@@ -22,9 +22,10 @@ use npm_reflink_core::{
     eligibility::{InstallCommand, NpmRuntime, Platform, evaluate_dir, group_reasons},
     fast_path::{
         DeferredTrash, FastPathOptions, FastPathResult, GitKeys, GitSession, GitSessionError,
-        PrefetchEvent, PrefetchSession, PublishedTree, ResolvedLockfile, SYNC_DELETE_ENV,
-        all_reasons, is_debug_enabled_in, rollback_publication, run_fast_path,
-        run_fast_path_with_git_session, run_fast_path_with_prefetch_session,
+        PrefetchEvent, PrefetchSession, PublicationOutcome, PublishedTree, ResolvedLockfile,
+        SYNC_DELETE_ENV, all_reasons, is_debug_enabled_in, publication_outcome,
+        rollback_publication, run_fast_path, run_fast_path_with_git_session,
+        run_fast_path_with_prefetch_session, set_publication_listener,
     },
     store::{Integrity, Store},
 };
@@ -577,6 +578,15 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         None
     };
+    // The hook ends a post-resolve run only before it changes `node_modules`, and fails the
+    // install when the run stops after that without putting everything back (see
+    // `runPostResolve` in `hook.cjs`).
+    let post_resolve = resolved_lockfile.is_some();
+    if post_resolve {
+        set_publication_listener(Box::new(|| {
+            let _ = print_out("{\"notice\":\"publishing\"}\n", ExitCode::SUCCESS);
+        }));
+    }
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
     // Off the install's path: comparing the hook renders it, about half a millisecond.
@@ -668,6 +678,17 @@ fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         }
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
+            if post_resolve {
+                match publication_outcome() {
+                    PublicationOutcome::RolledBack => {
+                        return print_out("{\"notice\":\"rolledBack\"}\n", ExitCode::FAILURE);
+                    }
+                    PublicationOutcome::Incomplete => {
+                        errln!("npm-reflink fast-path: node_modules may hold part of the update");
+                    }
+                    PublicationOutcome::Untouched => {}
+                }
+            }
             ExitCode::FAILURE
         }
     }

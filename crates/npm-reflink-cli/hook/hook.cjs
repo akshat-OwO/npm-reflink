@@ -4432,6 +4432,82 @@ function reifyIgnoresLinkedActualChildren(text) {
   );
 }
 
+// Whether `reify.js` `text` detaches every inert node right after it saves the lockfile, as npm 11
+// and later do (`// clean inert`). npm 10.9 keeps them in the tree reify returns. Read-only
+// feature check, like `reifyIgnoresLinkedActualChildren`.
+function reifyDetachesInert(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  return /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}\/\/ clean inert\n)? {4}for \(const node of this\.idealTree\.inventory\.values\(\)\) \{\n {6}if \(node\.inert\) \{\n {8}node\.parent = null\n {6}\}\n {4}\}\n/.test(
+    code,
+  );
+}
+
+// Whether `reify.js` `text` trashes each optional node whose engine or platform this machine
+// doesn't match, with its optional set, and detaches the trash right after it saves the lockfile,
+// as npm 10.9 does in place of marking those nodes inert. Read-only feature check.
+function reifyTrashesSkippedOptional(text) {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  return (
+    /\n {6}if \(node\.optional\) \{\n {8}checkEngine\(node\.package, npmVersion, nodeVersion, false\)\n {8}checkPlatform\(node\.package, false, \{ cpu, os, libc \}\)\n {6}\}\n/.test(
+      code,
+    ) &&
+    /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}this\.#linkedActualForDiff = null\n)? {4}\/\/ clean up any trash that is still in the tree\n {4}for \(const path of this\[_trashList\]\) \{\n/.test(
+      code,
+    ) &&
+    /\n {6}const set = optionalSet\(node\)\n {6}for \(node of set\) \{\n/.test(code)
+  );
+}
+
+// Post-resolve Fast-Path Install: detaches from `tree` the nodes npm's reify leaves out of the
+// tree it returns, right after it saves the lockfile: npm 11 and later detach every inert node
+// (`reifyDetachesInert`). npm 10.9 trashes each optional node whose engine or platform this
+// machine doesn't match (`[_reifyNode]`), with its optional set, and detaches the trash
+// (`reifyTrashesSkippedOptional`). Neither is installed: the Fast-Path left them out too.
+// `reifySource` is `reify.js`, `arboristLib` Arborist's `lib`, and `options` the Arborist's.
+function postResolveDetachSkipped(tree, { reifySource, arboristLib, options, path }) {
+  if (reifyDetachesInert(reifySource)) {
+    for (const node of tree.inventory.values()) {
+      if (node.inert) {
+        node.parent = null;
+      }
+    }
+    return;
+  }
+  if (!reifyTrashesSkippedOptional(reifySource)) {
+    return;
+  }
+  const optionalSet = require(path.join(arboristLib, 'optional-set.js'));
+  const { checkEngine, checkPlatform } = require(
+    require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
+  );
+  const { npmVersion, nodeVersion, cpu, os, libc } = options;
+  const trash = new Set();
+  for (const node of tree.inventory.values()) {
+    if (!node.optional || node.isProjectRoot) {
+      continue;
+    }
+    try {
+      checkEngine(node.package, npmVersion, nodeVersion, false);
+      checkPlatform(node.package, false, { cpu, os, libc });
+    } catch {
+      for (const member of optionalSet(node)) {
+        trash.add(member);
+      }
+    }
+  }
+  for (const node of trash) {
+    if (node.root === tree) {
+      node.parent = null;
+    }
+  }
+}
+
 // `linked` as npm 10.9 (no `!this.options.global &&`) and npm 11 and later define it in `reify()`.
 const REIFY_LINKED_DEFINITION = new RegExp(
   String.raw`\n {4}const linked = (?:!this\.options\.global &&\s+)?` +
@@ -9015,28 +9091,20 @@ function installExtractHook(
         fresh = true;
       }
 
-      // As reify's `[_loadTrees]`, with `loadActual` reading the Hidden Lockfile meanwhile.
-      const hiddenRead = readHiddenLockfile(fs, path, arb.path);
-      const hiddenLoads = async () => {
-        const text = await hiddenRead;
-        return text !== null && hiddenLockfileLoadsCleanly(text, arb.path, path);
-      };
-      let tree;
-      try {
-        tree = await arb.buildIdealTree({ ...options, complete: false });
-      } catch (err) {
-        // reify's `loadActual` may have failed first.
-        if (!(await hiddenLoads())) {
-          return decline(`resolution failed (${err && err.message}) with a Hidden Lockfile npm reads itself`);
-        }
-        throw err;
+      // A Hidden Lockfile only npm's loader reads (it may throw, as `EMISSINGTARGET`, or ignore
+      // it) leaves the whole reify to npm, before anything resolves: `buildIdealTree` keeps the
+      // tree it resolved on `arb` even when it then throws (`EBADPLATFORM` for the root, say), and
+      // reify would install that tree instead of failing.
+      const hiddenText = await readHiddenLockfile(fs, path, arb.path);
+      if (hiddenText === null || !hiddenLockfileLoadsCleanly(hiddenText, arb.path, path)) {
+        return decline("Hidden Lockfile needs npm's loader");
       }
+      // reify's `[_loadTrees]` would fail the same way: npm's `loadActual` reads this Hidden
+      // Lockfile without throwing.
+      const tree = await arb.buildIdealTree({ ...options, complete: false });
       // Everything before the run changes nothing, so anything unexpected declines.
       const why_ = (why) => ({ why });
       const prepare = async () => {
-        if (!(await hiddenLoads())) {
-          return why_("Hidden Lockfile needs npm's loader");
-        }
         const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
         if (why) {
           return why_(why);
@@ -9130,6 +9198,15 @@ function installExtractHook(
         return decline(why);
       };
       const answer = await runPostResolve(lockText);
+      if (answer.unsettled) {
+        // The run began replacing packages and stopped without restoring them, so reify can't
+        // start from the tree it loaded: the install fails instead.
+        const err = new Error(
+          `npm-reflink: the Fast-Path Install stopped while it updated node_modules (${answer.unsettled}). Run the install again.`,
+        );
+        err.code = 'ENPMREFLINK';
+        throw err;
+      }
       if (answer.error) {
         return declineAfterAudit(answer.error);
       }
@@ -9162,14 +9239,26 @@ function installExtractHook(
         await tree.meta.save({ format: saveFormat });
       }
       arb.diff = postResolveDiff(result, tree);
+      // As reify then does, so the install's funding count leaves the skipped nodes out.
+      postResolveDetachSkipped(tree, {
+        reifySource: readReifySource(),
+        arboristLib,
+        options: arb.options,
+        path,
+      });
       arb.actualTree = tree;
       arb.idealTree = null;
       arb.auditReport = audit ? await audit : null;
       return arb.actualTree;
     };
 
-    // Runs `npm-reflink fast-path` on the resolved lockfile `input`: `{ result }`, or `{ error }`
-    // when reify must install. npm's event loop keeps running meanwhile, so the audit proceeds.
+    // Runs `npm-reflink fast-path` on the resolved lockfile `input`: `{ result }` with its answer,
+    // `{ error }` when reify must install (the run changed nothing in `node_modules`, or put back
+    // what it changed), or `{ unsettled }` when the run may have left `node_modules` part updated.
+    // Before its answer, the run writes `{"notice":"publishing"}` on a line of its own before it
+    // first changes `node_modules`, and `{"notice":"rolledBack"}` once it put everything back after
+    // an error. From the first notice on, the hook never ends the run. npm's event loop keeps
+    // running meanwhile, so the audit proceeds.
     const runPostResolve = (input) =>
       new Promise((resolve) => {
         const debug = isDebugEnabled();
@@ -9184,10 +9273,23 @@ function installExtractHook(
             const status =
               answer.result && typeof answer.result.status === 'string'
                 ? answer.result.status
-                : 'error';
+                : answer.unsettled
+                  ? 'unsettled'
+                  : 'error';
             debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()} status=${status}`);
           }
           resolve(answer);
+        };
+        let publishing = false;
+        let rolledBack = false;
+        // A run that ends without an answer declines, unless it began publishing and didn't put
+        // everything back.
+        const fail = (why) => {
+          if (publishing && !rolledBack) {
+            finish({ unsettled: why });
+          } else {
+            finish({ error: rolledBack ? `${why}, rolled back` : why });
+          }
         };
         let child;
         try {
@@ -9199,50 +9301,74 @@ function installExtractHook(
           finish({ error: `spawn error (${err && (err.code || err.message)})` });
           return;
         }
-        const chunks = [];
+        let answerText = '';
+        let partial = '';
         let size = 0;
         let overflow = false;
         let timedOut = false;
         const timer = setTimeout(() => {
           timedOut = true;
-          child.kill('SIGTERM');
+          if (!publishing) {
+            child.kill('SIGTERM');
+          }
         }, postResolve.timeout);
+        child.stdout.setEncoding('utf8');
         child.stdout.on('data', (chunk) => {
           size += chunk.length;
           if (size > 64 * 1024 * 1024) {
+            if (!overflow && !publishing) {
+              child.kill('SIGTERM');
+            }
             overflow = true;
-            child.kill('SIGTERM');
-          } else if (!overflow) {
-            chunks.push(chunk);
+            return;
+          }
+          const lines = (partial + chunk).split('\n');
+          partial = lines.pop();
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed === '{"notice":"publishing"}') {
+              publishing = true;
+            } else if (trimmed === '{"notice":"rolledBack"}') {
+              rolledBack = true;
+            } else {
+              answerText += `${line}\n`;
+            }
           }
         });
         child.on('error', (err) => {
           clearTimeout(timer);
-          finish({ error: `spawn error (${err && (err.code || err.message)})` });
+          fail(`spawn error (${err && (err.code || err.message)})`);
         });
         child.on('close', (code, signal) => {
           clearTimeout(timer);
           if (overflow) {
-            finish({ error: 'fast-path answer too large' });
-          } else if (timedOut) {
-            finish({ error: `fast-path timed out after ${postResolve.timeout} ms` });
+            fail('fast-path answer too large');
+          } else if (timedOut && signal) {
+            fail(`fast-path timed out after ${postResolve.timeout} ms`);
           } else if (signal) {
-            finish({ error: `terminated by signal ${signal}` });
+            fail(`terminated by signal ${signal}`);
           } else if (code !== 0) {
-            finish({ error: `fast-path exited with status ${code}` });
+            fail(`fast-path exited with status ${code}`);
           } else {
             let parsed;
             try {
-              parsed = JSON.parse(Buffer.concat(chunks).toString('utf8').trim());
+              parsed = JSON.parse((answerText + partial).trim());
             } catch (err) {
-              finish({ error: `invalid JSON (${err && err.message})` });
+              fail(`invalid JSON (${err && err.message})`);
               return;
             }
-            finish(
-              parsed && typeof parsed === 'object'
-                ? { result: parsed }
-                : { error: 'non-object JSON response' },
-            );
+            if (!parsed || typeof parsed !== 'object') {
+              fail('non-object JSON response');
+            } else if (
+              publishing &&
+              !rolledBack &&
+              parsed.status !== 'done' &&
+              parsed.status !== 'noop'
+            ) {
+              fail(`status=${parsed.status} after it began publishing`);
+            } else {
+              finish({ result: parsed });
+            }
           }
         });
         // The run may answer before it reads everything.
@@ -12219,6 +12345,8 @@ module.exports = {
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
   reifyIgnoresLinkedActualChildren,
+  reifyDetachesInert,
+  reifyTrashesSkippedOptional,
   canSkipLinkedLoadActual,
   postResolveOptionsDecline,
   postResolveTreeDecline,

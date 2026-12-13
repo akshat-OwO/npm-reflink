@@ -9,7 +9,10 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -2176,6 +2179,7 @@ fn run_fast_path_inner(
             return Ok(res);
         }
         let mut publish_tx = PublishTransaction::new(materializer);
+        begin_publication();
         for ws_rel in manifests.workspaces.keys() {
             let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
             if let Some(handle) =
@@ -2368,6 +2372,7 @@ fn run_fast_path_inner(
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer);
+        begin_publication();
 
         // Phase 1a: Swap/displace workspace nested `node_modules`.
         for ws_rel in manifests.workspaces.keys() {
@@ -2484,15 +2489,11 @@ fn run_fast_path_inner(
         )
     });
 
-    // 10. Touch Store Entries for LRU garbage collection. `Store::touch` reuses the mtime this
-    //     `lookup` already read and skips entries whose mtime is under `LRU_TOUCH_INTERVAL` old.
+    // 10. Touch Store Entries for LRU garbage collection, best effort: the tree is published.
+    //     `Store::touch` reuses the mtime this `lookup` already read and skips entries whose
+    //     mtime is under `LRU_TOUCH_INTERVAL` old.
     let t_touch = Instant::now();
-    entries
-        .par_iter()
-        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
-            store.touch(entry)?;
-            Ok(())
-        })?;
+    touch_store_entries(&store, &entries);
     timings.touch = t_touch.elapsed();
 
     let elapsed = total_start.elapsed();
@@ -2684,9 +2685,10 @@ impl Drop for CreatedDirs {
 }
 
 /// Publishes an in-place update: materializes every added or changed package (`plan` holds only
-/// those) beside the live tree, swaps each into place and moves each removed package aside, all
-/// rolled back together on error, then relinks `.bin`, deletes the old packages, and writes the
-/// Hidden Lockfile last, so a run that stops early leaves a tree npm reads from disk.
+/// those) beside the live tree, swaps each into place, moves each removed package aside, relinks
+/// `.bin` and swaps in the Hidden Lockfile, all rolled back together on error. Only then does it
+/// delete what it replaced, so an error leaves the tree as it was, and a run that stops early
+/// leaves a tree npm reads from disk.
 #[expect(
     clippy::too_many_arguments,
     reason = "publication reuses the run's resolved Store Entries, store, lockfile, and timings"
@@ -2802,6 +2804,7 @@ fn publish_in_place(
     let t_swap = Instant::now();
     let mut publish_tx = PublishTransaction::new(materializer);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    begin_publication();
     for loc in delta.top_materialized() {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -2841,16 +2844,24 @@ fn publish_in_place(
     // 3. `.bin`: retire every bin path of the removed and replaced packages, as npm does, then
     //    link the bins of the materialized packages and the workspace links in one pass, as
     //    `reify.js` `[_build]` does for added, changed, and `linkedFromRoot` nodes. A rebuilt
-    //    package takes a `.bin` entry from a kept one, as `bin-links` does with `force`.
+    //    package takes a `.bin` entry from a kept one, as `bin-links` does with `force`. Each
+    //    entry retired or replaced is moved aside, so a rollback puts it back.
     let t_bins = Instant::now();
     for link in &delta.retired_bins {
         let path = cwd.join(link);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
+        match fs::rename(&path, &aside) {
+            Ok(()) => publish_tx.push(SwapHandle {
+                target: path,
+                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
+            }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(FastPathError::Io {
-                    operation: "remove_file",
+                    operation: "rename",
                     path,
                     source,
                 });
@@ -2862,7 +2873,7 @@ fn publish_in_place(
     // `relink_bins` fixes the target of each link it creates or replaces, as `link-bin.js` does.
     // A workspace link already in place keeps its target as it is; a materialized package's
     // target is new, so it is fixed even when its link was already in place.
-    relink_bins(cwd, &rebuilt_bins, umask)?;
+    relink_bins_in(cwd, &rebuilt_bins, umask, &mut created, &mut publish_tx)?;
     let materialized_bins: Vec<PlannedBinLink> = rebuilt_bins
         .into_iter()
         .filter(|bin| materialized.contains(bin.node_path.as_str()))
@@ -2870,19 +2881,9 @@ fn publish_in_place(
     crate::bin_links::fix_bin_targets(cwd, &materialized_bins, umask)?;
     timings.bin_links = t_bins.elapsed();
 
-    // 4. Everything is in place: delete (or park) the old packages and the empty staging roots.
-    let t_commit = Instant::now();
-    let parked = publish_tx.commit(Some(store), opts.defer_delete);
-    created.armed = false;
-    drop(staging_guard);
-    for dir in &touched_dirs {
-        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
-    }
-    timings.swap += t_commit.elapsed();
-
-    // 5. The Hidden Lockfile, last and atomically, then refreshed so every directory the update
-    //    touched is no newer than it (`assertNoNewer`). npm records the normalized `bin` of the
-    //    packages it linked, and the lockfile's own of every package it kept.
+    // 4. The Hidden Lockfile, swapped in before the commit, so a failure rolls back the packages
+    //    and `.bin` entries with it. npm records the normalized `bin` of the packages it linked,
+    //    and the lockfile's own of every package it kept.
     let t_hidden = Instant::now();
     let hidden_json = format_hidden_lockfile_with_mode(
         lockfile_raw,
@@ -2890,20 +2891,29 @@ fn publish_in_place(
         manifests,
         HiddenBinMode::Materialized(&materialized),
     )?;
-    let root_nm = cwd.join("node_modules");
-    let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
-    write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
-    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
-    if let Err(source) = fs::rename(&tmp_hidden, &hidden_path) {
-        let _ = fs::remove_file(&tmp_hidden);
-        return Err(FastPathError::Io {
-            operation: "rename",
-            path: hidden_path,
-            source,
-        });
-    }
-    touch_file_now(&hidden_path)?;
+    let hidden_path = publish_hidden_lockfile_in(
+        materializer,
+        &mut publish_tx,
+        &cwd.join("node_modules"),
+        &hidden_json,
+        umask,
+    )?;
     timings.hidden_lockfile = t_hidden.elapsed();
+
+    // 5. Everything is in place: delete (or park) the old packages, the old `.bin` entries and
+    //    Hidden Lockfile, and the empty staging roots. Nothing after the commit fails the run.
+    let t_commit = Instant::now();
+    let parked = publish_tx.commit(Some(store), opts.defer_delete);
+    created.armed = false;
+    drop(staging_guard);
+    in_place_committed_fault();
+    for dir in &touched_dirs {
+        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
+    }
+    // Refreshed so every directory the update touched (the commit included) is no newer than the
+    // Hidden Lockfile (`assertNoNewer`). On failure, the next install reads `node_modules` itself.
+    let _ = touch_file_now(&hidden_path);
+    timings.swap += t_commit.elapsed();
     drop(_lock);
     progress::done(progress::StepKind::Link, || {
         format!(
@@ -2914,14 +2924,9 @@ fn publish_in_place(
         )
     });
 
-    // 6. Touch the materialized Store Entries for LRU garbage collection.
+    // 6. Touch the materialized Store Entries for LRU garbage collection, best effort.
     let t_touch = Instant::now();
-    entries
-        .par_iter()
-        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
-            store.touch(entry)?;
-            Ok(())
-        })?;
+    touch_store_entries(store, &entries);
     timings.touch = t_touch.elapsed();
 
     let elapsed = total_start.elapsed();
@@ -2974,11 +2979,10 @@ struct LinkedInPlace {
 /// Publishes an in-place update of a `linked` tree (see [`crate::reconcile::LinkedReconcile`]),
 /// in the order npm's reify leaves the same tree: every added or changed store package
 /// (materialized in parallel beside the live tree, `plan` holds only those) and every new or
-/// re-pointed link is swapped into place, and every orphaned `.store` entry and top-level link
-/// moved aside, all rolled back together on error. Then the links' `.bin` entries are linked as
-/// npm's rebuild does, the stale ones moved aside, everything moved aside deleted, and the Hidden
-/// Lockfile written last. Kept store packages, and the files their scripts built, stay as they
-/// are.
+/// re-pointed link is swapped into place, every orphaned `.store` entry and top-level link moved
+/// aside, the links' `.bin` entries linked as npm's rebuild does, the stale ones moved aside, and
+/// the Hidden Lockfile swapped in, all rolled back together on error. Only then is everything
+/// moved aside deleted. Kept store packages, and the files their scripts built, stay as they are.
 #[expect(
     clippy::too_many_arguments,
     reason = "publication reuses the run's resolved Store Entries, store, lockfile, and timings"
@@ -3052,6 +3056,7 @@ fn publish_linked_in_place(
     let mut publish_tx = PublishTransaction::new(materializer);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let materialized = delta.materialized();
+    begin_publication();
     for loc in &materialized {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -3128,36 +3133,27 @@ fn publish_linked_in_place(
     //    every `.bin` entry no link declares, or that resolves to nothing.
     let t_bins = Instant::now();
     let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &materialized)?;
-    relink_bins(cwd, &rebuilt_bins, umask)?;
+    let relinked_asides = relink_bins_in(cwd, &rebuilt_bins, umask, &mut created, &mut publish_tx)?;
     let stale =
         crate::reconcile::stale_bins(cwd, &delta.bin_dirs).map_err(|why| FastPathError::Io {
             operation: "read_dir",
             path: cwd.join("node_modules"),
             source: io::Error::other(why),
         })?;
+    // What the relink moved aside is already on its way out.
+    let stale: Vec<String> = stale
+        .into_iter()
+        .filter(|rel| !relinked_asides.contains(&cwd.join(rel)))
+        .collect();
     for rel in &stale {
         move_aside(rel, &mut publish_tx)?;
     }
     timings.bin_links = t_bins.elapsed();
 
-    // 4. Everything is in place: delete (or park) what was moved aside, the empty staging root,
-    //    and the `@scope` folders the sweep emptied.
-    let t_commit = Instant::now();
-    let parked = publish_tx.commit(Some(store), opts.defer_delete);
-    created.armed = false;
-    drop(staging_guard);
-    for scope in &delta.scopes {
-        let _ = fs::remove_dir(cwd.join(scope));
-    }
-    for dir in &touched_dirs {
-        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
-    }
-    timings.swap += t_commit.elapsed();
-
-    // 5. The Hidden Lockfile, last and atomically, then refreshed so every folder the update
-    //    touched is no newer than it. npm records the normalized `bin` of the store packages it
-    //    linked (`bin-links` normalizes the copy each store node holds), and the lockfile's own
-    //    of every store package it kept.
+    // 4. The Hidden Lockfile, swapped in before the commit, so a failure rolls back the store
+    //    packages, links and `.bin` entries with it. npm records the normalized `bin` of the
+    //    store packages it linked (`bin-links` normalizes the copy each store node holds), and
+    //    the lockfile's own of every store package it kept.
     let t_hidden = Instant::now();
     let hidden_json = format_hidden_lockfile_with_mode(
         lockfile_raw,
@@ -3165,20 +3161,33 @@ fn publish_linked_in_place(
         manifests,
         HiddenBinMode::Materialized(&materialized),
     )?;
-    let root_nm = cwd.join("node_modules");
-    let tmp_hidden = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
-    write_hidden_lockfile(&tmp_hidden, &hidden_json, umask)?;
-    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
-    if let Err(source) = fs::rename(&tmp_hidden, &hidden_path) {
-        let _ = fs::remove_file(&tmp_hidden);
-        return Err(FastPathError::Io {
-            operation: "rename",
-            path: hidden_path,
-            source,
-        });
-    }
-    touch_file_now(&hidden_path)?;
+    let hidden_path = publish_hidden_lockfile_in(
+        materializer,
+        &mut publish_tx,
+        &cwd.join("node_modules"),
+        &hidden_json,
+        umask,
+    )?;
     timings.hidden_lockfile = t_hidden.elapsed();
+
+    // 5. Everything is in place: delete (or park) what was moved aside, the old Hidden Lockfile,
+    //    the empty staging root, and the `@scope` folders the sweep emptied. Nothing after the
+    //    commit fails the run.
+    let t_commit = Instant::now();
+    let parked = publish_tx.commit(Some(store), opts.defer_delete);
+    created.armed = false;
+    drop(staging_guard);
+    in_place_committed_fault();
+    for scope in &delta.scopes {
+        let _ = fs::remove_dir(cwd.join(scope));
+    }
+    for dir in &touched_dirs {
+        let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
+    }
+    // Refreshed so every folder the update touched (the commit included) is no newer than the
+    // Hidden Lockfile. On failure, the next install reads `node_modules` itself.
+    let _ = touch_file_now(&hidden_path);
+    timings.swap += t_commit.elapsed();
     drop(_lock);
     // `reify-output.js` counts each added or changed store package; npm's linked diff never
     // removes anything.
@@ -3190,14 +3199,9 @@ fn publish_linked_in_place(
         )
     });
 
-    // 6. Touch the materialized Store Entries for LRU garbage collection.
+    // 6. Touch the materialized Store Entries for LRU garbage collection, best effort.
     let t_touch = Instant::now();
-    entries
-        .par_iter()
-        .try_for_each(|(_, entry)| -> Result<(), FastPathError> {
-            store.touch(entry)?;
-            Ok(())
-        })?;
+    touch_store_entries(store, &entries);
     timings.touch = t_touch.elapsed();
 
     let elapsed = total_start.elapsed();
@@ -6125,6 +6129,14 @@ fn is_safe_workspace_rel(rel: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg != "node_modules")
 }
 
+/// Touches each Store Entry of `entries` for LRU garbage collection once a run published them.
+/// A failure only lets `gc` evict an entry sooner, so it never fails the run.
+fn touch_store_entries(store: &Store, entries: &BTreeMap<Integrity, StoreEntry>) {
+    entries.par_iter().for_each(|(_, entry)| {
+        let _ = store.touch(entry);
+    });
+}
+
 fn touch_file_now(path: &Path) -> Result<(), FastPathError> {
     let file = fs::File::open(path).map_err(|source| FastPathError::Io {
         operation: "open",
@@ -6683,9 +6695,196 @@ fn should_detach_delete(displaced: &Path) -> bool {
 impl Drop for PublishTransaction<'_> {
     fn drop(&mut self) {
         for handle in self.swaps.drain(..).rev() {
-            let _ = self.materializer.rollback_swap(handle);
+            if self.materializer.rollback_swap(handle).is_err() {
+                PUBLICATION.store(PUBLICATION_INCOMPLETE, Ordering::SeqCst);
+            }
         }
     }
+}
+
+/// What a `fast-path` process's runs left in the live trees so far: nothing, a publication begun
+/// (and committed, or rolled back), or a rollback that failed.
+static PUBLICATION: AtomicU8 = AtomicU8::new(PUBLICATION_UNTOUCHED);
+const PUBLICATION_UNTOUCHED: u8 = 0;
+const PUBLICATION_BEGUN: u8 = 1;
+const PUBLICATION_INCOMPLETE: u8 = 2;
+
+/// Called once, when a run first changes a live tree (see [`set_publication_listener`]).
+static PUBLICATION_LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// What a run that returned an error left in the live trees ([`publication_outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationOutcome {
+    /// The run changed no live tree.
+    Untouched,
+    /// The run changed live trees and then put back everything it changed.
+    RolledBack,
+    /// A rollback failed: a live tree may hold part of the update.
+    Incomplete,
+}
+
+/// Installs the process's publication listener, which runs once, just before a run first swaps,
+/// moves aside or replaces anything in a live `node_modules` (the hook's post-resolve run learns
+/// from it that it may no longer end the run). Returns `false` when one is already installed.
+pub fn set_publication_listener(listener: Box<dyn Fn() + Send + Sync>) -> bool {
+    PUBLICATION_LISTENER.set(listener).is_ok()
+}
+
+/// What this process's runs left in the live trees, read once a run returned an error: every
+/// error a run returns after it began publishing comes before it commits, and the run rolls back
+/// everything it changed first.
+pub fn publication_outcome() -> PublicationOutcome {
+    match PUBLICATION.load(Ordering::SeqCst) {
+        PUBLICATION_UNTOUCHED => PublicationOutcome::Untouched,
+        PUBLICATION_BEGUN => PublicationOutcome::RolledBack,
+        _ => PublicationOutcome::Incomplete,
+    }
+}
+
+/// Marks the start of a publication, before a run's first change to a live tree.
+fn begin_publication() {
+    if PUBLICATION
+        .compare_exchange(
+            PUBLICATION_UNTOUCHED,
+            PUBLICATION_BEGUN,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+        && let Some(listener) = PUBLICATION_LISTENER.get()
+    {
+        listener();
+    }
+}
+
+/// Test-only fault injection for in-place publication, in debug builds only, as
+/// `NPM_REFLINK_TEST_FAULT` names it: `in-place-hidden-lockfile` fails the Hidden Lockfile's swap
+/// (the run rolls back), and `in-place-committed` exits the process with status 86 right after the
+/// commit, without running destructors, as a kill would. Release builds have no such variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceFault {
+    HiddenLockfile,
+    Committed,
+}
+
+fn in_place_fault(fault: InPlaceFault) -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let name = match fault {
+        InPlaceFault::HiddenLockfile => "in-place-hidden-lockfile",
+        InPlaceFault::Committed => "in-place-committed",
+    };
+    std::env::var_os("NPM_REFLINK_TEST_FAULT").is_some_and(|raw| raw == name)
+}
+
+/// After an in-place commit: exits as [`InPlaceFault::Committed`] says.
+fn in_place_committed_fault() {
+    if in_place_fault(InPlaceFault::Committed) {
+        // Exit code the fault-injection tests look for.
+        std::process::exit(86);
+    }
+}
+
+/// Swaps the Hidden Lockfile `content` into `root_nm` inside `publish_tx`, so a rollback puts the
+/// previous one back (or removes the new one).
+fn publish_hidden_lockfile_in(
+    materializer: &dyn PackageMaterializer,
+    publish_tx: &mut PublishTransaction<'_>,
+    root_nm: &Path,
+    content: &str,
+    umask: Umask,
+) -> Result<PathBuf, FastPathError> {
+    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let tmp_hidden = in_place_temp(root_nm, IN_PLACE_TMP_MARKER);
+    let staged = write_hidden_lockfile(&tmp_hidden, content, umask).and_then(|()| {
+        if in_place_fault(InPlaceFault::HiddenLockfile) {
+            return Err(FastPathError::Io {
+                operation: "stage_swap",
+                path: hidden_path.clone(),
+                source: io::Error::other("injected fault (NPM_REFLINK_TEST_FAULT)"),
+            });
+        }
+        materializer
+            .stage_swap(&tmp_hidden, &hidden_path, false, None)
+            .map_err(|source| FastPathError::Io {
+                operation: "stage_swap",
+                path: hidden_path.clone(),
+                source,
+            })
+    });
+    match staged {
+        Ok(handle) => {
+            publish_tx.push(handle);
+            Ok(hidden_path)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_hidden);
+            Err(err)
+        }
+    }
+}
+
+/// [`relink_bins`] inside `publish_tx`: moves aside whatever is at the path of each `.bin` entry it
+/// links and records each entry it creates, so a rollback puts every `.bin` folder back as it was.
+/// Returns the paths it moved aside.
+fn relink_bins_in(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    umask: Umask,
+    created: &mut CreatedDirs,
+    publish_tx: &mut PublishTransaction<'_>,
+) -> Result<BTreeSet<PathBuf>, FastPathError> {
+    let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut asides = BTreeSet::new();
+    for bin in crate::bin_links::bins_to_relink(cwd, bins)? {
+        let link = join_posix(cwd, &bin.link_rel_path);
+        if links.contains_key(&link) {
+            continue;
+        }
+        let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
+        created.ensure(&bin_dir, umask)?;
+        match fs::symlink_metadata(&link) {
+            Ok(_) => {
+                let aside = in_place_temp(&bin_dir, IN_PLACE_OLD_MARKER);
+                fs::rename(&link, &aside).map_err(|source| FastPathError::Io {
+                    operation: "rename",
+                    path: link.clone(),
+                    source,
+                })?;
+                publish_tx.push(SwapHandle {
+                    target: link.clone(),
+                    kind: SwapHandleKind::DisplacedForRemoval {
+                        displaced: aside.clone(),
+                    },
+                });
+                asides.insert(aside);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "symlink_metadata",
+                    path: link,
+                    source,
+                });
+            }
+        }
+        links.insert(link, bin_dir);
+    }
+    let relinked = relink_bins(cwd, bins, umask);
+    // Every entry at those paths now is one `relink_bins` created, even when it then failed.
+    for (link, bin_dir) in links {
+        if fs::symlink_metadata(&link).is_ok() {
+            publish_tx.push(SwapHandle {
+                target: link,
+                kind: SwapHandleKind::Created {
+                    staging: in_place_temp(&bin_dir, IN_PLACE_TMP_MARKER),
+                },
+            });
+        }
+    }
+    relinked?;
+    Ok(asides)
 }
 
 #[cfg(test)]
