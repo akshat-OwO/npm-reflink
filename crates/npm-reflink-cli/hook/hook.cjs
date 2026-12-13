@@ -4385,6 +4385,8 @@ function reifyStatementBlock(body, guard, close = '\n    }\n') {
 // audited the same way: the class field, one build in `if (linked)` immediately before the diff
 // and `#reifyPackages` (whose bundle and shrinkwrap reloads call `[_diffTrees]` again), one reset
 // after them, a builder that always returns the wrapper, and read-only uses in `[_diffTrees]`.
+// Every path to `[_diffTrees]` is closed too (`diffTreesCallersAudited`), so no helper can diff
+// after the reset.
 // npm 10.0.0 has no `#buildLinkedActualForDiff` and rejects. Read-only feature check; it does not
 // patch Arborist's source.
 function reifyIgnoresLinkedActualChildren(text) {
@@ -4416,7 +4418,7 @@ function reifyIgnoresLinkedActualChildren(text) {
   if (
     /\bactualTree\b/.test(outside) ||
     !outsideKeepsLinkedLifecycle(outside) ||
-    !diffTreesCallersAudited(code, reify, diffTrees)
+    !diffTreesCallersAudited(code, { reify, diffTrees, builder })
   ) {
     return false;
   }
@@ -4464,37 +4466,121 @@ function outsideKeepsLinkedLifecycle(outside) {
   return !/#linkedActualForDiff\b/.test(rest);
 }
 
-// Besides `reify()`, npm calls `[_diffTrees]` only from its bundle and shrinkwrap reloads, which
-// run inside `#reifyPackages` while the wrapper is still set (npm 12 has no shrinkwrap reload).
-const REIFY_DIFF_RELOADS = [
-  '\n  [_loadShrinkwrapsAndUpdateTrees] () {\n',
-  '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n',
+// `#reifyPackages` as npm 11 and later (private) and npm 10.9 (a symbol method) declare it.
+const REIFY_PACKAGES_HEADERS = [
+  '\n  async #reifyPackages () {\n',
+  '\n  async [_reifyPackages] () {\n',
 ];
+const REIFY_BUNDLES_RELOAD_HEADER = '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n';
+const REIFY_SHRINKWRAPS_RELOAD_HEADER = '\n  [_loadShrinkwrapsAndUpdateTrees] () {\n';
 
-// Every `_diffTrees` in the file is the symbol, the method header, the one call in `reify()`
-// (checked by `reifyBodyReadsOnlyRoot`) or a plain `this[_diffTrees]()` in a reload. A call
-// anywhere else, or `reify()` running a reload itself, could diff after the wrapper is cleared.
-function diffTreesCallersAudited(code, reify, diffTrees) {
-  if (/\b_load(?:Shrinkwraps|Bundles)AndUpdateTrees\b/.test(reify.body)) {
+// Whether `at` falls inside `span`, its header included.
+function withinSpan(span, at) {
+  return span !== null && at > span.start && at < span.end;
+}
+
+// Blanks every `const _<name> = Symbol('<name>')` (or `Symbol.for`) declaration in `code`,
+// keeping offsets, then checks that the string `'<name>'` appears nowhere else (so no
+// `this[Symbol.for('<name>')]()` reaches the method around the audit) and that each use of the
+// identifier (`_<name>`, or `#<name>` when `private`) passes `allowed(at)`. Returns the number
+// of declarations, or -1 when a use is not allowed.
+function auditReifySymbolUses(code, name, allowed, { private: isPrivate = false } = {}) {
+  let declarations = 0;
+  const blanked = code.replace(
+    new RegExp(String.raw`\nconst _${name} = Symbol(?:\.for)?\((['"])${name}\1\)\n`, 'g'),
+    (decl) => {
+      declarations += 1;
+      return decl.replace(/[^\n]/g, ' ');
+    },
+  );
+  if (new RegExp(String.raw`(['"\x60])${name}\1`).test(blanked)) {
+    return -1;
+  }
+  const uses = isPrivate
+    ? new RegExp(String.raw`#${name}\b|\b_${name}\b`, 'g')
+    : new RegExp(String.raw`\b_${name}\b`, 'g');
+  for (const m of blanked.matchAll(uses)) {
+    if (!allowed(m.index)) {
+      return -1;
+    }
+  }
+  return declarations;
+}
+
+// `[_diffTrees]` must run only while the `#linkedActualForDiff` wrapper is set, so the whole call
+// graph that reaches it in `reify.js` is closed:
+//   - `_diffTrees`: its symbol, its header, the one call in `reify()` (checked by
+//     `reifyBodyReadsOnlyRoot`), and a plain `this[_diffTrees]()` in a reload;
+//   - `_loadBundlesAndUpdateTrees` and `_loadShrinkwrapsAndUpdateTrees` (npm 12 has no shrinkwrap
+//     reload): their symbol, their own method (header and recursive calls), and one entry of the
+//     `steps` list in `#reifyPackages`;
+//   - `#reifyPackages` (`[_reifyPackages]` on npm 10.9): its symbol, its header, and the one call
+//     in `reify()`, which `REIFY_LINKED_BUILD_CALL` pins before the wrapper reset.
+// No other method, at any call depth, names one of these, so none can diff after the reset.
+function diffTreesCallersAudited(code, { reify, diffTrees, builder }) {
+  const packagesHeaders = REIFY_PACKAGES_HEADERS.filter((h) => code.includes(h));
+  if (packagesHeaders.length !== 1) {
     return false;
   }
-  const reloads = REIFY_DIFF_RELOADS.map((header) => reifyMethodSpan(code, header));
-  const within = (span, at) => span !== null && at > span.start && at < span.end;
-  let symbols = 0;
-  for (const m of code.matchAll(/\b_diffTrees\b/g)) {
-    if (/^\nconst _diffTrees = Symbol(?:\.for)?\('diffTrees'\)\n/.test(code.slice(m.index - 7))) {
-      symbols += 1;
-    } else if (m.index === diffTrees.start + '\n  ['.length || within(reify, m.index)) {
-      continue;
-    } else if (
-      code.slice(m.index - 'this['.length, m.index + '_diffTrees]()'.length) !==
-        'this[_diffTrees]()' ||
-      !reloads.some((span) => within(span, m.index))
-    ) {
+  const packagesHeader = packagesHeaders[0];
+  const packages = reifyMethodSpan(code, packagesHeader);
+  const bundles = reifyMethodSpan(code, REIFY_BUNDLES_RELOAD_HEADER);
+  const hasShrinkwraps = /loadShrinkwrapsAndUpdateTrees/.test(code);
+  const shrinkwraps = hasShrinkwraps
+    ? reifyMethodSpan(code, REIFY_SHRINKWRAPS_RELOAD_HEADER)
+    : null;
+  if (!packages || !bundles || (hasShrinkwraps && !shrinkwraps)) {
+    return false;
+  }
+  const spans = [reify, diffTrees, builder, packages, bundles, shrinkwraps]
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start);
+  for (let k = 1; k < spans.length; k += 1) {
+    if (spans[k - 1].end > spans[k].start) {
       return false;
     }
   }
-  return symbols === 1;
+  const reloads = [bundles, shrinkwraps];
+  const diffUses = auditReifySymbolUses(
+    code,
+    'diffTrees',
+    (at) =>
+      at === diffTrees.start + '\n  ['.length ||
+      withinSpan(reify, at) ||
+      (code.slice(at - 'this['.length, at + '_diffTrees]()'.length) === 'this[_diffTrees]()' &&
+        reloads.some((span) => withinSpan(span, at))),
+  );
+  // A reload is a `steps` entry of `#reifyPackages`, which awaits each step in turn.
+  const reloadAllowed = (span, name) => (at) =>
+    withinSpan(span, at) ||
+    (withinSpan(packages, at) &&
+      code.slice(at - '\n        '.length, at + name.length + ',\n'.length) ===
+        `\n        ${name},\n`);
+  const bundleUses = auditReifySymbolUses(
+    code,
+    'loadBundlesAndUpdateTrees',
+    reloadAllowed(bundles, '_loadBundlesAndUpdateTrees'),
+  );
+  const shrinkwrapUses = auditReifySymbolUses(
+    code,
+    'loadShrinkwrapsAndUpdateTrees',
+    reloadAllowed(shrinkwraps, '_loadShrinkwrapsAndUpdateTrees'),
+  );
+  const packagesNameAt = packages.start + packagesHeader.indexOf('ifyPackages') - '_re'.length;
+  const packagesUses = auditReifySymbolUses(
+    code,
+    'reifyPackages',
+    (at) => at === packagesNameAt || withinSpan(reify, at),
+    { private: true },
+  );
+  const reifyCalls = [...reify.body.matchAll(/#reifyPackages\b|\b_reifyPackages\b/g)].length;
+  return (
+    diffUses === 1 &&
+    bundleUses === 1 &&
+    shrinkwrapUses === (hasShrinkwraps ? 1 : 0) &&
+    packagesUses === (packagesHeader.includes('[_reifyPackages]') ? 1 : 0) &&
+    reifyCalls === 1
+  );
 }
 
 // npm's `[_diffTrees]` definition of `includeRootDeps`: false unless `--workspaces=false` or a

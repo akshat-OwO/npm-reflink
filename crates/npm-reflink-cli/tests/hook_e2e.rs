@@ -10573,6 +10573,10 @@ const {
 const baseReify = String.raw`'use strict'
 const _loadTrees = Symbol('loadTrees')
 const _diffTrees = Symbol('diffTrees')
+const _loadBundlesAndUpdateTrees = Symbol.for('loadBundlesAndUpdateTrees')
+const _loadShrinkwrapsAndUpdateTrees = Symbol.for('loadShrinkwrapsAndUpdateTrees')
+const _rollbackCreateSparseTree = Symbol.for('rollbackCreateSparseTree')
+const _saveIdealTree = Symbol.for('saveIdealTree')
 // A line comment naming this.actualTree.children must not reject.
 /* A block comment naming actualTree.inventory.values() must not reject. */
 class Reifier {
@@ -10599,6 +10603,7 @@ class Reifier {
     } finally {
       this.#linkedActualForDiff = null
     }
+    await this[_saveIdealTree](options)
 
     // Then we move the entire idealTree over to this.actualTree, and
     // save the hidden lockfile.
@@ -10631,9 +10636,35 @@ class Reifier {
       .then(() => this.loadActual({ ignoreMissing: true }))
   }
 
+  async #reifyPackages () {
+    if (this.options.dryRun) {
+      return
+    }
+    const steps = [
+      [_rollbackCreateSparseTree, [
+        _loadShrinkwrapsAndUpdateTrees,
+        _loadBundlesAndUpdateTrees,
+      ]],
+    ]
+    for (const [rollback, actions] of steps) {
+      for (const action of actions) {
+        await this[action]()
+      }
+    }
+  }
+
+  [_loadShrinkwrapsAndUpdateTrees] () {
+    return Promise.resolve()
+      .then(() => this[_diffTrees]())
+      .then(() => this[_loadShrinkwrapsAndUpdateTrees]())
+  }
+
   [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {
     if (depth > 0) {
       this[_diffTrees]()
+    }
+    if (depth < 2) {
+      return this[_loadBundlesAndUpdateTrees](depth + 1, bundlesByDepth)
     }
   }
 
@@ -10712,6 +10743,10 @@ class Reifier {
     wrapper.inventory = actualTree.inventory
     return wrapper
   }
+
+  async [_saveIdealTree] (options) {
+    return options
+  }
 }
 `;
 
@@ -10720,6 +10755,12 @@ const assignIdeal = '    this.actualTree = this.idealTree\n';
 const diffTreesHeader = '  [_diffTrees] () {\n';
 const loadTreesHeader = '  [_loadTrees] (options) {\n';
 const reset = 'this.#linkedActualForDiff = null';
+const saveIdealTreeHeader = '  async [_saveIdealTree] (options) {\n';
+// Adds `#helper` running `call`, invoked from `[_saveIdealTree]` after the wrapper reset.
+function viaSaveIdealTreeHelper(source, call) {
+  const helper = edit(source, diffTreesHeader, `  async #helper () {\n    await ${call}\n  }\n\n${diffTreesHeader}`);
+  return edit(helper, saveIdealTreeHeader, `${saveIdealTreeHeader}    await this.#helper()\n`);
+}
 // Changes to the wrapper's lifecycle that leave the root-only `actualTree` visible to a diff, or
 // that the audit doesn't know: reject on the fixture and on the active npm's `reify.js`.
 function lifecycleMutations(source) {
@@ -10744,6 +10785,20 @@ function lifecycleMutations(source) {
     ),
     // `reify()` declared without npm's space before `(`: an unfamiliar source.
     edit(source, 'async reify (options = {}) {', 'async reify(options = {}) {'),
+    // Pullfrog's case: a helper from `[_saveIdealTree]` reloading bundles after the reset, so the
+    // reload's diff sees the root-only tree. Any route into `[_diffTrees]` outside the audited
+    // call graph rejects, at any depth.
+    viaSaveIdealTreeHelper(source, 'this[_loadBundlesAndUpdateTrees]()'),
+    viaSaveIdealTreeHelper(source, 'this[_loadShrinkwrapsAndUpdateTrees]()'),
+    viaSaveIdealTreeHelper(source, 'this.#reifyPackages()'),
+    viaSaveIdealTreeHelper(source, 'this[_reifyPackages]()'),
+    edit(source, `${reset}\n`, `${reset}\n    await this.#reifyPackages()\n`),
+    edit(source, `${reset}\n`, `${reset}\n    await this[_reifyPackages]()\n`),
+    // `Symbol.for` reaching a call-graph method without naming its symbol.
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('loadBundlesAndUpdateTrees')]()"),
+    viaSaveIdealTreeHelper(source, 'this[Symbol.for("loadShrinkwrapsAndUpdateTrees")]()'),
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('diffTrees')]()"),
+    viaSaveIdealTreeHelper(source, "this[Symbol.for('reifyPackages')]()"),
   ];
 }
 // Applies `from` -> `to` to `source`, failing if `from` is missing so a stale case can't pass.
@@ -10768,7 +10823,33 @@ const npm109RootDeps = edit(
   '        const trees = this.#linkedActualForDiff ? [this.idealTree] : [this.idealTree, this.actualTree]\n        for (const tree of trees) {\n',
   '        for (const tree of [this.idealTree, this.actualTree]) {\n',
 );
+// npm 10.9's `[_reifyPackages]` symbol method, called without `try`, and npm 12's call graph
+// without a shrinkwrap reload.
+const npm109ReifyPackages = edit(
+  edit(
+    edit(baseReify, 'async #reifyPackages () {', 'async [_reifyPackages] () {'),
+    "const _saveIdealTree = Symbol.for('saveIdealTree')\n",
+    "const _saveIdealTree = Symbol.for('saveIdealTree')\nconst _reifyPackages = Symbol.for('reifyPackages')\n",
+  ),
+  '    try {\n      await this[_diffTrees]()\n      await this.#reifyPackages()\n    } finally {\n      this.#linkedActualForDiff = null\n    }\n',
+  '    await this[_diffTrees]()\n    await this[_reifyPackages]()\n    this.#linkedActualForDiff = null\n',
+);
+const npm12Reloads = edit(
+  edit(
+    edit(
+      baseReify,
+      "const _loadShrinkwrapsAndUpdateTrees = Symbol.for('loadShrinkwrapsAndUpdateTrees')\n",
+      '',
+    ),
+    '        _loadShrinkwrapsAndUpdateTrees,\n',
+    '',
+  ),
+  '  [_loadShrinkwrapsAndUpdateTrees] () {\n    return Promise.resolve()\n      .then(() => this[_diffTrees]())\n      .then(() => this[_loadShrinkwrapsAndUpdateTrees]())\n  }\n\n',
+  '',
+);
 for (const ok of [
+  npm109ReifyPackages,
+  npm12Reloads,
   edit(baseReify, loadTreesCall, `${loadTreesCall}    /* this.actualTree.children */\n`),
   edit(
     baseReify,
@@ -10868,6 +10949,19 @@ for (const bad of [
     '    this.idealTree = null\n    this[_loadBundlesAndUpdateTrees](1)\n',
   ),
   ...lifecycleMutations(baseReify),
+  ...lifecycleMutations(npm109ReifyPackages),
+  ...lifecycleMutations(npm12Reloads),
+  // A reload run from `#reifyPackages` other than as a `steps` entry, a second symbol, a reload
+  // or `#reifyPackages` header missing, or a shrinkwrap reload named without its method.
+  edit(
+    baseReify,
+    '    const steps = [\n',
+    '    void this[_loadBundlesAndUpdateTrees]()\n    const steps = [\n',
+  ),
+  edit(baseReify, "const _diffTrees = Symbol('diffTrees')\n", "const _diffTrees = Symbol('diffTrees')\nconst _diffTrees2 = Symbol('diffTrees')\n"),
+  edit(baseReify, '  async #reifyPackages () {\n', '  async #reifyPackagesNow () {\n'),
+  edit(baseReify, '  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n', '  [_loadBundlesAndUpdateTrees] (depth, bundlesByDepth) {\n'),
+  edit(npm12Reloads, '        _loadBundlesAndUpdateTrees,\n', '        _loadBundlesAndUpdateTrees,\n        _loadShrinkwrapsAndUpdateTrees,\n'),
   // Comment syntax inside a comment, string, regex or template must not hide code.
   edit(baseReify, loadTreesCall, `${loadTreesCall}    // /*\n    this.actualTree.children.size\n    // */\n`),
   edit(baseReify, loadTreesCall, `${loadTreesCall}    const u = 'http://x'; this.actualTree.children.size\n`),
@@ -10900,22 +10994,30 @@ const npmDir = process.argv[2];
 if (npmDir) {
   const verified = JSON.parse(process.argv[3]);
   const arboristLib = path.dirname(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+  // The probe runs on the file as shipped; the LF-anchored mutations run on an LF copy, so a
+  // CRLF install is tested too.
   const realReify = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
-  const digest = crypto.createHash('sha256').update(realReify.replace(/\r\n/g, '\n')).digest('hex');
+  const realReifyLf = realReify.replace(/\r\n/g, '\n');
+  const digest = crypto.createHash('sha256').update(realReifyLf).digest('hex');
   const accepted = reifyIgnoresLinkedActualChildren(realReify);
   if (Object.hasOwn(verified, digest)) {
     assert.equal(accepted, true, `the audited reify.js of npm ${verified[digest]} must pass`);
   }
   if (accepted) {
+    assert.equal(
+      reifyIgnoresLinkedActualChildren(realReify.replace(/\r?\n/g, '\r\n')),
+      true,
+      'a CRLF copy of an accepted reify.js must pass',
+    );
     for (const bad of [
-      edit(realReify, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
+      edit(realReifyLf, loadTreesCall, `${loadTreesCall}    this.actualTree.inventory.size\n`),
       edit(
-        realReify,
+        realReifyLf,
         loadTreesHeader,
         `${loadTreesHeader}    void this.actualTree?.inventory.size\n`,
       ),
-      edit(realReify, `\n${assignIdeal}`, `\n    void this.actualTree.children.size\n${assignIdeal}`),
-      ...lifecycleMutations(realReify),
+      edit(realReifyLf, `\n${assignIdeal}`, `\n    void this.actualTree.children.size\n${assignIdeal}`),
+      ...lifecycleMutations(realReifyLf),
     ]) {
       assert.equal(reifyIgnoresLinkedActualChildren(bad), false, `real reify.js mutated:\n${bad}`);
     }
