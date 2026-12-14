@@ -1547,6 +1547,17 @@ fn post_resolve_noop_declines(opts: &FastPathOptions, res: &FastPathResult) -> b
         && (!res.scripts.is_empty() || !res.script_plan.is_empty() || !res.bin_phases.is_empty())
 }
 
+/// Wall time across depth levels, including the wait for all Rayon workers at each level.
+/// The fresh-tree path also reports bin and Hidden Lockfile work before publication.
+#[derive(Default)]
+struct MaterializeTimings {
+    parents: Duration,
+    packages: Duration,
+    symlinks: Duration,
+    bin_mark: Duration,
+    hidden_format: Duration,
+}
+
 /// Per-phase timings emitted under `NPM_REFLINK_DEBUG=1`.
 #[derive(Debug, Default, Clone, Copy)]
 struct PhaseTimings {
@@ -2421,6 +2432,7 @@ fn run_fast_path_inner(
     //    `postinstall`), materialize every package with private inodes (`all_mutable = true`:
     //    `FICLONE` on Linux Btrfs/XFS, copy on ext4) so in-place dependency patches neither fail
     //    with `EACCES` nor modify a shared Store Entry during a privileged install.
+    let mut detail = opts.debug.then(MaterializeTimings::default);
     let t_mat = Instant::now();
     let entries = materialize_plan_nodes(
         &opts.cwd,
@@ -2432,6 +2444,7 @@ fn run_fast_path_inner(
         all_mutable,
         &staged_early,
         materializer,
+        detail.as_mut(),
     )?;
     timings.materialize = t_mat.elapsed();
 
@@ -2445,6 +2458,9 @@ fn run_fast_path_inner(
         &manifest_bins,
         materializer.umask().union(Umask::new(plan.npm_umask)),
     )?;
+    if let Some(detail) = &mut detail {
+        detail.bin_mark = t_bins.elapsed();
+    }
     materialize_bin_links(&opts.cwd, &plan, &staged_nm_roots, materializer.umask())?;
     timings.bin_links = t_bins.elapsed();
 
@@ -2452,6 +2468,9 @@ fn run_fast_path_inner(
     //    live workspace or root tree so formatting/write errors never leave partial state.
     let t_hidden = Instant::now();
     let hidden_json = format_hidden_lockfile(&lockfile_raw, &plan, &manifests)?;
+    if let Some(detail) = &mut detail {
+        detail.hidden_format = t_hidden.elapsed();
+    }
     let staged_hidden_path = if let Some(staged_root_nm) = staged_nm_roots.get("node_modules") {
         let hidden_path = staged_root_nm.join(HIDDEN_LOCKFILE_NAME);
         write_hidden_lockfile(&hidden_path, &hidden_json, materializer.umask())?;
@@ -2459,7 +2478,19 @@ fn run_fast_path_inner(
     } else {
         None
     };
-    timings.hidden_lockfile += t_hidden.elapsed();
+    let hidden_elapsed = t_hidden.elapsed();
+    timings.hidden_lockfile += hidden_elapsed;
+    if let Some(detail) = detail {
+        debug_log(format_args!(
+            "[npm-reflink] materialize parents={:.2}ms packages={:.2}ms symlinks={:.2}ms bin_mark={:.2}ms bin_link={:.2}ms hidden_write={:.2}ms",
+            ms(detail.parents),
+            ms(detail.packages),
+            ms(detail.symlinks),
+            ms(detail.bin_mark),
+            ms(timings.bin_links.saturating_sub(detail.bin_mark)),
+            ms(hidden_elapsed.saturating_sub(detail.hidden_format)),
+        ));
+    }
 
     // 9. Serialize multi-tree publication with a project-level lock in `cwd`, swap every workspace
     //    and the root tree WITHOUT deleting displaced trees yet, and delete (or park for detached
@@ -3034,6 +3065,7 @@ fn publish_in_place(
         false,
         &BTreeSet::new(),
         materializer,
+        None,
     )?;
     timings.materialize = t_mat.elapsed();
 
@@ -3283,6 +3315,7 @@ fn publish_linked_in_place(
         false,
         &BTreeSet::new(),
         materializer,
+        None,
     )?;
     timings.materialize = t_mat.elapsed();
 
@@ -6664,6 +6697,7 @@ fn materialize_plan_nodes(
     all_mutable: bool,
     staged_early: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
+    mut timings: Option<&mut MaterializeTimings>,
 ) -> Result<BTreeMap<Integrity, StoreEntry>, FastPathError> {
     // Resolve every unique integrity once. If any entry is read-only and this store publishes
     // writable entries, each read-only entry migrates at most once (via a per-integrity
@@ -6739,6 +6773,7 @@ fn materialize_plan_nodes(
                 parent_dirs.insert(parent.to_path_buf());
             }
         }
+        let start = timings.as_ref().map(|_| Instant::now());
         for parent in parent_dirs {
             fs::create_dir_all(&parent).map_err(|source| FastPathError::Io {
                 operation: "create_dir_all",
@@ -6746,6 +6781,9 @@ fn materialize_plan_nodes(
                 source,
             })?;
             set_dir_mode(&parent, materializer.umask())?;
+        }
+        if let (Some(t), Some(start)) = (timings.as_mut(), start) {
+            t.parents += start.elapsed();
         }
 
         // Partition packages vs links at this depth.
@@ -6778,6 +6816,7 @@ fn materialize_plan_nodes(
         }
 
         // Materialize all disjoint packages at this depth in parallel.
+        let start = timings.as_ref().map(|_| Instant::now());
         pkg_tasks
             .par_iter()
             .try_for_each(|(node, entry, dst)| -> Result<(), FastPathError> {
@@ -6799,11 +6838,18 @@ fn materialize_plan_nodes(
                 progress::advance(1);
                 Ok(())
             })?;
+        if let (Some(t), Some(start)) = (timings.as_mut(), start) {
+            t.packages += start.elapsed();
+        }
 
         // Create workspace symlinks (`link: true`) as relative symlinks (`reify.js#L806-L818`).
+        let start = timings.as_ref().map(|_| Instant::now());
         for (_node, dst, rel_target) in link_tasks {
             create_dir_symlink(Path::new(&rel_target), &dst)?;
             progress::advance(1);
+        }
+        if let (Some(t), Some(start)) = (timings.as_mut(), start) {
+            t.symlinks += start.elapsed();
         }
     }
 
