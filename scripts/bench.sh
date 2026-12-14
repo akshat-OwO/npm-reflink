@@ -827,8 +827,9 @@ ensure_npm_reflink_hook() {
 # Runs a hooked tool once more with NPM_REFLINK_DEBUG=1 and prints the hook's
 # decision, so the log shows whether the timed runs take the Fast-Path Install
 # (or its no-op for `npm install`) or fall back to npm with the Extract Hook,
-# and why. For warm-worktree the run installs a fresh probe worktree. For repeat
-# it runs in the seeded worktree, the same state the timed runs start from.
+# and why. For warm-worktree the run installs a fresh probe worktree, and for
+# warm-nolock one without lockfiles, as each timed run gets. For repeat it runs
+# in the seeded worktree, the same state the timed runs start from.
 report_npm_reflink_path() {
   local repo="$1"
   local scenario="$2"
@@ -844,19 +845,27 @@ report_npm_reflink_path() {
     # The state each timed run starts from: installed, then new dependencies.
     run_wt="${work_dir}/worktrees/${repo}/${scenario}-${tool}"
     internal_prepare "$repo" "$scenario" "$tool" "$work_dir"
+  elif [ "$scenario" = "warm-nolock" ]; then
+    run_wt="${work_dir}/worktrees/${repo}/probe-${tool}"
+    prepare_scenario_worktree "$repo" "$scenario" "$tool" "$work_dir" "$run_wt"
   else
     run_wt="${work_dir}/worktrees/${repo}/probe-${tool}"
     reset_worktree "$repo" "$work_dir" "$run_wt"
   fi
   mkdir -p "$(dirname "$log")"
   NPM_REFLINK_DEBUG=1 /bin/sh -c \
-    "$(tool_install_cmd "$tool" "$run_wt" "$cache_dir") >/dev/null 2>$(printf '%q' "$log")"
+    "$(tool_install_cmd "$tool" "$run_wt" "$cache_dir" "$(scenario_lock_mode "$scenario")") >/dev/null 2>$(printf '%q' "$log")"
   if [ "$scenario" != "repeat" ] && [ "$scenario" != "update" ]; then
     remove_worktree "$repo" "$work_dir" "$run_wt"
   fi
   echo "  -> ${tool} path (${scenario}, ${log}):"
-  grep -E 'fast-path status=|extract hook: hits=' "$log" | sed 's/^/       /' || \
+  grep -E 'fast-path status=|post-resolve fast-path:|extract hook: hits=' "$log" | sed 's/^/       /' || \
     echo "       (no hook output: the hook did not load)"
+  # Without a lockfile, every warm install should take the post-resolve
+  # Fast-Path; anything else times npm's reify instead.
+  if [ "$scenario" = "warm-nolock" ] && ! grep -q 'post-resolve fast-path: status=done' "$log"; then
+    echo "  WARNING: ${repo}/${scenario}/${tool} did not take the post-resolve Fast-Path; see ${log}." >&2
+  fi
 }
 
 # Runs one more cold install of a variant after its timed runs, untimed and from
@@ -1779,9 +1788,9 @@ run_scenario() {
     stats="$(parse_hyperfine_json "$json_out")"
     printf '%s\t%s\t%s\n' "$scenario" "$v" "$stats" >> "$timing_tsv"
 
-    # Probe repeat and update after the timed runs, so hooked tools get no extra
-    # untimed pass before the first sample.
-    if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ]; } \
+    # Probe repeat, update and warm-nolock after the timed runs, so hooked tools
+    # get no extra untimed pass (or metadata refresh) before the first sample.
+    if { [ "$scenario" = "repeat" ] || [ "$scenario" = "update" ] || [ "$scenario" = "warm-nolock" ]; } \
       && [ -n "$(hooked_npm_command "$v")" ]; then
       report_npm_reflink_path "$repo" "$scenario" "$v" "$work_dir"
       # The probe is untimed, so a miss here only warns. Checking it now

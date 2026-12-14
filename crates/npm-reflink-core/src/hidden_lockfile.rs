@@ -777,7 +777,16 @@ fn format_linked_hidden_lockfile(
                         key: src_key.to_owned(),
                     })?;
                 let mut entry = Map::new();
+                let install_script = linked.store_install_script.get(&node.path).copied();
                 for &key in LINKED_STORE_PKG_KEYS {
+                    if key == "hasInstallScript"
+                        && let Some(has) = install_script
+                    {
+                        if has {
+                            entry.insert(key.to_owned(), Value::Bool(true));
+                        }
+                        continue;
+                    }
                     if let Some(val) = src_obj.get(key) {
                         entry.insert(key.to_owned(), val.clone());
                     }

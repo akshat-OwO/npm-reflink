@@ -74,6 +74,13 @@ pub struct LinkedPlanMeta {
     /// packument (see `ResolvedLockfile::manifest_integrity`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub store_integrity: BTreeMap<String, String>,
+    /// The `hasInstallScript` the linked Hidden Lockfile records for a store package location,
+    /// where npm takes it from the store package's unpacked `package.json`, not from the
+    /// lockfile. Empty unless a post-resolve Fast-Path Install fills it for the store packages it
+    /// materializes from a node whose flag came from its manifest's scripts alone (see
+    /// `ResolvedLockfile::manifest_install_script`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub store_install_script: BTreeMap<String, bool>,
 }
 
 /// Workspace metadata needed for linked Hidden Lockfile formatting, no-op freshness checks, and
@@ -1201,6 +1208,7 @@ pub(crate) fn build_linked_plan(
         workspaces: workspaces_meta,
         shared_source_paths,
         store_integrity: BTreeMap::new(),
+        store_install_script: BTreeMap::new(),
     }));
     Ok(hoisted)
 }

@@ -1333,6 +1333,13 @@ pub struct ResolvedLockfile {
     /// `install-strategy=linked`, `#saveLinkedHiddenLockfile` records a store package's
     /// `integrity` only from its manifest, so the Hidden Lockfile has it for these nodes alone.
     pub manifest_integrity: BTreeMap<String, String>,
+    /// Under `install-strategy=linked`, the resolved tree's nodes whose `hasInstallScript` comes
+    /// only from the `scripts` of the manifest Arborist resolved them from, by lockfile location.
+    /// The lockfile records the flag for them, but npm reads the scripts of each store package it
+    /// extracts back from its unpacked `package.json` (`reify.js`), so the linked Hidden Lockfile
+    /// follows the Store Entry's (`fsevents` ships a prebuilt addon without the registry
+    /// manifest's `install` script).
+    pub manifest_install_script: BTreeSet<String>,
     /// The lockfile locations Arborist marked inert (optional packages this platform or engine
     /// can't install, with everything only they depend on), which reify skips. A plan that would
     /// install one of them disagrees with Arborist, so the run falls back
@@ -1350,6 +1357,8 @@ pub struct ResolvedLockfile {
 struct ResolvedTreeFacts {
     #[serde(default)]
     manifest_integrity: BTreeMap<String, String>,
+    #[serde(default)]
+    manifest_install_script: BTreeSet<String>,
     #[serde(default)]
     inert: BTreeSet<String>,
     #[serde(default)]
@@ -1372,6 +1381,7 @@ impl ResolvedLockfile {
         Ok(Self {
             text: Arc::from(text),
             manifest_integrity: facts.manifest_integrity,
+            manifest_install_script: facts.manifest_install_script,
             inert: facts.inert,
             dep_order: Arc::new(facts.dep_order),
         })
@@ -1434,6 +1444,74 @@ fn fill_store_integrity(
             Some((location.clone(), manifest_integrity.get(source)?.clone()))
         })
         .collect();
+}
+
+/// The `hasInstallScript` npm records for each store package `plan` materializes from one of the
+/// lockfile locations in `manifest_install_script` (see
+/// [`ResolvedLockfile::manifest_install_script`]), by store package location. npm's `reify.js`
+/// replaces such a node's `scripts` with those `PackageJson.normalize` reads from the unpacked
+/// package, which keeps only string scripts, and `IsolatedNode#hasInstallScript` then checks
+/// `preinstall`, `install` and `postinstall`. A Store Entry holds the unpacked tarball, so its
+/// `package.json` is the one npm reads. One npm can't read fails npm's reify, so the run fails
+/// before it changes anything and leaves the install to npm.
+fn store_install_scripts(
+    plan: &Plan,
+    manifest_install_script: &BTreeSet<String>,
+    entries: &BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+) -> Result<BTreeMap<String, bool>, FastPathError> {
+    let mut out = BTreeMap::new();
+    let Some(linked) = plan.linked.as_deref() else {
+        return Ok(out);
+    };
+    if manifest_install_script.is_empty() {
+        return Ok(out);
+    }
+    for node in &plan.nodes {
+        let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
+            continue;
+        };
+        if !linked
+            .source_lockfile_paths
+            .get(&node.path)
+            .is_some_and(|source| manifest_install_script.contains(source))
+        {
+            continue;
+        }
+        let integrity = Integrity::parse(integrity).map_err(Box::new)?;
+        let entry = entries
+            .get(&integrity)
+            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                integrity: integrity.to_string(),
+                path: store.entry_path(&integrity),
+            })?;
+        let path = entry.path().join("package.json");
+        let read_err = |source| FastPathError::Io {
+            operation: "read_store_package_json",
+            path: path.clone(),
+            source,
+        };
+        let bytes = fs::read(&path).map_err(read_err)?;
+        let pkg: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|err| read_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        out.insert(node.path.clone(), unpacked_has_install_script(&pkg));
+    }
+    Ok(out)
+}
+
+/// Whether npm's `IsolatedNode#hasInstallScript` holds for a store package whose `scripts` reify
+/// read from the unpacked `pkg`: `PackageJson.normalize` drops scripts that aren't strings, and
+/// the getter checks `preinstall`, `install` and `postinstall` for a non-empty one.
+fn unpacked_has_install_script(pkg: &serde_json::Value) -> bool {
+    let scripts = pkg.get("scripts").and_then(serde_json::Value::as_object);
+    ["preinstall", "install", "postinstall"]
+        .iter()
+        .any(|event| {
+            scripts
+                .and_then(|scripts| scripts.get(*event))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|script| !script.is_empty())
+        })
 }
 
 /// With [`FastPathOptions::resolved_lockfile`], a no-op result that npm's reify would follow with
@@ -2069,6 +2147,24 @@ fn run_fast_path_inner(
                 path: store.entry_path(&integrity),
             })?;
         entries.insert(integrity, entry);
+    }
+    // npm reads back the scripts of each store package it extracts, which `plan` holds here (an
+    // in-place update keeps only what it materializes), while the whole plan an in-place update
+    // formats its Hidden Lockfile from keeps the lockfile's flag for every other package.
+    if let Some(resolved) = opts.resolved_lockfile.as_deref() {
+        let install_scripts =
+            store_install_scripts(&plan, &resolved.manifest_install_script, &entries, &store)?;
+        if !install_scripts.is_empty() {
+            if let Some(full) = in_place
+                .as_mut()
+                .and_then(|in_place| in_place.full.linked.as_deref_mut())
+            {
+                full.store_install_script = install_scripts.clone();
+            }
+            if let Some(linked) = plan.linked.as_deref_mut() {
+                linked.store_install_script = install_scripts;
+            }
+        }
     }
     // 4a. `npm ci` loads the bundled packages a lockfile omits from the bundler's tarball: add
     //     them to the plan from the bundler's Store Entry.
@@ -7289,6 +7385,7 @@ mod tests {
                 set(&["node_modules/x/node_modules/a"]),
             )]),
             store_integrity: BTreeMap::new(),
+            store_install_script: BTreeMap::new(),
         }));
         assert!(plans_any(&plan, &set(&["node_modules/a"])));
         assert!(plans_any(&plan, &set(&["node_modules/x/node_modules/a"])));
@@ -7296,6 +7393,42 @@ mod tests {
             &plan,
             &set(&["node_modules/.store/a@1.0.0-x/node_modules/a"])
         ));
+    }
+
+    #[test]
+    fn unpacked_install_script_follows_npm_normalize() {
+        for (pkg, has) in [
+            (
+                serde_json::json!({ "scripts": { "install": "node-gyp rebuild" } }),
+                true,
+            ),
+            (
+                serde_json::json!({ "scripts": { "preinstall": "x" } }),
+                true,
+            ),
+            (
+                serde_json::json!({ "scripts": { "postinstall": "x", "test": "y" } }),
+                true,
+            ),
+            (
+                serde_json::json!({ "scripts": { "prepare": "x", "build": "y" } }),
+                false,
+            ),
+            (serde_json::json!({ "scripts": { "install": "" } }), false),
+            (
+                serde_json::json!({ "scripts": { "install": 1, "postinstall": true } }),
+                false,
+            ),
+            (serde_json::json!({ "scripts": ["install"] }), false),
+            (serde_json::json!({ "scripts": "install" }), false),
+            (
+                serde_json::json!({ "gypfile": true, "hasInstallScript": true }),
+                false,
+            ),
+            (serde_json::json!({}), false),
+        ] {
+            assert_eq!(unpacked_has_install_script(&pkg), has, "{pkg}");
+        }
     }
 
     #[test]
@@ -7317,6 +7450,7 @@ mod tests {
                 BTreeSet::from(["node_modules/x/node_modules/b".to_owned()]),
             )]),
             store_integrity: BTreeMap::new(),
+            store_install_script: BTreeMap::new(),
         };
         let manifests = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
             entries
