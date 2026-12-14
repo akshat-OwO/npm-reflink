@@ -2677,12 +2677,16 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let materializer = Materializer::new();
         let missing = temp.path().join("missing");
-        // The system temporary directory is on the APFS boot volume on every supported macOS.
+        // `TMPDIR` may point at any volume, but macOS boots only from an APFS system volume, and
+        // `/dev` is always `devfs`.
         #[cfg(target_os = "macos")]
-        assert_eq!(
-            materializer.directory_entry_workers(temp.path()),
-            APFS_DIRECTORY_ENTRY_WORKERS
-        );
+        {
+            assert_eq!(
+                materializer.directory_entry_workers(Path::new("/")),
+                APFS_DIRECTORY_ENTRY_WORKERS
+            );
+            assert_eq!(materializer.directory_entry_workers(Path::new("/dev")), 1);
+        }
         #[cfg(not(target_os = "macos"))]
         assert_eq!(materializer.directory_entry_workers(temp.path()), 1);
         assert_eq!(materializer.directory_entry_workers(&missing), 1);

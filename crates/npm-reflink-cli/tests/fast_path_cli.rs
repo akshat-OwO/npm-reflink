@@ -2134,6 +2134,188 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
     }
 }
 
+/// A fresh tree whose workspace links fail while up to 4 threads create them leaves nothing
+/// behind: the error names the first taken link in plan order, and the real staging cleanup
+/// removes the staged tree after every worker has stopped.
+#[test]
+fn failed_parallel_links_leave_no_staged_tree() {
+    use std::{io, path::Path, sync::Mutex};
+
+    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+
+    /// The real [`Materializer`], with 4 threads for directory entries on every filesystem and
+    /// the paths of the links `@ws/w10` and `@ws/w50` taken in each staging directory it creates.
+    struct TakenLinks {
+        inner: Materializer,
+        staged: Mutex<Vec<PathBuf>>,
+    }
+
+    impl PackageMaterializer for TakenLinks {
+        fn materialize_package(
+            &self,
+            entry: &StoreEntry,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: npm_reflink_core::umask::Umask,
+        ) -> io::Result<()> {
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)
+        }
+
+        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            let staged = self.inner.create_staging(target)?;
+            fs::create_dir(staged.join("@ws"))?;
+            fs::write(staged.join("@ws/w10"), "")?;
+            fs::write(staged.join("@ws/w50"), "")?;
+            self.staged.lock().unwrap().push(staged.clone());
+            Ok(staged)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            self.inner.acquire_project_lock(root_target)
+        }
+
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            preserve_dot_entries: bool,
+            touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            self.inner
+                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+        }
+
+        fn stage_remove(
+            &self,
+            target: &Path,
+            preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            self.inner.stage_remove(target, preserve_dot_entries)
+        }
+
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.commit_swap(handle)
+        }
+
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            self.inner.rollback_swap(handle)
+        }
+
+        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+            self.inner.abort_staging(staging)
+        }
+
+        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+            self.inner.sweep_stale_siblings(target)
+        }
+
+        fn umask(&self) -> npm_reflink_core::umask::Umask {
+            self.inner.umask()
+        }
+
+        fn directory_entry_workers(&self, _dir: &Path) -> usize {
+            4
+        }
+    }
+
+    let project = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = TempDir::new().unwrap();
+
+    // 70 workspace links at one depth, past the count where parallel creation starts.
+    let root = serde_json::json!({
+        "name": "many-workspaces",
+        "version": "1.0.0",
+        "private": true,
+        "workspaces": ["packages/*"]
+    });
+    fs::write(project.path().join("package.json"), root.to_string()).unwrap();
+    let mut pkgs = serde_json::Map::new();
+    pkgs.insert(
+        String::new(),
+        serde_json::json!({
+            "name": "many-workspaces",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }),
+    );
+    for i in 0..70 {
+        let name = format!("@ws/w{i:02}");
+        let rel = format!("packages/w{i:02}");
+        let manifest = serde_json::json!({ "name": name, "version": "1.0.0" });
+        let dir = project.path().join(&rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        let link = serde_json::json!({ "resolved": rel, "link": true });
+        pkgs.insert(format!("node_modules/{name}"), link);
+        pkgs.insert(rel, manifest);
+    }
+    let lock = serde_json::json!({
+        "name": "many-workspaces",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": pkgs
+    });
+    fs::write(
+        project.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let opts = FastPathOptions {
+        cwd: project.path().to_path_buf(),
+        npm_major: Some(11),
+        command: Some("ci".to_owned()),
+        npm_argv: vec!["--ignore-scripts".to_owned()],
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(scratch.path().to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: fake_install.path().join("bin/node"),
+            npm_dir: fake_install.path().join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
+        }),
+        store_dir: Some(store_dir.path().to_path_buf()),
+        cacache_dir: Some(cache_dir.path().join("_cacache")),
+        fallback_on_root_scripts: false,
+        debug: false,
+        git: None,
+        defer_delete: false,
+        prefetch: false,
+        resolved_lockfile: None,
+    };
+    let m = TakenLinks {
+        inner: Materializer::new(),
+        staged: Mutex::default(),
+    };
+    let err = run_fast_path(&opts, &m)
+        .expect_err("a taken link path must fail the run");
+    let message = err.to_string();
+    assert!(
+        message.contains("`symlink`") && message.contains("@ws/w10`"),
+        "unexpected error: {message}"
+    );
+    let staged = m.staged.into_inner().unwrap();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert!(!staged[0].exists(), "{staged:?}");
+    let nm = project.path().join("node_modules");
+    assert!(fs::symlink_metadata(&nm).is_err(), "{nm:?}");
+    let leftovers: Vec<String> = fs::read_dir(project.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".npm-reflink-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
 /// Two overlapping Fast-Path runs with different plans (different root package AND different
 /// workspace nested dependency) must serialize publication and always end in one consistent plan.
 #[test]

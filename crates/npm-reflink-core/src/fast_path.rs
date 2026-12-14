@@ -7445,6 +7445,376 @@ mod tests {
         );
     }
 
+    /// Materializes each package as a directory holding `index.js`, and lets every staging root
+    /// create directory entries on `workers` threads. A package named in `blocked` also gets a
+    /// regular file named `node_modules`, where the parent of its nested packages goes.
+    #[cfg(unix)]
+    struct EntryWorkers {
+        workers: usize,
+        blocked: BTreeSet<String>,
+        asked: std::sync::Mutex<BTreeSet<PathBuf>>,
+    }
+
+    #[cfg(unix)]
+    impl EntryWorkers {
+        fn new(workers: usize, blocked: &[&str]) -> Self {
+            Self {
+                workers,
+                blocked: blocked.iter().map(|name| (*name).to_owned()).collect(),
+                asked: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl PackageMaterializer for EntryWorkers {
+        fn materialize_package(
+            &self,
+            _entry: &StoreEntry,
+            dst: &Path,
+            _mutable: bool,
+            _npm_umask: Umask,
+        ) -> io::Result<()> {
+            fs::create_dir(dst)?;
+            fs::write(dst.join("index.js"), "module.exports = 1;\n")?;
+            if self.blocked.iter().any(|name| dst.ends_with(name)) {
+                fs::write(dst.join("node_modules"), "")?;
+            }
+            Ok(())
+        }
+        fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+            unreachable!()
+        }
+        fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+            unreachable!()
+        }
+        fn stage_swap(
+            &self,
+            _staging: &Path,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+            _touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            unreachable!()
+        }
+        fn stage_remove(
+            &self,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            unreachable!()
+        }
+        fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+            unreachable!()
+        }
+        fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+            unreachable!()
+        }
+        fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn umask(&self) -> Umask {
+            Umask::new(0o027)
+        }
+        fn directory_entry_workers(&self, dir: &Path) -> usize {
+            self.asked.lock().unwrap().insert(dir.to_path_buf());
+            self.workers
+        }
+    }
+
+    /// Packages, and so parent groups at depth 2 and links at depth 1, past the count where
+    /// `metadata_ops::for_each_group` starts workers.
+    #[cfg(unix)]
+    const ENTRY_GROUPS: usize = metadata_ops::METADATA_PARALLEL_MIN + 6;
+
+    /// A Package Store holding the one Store Entry every package in [`entry_workers_plan`] uses.
+    #[cfg(unix)]
+    fn entry_workers_store(dir: &Path) -> (Store, BTreeMap<Integrity, StoreEntry>) {
+        let store = Store::new(dir.join("store"));
+        let integrity = Integrity::from_sha512_bytes([0x22; 64]);
+        let entry = store
+            .ingest_with(&integrity, |staging| {
+                fs::create_dir(staging)?;
+                fs::write(
+                    staging.join("package.json"),
+                    r#"{"name":"pkg","version":"1.0.0"}"#,
+                )
+            })
+            .unwrap();
+        (store, BTreeMap::from([(integrity, entry)]))
+    }
+
+    /// For each `NN` below [`ENTRY_GROUPS`]: the package `node_modules/aNN` with `b` and the
+    /// scoped `@x/y` nested in it, and the workspace link `node_modules/@ws/wNN`. Then a link
+    /// and a deeper package nested in `a00`, and a package in a second staging root,
+    /// `packages/w00/node_modules`.
+    #[cfg(unix)]
+    fn entry_workers_plan(integrity: &Integrity) -> Plan {
+        let node = |path: String, kind: PlannedNodeKind| PlannedNode {
+            path,
+            name: "pkg".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind,
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        };
+        let pkg = |path: String| {
+            node(
+                path,
+                PlannedNodeKind::Package {
+                    integrity: integrity.to_sri(),
+                    resolved: None,
+                    derived: None,
+                },
+            )
+        };
+        let link = |path: String, link_target: String| {
+            node(path, PlannedNodeKind::Link { link_target })
+        };
+        let mut nodes = Vec::new();
+        for i in 0..ENTRY_GROUPS {
+            let a = format!("node_modules/a{i:02}");
+            nodes.push(link(
+                format!("node_modules/@ws/w{i:02}"),
+                format!("packages/w{i:02}"),
+            ));
+            nodes.push(pkg(format!("{a}/node_modules/b")));
+            nodes.push(pkg(format!("{a}/node_modules/@x/y")));
+            nodes.push(pkg(a));
+        }
+        nodes.push(link(
+            "node_modules/a00/node_modules/wl".to_owned(),
+            "packages/w00".to_owned(),
+        ));
+        nodes.push(pkg(
+            "node_modules/a00/node_modules/@x/y/node_modules/z".to_owned(),
+        ));
+        nodes.push(pkg("packages/w00/node_modules/c".to_owned()));
+        nodes.sort_by_key(|n| (node_modules_depth(&n.path), n.path.clone()));
+        Plan {
+            command: InstallCommand::Ci,
+            lockfile_version: 3,
+            install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+            ignore_scripts: false,
+            rebuild_bundle: true,
+            foreground_scripts: false,
+            strict_allow_scripts: false,
+            dangerously_allow_all_scripts: false,
+            color: true,
+            loglevel: "notice".to_owned(),
+            progress: true,
+            timing: false,
+            script_shell: None,
+            npm_umask: 0,
+            legacy_peer_deps: false,
+            omit: BTreeSet::new(),
+            platform: Platform::new("darwin", "arm64", None::<String>),
+            nodes,
+            linked: None,
+            prefetch: BTreeMap::new(),
+            registry_manifests: BTreeMap::new(),
+            integrity_fetches: BTreeMap::new(),
+            omitted: Default::default(),
+            inert: Default::default(),
+            deprecations: BTreeMap::new(),
+            lockfile_save: None,
+            noop_lockfile_save: None,
+            has_unnormalized_bins: false,
+            node_constructor_normalizes_bin: false,
+            raw_bin_diff_checks: Box::default(),
+            orphaned_extraneous: Vec::new(),
+            materialize_bin_edits: BTreeMap::new(),
+        }
+    }
+
+    /// Runs `materialize_plan_nodes` with [`entry_workers_plan`] on a Rayon pool of 4 threads,
+    /// so the materializer's worker count is the only limit, into new staging roots under `dir`.
+    /// `prepare` runs first on the root `node_modules` staging root. Returns that root, the
+    /// workspace's, and the failing operation and path, if any.
+    #[cfg(unix)]
+    fn run_entry_workers(
+        dir: &Path,
+        store: &Store,
+        entries: &BTreeMap<Integrity, StoreEntry>,
+        materializer: &EntryWorkers,
+        prepare: impl FnOnce(&Path),
+    ) -> (PathBuf, PathBuf, Result<(), (&'static str, PathBuf)>) {
+        let integrity = *entries.keys().next().unwrap();
+        let plan = entry_workers_plan(&integrity);
+        let nm = dir.join("nm");
+        let ws_nm = dir.join("ws-nm");
+        let roots = BTreeMap::from([
+            ("node_modules".to_owned(), nm.clone()),
+            ("packages/w00/node_modules".to_owned(), ws_nm.clone()),
+        ]);
+        for root in roots.values() {
+            fs::create_dir_all(root).unwrap();
+        }
+        prepare(&nm);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let result = pool.install(|| {
+            materialize_plan_nodes(
+                dir,
+                &plan,
+                entries.clone(),
+                store,
+                &roots,
+                &BTreeSet::new(),
+                false,
+                &BTreeSet::new(),
+                materializer,
+                None,
+            )
+        });
+        let result = match result {
+            Ok(_) => Ok(()),
+            Err(FastPathError::Io {
+                operation, path, ..
+            }) => Err((operation, path)),
+            Err(other) => panic!("unexpected error: {other}"),
+        };
+        (nm, ws_nm, result)
+    }
+
+    /// Every entry under `root`, by relative path: a directory or file with its mode, or a
+    /// symlink with its target.
+    #[cfg(unix)]
+    fn entry_workers_snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let mode = meta.permissions().mode() & 0o7777;
+                let desc = if meta.file_type().is_symlink() {
+                    format!("link -> {}", fs::read_link(&path).unwrap().display())
+                } else if meta.is_dir() {
+                    stack.push(path.clone());
+                    format!("dir {mode:o}")
+                } else {
+                    format!("file {mode:o}")
+                };
+                out.insert(path.strip_prefix(root).unwrap().to_path_buf(), desc);
+            }
+        }
+        out
+    }
+
+    /// With 70 independent parent groups at depth 2 and 70 links at depth 1, a materializer
+    /// that allows 4 threads takes the parallel path in `metadata_ops::for_each_group` on any
+    /// machine, and the staged trees match a one-thread run: the scoped and nested parents with
+    /// the materializer's directory mode, and each workspace link with its relative target.
+    #[cfg(unix)]
+    #[test]
+    fn materialize_plan_nodes_creates_the_same_entries_on_parallel_workers() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, entries) = entry_workers_store(tmp.path());
+        let mode = |path: PathBuf| {
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+        };
+        let mut trees = Vec::new();
+        for workers in [1, 4] {
+            let m = EntryWorkers::new(workers, &[]);
+            let dir = tmp.path().join(format!("workers-{workers}"));
+            let (nm, ws_nm, result) = run_entry_workers(&dir, &store, &entries, &m, |_| {});
+            assert_eq!(result, Ok(()), "{workers} workers");
+            // The slowest staging root decides, so the materializer sees both.
+            assert_eq!(
+                m.asked.into_inner().unwrap(),
+                BTreeSet::from([nm.clone(), ws_nm.clone()])
+            );
+            for i in 0..ENTRY_GROUPS {
+                let a = nm.join(format!("a{i:02}"));
+                assert_eq!(mode(a.join("node_modules")), 0o750, "{}", a.display());
+                assert_eq!(mode(a.join("node_modules/@x")), 0o750, "{}", a.display());
+                assert!(a.join("node_modules/b/index.js").is_file());
+                assert!(a.join("node_modules/@x/y/index.js").is_file());
+                assert_eq!(
+                    fs::read_link(nm.join(format!("@ws/w{i:02}"))).unwrap(),
+                    PathBuf::from(format!("../../packages/w{i:02}"))
+                );
+            }
+            assert_eq!(mode(nm.join("@ws")), 0o750);
+            let deep = nm.join("a00/node_modules/@x/y/node_modules");
+            assert_eq!(mode(deep.clone()), 0o750);
+            assert!(deep.join("z/index.js").is_file());
+            assert_eq!(
+                fs::read_link(nm.join("a00/node_modules/wl")).unwrap(),
+                Path::new("../../../packages/w00")
+            );
+            assert!(ws_nm.join("c/index.js").is_file());
+            trees.push(entry_workers_snapshot(&nm));
+            trees.push(entry_workers_snapshot(&ws_nm));
+        }
+        assert_eq!(trees[0..2], trees[2..4]);
+    }
+
+    /// When parents or links fail on 4 threads, `materialize_plan_nodes` returns the error a
+    /// one-thread pass returns, the first failing group's in plan order, after every group before
+    /// it ran, and starts nothing at a later depth.
+    #[cfg(unix)]
+    #[test]
+    fn materialize_plan_nodes_parallel_failures_match_a_sequential_pass() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, entries) = entry_workers_store(tmp.path());
+        for workers in [1, 4] {
+            // Links: `@ws/w10` and `@ws/w50` are already taken in the staging root.
+            let m = EntryWorkers::new(workers, &[]);
+            let dir = tmp.path().join(format!("links-{workers}"));
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, |root| {
+                fs::create_dir(root.join("@ws")).unwrap();
+                fs::write(root.join("@ws/w10"), "").unwrap();
+                fs::write(root.join("@ws/w50"), "").unwrap();
+            });
+            assert_eq!(
+                result,
+                Err(("symlink", nm.join("@ws/w10"))),
+                "{workers} workers"
+            );
+            for i in 0..10 {
+                let link = nm.join(format!("@ws/w{i:02}"));
+                assert!(link.is_symlink(), "{}", link.display());
+            }
+            assert!(!nm.join("a00/node_modules").exists(), "{workers} workers");
+
+            // Parents: `a10` and `a50` hold a file where their `node_modules` goes.
+            let m = EntryWorkers::new(workers, &["a10", "a50"]);
+            let dir = tmp.path().join(format!("parents-{workers}"));
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, |_| {});
+            assert_eq!(
+                result,
+                Err(("create_dir_all", nm.join("a10/node_modules"))),
+                "{workers} workers"
+            );
+            for i in 0..10 {
+                let scope = nm.join(format!("a{i:02}/node_modules/@x"));
+                assert!(scope.is_dir(), "{}", scope.display());
+            }
+            assert!(!nm.join("a00/node_modules/b").exists(), "{workers} workers");
+        }
+    }
+
     #[test]
     fn resolved_lockfile_payload_splits_the_tree_facts_off_the_lockfile() {
         let plain = ResolvedLockfile::parse("{\"lockfileVersion\": 3}\n").unwrap();
