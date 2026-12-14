@@ -1,6 +1,8 @@
 # Trimming per-package checks in the Materialization batch
 
-Skip proposals to speed up warm Materialization by removing or caching the work around each package's kernel calls. That covers the metadata reads and overlap check in `materialize_masked`, the mode check after an APFS `clonefile`, repeated clone capability cache writes, the directory `chmod`s, the hardlink marker, the sort of each directory listing, and the `fchmod` after each Linux `FICLONE`. It also covers resolving paths relative to directory descriptors instead of from the root for every `link`. Removing all of them at once, unsafe ones included, did not change warm install time beyond noise on APFS, btrfs, XFS or ext4.
+Skip proposals to speed up warm Materialization by removing or caching the work around each package's kernel calls. That covers the metadata reads and overlap check in `materialize_masked`, the mode check after an APFS `clonefile`, repeated clone capability cache writes, the directory `chmod`s, the hardlink marker, the sort of each directory listing, and the `fchmod` after each Linux `FICLONE`. It also covers resolving paths relative to directory descriptors instead of from the root for every `link`.
+
+On btrfs, XFS and ext4, removing all of the checks at once, unsafe ones included, did not change warm install time beyond noise. A separate trial of `linkat` relative to directory descriptors didn't either. On APFS only a standalone batch outside an install was measured: removing all checks, unsafe ones included, cut its mean from 834 to 809 ms. The effect on a whole APFS install was not measured.
 
 ## Why this is out of scope
 
@@ -56,7 +58,7 @@ Each variant ran with one or more of these removed. Variants ran in random order
 
 Every difference is inside the spread, even with every check gone.
 
-Resolving each `link` relative to open source and destination directory descriptors (`linkat`) instead of from full paths cut the summed `link` time by about 15 to 30% on XFS and ext4, and not at all on btrfs. Interleaved with the unchanged build, the batch took 225 ± 45 against 232 ± 63 ms on XFS (12 rounds) and 851 ± 186 against 825 ± 134 ms on btrfs (12 rounds). On ext4 the paired difference was −22 ± 47 ms in 12 rounds and −28 ± 101 ms in 20 more, with the variant faster in 18 of 32 rounds. Whole installs did not change beyond their spread. At most this is about 25 ms of a 4.6 s install, which no benchmark here can separate from noise.
+A separate trial, run apart from the rounds above, resolved each `link` relative to open source and destination directory descriptors (`linkat`) instead of from full paths. That cut the summed `link` time by about 15 to 30% on XFS and ext4, and not at all on btrfs. Interleaved with the unchanged build, the batch took 225 ± 45 against 232 ± 63 ms on XFS (12 rounds) and 851 ± 186 against 825 ± 134 ms on btrfs (12 rounds). On ext4 the paired difference was −22 ± 47 ms in 12 rounds and −28 ± 101 ms in 20 more, with the variant faster in 18 of 32 rounds. Whole installs did not change beyond their spread. At most this is about 25 ms of a 4.6 s install, which no benchmark here can separate from noise.
 
 ### APFS, from the scratch harness
 
@@ -72,7 +74,7 @@ On APFS every package is one `clonefile` of a writable entry, so the scratch har
 
 The batch took 821 to 867 ms with 2, 4, 6, 10 or 16 workers, and the same when the destinations were spread over 16 parent directories. So `clonefile` did not scale with workers on one volume, as [replacing-arborist.md](replacing-arborist.md) also observed. Where it serializes was not established.
 
-Batch wall time over 12 interleaved rounds, mean ± SD: unchanged 834 ± 15 ms, no repeated cache write 838 ± 27, no `canonicalize` 852 ± 46, no destination `lstat` 839 ± 22, no mode check (unsafe) 821 ± 21, no checks at all (unsafe) 809 ± 24. The about 25 ms difference of the unsafe variant is about 0.5% of a warm Gutenberg install, whose standard deviation was 0.19 to 1.26 s per filesystem in #166.
+Batch wall time over 12 interleaved rounds, mean ± SD: unchanged 834 ± 15 ms, no repeated cache write 838 ± 27, no `canonicalize` 852 ± 46, no destination `lstat` 839 ± 22, no mode check (unsafe) 821 ± 21, no checks at all (unsafe) 809 ± 24. Only this standalone batch was timed, so the about 25 ms lower mean with every check removed is not an install result. No whole APFS install ran with the checks removed, and its end-to-end effect is unmeasured.
 
 ### Why the unsafe removals stay
 
@@ -90,6 +92,7 @@ What remains is `link`, `clonefile`, `FICLONE`, `mkdir` and create work in the k
 
 - Gutenberg only, with `--ignore-scripts` and npm 12.2.3. VS Code was not instrumented on Linux. An install that runs a root install script materializes every package as mutable, so it clones every file on btrfs and XFS and copies every file on ext4. That mix was not measured, and npm 12 falls back for root install scripts anyway.
 - The Linux filesystems were virtio disks of a VM on a Mac, not native disks. The VM's load rose during long runs, and batch times of the same build moved by 100 ms or more between sessions.
+- The APFS numbers come from the scratch harness on one Apple M5. No APFS install ran with the checks removed.
 - The per-call timers add two clock reads per call. The rounds ran with them off.
 - One instrumented install per filesystem gave the call table. The batch times there differ from the rounds and from #166 (1,102 ms on btrfs, 213 ms on XFS and 449 ms on ext4 there).
 
