@@ -1099,6 +1099,37 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
 // ============================================================================
 
 #[test]
+fn npm_decides_ambiguous_timing_values_unless_overridden() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    for (rc, value, args, needs_npm) in [
+        ("timing=false", Some("1"), &[][..], true),
+        ("timing=${TIME_IT}", None, &[][..], true),
+        ("timing=${TIME_IT}", Some("false"), &[][..], false),
+        ("timing=false", Some("1"), &["--no-timing"][..], false),
+        ("timing=false", Some("1"), &["--timing=false"][..], false),
+    ] {
+        let mut env = empty_env();
+        env.insert("TIME_IT".to_owned(), "true".to_owned());
+        if let Some(value) = value {
+            env.insert("npm_config_timing".to_owned(), value.to_owned());
+        }
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            Some(rc),
+            &env,
+            Platform::new("darwin", "arm64", None::<String>),
+        );
+        let decision = Eligibility::evaluate("ci", args, &cfg, &lock, &manifests);
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("{args:?}: {decision:?}");
+        };
+        assert_eq!(plan.timing, needs_npm, "{rc}, {value:?}, {args:?}");
+    }
+}
+
+#[test]
 fn timing_respects_config_precedence_with_fetch_preferences() {
     let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
     let lock = Lockfile::parse(&raw).unwrap();

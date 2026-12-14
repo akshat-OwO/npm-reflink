@@ -6565,9 +6565,12 @@ fn apply_config_entry(
             }
         }
         "timing" => {
-            if let ConfigValue::Valid(timing) = parse_bool_value(&value, env) {
-                layer.timing = Some(timing);
-            }
+            // npm can enable timers for strings such as `1` or an interpolated npmrc value.
+            // Only a definite false lets the hook skip npm. Let npm interpret anything else.
+            layer.timing = Some(!matches!(
+                parse_bool_value(&value, env),
+                ConfigValue::Valid(false)
+            ));
         }
         "progress" => {
             if let ConfigValue::Valid(progress) = parse_bool_value(&value, env) {
