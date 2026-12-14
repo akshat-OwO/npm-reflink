@@ -11900,7 +11900,7 @@ fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
                     }
                 },
                 "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
-                "node_modules/@demo/code": { "resolved": "vendor/code", "link": true, "dev": true },
+                "node_modules/@demo/code": { "resolved": "vendor/code", "link": true },
                 "node_modules/dep-a": {
                     "version": "1.0.0",
                     "resolved": registry.url("/dep-a/-/dep-a-1.0.0.tgz"),
@@ -12087,6 +12087,209 @@ fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
         &snapshot_tree(&h_miss_dir.join("node_modules")),
         false,
     );
+
+    // Dev-only link target flags (`dev: true` only on `vendor/code`) omit the symlink, `.bin`, and
+    // Hidden Lockfile entries under `--omit=dev` identically to vanilla npm.
+    let v_omit_dir = tmp.path().join("vanilla-omit-dev");
+    let h_omit_dir = tmp.path().join("hook-omit-dev");
+    init_project(&v_omit_dir);
+    init_project(&h_omit_dir);
+    let v_omit = isolated_npm_cmd(&v_omit_dir, &scratch, &cache_dir)
+        .args([
+            "ci",
+            "--omit=dev",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_omit = hooked_npm_cmd(
+        &h_omit_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args([
+        "ci",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_omit_err = String::from_utf8_lossy(&h_omit.stderr);
+    assert!(v_omit.status.success(), "vanilla omit=dev failed");
+    assert!(
+        h_omit.status.success(),
+        "hook omit=dev failed:\n{h_omit_err}"
+    );
+    assert!(
+        h_omit_err.contains("fast-path status=done"),
+        "expected omit=dev fast-path status=done, got:\n{h_omit_err}"
+    );
+    assert!(!h_omit_dir.join("node_modules/@demo/code").exists());
+    assert!(!h_omit_dir.join("node_modules/.bin/vendor-cli").exists());
+    assert_trees_match_npm(
+        &snapshot_tree(&v_omit_dir.join("node_modules")),
+        &snapshot_tree(&h_omit_dir.join("node_modules")),
+        true,
+    );
+    let v_hidden_omit =
+        fs::read_to_string(v_omit_dir.join("node_modules/.package-lock.json")).unwrap();
+    let h_hidden_omit =
+        fs::read_to_string(h_omit_dir.join("node_modules/.package-lock.json")).unwrap();
+    assert_eq!(
+        h_hidden_omit, v_hidden_omit,
+        "omit=dev hidden lockfile differed"
+    );
+
+    // Required target declaring an unsupported OS falls back and matches vanilla `EBADPLATFORM`.
+    let v_os_dir = tmp.path().join("vanilla-bad-os");
+    let h_os_dir = tmp.path().join("hook-bad-os");
+    init_project(&v_os_dir);
+    init_project(&h_os_dir);
+    for d in [&v_os_dir, &h_os_dir] {
+        // Make `@demo/code` a required dependency so `--ignore-scripts` still checks platform.
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "os": ["aix"],
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_os = isolated_npm_cmd(&v_os_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_os = hooked_npm_cmd(
+        &h_os_dir, &scratch, &cache_dir, &store_dir, &hook_path, true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_os_err = String::from_utf8_lossy(&h_os.stderr);
+    assert!(!v_os.status.success(), "vanilla EBADPLATFORM should fail");
+    assert_eq!(v_os.status.code(), h_os.status.code());
+    assert!(
+        h_os_err.contains("fast-path status=fallback") && h_os_err.contains("EBADPLATFORM"),
+        "expected fallback + EBADPLATFORM, got:\n{h_os_err}"
+    );
+
+    // Editing `vendor/code/package.json` on disk to add a new required dependency forces fallback on
+    // both `npm ci` (matching npm's sync error) and `npm install` (resolving the new edge).
+    for d in [&v_os_dir, &h_os_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_sync_ci = isolated_npm_cmd(&v_os_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_sync_ci = hooked_npm_cmd(
+        &h_os_dir, &scratch, &cache_dir, &store_dir, &hook_path, true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_sync_ci_err = String::from_utf8_lossy(&h_sync_ci.stderr);
+    assert!(
+        !v_sync_ci.status.success(),
+        "vanilla modified target ci should fail"
+    );
+    assert_eq!(v_sync_ci.status.code(), h_sync_ci.status.code());
+    assert!(
+        h_sync_ci_err.contains("fast-path status=fallback"),
+        "expected fallback on out-of-sync link target ci, got:\n{h_sync_ci_err}"
+    );
+
+    // On an already-installed tree, `npm install` also falls back before mutating `node_modules`
+    // and resolves the newly added dependency identically to vanilla npm.
+    for d in [&vanilla_dir, &hook_warm_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_sync_install = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_sync_install = hooked_npm_cmd(
+        &hook_warm_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_sync_install_err = String::from_utf8_lossy(&h_sync_install.stderr);
+    assert!(
+        v_sync_install.status.success(),
+        "vanilla install with new dep failed: {}",
+        String::from_utf8_lossy(&v_sync_install.stderr)
+    );
+    assert!(
+        h_sync_install.status.success(),
+        "hook install with new dep failed:\n{h_sync_install_err}"
+    );
+    assert!(
+        h_sync_install_err.contains("fast-path status=fallback"),
+        "expected fallback before npm install resolution, got:\n{h_sync_install_err}"
+    );
+    assert!(hook_warm_dir.join("node_modules/extra-code").exists());
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla_dir.join("node_modules")),
+        &snapshot_tree(&hook_warm_dir.join("node_modules")),
+        false,
+    );
 }
 
 #[test]
@@ -12154,7 +12357,9 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
     const url = String(this.resolved);
     if (!url.startsWith('https://cdn.example.test/')) return original.call(this);
     const prev = this.resolved;
-    this.resolved = process.env.FAKE_REMOTE_HTTP_URL;
+    this.resolved = url.includes('?v=2') && process.env.FAKE_REMOTE_V2_HTTP_URL
+      ? process.env.FAKE_REMOTE_V2_HTTP_URL
+      : process.env.FAKE_REMOTE_HTTP_URL;
     try {
       return original.call(this);
     } finally {
@@ -12390,4 +12595,61 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
             );
         }
     }
+
+    // 4. Remote URL query string differences (`?v=2` vs `?v=1`) fall back cleanly rather than
+    //    installing the cached `?v=1` tarball from the warm store.
+    let q_dir = tmp.path().join("query-mismatch");
+    let v_q_dir = tmp.path().join("vanilla-query-mismatch");
+    for d in [&v_q_dir, &q_dir] {
+        write_proj(d, Some(&remote_sri), false);
+        fs::write(
+            d.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "remote-pkg": "https://cdn.example.test/remote-pkg-1.0.0.tgz?v=2" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let v_q = isolated_npm_cmd(&v_q_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .env("FAKE_REMOTE_V2_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_q = isolated_npm_cmd(&q_dir, &scratch, &cache_dir)
+        .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .env("FAKE_REMOTE_V2_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_q_err = String::from_utf8_lossy(&h_q.stderr);
+    assert!(
+        v_q.status.success(),
+        "vanilla query mismatch install failed: {}",
+        String::from_utf8_lossy(&v_q.stderr)
+    );
+    assert_eq!(v_q.status.code(), h_q.status.code());
+    assert!(
+        h_q_err.contains("fast-path status=fallback"),
+        "expected fallback on query mismatch, got:\n{h_q_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(q_dir.join("node_modules/remote-pkg/index.js")).unwrap(),
+        "module.exports = 'tampered';\n",
+        "must install v=2 artifact rather than warm v=1 artifact"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&v_q_dir.join("node_modules")),
+        &snapshot_tree(&q_dir.join("node_modules")),
+        false,
+    );
 }

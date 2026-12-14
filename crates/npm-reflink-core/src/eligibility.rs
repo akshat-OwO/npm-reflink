@@ -3871,14 +3871,13 @@ fn evaluate_inner<S: ReasonSink>(
     let mut registry_urls = RegistryUrls::new(&effective);
     let mut non_ws_link_outcomes: BTreeMap<&str, Result<ValidNonWsLink, IneligibleReason>> =
         BTreeMap::new();
-    let mut valid_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
+    let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if !entry.link
             || loc_str.is_empty()
             || workspace_paths.contains(loc_str)
             || inert.contains(loc_str)
-            || should_omit(entry, &effective.omit)
             || unsupported_bundled.contains_key(loc_str)
         {
             continue;
@@ -3896,6 +3895,13 @@ fn evaluate_inner<S: ReasonSink>(
         let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
             continue;
         };
+        // Arborist links inherit `dev` / `optional` / `peer` / `devOptional` from `link.target`
+        // (`workspaces/arborist/lib/arborist/load-virtual.js#L272-L276`), so resolve omission on
+        // the target entry instead of the link metadata alone.
+        if should_omit(target_entry, &effective.omit) {
+            continue;
+        }
+        handled_non_ws_link_targets.insert(target_key.as_ref());
         let outcome = validate_non_workspace_link(
             loc_str,
             &target,
@@ -3905,11 +3911,15 @@ fn evaluate_inner<S: ReasonSink>(
             &inert,
             &effective,
             &graph,
+            platform,
+            host_libc,
+            opt_os,
+            opt_cpu,
+            opt_libc,
+            check_required_engines,
+            &mut engine_eval,
             cwd,
         );
-        if outcome.is_ok() {
-            valid_non_ws_link_targets.insert(target_key.as_ref());
-        }
         non_ws_link_outcomes.insert(loc_str, outcome);
     }
     let mut link_target_bins: BTreeSet<String> = BTreeSet::new();
@@ -3923,11 +3933,19 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`).
-        if should_omit(entry, &effective.omit) {
+        let link_target_entry = resolved_link_target(entry, packages);
+        let omit_entry = link_target_entry.unwrap_or(entry);
+
+        // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`) and
+        // `load-virtual.js#L272-L276` (links inherit `target` dependency flags).
+        if should_omit(omit_entry, &effective.omit) {
             // npm 10's `#checkEngineAndPlatform` checks non-optional omitted dependencies too
             // (`npm/cli@v10.9.4` `build-ideal-tree.js#L193-L213`).
-            if check_required_engines && !skips_omitted_engines && !entry.optional && !entry.link {
+            if check_required_engines
+                && !skips_omitted_engines
+                && !omit_entry.optional
+                && !entry.link
+            {
                 match engine_eval.check(entry.engines.as_ref()) {
                     EngineCheck::Pass => {}
                     EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
@@ -3985,10 +4003,10 @@ fn evaluate_inner<S: ReasonSink>(
                             mutable: false,
                             in_bundle: false,
                             has_bundle_dependencies: false,
-                            optional: entry.optional,
-                            dev: entry.dev,
-                            peer: entry.peer,
-                            dev_optional: entry.dev_optional,
+                            optional: target_entry.optional,
+                            dev: target_entry.dev,
+                            peer: target_entry.peer,
+                            dev_optional: target_entry.dev_optional,
                             optional_set: Vec::new(),
                             bins: valid.bins.clone(),
                         });
@@ -4034,10 +4052,10 @@ fn evaluate_inner<S: ReasonSink>(
                 mutable: false,
                 in_bundle: false,
                 has_bundle_dependencies: false,
-                optional: entry.optional,
-                dev: entry.dev,
-                peer: entry.peer,
-                dev_optional: entry.dev_optional,
+                optional: target_entry.optional,
+                dev: target_entry.dev,
+                peer: target_entry.peer,
+                dev_optional: target_entry.dev_optional,
                 optional_set: Vec::new(),
                 bins,
             });
@@ -4045,9 +4063,9 @@ fn evaluate_inner<S: ReasonSink>(
         }
 
         // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory,
-        // unless a planned non-workspace `file:` link points to them.
+        // unless a validated/reported non-workspace `file:` link points to them.
         if !is_inside_node_modules(loc_str) {
-            if valid_non_ws_link_targets.contains(loc_str) {
+            if handled_non_ws_link_targets.contains(loc_str) {
                 continue;
             }
             sink.report(IneligibleReason::InvalidLocation {
@@ -8316,15 +8334,27 @@ fn check_platform_entry(
     cpu: &str,
     libc: Option<&str>,
 ) -> bool {
-    let os_ok = entry
-        .os
-        .as_ref()
-        .is_none_or(|list| check_platform_list(os, list));
-    let cpu_ok = entry
-        .cpu
-        .as_ref()
-        .is_none_or(|list| check_platform_list(cpu, list));
-    let libc_ok = match &entry.libc {
+    check_platform_fields(
+        entry.os.as_ref(),
+        entry.cpu.as_ref(),
+        entry.libc.as_ref(),
+        os,
+        cpu,
+        libc,
+    )
+}
+
+fn check_platform_fields(
+    os_list: Option<&StringOrList<'_>>,
+    cpu_list: Option<&StringOrList<'_>>,
+    libc_list: Option<&StringOrList<'_>>,
+    os: &str,
+    cpu: &str,
+    libc: Option<&str>,
+) -> bool {
+    let os_ok = os_list.is_none_or(|list| check_platform_list(os, list));
+    let cpu_ok = cpu_list.is_none_or(|list| check_platform_list(cpu, list));
+    let libc_ok = match libc_list {
         None => true,
         // Mirrors `npm-install-checks/lib/index.js#L37-L39`: if `target.libc` is set and the
         // environment has no libc (e.g. macOS/Windows), `libcOk` is always `false`.
@@ -8758,8 +8788,49 @@ struct ValidNonWsLink {
     has_manifest_bin: bool,
 }
 
+fn resolved_link_target<'a>(
+    entry: &LockfilePackage<'_>,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Option<&'a LockfilePackage<'a>> {
+    if !entry.link {
+        return None;
+    }
+    let target = normalize_relpath(entry.resolved.as_deref()?);
+    packages.get(target.as_str())
+}
+
+fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+    if spec_rel.is_empty() || spec_rel.starts_with('/') || spec_rel.contains('\\') {
+        return None;
+    }
+    if spec_rel.as_bytes().get(1).is_some_and(|b| *b == b':')
+        && spec_rel.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let mut segs: Vec<&str> = if from.is_empty() {
+        Vec::new()
+    } else {
+        from.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in spec_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn validate_non_workspace_link(
+fn validate_non_workspace_link<'e>(
     loc_str: &str,
     target: &str,
     target_entry: &LockfilePackage<'_>,
@@ -8768,6 +8839,13 @@ fn validate_non_workspace_link(
     inert: &BTreeSet<&str>,
     effective: &EffectiveConfig,
     graph: &LockfileGraph<'_>,
+    platform: &Platform,
+    host_libc: Option<&str>,
+    opt_os: &str,
+    opt_cpu: &str,
+    opt_libc: Option<&str>,
+    check_required_engines: bool,
+    engine_eval: &mut EngineEvaluator<'e>,
     cwd: Option<&Path>,
 ) -> Result<ValidNonWsLink, IneligibleReason> {
     let reject = || IneligibleReason::NonWorkspaceLink {
@@ -8845,6 +8923,9 @@ fn validate_non_workspace_link(
             return Err(reject());
         }
     }
+    let Ok(canon_target) = std::fs::canonicalize(&cur) else {
+        return Err(reject());
+    };
     let Ok(target_meta) = std::fs::metadata(&cur) else {
         return Err(reject());
     };
@@ -8868,13 +8949,143 @@ fn validate_non_workspace_link(
         return Err(reject());
     };
 
-    let expected_name: Option<Cow<'_, str>> = target_entry
-        .name
-        .as_deref()
-        .map(Cow::Borrowed)
-        .or_else(|| name_from_folder(target).map(Cow::Owned));
-    if target_manifest.name.as_deref() != expected_name.as_deref() {
+    // Check required or optional platform and engine constraints on the disk target manifest
+    // (`load-virtual.js#L195-L197` reloads local link targets before `build-ideal-tree.js#L207`).
+    if !target_entry.optional {
+        if !check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            &platform.os,
+            &platform.cpu,
+            host_libc,
+        ) {
+            return Err(IneligibleReason::IncompatiblePlatform {
+                path: target.to_owned(),
+                detail: format!(
+                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
+                    platform.os,
+                    platform.cpu,
+                    host_libc,
+                    target_manifest.os,
+                    target_manifest.cpu,
+                    target_manifest.libc,
+                ),
+            });
+        }
+        if check_required_engines {
+            match engine_eval.check(target_manifest.engines.as_ref()) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    return Err(IneligibleReason::IncompatibleEngine {
+                        path: target.to_owned(),
+                        detail,
+                    });
+                }
+            }
+        }
+    } else {
+        let platform_ok = check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            opt_os,
+            opt_cpu,
+            opt_libc,
+        );
+        let engine_ok = if platform_ok {
+            matches!(
+                engine_eval.check(target_manifest.engines.as_ref()),
+                EngineCheck::Pass
+            )
+        } else {
+            true
+        };
+        if !platform_ok || !engine_ok {
+            return Err(reject());
+        }
+    }
+
+    // Verify incoming specs against the planned link target (`dep-valid.js#L144-L154` `linkValid`).
+    let (Some(edges), Some(specs)) = (graph.edges_in.get(target), graph.incoming_specs.get(target))
+    else {
         return Err(reject());
+    };
+    let mut has_dir_edge = false;
+    for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
+        if let Some(dir_rel) = parse_dir_spec_path(spec) {
+            if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {
+                return Err(reject());
+            }
+            let req_path = if from.is_empty() {
+                cwd.join(dir_rel)
+            } else {
+                cwd.join(from).join(dir_rel)
+            };
+            let Ok(canon_req) = std::fs::canonicalize(&req_path) else {
+                return Err(reject());
+            };
+            if canon_req != canon_target {
+                return Err(reject());
+            }
+            has_dir_edge = true;
+        } else if is_non_registry_spec(spec) {
+            return Err(reject());
+        } else if spec.trim() != "*" {
+            let Some(ver_raw) = target_manifest.version.as_deref() else {
+                return Err(reject());
+            };
+            let Some(ver) = npm_semver::Version::parse(ver_raw) else {
+                return Err(reject());
+            };
+            if npm_semver::Range::satisfies_include_prerelease_portable(&ver, spec) != Some(true) {
+                return Err(reject());
+            }
+        }
+    }
+    if !has_dir_edge {
+        return Err(reject());
+    }
+
+    // Verify the loaded disk manifest matches the lockfile's target entry (`name`, `version`,
+    // dependencies, `bundleDependencies`, platform fields).
+    let fallback_name = name_from_folder(target);
+    check_name_and_version(
+        target,
+        target_manifest.name.as_deref(),
+        target_manifest.version.as_deref(),
+        target_entry.name.as_deref(),
+        target_entry.version.as_deref(),
+        fallback_name.as_deref(),
+    )?;
+    compare_manifest_dep_maps(
+        target,
+        &target_manifest.dependencies,
+        &target_manifest.dev_dependencies,
+        &target_manifest.optional_dependencies,
+        &target_manifest.peer_dependencies,
+        &target_manifest.peer_dependencies_meta,
+        &target_entry.dependencies,
+        &target_entry.dev_dependencies,
+        &target_entry.optional_dependencies,
+        &target_entry.peer_dependencies,
+        &target_entry.peer_dependencies_meta,
+    )?;
+    compare_bundle_deps(target, &target_manifest, target_entry)?;
+    if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
+        return Err(IneligibleReason::BundledDependency {
+            path: target.to_owned(),
+            detail: "non-workspace link `bundleDependencies` is not eligible".to_owned(),
+        });
+    }
+    if target_manifest.os != target_entry.os
+        || target_manifest.cpu != target_entry.cpu
+        || target_manifest.libc != target_entry.libc
+    {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: target.to_owned(),
+            detail: "platform constraints out of sync with lockfile".to_owned(),
+        });
     }
 
     if !effective.ignore_scripts {
@@ -8910,18 +9121,41 @@ fn validate_non_workspace_link(
     })
 }
 
-fn is_file_spec(spec: &str) -> bool {
+fn parse_dir_spec_path(spec: &str) -> Option<&str> {
     let trimmed = spec.trim();
     let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
         match rest.rfind('@') {
-            Some(at) if at > 0 => &rest[at + 1..],
-            _ => return false,
+            Some(at) if at > 0 => rest[at + 1..].trim(),
+            _ => return None,
         }
     } else {
         trimmed
     };
     let lower = inner.to_ascii_lowercase();
-    lower.starts_with("file:") || lower.starts_with("link:")
+    if lower.starts_with("file:") || lower.starts_with("link:") {
+        Some(&inner[5..])
+    } else {
+        None
+    }
+}
+
+fn is_file_spec(spec: &str) -> bool {
+    parse_dir_spec_path(spec).is_some()
+}
+
+fn url_query(input: &str) -> Option<&str> {
+    let before_frag = input.split_once('#').map_or(input, |(a, _)| a);
+    before_frag.split_once('?').map(|(_, q)| q)
+}
+
+fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {
+    let Some(spec_parsed) = ParsedHttpUrl::parse(spec_url) else {
+        return false;
+    };
+    let Some(resolved_parsed) = ParsedHttpUrl::parse(resolved) else {
+        return false;
+    };
+    spec_parsed == resolved_parsed && url_query(spec_url) == url_query(resolved)
 }
 
 fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {
@@ -8999,7 +9233,7 @@ fn validate_registry_resolved<'e>(
         // `resolved`, and `resolved` must be HTTPS with a SHA-512 integrity.
         for &spec in incoming_specs.into_iter().flatten() {
             if let Some(url) = is_https_remote_tarball_spec(spec) {
-                let same_url = ParsedHttpUrl::parse(url).is_some_and(|u| u == resolved_url);
+                let same_url = remote_tarball_urls_match(url, resolved);
                 if !same_url {
                     return Err(IneligibleReason::NonRegistryResolved {
                         path: loc.to_owned(),
@@ -10060,7 +10294,7 @@ pub(crate) fn normalize_relpath(raw: &str) -> String {
     stack.join("/")
 }
 
-fn is_inside_node_modules(loc: &str) -> bool {
+pub(crate) fn is_inside_node_modules(loc: &str) -> bool {
     loc.starts_with("node_modules/") || loc.contains("/node_modules/")
 }
 

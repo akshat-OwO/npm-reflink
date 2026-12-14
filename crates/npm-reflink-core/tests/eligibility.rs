@@ -7497,11 +7497,13 @@ fn in_place_blockers_keep_an_existing_tree_with_npm() {
 #[test]
 fn non_workspace_file_links_and_targets_outside_node_modules() {
     let platform = Platform::new("darwin", "arm64", None::<String>);
-    let eval = |dir: &std::path::Path| {
+    let eval_args = |dir: &std::path::Path, extra: &[&str]| {
+        let mut args = vec!["ci".to_owned(), "--ignore-scripts".to_owned()];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
         evaluate_dir_with_integrity_dirs(
             dir,
             None,
-            &["ci".to_owned(), "--ignore-scripts".to_owned()],
+            &args,
             platform.clone(),
             &empty_env(),
             None,
@@ -7509,6 +7511,7 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
             &IntegrityDirs::default(),
         )
     };
+    let eval = |dir: &std::path::Path| eval_args(dir, &[]);
 
     // Valid non-workspace `file:../../vendor/code` link from a workspace, plus disjoint nested
     // same-name overrides and an unreferenced stray entry test.
@@ -7558,7 +7561,7 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         "packages": {
             "": { "name": "root", "workspaces": ["packages/*"] },
             "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
-            "node_modules/@demo/code": { "resolved": "vendor/code", "link": true, "dev": true },
+            "node_modules/@demo/code": { "resolved": "vendor/code", "link": true },
             "packages/api": {
                 "name": "@demo/api",
                 "version": "1.0.0",
@@ -7603,7 +7606,23 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         other => panic!("expected Eligible, got {other:?}"),
     }
 
-    // 1. Target `name` mismatch falls back.
+    // `dev` is declared only on the target (`vendor/code`), so `--omit=dev` omits both link and
+    // target identically to npm.
+    match &eval_args(tmp.path(), &["--omit=dev"]).decision {
+        Eligibility::Eligible(plan) => {
+            assert!(
+                !plan
+                    .nodes
+                    .iter()
+                    .any(|n| n.path == "node_modules/@demo/code")
+            );
+            assert!(plan.omitted.contains("node_modules/@demo/code"));
+            assert!(plan.omitted.contains("vendor/code"));
+        }
+        other => panic!("expected Eligible under --omit=dev, got {other:?}"),
+    }
+
+    // 1. Target `name`, `version`, and dependency mismatches fall back before mutating disk.
     fs::write(
         tmp.path().join("vendor/code/package.json"),
         serde_json::to_string_pretty(&json!({ "name": "@demo/wrong", "version": "0.1.0" }))
@@ -7612,7 +7631,79 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
     .unwrap();
     assert!(matches!(
         eval(tmp.path()).decision,
-        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target version mismatch falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.2.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target adding a required dependency on disk falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "missing-pkg": "^1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target with incompatible `os` constraint triggers `IncompatiblePlatform`.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "os": ["win32"],
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::IncompatiblePlatform { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // Target with incompatible `engines` triggers `IncompatibleEngine` when `engine-strict` is on.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "engines": { "node": ">=999.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval_args(tmp.path(), &["--engine-strict"]).decision,
+        Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { ref path, .. })
+            if path == "vendor/code"
     ));
 
     // Restore valid name.
@@ -7624,6 +7715,46 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
             "bin": { "demo-code": "bin/cli.js" }
         }))
         .unwrap(),
+    )
+    .unwrap();
+
+    // Workspace requesting a different directory target (`file:../../vendor/other`) falls back even
+    // when `vendor/code` has the matching package name.
+    let mut wrong_dir_lock = lock.clone();
+    wrong_dir_lock["packages"]["packages/api"]["dependencies"]["@demo/code"] =
+        json!("file:../../vendor/other");
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "dependencies": { "@demo/code": "file:../../vendor/other" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&wrong_dir_lock).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "dependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
     )
     .unwrap();
 
@@ -7882,4 +8013,49 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
             "expected fallback for url={bad_url}, integrity={bad_int:?}"
         );
     }
+
+    // Query string differences on remote `https://` tarballs must fall back, while identical queries match.
+    let make_query_case = |req_url: &str, resolved_url: &str| {
+        let m_str = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "pkg": req_url }
+        })
+        .to_string();
+        let m = ProjectManifests {
+            root_format: Default::default(),
+            root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
+            workspaces: BTreeMap::new(),
+        };
+        let l_raw = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": req_url } },
+                "node_modules/pkg": {
+                    "version": "1.0.0",
+                    "resolved": resolved_url,
+                    "integrity": sri
+                }
+            }
+        })
+        .to_string();
+        let l = Lockfile::parse(&l_raw).unwrap();
+        Eligibility::evaluate("ci", &[], &cfg_all, &l, &m)
+    };
+    assert!(matches!(
+        make_query_case(
+            "https://cdn.example.com/pkg/download?v=2",
+            "https://cdn.example.com/pkg/download?v=1",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+    assert!(
+        make_query_case(
+            "https://cdn.example.com/pkg/download?v=2",
+            "https://cdn.example.com/pkg/download?v=2",
+        )
+        .is_eligible()
+    );
 }

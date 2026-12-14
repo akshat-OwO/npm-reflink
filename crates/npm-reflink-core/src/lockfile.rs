@@ -380,6 +380,18 @@ impl<'a> StringOrList<'a> {
             Self::List(list) => list.iter().map(Cow::as_ref).collect(),
         }
     }
+
+    /// Converts all borrowed strings into `'static` owned strings.
+    pub fn into_owned(self) -> StringOrList<'static> {
+        match self {
+            Self::Single(s) => StringOrList::Single(Cow::Owned(s.into_owned())),
+            Self::List(list) => StringOrList::List(
+                list.into_iter()
+                    .map(|s| Cow::Owned(s.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for StringOrList<'a> {
@@ -1266,6 +1278,14 @@ pub struct Manifest<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gypfile: Option<serde_json::Value>,
 
+    /// Optional platform constraints (`os`, `cpu`, `libc` in `package.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<StringOrList<'a>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<StringOrList<'a>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libc: Option<StringOrList<'a>>,
+
     /// Node/npm engine constraints (`engines` field in `package.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engines: Option<EnginesField<'a>>,
@@ -1378,6 +1398,9 @@ impl<'a> Manifest<'a> {
             package_extensions: self.package_extensions,
             scripts: own_cow_map(self.scripts),
             gypfile: self.gypfile,
+            os: self.os.map(StringOrList::into_owned),
+            cpu: self.cpu.map(StringOrList::into_owned),
+            libc: self.libc.map(StringOrList::into_owned),
             engines: self.engines.map(EnginesField::into_owned),
             dev_engines: self.dev_engines,
             allow_scripts: self.allow_scripts,
