@@ -104,6 +104,8 @@ When npm has to resolve the dependency graph, Arborist fetches packuments a few 
 
 Resolution Prefetch is off with `--offline`, `NPM_REFLINK_RESOLVE_PREFETCH=0`, or `NPM_REFLINK_PREFETCH=0`.
 
+npm also repeats work while it resolves: it checks every version range for a Git URL, parses each range again for every published version it compares, and picks a version for the same dependency more than once. The hook wraps npm's own `hosted-git-info`, `semver` and `npm-pick-manifest` so each repeat costs a lookup. The wrappers return the same results and errors as npm's functions.
+
 ## Built dependencies
 
 Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo the same work on every install, such as a node-gyp build. npm-reflink keeps what those scripts produce, on both the Fast-Path and npm's normal path.

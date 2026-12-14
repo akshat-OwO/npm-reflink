@@ -2217,6 +2217,7 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   // Ensure the Packument Index wrappers are in `require.cache` before `pacote` binds
   // `npm-pick-manifest` and `npm-registry-fetch`, in case this run falls back to Arborist.
   installPackumentIndexHook(fs, path, npmDir);
+  installResolutionWrappers(path, npmDir);
   const pacotePath = require.resolve('pacote', { paths: [npmDir] });
   const pacote = require(pacotePath);
   const getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;
@@ -5154,8 +5155,10 @@ function handOffQuickAudit(AuditReport, tree, audit) {
 // same packages (`result.diff`), so their nodes get the same normalization before
 // `tree.meta.save()`. Under `install-strategy=linked`, npm links copies of the nodes, and the
 // lockfile keeps every `bin` as it is. `normalize` is `npm-normalize-package-bin`.
+// Returns whether any `bin` changed, which the lockfile records.
 function postResolveNormalizeBins(result, tree, normalize) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  let changed = false;
   for (const key of ['added', 'changed']) {
     const locations = Array.isArray(lists[key]) ? lists[key] : [];
     for (const location of locations) {
@@ -5165,7 +5168,37 @@ function postResolveNormalizeBins(result, tree, normalize) {
       if (!node || node.isLink || node.isTop || !node.package || !node.package.bin) {
         continue;
       }
+      const before = JSON.stringify(node.package.bin);
       normalize(node.package);
+      if (JSON.stringify(node.package.bin) !== before) {
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+// `Shrinkwrap#save(options)`, given `text`, which `toString(options)` returned for the tree as it
+// is now. `save` serializes the tree again with `this.toString(options)`: this hands it `text`
+// for that one call, and keeps the rest of `save` (the conversion warning, the file write, the
+// `yarn.lock`). `toString` committed the same tree to `data` when it made `text`.
+function saveLockfileText(meta, options, text) {
+  if (typeof text !== 'string' || Object.hasOwn(meta, 'toString')) {
+    return meta.save(options);
+  }
+  Object.defineProperty(meta, 'toString', {
+    configurable: true,
+    writable: true,
+    value(opts) {
+      delete meta.toString;
+      return opts === options ? text : meta.toString(opts);
+    },
+  });
+  try {
+    return meta.save(options);
+  } finally {
+    if (Object.hasOwn(meta, 'toString')) {
+      delete meta.toString;
     }
   }
 }
@@ -7800,6 +7833,225 @@ function createIndexedPackument({
   return packument;
 }
 
+// Resolution wrappers: npm repeats some pure work while it resolves a tree without a lockfile.
+// Each wrapper returns what the function it wraps returns, and throws what it throws, for the
+// module versions npm 10 to 12 ship.
+
+// `npm-package-arg` asks `hosted-git-info`'s `fromUrl` about every spec, such as `^4.17.21`.
+// For a spec with no `:`, `/` or `@`, `fromUrl` returns `undefined` in `hosted-git-info` 7 to 10:
+// it isn't a GitHub shorthand (no `/`), and `parse-url.js` prefixes `//`, which `new URL` rejects
+// twice, at the cost of two exceptions.
+const HOSTED_GIT_URL_CHARS = /[:/@]/;
+const HOSTED_GIT_MAJORS = new Set([7, 8, 9, 10]);
+
+function wrapHostedGitFromUrl(fromUrl) {
+  const wrapped = function npmReflinkFromUrl(giturl, opts) {
+    if (typeof giturl === 'string' && !HOSTED_GIT_URL_CHARS.test(giturl)) {
+      // `fromUrl` builds its cache key from `opts` first, and throws where this throws.
+      JSON.stringify(opts || {});
+      return undefined;
+    }
+    return fromUrl.apply(this, arguments);
+  };
+  wrapped.npmReflinkHostedGit = true;
+  return wrapped;
+}
+
+// `semver.satisfies` parses its range again on every call, and `npm-pick-manifest` calls it once
+// per published version. A `Range` depends only on its text and on the truthiness of `loose` and
+// `includePrerelease`, which semver 7 also keys its comparator cache by, and `satisfies` never
+// hands its `Range` to the caller.
+const SEMVER_RANGE_OPTIONS = [
+  Object.freeze({}),
+  Object.freeze({ loose: true }),
+  Object.freeze({ includePrerelease: true }),
+  Object.freeze({ loose: true, includePrerelease: true }),
+];
+const SEMVER_RANGE_CACHE_MAX = 50000;
+
+function wrapSemverSatisfies(satisfies, Range) {
+  const ranges = new Map();
+  const wrapped = function npmReflinkSatisfies(version, range, options) {
+    if (typeof range !== 'string') {
+      return satisfies(version, range, options);
+    }
+    // semver's `parseOptions`: no options, `loose` for a non-object, or the object's flags.
+    let flags = 0;
+    if (options) {
+      flags =
+        typeof options !== 'object'
+          ? 1
+          : (options.loose ? 1 : 0) | (options.includePrerelease ? 2 : 0);
+    }
+    const key = `${flags}${range}`;
+    let parsed = ranges.get(key);
+    if (parsed === undefined) {
+      try {
+        parsed = new Range(range, SEMVER_RANGE_OPTIONS[flags]);
+      } catch {
+        parsed = null;
+      }
+      if (ranges.size >= SEMVER_RANGE_CACHE_MAX) {
+        ranges.clear();
+      }
+      ranges.set(key, parsed);
+    }
+    return parsed === null ? false : parsed.test(version);
+  };
+  wrapped.npmReflinkSatisfies = true;
+  return wrapped;
+}
+
+// The major version of the package `name` that `base` resolves, or `null`.
+function resolvedMajor(name, base) {
+  try {
+    const pkg = require(require.resolve(`${name}/package.json`, { paths: [base] }));
+    const major = Number.parseInt(String(pkg.version), 10);
+    return Number.isInteger(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
+// Wraps `fromUrl` on each `hosted-git-info` that npm's copies of `npm-package-arg` load, and
+// `satisfies` on each semver 7 npm's resolution code loads. Both are looked up on the export at
+// each call, so wrapping works whenever it happens. Idempotent.
+let resolutionWrappersInstalled = false;
+function installResolutionWrappers(path, npmDir) {
+  if (resolutionWrappersInstalled) {
+    return;
+  }
+  resolutionWrappersInstalled = true;
+  const dirOf = (name, base) => {
+    try {
+      return path.dirname(require.resolve(`${name}/package.json`, { paths: [base] }));
+    } catch {
+      return null;
+    }
+  };
+  const bases = new Set([npmDir]);
+  for (const name of ['pacote', '@npmcli/arborist', 'npm-pick-manifest', 'npm-package-arg']) {
+    const dir = dirOf(name, npmDir);
+    if (dir) {
+      bases.add(dir);
+    }
+  }
+  for (const name of ['pacote', '@npmcli/arborist', 'npm-pick-manifest']) {
+    const dir = dirOf(name, npmDir);
+    const npa = dir && dirOf('npm-package-arg', dir);
+    if (npa) {
+      bases.add(npa);
+    }
+  }
+  const wrapped = { 'hosted-git-info': 0, semver: 0 };
+  const wrapEach = (name, majors, wrap) => {
+    const seen = new Set();
+    for (const base of bases) {
+      let modPath;
+      try {
+        modPath = require.resolve(name, { paths: [base] });
+      } catch {
+        continue;
+      }
+      if (seen.has(modPath)) {
+        continue;
+      }
+      seen.add(modPath);
+      if (!majors.has(resolvedMajor(name, base))) {
+        continue;
+      }
+      try {
+        if (wrap(require(modPath))) {
+          wrapped[name] += 1;
+        }
+      } catch (err) {
+        debugLog(`resolution wrappers: ${name}: ${err && err.message}`);
+      }
+    }
+  };
+  wrapEach('hosted-git-info', HOSTED_GIT_MAJORS, (hosted) => {
+    if (typeof hosted.fromUrl !== 'function' || hosted.fromUrl.npmReflinkHostedGit) {
+      return false;
+    }
+    hosted.fromUrl = wrapHostedGitFromUrl(hosted.fromUrl);
+    return true;
+  });
+  wrapEach('semver', new Set([7]), (semver) => {
+    if (
+      typeof semver.satisfies !== 'function' ||
+      semver.satisfies.npmReflinkSatisfies ||
+      typeof semver.Range !== 'function'
+    ) {
+      return false;
+    }
+    semver.satisfies = wrapSemverSatisfies(semver.satisfies, semver.Range);
+    return true;
+  });
+  debugLog(
+    `resolution wrappers: hosted-git-info=${wrapped['hosted-git-info']} semver=${wrapped.semver}`,
+  );
+}
+
+// `npm-pick-manifest` 9 to 12 reads these options, and returns a manifest from the packument's
+// `versions`, `stagedVersions` or `policyRestrictions`, normalized in place, unless `avoid` or
+// `avoidStrict` makes it return a copy. The key of a pick it returns the same object for, as long as
+// the packument doesn't change, or `null`. npm's code changes no packument and no field of a
+// manifest a pick reads (`deprecated`, `engines`).
+function pickCacheKey(wanted, opts) {
+  if (!opts || typeof opts !== 'object' || opts.avoid || opts.avoidStrict) {
+    return null;
+  }
+  const tag = (value) =>
+    value === undefined
+      ? 'u'
+      : value === null
+        ? 'n'
+        : typeof value === 'string'
+          ? `s${value}`
+          : null;
+  const { defaultTag, before, nodeVersion, npmVersion, includeStaged } = opts;
+  let beforeKey;
+  if (!before) {
+    beforeKey = 'f';
+  } else if (typeof before === 'string' || typeof before === 'number' || before instanceof Date) {
+    beforeKey = `t${+new Date(before)}`;
+  } else {
+    return null;
+  }
+  const parts = [tag(wanted), tag(defaultTag), tag(nodeVersion), tag(npmVersion)];
+  if (parts.includes(null)) {
+    return null;
+  }
+  parts.push(beforeKey, includeStaged ? '1' : '0');
+  return JSON.stringify(parts);
+}
+
+// `pick` (`npm-pick-manifest`'s export, or a wrapper of it) that returns the manifest it returned
+// before for the same packument object and `pickCacheKey`. It returns no copy, and throws anew.
+function cachePicks(pick) {
+  const picks = new WeakMap();
+  return function npmReflinkPickManifest(packument, wanted, opts = {}) {
+    const key = packument && typeof packument === 'object' ? pickCacheKey(wanted, opts) : null;
+    if (key === null) {
+      return pick(packument, wanted, opts);
+    }
+    let byKey = picks.get(packument);
+    const known = byKey && byKey.get(key);
+    if (known !== undefined) {
+      return known;
+    }
+    const picked = pick(packument, wanted, opts);
+    if (picked && typeof picked === 'object') {
+      if (!byKey) {
+        byKey = new Map();
+        picks.set(packument, byKey);
+      }
+      byKey.set(key, picked);
+    }
+    return picked;
+  };
+}
+
 // Wraps `npm-pick-manifest` and `npm-registry-fetch` in `require.cache` before `pacote` loads.
 // Idempotent across calls; `attachPackumentIndexRuntime` wires up the worker queue and debug stats
 // once `installExtractHook` starts.
@@ -8494,7 +8746,8 @@ function installPackumentIndexHook(fs, path, npmDir) {
       pickWrapped = true;
       continue;
     }
-    const wrappedPick = function npmReflinkPickManifest(packument, wanted, opts = {}) {
+    // Resolution Prefetch and Arborist pick the same versions from the same packument objects.
+    const wrappedPick = cachePicks((packument, wanted, opts) => {
       const idxState = packument && typeof packument === 'object' ? indexedPackuments.get(packument) : null;
       if (!idxState) {
         return origPick(packument, wanted, opts);
@@ -8519,7 +8772,7 @@ function installPackumentIndexHook(fs, path, npmDir) {
         return normalizeBin(copy);
       }
       return normalizeBin(realManifest);
-    };
+    });
     Object.assign(wrappedPick, origPick);
     wrappedPick.npmReflinkPackumentIndex = true;
     if (require.cache[pickPath]) {
@@ -8707,6 +8960,7 @@ function installExtractHook(
   postResolve = null,
 ) {
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
+  installResolutionWrappers(path, npmDir);
   let pacote;
   let getFetcher;
   let pacotePath;
@@ -9261,14 +9515,14 @@ function installExtractHook(
         }
         const saveFormat =
           arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
-        let lockText;
+        let lockJson;
         try {
-          lockText = tree.meta.toString({ format: saveFormat });
+          lockJson = tree.meta.toString({ format: saveFormat });
         } catch (err) {
           return why_(`lockfile: ${err && err.message}`);
         }
         const facts = postResolveTreeFacts(tree, { linked });
-        lockText += `\0${JSON.stringify(facts)}`;
+        const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
         // What `bin-links` normalizes each `hoisted` package it links with
         // (`postResolveNormalizeBins`).
         let normalizeBin = null;
@@ -9293,7 +9547,7 @@ function installExtractHook(
             return why_(`audit: ${err && err.message}`);
           }
         }
-        return { lockText, saveFormat, audit, normalizeBin };
+        return { lockText, lockJson, saveFormat, audit, normalizeBin };
       };
       let prepared;
       try {
@@ -9304,7 +9558,7 @@ function installExtractHook(
       if (prepared.why) {
         return decline(prepared.why);
       }
-      const { lockText, saveFormat, audit, normalizeBin } = prepared;
+      const { lockText, lockJson, saveFormat, audit, normalizeBin } = prepared;
       // reify audits the same tree again (`[_submitQuickAudit]`) once the run declines: it gets
       // the audit already under way instead of sending the request twice.
       const declineAfterAudit = (why) => {
@@ -9343,16 +9597,14 @@ function installExtractHook(
           log.warn('deprecated', `${id}: ${message}`);
         }
       }
-      if (normalizeBin) {
-        postResolveNormalizeBins(result, tree, normalizeBin);
-      }
+      const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
       // reify's `[_saveIdealTree]`, with no package named, removed or updated: only the lockfile.
       const usePackageLock =
         typeof arb[Symbol.for('usePackageLock')] === 'boolean'
           ? arb[Symbol.for('usePackageLock')]
           : arb.options.usePackageLock;
       if (options.save !== false && usePackageLock) {
-        await tree.meta.save({ format: saveFormat });
+        await saveLockfileText(tree.meta, { format: saveFormat }, binsChanged ? null : lockJson);
       }
       arb.diff = postResolveDiff(result, tree);
       // As reify then does, so the install's funding count leaves the skipped nodes out.
@@ -12475,6 +12727,11 @@ module.exports = {
   postResolveGrant,
   postResolveTreeFacts,
   postResolveNormalizeBins,
+  saveLockfileText,
+  wrapHostedGitFromUrl,
+  wrapSemverSatisfies,
+  pickCacheKey,
+  cachePicks,
   handOffQuickAudit,
   hiddenLockfileLoadsCleanly,
   readHiddenLockfile,

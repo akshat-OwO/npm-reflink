@@ -343,6 +343,20 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         "lockfile differs\n{err}"
     );
     assert!(err.contains("resolution prefetch: started"), "{err}");
+    // The resolution wrappers are in place on this npm. A `hosted-git-info` or semver major they
+    // weren't checked against fails here instead of silently costing the speedup.
+    let wrapped = err
+        .lines()
+        .find_map(|line| line.split("resolution wrappers: ").nth(1))
+        .unwrap_or_else(|| panic!("no resolution wrappers line:\n{err}"));
+    for module in ["hosted-git-info", "semver"] {
+        let count: usize = wrapped
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(&format!("{module}=")))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        assert!(count > 0, "{module} not wrapped: {wrapped}\n{err}");
+    }
 
     // Every packument and tarball once: Arborist read the prefetched packuments, and reify's
     // extractions were Store hits on what the prefetch downloaded.
