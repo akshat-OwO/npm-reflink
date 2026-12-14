@@ -11276,22 +11276,21 @@ assert.deepEqual(postResolveTreeFacts(ordered, { linked: true }), {
 });
 assert.deepEqual(postResolveTreeFacts(ordered), { inert: [] });
 
-// A node resolved from a full packument has its manifest's `scripts` and no `hasInstallScript`;
-// one loaded from the lockfile has the flag and no `scripts`. Only the first kind is passed on.
+// A node loaded from the lockfile carries `hasInstallScript` itself; one resolved from a full
+// packument has its manifest's `scripts` instead, which reify replaces with the unpacked ones.
+// Only the first kind is passed on.
 const installScripts = makeTree([
   node('node_modules/prebuilt', { package: { scripts: { install: 'node-gyp rebuild' } } }),
-  node('node_modules/pre', { package: { scripts: { preinstall: 'x', test: 'y' } } }),
-  node('node_modules/post', { package: { scripts: { postinstall: 'x' } } }),
   node('node_modules/locked', { package: { hasInstallScript: true } }),
   node('node_modules/both', { package: { hasInstallScript: true, scripts: { install: 'x' } } }),
-  node('node_modules/other', { package: { scripts: { prepare: 'x', install: '' } } }),
-  node('node_modules/ln', { isLink: true, package: { scripts: { install: 'x' } } }),
-  node('packages/ws', { isWorkspace: true, package: { scripts: { install: 'x' } } }),
+  node('node_modules/unflagged', { package: { hasInstallScript: false } }),
+  node('node_modules/ln', { isLink: true, package: { hasInstallScript: true } }),
+  node('packages/ws', { isWorkspace: true, package: { hasInstallScript: true } }),
 ]);
 assert.deepEqual(postResolveTreeFacts(installScripts, { linked: true }), {
   manifestIntegrity: {},
   inert: [],
-  manifestInstallScript: ['node_modules/prebuilt', 'node_modules/pre', 'node_modules/post'],
+  flaggedInstallScript: ['node_modules/locked', 'node_modules/both'],
 });
 assert.deepEqual(postResolveTreeFacts(installScripts), { inert: [] });
 

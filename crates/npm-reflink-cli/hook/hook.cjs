@@ -5028,15 +5028,16 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
 // from the lockfile) to it: `#saveLinkedHiddenLockfile` records a store package's `integrity`
 // only from there. `depOrder` (also `linked` only, and only when not empty) maps each node whose
 // dependency maps are in another key order than the lockfile saves them (a packument's manifest
-// keeps its publisher's order) to that order (`postResolveDepOrder`). `manifestInstallScript`
-// (also `linked` only, and only when not empty) lists the nodes whose `hasInstallScript` comes
-// only from their manifest's `scripts`: reify reads a store package's scripts back from its
-// unpacked `package.json`, so the Hidden Lockfile takes the flag from there.
+// keeps its publisher's order) to that order (`postResolveDepOrder`). `flaggedInstallScript`
+// (also `linked` only, and only when not empty) lists the nodes whose package itself carries
+// `hasInstallScript` (one Arborist loaded from the lockfile): reify reads every other store
+// package's scripts back from its unpacked `package.json`, so the Fast-Path takes the flag from
+// there instead of from the lockfile, which also counts a manifest's `scripts`.
 function postResolveTreeFacts(tree, { linked = false } = {}) {
   const inert = [];
   const manifestIntegrity = {};
   const depOrder = {};
-  const manifestInstallScript = [];
+  const flaggedInstallScript = [];
   const compareKeys = linked ? lockfileKeyCompare(tree) : null;
   for (const node of tree.inventory.values()) {
     if (node === tree || node.isProjectRoot) {
@@ -5054,8 +5055,8 @@ function postResolveTreeFacts(tree, { linked = false } = {}) {
     if (order) {
       depOrder[location] = order;
     }
-    if (linked && !node.isLink && !node.isWorkspace && manifestOnlyInstallScript(node.package)) {
-      manifestInstallScript.push(location);
+    if (linked && !node.isLink && !node.isWorkspace && node.package && node.package.hasInstallScript) {
+      flaggedInstallScript.push(location);
     }
   }
   if (!linked) {
@@ -5065,21 +5066,10 @@ function postResolveTreeFacts(tree, { linked = false } = {}) {
   if (Object.keys(depOrder).length > 0) {
     facts.depOrder = depOrder;
   }
-  if (manifestInstallScript.length > 0) {
-    facts.manifestInstallScript = manifestInstallScript;
+  if (flaggedInstallScript.length > 0) {
+    facts.flaggedInstallScript = flaggedInstallScript;
   }
   return facts;
-}
-
-// Whether `node.hasInstallScript` (`node.js`), which the lockfile records, holds only because of
-// the `preinstall`, `install` or `postinstall` script in `pkg`, the manifest Arborist resolved the
-// node from: a node loaded from the lockfile carries `hasInstallScript` and no `scripts`.
-function manifestOnlyInstallScript(pkg) {
-  if (!pkg || pkg.hasInstallScript) {
-    return false;
-  }
-  const { scripts } = pkg;
-  return Boolean(scripts && (scripts.install || scripts.preinstall || scripts.postinstall));
 }
 
 // The dependency maps of a node whose `edgesOut` order the store key of an

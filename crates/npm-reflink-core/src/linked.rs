@@ -74,11 +74,10 @@ pub struct LinkedPlanMeta {
     /// packument (see `ResolvedLockfile::manifest_integrity`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub store_integrity: BTreeMap<String, String>,
-    /// The `hasInstallScript` the linked Hidden Lockfile records for a store package location,
-    /// where npm takes it from the store package's unpacked `package.json`, not from the
-    /// lockfile. Empty unless a post-resolve Fast-Path Install fills it for the store packages it
-    /// materializes from a node whose flag came from its manifest's scripts alone (see
-    /// `ResolvedLockfile::manifest_install_script`).
+    /// The `hasInstallScript` the linked Hidden Lockfile records for each store package location
+    /// a Fast-Path Install materializes, which npm takes from the node's own package and the
+    /// unpacked `package.json`, not from the lockfile (see `fast_path::linked_install_scripts`).
+    /// Empty until the run has read the Store Entries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub store_install_script: BTreeMap<String, bool>,
 }

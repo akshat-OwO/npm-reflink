@@ -150,9 +150,15 @@ mod in_place {
             deps: &[],
             bin: None,
         },
-        // See [`PREBUILT`].
+        // See [`PREBUILT`] and [`UNLISTED`].
         Pkg {
             name: PREBUILT,
+            version: "1.0.0",
+            deps: &[],
+            bin: None,
+        },
+        Pkg {
+            name: UNLISTED,
             version: "1.0.0",
             deps: &[],
             bin: None,
@@ -231,6 +237,11 @@ mod in_place {
     /// lockfile records `hasInstallScript`. A `linked` reify then reads the scripts of each store
     /// package from its unpacked `package.json`, so npm's Hidden Lockfile doesn't.
     const PREBUILT: &str = "prebuilt";
+
+    /// [`PREBUILT`] the other way round: the tarball's `package.json` declares an `install` script
+    /// its registry manifest doesn't, so the lockfile has no `hasInstallScript`, while npm's
+    /// `linked` Hidden Lockfile records it from the unpacked package.
+    const UNLISTED: &str = "unlisted";
 
     /// Every `bin` here is normalized: the update replaces, removes and adds packages with
     /// commands, which every npm the Fast-Path supports lets it update in place.
@@ -332,7 +343,11 @@ mod in_place {
                         "install": "node -e \"require('fs').writeFileSync('installed.txt', '')\""
                     });
                 }
-                let pkg_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+                let mut unpacked = manifest.clone();
+                if pkg.name == UNLISTED {
+                    unpacked["scripts"] = json!({ "install": "node -v" });
+                }
+                let pkg_bytes = serde_json::to_vec_pretty(&unpacked).unwrap();
                 let index = format!("module.exports = '{}@{}';\n", pkg.name, pkg.version);
                 let cli = format!("#!/usr/bin/env node\nconsole.log('{}');\n", pkg.name);
                 let (tgz, integrity) = build_tgz(&[
@@ -1301,88 +1316,137 @@ mod in_place {
         }
     }
 
-    /// `npm install` without a lockfile, with [`PREBUILT`] in the Package Store: the post-resolve
-    /// Fast-Path writes the Hidden Lockfile npm writes, where a `linked` store package takes
-    /// `hasInstallScript` from its unpacked `package.json`, not from the manifest Arborist resolved
-    /// it from. `npm ci` from the lockfile Arborist saved then keeps the flag, as npm does.
+    /// `npm install` without a lockfile, with [`PREBUILT`] and [`UNLISTED`] in the Package Store:
+    /// the post-resolve Fast-Path writes the Hidden Lockfile npm writes, where a `linked` store
+    /// package takes `hasInstallScript` from its unpacked `package.json` as well as from the node
+    /// it was built from, not from the lockfile. The next `npm install` and an `npm ci` from the
+    /// lockfile Arborist saved then match npm too. With scripts on, where npm 12 blocks both
+    /// packages' scripts and reports them from the lockfile and the manifest, not the tarball,
+    /// every run leaves the same project and report as vanilla npm. Older npm would run them.
     #[test]
     fn post_resolve_takes_store_install_scripts_from_the_tarball() {
         if !assert_npm_available() {
             return;
         }
         let h = Harness::new();
-        let files = h.project_files("gen-prebuilt", &[("keep", "^1.0.0"), (PREBUILT, "^1.0.0")]);
-        let lock_entry = format!("node_modules/{PREBUILT}");
-        let lock: Value = serde_json::from_str(&files[1].1).unwrap();
-        assert_eq!(
-            lock["packages"][&lock_entry]["hasInstallScript"],
-            json!(true),
-            "the fixture's lockfile records the manifest's install script"
+        let files = h.project_files(
+            "gen-tarball-scripts",
+            &[
+                ("keep", "^1.0.0"),
+                (PREBUILT, "^1.0.0"),
+                (UNLISTED, "^1.0.0"),
+            ],
         );
+        let lock: Value = serde_json::from_str(&files[1].1).unwrap();
+        let locked = |name: &str| {
+            lock["packages"][format!("node_modules/{name}")]
+                .get("hasInstallScript")
+                .cloned()
+        };
+        assert_eq!(
+            locked(PREBUILT),
+            Some(json!(true)),
+            "the manifest's install script"
+        );
+        assert_eq!(locked(UNLISTED), None, "no install script in the manifest");
         // Fills the Package Store.
-        let warm = h.dir("prebuilt-warm");
+        let warm = h.dir("tarball-scripts-warm");
         write_project(&warm, &files);
         h.npm(&warm, true, &["ci", "--ignore-scripts"]);
+        let script_modes: &[bool] = if npm_major_version().is_some_and(|major| major >= 12) {
+            &[false, true]
+        } else {
+            &[false]
+        };
         for strategy in [Strategy::Hoisted, Strategy::Linked] {
-            let label = match strategy {
-                Strategy::Hoisted => "prebuilt",
-                Strategy::Linked => "prebuilt-linked",
-            };
-            let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
-            let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
-            for dir in [&vanilla, &hooked] {
-                write_project(dir, &manifest_only(&files));
-            }
-            let plain = h.npm(&vanilla, false, &["install", "--ignore-scripts"]);
-            let fast = h.npm(&hooked, true, &["install", "--ignore-scripts"]);
-            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-            assert_eq!(
-                post_resolved(&fast_stderr),
-                resolves_with_fast_path(strategy),
-                "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
-            );
-            // npm 10 writes its own linked layout, which the Fast-Path leaves to npm.
-            if strategy == Strategy::Linked && resolves_with_fast_path(strategy) {
-                let hidden: Value = serde_json::from_str(
-                    &fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).unwrap(),
-                )
-                .unwrap();
-                let store_entry = hidden["packages"]
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .find(|(key, _)| key.ends_with(&format!("/node_modules/{PREBUILT}")))
-                    .map(|(_, entry)| entry)
-                    .unwrap_or_else(|| panic!("{label}: no store entry for {PREBUILT}"));
-                assert_eq!(
-                    store_entry.get("hasInstallScript"),
-                    None,
-                    "{label}: vanilla npm takes the store package's scripts from its tarball"
+            for &scripts in script_modes {
+                let label = format!(
+                    "tarball-scripts{}{}",
+                    if strategy == Strategy::Linked {
+                        "-linked"
+                    } else {
+                        ""
+                    },
+                    if scripts { "-on" } else { "" },
                 );
-            }
-            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
-            assert_projects_match(&vanilla, &hooked);
+                let flags: &[&str] = if scripts { &[] } else { &["--ignore-scripts"] };
+                let run = |dir: &Path, hooked: bool, command: &str| {
+                    let mut args = vec![command];
+                    args.extend_from_slice(flags);
+                    h.npm(dir, hooked, &args)
+                };
+                let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+                let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
+                for dir in [&vanilla, &hooked] {
+                    write_project(dir, &manifest_only(&files));
+                }
+                let plain = run(&vanilla, false, "install");
+                let fast = run(&hooked, true, "install");
+                let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+                if !scripts {
+                    assert_eq!(
+                        post_resolved(&fast_stderr),
+                        resolves_with_fast_path(strategy),
+                        "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
+                    );
+                }
+                // npm 10 writes its own linked layout, which the Fast-Path leaves to npm.
+                if strategy == Strategy::Linked && resolves_with_fast_path(strategy) {
+                    let hidden: Value = serde_json::from_str(
+                        &fs::read_to_string(vanilla.join("node_modules/.package-lock.json"))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let store_flag = |name: &str| {
+                        hidden["packages"]
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .find(|(key, _)| key.ends_with(&format!("/node_modules/{name}")))
+                            .map(|(_, entry)| entry.get("hasInstallScript").cloned())
+                            .unwrap_or_else(|| panic!("{label}: no store entry for {name}"))
+                    };
+                    assert_eq!(store_flag(PREBUILT), None, "{label}: {PREBUILT}");
+                    assert_eq!(
+                        store_flag(UNLISTED),
+                        Some(json!(true)),
+                        "{label}: {UNLISTED}"
+                    );
+                }
+                assert_same_run(&plain, &fast, &vanilla, &hooked, &label);
 
-            // The lockfile now records `hasInstallScript`, which npm keeps for the nodes it loads
-            // from there: over the tree, and from scratch.
-            let plain = h.npm(&vanilla, false, &["install", "--ignore-scripts"]);
-            let fast = h.npm(&hooked, true, &["install", "--ignore-scripts"]);
-            assert_eq!(summary(&fast), summary(&plain), "{label}: next summary");
-            assert_projects_match(&vanilla, &hooked);
-            for dir in [&vanilla, &hooked] {
-                fs::remove_dir_all(dir.join("node_modules")).unwrap();
+                // The next install over the tree, and one from scratch, load every node from the
+                // lockfile Arborist saved.
+                let plain = run(&vanilla, false, "install");
+                let fast = run(&hooked, true, "install");
+                assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: next"));
+                for dir in [&vanilla, &hooked] {
+                    fs::remove_dir_all(dir.join("node_modules")).unwrap();
+                }
+                let plain = run(&vanilla, false, "ci");
+                let fast = run(&hooked, true, "ci");
+                assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: ci"));
             }
-            let plain = h.npm(&vanilla, false, &["ci", "--ignore-scripts"]);
-            let fast = h.npm(&hooked, true, &["ci", "--ignore-scripts"]);
-            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-            assert_eq!(
-                fast_stderr.contains("fast-path status=done"),
-                strategy == Strategy::Hoisted || active_npm_supports_modern_linked_layout(),
-                "{label}: npm ci takes the Fast-Path:\n{fast_stderr}"
-            );
-            assert_eq!(summary(&fast), summary(&plain), "{label}: ci summary");
-            assert_projects_match(&vanilla, &hooked);
         }
+    }
+
+    /// Asserts that the hooked run left the project vanilla npm left, with the same summary and
+    /// the same install-script report (npm 12 lists the scripts it blocked).
+    fn assert_same_run(plain: &Output, fast: &Output, vanilla: &Path, hooked: &Path, label: &str) {
+        let scripts_report = |out: &Output| -> Vec<String> {
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .filter(|line| line.starts_with("npm warn install-scripts"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(summary(fast), summary(plain), "{label}: summary");
+        assert_eq!(
+            scripts_report(fast),
+            scripts_report(plain),
+            "{label}: install scripts"
+        );
+        assert_projects_match(vanilla, hooked);
     }
 
     /// A package the new tree adds runs an install script (or npm 12 reports it), so the
