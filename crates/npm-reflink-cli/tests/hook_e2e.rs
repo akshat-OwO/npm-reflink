@@ -11380,11 +11380,12 @@ const hosted = require(require.resolve('hosted-git-info', { paths: [npaDir] }));
 const semver = require(require.resolve('semver', { paths: [pickDir] }));
 const pick = require(require.resolve('npm-pick-manifest', { paths: [dirOf('pacote', npmDir)] }));
 
-// A seeded generator, so a failure reproduces.
+// A seeded generator, so a failure reproduces. `Math.imul` keeps the product exact, and the high
+// bits pick the value, since an LCG's low bits cycle quickly.
 let seed = 165;
 const rand = (n) => {
-  seed = (seed * 1103515245 + 12345) % 2147483648;
-  return seed % n;
+  seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+  return Math.floor((seed * n) / 2147483648);
 };
 const attempt = (fn) => {
   try {
