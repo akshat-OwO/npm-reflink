@@ -212,14 +212,19 @@ jobs:
           labels=(main)
           if [ -n "$COMMIT" ]; then labels+=(commit); fi
           for label in "${labels[@]}"; do
+            # Cargo fingerprints workspace crates by their path inside the
+            # workspace and their mtimes, so in main's target directory the
+            # commit's older checkout looks fresh and keeps main's binary.
+            target_dir="${CARGO_TARGET_DIR}"
+            if [ "$label" != main ]; then target_dir="${CARGO_TARGET_DIR}-${label}"; fi
             (
               cd "src/${label}"
               # Each checkout's rust-toolchain.toml picks its own toolchain.
               rustup toolchain install --profile minimal
-              cargo build --release -p npm-reflink-cli
+              CARGO_TARGET_DIR="$target_dir" cargo build --release -p npm-reflink-cli
             )
             mkdir -p "bins/${label}"
-            cp "${CARGO_TARGET_DIR}/release/npm-reflink" "bins/${label}/npm-reflink"
+            cp "${target_dir}/release/npm-reflink" "bins/${label}/npm-reflink"
             "bins/${label}/npm-reflink" --version
           done
 
