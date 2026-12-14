@@ -7,7 +7,7 @@ use std::{fs, io, path::Path};
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "FFI wrapper for macOS clonefile(2), renameatx_np(2), kill(2), umask(2), and APFS extent inspection"
+    reason = "FFI wrapper for macOS clonefile(2), renameatx_np(2), kill(2), umask(2), statfs(2), and APFS extent inspection"
 )]
 pub(crate) mod macos;
 

@@ -1,4 +1,4 @@
-//! macOS APFS `clonefile(2)` FFI wrapper.
+//! macOS APFS `clonefile(2)` and `statfs(2)` FFI wrappers.
 
 use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::Path};
 
@@ -15,6 +15,27 @@ pub(crate) fn clone_path(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Returns `true` when `path` lies on an APFS volume. Any error reads as "not APFS".
+pub(crate) fn is_apfs(path: &Path) -> bool {
+    let Ok(path_c) = path_to_cstring(path) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path_c` is a valid NUL-terminated C string alive for the call, and `stat` points
+    // to writable memory sized for one `struct statfs`, which `statfs(2)` fills on success.
+    let rc = unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `statfs(2)` returned 0, so it initialized the whole struct.
+    let stat = unsafe { stat.assume_init() };
+    stat.f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|c| c.to_ne_bytes()[0])
+        .eq(*b"apfs")
 }
 
 /// Atomically exchanges two existing directory entries `a` and `b` in a single kernel operation

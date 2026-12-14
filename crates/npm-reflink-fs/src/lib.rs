@@ -1505,6 +1505,13 @@ fn probe_dir_clone(dir: &Path) -> io::Result<bool> {
     }
 }
 
+/// Threads that create directory entries at once on APFS. In a probe of 2,200 parent
+/// directories and 7,000 symlinks, 4 threads took parents from 189 to 75 ms and symlinks from
+/// 223 to 104 ms, while 8 and 10 threads were slower than 4. Btrfs and XFS got slower with any
+/// extra thread, so other filesystems keep one.
+#[cfg(target_os = "macos")]
+const APFS_DIRECTORY_ENTRY_WORKERS: usize = 4;
+
 impl PackageMaterializer for Materializer {
     fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
         Materializer::prepare_pair(self, src_dir, dst_dir, needs_clone);
@@ -1538,6 +1545,15 @@ impl PackageMaterializer for Materializer {
 
     fn hardlinks_enabled(&self) -> bool {
         Materializer::hardlinks_enabled(self)
+    }
+
+    fn directory_entry_workers(&self, dir: &Path) -> usize {
+        #[cfg(target_os = "macos")]
+        if sys::macos::is_apfs(dir) {
+            return APFS_DIRECTORY_ENTRY_WORKERS;
+        }
+        let _ = dir;
+        1
     }
 
     fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -2654,6 +2670,22 @@ mod tests {
         // The private clone directory comes from the same helper.
         let clone_dir = owner_only_tempdir_in(temp.path(), ".npm-reflink-clone-").unwrap();
         assert_eq!(mode_bits(clone_dir.path()) & 0o777, 0o700);
+    }
+
+    #[test]
+    fn directory_entry_workers_parallelize_only_on_apfs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let materializer = Materializer::new();
+        let missing = temp.path().join("missing");
+        // The system temporary directory is on the APFS boot volume on every supported macOS.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            materializer.directory_entry_workers(temp.path()),
+            APFS_DIRECTORY_ENTRY_WORKERS
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(materializer.directory_entry_workers(temp.path()), 1);
+        assert_eq!(materializer.directory_entry_workers(&missing), 1);
     }
 
     #[test]

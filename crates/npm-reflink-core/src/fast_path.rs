@@ -53,6 +53,7 @@ use crate::{
     umask::Umask,
 };
 
+mod metadata_ops;
 mod prefetch_session;
 
 pub use prefetch_session::{
@@ -310,6 +311,15 @@ pub trait PackageMaterializer: Send + Sync {
     /// Process umask that Materialization applies, so every file and directory the Fast-Path
     /// writes gets the mode npm would give it.
     fn umask(&self) -> Umask;
+
+    /// How many threads may create directory entries (parent directories and symlinks) inside
+    /// the staging directory `dir` at once. Extra threads speed this up only on filesystems whose
+    /// directory operations scale, so the default, and every filesystem not known to benefit,
+    /// creates them on one thread.
+    fn directory_entry_workers(&self, dir: &Path) -> usize {
+        let _ = dir;
+        1
+    }
 
     /// Returns the [`TreeCopier`] the Fast-Path's Package Store uses for Ingestion, which also
     /// decides whether new Store Entries are writable
@@ -6763,9 +6773,15 @@ fn materialize_plan_nodes(
             .push(node);
     }
 
+    // Every staging root lives in the project, so the slowest filesystem among them decides.
+    let entry_workers = staged_nm_roots
+        .values()
+        .map(|root| materializer.directory_entry_workers(root))
+        .min()
+        .unwrap_or(1);
     for (_depth, level_nodes) in by_depth {
-        // Pre-create all parent directories (`@scope`, `<parent>/node_modules`) sequentially so
-        // parallel workers never race on `create_dir_all`.
+        // Pre-create all parent directories (`@scope`, `<parent>/node_modules`) before the
+        // package workers start, so they never race on `create_dir_all`.
         let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for node in &level_nodes {
             let dst = resolve_planned_in_staged(cwd, staged_nm_roots, &node.path)?;
@@ -6774,14 +6790,24 @@ fn materialize_plan_nodes(
             }
         }
         let start = timings.as_ref().map(|_| Instant::now());
-        for parent in parent_dirs {
-            fs::create_dir_all(&parent).map_err(|source| FastPathError::Io {
-                operation: "create_dir_all",
-                path: parent.clone(),
-                source,
-            })?;
-            set_dir_mode(&parent, materializer.umask())?;
-        }
+        let parent_count = parent_dirs.len();
+        let parent_groups = group_nested_dirs(parent_dirs);
+        metadata_ops::for_each_group(
+            &parent_groups,
+            parent_count,
+            entry_workers,
+            |group| -> Result<(), FastPathError> {
+                for parent in group {
+                    fs::create_dir_all(parent).map_err(|source| FastPathError::Io {
+                        operation: "create_dir_all",
+                        path: parent.clone(),
+                        source,
+                    })?;
+                    set_dir_mode(parent, materializer.umask())?;
+                }
+                Ok(())
+            },
+        )?;
         if let (Some(t), Some(start)) = (timings.as_mut(), start) {
             t.parents += start.elapsed();
         }
@@ -6843,11 +6869,18 @@ fn materialize_plan_nodes(
         }
 
         // Create workspace symlinks (`link: true`) as relative symlinks (`reify.js#L806-L818`).
+        // Every link has its own path, and its parent was created above.
         let start = timings.as_ref().map(|_| Instant::now());
-        for (_node, dst, rel_target) in link_tasks {
-            create_dir_symlink(Path::new(&rel_target), &dst)?;
-            progress::advance(1);
-        }
+        metadata_ops::for_each_group(
+            &link_tasks,
+            link_tasks.len(),
+            entry_workers,
+            |(_node, dst, rel_target)| -> Result<(), FastPathError> {
+                create_dir_symlink(Path::new(rel_target), dst)?;
+                progress::advance(1);
+                Ok(())
+            },
+        )?;
         if let (Some(t), Some(start)) = (timings.as_mut(), start) {
             t.symlinks += start.elapsed();
         }
@@ -6861,6 +6894,26 @@ fn materialize_plan_nodes(
         }
     }
     Ok(entries)
+}
+
+/// Splits sorted directories into groups where each later directory in a group lies inside the
+/// group's first, so a group creates (and sets the mode of) a directory before any directory
+/// inside it, as one sequential pass would. Directories in different groups are never nested in
+/// one another: they can share only ancestors outside the set, which `create_dir_all` creates
+/// safely from several threads at once.
+fn group_nested_dirs(dirs: BTreeSet<PathBuf>) -> Vec<Vec<PathBuf>> {
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+    for dir in dirs {
+        // `Path` orders by component, so the directories inside another sort after it and before
+        // any directory outside it.
+        match groups.last_mut() {
+            Some(group) if group.first().is_some_and(|head| dir.starts_with(head)) => {
+                group.push(dir);
+            }
+            _ => groups.push(vec![dir]),
+        }
+    }
+    groups
 }
 
 fn write_hidden_lockfile(path: &Path, content: &str, umask: Umask) -> Result<(), FastPathError> {
@@ -7356,6 +7409,41 @@ fn relink_bins_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_nested_dirs_keeps_each_directory_with_the_ones_inside_it() {
+        // A scope sorts after its `node_modules` and before the next package's, and a name that
+        // only shares a prefix (`a-b`) is not inside `a`.
+        let dirs: BTreeSet<PathBuf> = [
+            "s/.store/a/node_modules/@x",
+            "s/.store/a/node_modules",
+            "s/.store/a-b/node_modules",
+            "s/.store/a/node_modules/@x/y/node_modules",
+            "s/.store/b/node_modules/@x",
+            "s/.store/b/node_modules/@y",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let groups = group_nested_dirs(dirs);
+        let groups: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|group| group.iter().map(|dir| dir.to_str().unwrap()).collect())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                vec![
+                    "s/.store/a/node_modules",
+                    "s/.store/a/node_modules/@x",
+                    "s/.store/a/node_modules/@x/y/node_modules",
+                ],
+                vec!["s/.store/a-b/node_modules"],
+                vec!["s/.store/b/node_modules/@x"],
+                vec!["s/.store/b/node_modules/@y"],
+            ]
+        );
+    }
 
     #[test]
     fn resolved_lockfile_payload_splits_the_tree_facts_off_the_lockfile() {
