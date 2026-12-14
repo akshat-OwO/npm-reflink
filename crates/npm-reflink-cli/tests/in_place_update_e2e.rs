@@ -909,7 +909,8 @@ mod in_place {
             fs::write(&cli, edited).unwrap();
             fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
             write_project(&dir, &two);
-            let out = h.npm(&dir, is_hooked, &["install"]);
+            let out = h.npm(&dir, is_hooked, &["install", "--timing"]);
+            assert_timing(&dir, &out);
             if is_hooked {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 assert!(
@@ -1246,6 +1247,67 @@ mod in_place {
         }
     }
 
+    fn assert_timing(dir: &Path, out: &Output) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("npm timing npm Completed in"), "{stderr}");
+        let logs = dir.with_extension("cache").join("_logs");
+        let files: Vec<_> = fs::read_dir(&logs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with("-timing.json"))
+            .collect();
+        assert_eq!(files.len(), 1, "{stderr}");
+        let report: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+        for key in ["metadata", "timers", "unfinishedTimers"] {
+            assert!(report[key].is_object(), "{report}");
+        }
+        assert!(report["timers"]["npm"].is_number(), "{report}");
+        let debug = fs::read_dir(logs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".log"))
+            .map(|p| fs::read_to_string(p).unwrap())
+            .any(|log| {
+                log.contains("Timing info written to:") && log.contains("timing npm Completed in")
+            });
+        assert!(
+            debug,
+            "missing npm timing entries in the debug log: {stderr}"
+        );
+    }
+
+    #[test]
+    fn timing_and_prefer_online_keep_the_lockfile_fast_path() {
+        if !assert_npm_available() {
+            return;
+        }
+        let h = Harness::new();
+        let old = h.project_files("gen-old", OLD);
+        for (label, args) in [
+            ("config", &["ci"][..]),
+            ("before", &["--prefer-online", "--timing", "ci"][..]),
+            ("after", &["ci", "--prefer-online", "--timing"][..]),
+        ] {
+            let vanilla = h.dir(&format!("{label}-vanilla"));
+            let hooked = h.dir(&format!("{label}-hooked"));
+            for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
+                write_project(dir, &old);
+                if label == "config" {
+                    let rc = dir.join(".npmrc");
+                    let registry = fs::read_to_string(&rc).unwrap();
+                    fs::write(rc, format!("{registry}prefer-online=true\ntiming=true\n")).unwrap();
+                }
+                let out = h.npm(dir, is_hooked, args);
+                if is_hooked {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(stderr.contains("fast-path status=done"), "{stderr}");
+                }
+                assert_timing(dir, &out);
+            }
+            assert_projects_match(&vanilla, &hooked);
+        }
+    }
+
     /// `npm install` without a lockfile or `node_modules`, with every package in the Package
     /// Store: Arborist resolves and writes `package-lock.json`, and the Fast-Path installs the
     /// whole tree, `hoisted` and `linked`.
@@ -1270,8 +1332,10 @@ mod in_place {
             for dir in [&vanilla, &hooked] {
                 write_project(dir, &manifest_only(&new));
             }
-            let plain = h.npm(&vanilla, false, &["install"]);
-            let fast = h.npm(&hooked, true, &["install"]);
+            let args = ["install", "--prefer-online", "--timing"];
+            let plain = h.npm(&vanilla, false, &args);
+            let fast = h.npm(&hooked, true, &args);
+            assert_timing(&hooked, &fast);
             let fast_stderr = String::from_utf8_lossy(&fast.stderr);
             assert_eq!(
                 post_resolved(&fast_stderr),

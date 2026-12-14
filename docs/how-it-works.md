@@ -78,6 +78,12 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
 
+### Registry checks and timing
+
+With `--prefer-online`, npm still revalidates packuments when it resolves dependencies. Neither the Fast-Path nor the Extract Hook revalidates a tarball it can reuse locally. The lockfile integrity pins the contents. If the registry would return an error for that tarball, for example because you lost access or the package was removed, npm-reflink can install it where plain npm would fail.
+
+With `--timing`, npm writes its usual `*-timing.json` file in the logs directory and prints timing lines to stderr. The timer names and durations reflect the steps npm runs during a Fast-Path Install. Phases npm-reflink replaces, such as `reify:unpack`, have no npm timer.
+
 ## Extract Hook
 
 When npm runs its normal install, the hook replaces npm's `pacote.extract` for that process.

@@ -1099,6 +1099,41 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
 // ============================================================================
 
 #[test]
+fn timing_respects_config_precedence_with_fetch_preferences() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let mut env = empty_env();
+    env.insert("npm_config_timing".to_owned(), "true".to_owned());
+    let cfg = NpmConfig::from_sources(
+        None,
+        None,
+        Some("timing=false"),
+        &env,
+        Platform::new("darwin", "arm64", None::<String>),
+    );
+    for (args, timing) in [
+        (&["--prefer-online", "--offline"][..], true),
+        (&["--no-prefer-online", "--no-timing"][..], false),
+        (&["--prefer-online=false", "--timing=false"][..], false),
+        (
+            &[
+                "--prefer-offline",
+                "--prefer-online",
+                "--no-timing",
+                "--timing",
+            ][..],
+            true,
+        ),
+    ] {
+        let decision = Eligibility::evaluate("ci", args, &cfg, &lock, &manifests);
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("{args:?}: {decision:?}");
+        };
+        assert_eq!(plan.timing, timing, "{args:?}");
+    }
+}
+
+#[test]
 fn cli_commands_and_safe_flag_allowlist() {
     let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
     let lock = Lockfile::parse(&raw).unwrap();

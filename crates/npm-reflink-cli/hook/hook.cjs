@@ -25,6 +25,10 @@ const KNOWN_PRE_FLAGS = new Set([
   '--fund',
   '--prefer-offline',
   '--no-prefer-offline',
+  '--prefer-online',
+  '--no-prefer-online',
+  '--timing',
+  '--no-timing',
   '--offline',
   '--no-offline',
   '--loglevel',
@@ -11941,7 +11945,7 @@ function installExtractHook(
     );
 
     // 8. Short-circuit npm's main entrypoint. When dependency/workspace/root lifecycle scripts or
-    //    npm 11.20+/12+ allowScripts warnings must run, load npm itself (`new Npm()`,
+    //    npm 11.20+/12+ allowScripts warnings must run, or npm must write timers, load npm itself (`new Npm()`,
     //    `await npm.load()`, `ExitHandler`) so scripts receive npm's exact `set-envs` environment,
     //    `NODE_ENV`, display/log rendering across npm 10/11/12, and loglevel handling. Otherwise
     //    write the summary line directly without npm JS startup.
@@ -11952,6 +11956,7 @@ function installExtractHook(
     const needsRootLifecycle =
       !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
     const needsNpmApi =
+      result.timing ||
       scriptPlan.length > 0 ||
       needsRootLifecycle ||
       reportableUnreviewed.length > 0 ||

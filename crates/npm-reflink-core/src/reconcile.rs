@@ -1121,6 +1121,7 @@ mod tests {
                 color: false,
                 loglevel: "notice".to_owned(),
                 progress: false,
+                timing: false,
                 script_shell: None,
                 npm_umask: 0,
                 legacy_peer_deps: false,

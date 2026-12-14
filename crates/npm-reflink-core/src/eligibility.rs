@@ -345,6 +345,7 @@ struct ConfigLayer {
     /// `progress`: `false` hides npm's progress spinner. Only the terminal display reads it, so a
     /// value npm can't parse is skipped instead of making the install ineligible.
     progress: Option<bool>,
+    timing: Option<bool>,
     loglevel: Option<ConfigValue<String>>,
     script_shell: Option<ConfigValue<Option<String>>>,
     umask: Option<ConfigValue<Umask>>,
@@ -1663,6 +1664,9 @@ pub struct Plan {
     /// progress display. npm also hides it in CI and off a TTY, which the hook checks.
     #[serde(default = "default_true")]
     pub progress: bool,
+    /// Load npm to finish its timers even when the install has no scripts.
+    #[serde(default)]
+    pub timing: bool,
     /// Effective npm `script-shell` override, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_shell: Option<String>,
@@ -3386,6 +3390,10 @@ fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
             | "--fund"
             | "--prefer-offline"
             | "--no-prefer-offline"
+            | "--prefer-online"
+            | "--no-prefer-online"
+            | "--timing"
+            | "--no-timing"
             | "--offline"
             | "--no-offline"
             | "--loglevel"
@@ -4666,6 +4674,7 @@ fn evaluate_inner<S: ReasonSink>(
         color: effective.color,
         loglevel: effective.loglevel,
         progress: effective.progress,
+        timing: effective.timing,
         script_shell: effective.script_shell,
         npm_umask: effective.npm_umask.bits(),
         legacy_peer_deps: effective.legacy_peer_deps,
@@ -5238,10 +5247,17 @@ fn apply_cli_flag<'a>(
                 });
             }
         }
-        "--prefer-offline" | "--offline" => {
+        "--timing" => {
+            state.layer.timing = Some(parse_cli_bool(flag, eq_val, true)?);
+        }
+        "--no-timing" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.timing = Some(false);
+        }
+        "--prefer-online" | "--prefer-offline" | "--offline" => {
             let _ = parse_cli_bool(flag, eq_val, true)?;
         }
-        "--no-prefer-offline" | "--no-offline" => {
+        "--no-prefer-online" | "--no-prefer-offline" | "--no-offline" => {
             reject_eq_val(flag, eq_val)?;
         }
         "--foreground-scripts" => {
@@ -5408,6 +5424,7 @@ struct EffectiveConfig {
     color: bool,
     loglevel: String,
     progress: bool,
+    timing: bool,
     script_shell: Option<String>,
     npm_umask: Umask,
     allow_remote: Option<AllowSourceMode>,
@@ -5732,6 +5749,11 @@ fn flatten_config_in<S: ReasonSink>(
     }
 
     let color = resolve_value_in(sink, &layers, "color", |l| l.color.as_ref(), true)?;
+    let timing = layers
+        .iter()
+        .filter_map(|(_, layer)| layer.timing)
+        .next_back()
+        .unwrap_or(false);
     let progress = layers
         .iter()
         .filter_map(|(_, layer)| layer.progress)
@@ -5856,6 +5878,7 @@ fn flatten_config_in<S: ReasonSink>(
         color,
         loglevel,
         progress,
+        timing,
         script_shell,
         npm_umask,
         allow_remote,
@@ -6539,6 +6562,11 @@ fn apply_config_entry(
         "color" => {
             if let Some(color) = parse_color_value(&value) {
                 layer.color = Some(ConfigValue::Valid(color));
+            }
+        }
+        "timing" => {
+            if let ConfigValue::Valid(timing) = parse_bool_value(&value, env) {
+                layer.timing = Some(timing);
             }
         }
         "progress" => {
