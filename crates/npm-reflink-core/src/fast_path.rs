@@ -6790,22 +6790,18 @@ fn materialize_plan_nodes(
             }
         }
         let start = timings.as_ref().map(|_| Instant::now());
-        let parent_count = parent_dirs.len();
-        let parent_groups = group_nested_dirs(parent_dirs);
-        metadata_ops::for_each_group(
-            &parent_groups,
-            parent_count,
+        let parent_dirs: Vec<PathBuf> = parent_dirs.into_iter().collect();
+        metadata_ops::for_each_entry(
+            &parent_dirs,
             entry_workers,
-            |group| -> Result<(), FastPathError> {
-                for parent in group {
-                    fs::create_dir_all(parent).map_err(|source| FastPathError::Io {
-                        operation: "create_dir_all",
-                        path: parent.clone(),
-                        source,
-                    })?;
-                    set_dir_mode(parent, materializer.umask())?;
-                }
-                Ok(())
+            PathBuf::as_path,
+            |parent| -> Result<(), FastPathError> {
+                fs::create_dir_all(parent).map_err(|source| FastPathError::Io {
+                    operation: "create_dir_all",
+                    path: parent.clone(),
+                    source,
+                })?;
+                set_dir_mode(parent, materializer.umask())
             },
         )?;
         if let (Some(t), Some(start)) = (timings.as_mut(), start) {
@@ -6869,12 +6865,13 @@ fn materialize_plan_nodes(
         }
 
         // Create workspace symlinks (`link: true`) as relative symlinks (`reify.js#L806-L818`).
-        // Every link has its own path, and its parent was created above.
+        // Every link's parent was created above. Links that a case-insensitive volume could
+        // treat as one entry keep their order, so the same one reports `EEXIST`.
         let start = timings.as_ref().map(|_| Instant::now());
-        metadata_ops::for_each_group(
+        metadata_ops::for_each_entry(
             &link_tasks,
-            link_tasks.len(),
             entry_workers,
+            |(_node, dst, _rel_target)| dst.as_path(),
             |(_node, dst, rel_target)| -> Result<(), FastPathError> {
                 create_dir_symlink(Path::new(rel_target), dst)?;
                 progress::advance(1);
@@ -6894,26 +6891,6 @@ fn materialize_plan_nodes(
         }
     }
     Ok(entries)
-}
-
-/// Splits sorted directories into groups where each later directory in a group lies inside the
-/// group's first, so a group creates (and sets the mode of) a directory before any directory
-/// inside it, as one sequential pass would. Directories in different groups are never nested in
-/// one another: they can share only ancestors outside the set, which `create_dir_all` creates
-/// safely from several threads at once.
-fn group_nested_dirs(dirs: BTreeSet<PathBuf>) -> Vec<Vec<PathBuf>> {
-    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
-    for dir in dirs {
-        // `Path` orders by component, so the directories inside another sort after it and before
-        // any directory outside it.
-        match groups.last_mut() {
-            Some(group) if group.first().is_some_and(|head| dir.starts_with(head)) => {
-                group.push(dir);
-            }
-            _ => groups.push(vec![dir]),
-        }
-    }
-    groups
 }
 
 fn write_hidden_lockfile(path: &Path, content: &str, umask: Umask) -> Result<(), FastPathError> {
@@ -7410,41 +7387,6 @@ fn relink_bins_in(
 mod tests {
     use super::*;
 
-    #[test]
-    fn group_nested_dirs_keeps_each_directory_with_the_ones_inside_it() {
-        // A scope sorts after its `node_modules` and before the next package's, and a name that
-        // only shares a prefix (`a-b`) is not inside `a`.
-        let dirs: BTreeSet<PathBuf> = [
-            "s/.store/a/node_modules/@x",
-            "s/.store/a/node_modules",
-            "s/.store/a-b/node_modules",
-            "s/.store/a/node_modules/@x/y/node_modules",
-            "s/.store/b/node_modules/@x",
-            "s/.store/b/node_modules/@y",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-        let groups = group_nested_dirs(dirs);
-        let groups: Vec<Vec<&str>> = groups
-            .iter()
-            .map(|group| group.iter().map(|dir| dir.to_str().unwrap()).collect())
-            .collect();
-        assert_eq!(
-            groups,
-            [
-                vec![
-                    "s/.store/a/node_modules",
-                    "s/.store/a/node_modules/@x",
-                    "s/.store/a/node_modules/@x/y/node_modules",
-                ],
-                vec!["s/.store/a-b/node_modules"],
-                vec!["s/.store/b/node_modules/@x"],
-                vec!["s/.store/b/node_modules/@y"],
-            ]
-        );
-    }
-
     /// Materializes each package as a directory holding `index.js`, and lets every staging root
     /// create directory entries on `workers` threads. A package named in `blocked` also gets a
     /// regular file named `node_modules`, where the parent of its nested packages goes.
@@ -7529,7 +7471,7 @@ mod tests {
     }
 
     /// Packages, and so parent groups at depth 2 and links at depth 1, past the count where
-    /// `metadata_ops::for_each_group` starts workers.
+    /// `metadata_ops::for_each_entry` starts workers.
     #[cfg(unix)]
     const ENTRY_GROUPS: usize = metadata_ops::METADATA_PARALLEL_MIN + 6;
 
@@ -7553,9 +7495,10 @@ mod tests {
     /// For each `NN` below [`ENTRY_GROUPS`]: the package `node_modules/aNN` with `b` and the
     /// scoped `@x/y` nested in it, and the workspace link `node_modules/@ws/wNN`. Then a link
     /// and a deeper package nested in `a00`, and a package in a second staging root,
-    /// `packages/w00/node_modules`.
+    /// `packages/w00/node_modules`. Then each of `extra`: a package at its path, or a link to
+    /// its target.
     #[cfg(unix)]
-    fn entry_workers_plan(integrity: &Integrity) -> Plan {
+    fn entry_workers_plan(integrity: &Integrity, extra: &[(&str, Option<&str>)]) -> Plan {
         let node = |path: String, kind: PlannedNodeKind| PlannedNode {
             path,
             name: "pkg".to_owned(),
@@ -7602,6 +7545,12 @@ mod tests {
             "node_modules/a00/node_modules/@x/y/node_modules/z".to_owned()
         ));
         nodes.push(pkg("packages/w00/node_modules/c".to_owned()));
+        for (path, target) in extra {
+            nodes.push(match target {
+                Some(target) => link((*path).to_owned(), (*target).to_owned()),
+                None => pkg((*path).to_owned()),
+            });
+        }
         nodes.sort_by_key(|n| (node_modules_depth(&n.path), n.path.clone()));
         Plan {
             command: InstallCommand::Ci,
@@ -7649,10 +7598,11 @@ mod tests {
         store: &Store,
         entries: &BTreeMap<Integrity, StoreEntry>,
         materializer: &EntryWorkers,
+        extra: &[(&str, Option<&str>)],
         prepare: impl FnOnce(&Path),
     ) -> (PathBuf, PathBuf, Result<(), (&'static str, PathBuf)>) {
         let integrity = *entries.keys().next().unwrap();
-        let plan = entry_workers_plan(&integrity);
+        let plan = entry_workers_plan(&integrity, extra);
         let nm = dir.join("nm");
         let ws_nm = dir.join("ws-nm");
         let roots = BTreeMap::from([
@@ -7719,7 +7669,7 @@ mod tests {
     }
 
     /// With 70 independent parent groups at depth 2 and 70 links at depth 1, a materializer
-    /// that allows 4 threads takes the parallel path in `metadata_ops::for_each_group` on any
+    /// that allows 4 threads takes the parallel path in `metadata_ops::for_each_entry` on any
     /// machine, and the staged trees match a one-thread run: the scoped and nested parents with
     /// the materializer's directory mode, and each workspace link with its relative target.
     #[cfg(unix)]
@@ -7735,7 +7685,7 @@ mod tests {
         for workers in [1, 4] {
             let m = EntryWorkers::new(workers, &[]);
             let dir = tmp.path().join(format!("workers-{workers}"));
-            let (nm, ws_nm, result) = run_entry_workers(&dir, &store, &entries, &m, |_| {});
+            let (nm, ws_nm, result) = run_entry_workers(&dir, &store, &entries, &m, &[], |_| {});
             assert_eq!(result, Ok(()), "{workers} workers");
             // The slowest staging root decides, so the materializer sees both.
             assert_eq!(
@@ -7780,7 +7730,7 @@ mod tests {
             // Links: `@ws/w10` and `@ws/w50` are already taken in the staging root.
             let m = EntryWorkers::new(workers, &[]);
             let dir = tmp.path().join(format!("links-{workers}"));
-            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, |root| {
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, &[], |root| {
                 fs::create_dir(root.join("@ws")).unwrap();
                 fs::write(root.join("@ws/w10"), "").unwrap();
                 fs::write(root.join("@ws/w50"), "").unwrap();
@@ -7799,7 +7749,7 @@ mod tests {
             // Parents: `a10` and `a50` hold a file where their `node_modules` goes.
             let m = EntryWorkers::new(workers, &["a10", "a50"]);
             let dir = tmp.path().join(format!("parents-{workers}"));
-            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, |_| {});
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, &[], |_| {});
             assert_eq!(
                 result,
                 Err(("create_dir_all", nm.join("a10/node_modules"))),
@@ -7811,6 +7761,76 @@ mod tests {
             }
             assert!(!nm.join("a00/node_modules/b").exists(), "{workers} workers");
         }
+    }
+
+    /// On a case-insensitive volume (default APFS), `@ws/W35` and `@ws/w35`, or `@Sc` and `@sc`,
+    /// name one entry. With 4 threads the spelling that lands on disk and the link that reports
+    /// `EEXIST` match a one-thread pass: the first in plan order wins. On a case-sensitive
+    /// volume both spellings exist side by side. The 4-thread run repeats because the two
+    /// scopes are created next to each other, where a race would show.
+    #[cfg(unix)]
+    #[test]
+    fn materialize_plan_nodes_parallel_case_aliases_match_a_sequential_pass() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, entries) = entry_workers_store(tmp.path());
+        fs::write(tmp.path().join("case-probe"), "").unwrap();
+        let insensitive = tmp.path().join("CASE-PROBE").exists();
+        let names = |dir: PathBuf| -> BTreeSet<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        let scopes = [
+            ("node_modules/zz", None),
+            ("node_modules/zz/node_modules/@Sc/p", None),
+            ("node_modules/zz/node_modules/@sc/q", None),
+        ];
+        let mut trees = Vec::new();
+        for (run, workers) in [1, 4, 4, 4, 4, 4, 4, 4, 4].into_iter().enumerate() {
+            // Links: the extra `@ws/W35` sorts before every `@ws/wNN`.
+            let m = EntryWorkers::new(workers, &[]);
+            let dir = tmp.path().join(format!("links-{run}"));
+            let extra = [("node_modules/@ws/W35", Some("packages/W35"))];
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, &extra, |_| {});
+            let ws = names(nm.join("@ws"));
+            if insensitive {
+                assert_eq!(
+                    result,
+                    Err(("symlink", nm.join("@ws/w35"))),
+                    "{workers} workers"
+                );
+                assert!(ws.contains("W35") && !ws.contains("w35"), "{ws:?}");
+                assert_eq!(
+                    fs::read_link(nm.join("@ws/W35")).unwrap(),
+                    Path::new("../../packages/W35")
+                );
+            } else {
+                assert_eq!(result, Ok(()), "{workers} workers");
+                assert!(ws.contains("W35") && ws.contains("w35"), "{ws:?}");
+            }
+
+            // Parents: `zz/node_modules` holds only scopes, so each spelling is its own parent.
+            let m = EntryWorkers::new(workers, &[]);
+            let dir = tmp.path().join(format!("scopes-{run}"));
+            let (nm, _, result) = run_entry_workers(&dir, &store, &entries, &m, &scopes, |_| {});
+            assert_eq!(result, Ok(()), "{workers} workers");
+            let zz = nm.join("zz/node_modules");
+            let expected: &[&str] = if insensitive {
+                &["@Sc"]
+            } else {
+                &["@Sc", "@sc"]
+            };
+            assert_eq!(
+                names(zz.clone()),
+                expected.iter().map(|s| (*s).to_owned()).collect(),
+                "{workers} workers"
+            );
+            assert!(zz.join("@Sc/p/index.js").is_file());
+            assert!(zz.join("@sc/q/index.js").is_file());
+            trees.push(entry_workers_snapshot(&nm));
+        }
+        assert!(trees.iter().all(|tree| *tree == trees[0]));
     }
 
     #[test]
