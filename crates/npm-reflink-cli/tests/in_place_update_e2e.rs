@@ -1425,6 +1425,14 @@ mod in_place {
                 }
                 let plain = run(&vanilla, false, "ci");
                 let fast = run(&hooked, true, "ci");
+                if !scripts {
+                    let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+                    assert_eq!(
+                        fast_stderr.contains("fast-path status=done"),
+                        strategy == Strategy::Hoisted || active_npm_supports_modern_linked_layout(),
+                        "{label}: npm ci takes the Fast-Path:\n{fast_stderr}"
+                    );
+                }
                 assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: ci"));
             }
         }
