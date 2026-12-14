@@ -18,7 +18,7 @@ readonly FIXTURES_DIR="${SCRIPT_DIR}/fixtures"
 readonly MANIFEST="${SCRIPT_DIR}/tree-manifest.cjs"
 readonly COMPARE="${SCRIPT_DIR}/compare-trees.cjs"
 readonly EVICT="${SCRIPT_DIR}/evict-package.cjs"
-readonly ALL_FIXTURES="hoisted workspaces scripts nested linked missing-integrity"
+readonly ALL_FIXTURES="hoisted workspaces scripts nested linked missing-integrity non-workspace-link"
 # Package added by the `add` steps to exercise the Extract Hook (`npm install <pkg>`).
 readonly ADD_SPEC="is-odd@3.0.1"
 

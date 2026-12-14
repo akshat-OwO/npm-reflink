@@ -102,14 +102,19 @@ impl OverrideSet {
 
 struct OverrideTree {
     sets: Vec<OverrideSet>,
-    /// Same-name sibling groups (`"glob@10"` and `"glob@11"` under one parent): the contexts a
-    /// package one of them reaches can end up in, which are the whole group and its parent.
-    /// npm 11 settles a package reached through two siblings on their common ancestor
-    /// (`findSpecificOverrideSet`), and npm 10 keeps the last incoming edge's set or picks one by
-    /// version (`getNodeRule`). Each list is stored once; [`Self::group_of`] points into it.
+    /// Same-name sibling groups (`"glob@10"` and `"glob@11"` under one parent) without nested
+    /// overrides: the contexts a package one of them reaches can end up in, which are the whole
+    /// group and its parent. npm 11 settles a package reached through two siblings on their common
+    /// ancestor (`findSpecificOverrideSet`), and npm 10 keeps the last incoming edge's set or picks
+    /// one by version (`getNodeRule`). Each list is stored once; [`Self::group_of`] points into it.
     groups: Vec<Vec<SetId>>,
-    /// Index into `groups` for each set with same-name siblings, `None` otherwise.
+    /// Index into `groups` for each set with childless same-name siblings, `None` otherwise.
     group_of: Vec<Option<usize>>,
+    /// Same-name sibling groups where at least one member has nested overrides and all members have
+    /// pairwise disjoint `key_range`s, so at most one rule's nested set applies to any version.
+    disjoint_nested_groups: Vec<Vec<SetId>>,
+    /// Index into `disjoint_nested_groups` for each member of such a group, `None` otherwise.
+    disjoint_nested_group_of: Vec<Option<usize>>,
 }
 
 /// How the installed npm's Arborist checks override context conflicts on shared packages with
@@ -932,6 +937,8 @@ impl OverrideTree {
             }],
             groups: Vec::new(),
             group_of: Vec::new(),
+            disjoint_nested_groups: Vec::new(),
+            disjoint_nested_group_of: Vec::new(),
         };
         // The root's own `.` value is ignored: only child sets have names.
         for (key, value) in map {
@@ -943,13 +950,18 @@ impl OverrideTree {
         Ok(Some(tree))
     }
 
-    /// Groups same-name siblings, which `getEdgeRule` tries in key order. Only rules without
-    /// nested overrides are verified: their sets differ from each other and from their parent
-    /// only in the order of rules for their own name, which [`propagate_contexts`] covers by
-    /// trying every one.
+    /// Groups same-name siblings, which `getEdgeRule` tries in key order.
+    ///
+    /// Rules without nested overrides differ from each other and from their parent only in the
+    /// order of rules for their own name, which [`propagate_contexts`] covers by trying every one.
+    /// When at least one sibling has nested overrides, the group is verified only when every
+    /// sibling has an explicit `key_range` and no two siblings' ranges intersect, so at most one
+    /// rule's nested set can apply to any node and each sibling propagates individually.
     fn same_name_groups(&mut self) -> Result<(), IneligibleReason> {
         let mut groups = Vec::new();
         let mut group_of = vec![None; self.sets.len()];
+        let mut disjoint_nested_groups = Vec::new();
+        let mut disjoint_nested_group_of = vec![None; self.sets.len()];
         for (parent, set) in self.sets.iter().enumerate() {
             for siblings in set.children_by_name.values() {
                 // An inert rule never applies ([`OverrideTree::edge_rule`] falls back if an edge
@@ -964,11 +976,30 @@ impl OverrideTree {
                 }
                 if let Some(&nested) = group.iter().find(|&&id| !self.sets[id].children.is_empty())
                 {
-                    return Err(unsupported(format!(
-                        "override `{}` has nested overrides and shares its package name with \
-                         another override at its level",
-                        self.describe(nested)
-                    )));
+                    let all_disjoint = group.iter().enumerate().all(|(i, &a)| {
+                        let Some(ra) = &self.sets[a].key_range else {
+                            return false;
+                        };
+                        group[i + 1..].iter().all(|&b| {
+                            self.sets[b]
+                                .key_range
+                                .as_ref()
+                                .is_some_and(|rb| !ra.intersects(rb))
+                        })
+                    });
+                    if !all_disjoint {
+                        return Err(unsupported(format!(
+                            "override `{}` has nested overrides and shares its package name with \
+                             another override at its level",
+                            self.describe(nested)
+                        )));
+                    }
+                    let dg_idx = disjoint_nested_groups.len();
+                    for &id in &group {
+                        disjoint_nested_group_of[id] = Some(dg_idx);
+                    }
+                    disjoint_nested_groups.push(group);
+                    continue;
                 }
                 for &id in &group {
                     group_of[id] = Some(groups.len());
@@ -978,6 +1009,8 @@ impl OverrideTree {
         }
         self.groups = groups;
         self.group_of = group_of;
+        self.disjoint_nested_groups = disjoint_nested_groups;
+        self.disjoint_nested_group_of = disjoint_nested_group_of;
         Ok(())
     }
 
@@ -1149,6 +1182,23 @@ impl OverrideTree {
                 }
             };
             if edge_range.intersects(key_range) {
+                if let Some(dg_idx) = self.disjoint_nested_group_of[rule] {
+                    for &sibling in &self.disjoint_nested_groups[dg_idx] {
+                        if sibling != rule
+                            && self.sets[sibling]
+                                .key_range
+                                .as_ref()
+                                .is_some_and(|r| edge_range.intersects(r))
+                        {
+                            return Err(unsupported(format!(
+                                "override `{}` has nested overrides and edge `{name}@{raw_spec}` \
+                                 also matches `{}`",
+                                self.describe(rule),
+                                self.describe(sibling),
+                            )));
+                        }
+                    }
+                }
                 return Ok(Some(rule));
             }
         }
@@ -1998,7 +2048,11 @@ mod tests {
                 "value `npm:c-fork@latest`",
             ),
             (
-                json!({ "c@^1": { "d": "1.0.0" }, "c@^2": "2.0.0" }),
+                json!({ "c@^1": { "d": "1.0.0" }, "c@>=1": "2.0.0" }),
+                "override `c@^1` has nested overrides and shares its package name",
+            ),
+            (
+                json!({ "c@^1": { "d": "1.0.0" }, "c": "2.0.0" }),
                 "override `c@^1` has nested overrides and shares its package name",
             ),
             (json!({ "*foo": "1.0.0" }), "override key `*foo`"),
@@ -2611,5 +2665,72 @@ mod tests {
                 "link resolved={link_resolved}"
             );
         }
+    }
+
+    #[test]
+    fn disjoint_nested_same_name_overrides_propagate_individually() {
+        let tree = json!({
+            "": { "name": "root", "dependencies": { "a": "^1", "b": "^1", "c": "^1" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "minimatch": "^3.0.4" } },
+            "node_modules/b": { "version": "1.0.0", "dependencies": { "minimatch": "^5.1.0" } },
+            "node_modules/c": { "version": "1.0.0", "dependencies": { "minimatch": "^11.0.0" } },
+            "node_modules/a/node_modules/minimatch": {
+                "version": "3.1.4",
+                "dependencies": { "brace-expansion": "^1.1.7" }
+            },
+            "node_modules/a/node_modules/brace-expansion": { "version": "1.1.16" },
+            "node_modules/b/node_modules/minimatch": {
+                "version": "5.1.9",
+                "dependencies": { "brace-expansion": "^2.0.1" }
+            },
+            "node_modules/b/node_modules/brace-expansion": { "version": "2.1.2" },
+            "node_modules/minimatch": {
+                "version": "11.0.10",
+                "dependencies": { "brace-expansion": "^5.0.0" }
+            },
+            "node_modules/brace-expansion": { "version": "5.0.8" }
+        });
+        let overrides = r#"{
+            "minimatch@3": { "brace-expansion": "^1.1.16" },
+            "minimatch@5": { "brace-expansion": "^2.1.2" },
+            "minimatch@9": { "brace-expansion": "^2.1.2" },
+            "minimatch@10": { "brace-expansion": "^5.0.8" }
+        }"#;
+        assert_eq!(verify_raw(&tree, overrides, &[]), Ok(()));
+
+        // Nested child rule is enforced for the matching major.
+        let mut wrong_nested = tree.clone();
+        wrong_nested["node_modules/b/node_modules/brace-expansion"]["version"] = json!("2.0.1");
+        assert_eq!(
+            not_satisfied_at(verify_raw(&wrong_nested, overrides, &[])),
+            (
+                "node_modules/b/node_modules/minimatch".to_owned(),
+                "brace-expansion@^2.1.2".to_owned()
+            )
+        );
+
+        // An edge matching more than one disjoint nested sibling falls back because key order
+        // decides which rule `getEdgeRule` picks.
+        let mut multi_edge = tree.clone();
+        multi_edge["node_modules/a"]["dependencies"]["minimatch"] = json!("^3.0.4 || ^5.1.0");
+        assert_unsupported(verify_raw(&multi_edge, overrides, &[]), "also matches");
+
+        // Overlapping ranges or an unqualified sibling with nested rules stay unsupported.
+        assert_unsupported(
+            verify_raw(
+                &tree,
+                r#"{ "minimatch@>=3": { "brace-expansion": "^1.1.16" }, "minimatch@5": { "brace-expansion": "^2.1.2" } }"#,
+                &[],
+            ),
+            "has nested overrides and shares its package name",
+        );
+        assert_unsupported(
+            verify_raw(
+                &tree,
+                r#"{ "minimatch": { "brace-expansion": "^1.1.16" }, "minimatch@5": "5.1.9" }"#,
+                &[],
+            ),
+            "has nested overrides and shares its package name",
+        );
     }
 }

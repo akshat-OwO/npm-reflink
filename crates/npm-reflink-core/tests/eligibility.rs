@@ -5093,7 +5093,10 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
             Eligibility::Ineligible(reason) => panic!("npm {major}: {reason}"),
         }
     };
-    let spec = |allow_remote_all| PrefetchSpec { allow_remote_all };
+    let spec = |allow_remote_all| PrefetchSpec {
+        allow_remote_all,
+        is_root: false,
+    };
     let public_raw = lock_json(
         "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
         "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
@@ -7487,6 +7490,396 @@ fn in_place_blockers_keep_an_existing_tree_with_npm() {
         assert!(
             evaluate(tmp.path()).resolvable,
             "{path}: a Hidden Lockfile without it"
+        );
+    }
+}
+
+#[test]
+fn non_workspace_file_links_and_targets_outside_node_modules() {
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+    let eval = |dir: &std::path::Path| {
+        evaluate_dir_with_integrity_dirs(
+            dir,
+            None,
+            &["ci".to_owned(), "--ignore-scripts".to_owned()],
+            platform.clone(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &IntegrityDirs::default(),
+        )
+    };
+
+    // Valid non-workspace `file:../../vendor/code` link from a workspace, plus disjoint nested
+    // same-name overrides and an unreferenced stray entry test.
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("packages/api")).unwrap();
+    fs::create_dir_all(tmp.path().join("vendor/code/bin")).unwrap();
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "dependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("vendor/code/bin/cli.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+
+    let lock = json!({
+        "name": "root",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "root", "workspaces": ["packages/*"] },
+            "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
+            "node_modules/@demo/code": { "resolved": "vendor/code", "link": true, "dev": true },
+            "packages/api": {
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "dependencies": { "@demo/code": "file:../../vendor/code" }
+            },
+            "vendor/code": {
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dev": true,
+                "bin": { "demo-code": "bin/cli.js" }
+            }
+        }
+    });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let res = eval(tmp.path());
+    match &res.decision {
+        Eligibility::Eligible(plan) => {
+            let link_node = plan
+                .nodes
+                .iter()
+                .find(|n| n.path == "node_modules/@demo/code")
+                .expect("planned non-workspace link");
+            assert!(matches!(
+                &link_node.kind,
+                PlannedNodeKind::Link { link_target } if link_target == "vendor/code"
+            ));
+            assert!(link_node.dev);
+            assert_eq!(
+                link_node.bins.get("demo-code").map(String::as_str),
+                Some("bin/cli.js")
+            );
+            assert!(
+                !plan.nodes.iter().any(|n| n.path == "vendor/code"),
+                "target directory stays in place and is not planned as a node"
+            );
+        }
+        other => panic!("expected Eligible, got {other:?}"),
+    }
+
+    // 1. Target `name` mismatch falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({ "name": "@demo/wrong", "version": "0.1.0" }))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+
+    // Restore valid name.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Target with its own `node_modules` listed in lockfile falls back.
+    let mut with_nm = lock.clone();
+    with_nm["packages"]["vendor/code/node_modules/sub"] = json!({
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/sub/-/sub-1.0.0.tgz",
+        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_nm).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+
+    // 3. Unreferenced entry outside `node_modules` keeps reporting `InvalidLocation`.
+    let mut stray = lock.clone();
+    stray["packages"]["vendor/unlinked"] = json!({ "name": "stray", "version": "1.0.0" });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&stray).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::InvalidLocation { ref path, .. })
+            if path == "vendor/unlinked"
+    ));
+
+    // 4. Target normalized path escaping root falls back.
+    let mut escaping = lock.clone();
+    escaping["packages"]["node_modules/@demo/code"]["resolved"] = json!("../outside/code");
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&escaping).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::InvalidLocation { .. })
+    ));
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // 5. Missing target directory falls back.
+    fs::remove_dir_all(tmp.path().join("vendor/code")).unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+
+    // 6. Target that is a file (tarball) rather than a directory falls back.
+    fs::write(tmp.path().join("vendor/code"), b"not-a-dir").unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+    ));
+    fs::remove_file(tmp.path().join("vendor/code")).unwrap();
+
+    // 7. Symlinked target directory pointing outside project root falls back.
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        fs::write(
+            outside.path().join("package.json"),
+            r#"{"name":"@demo/code","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("vendor/code")).unwrap();
+        assert!(matches!(
+            eval(tmp.path()).decision,
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ));
+    }
+}
+
+#[test]
+fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
+    let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let url = "https://cdn.example.com/pkg/pkg-1.0.0.tgz";
+    let platform = Platform::new("darwin", "arm64", None::<String>);
+
+    let root_manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "pkg": url }
+    })
+    .to_string();
+    let root_manifests = ProjectManifests {
+        root_format: Default::default(),
+        root: npm_reflink_core::lockfile::Manifest::parse(&root_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let root_lock_raw = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": url } },
+            "node_modules/pkg": {
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": sri
+            }
+        }
+    })
+    .to_string();
+    let root_lock = Lockfile::parse(&root_lock_raw).unwrap();
+
+    // npm 12 default (`allow-remote=none`) falls back, while `allow-remote=root` and
+    // `allow-remote=all` accept the root dependency.
+    for (rc, npm_ver, expect_ok) in [
+        ("", "12.2.3", false),
+        ("allow-remote = none\n", "12.2.3", false),
+        ("allow-remote = root\n", "12.2.3", true),
+        ("allow-remote = all\n", "12.2.3", true),
+        ("", "11.21.3", true),
+        ("", "10.9.11", true),
+    ] {
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &empty_env(), platform.clone())
+            .with_npm_version(npm_ver);
+        let res = Eligibility::evaluate("ci", &[], &cfg, &root_lock, &root_manifests);
+        if expect_ok {
+            match res {
+                Eligibility::Eligible(plan) => {
+                    let spec = plan
+                        .prefetch
+                        .get("node_modules/pkg")
+                        .expect("prefetch spec");
+                    assert!(!spec.allow_remote_all);
+                    assert!(spec.is_root);
+                }
+                other => panic!("expected Eligible for rc={rc:?} npm={npm_ver}, got {other:?}"),
+            }
+        } else {
+            assert!(
+                matches!(
+                    res,
+                    Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption {
+                        ref key,
+                        ..
+                    }) if key == "allow-remote"
+                ),
+                "expected allow-remote fallback for rc={rc:?} npm={npm_ver}, got {res:?}"
+            );
+        }
+    }
+
+    // Transitive `https://` edge is rejected under `allow-remote=root` even when root also depends
+    // on it, and accepted under `allow-remote=all`.
+    let transitive_manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "pkg": url, "mid": "1.0.0" }
+    })
+    .to_string();
+    let transitive_manifests = ProjectManifests {
+        root_format: Default::default(),
+        root: npm_reflink_core::lockfile::Manifest::parse(&transitive_manifest).unwrap(),
+        workspaces: BTreeMap::new(),
+    };
+    let transitive_lock_raw = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": url, "mid": "1.0.0" } },
+            "node_modules/mid": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/mid/-/mid-1.0.0.tgz",
+                "integrity": sri,
+                "dependencies": { "pkg": url }
+            },
+            "node_modules/pkg": {
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": sri
+            }
+        }
+    })
+    .to_string();
+    let transitive_lock = Lockfile::parse(&transitive_lock_raw).unwrap();
+    let cfg_root = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-remote = root\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_npm_version("12.2.3");
+    assert!(matches!(
+        Eligibility::evaluate("ci", &[], &cfg_root, &transitive_lock, &transitive_manifests),
+        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, .. })
+            if key == "allow-remote"
+    ));
+    let cfg_all = NpmConfig::from_sources(
+        None,
+        None,
+        Some("allow-remote = all\n"),
+        &empty_env(),
+        platform.clone(),
+    )
+    .with_npm_version("12.2.3");
+    assert!(
+        Eligibility::evaluate("ci", &[], &cfg_all, &transitive_lock, &transitive_manifests)
+            .is_eligible()
+    );
+
+    // Keep falling back for `http://`, missing integrity, `sha1-` only, `#` fragment, and `.git`.
+    for (bad_url, bad_int) in [
+        ("http://cdn.example.com/pkg/pkg-1.0.0.tgz", Some(sri)),
+        (url, None),
+        (url, Some("sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=")),
+        (
+            "https://cdn.example.com/pkg/pkg-1.0.0.tgz#deadbeef",
+            Some(sri),
+        ),
+        ("https://cdn.example.com/pkg/pkg.git", Some(sri)),
+    ] {
+        let m_str = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "pkg": bad_url }
+        })
+        .to_string();
+        let m = ProjectManifests {
+            root_format: Default::default(),
+            root: npm_reflink_core::lockfile::Manifest::parse(&m_str).unwrap(),
+            workspaces: BTreeMap::new(),
+        };
+        let mut pkg_entry = json!({ "version": "1.0.0", "resolved": bad_url });
+        if let Some(int) = bad_int {
+            pkg_entry["integrity"] = json!(int);
+        }
+        let l_raw = json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "pkg": bad_url } },
+                "node_modules/pkg": pkg_entry
+            }
+        })
+        .to_string();
+        let l = Lockfile::parse(&l_raw).unwrap();
+        assert!(
+            !Eligibility::evaluate("ci", &[], &cfg_all, &l, &m).is_eligible(),
+            "expected fallback for url={bad_url}, integrity={bad_int:?}"
         );
     }
 }

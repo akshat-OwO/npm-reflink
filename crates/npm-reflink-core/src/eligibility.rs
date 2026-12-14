@@ -1756,6 +1756,11 @@ pub struct Plan {
     /// materializes. `None` removes `bin`. Never serialized.
     #[serde(skip)]
     pub materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    /// Non-workspace `file:` link target paths whose `package.json` on disk declares `bin`, so
+    /// Hidden Lockfile formatting normalizes their `bin` entry from disk like a workspace target.
+    /// Never serialized.
+    #[serde(skip)]
+    pub(crate) link_target_bins: BTreeSet<String>,
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -1905,6 +1910,9 @@ pub struct IntegrityFetch {
 pub struct PrefetchSpec {
     /// npm 11 and 12 also pass `allowRemote: 'all'`, because `#isRegistryResolvedTarball` holds.
     pub allow_remote_all: bool,
+    /// At least one incoming edge is from the project root or a workspace (`reify.js` `_isRoot`),
+    /// needed by `pacote` under `allow-remote=root` for non-registry `https://` tarballs.
+    pub is_root: bool,
 }
 
 fn default_loglevel() -> String {
@@ -3861,6 +3869,50 @@ fn evaluate_inner<S: ReasonSink>(
         })
         .collect();
     let mut registry_urls = RegistryUrls::new(&effective);
+    let mut non_ws_link_outcomes: BTreeMap<&str, Result<ValidNonWsLink, IneligibleReason>> =
+        BTreeMap::new();
+    let mut valid_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if !entry.link
+            || loc_str.is_empty()
+            || workspace_paths.contains(loc_str)
+            || inert.contains(loc_str)
+            || should_omit(entry, &effective.omit)
+            || unsupported_bundled.contains_key(loc_str)
+        {
+            continue;
+        }
+        let Some(target_raw) = entry.resolved.as_deref() else {
+            continue;
+        };
+        if validate_contained_relpath(target_raw, loc_str).is_err() {
+            continue;
+        }
+        let target = normalize_relpath(target_raw);
+        if workspace_paths.contains(target.as_str()) {
+            continue;
+        }
+        let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
+            continue;
+        };
+        let outcome = validate_non_workspace_link(
+            loc_str,
+            &target,
+            target_entry,
+            packages,
+            &workspace_paths,
+            &inert,
+            &effective,
+            &graph,
+            cwd,
+        );
+        if outcome.is_ok() {
+            valid_non_ws_link_targets.insert(target_key.as_ref());
+        }
+        non_ws_link_outcomes.insert(loc_str, outcome);
+    }
+    let mut link_target_bins: BTreeSet<String> = BTreeSet::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -3917,10 +3969,40 @@ fn evaluate_inner<S: ReasonSink>(
             };
 
             if !workspace_paths.contains(target.as_str()) {
-                sink.report(IneligibleReason::NonWorkspaceLink {
-                    path: loc_str.to_owned(),
-                    target,
-                })?;
+                match non_ws_link_outcomes.get(loc_str) {
+                    Some(Ok(valid)) => {
+                        if valid.has_manifest_bin {
+                            link_target_bins.insert(target.clone());
+                        }
+                        let derived_name = name_from_folder(loc_str).unwrap_or_default();
+                        nodes.push(PlannedNode {
+                            path: loc_str.to_owned(),
+                            name: derived_name,
+                            version: target_entry.version.as_deref().map(str::to_owned),
+                            kind: PlannedNodeKind::Link {
+                                link_target: target,
+                            },
+                            mutable: false,
+                            in_bundle: false,
+                            has_bundle_dependencies: false,
+                            optional: entry.optional,
+                            dev: entry.dev,
+                            peer: entry.peer,
+                            dev_optional: entry.dev_optional,
+                            optional_set: Vec::new(),
+                            bins: valid.bins.clone(),
+                        });
+                    }
+                    Some(Err(reason)) => {
+                        sink.report(reason.clone())?;
+                    }
+                    None => {
+                        sink.report(IneligibleReason::NonWorkspaceLink {
+                            path: loc_str.to_owned(),
+                            target,
+                        })?;
+                    }
+                }
                 continue;
             }
 
@@ -3962,8 +4044,12 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory.
+        // Non-link, non-root, non-workspace entries must live inside a `node_modules` directory,
+        // unless a planned non-workspace `file:` link points to them.
         if !is_inside_node_modules(loc_str) {
+            if valid_non_ws_link_targets.contains(loc_str) {
+                continue;
+            }
             sink.report(IneligibleReason::InvalidLocation {
                 path: loc_str.to_owned(),
                 detail: "non-workspace package entry is outside `node_modules`".to_owned(),
@@ -4134,7 +4220,14 @@ fn evaluate_inner<S: ReasonSink>(
             continue;
         }
 
-        // Validate `resolved` is a registry tarball URL (not git, file tarball, or remote URL).
+        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`). An
+        // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
+        // entry is otherwise a registry package (`crate::integrity_lookup`).
+        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
+        let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
+
+        // Validate `resolved` is a registry tarball URL (not git, file tarball, or arbitrary remote
+        // URL) or an `https://` remote tarball with a SHA-512 integrity allowed by `allow-remote`.
         // Without `resolved`, npm extracts `<name>@<version>` from the registry for the package's
         // scope (`workspaces/arborist/lib/arborist/reify.js` `#extractOrLink`) and leaves the
         // lockfile and the Hidden Lockfile without it.
@@ -4145,8 +4238,11 @@ fn evaluate_inner<S: ReasonSink>(
                     loc_str,
                     pkg_name,
                     resolved,
+                    has_sha512_integrity,
                     &effective,
                     &mut registry_urls,
+                    &workspace_paths,
+                    graph.edges_in.get(loc_str),
                     graph.incoming_specs.get(loc_str),
                 ) {
                     Ok(fetch) => {
@@ -4172,17 +4268,13 @@ fn evaluate_inner<S: ReasonSink>(
                 }
             },
         };
-
-        // Validate SHA-512 SRI integrity (`crates/npm-reflink-core/src/store.rs#L48-L53`). An
-        // entry without one, or with only `sha1-`, gets its SHA-512 from a local source when the
-        // entry is otherwise a registry package (`crate::integrity_lookup`).
-        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
         // With the prefetch on, an entry the hook can fetch exactly as Arborist would (the same
         // conditions as `prefetch` below) is fetched on a miss that a fetch supplies
         // (`IntegrityLookup::fetches_miss`) instead of making the install ineligible.
         let fetch_on_miss = match (resolved, registry_fetch) {
             (Ok(Some(url)), Some(fetch))
                 if !blocked
+                    && !fetch.is_remote_tarball
                     && fetch.spec_is_resolved
                     && configured_registry(pkg_name, &effective)
                         == configured_registry(&folder_name, &effective) =>
@@ -4317,13 +4409,15 @@ fn evaluate_inner<S: ReasonSink>(
             && fetch.spec_is_resolved
             && derived.is_none()
             && resolved.is_some()
-            && configured_registry(pkg_name, &effective)
-                == configured_registry(&folder_name, &effective)
+            && (fetch.is_remote_tarball
+                || configured_registry(pkg_name, &effective)
+                    == configured_registry(&folder_name, &effective))
         {
             prefetch.insert(
                 loc_str.to_owned(),
                 PrefetchSpec {
                     allow_remote_all: fetch.allow_remote_all,
+                    is_root: fetch.is_root,
                 },
             );
         }
@@ -4695,6 +4789,7 @@ fn evaluate_inner<S: ReasonSink>(
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
         orphaned_extraneous,
         materialize_bin_edits,
+        link_target_bins,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
@@ -5427,6 +5522,7 @@ struct EffectiveConfig {
     timing: bool,
     script_shell: Option<String>,
     npm_umask: Umask,
+    allow_directory: Option<AllowSourceMode>,
     allow_remote: Option<AllowSourceMode>,
     allow_git: Option<AllowSourceMode>,
     registry: String,
@@ -5724,16 +5820,10 @@ fn flatten_config_in<S: ReasonSink>(
     // is retained for registry tarballs, which it exempts only when `#isRegistryResolvedTarball`
     // holds (`reify.js#L971-L987`). Resolve every key across all layers so invalid values still
     // fall back to npm.
-    for (key, getter) in [
-        (
-            "allow-directory",
-            (|l: &ConfigLayer| l.allow_directory.as_ref())
-                as fn(&ConfigLayer) -> Option<&ConfigValue<AllowSourceMode>>,
-        ),
-        ("allow-file", |l: &ConfigLayer| l.allow_file.as_ref()),
-    ] {
-        let _ = resolve_optional_value_in(sink, &layers, key, getter)?;
-    }
+    let allow_directory = resolve_optional_value_in(sink, &layers, "allow-directory", |l| {
+        l.allow_directory.as_ref()
+    })?;
+    let _ = resolve_optional_value_in(sink, &layers, "allow-file", |l| l.allow_file.as_ref())?;
     let allow_git =
         resolve_optional_value_in(sink, &layers, "allow-git", |l| l.allow_git.as_ref())?;
     let allow_remote =
@@ -5881,6 +5971,7 @@ fn flatten_config_in<S: ReasonSink>(
         timing,
         script_shell,
         npm_umask,
+        allow_directory,
         allow_remote,
         allow_git,
         registry,
@@ -8661,24 +8752,221 @@ fn check_dev_engines_in<S: ReasonSink>(
 // Registry URL & Path Containment Validation
 // ============================================================================
 
+/// Verified metadata for an eligible non-workspace `file:` directory link.
+struct ValidNonWsLink {
+    bins: BTreeMap<String, String>,
+    has_manifest_bin: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_non_workspace_link(
+    loc_str: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    workspace_paths: &BTreeSet<String>,
+    inert: &BTreeSet<&str>,
+    effective: &EffectiveConfig,
+    graph: &LockfileGraph<'_>,
+    cwd: Option<&Path>,
+) -> Result<ValidNonWsLink, IneligibleReason> {
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+
+    if !is_inside_node_modules(loc_str)
+        || effective.install_strategy == InstallStrategy::Linked
+        || target.is_empty()
+        || target.split('/').any(|seg| seg == "..")
+        || target_entry.link
+        || target_entry.extraneous
+        || inert.contains(target)
+    {
+        return Err(reject());
+    }
+
+    // Fall back when the lockfile lists dependencies inside the target's own `node_modules`.
+    let nm_prefix = format!("{target}/node_modules/");
+    let has_own_nm = packages
+        .range::<str, _>((
+            std::ops::Bound::Included(nm_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&nm_prefix));
+    if has_own_nm {
+        return Err(reject());
+    }
+
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_directory
+    {
+        let root_allowed = match mode {
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let edges = graph.edges_in.get(target);
+                let specs = graph.incoming_specs.get(target);
+                let has_root_edge = edges.is_some_and(|list| {
+                    list.iter()
+                        .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+                });
+                let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
+                    e_list.iter().zip(s_list).any(|((from, _), spec)| {
+                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                    })
+                });
+                has_root_edge && !non_root_dir_edge
+            }
+            AllowSourceMode::All => true,
+        };
+        if !root_allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-directory".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses the directory link `{loc_str}` -> `{target}`"),
+                path: Some(loc_str.to_owned()),
+            });
+        }
+    }
+
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let Ok(canon_root) = std::fs::canonicalize(cwd) else {
+        return Err(reject());
+    };
+    let mut cur = cwd.to_path_buf();
+    for seg in target.split('/') {
+        cur.push(seg);
+        let Ok(canon_seg) = std::fs::canonicalize(&cur) else {
+            return Err(reject());
+        };
+        if !canon_seg.starts_with(&canon_root) {
+            return Err(reject());
+        }
+    }
+    let Ok(target_meta) = std::fs::metadata(&cur) else {
+        return Err(reject());
+    };
+    if !target_meta.is_dir() {
+        return Err(reject());
+    }
+
+    let manifest_path = cur.join("package.json");
+    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
+        return Err(reject());
+    };
+    if !canon_manifest.starts_with(&canon_root)
+        || !std::fs::metadata(&manifest_path).is_ok_and(|m| m.is_file())
+    {
+        return Err(reject());
+    }
+    let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+        return Err(reject());
+    };
+    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
+        return Err(reject());
+    };
+
+    let expected_name: Option<Cow<'_, str>> = target_entry
+        .name
+        .as_deref()
+        .map(Cow::Borrowed)
+        .or_else(|| name_from_folder(target).map(Cow::Owned));
+    if target_manifest.name.as_deref() != expected_name.as_deref() {
+        return Err(reject());
+    }
+
+    if !effective.ignore_scripts {
+        let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
+            .iter()
+            .any(|ev| target_manifest.scripts.contains_key(*ev));
+        let has_gyp = cur.join("binding.gyp").is_file()
+            && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
+        if target_entry.has_install_script || has_manifest_script || has_gyp {
+            return Err(reject());
+        }
+    }
+
+    let pkg_name = target_manifest
+        .name
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| target_entry.name.as_deref().map(str::to_owned))
+        .or_else(|| name_from_folder(target))
+        .unwrap_or_else(|| name_from_folder(loc_str).unwrap_or_default());
+    let lock_bins = target_entry.normalized_bins(Some(&pkg_name));
+    let manifest_bins = target_manifest
+        .bin
+        .as_ref()
+        .map(|b| crate::lockfile::normalize_bin_field(b, Some(&pkg_name)));
+    if manifest_bins.as_ref().unwrap_or(&BTreeMap::new()) != &lock_bins {
+        return Err(reject());
+    }
+
+    Ok(ValidNonWsLink {
+        bins: lock_bins,
+        has_manifest_bin: target_manifest.bin.is_some(),
+    })
+}
+
+fn is_file_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
+        match rest.rfind('@') {
+            Some(at) if at > 0 => &rest[at + 1..],
+            _ => return false,
+        }
+    } else {
+        trimmed
+    };
+    let lower = inner.to_ascii_lowercase();
+    lower.starts_with("file:") || lower.starts_with("link:")
+}
+
+fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {
+    let trimmed = spec.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
+        match rest.rfind('@') {
+            Some(at) if at > 0 => rest[at + 1..].trim(),
+            _ => return None,
+        }
+    } else {
+        trimmed
+    };
+    let lower = inner.to_ascii_lowercase();
+    if !lower.starts_with("https://") || inner.contains('#') {
+        return None;
+    }
+    let parsed = ParsedHttpUrl::parse(inner)?;
+    if parsed.path.ends_with(".git") {
+        return None;
+    }
+    Some(inner)
+}
+
 /// Validates that `resolved` is a registry tarball URL (not git, file tarball, or arbitrary remote
-/// URL), mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
-/// (`#isRegistryResolvedTarball`) and `workspaces/arborist/lib/node.js#L590-L600`
-/// (`isRegistryDependency`).
+/// URL) or an `https://` remote tarball URL with SHA-512 integrity allowed by `allow-remote`,
+/// mirroring `workspaces/arborist/lib/arborist/reify.js#L971-L987`
+/// (`#isRegistryResolvedTarball`), `workspaces/arborist/lib/node.js#L590-L600`
+/// (`isRegistryDependency`), and `build-ideal-tree.js` (`#checkAllow`).
 ///
 /// Returns how Arborist fetches the entry, for [`PrefetchSpec`].
+#[allow(clippy::too_many_arguments)]
 fn validate_registry_resolved<'e>(
     loc: &str,
     pkg_name: &str,
     resolved: &str,
+    has_sha512_integrity: bool,
     effective: &'e EffectiveConfig,
     urls: &mut RegistryUrls<'e>,
+    workspace_paths: &BTreeSet<String>,
+    edges_in: Option<&Vec<(&str, bool)>>,
     incoming_specs: Option<&Vec<&str>>,
 ) -> Result<RegistryFetch, IneligibleReason> {
-    check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
-
     // Must be an `http://` or `https://` URL (rejects `git+...`, `git://`, `file:...`, etc.).
     let Some(resolved_url) = ParsedHttpUrl::parse(resolved) else {
+        check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -8688,12 +8976,112 @@ fn validate_registry_resolved<'e>(
 
     // Reject git URLs hosted over HTTPS (e.g. `https://github.com/foo/bar.git#deadbeef`).
     if resolved_url.path.ends_with(".git") || resolved.contains('#') {
+        check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
             detail: "resolved URL appears to be a git repository".to_owned(),
         });
     }
+
+    let effective_url = apply_replace_registry_host_parsed(
+        &resolved_url,
+        urls.registry.as_ref(),
+        &effective.replace_registry_host,
+    );
+    let has_https_remote_edge = incoming_specs
+        .into_iter()
+        .flatten()
+        .any(|spec| is_https_remote_tarball_spec(spec).is_some());
+
+    if has_https_remote_edge {
+        // Every incoming edge must be either a registry spec or an `https://` tarball URL matching
+        // `resolved`, and `resolved` must be HTTPS with a SHA-512 integrity.
+        for &spec in incoming_specs.into_iter().flatten() {
+            if let Some(url) = is_https_remote_tarball_spec(spec) {
+                let same_url = ParsedHttpUrl::parse(url).is_some_and(|u| u == resolved_url);
+                if !same_url {
+                    return Err(IneligibleReason::NonRegistryResolved {
+                        path: loc.to_owned(),
+                        resolved: Some(resolved.to_owned()),
+                        detail: format!(
+                            "incoming dependency spec `{spec}` does not match resolved URL"
+                        ),
+                    });
+                }
+            } else if is_non_registry_spec(spec) {
+                return Err(IneligibleReason::NonRegistryResolved {
+                    path: loc.to_owned(),
+                    resolved: Some(resolved.to_owned()),
+                    detail: format!("incoming dependency spec `{spec}` is not a registry spec"),
+                });
+            }
+        }
+
+        if resolved_url.scheme != "https" {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "remote tarball URL must use https://".to_owned(),
+            });
+        }
+        if !has_sha512_integrity {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "remote tarball URL requires a SHA-512 integrity".to_owned(),
+            });
+        }
+        if effective_url.as_ref() != Some(&resolved_url) {
+            return Err(IneligibleReason::NonRegistryResolved {
+                path: loc.to_owned(),
+                resolved: Some(resolved.to_owned()),
+                detail: "`replace-registry-host` may rewrite remote tarball URL".to_owned(),
+            });
+        }
+
+        let allow_remote_mode = if effective.npm_major.is_some_and(|major| major < 12) {
+            effective.allow_remote.unwrap_or(AllowSourceMode::All)
+        } else {
+            effective.allow_remote.unwrap_or(AllowSourceMode::None)
+        };
+        let is_root = edges_in.is_some_and(|edges| {
+            edges
+                .iter()
+                .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+        });
+        let allowed = match allow_remote_mode {
+            AllowSourceMode::All => true,
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let all_remote_edges_root = edges_in.zip(incoming_specs).is_some_and(|(e, s)| {
+                    e.iter().zip(s).all(|((from, _), spec)| {
+                        is_https_remote_tarball_spec(spec).is_none()
+                            || from.is_empty()
+                            || workspace_paths.contains(*from)
+                    })
+                });
+                is_root && all_remote_edges_root
+            }
+        };
+        if !allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-remote".to_owned(),
+                value: allow_remote_mode.as_str().to_owned(),
+                detail: format!("npm refuses to fetch remote tarball `{loc}` (`{resolved}`)"),
+                path: Some(loc.to_owned()),
+            });
+        }
+
+        return Ok(RegistryFetch {
+            spec_is_resolved: true,
+            allow_remote_all: false,
+            is_root,
+            is_remote_tarball: true,
+        });
+    }
+
+    check_incoming_registry_specs(loc, Some(resolved), incoming_specs)?;
 
     // Determine configured registry for this package's scope (mirroring `pickRegistry`).
     let configured_registry = configured_registry(pkg_name, effective);
@@ -8704,11 +9092,6 @@ fn validate_registry_resolved<'e>(
     // rewrite outcome is indeterminate (e.g., an internationalized or non-standard URL that Node's
     // `new URL(...)` normalizes differently), so `matches_effective_configured` stays `false` and
     // Fast-Path defers to npm.
-    let effective_url = apply_replace_registry_host_parsed(
-        &resolved_url,
-        urls.registry.as_ref(),
-        &effective.replace_registry_host,
-    );
     let matches_effective_configured = effective_url
         .as_ref()
         .zip(urls.parse(configured_registry))
@@ -8768,6 +9151,8 @@ fn validate_registry_resolved<'e>(
         allow_remote_all: effective.npm_major.is_some_and(|major| major >= 11)
             && has_incoming_edges
             && matches_effective_configured,
+        is_root: false,
+        is_remote_tarball: false,
     })
 }
 
@@ -8778,6 +9163,10 @@ struct RegistryFetch {
     spec_is_resolved: bool,
     /// `#isRegistryResolvedTarball` holds on npm 11 or 12, which then passes `allowRemote: 'all'`.
     allow_remote_all: bool,
+    /// Whether at least one incoming edge is from root or a workspace (`_isRoot`).
+    is_root: bool,
+    /// Whether the entry is a non-registry `https://` remote tarball.
+    is_remote_tarball: bool,
 }
 
 /// Whether a lockfile `resolved` names a Git repository: npm records every Git dependency as

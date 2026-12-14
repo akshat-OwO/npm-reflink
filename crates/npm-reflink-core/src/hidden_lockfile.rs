@@ -240,6 +240,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
             .workspaces
             .get(&ws_target)
             .is_some_and(|m| m.bin.is_some())
+            || plan.link_target_bins.contains(&ws_target)
         {
             if ws_bins.is_empty() {
                 entry.remove("bin");

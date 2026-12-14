@@ -11176,6 +11176,7 @@ function installExtractHook(
             ...ctx.opts,
             resolved: req.resolved,
             ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+            ...(req.isRoot ? { _isRoot: true } : {}),
             // A failure sends the install to npm, which fetches with its own retries.
             retry: { ...ctx.opts.retry, retries: 0 },
           },

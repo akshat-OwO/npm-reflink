@@ -1,0 +1,20 @@
+{
+  "name": "non-workspace-link-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "dependencies": {
+    "chalk": "2.4.2",
+    "wrap-ansi": "7.0.0"
+  },
+  "overrides": {
+    "ansi-styles@3": {
+      "color-convert": "1.9.3"
+    },
+    "ansi-styles@4": {
+      "color-convert": "2.0.1"
+    }
+  }
+}

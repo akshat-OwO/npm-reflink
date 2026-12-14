@@ -11748,3 +11748,646 @@ for (const [p, r, resolveds] of spellings) {
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[test]
+fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let scratch = tmp.path().join("scratch");
+    let cache_dir = tmp.path().join("npm-cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::write(scratch.join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.join("empty-global.npmrc"), "").unwrap();
+    let hook_path = write_isolated_hook(&home);
+
+    let (dep_a_tgz, dep_a_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep-a","version":"1.0.0","dependencies":{"sub-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'a';\n", 0o644),
+    ]);
+    let (dep_b_tgz, dep_b_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep-b","version":"1.0.0","dependencies":{"sub-pkg":"^2.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'b';\n", 0o644),
+    ]);
+    let (sub_1_tgz, sub_1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"sub-pkg","version":"1.2.0","dependencies":{"leaf-pkg":"^1.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+    let (sub_2_tgz, sub_2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"sub-pkg","version":"2.3.0","dependencies":{"leaf-pkg":"^2.0.0"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 2;\n", 0o644),
+    ]);
+    let (leaf_1_tgz, leaf_1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"1.1.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf1';\n", 0o644),
+    ]);
+    let (leaf_2_tgz, leaf_2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-pkg","version":"2.2.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf2';\n", 0o644),
+    ]);
+
+    for (int, bytes) in [
+        (&dep_a_int, &dep_a_tgz),
+        (&dep_b_int, &dep_b_tgz),
+        (&sub_1_int, &sub_1_tgz),
+        (&sub_2_int, &sub_2_tgz),
+        (&leaf_1_int, &leaf_1_tgz),
+        (&leaf_2_int, &leaf_2_tgz),
+    ] {
+        write_cacache_blob(&cache_dir, int, bytes);
+    }
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/dep-a/-/dep-a-1.0.0.tgz".to_owned(), dep_a_tgz);
+    routes.insert("/dep-b/-/dep-b-1.0.0.tgz".to_owned(), dep_b_tgz);
+    routes.insert("/sub-pkg/-/sub-pkg-1.2.0.tgz".to_owned(), sub_1_tgz);
+    routes.insert("/sub-pkg/-/sub-pkg-2.3.0.tgz".to_owned(), sub_2_tgz);
+    routes.insert("/leaf-pkg/-/leaf-pkg-1.1.0.tgz".to_owned(), leaf_1_tgz);
+    routes.insert("/leaf-pkg/-/leaf-pkg-2.2.0.tgz".to_owned(), leaf_2_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let init_project = |dir: &Path| {
+        fs::create_dir_all(dir.join("packages/api")).unwrap();
+        fs::create_dir_all(dir.join("vendor/code/bin")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "root",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": {
+                    "dep-a": "^1.0.0",
+                    "dep-b": "^1.0.0"
+                },
+                "overrides": {
+                    "sub-pkg@1": { "leaf-pkg": "1.1.0" },
+                    "sub-pkg@2": { "leaf-pkg": "2.2.0" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/api/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "devDependencies": {
+                    "@demo/code": "file:../../vendor/code"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/bin/cli.js"),
+            "#!/usr/bin/env node\nconsole.log('ok');\n",
+        )
+        .unwrap();
+
+        let lock = serde_json::json!({
+            "name": "root",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "root",
+                    "workspaces": ["packages/*"],
+                    "dependencies": {
+                        "dep-a": "^1.0.0",
+                        "dep-b": "^1.0.0"
+                    }
+                },
+                "node_modules/@demo/api": { "resolved": "packages/api", "link": true },
+                "node_modules/@demo/code": { "resolved": "vendor/code", "link": true, "dev": true },
+                "node_modules/dep-a": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/dep-a/-/dep-a-1.0.0.tgz"),
+                    "integrity": dep_a_int.to_sri(),
+                    "dependencies": { "sub-pkg": "^1.0.0" }
+                },
+                "node_modules/dep-a/node_modules/leaf-pkg": {
+                    "version": "1.1.0",
+                    "resolved": registry.url("/leaf-pkg/-/leaf-pkg-1.1.0.tgz"),
+                    "integrity": leaf_1_int.to_sri()
+                },
+                "node_modules/dep-a/node_modules/sub-pkg": {
+                    "version": "1.2.0",
+                    "resolved": registry.url("/sub-pkg/-/sub-pkg-1.2.0.tgz"),
+                    "integrity": sub_1_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^1.0.0" }
+                },
+                "node_modules/dep-b": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/dep-b/-/dep-b-1.0.0.tgz"),
+                    "integrity": dep_b_int.to_sri(),
+                    "dependencies": { "sub-pkg": "^2.0.0" }
+                },
+                "node_modules/leaf-pkg": {
+                    "version": "2.2.0",
+                    "resolved": registry.url("/leaf-pkg/-/leaf-pkg-2.2.0.tgz"),
+                    "integrity": leaf_2_int.to_sri()
+                },
+                "node_modules/sub-pkg": {
+                    "version": "2.3.0",
+                    "resolved": registry.url("/sub-pkg/-/sub-pkg-2.3.0.tgz"),
+                    "integrity": sub_2_int.to_sri(),
+                    "dependencies": { "leaf-pkg": "^2.0.0" }
+                },
+                "packages/api": {
+                    "name": "@demo/api",
+                    "version": "1.0.0",
+                    "devDependencies": { "@demo/code": "file:../../vendor/code" }
+                },
+                "vendor/code": {
+                    "name": "@demo/code",
+                    "version": "0.1.0",
+                    "dev": true,
+                    "bin": { "vendor-cli": "bin/cli.js" }
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let vanilla_dir = tmp.path().join("vanilla");
+    let hook_cold_dir = tmp.path().join("hook-cold");
+    let hook_warm_dir = tmp.path().join("hook-warm");
+    init_project(&vanilla_dir);
+    init_project(&hook_cold_dir);
+    init_project(&hook_warm_dir);
+
+    let vanilla_ci = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    assert!(
+        vanilla_ci.status.success(),
+        "vanilla npm ci failed: {}",
+        String::from_utf8_lossy(&vanilla_ci.stderr)
+    );
+    let vanilla_tree = snapshot_tree(&vanilla_dir.join("node_modules"));
+
+    for (label, dir, expected_status) in [
+        ("cold-store", &hook_cold_dir, "fast-path status=done"),
+        ("warm-store", &hook_warm_dir, "fast-path status=done"),
+    ] {
+        let out = hooked_npm_cmd(dir, &scratch, &cache_dir, &store_dir, &hook_path, true)
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label} failed:\n{stderr}");
+        assert!(
+            stderr.contains(expected_status),
+            "{label} expected `{expected_status}`, got:\n{stderr}"
+        );
+        let hook_tree = snapshot_tree(&dir.join("node_modules"));
+        assert_trees_match_npm(&vanilla_tree, &hook_tree, true);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(dir.join("node_modules/@demo/code")).unwrap(),
+                std::path::PathBuf::from("../../vendor/code")
+            );
+            assert_eq!(
+                fs::read_link(dir.join("node_modules/.bin/vendor-cli")).unwrap(),
+                std::path::PathBuf::from("../@demo/code/bin/cli.js")
+            );
+        }
+
+        let vanilla_ls = isolated_npm_cmd(&vanilla_dir, &scratch, &cache_dir)
+            .args(["ls", "--all", "--json"])
+            .output()
+            .unwrap();
+        let hook_ls = isolated_npm_cmd(dir, &scratch, &cache_dir)
+            .args(["ls", "--all", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(vanilla_ls.status.code(), hook_ls.status.code());
+        let mut v_ls: serde_json::Value = serde_json::from_slice(&vanilla_ls.stdout).unwrap();
+        let mut h_ls: serde_json::Value = serde_json::from_slice(&hook_ls.stdout).unwrap();
+        // `npm ls --all --json` may include absolute project `path` at the root.
+        v_ls.as_object_mut().unwrap().remove("path");
+        h_ls.as_object_mut().unwrap().remove("path");
+        assert_eq!(h_ls, v_ls, "{label} npm ls output differed");
+    }
+
+    // `npm install` over the installed tree takes Fast-Path `noop`.
+    let noop_out = hooked_npm_cmd(
+        &hook_warm_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["install", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let noop_stderr = String::from_utf8_lossy(&noop_out.stderr);
+    assert!(noop_out.status.success(), "noop failed:\n{noop_stderr}");
+    assert!(
+        noop_stderr.contains("fast-path status=noop"),
+        "expected fast-path status=noop, got:\n{noop_stderr}"
+    );
+
+    // A non-workspace link target with an error falls back before touching `node_modules`
+    // and matches vanilla npm's exit code and state.
+    let v_miss_dir = tmp.path().join("vanilla-missing-link");
+    let h_miss_dir = tmp.path().join("hook-missing-link");
+    init_project(&v_miss_dir);
+    init_project(&h_miss_dir);
+    fs::remove_dir_all(v_miss_dir.join("vendor/code")).unwrap();
+    fs::remove_dir_all(h_miss_dir.join("vendor/code")).unwrap();
+    fs::create_dir_all(v_miss_dir.join("node_modules/sentinel")).unwrap();
+    fs::create_dir_all(h_miss_dir.join("node_modules/sentinel")).unwrap();
+    fs::write(v_miss_dir.join("node_modules/sentinel/ok.txt"), "keep").unwrap();
+    fs::write(h_miss_dir.join("node_modules/sentinel/ok.txt"), "keep").unwrap();
+
+    let v_miss = isolated_npm_cmd(&v_miss_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_miss = hooked_npm_cmd(
+        &h_miss_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_miss_err = String::from_utf8_lossy(&h_miss.stderr);
+    assert_eq!(
+        v_miss.status.code(),
+        h_miss.status.code(),
+        "exit code mismatch; vanilla:\n{}\nhook:\n{h_miss_err}",
+        String::from_utf8_lossy(&v_miss.stderr)
+    );
+    assert!(
+        h_miss_err.contains("fast-path status=fallback")
+            && h_miss_err.contains("non-workspace link"),
+        "expected non-workspace-link fallback, got:\n{h_miss_err}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&v_miss_dir.join("node_modules")),
+        &snapshot_tree(&h_miss_dir.join("node_modules")),
+        false,
+    );
+}
+
+#[test]
+fn real_npm_https_remote_tarball_parity_and_allow_remote() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let scratch = tmp.path().join("scratch");
+    let cache_dir = tmp.path().join("npm-cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::write(scratch.join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.join("empty-global.npmrc"), "").unwrap();
+    let hook_path = write_isolated_hook(&home);
+
+    let (remote_tgz, remote_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"remote-pkg","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'remote';\n", 0o644),
+    ]);
+    let (other_tgz, other_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"remote-pkg","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'tampered';\n", 0o644),
+    ]);
+    let (mid_tgz, mid_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"mid-pkg","version":"1.0.0","dependencies":{"remote-pkg":"https://cdn.example.test/remote-pkg-1.0.0.tgz"}}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'mid';\n", 0o644),
+    ]);
+
+    let _ = other_int;
+
+    let remote_url = "https://cdn.example.test/remote-pkg-1.0.0.tgz";
+    let stub = tmp.path().join("remote-stub.cjs");
+    fs::write(
+        &stub,
+        r#"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+let entry = '';
+try { entry = fs.realpathSync(process.argv[1] || ''); } catch {}
+if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) {
+  const npmDir = path.dirname(path.dirname(entry));
+  const pacoteMain = require.resolve('pacote', { paths: [npmDir] });
+  const { RemoteFetcher } = require(pacoteMain);
+  const key = Symbol.for('pacote.Fetcher._tarballFromResolved');
+  const original = RemoteFetcher.prototype[key];
+  RemoteFetcher.prototype[key] = function remoteStub() {
+    const url = String(this.resolved);
+    if (!url.startsWith('https://cdn.example.test/')) return original.call(this);
+    const prev = this.resolved;
+    this.resolved = process.env.FAKE_REMOTE_HTTP_URL;
+    try {
+      return original.call(this);
+    } finally {
+      this.resolved = prev;
+    }
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/cdn/remote-pkg-1.0.0.tgz".to_owned(), remote_tgz);
+    routes.insert("/cdn/tampered-pkg.tgz".to_owned(), other_tgz);
+    routes.insert("/mid-pkg/-/mid-pkg-1.0.0.tgz".to_owned(), mid_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+    let ok_http_url = registry.url("/cdn/remote-pkg-1.0.0.tgz");
+    let tampered_http_url = registry.url("/cdn/tampered-pkg.tgz");
+    let missing_http_url = registry.url("/cdn/missing.tgz");
+
+    let write_proj = |dir: &Path, integrity: Option<&str>, transitive: bool| {
+        fs::create_dir_all(dir).unwrap();
+        let pkg = if transitive {
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "mid-pkg": "1.0.0" }
+            })
+        } else {
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": { "remote-pkg": remote_url }
+            })
+        };
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&pkg).unwrap(),
+        )
+        .unwrap();
+        let mut remote_entry = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": remote_url
+        });
+        if let Some(int) = integrity {
+            remote_entry["integrity"] = serde_json::json!(int);
+        }
+        let mut pkgs = serde_json::Map::new();
+        pkgs.insert(
+            String::new(),
+            serde_json::json!({
+                "name": "remote-app",
+                "version": "1.0.0",
+                "dependencies": pkg["dependencies"]
+            }),
+        );
+        if transitive {
+            pkgs.insert(
+                "node_modules/mid-pkg".to_owned(),
+                serde_json::json!({
+                    "version": "1.0.0",
+                    "resolved": registry.url("/mid-pkg/-/mid-pkg-1.0.0.tgz"),
+                    "integrity": mid_int.to_sri(),
+                    "dependencies": { "remote-pkg": remote_url }
+                }),
+            );
+        }
+        pkgs.insert("node_modules/remote-pkg".to_owned(), remote_entry);
+        let lock = serde_json::json!({
+            "name": "remote-app",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": pkgs
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let stub_opt = node_options_for_hook(&stub);
+    let hooked_opt = format!("{} {stub_opt}", node_options_for_hook(&hook_path));
+
+    // 1. Warm & cold Fast-Path under `allow-remote=root` (root dependency) and `allow-remote=all`.
+    let v_dir = tmp.path().join("v-root");
+    let h_cold_dir = tmp.path().join("h-cold-root");
+    let h_warm_dir = tmp.path().join("h-warm-root");
+    let remote_sri = remote_int.to_sri();
+    write_proj(&v_dir, Some(&remote_sri), false);
+    write_proj(&h_cold_dir, Some(&remote_sri), false);
+    write_proj(&h_warm_dir, Some(&remote_sri), false);
+
+    let v_out = isolated_npm_cmd(&v_dir, &scratch, &cache_dir)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    assert!(
+        v_out.status.success(),
+        "vanilla remote ci failed: {}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    let v_tree = snapshot_tree(&v_dir.join("node_modules"));
+
+    // Cold cache (empty cache + empty store) takes prefetch -> done.
+    let empty_cache = tmp.path().join("empty-cache");
+    fs::create_dir_all(&empty_cache).unwrap();
+    let h_prefetch = isolated_npm_cmd(&h_cold_dir, &scratch, &empty_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let h_prefetch_err = String::from_utf8_lossy(&h_prefetch.stderr);
+    assert!(
+        h_prefetch.status.success(),
+        "hook prefetch remote ci failed:\n{h_prefetch_err}"
+    );
+    assert!(
+        h_prefetch_err.contains("fast-path status=prefetch")
+            && h_prefetch_err.contains("fast-path status=done"),
+        "expected prefetch then done, got:\n{h_prefetch_err}"
+    );
+    assert_trees_match_npm(
+        &v_tree,
+        &snapshot_tree(&h_cold_dir.join("node_modules")),
+        true,
+    );
+
+    // Warm store hits directly without touching the remote stub.
+    let h_warm = isolated_npm_cmd(&h_warm_dir, &scratch, &empty_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "root")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &missing_http_url)
+        .output()
+        .unwrap();
+    let h_warm_err = String::from_utf8_lossy(&h_warm.stderr);
+    assert!(h_warm.status.success(), "hook warm failed:\n{h_warm_err}");
+    assert!(
+        h_warm_err.contains("fast-path status=done"),
+        "expected fast-path status=done, got:\n{h_warm_err}"
+    );
+    assert_trees_match_npm(
+        &v_tree,
+        &snapshot_tree(&h_warm_dir.join("node_modules")),
+        true,
+    );
+
+    // 2. Tampered tarball bytes give npm's integrity error and never install unverified bytes.
+    let v_tamper = tmp.path().join("v-tamper");
+    let h_tamper = tmp.path().join("h-tamper");
+    let tamper_store = tmp.path().join("tamper-store");
+    let tamper_cache = tmp.path().join("tamper-cache");
+    let h_tamper_cache = tmp.path().join("h-tamper-cache");
+    fs::create_dir_all(&tamper_store).unwrap();
+    fs::create_dir_all(&tamper_cache).unwrap();
+    fs::create_dir_all(&h_tamper_cache).unwrap();
+    write_proj(&v_tamper, Some(&remote_sri), false);
+    write_proj(&h_tamper, Some(&remote_sri), false);
+    let v_tamper_out = isolated_npm_cmd(&v_tamper, &scratch, &tamper_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("npm_config_fetch_retries", "0")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    let h_tamper_out = isolated_npm_cmd(&h_tamper, &scratch, &h_tamper_cache)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .env("npm_config_allow_remote", "all")
+        .env("npm_config_fetch_retries", "0")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &tamper_store)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &tampered_http_url)
+        .output()
+        .unwrap();
+    assert!(!v_tamper_out.status.success());
+    assert_eq!(v_tamper_out.status.code(), h_tamper_out.status.code());
+    assert!(
+        String::from_utf8_lossy(&h_tamper_out.stderr).contains("EINTEGRITY"),
+        "expected EINTEGRITY, got:\n{}",
+        String::from_utf8_lossy(&h_tamper_out.stderr)
+    );
+    assert!(!h_tamper.join("node_modules/remote-pkg").exists());
+
+    // 3. On npm 12+, `allow-remote=none` and transitive `allow-remote=root` fail identically.
+    if npm_major_version().is_some_and(|m| m >= 12) {
+        for (label, transitive, mode) in
+            [("none", false, "none"), ("transitive-root", true, "root")]
+        {
+            let v_deny = tmp.path().join(format!("v-deny-{label}"));
+            let h_deny = tmp.path().join(format!("h-deny-{label}"));
+            write_proj(&v_deny, Some(&remote_sri), transitive);
+            write_proj(&h_deny, Some(&remote_sri), transitive);
+            let v_out = isolated_npm_cmd(&v_deny, &scratch, &cache_dir)
+                .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .env("npm_config_allow_remote", mode)
+                .env("npm_config_registry", registry.url(""))
+                .env("NODE_OPTIONS", &stub_opt)
+                .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+                .output()
+                .unwrap();
+            let h_out = isolated_npm_cmd(&h_deny, &scratch, &cache_dir)
+                .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .env("npm_config_allow_remote", mode)
+                .env("npm_config_registry", registry.url(""))
+                .env("NODE_OPTIONS", &hooked_opt)
+                .env("NPM_REFLINK_DIR", &store_dir)
+                .env("NPM_REFLINK_DEBUG", "1")
+                .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+                .output()
+                .unwrap();
+            assert!(!v_out.status.success(), "{label}: vanilla should fail");
+            assert_eq!(
+                v_out.status.code(),
+                h_out.status.code(),
+                "{label} exit code mismatch"
+            );
+            let h_err = String::from_utf8_lossy(&h_out.stderr);
+            assert!(
+                h_err.contains("EALLOWREMOTE"),
+                "{label}: expected EALLOWREMOTE in:\n{h_err}"
+            );
+        }
+    }
+}

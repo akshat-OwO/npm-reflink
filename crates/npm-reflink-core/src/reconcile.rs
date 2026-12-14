@@ -1143,6 +1143,7 @@ mod tests {
                 raw_bin_diff_checks: Box::default(),
                 orphaned_extraneous: Vec::new(),
                 materialize_bin_edits: BTreeMap::new(),
+                link_target_bins: BTreeSet::new(),
             }
         }
 
