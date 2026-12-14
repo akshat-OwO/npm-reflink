@@ -7581,9 +7581,8 @@ mod tests {
                 },
             )
         };
-        let link = |path: String, link_target: String| {
-            node(path, PlannedNodeKind::Link { link_target })
-        };
+        let link =
+            |path: String, link_target: String| node(path, PlannedNodeKind::Link { link_target });
         let mut nodes = Vec::new();
         for i in 0..ENTRY_GROUPS {
             let a = format!("node_modules/a{i:02}");
@@ -7600,7 +7599,7 @@ mod tests {
             "packages/w00".to_owned(),
         ));
         nodes.push(pkg(
-            "node_modules/a00/node_modules/@x/y/node_modules/z".to_owned(),
+            "node_modules/a00/node_modules/@x/y/node_modules/z".to_owned()
         ));
         nodes.push(pkg("packages/w00/node_modules/c".to_owned()));
         nodes.sort_by_key(|n| (node_modules_depth(&n.path), n.path.clone()));
@@ -7730,9 +7729,8 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let (store, entries) = entry_workers_store(tmp.path());
-        let mode = |path: PathBuf| {
-            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
-        };
+        let mode =
+            |path: PathBuf| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
         let mut trees = Vec::new();
         for workers in [1, 4] {
             let m = EntryWorkers::new(workers, &[]);

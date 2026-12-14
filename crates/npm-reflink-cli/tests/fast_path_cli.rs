@@ -2296,8 +2296,7 @@ fn failed_parallel_links_leave_no_staged_tree() {
         inner: Materializer::new(),
         staged: Mutex::default(),
     };
-    let err = run_fast_path(&opts, &m)
-        .expect_err("a taken link path must fail the run");
+    let err = run_fast_path(&opts, &m).expect_err("a taken link path must fail the run");
     let message = err.to_string();
     assert!(
         message.contains("`symlink`") && message.contains("@ws/w10`"),
