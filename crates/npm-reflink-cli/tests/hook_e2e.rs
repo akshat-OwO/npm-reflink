@@ -6338,6 +6338,271 @@ fn real_npm_invalid_peer_edges_match_npm() {
     eprintln!("{}", report.join("\n"));
 }
 
+/// npm 10 and npm 11.0–11.1 give a package's edges the override set the package had when it
+/// loaded. `loadVirtual` loads `peer-mid` and `peer-mid-inner` before `peer-plugin`, so the
+/// nested override `peer-plugin > peer-lib` never reaches their peers. npm then warns `ERESOLVE
+/// overriding peer dependency` once for each, or rejects the install under `strict-peer-deps`.
+/// npm 11.2+ applies the override and prints nothing. The hook must print what plain npm prints,
+/// warning by warning, and give the same exit code, tree and lockfiles. Where npm warns, the
+/// post-resolve Fast-Path installs the tree npm resolved. Where the peers hold (a valid peer,
+/// `legacy-peer-deps`, or npm 11.2+), the Fast-Path installs it directly. `--loglevel=error` hides
+/// the warnings on both sides. npm writes each lockfile. 22 npm launches: 4 lockfiles, then plain
+/// npm and the hook for 9 runs, since only npm's own resolver shows which runtimes warn.
+#[test]
+fn real_npm_nested_peer_override_warnings_match_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let pkg = |name: &str, ver: &str, extra: serde_json::Value| {
+        let mut manifest = serde_json::json!({ "name": name, "version": ver });
+        for (k, v) in extra.as_object().unwrap() {
+            manifest[k] = v.clone();
+        }
+        let (tgz, int) = build_tgz(&[("package.json", manifest.to_string().as_bytes(), 0o644)]);
+        (name.to_owned(), ver.to_owned(), manifest, tgz, int)
+    };
+    let peer = || serde_json::json!({ "peer-lib": "^1.0.0" });
+    let pkgs = vec![
+        pkg("peer-lib", "1.0.0", serde_json::json!({})),
+        pkg("peer-lib", "2.0.0", serde_json::json!({})),
+        pkg(
+            "peer-mid",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "peer-mid-inner": "1.0.0" },
+                "peerDependencies": peer(),
+            }),
+        ),
+        pkg(
+            "peer-mid-inner",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": peer() }),
+        ),
+        pkg(
+            "peer-plugin",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "peer-mid": "1.0.0" },
+                "peerDependencies": peer(),
+            }),
+        ),
+    ];
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        let mut packs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for (name, ver, manifest, tgz, int) in &pkgs {
+            let path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(path.clone(), tgz.clone());
+            let mut v = manifest.clone();
+            v["dist"] = serde_json::json!({
+                "tarball": format!("{base}{path}"),
+                "integrity": int.to_sri(),
+            });
+            let pack = packs.entry(name.clone()).or_insert_with(
+                || serde_json::json!({ "name": name, "versions": {}, "dist-tags": {} }),
+            );
+            pack["versions"][ver] = v;
+            pack["dist-tags"]["latest"] = serde_json::json!(ver);
+        }
+        for (name, pack) in packs {
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+    let package = |lib: &str| {
+        serde_json::json!({
+            "name": "nested-peer",
+            "version": "1.0.0",
+            "dependencies": { "peer-lib": lib, "peer-plugin": "1.0.0" },
+            "overrides": { "peer-plugin": { "peer-lib": "$peer-lib" } },
+        })
+    };
+
+    struct Case {
+        label: &'static str,
+        lib: &'static str,
+        /// Arguments for writing the lockfile and for every run.
+        lock_args: &'static [&'static str],
+        /// `.npmrc` lines for the runs only.
+        npmrc: &'static str,
+        /// `(command, extra arguments)`.
+        runs: &'static [(&'static str, &'static [&'static str])],
+    }
+    let cases = [
+        Case {
+            label: "invalid",
+            lib: "2.0.0",
+            lock_args: &[],
+            npmrc: "",
+            runs: &[("ci", &[]), ("install", &[]), ("ci", &["--loglevel=error"])],
+        },
+        Case {
+            label: "invalid-strict",
+            lib: "2.0.0",
+            lock_args: &[],
+            npmrc: "strict-peer-deps=true\n",
+            runs: &[("ci", &[]), ("install", &[])],
+        },
+        Case {
+            label: "invalid-legacy",
+            lib: "2.0.0",
+            lock_args: &["--legacy-peer-deps"],
+            npmrc: "",
+            runs: &[("ci", &[]), ("install", &[])],
+        },
+        Case {
+            label: "valid",
+            lib: "1.0.0",
+            lock_args: &[],
+            npmrc: "",
+            runs: &[("ci", &[]), ("install", &[])],
+        },
+    ];
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm_major = npm_major_version().unwrap_or(11);
+    let npm_text = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| !l.starts_with("[npm-reflink]") && !l.contains("_logs"))
+            .map(|l| {
+                let l = l.trim_end();
+                match l.rfind(" in ") {
+                    Some(at) if l[at + 4..].ends_with('s') => format!("{} in T", &l[..at]),
+                    _ => l.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let warnings = |text: &str| text.matches("ERESOLVE overriding peer dependency").count();
+    let mut npm_warns = None;
+    let mut report = Vec::new();
+    for case in &cases {
+        let gen_dir = TempDir::new().unwrap();
+        let write_project = |proj: &Path, npmrc: &str| {
+            fs::write(proj.join("package.json"), package(case.lib).to_string()).unwrap();
+            fs::write(
+                proj.join(".npmrc"),
+                format!("registry={}\n{npmrc}", reg.url("")),
+            )
+            .unwrap();
+        };
+        write_project(gen_dir.path(), "");
+        let out = isolated_npm_cmd(gen_dir.path(), scratch.path(), cache.path())
+            .args(["install", "--package-lock-only", "--ignore-scripts"])
+            .args(case.lock_args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}: npm could not write the lockfile: {}",
+            case.label,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lock = fs::read_to_string(gen_dir.path().join("package-lock.json")).unwrap();
+
+        for &(command, extra) in case.runs {
+            let what = format!("{} `npm {command}` {}", case.label, extra.join(" "));
+            let mut outcome = Vec::new();
+            for hooked in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let proj = dir.path();
+                write_project(proj, case.npmrc);
+                fs::write(proj.join("package-lock.json"), &lock).unwrap();
+                let mut cmd = if hooked {
+                    hooked_npm_cmd(
+                        proj,
+                        scratch.path(),
+                        cache.path(),
+                        store_dir.path(),
+                        &hook_path,
+                        true,
+                    )
+                } else {
+                    isolated_npm_cmd(proj, scratch.path(), cache.path())
+                };
+                let out = cmd
+                    .args([command, "--ignore-scripts", "--no-audit", "--no-fund"])
+                    .args(case.lock_args)
+                    .args(extra)
+                    .output()
+                    .unwrap();
+                let nm = proj.join("node_modules");
+                let tree = nm.exists().then(|| snapshot_tree(&nm));
+                let lock_after = fs::read_to_string(proj.join("package-lock.json")).unwrap();
+                outcome.push((out, tree, lock_after, dir));
+            }
+            let (v, h) = (&outcome[0], &outcome[1]);
+            let h_stderr = String::from_utf8_lossy(&h.0.stderr).into_owned();
+            let (v_text, h_text) = (npm_text(&v.0.stderr), npm_text(&h.0.stderr));
+            let path = [
+                "post-resolve fast-path: status=done",
+                "fast-path status=done",
+                "fast-path status=fallback",
+            ]
+            .into_iter()
+            .find(|p| h_stderr.contains(p))
+            .unwrap_or("none");
+            report.push(format!(
+                "{what}: npm exit {:?} with {} warnings, hook exit {:?} with {}, {path}",
+                v.0.status.code(),
+                warnings(&v_text),
+                h.0.status.code(),
+                warnings(&h_text),
+            ));
+            assert_eq!(
+                h.0.status.code(),
+                v.0.status.code(),
+                "{what}: exit code\nnpm stderr:\n{v_text}\nhook stderr:\n{h_stderr}"
+            );
+            assert_eq!(warnings(&h_text), warnings(&v_text), "{what}: {h_stderr}");
+            assert_eq!(h_text, v_text, "{what}: stderr");
+            assert_eq!(
+                npm_text(&h.0.stdout),
+                npm_text(&v.0.stdout),
+                "{what}: stdout"
+            );
+            assert_eq!(h.2, v.2, "{what}: package-lock.json");
+            match (&v.1, &h.1) {
+                (Some(vt), Some(ht)) => assert_trees_match_npm(vt, ht, npm_major < 11),
+                (None, None) => {}
+                _ => panic!("{what}: node_modules exists for only one of npm and the hook"),
+            }
+
+            // Whether this npm warns, from its own `npm ci` with the default peer handling.
+            let warns = *npm_warns.get_or_insert_with(|| {
+                assert!(v.0.status.success(), "{what}: npm rejected it: {v_text}");
+                warnings(&v_text) > 0
+            });
+            if !v.0.status.success() {
+                assert!(v_text.contains("ERESOLVE"), "{what}: expected ERESOLVE");
+                continue;
+            }
+            if extra.contains(&"--loglevel=error") {
+                assert!(!h_text.contains("npm warn"), "{what}: {h_stderr}");
+            }
+            let resolved = warns && matches!(case.label, "invalid" | "invalid-strict");
+            if resolved {
+                assert!(
+                    h_stderr.contains("post-resolve fast-path: status=done"),
+                    "{what}: expected the post-resolve Fast-Path: {h_stderr}"
+                );
+            } else {
+                assert!(
+                    h_stderr.contains("fast-path status=done")
+                        && !h_stderr.contains("post-resolve fast-path"),
+                    "{what}: expected the Fast-Path: {h_stderr}"
+                );
+            }
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+}
+
 /// A root `postinstall` script (such as `patch-package`) may edit a file inside a regular
 /// dependency that has no install script of its own. Both the Fast-Path Install and the Extract
 /// Hook must materialize private writable inodes so the in-place edit succeeds and never modifies

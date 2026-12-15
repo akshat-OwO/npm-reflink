@@ -35,7 +35,7 @@ type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
 /// Whether the edge from `entry` named `name` is a peer edge after later dependency types replace
 /// earlier ones (`node.js` `#loadDeps`), and if so whether it is `peerOptional`.
-fn effective_peer(entry: &LockfilePackage<'_>, name: &str, top: bool) -> Option<bool> {
+pub(crate) fn effective_peer(entry: &LockfilePackage<'_>, name: &str, top: bool) -> Option<bool> {
     let peer = entry.peer_dependencies.contains_key(name)
         && !entry.dependencies.contains_key(name)
         && !entry.optional_dependencies.contains_key(name)
