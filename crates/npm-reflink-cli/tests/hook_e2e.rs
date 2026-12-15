@@ -5755,7 +5755,10 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
 /// an existing `node_modules` left as it was, npm's `ERESOLVE overriding peer dependency` warning
 /// once where npm only warns, and the same tree, lockfile and output either way. Valid and absent
 /// optional peers keep the Fast-Path, and an install npm accepts with a warning takes the
-/// post-resolve Fast-Path. 38 npm launches: every case needs npm's own resolver output, and the
+/// post-resolve Fast-Path. So does a peer spec npm reads loosely (`^02.0.0` is `^2.0.0` to npm),
+/// which npm-reflink can't check: npm rejects it or accepts it. A peer range with an alternative
+/// loose node-semver drops (`^2.0.0 || insiders`) is checked as npm reads it and keeps the
+/// Fast-Path when valid. 54 npm launches: every case needs npm's own resolver output, and the
 /// rejected and warned cases need a run over an existing tree.
 #[test]
 fn real_npm_invalid_peer_edges_match_npm() {
@@ -5790,6 +5793,16 @@ fn real_npm_invalid_peer_edges_match_npm() {
                 "peerDependencies": { "peer-lib": "^2.0.0" },
                 "peerDependenciesMeta": { "peer-lib": { "optional": true } },
             }),
+        ),
+        pkg(
+            "peer-host-loose",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "^02.0.0" } }),
+        ),
+        pkg(
+            "peer-host-insiders",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "^2.0.0 || insiders" } }),
         ),
         pkg(
             "mid",
@@ -5989,6 +6002,62 @@ fn real_npm_invalid_peer_edges_match_npm() {
             runs: &[("ci", false)],
         },
         Case {
+            label: "loose-rejected",
+            package: root(serde_json::json!({ "peer-host-loose": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-loose": "1.0.0", "peer-lib": "1.0.0" })),
+                "node_modules/peer-host-loose": entry("peer-host-loose", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("ci", true), ("install", true)],
+        },
+        Case {
+            label: "loose-accepted",
+            package: root(serde_json::json!({ "peer-host-loose": "1.0.0", "peer-lib": "2.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-loose": "1.0.0", "peer-lib": "2.0.0" })),
+                "node_modules/peer-host-loose": entry("peer-host-loose", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "2.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("install", false)],
+        },
+        Case {
+            label: "dropped-alternative-valid",
+            package: root(
+                serde_json::json!({ "peer-host-insiders": "1.0.0", "peer-lib": "2.0.0" }),
+            ),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-insiders": "1.0.0", "peer-lib": "2.0.0" })),
+                "node_modules/peer-host-insiders": entry("peer-host-insiders", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "2.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("install", false)],
+        },
+        Case {
+            label: "dropped-alternative-invalid",
+            package: root(
+                serde_json::json!({ "peer-host-insiders": "1.0.0", "peer-lib": "1.0.0" }),
+            ),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-insiders": "1.0.0", "peer-lib": "1.0.0" })),
+                "node_modules/peer-host-insiders": entry("peer-host-insiders", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
             label: "workspace-only-invalid",
             package: with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
             packages: serde_json::json!({
@@ -6155,12 +6224,31 @@ fn real_npm_invalid_peer_edges_match_npm() {
             // package `buildIdealTree` never visits: one reached only through a workspace.
             if matches!(
                 case.label,
-                "valid" | "optional-absent" | "workspace-only-invalid"
+                "valid"
+                    | "optional-absent"
+                    | "workspace-only-invalid"
+                    | "dropped-alternative-valid"
             ) {
                 assert!(
                     h_stderr.contains("fast-path status=done")
                         && !h_stderr.contains("post-resolve fast-path"),
                     "{what}: expected the Fast-Path: {h_stderr}"
+                );
+            }
+            // npm rejects a loose peer spec the locked version fails, and accepts one it meets;
+            // npm-reflink can't check either, so npm resolves both and the Fast-Path installs the
+            // tree it accepted.
+            if matches!(case.label, "loose-rejected" | "dropped-alternative-invalid") {
+                assert!(
+                    !v.0.status.success() && npm_text(&v.0.stderr).contains("ERESOLVE"),
+                    "{what}: expected npm's ERESOLVE"
+                );
+            }
+            if case.label == "loose-accepted" {
+                assert!(v.0.status.success(), "{what}: expected npm to accept it");
+                assert!(
+                    h_stderr.contains("post-resolve fast-path: status=done"),
+                    "{what}: expected the post-resolve Fast-Path: {h_stderr}"
                 );
             }
             // A transitive peer npm only warns about: npm resolves the tree, prints its warning,

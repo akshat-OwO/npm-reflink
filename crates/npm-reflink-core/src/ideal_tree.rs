@@ -112,9 +112,16 @@ fn edge_problem<'a>(
     // dependent is top-level, and an override of the edge replaces its spec.
     let peer_local = peer.is_some() && !top && parent_resolve_dir(raw_target) == from;
     let overrides = overridden.contains(&(from.to_owned(), name.to_owned()));
-    let valid = !peer_local
-        && (overrides
-            || crate::overrides::registry_spec_valid(target, target_entry, spec) != Some(false));
+    // A spec `registry_spec_valid` can't evaluate (loose-only range syntax such as `^019.0.0`, a
+    // tag, git, file or URL spec) counts as valid for a regular edge, whose entry the other checks
+    // cover. A peer has no such check, so npm decides it. `>=3.0.0 || insiders`, which loose
+    // node-semver reads as `>=3.0.0`, is checked here and keeps the Fast-Path.
+    let verdict = if overrides {
+        Some(true)
+    } else {
+        crate::overrides::registry_spec_valid(target, target_entry, spec)
+    };
+    let valid = !peer_local && verdict.unwrap_or(peer.is_none());
     // `#problemEdges` skips an invalid `peerOptional` edge on an `npm ci` with npm/cli#8726.
     if valid || (peer_optional && trusts_peer_optional()) {
         return (None, link_target);
@@ -122,6 +129,8 @@ fn edge_problem<'a>(
     let version = target_entry.version.as_deref().unwrap_or("no version");
     let detail = if peer_local {
         format!("the peer is locked in its own `node_modules` at `{raw_target}` (`PEER LOCAL`)")
+    } else if verdict.is_none() {
+        format!("npm-reflink can't check locked `{target}` (`{version}`) against the peer spec")
     } else {
         format!("locked `{target}` (`{version}`) does not satisfy it")
     };
@@ -153,8 +162,9 @@ fn edge_problem<'a>(
 /// from the root or a workspace.
 /// `overridden` lists the edges a root override applies to, which
 /// [`crate::overrides::verify_root_overrides`] found valid; any other edge counts as invalid when
-/// its own spec fails. An edge whose spec this crate doesn't model (a tag, git, file or URL spec)
-/// counts as valid; the checks of those entries cover it. `raw_edges` are the edges of
+/// its own spec fails. A regular edge whose spec this crate doesn't model (a tag, git, file or URL
+/// spec, or loose-only range syntax) counts as valid; the checks of those entries cover it. A peer
+/// edge with such a spec is a problem, so npm decides whether its target satisfies it. `raw_edges` are the edges of
 /// [`crate::eligibility::build_lockfile_graph`] over `packages`, used only once a peer problem
 /// turns up below the root.
 pub(crate) fn first_problem_edge(
@@ -834,6 +844,59 @@ mod tests {
         ] {
             assert_eq!(problem(&lock, overridden, false), None, "{why}");
         }
+    }
+
+    #[test]
+    fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
+        // npm reads `^02.0.0` loosely as `^2.0.0`; this crate's parser rejects it, so npm decides
+        // the peer whether or not the locked version satisfies it.
+        let loose = |lib: &str, meta: bool| {
+            let mut extra = serde_json::json!({ "peerDependencies": { "lib": "^02.0.0" } });
+            if meta {
+                extra["peerDependenciesMeta"] = serde_json::json!({ "lib": { "optional": true } });
+            }
+            peer_lock(extra, Some("node_modules/lib"), lib)
+        };
+        let host = Some(("node_modules/host".to_owned(), "lib".to_owned()));
+        for lib in ["1.0.0", "2.0.0"] {
+            let found = problem(&loose(lib, false), &[], false);
+            assert!(
+                found
+                    .as_ref()
+                    .is_some_and(|f| f.detail.contains("can't check")),
+                "{lib}: {found:?}"
+            );
+            assert_eq!(found_at(found), host, "{lib}");
+        }
+        // A verified override still covers the edge, and `npm ci` with npm/cli#8726 still skips an
+        // optional peer.
+        assert_eq!(
+            problem(
+                &loose("1.0.0", false),
+                &[("node_modules/host", "lib")],
+                false
+            ),
+            None
+        );
+        assert!(problem(&loose("1.0.0", true), &[], false).is_some());
+        assert_eq!(problem(&loose("1.0.0", true), &[], true), None);
+        // Loose node-semver drops the `insiders` alternative, so the rest decides here.
+        let dropped = |lib: &str| {
+            let extra = serde_json::json!({ "peerDependencies": { "lib": "^2.0.0 || insiders" } });
+            problem(&peer_lock(extra, Some("node_modules/lib"), lib), &[], false)
+        };
+        assert_eq!(dropped("2.0.0"), None);
+        let found = dropped("1.0.0").expect("an invalid peer");
+        assert!(
+            found.detail.contains("does not satisfy"),
+            "{}",
+            found.detail
+        );
+        // A regular edge of a workspace with such a spec keeps counting as valid.
+        assert_eq!(
+            problem(&workspace_lock("^01.0.0", "2.0.0"), &[], false),
+            None
+        );
     }
 
     #[test]
