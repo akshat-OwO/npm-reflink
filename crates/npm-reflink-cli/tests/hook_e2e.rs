@@ -6346,8 +6346,12 @@ fn real_npm_invalid_peer_edges_match_npm() {
 /// warning by warning, and give the same exit code, tree and lockfiles. Where npm warns, the
 /// post-resolve Fast-Path installs the tree npm resolved. Where the peers hold (a valid peer,
 /// `legacy-peer-deps`, or npm 11.2+), the Fast-Path installs it directly. `--loglevel=error` hides
-/// the warnings on both sides. npm writes each lockfile. 22 npm launches: 4 lockfiles, then plain
-/// npm and the hook for 9 runs, since only npm's own resolver shows which runtimes warn.
+/// the warnings on both sides. A workspace turns off the hook's replay of npm 10's load order, and
+/// the same peers must still go to npm. With regular dependencies instead of peers (`reg-*`),
+/// npm 10 resolves them again: `npm install` nests another `peer-lib` through the post-resolve
+/// Fast-Path, and `npm ci` rejects the lockfile as plain npm does. npm writes each lockfile. 39 npm
+/// launches: 7 lockfiles, then plain npm and the hook for 16 runs, since only npm's own resolver
+/// shows which runtimes resolve these edges again.
 #[test]
 fn real_npm_nested_peer_override_warnings_match_npm() {
     if !assert_npm_available() {
@@ -6386,6 +6390,26 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
                 "peerDependencies": peer(),
             }),
         ),
+        pkg(
+            "reg-mid",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "reg-mid-inner": "1.0.0", "peer-lib": "^1.0.0" },
+            }),
+        ),
+        pkg(
+            "reg-mid-inner",
+            "1.0.0",
+            serde_json::json!({ "dependencies": peer() }),
+        ),
+        pkg(
+            "reg-plugin",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "reg-mid": "1.0.0" },
+                "peerDependencies": peer(),
+            }),
+        ),
     ];
     let reg = LocalTarballRegistry::start_with(|base| {
         let mut routes = BTreeMap::new();
@@ -6409,18 +6433,25 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
         }
         routes
     });
-    let package = |lib: &str| {
-        serde_json::json!({
+    let package = |plugin: &str, lib: &str, workspace: bool| {
+        let mut manifest = serde_json::json!({
             "name": "nested-peer",
             "version": "1.0.0",
-            "dependencies": { "peer-lib": lib, "peer-plugin": "1.0.0" },
-            "overrides": { "peer-plugin": { "peer-lib": "$peer-lib" } },
-        })
+            "dependencies": { "peer-lib": lib, plugin: "1.0.0" },
+            "overrides": { plugin: { "peer-lib": "$peer-lib" } },
+        });
+        if workspace {
+            manifest["workspaces"] = serde_json::json!(["ws"]);
+        }
+        manifest
     };
 
     struct Case {
         label: &'static str,
+        plugin: &'static str,
         lib: &'static str,
+        /// Adds a dependency-free workspace, which the hook can't replay npm 10's load order for.
+        workspace: bool,
         /// Arguments for writing the lockfile and for every run.
         lock_args: &'static [&'static str],
         /// `.npmrc` lines for the runs only.
@@ -6428,35 +6459,95 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
         /// `(command, extra arguments)`.
         runs: &'static [(&'static str, &'static [&'static str])],
     }
+    type Runs = &'static [(&'static str, &'static [&'static str])];
+    fn case(
+        label: &'static str,
+        plugin: &'static str,
+        lib: &'static str,
+        workspace: bool,
+        lock_args: &'static [&'static str],
+        npmrc: &'static str,
+        runs: Runs,
+    ) -> Case {
+        Case {
+            label,
+            plugin,
+            lib,
+            workspace,
+            lock_args,
+            npmrc,
+            runs,
+        }
+    }
+    let (peer_plugin, reg_plugin) = ("peer-plugin", "reg-plugin");
+    let strict = "strict-peer-deps=true\n";
+    const BOTH: Runs = &[("ci", &[]), ("install", &[])];
     let cases = [
-        Case {
-            label: "invalid",
-            lib: "2.0.0",
-            lock_args: &[],
-            npmrc: "",
-            runs: &[("ci", &[]), ("install", &[]), ("ci", &["--loglevel=error"])],
-        },
-        Case {
-            label: "invalid-strict",
-            lib: "2.0.0",
-            lock_args: &[],
-            npmrc: "strict-peer-deps=true\n",
-            runs: &[("ci", &[]), ("install", &[])],
-        },
-        Case {
-            label: "invalid-legacy",
-            lib: "2.0.0",
-            lock_args: &["--legacy-peer-deps"],
-            npmrc: "",
-            runs: &[("ci", &[]), ("install", &[])],
-        },
-        Case {
-            label: "valid",
-            lib: "1.0.0",
-            lock_args: &[],
-            npmrc: "",
-            runs: &[("ci", &[]), ("install", &[])],
-        },
+        case(
+            "invalid",
+            peer_plugin,
+            "2.0.0",
+            false,
+            &[],
+            "",
+            &[("ci", &[]), ("install", &[]), ("ci", &["--loglevel=error"])],
+        ),
+        case(
+            "invalid-strict",
+            peer_plugin,
+            "2.0.0",
+            false,
+            &[],
+            strict,
+            BOTH,
+        ),
+        case(
+            "invalid-legacy",
+            peer_plugin,
+            "2.0.0",
+            false,
+            &["--legacy-peer-deps"],
+            "",
+            BOTH,
+        ),
+        case("valid", peer_plugin, "1.0.0", false, &[], "", BOTH),
+        case(
+            "invalid-workspace",
+            peer_plugin,
+            "2.0.0",
+            true,
+            &[],
+            "",
+            BOTH,
+        ),
+        case(
+            "invalid-workspace-strict",
+            peer_plugin,
+            "2.0.0",
+            true,
+            &[],
+            strict,
+            &[("ci", &[])],
+        ),
+        case(
+            "valid-workspace",
+            peer_plugin,
+            "1.0.0",
+            true,
+            &[],
+            "",
+            &[("ci", &[])],
+        ),
+        case("invalid-regular", reg_plugin, "2.0.0", false, &[], "", BOTH),
+        case(
+            "valid-regular",
+            reg_plugin,
+            "1.0.0",
+            false,
+            &[],
+            "",
+            &[("ci", &[])],
+        ),
     ];
 
     let scratch = TempDir::new().unwrap();
@@ -6481,29 +6572,46 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
     let warnings = |text: &str| text.matches("ERESOLVE overriding peer dependency").count();
     let mut npm_warns = None;
     let mut report = Vec::new();
+    // Lockfiles by `(plugin, lib, workspace, lock_args)`: the strict cases reuse them.
+    let mut locks: BTreeMap<_, String> = BTreeMap::new();
     for case in &cases {
-        let gen_dir = TempDir::new().unwrap();
         let write_project = |proj: &Path, npmrc: &str| {
-            fs::write(proj.join("package.json"), package(case.lib).to_string()).unwrap();
+            let manifest = package(case.plugin, case.lib, case.workspace);
+            fs::write(proj.join("package.json"), manifest.to_string()).unwrap();
             fs::write(
                 proj.join(".npmrc"),
                 format!("registry={}\n{npmrc}", reg.url("")),
             )
             .unwrap();
+            if case.workspace {
+                fs::create_dir_all(proj.join("ws")).unwrap();
+                fs::write(
+                    proj.join("ws/package.json"),
+                    r#"{"name":"unrelated","version":"1.0.0"}"#,
+                )
+                .unwrap();
+            }
         };
-        write_project(gen_dir.path(), "");
-        let out = isolated_npm_cmd(gen_dir.path(), scratch.path(), cache.path())
-            .args(["install", "--package-lock-only", "--ignore-scripts"])
-            .args(case.lock_args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}: npm could not write the lockfile: {}",
-            case.label,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let lock = fs::read_to_string(gen_dir.path().join("package-lock.json")).unwrap();
+        let key = (case.plugin, case.lib, case.workspace, case.lock_args);
+        let lock = locks
+            .entry(key)
+            .or_insert_with(|| {
+                let gen_dir = TempDir::new().unwrap();
+                write_project(gen_dir.path(), "");
+                let out = isolated_npm_cmd(gen_dir.path(), scratch.path(), cache.path())
+                    .args(["install", "--package-lock-only", "--ignore-scripts"])
+                    .args(case.lock_args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}: npm could not write the lockfile: {}",
+                    case.label,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                fs::read_to_string(gen_dir.path().join("package-lock.json")).unwrap()
+            })
+            .clone();
 
         for &(command, extra) in case.runs {
             let what = format!("{} `npm {command}` {}", case.label, extra.join(" "));
@@ -6579,13 +6687,21 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
                 warnings(&v_text) > 0
             });
             if !v.0.status.success() {
-                assert!(v_text.contains("ERESOLVE"), "{what}: expected ERESOLVE");
+                // `strict-peer-deps` rejects the peers, and `npm ci` rejects the lockfile once
+                // npm 10 nests another `peer-lib` for the regular edges.
+                let code = if case.plugin == reg_plugin {
+                    "EUSAGE"
+                } else {
+                    "ERESOLVE"
+                };
+                assert!(warns, "{what}: only an affected npm rejects it: {v_text}");
+                assert!(v_text.contains(code), "{what}: expected {code}: {v_text}");
                 continue;
             }
             if extra.contains(&"--loglevel=error") {
                 assert!(!h_text.contains("npm warn"), "{what}: {h_stderr}");
             }
-            let resolved = warns && matches!(case.label, "invalid" | "invalid-strict");
+            let resolved = warns && case.lib == "2.0.0" && case.lock_args.is_empty();
             if resolved {
                 assert!(
                     h_stderr.contains("post-resolve fast-path: status=done"),

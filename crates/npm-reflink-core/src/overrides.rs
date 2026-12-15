@@ -170,8 +170,30 @@ pub(crate) struct OverrideRuntime {
 /// under a parent the edge doesn't leave from, doesn't list it.
 pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
 
+/// An edge that npm 10 or npm 11.0–11.1 may load without the nested override it needs and whose
+/// locked target npm may then find invalid: `buildIdealTree` resolves it again, so the install
+/// goes to npm's resolver first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAgainEdge {
+    pub from: String,
+    pub name: String,
+    pub spec: String,
+    /// Why npm may find the locked target invalid.
+    pub detail: String,
+}
+
+/// What [`verify_root_overrides`] found.
+#[derive(Debug, Default)]
+pub(crate) struct VerifiedOverrides {
+    pub overridden: OverriddenEdges,
+    /// In location and name order.
+    pub resolved_again: Vec<ResolvedAgainEdge>,
+}
+
 /// Verifies root `overrides` against the locked tree. Returns the edges the overrides apply to
-/// when npm would keep every locked package with the overrides applied.
+/// when npm would keep every locked package with the overrides applied, and the regular edges
+/// npm resolves again because it may load them without their nested override. `resolved_by_npm`
+/// says Arborist resolved the tree already (see [`check_overridden_edges`]).
 pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     package_order: &[Cow<'a, str>],
@@ -179,12 +201,13 @@ pub(crate) fn verify_root_overrides<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     runtime: OverrideRuntime,
-) -> Result<OverriddenEdges, IneligibleReason> {
+    resolved_by_npm: bool,
+) -> Result<VerifiedOverrides, IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
-        return Ok(OverriddenEdges::new());
+        return Ok(VerifiedOverrides::default());
     };
     let Some(tree) = OverrideTree::build(raw, root)? else {
-        return Ok(OverriddenEdges::new());
+        return Ok(VerifiedOverrides::default());
     };
     if runtime.conflict_mode == OverrideConflictMode::UnsupportedRuntime {
         return Err(unsupported(
@@ -240,28 +263,39 @@ pub(crate) fn verify_root_overrides<'a>(
     // can be the context [`propagate_contexts`] assigns or another one.
     // An edge npm leaves without the override there is invalid to npm when its target fails its
     // own spec.
-    let mut loaded_without_override = BTreeSet::new();
-    if !runtime.matches_raw_spec
-        && let Some(loaded) = npm10_load_contexts(
+    let mut unverified = BTreeSet::new();
+    if !runtime.matches_raw_spec {
+        match npm10_load_contexts(
             &tree,
             packages,
             package_order,
             workspace_paths,
             legacy_peer_deps,
-        )
-    {
-        for (key, (raw_spec, loaded_contexts)) in loaded {
-            if loaded_contexts
-                .iter()
-                .all(|&ctx| tree.applied_spec(ctx, key.1).is_none())
-            {
-                loaded_without_override.insert(key);
+        ) {
+            Some(loaded) => {
+                for (key, (raw_spec, loaded_contexts)) in loaded {
+                    if loaded_contexts
+                        .iter()
+                        .all(|&ctx| tree.applied_spec(ctx, key.1).is_none())
+                    {
+                        unverified.insert(key);
+                    }
+                    edges
+                        .entry(key)
+                        .or_insert_with(|| (raw_spec, BTreeSet::new()))
+                        .1
+                        .extend(loaded_contexts);
+                }
             }
-            edges
-                .entry(key)
-                .or_insert_with(|| (raw_spec, BTreeSet::new()))
-                .1
-                .extend(loaded_contexts);
+            // Without the replay (workspaces, links), any edge whose source owes its context to
+            // a nested rule may have loaded before the dependent that hands it on.
+            None => {
+                for &(from, name) in edges.keys() {
+                    if !npm10_context_is_certain(&tree, packages, &contexts, from) {
+                        unverified.insert((from, name));
+                    }
+                }
+            }
         }
     }
     check_context_chains(
@@ -279,10 +313,46 @@ pub(crate) fn verify_root_overrides<'a>(
         package_order,
         workspace_paths,
         &edges,
-        &loaded_without_override,
+        &unverified,
         legacy_peer_deps,
         runtime.matches_raw_spec,
+        resolved_by_npm,
     )
+}
+
+/// Whether npm 10's `loadVirtual` gives the package at `from` the contexts
+/// [`propagate_contexts`] found for it, whatever the lockfile order, so its edges need no replay.
+/// That holds when every context is the root's, or when the package sits right under the root and
+/// takes the root's own rule for its name: `getNodeRule` of the root's context picks that rule
+/// when nothing hands the package a context, and any edge that hands one finds the same rule,
+/// since a nearer rule for the name would be among the contexts too. A context of `None` (an
+/// unforwarded workspace link) is left to [`check_overridden_edges`], which checks such an edge
+/// against its own spec.
+fn npm10_context_is_certain(
+    tree: &OverrideTree,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    contexts: &BTreeMap<&str, BTreeSet<Context>>,
+    from: &str,
+) -> bool {
+    let Some(ctxs) = contexts.get(from) else {
+        return true;
+    };
+    if ctxs.contains(&None) || ctxs.iter().all(|&ctx| ctx == Some(ROOT)) {
+        return true;
+    }
+    let Some(name) = from
+        .strip_prefix("node_modules/")
+        .filter(|name| !name.contains("/node_modules/"))
+    else {
+        return false;
+    };
+    let Some(entry) = packages.get(from).filter(|entry| !entry.link) else {
+        return false;
+    };
+    let Some(Some(rule)) = tree.node_rule(Some(ROOT), name, entry.version.as_deref()) else {
+        return false;
+    };
+    rule != ROOT && ctxs.iter().all(|&ctx| ctx == Some(rule))
 }
 
 /// Mirrors `Node#assertRootOverrides` (`workspaces/arborist/lib/node.js#L1390-L1402`): an
@@ -729,10 +799,17 @@ fn check_context_chains(
 ///
 /// The locked target must satisfy every applied overriding spec. When an override might not apply
 /// (another candidate context applies no override, or on npm 10 a `name@range` rule stops matching
-/// after its `loadVirtual` reloads), the target must satisfy the edge's own `rawSpec` as well. A
-/// peer edge in `loaded_without_override` (see [`npm10_load_contexts`]) that fails only its
-/// `rawSpec` is left out: npm treats it as any invalid peer, as
-/// [`crate::ideal_tree::first_problem_edge`] decides.
+/// after its `loadVirtual` reloads), the target must satisfy the edge's own `rawSpec` as well.
+///
+/// npm 10 may load an edge in `unverified` without its override: the replay shows it does
+/// ([`npm10_load_contexts`]), or can't run ([`npm10_context_is_certain`]). The target must
+/// satisfy the override, as above. When it fails only the edge's `rawSpec`, npm may find the edge
+/// invalid: a peer is left to [`crate::ideal_tree::first_problem_edge`], which decides whether npm
+/// keeps it, warns `ERESOLVE overriding peer dependency` or rejects it, and a regular edge is
+/// listed in [`VerifiedOverrides::resolved_again`]. npm resolves it again, which can nest another
+/// copy (`npm install`) or make `npm ci` reject the lockfile. In a tree Arborist resolved
+/// (`resolved_by_npm`), whose caller ignores that list, a target that satisfies the `rawSpec` but
+/// not the override is the copy npm nested.
 /// Returns the edges an override applies to.
 #[allow(clippy::too_many_arguments)]
 fn check_overridden_edges<'a>(
@@ -741,11 +818,12 @@ fn check_overridden_edges<'a>(
     package_order: &'a [Cow<'a, str>],
     workspace_paths: &BTreeSet<String>,
     edges: &EdgeContexts<'a>,
-    loaded_without_override: &BTreeSet<(&str, &str)>,
+    unverified: &BTreeSet<(&str, &str)>,
     legacy_peer_deps: bool,
     matches_raw_spec: bool,
-) -> Result<OverriddenEdges, IneligibleReason> {
-    let mut overridden = OverriddenEdges::new();
+    resolved_by_npm: bool,
+) -> Result<VerifiedOverrides, IneligibleReason> {
+    let mut verified = VerifiedOverrides::default();
     let mut order_index: Option<BTreeMap<&'a str, usize>> = None;
     let mut name_tainted: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     for (&(from, name), (raw_spec, edge_contexts)) in edges {
@@ -779,6 +857,50 @@ fn check_overridden_edges<'a>(
             })?;
             if !dep_valid(target, entry, &dep_spec)? {
                 return Err(not_satisfied(from, name, target, entry, raw_spec));
+            }
+            continue;
+        }
+        if unverified.contains(&(from, name)) {
+            let dep_spec = parse_dep_spec(raw_spec).ok_or_else(|| {
+                unsupported(format!(
+                    "`{from}` depends on `{name}@{raw_spec}`, which is outside the supported \
+                     semver subset"
+                ))
+            })?;
+            let raw_valid = dep_valid(target, entry, &dep_spec)?;
+            let mut failed_override = None;
+            for &id in &applied {
+                if let Some((spec, dep_spec)) = tree.applied_spec(Some(id), name)
+                    && !dep_valid(target, entry, dep_spec)?
+                {
+                    failed_override = Some(spec);
+                    break;
+                }
+            }
+            match (raw_valid, failed_override) {
+                (true, None) => {
+                    verified
+                        .overridden
+                        .insert((from.to_owned(), name.to_owned()));
+                }
+                // Arborist resolved this tree and kept a target valid to the edge's own spec, as
+                // when npm 10 loads it without the override (npm 10 nests another copy there).
+                (true, Some(_)) if resolved_by_npm => {}
+                (_, Some(spec)) => return Err(not_satisfied(from, name, target, entry, spec)),
+                (false, None) => {
+                    if !is_peer_edge(packages, workspace_paths, from, name) {
+                        let version = entry.version.as_deref().unwrap_or("no version");
+                        verified.resolved_again.push(ResolvedAgainEdge {
+                            from: from.to_owned(),
+                            name: name.to_owned(),
+                            spec: (*raw_spec).to_owned(),
+                            detail: format!(
+                                "this npm may load it without its nested override, and locked \
+                                 `{target}` (`{version}`) does not satisfy it"
+                            ),
+                        });
+                    }
+                }
             }
             continue;
         }
@@ -820,20 +942,14 @@ fn check_overridden_edges<'a>(
                 ))
             })?;
             if !dep_valid(target, entry, &dep_spec)? {
-                // npm 10 loaded the peer without the override, so it is an invalid peer, which
-                // npm keeps, warns `ERESOLVE overriding peer dependency` for, or rejects, as
-                // `crate::ideal_tree::first_problem_edge` decides.
-                if loaded_without_override.contains(&(from, name))
-                    && is_peer_edge(packages, workspace_paths, from, name)
-                {
-                    continue;
-                }
                 return Err(not_satisfied(from, name, target, entry, raw_spec));
             }
         }
-        overridden.insert((from.to_owned(), name.to_owned()));
+        verified
+            .overridden
+            .insert((from.to_owned(), name.to_owned()));
     }
-    Ok(overridden)
+    Ok(verified)
 }
 
 /// Whether the edge named `name` from `from` is a peer edge (`peer` or `peerOptional`).
@@ -1891,6 +2007,27 @@ mod tests {
         workspaces: &[&str],
         runtime: OverrideRuntime,
     ) -> Result<OverriddenEdges, IneligibleReason> {
+        verified_overrides(packages_json, overrides, workspaces, runtime)
+            .map(|verified| verified.overridden)
+    }
+
+    fn verified_overrides(
+        packages_json: &str,
+        overrides: &str,
+        workspaces: &[&str],
+        runtime: OverrideRuntime,
+    ) -> Result<VerifiedOverrides, IneligibleReason> {
+        verified_overrides_after(packages_json, overrides, workspaces, runtime, false)
+    }
+
+    /// Like [`verified_overrides`], for a tree Arborist resolved when `resolved_by_npm`.
+    fn verified_overrides_after(
+        packages_json: &str,
+        overrides: &str,
+        workspaces: &[&str],
+        runtime: OverrideRuntime,
+        resolved_by_npm: bool,
+    ) -> Result<VerifiedOverrides, IneligibleReason> {
         let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {packages_json} }}"#);
         let lock = Lockfile::parse(&lock).unwrap();
         let packages = lock.packages.as_ref().unwrap();
@@ -1912,6 +2049,7 @@ mod tests {
             &workspace_paths,
             false,
             runtime,
+            resolved_by_npm,
         )
     }
 
@@ -3182,14 +3320,54 @@ mod tests {
             ]
         );
 
-        // npm 10 resolves an invalid regular edge again and `npm ci` rejects the lockfile.
+        // npm 10 resolves the invalid regular edge again: `npm install` nests another `e` and
+        // `npm ci` rejects the lockfile, so npm's resolver runs first.
         let regular = tree("dependencies");
-        let (from, spec) = not_satisfied_at(edges(&regular, false).map(|_| ()));
+        let resolved_again = |tree: &Value, workspaces: &[&str], matches_raw_spec| {
+            verified_overrides(
+                &tree.to_string(),
+                &overrides,
+                workspaces,
+                runtime(matches_raw_spec),
+            )
+            .expect("verified")
+            .resolved_again
+            .into_iter()
+            .map(|edge| (edge.from, edge.name, edge.spec))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resolved_again(&regular, &[], false),
+            vec![(
+                "node_modules/d".to_owned(),
+                "e".to_owned(),
+                "^8.0.0".to_owned()
+            )]
+        );
+        assert_eq!(
+            edges(&regular, false).expect("verified"),
+            vec![edge("node_modules/p"), edge("node_modules/q")]
+        );
+        assert!(resolved_again(&regular, &[], true).is_empty());
+        assert!(edges(&regular, true).is_ok());
+
+        // The tree npm 10 resolves gives `d` its own `e`, which fails the override. Only the
+        // post-resolve run takes it, as npm's own.
+        let mut nested = regular.clone();
+        nested["node_modules/d/node_modules/e"] = json!({ "version": "8.0.0" });
+        let (from, spec) = not_satisfied_at(edges(&nested, false).map(|_| ()));
         assert_eq!(
             (from.as_str(), spec.as_str()),
-            ("node_modules/d", "e@^8.0.0")
+            ("node_modules/d", "e@9.0.0")
         );
-        assert!(edges(&regular, true).is_ok());
+        let after =
+            verified_overrides_after(&nested.to_string(), &overrides, &[], runtime(false), true)
+                .expect("verified");
+        assert!(after.resolved_again.is_empty());
+        assert_eq!(
+            after.overridden.into_iter().collect::<Vec<_>>(),
+            vec![edge("node_modules/p"), edge("node_modules/q")]
+        );
 
         // Where `p` loads first, npm 10 hands its context to `d` as `d` loads.
         let mut late = tree("dependencies");
@@ -3206,6 +3384,89 @@ mod tests {
                 edge("node_modules/r")
             ]
         );
+    }
+
+    /// A workspace or a link turns the npm 10 replay off, so an edge whose package owes its
+    /// context to a nested rule is unverified there, whatever the lockfile order. Only a package
+    /// right under the root that takes the root's own rule for its name (`p`) is certain to have
+    /// it. npm 11.2+ needs neither.
+    #[test]
+    fn npm10_nested_overrides_without_the_replay_go_to_npm() {
+        let runtime = |matches_raw_spec| OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
+        };
+        let tree = |d_field: &str| {
+            json!({
+                "": {
+                    "name": "root",
+                    "workspaces": ["ws"],
+                    "dependencies": { "e": "9.0.0", "p": "^1" },
+                },
+                "node_modules/d": { "version": "1.0.0", d_field: { "e": "^8.0.0" } },
+                "node_modules/e": { "version": "9.0.0" },
+                "node_modules/p": {
+                    "version": "1.0.0",
+                    "dependencies": { "d": "^1" },
+                    "peerDependencies": { "e": "^8.0.0" },
+                },
+                "node_modules/unrelated": { "resolved": "ws", "link": true },
+                "ws": { "name": "unrelated", "version": "1.0.0" },
+            })
+        };
+        let overrides = json!({ "p": { "e": "$e" } }).to_string();
+        let verified = |tree: &Value, matches_raw_spec| {
+            verified_overrides(
+                &tree.to_string(),
+                &overrides,
+                &["ws"],
+                runtime(matches_raw_spec),
+            )
+            .expect("verified")
+        };
+        let edge = |from: &str| (from.to_owned(), "e".to_owned());
+
+        // `d`'s peer is left to `first_problem_edge`; `p`'s own peer keeps the override.
+        let peer = verified(&tree("peerDependencies"), false);
+        assert_eq!(
+            peer.overridden.into_iter().collect::<Vec<_>>(),
+            vec![edge("node_modules/p")]
+        );
+        assert!(peer.resolved_again.is_empty());
+        let regular = verified(&tree("dependencies"), false);
+        assert_eq!(
+            regular
+                .resolved_again
+                .iter()
+                .map(|edge| (edge.from.as_str(), edge.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("node_modules/d", "e")]
+        );
+        // The tree npm 10 resolves gives `d` its own `e`, which only the post-resolve run takes.
+        let mut nested = tree("dependencies");
+        nested["node_modules/d/node_modules/e"] = json!({ "version": "8.0.0" });
+        let nested = nested.to_string();
+        assert!(verified_overrides(&nested, &overrides, &["ws"], runtime(false)).is_err());
+        let after = verified_overrides_after(&nested, &overrides, &["ws"], runtime(false), true)
+            .expect("verified");
+        assert!(after.resolved_again.is_empty());
+
+        for d_field in ["peerDependencies", "dependencies"] {
+            let modern = verified(&tree(d_field), true);
+            assert_eq!(
+                modern.overridden.into_iter().collect::<Vec<_>>(),
+                vec![edge("node_modules/d"), edge("node_modules/p")]
+            );
+            assert!(modern.resolved_again.is_empty());
+        }
+
+        // A valid tree needs no override, so nothing changes.
+        let mut valid = tree("dependencies");
+        valid["node_modules/e"]["version"] = json!("8.1.0");
+        valid[""]["dependencies"]["e"] = json!("8.1.0");
+        let valid = verified(&valid, false);
+        assert!(valid.resolved_again.is_empty());
     }
 
     /// `depValid` reads ranges loosely: `>=3.0.0 || insiders` is `>=3.0.0` to npm. Other syntax

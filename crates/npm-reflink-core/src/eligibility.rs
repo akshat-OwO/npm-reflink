@@ -3758,7 +3758,10 @@ fn evaluate_inner<S: ReasonSink>(
     } else {
         crate::overrides::WorkspaceOverrideMode::Conservative
     };
-    let overridden = sink.check(
+    let crate::overrides::VerifiedOverrides {
+        overridden,
+        resolved_again,
+    } = sink.check(
         crate::overrides::verify_root_overrides(
             packages,
             &lockfile.package_order,
@@ -3770,8 +3773,9 @@ fn evaluate_inner<S: ReasonSink>(
                 matches_raw_spec: config.override_matches_raw_spec,
                 workspace_mode,
             },
+            resolved_by_npm,
         ),
-        crate::overrides::OverriddenEdges::new,
+        crate::overrides::VerifiedOverrides::default,
     )?;
 
     // 6c. Lockfile entries marked `extraneous` (see `crate::extraneous`). `npm install`, and
@@ -3868,6 +3872,20 @@ fn evaluate_inner<S: ReasonSink>(
                 detail: format!(
                     "dependency `{}` (`{}`): {}",
                     edge.name, edge.spec, edge.detail
+                ),
+            })?;
+        } else if let Some(edge) = resolved_again
+            .into_iter()
+            .find(|edge| !left_out.contains(edge.from.as_str()))
+        {
+            // npm 10 and npm 11.0–11.1 may load the edge without the nested override that keeps
+            // it valid (see `crate::overrides::verify_root_overrides`).
+            sink.report(IneligibleReason::ManifestOutOfSync {
+                path: edge.from,
+                detail: format!(
+                    "dependency `{}` (`{}`): {}, so npm resolves `{}` again and may nest, replace \
+                     or reject packages",
+                    edge.name, edge.spec, edge.detail, edge.name
                 ),
             })?;
         }
