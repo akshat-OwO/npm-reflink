@@ -2201,6 +2201,7 @@ fn hook_script_policy_npm12_default_skip_approved_denied_and_ignore_scripts() {
     }
 
     let npm_major = npm_major_version().unwrap_or(11);
+    let script_policy = active_npm_has_script_policy();
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
@@ -2399,7 +2400,7 @@ fn hook_script_policy_npm12_default_skip_approved_denied_and_ignore_scripts() {
         read_effects(v2.path()),
         "approved/denied script effects must match vanilla npm {npm_major}"
     );
-    if npm_major >= 11 {
+    if script_policy {
         assert_eq!(
             read_effects(h2.path()),
             (Some("alpha-1.0.0".to_owned()), None)
@@ -2408,10 +2409,20 @@ fn hook_script_policy_npm12_default_skip_approved_denied_and_ignore_scripts() {
             !h2_stderr.contains("install-scripts"),
             "explicitly denied dep must not emit unreviewed warning: {h2_stderr}"
         );
+    } else {
+        // Without the Script Policy (npm 10, npm 11 before 11.16), `allowScripts` is ignored and
+        // the denied dependency's script runs.
+        assert_eq!(
+            read_effects(h2.path()),
+            (
+                Some("alpha-1.0.0".to_owned()),
+                Some("beta-2.1.0".to_owned())
+            )
+        );
     }
 
-    // Case 3: `--dangerously-allow-all-scripts` runs both on npm 11/12 with no warning.
-    if npm_major >= 11 {
+    // Case 3: `--dangerously-allow-all-scripts` runs both on npm 11.16+/12 with no warning.
+    if script_policy {
         let v3 = TempDir::new().unwrap();
         let h3 = TempDir::new().unwrap();
         write_proj(v3.path(), None, "");
@@ -2534,6 +2545,7 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
     }
 
     let npm_major = npm_major_version().unwrap_or(11);
+    let script_policy = active_npm_has_script_policy();
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
@@ -2622,7 +2634,7 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
         "strict mode exit code must match vanilla npm {npm_major}"
     );
     let h_stderr = String::from_utf8_lossy(&h_out.stderr);
-    if npm_major >= 11 {
+    if script_policy {
         assert!(
             h_stderr.contains("[npm-reflink] fast-path status=fallback"),
             "expected Fast-Path fallback under --strict-allow-scripts, got: {h_stderr}"
@@ -2641,8 +2653,8 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
             "fallback must not materialize node_modules before strict preflight fails"
         );
     } else {
-        // npm 10 doesn't define `strict-allow-scripts`, so it installs and runs the script like any
-        // other install, and so does the Fast-Path.
+        // npm 10 and npm 11 before 11.16 don't define `strict-allow-scripts`, so they install and
+        // run the script like any other install, and so does the Fast-Path.
         assert!(
             v_out.status.success(),
             "vanilla npm {npm_major} must succeed"
@@ -2661,8 +2673,8 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
         }
     }
 
-    // 2. Covered dep under `--strict-allow-scripts` runs on the Fast-Path on npm 11/12.
-    if npm_major >= 11 {
+    // 2. Covered dep under `--strict-allow-scripts` runs on the Fast-Path on npm 11.16+/12.
+    if script_policy {
         let h_cov = TempDir::new().unwrap();
         write_proj(
             h_cov.path(),

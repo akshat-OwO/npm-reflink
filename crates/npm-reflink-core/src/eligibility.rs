@@ -893,14 +893,26 @@ pub struct NpmConfig {
     bin_paths_normalizes_bin: Option<bool>,
 }
 
-/// Whether npm `npm_major` defines the Script Policy config keys (`strict-allow-scripts`,
+/// The first npm release with the Script Policy: its config keys, `package.json#allowScripts`,
+/// the strict preflight and the unreviewed-scripts report all arrived in npm 11.16.0.
+const SCRIPT_POLICY_SINCE: (u32, u32, u32) = (11, 16, 0);
+
+/// Whether npm `npm_version` (or, when the full version is unknown, npm `npm_major`) has the
+/// Script Policy, so defines its config keys (`strict-allow-scripts`,
 /// `dangerously-allow-all-scripts`, `allow-scripts`, `allow-scripts-pending`,
-/// `allow-scripts-pin`). They arrived in npm 11. npm 10 (`@npmcli/config` 9.0.0 in npm 10.9) has
-/// no definitions for them: it keeps them as unknown keys from `.npmrc`, `npm_config_*` and the
-/// command line without a warning, and its only use of them is to export them to lifecycle
-/// scripts as `npm_config_*` (`lib/set-envs.js`). An unknown major counts as defining them.
-pub(crate) fn defines_script_policy_keys(npm_major: Option<u32>) -> bool {
-    npm_major.is_none_or(|major| major >= 11)
+/// `allow-scripts-pin`) and reads `package.json#allowScripts`. They arrived in npm 11.16.0
+/// ([`SCRIPT_POLICY_SINCE`]). npm 10 and npm 11.0 to 11.15 have no definitions for them: they
+/// keep them as unknown keys from `.npmrc`, `npm_config_*` and the command line without a
+/// warning, and their only use of them is to export them to lifecycle scripts as `npm_config_*`
+/// (`lib/set-envs.js`). A bare major 11 and an unknown npm count as defining them.
+pub(crate) fn defines_script_policy_keys(
+    npm_major: Option<u32>,
+    npm_version: Option<(u32, u32, u32)>,
+) -> bool {
+    match npm_version {
+        Some(version) => version >= SCRIPT_POLICY_SINCE,
+        None => npm_major.is_none_or(|major| major >= 11),
+    }
 }
 
 impl NpmConfig {
@@ -1204,7 +1216,10 @@ impl NpmConfig {
     /// Whether the npm this configuration was read for defines the Script Policy config keys
     /// (see [`defines_script_policy_keys`]).
     pub(crate) fn defines_script_policy_keys(&self) -> bool {
-        defines_script_policy_keys(self.npm_major)
+        defines_script_policy_keys(
+            self.npm_major,
+            self.npm_version.as_deref().and_then(parse_npm_semver_str),
+        )
     }
 
     /// Constructs an [`NpmConfig`] directly from optional in-memory `.npmrc` contents and
@@ -1391,8 +1406,8 @@ impl NpmConfig {
     /// Resolves script-policy settings across all config layers (`builtin < global < user <
     /// project < env < cli`) for [`crate::policy::ScriptPolicy::resolve`].
     ///
-    /// With `policy_keys` false (npm 10, see [`defines_script_policy_keys`]), only
-    /// `ignore-scripts` is read: npm 10 ignores the Script Policy keys from every source.
+    /// With `policy_keys` false (npm before 11.16, see [`defines_script_policy_keys`]), only
+    /// `ignore-scripts` is read: such an npm ignores the Script Policy keys from every source.
     pub(crate) fn resolve_script_policy_config(
         &self,
         argv: &[&str],
@@ -5378,8 +5393,8 @@ struct CliFlagState {
 }
 
 /// Reads the allowlisted CLI flags in `cli.args` into a [`ConfigLayer`]. With `policy_keys` false
-/// (npm 10, see [`defines_script_policy_keys`]), the Script Policy flags are accepted and ignored
-/// the way npm 10 reads them.
+/// (npm 10 and npm 11 before 11.16, see [`defines_script_policy_keys`]), the Script Policy flags
+/// are accepted and ignored the way such an npm reads them.
 ///
 /// A real install stops at the first unsupported flag. When the sink keeps going past one after
 /// the command, the arguments after the command are read again the way npm's `nopt` reads them,
@@ -5646,8 +5661,8 @@ fn read_cli_flags_nopt<S: ReasonSink>(
     Ok(())
 }
 
-/// The Script Policy flags npm 10 has no definitions for, which it reads as unknown keys and
-/// otherwise ignores.
+/// The Script Policy flags npm 10 and npm 11 before 11.16 have no definitions for, which they
+/// read as unknown keys and otherwise ignore.
 fn is_npm10_ignored_policy_flag(name: &str) -> bool {
     let Some(key) = name.strip_prefix("--") else {
         return false;
@@ -6282,8 +6297,8 @@ fn flatten_config_in<S: ReasonSink>(
         false,
     )?;
 
-    // npm 10 does not define the Script Policy keys and ignores them from every source (see
-    // `defines_script_policy_keys`), so neither their values nor their validity matter there.
+    // npm before 11.16 does not define the Script Policy keys and ignores them from every source
+    // (see `defines_script_policy_keys`), so neither their values nor their validity matter there.
     let (strict_allow_scripts, dangerously_allow_all_scripts) =
         if config.defines_script_policy_keys() {
             check_script_policy_keys_in(sink, config, &layers)?
@@ -12334,7 +12349,7 @@ mod tests {
         Vec<IneligibleReason>,
         Option<Vec<String>>,
     ) {
-        let policy_keys = defines_script_policy_keys(Some(major));
+        let policy_keys = defines_script_policy_keys(Some(major), None);
         let first = parse_cli_flags_in(
             &mut FirstReason,
             &mut CliArgv::plain(args),

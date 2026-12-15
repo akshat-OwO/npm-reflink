@@ -2,9 +2,10 @@
 //! 12+.
 //!
 //! Mirrors npm's install-script policy implementation verified from source:
-//! - npm 10 (`10.9.11`): no `allowScripts` gate; runs dependency and workspace lifecycle scripts
-//!   unless `ignore-scripts` is enabled (`@npmcli/arborist/lib/arborist/rebuild.js#L147-L212`).
-//! - npm 11 (`11.20.0`): advisory + explicit-deny mode (`rebuild.js#L202-L217`,
+//! - npm 10 (`10.9.11`) and npm 11 before 11.16.0 (`11.1.0`): no `allowScripts` gate; runs
+//!   dependency and workspace lifecycle scripts unless `ignore-scripts` is enabled
+//!   (`@npmcli/arborist/lib/arborist/rebuild.js#L147-L212`).
+//! - npm 11.16.0+ (`11.20.0`): advisory + explicit-deny mode (`rebuild.js#L202-L217`,
 //!   `lib/utils/resolve-allow-scripts.js`, `lib/utils/strict-allow-scripts-preflight.js`,
 //!   `lib/utils/reify-output.js#L236-L271`). Unreviewed dependency scripts still run by default
 //!   (unless `--strict-allow-scripts` is set, which fails preflight); explicit `"pkg": false`
@@ -93,13 +94,13 @@ impl ScriptPolicy {
         config: &NpmConfig,
         argv: &[&str],
     ) -> Policy {
-        // npm 10 does not define the Script Policy keys. `config` records the npm it was loaded
-        // for, which can only be unknown where `npm_major` is known, so require both.
+        // npm 10 and npm 11 before 11.16 have no Script Policy. `config` records the npm it was
+        // loaded for, which can only be unknown where `npm_major` is known, so require both.
         let policy_keys = npm_major >= 11 && config.defines_script_policy_keys();
         let layered = config.resolve_script_policy_config(argv, policy_keys);
 
         if let Some(reason) = layered.fallback_reason {
-            return Policy::with_fallback(npm_major, layered.ignore_scripts, reason);
+            return Policy::with_fallback(npm_major, policy_keys, layered.ignore_scripts, reason);
         }
 
         // In project-scoped installs, passing `--allow-scripts` via CLI or `npm_config_allow_scripts`
@@ -108,17 +109,19 @@ impl ScriptPolicy {
         if layered.cli_or_env_allow_scripts {
             return Policy::with_fallback(
                 npm_major,
+                policy_keys,
                 layered.ignore_scripts,
                 "allow-scripts-cli".to_owned(),
             );
         }
 
-        // npm < 11 has no allowScripts feature at all: `package.json#allowScripts` is ignored, and
-        // the npm 11+ Script Policy config keys are unknown keys it ignores from every source
+        // npm before 11.16 has no allowScripts feature at all: `package.json#allowScripts` is
+        // ignored, and the Script Policy config keys are unknown keys it ignores from every source
         // (`resolve_script_policy_config` leaves them unset), so only `ignore-scripts` applies.
-        if npm_major < 11 {
+        if !policy_keys {
             return Policy {
                 npm_major,
+                script_policy: false,
                 ignore_scripts: layered.ignore_scripts,
                 strict_allow_scripts: false,
                 dangerously_allow_all_scripts: false,
@@ -134,7 +137,7 @@ impl ScriptPolicy {
         let pkg_entries = match parse_manifest_allow_scripts(root_manifest.allow_scripts.as_ref()) {
             Ok(entries) => entries,
             Err(reason) => {
-                return Policy::with_fallback(npm_major, layered.ignore_scripts, reason);
+                return Policy::with_fallback(npm_major, true, layered.ignore_scripts, reason);
             }
         };
 
@@ -142,7 +145,7 @@ impl ScriptPolicy {
             Some(raw_list) => match parse_npmrc_allow_scripts(raw_list) {
                 Ok(entries) => entries,
                 Err(reason) => {
-                    return Policy::with_fallback(npm_major, layered.ignore_scripts, reason);
+                    return Policy::with_fallback(npm_major, true, layered.ignore_scripts, reason);
                 }
             },
             None => Vec::new(),
@@ -154,6 +157,7 @@ impl ScriptPolicy {
         if !pkg_entries.is_empty() && !rc_entries.is_empty() {
             return Policy::with_fallback(
                 npm_major,
+                true,
                 layered.ignore_scripts,
                 "allow-scripts-shadowed".to_owned(),
             );
@@ -167,6 +171,7 @@ impl ScriptPolicy {
 
         Policy {
             npm_major,
+            script_policy: true,
             ignore_scripts: layered.ignore_scripts,
             strict_allow_scripts: layered.strict_allow_scripts,
             dangerously_allow_all_scripts: layered.dangerously_allow_all_scripts,
@@ -180,6 +185,10 @@ impl ScriptPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     npm_major: u32,
+    /// Whether the active npm has the Script Policy (npm 11.16.0+, see
+    /// `eligibility::defines_script_policy_keys`). Without it, npm runs every dependency's
+    /// install scripts unless `ignore-scripts` is set.
+    script_policy: bool,
     ignore_scripts: bool,
     strict_allow_scripts: bool,
     dangerously_allow_all_scripts: bool,
@@ -205,9 +214,15 @@ enum AllowMatcher {
 }
 
 impl Policy {
-    fn with_fallback(npm_major: u32, ignore_scripts: bool, reason: String) -> Self {
+    fn with_fallback(
+        npm_major: u32,
+        script_policy: bool,
+        ignore_scripts: bool,
+        reason: String,
+    ) -> Self {
         Self {
             npm_major,
+            script_policy,
             ignore_scripts,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
@@ -220,6 +235,12 @@ impl Policy {
     /// (for example `--allow-scripts` passed on CLI/env, or an invalid/exotic `allowScripts` spec).
     pub fn fallback_reason(&self) -> Option<&str> {
         self.fallback_reason.as_deref()
+    }
+
+    /// Returns `true` when the active npm has the Script Policy (`allowScripts`, the strict
+    /// preflight and the unreviewed-scripts report), which arrived in npm 11.16.0.
+    pub fn has_script_policy(&self) -> bool {
+        self.script_policy
     }
 
     /// Returns `true` when effective `ignore-scripts` is enabled.
@@ -261,9 +282,9 @@ impl Policy {
             return Decision::Run;
         }
 
-        // npm 10 (and earlier): run all dependency install scripts by default (including bundled
-        // dependencies when `rebuild-bundle` is enabled).
-        if self.npm_major < 11 {
+        // npm 10 and npm 11 before 11.16: run all dependency install scripts by default
+        // (including bundled dependencies when `rebuild-bundle` is enabled).
+        if !self.script_policy {
             return Decision::Run;
         }
 
@@ -324,7 +345,7 @@ impl Policy {
         if self.fallback_reason.is_some()
             || self.ignore_scripts
             || self.dangerously_allow_all_scripts
-            || self.npm_major < 11
+            || !self.script_policy
             || !pkg.has_install_script
             || pkg.is_workspace
             || pkg.in_bundle
@@ -800,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn npm10_ignores_script_policy_keys_and_runs_scripts_unless_ignore_scripts() {
+    fn npm_before_11_16_ignores_script_policy_keys_and_runs_scripts_unless_ignore_scripts() {
         let root = manifest_with_allow_scripts(r#"{"esbuild": false}"#);
         let pkg = dep_pkg(
             "esbuild",
@@ -828,21 +849,35 @@ mod tests {
             NpmConfig::from_sources(None, None, None, &env, platform.clone()),
         ];
         for cfg in configs {
-            for cfg in [cfg.clone(), cfg.with_npm_major(Some(10))] {
-                let policy = ScriptPolicy::resolve(10, &root, &cfg, &argv);
+            // npm 11.0 to 11.15 have no Script Policy either: npm 11.1.0 runs a dependency that
+            // `allowScripts` denies, and ignores `--strict-allow-scripts`.
+            for (major, cfg) in [
+                (10, cfg.clone()),
+                (10, cfg.clone().with_npm_major(Some(10))),
+                (11, cfg.clone().with_npm_version("11.1.0")),
+                (11, cfg.clone().with_npm_version("11.15.0")),
+            ] {
+                let policy = ScriptPolicy::resolve(major, &root, &cfg, &argv);
+                assert!(!policy.has_script_policy());
                 assert_eq!(policy.fallback_reason(), None);
                 assert!(!policy.strict_allow_scripts());
                 assert!(!policy.dangerously_allow_all_scripts());
                 assert_eq!(policy.decide(&pkg), Decision::Run);
                 assert!(!policy.is_unreviewed(&pkg));
 
-                let policy = ScriptPolicy::resolve(10, &root, &cfg, &["--ignore-scripts"]);
+                let policy = ScriptPolicy::resolve(major, &root, &cfg, &["--ignore-scripts"]);
                 assert_eq!(
                     policy.decide(&pkg),
                     Decision::Skip(SkipReason::IgnoreScripts)
                 );
             }
         }
+
+        // npm 11.16.0 is the first with the Script Policy: the same deny skips the script.
+        let cfg = default_config().with_npm_version("11.16.0");
+        let policy = ScriptPolicy::resolve(11, &root, &cfg, &[]);
+        assert!(policy.has_script_policy());
+        assert_eq!(policy.decide(&pkg), Decision::Skip(SkipReason::Denied));
 
         // A config loaded for npm 10 leaves the keys unset even where the caller's major says 11.
         let cfg = NpmConfig::from_sources(None, None, Some(rc), &BTreeMap::new(), platform)

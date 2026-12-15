@@ -160,6 +160,14 @@ pub fn active_npm_has_lifecycle_api() -> bool {
     })
 }
 
+/// Whether the active npm has the Script Policy (`allowScripts`, `--strict-allow-scripts` and the
+/// unreviewed-scripts report), which npm 11.16.0 introduced. npm 10 and npm 11.0 to 11.15 run
+/// every dependency's install scripts and ignore the Script Policy keys.
+pub fn active_npm_has_script_policy() -> bool {
+    detect_active_npm_runtime()
+        .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file())
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).

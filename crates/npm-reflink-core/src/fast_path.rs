@@ -1246,9 +1246,9 @@ fn check_script_policy_preflight<S: ReasonSink>(
         sink.report(script_policy_reason(reason, None))?;
     }
 
-    // npm 11.20+ and 12+ emit `warnWorkspaceAllowScripts` when any non-root workspace declares
+    // npm 11.16+ emits `warnWorkspaceAllowScripts` when any non-root workspace declares
     // `allowScripts`; hand off to vanilla npm so the warning is preserved.
-    if npm_major >= 11
+    if policy.has_script_policy()
         && manifests
             .workspaces
             .values()
@@ -4787,7 +4787,7 @@ fn build_noop_or_fallback(
                     }
                 }
                 PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-                    if npm_major >= 11 =>
+                    if policy.has_script_policy() =>
                 {
                     let pkg_dir = opts.cwd.join(&node.path);
                     if !node.mutable && !pkg_dir.join("binding.gyp").is_file() {

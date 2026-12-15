@@ -1,9 +1,9 @@
-//! The npm 11+ Script Policy config keys from every config source, on npm 10, 11 and 12.
+//! The Script Policy config keys from every config source, on npm 10, 11 and 12.
 //!
-//! npm 10 has no definitions for `strict-allow-scripts`, `dangerously-allow-all-scripts`,
+//! npm 10 and npm 11 before 11.16.0 have no definitions for `strict-allow-scripts`, `dangerously-allow-all-scripts`,
 //! `allow-scripts`, `allow-scripts-pending` or `allow-scripts-pin`: it ignores them from `.npmrc`,
 //! `npm_config_*` and the command line, prints no warning, and runs install scripts unless
-//! `ignore-scripts`. npm 11 and 12 act on them.
+//! `ignore-scripts`. npm 11.16.0+ and 12 act on them.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -81,8 +81,9 @@ const SOURCES: [Source; 5] = [
 #[cfg(test)]
 /// Every reason `plan --all-reasons` gives for `npm ci` with `key=value` set in `source`, plus
 /// `extra_argv`.
-fn reasons(major: u32, key: &str, value: &str, source: Source, extra_argv: &[&str]) -> Vec<String> {
-    let (_npm, runtime) = npm_runtime(&format!("{major}.0.0"));
+fn reasons(npm: &str, key: &str, value: &str, source: Source, extra_argv: &[&str]) -> Vec<String> {
+    let (_npm, runtime) = npm_runtime(npm);
+    let major = npm.split('.').next().and_then(|m| m.parse().ok());
     let project = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     write_project(project.path());
@@ -115,7 +116,7 @@ fn reasons(major: u32, key: &str, value: &str, source: Source, extra_argv: &[&st
 
     let opts = FastPathOptions {
         cwd: project.path().to_path_buf(),
-        npm_major: Some(major),
+        npm_major: major,
         command: None,
         npm_argv: argv,
         platform: Platform::new("darwin", "arm64", None::<String>),
@@ -134,6 +135,13 @@ fn reasons(major: u32, key: &str, value: &str, source: Source, extra_argv: &[&st
     all_reasons(&opts).iter().map(ToString::to_string).collect()
 }
 
+/// npm releases without the Script Policy: npm 10, and npm 11 before 11.16.0.
+const WITHOUT_POLICY: [&str; 2] = ["10.9.11", "11.1.0"];
+
+/// npm releases with the Script Policy: the first (11.16.0), the npm 11 the expectations come
+/// from, and npm 12.
+const WITH_POLICY: [&str; 3] = ["11.16.0", "11.20.0", "12.0.0"];
+
 /// `(key, value)` pairs the user's `.npmrc` and the npm 11+ docs use, plus an invalid boolean.
 const SETTINGS: [(&str, &str); 6] = [
     ("strict-allow-scripts", "true"),
@@ -145,71 +153,75 @@ const SETTINGS: [(&str, &str); 6] = [
 ];
 
 #[test]
-fn npm10_ignores_script_policy_keys_from_every_source() {
-    for (key, value) in SETTINGS {
-        for source in SOURCES {
-            let got = reasons(10, key, value, source, &[]);
-            assert!(
-                got.is_empty(),
-                "npm 10, {key}={value} in {source:?}: {got:?}"
-            );
-            // `ignore-scripts` still applies on its own.
-            let got = reasons(10, key, value, source, &["--ignore-scripts"]);
-            assert!(
-                got.is_empty(),
-                "npm 10, {key}={value} in {source:?}: {got:?}"
-            );
+fn npm_without_policy_ignores_script_policy_keys_from_every_source() {
+    for npm in WITHOUT_POLICY {
+        for (key, value) in SETTINGS {
+            for source in SOURCES {
+                let got = reasons(npm, key, value, source, &[]);
+                assert!(
+                    got.is_empty(),
+                    "npm {npm}, {key}={value} in {source:?}: {got:?}"
+                );
+                // `ignore-scripts` still applies on its own.
+                let got = reasons(npm, key, value, source, &["--ignore-scripts"]);
+                assert!(
+                    got.is_empty(),
+                    "npm {npm}, {key}={value} in {source:?}: {got:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn npm10_cli_policy_flags_follow_npm10_nopt() {
-    // An unknown key without `=` is a boolean that takes only a following `true` or `false`, so
-    // anything else after it is a positional argument.
-    let got = reasons(10, "allow-scripts", "true", Source::Cli, &["dep"]);
-    assert!(
-        got.iter().any(|r| r.contains("positional")),
-        "npm 10, `--allow-scripts dep`: {got:?}"
-    );
-    // A negated unknown key is a boolean, so a value other than `true` or `false` after `=` is
-    // split off into a positional argument.
-    let got = reasons(10, "no-strict-allow-scripts", "x", Source::Cli, &[]);
-    assert!(!got.is_empty(), "npm 10, `--no-strict-allow-scripts=x`");
-    // An attached value of two or more dashes ends option parsing in npm 10, so the
-    // `--ignore-scripts` after it is a positional argument there. Fall back instead of applying it.
-    for delimiter in ["--allow-scripts=--", "--strict-allow-scripts=---"] {
-        let got = reasons(
-            10,
-            "ignore-scripts",
-            "false",
-            Source::Cli,
-            &[delimiter, "--ignore-scripts"],
+fn npm_without_policy_reads_cli_policy_flags_like_npm10_nopt() {
+    for npm in WITHOUT_POLICY {
+        // An unknown key without `=` is a boolean that takes only a following `true` or `false`, so
+        // anything else after it is a positional argument.
+        let got = reasons(npm, "allow-scripts", "true", Source::Cli, &["dep"]);
+        assert!(
+            got.iter().any(|r| r.contains("positional")),
+            "npm {npm}, `--allow-scripts dep`: {got:?}"
         );
-        assert!(!got.is_empty(), "npm 10, `{delimiter} --ignore-scripts`");
-    }
-    for flag in [
-        "--no-strict-allow-scripts",
-        "--no-strict-allow-scripts=true",
-        "--no-dangerously-allow-all-scripts=false",
-        "--no-allow-scripts",
-        "--strict-allow-scripts=false",
-        "--dangerously-allow-all-scripts=maybe",
-        "--allow-scripts=dep",
-        "--allow-scripts-pin=1.0.0",
-    ] {
-        let got = reasons(10, "ignore-scripts", "false", Source::Cli, &[flag]);
-        assert!(got.is_empty(), "npm 10, {flag}: {got:?}");
+        // A negated unknown key is a boolean, so a value other than `true` or `false` after `=` is
+        // split off into a positional argument.
+        let got = reasons(npm, "no-strict-allow-scripts", "x", Source::Cli, &[]);
+        assert!(!got.is_empty(), "npm {npm}, `--no-strict-allow-scripts=x`");
+        // An attached value of two or more dashes ends option parsing in npm 10, so the
+        // `--ignore-scripts` after it is a positional argument there. Fall back instead of applying it.
+        for delimiter in ["--allow-scripts=--", "--strict-allow-scripts=---"] {
+            let got = reasons(
+                npm,
+                "ignore-scripts",
+                "false",
+                Source::Cli,
+                &[delimiter, "--ignore-scripts"],
+            );
+            assert!(!got.is_empty(), "npm {npm}, `{delimiter} --ignore-scripts`");
+        }
+        for flag in [
+            "--no-strict-allow-scripts",
+            "--no-strict-allow-scripts=true",
+            "--no-dangerously-allow-all-scripts=false",
+            "--no-allow-scripts",
+            "--strict-allow-scripts=false",
+            "--dangerously-allow-all-scripts=maybe",
+            "--allow-scripts=dep",
+            "--allow-scripts-pin=1.0.0",
+        ] {
+            let got = reasons(npm, "ignore-scripts", "false", Source::Cli, &[flag]);
+            assert!(got.is_empty(), "npm {npm}, {flag}: {got:?}");
+        }
     }
 }
 
-/// What npm 11 and 12 report for each setting is unchanged from before npm 10 ignored the keys.
+/// What npm 11.16+ and 12 report for each setting is unchanged from before npm 10 ignored the keys.
 #[test]
 fn npm11_and_npm12_keep_their_script_policy_handling() {
-    for major in [11, 12] {
+    for npm in WITH_POLICY {
         for (key, value) in SETTINGS {
             for source in SOURCES {
-                let got = reasons(major, key, value, source, &[]);
+                let got = reasons(npm, key, value, source, &[]);
                 let expected: &[&str] = match (key, value, source) {
                     // An unreviewed install script fails the `--strict-allow-scripts` preflight.
                     ("strict-allow-scripts", "true", _) => &["(`strict-allow-scripts`)"],
@@ -235,12 +247,12 @@ fn npm11_and_npm12_keep_their_script_policy_handling() {
                 assert_eq!(
                     got.len(),
                     expected.len(),
-                    "npm {major}, {key}={value} in {source:?}: {got:?}"
+                    "npm {npm}, {key}={value} in {source:?}: {got:?}"
                 );
                 for (reason, fragment) in got.iter().zip(expected) {
                     assert!(
                         reason.contains(fragment),
-                        "npm {major}, {key}={value} in {source:?}: {got:?}"
+                        "npm {npm}, {key}={value} in {source:?}: {got:?}"
                     );
                 }
             }
@@ -252,37 +264,34 @@ fn npm11_and_npm12_keep_their_script_policy_handling() {
 /// arguments.
 #[test]
 fn script_policy_reads_cli_flags_like_nopt_after_an_unsupported_flag() {
-    for major in [11, 12] {
+    for npm in WITH_POLICY {
         // `--cache` takes `--strict-allow-scripts` as its value.
         let got = reasons(
-            major,
+            npm,
             "ignore-scripts",
             "false",
             Source::Cli,
             &["--cache", "--strict-allow-scripts"],
         );
-        assert_eq!(got.len(), 1, "npm {major}: {got:?}");
-        assert!(got[0].contains("`--cache`"), "npm {major}: {got:?}");
+        assert_eq!(got.len(), 1, "npm {npm}: {got:?}");
+        assert!(got[0].contains("`--cache`"), "npm {npm}: {got:?}");
 
         // `--no-ignore-scripts false` turns scripts off, so the strict preflight doesn't run.
         let got = reasons(
-            major,
+            npm,
             "strict-allow-scripts",
             "true",
             Source::Cli,
             &["--cache", "/y", "--no-ignore-scripts", "false"],
         );
-        assert_eq!(got.len(), 1, "npm {major}: {got:?}");
-        assert!(got[0].contains("`--cache`"), "npm {major}: {got:?}");
+        assert_eq!(got.len(), 1, "npm {npm}: {got:?}");
+        assert!(got[0].contains("`--cache`"), "npm {npm}: {got:?}");
 
         // `allow-scripts` from the command line is reported by both checks, with `dep` as its
         // value rather than a positional argument.
-        let got = reasons(major, "allow-scripts", "true", Source::Cli, &["dep"]);
-        assert_eq!(got.len(), 2, "npm {major}: {got:?}");
-        assert!(got[0].contains("`--allow-scripts`"), "npm {major}: {got:?}");
-        assert!(
-            got[1].contains("`allow-scripts-cli`"),
-            "npm {major}: {got:?}"
-        );
+        let got = reasons(npm, "allow-scripts", "true", Source::Cli, &["dep"]);
+        assert_eq!(got.len(), 2, "npm {npm}: {got:?}");
+        assert!(got[0].contains("`--allow-scripts`"), "npm {npm}: {got:?}");
+        assert!(got[1].contains("`allow-scripts-cli`"), "npm {npm}: {got:?}");
     }
 }
