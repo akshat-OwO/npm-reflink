@@ -1847,6 +1847,10 @@ pub struct Plan {
     /// Never serialized.
     #[serde(skip)]
     pub(crate) link_target_bins: BTreeSet<String>,
+    /// The workspace links, by location, whose `.bin` entries npm doesn't take from
+    /// [`PlannedNode::bins`] (see [`WorkspaceLinkBins`]). Never serialized.
+    #[serde(skip)]
+    pub(crate) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
     /// The flags npm's `calcDepFlags` gives the lockfile entries whose recorded flags differ, by
     /// location (see [`crate::ideal_tree`]). `nodes` already carries them; the Hidden Lockfile
     /// writes them over the entries it copies. Never serialized.
@@ -1932,7 +1936,44 @@ pub struct LockfileSave {
     pub(crate) reason: LockfileSaveReason,
 }
 
+/// The bins of a workspace link as npm sees them, where they differ from [`PlannedNode::bins`]
+/// (the bins of the workspace's `package.json`, which npm writes in the lockfiles).
+///
+/// `loadVirtual` gives the Link the workspace's lockfile entry as its `package`, then replaces only
+/// the target's with the `package.json` on disk (`load-virtual.js` `#resolveLinks`). `rebuild.js`
+/// queues the link for `bin-links` when the target's `bin` is truthy, and `bin-links` links the
+/// Link's. `diff.js` checks that the Link's `binPaths` exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceLinkBins {
+    /// The normalized `bin` of the workspace's lockfile entry.
+    pub(crate) bins: BTreeMap<String, String>,
+    /// Whether `rebuild.js` links them: the workspace's `package.json` declares a `bin` (see
+    /// [`crate::extraneous::workspace_declares_bin`]).
+    pub(crate) linked: bool,
+}
+
+static NO_BINS: BTreeMap<String, String> = BTreeMap::new();
+
 impl Plan {
+    /// The bins npm links for `node` (`bin-links` over `node.package`).
+    pub(crate) fn linked_bins<'a>(&'a self, node: &'a PlannedNode) -> &'a BTreeMap<String, String> {
+        match self.workspace_link_bins.get(&node.path) {
+            Some(link) if link.linked => &link.bins,
+            Some(_) => &NO_BINS,
+            None => &node.bins,
+        }
+    }
+
+    /// The bins whose `.bin` paths `diff.js` expects for `node` (`ideal.binPaths`), linked or not.
+    pub(crate) fn bin_path_bins<'a>(
+        &'a self,
+        node: &'a PlannedNode,
+    ) -> &'a BTreeMap<String, String> {
+        self.workspace_link_bins
+            .get(&node.path)
+            .map_or(&node.bins, |link| &link.bins)
+    }
+
     /// The `package-lock.json` `npm install` saves after updating the existing tree in place,
     /// where it links (and so normalizes the `bin` of) only the packages at `materialized`: the
     /// no-op save (or the lockfile as it is, `lockfile_raw`) with their
@@ -4248,6 +4289,9 @@ fn evaluate_inner<S: ReasonSink>(
         }
     }
     let mut link_target_bins: BTreeSet<String> = BTreeSet::new();
+    let mut workspace_link_bins: BTreeMap<String, WorkspaceLinkBins> = BTreeMap::new();
+    // Probed only for a `directories.bin` without `bin`.
+    let bin_dir_step = std::cell::OnceCell::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if loc_str.is_empty() || workspace_paths.contains(loc_str) {
@@ -4361,15 +4405,40 @@ fn evaluate_inner<S: ReasonSink>(
                 .or_else(|| name_from_folder(&target))
                 .unwrap_or_else(|| derived_name.clone());
 
-            let bins = manifests
-                .workspaces
-                .get(&target)
+            let lock_bins = target_entry.normalized_bins(Some(&ws_name));
+            let manifest = manifests.workspaces.get(&target);
+            let bins = manifest
                 .and_then(|m| {
                     m.bin
                         .as_ref()
                         .map(|b| crate::lockfile::normalize_bin_field(b, Some(&ws_name)))
                 })
-                .unwrap_or_else(|| target_entry.normalized_bins(Some(&ws_name)));
+                .unwrap_or_else(|| lock_bins.clone());
+            // npm links the lockfile entry's bins when `package.json` declares any. Without a
+            // `package.json` the target keeps the lockfile entry, as `bins` does.
+            if let Some(manifest) = manifest {
+                let declares =
+                    workspace_declares_bin_at(manifest, manifests, cwd, &target, &|| {
+                        *bin_dir_step.get_or_init(|| config.top_bin_dir_step())
+                    });
+                let Some(linked) = declares else {
+                    sink.report(IneligibleReason::TopEntryRewrite {
+                        path: target.clone(),
+                        detail: "the active npm's load of its `directories.bin` isn't modeled"
+                            .to_owned(),
+                    })?;
+                    continue;
+                };
+                if !(lock_bins == bins && (linked || bins.is_empty())) {
+                    workspace_link_bins.insert(
+                        loc_str.to_owned(),
+                        WorkspaceLinkBins {
+                            bins: lock_bins,
+                            linked,
+                        },
+                    );
+                }
+            }
 
             nodes.push(PlannedNode {
                 path: loc_str.to_owned(),
@@ -5086,8 +5155,6 @@ fn evaluate_inner<S: ReasonSink>(
     let needs_format =
         saves_lockfile && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
     // `npm install` saves the root entry in `package-lock.json`; the Hidden Lockfile has none.
-    // Probed only for a `directories.bin` without `bin`.
-    let bin_dir_step = std::cell::OnceCell::new();
     let TopEntryRewrites {
         rewritten: mut top_entries,
         unmodeled,
@@ -5195,6 +5262,7 @@ fn evaluate_inner<S: ReasonSink>(
         orphaned_extraneous,
         materialize_bin_edits,
         link_target_bins,
+        workspace_link_bins,
         recomputed_flags,
         top_entries,
         workspace_entry_text,
@@ -5209,6 +5277,9 @@ fn evaluate_inner<S: ReasonSink>(
             cwd,
         ) {
             Ok(mut linked_plan) => {
+                // `isolated-reifier.js` gives each workspace link the target's `package`, the
+                // `package.json` on disk, which `linked` plans read for workspace bins.
+                linked_plan.workspace_link_bins.clear();
                 if !linked_raw_bin_nodes.is_empty()
                     && let Some(linked_meta) = linked_plan.linked.as_ref()
                 {
@@ -10113,6 +10184,29 @@ struct TopEntryRewrites {
 /// lockfile entry while the fields npm copies from `package.json` agree with it, and falls back
 /// once they differ. Such entries are listed in [`TopEntryRewrites::unmodeled`], so a save of
 /// `package-lock.json`, which may rewrite them anyway, falls back too.
+/// [`crate::extraneous::workspace_declares_bin`] for the workspace at `loc`, with the
+/// `package.json` text [`ProjectManifests`] kept, or read from disk when it kept none.
+fn workspace_declares_bin_at(
+    manifest: &Manifest<'_>,
+    manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
+    loc: &str,
+    step: &dyn Fn() -> Option<BinDirStep>,
+) -> Option<bool> {
+    let read;
+    let text = match manifests.raw_text.get(loc) {
+        Some(text) => text.as_str(),
+        None => {
+            read = cwd
+                .and_then(|cwd| fs::read_to_string(cwd.join(loc).join("package.json")).ok())
+                .unwrap_or_default();
+            read.as_str()
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    crate::extraneous::workspace_declares_bin(manifest, text, step)
+}
+
 fn top_entry_rewrites(
     lockfile: &Lockfile<'_>,
     cwd: Option<&Path>,

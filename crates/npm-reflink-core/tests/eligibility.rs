@@ -9536,3 +9536,170 @@ fn scoped_workspace_folder_names_its_entry() {
         }
     }
 }
+
+/// npm links a workspace's bins from its lockfile entry (the Link's `package`), and only when the
+/// workspace's `package.json` declares a `bin` as the active npm loads it (`rebuild.js` checks
+/// `node.target.package.bin`). The Hidden Lockfile entry still comes from `package.json`.
+#[test]
+fn workspace_bins_link_from_the_lockfile_entry() {
+    // (folder, lockfile `bin`, `package.json` after the lock)
+    let workspaces: [(&str, serde_json::Value, serde_json::Value); 6] = [
+        (
+            "a",
+            json!({ "wa": "cli.js" }),
+            json!({ "name": "workspace-a", "version": "1.0.0", "bin": "./cli.js" }),
+        ),
+        (
+            "b",
+            json!({ "wb": "cli.js" }),
+            json!({ "name": "workspace-b", "version": "1.0.0" }),
+        ),
+        (
+            "c",
+            serde_json::Value::Null,
+            json!({ "name": "workspace-c", "version": "1.0.0", "bin": { "wc": "cli.js" } }),
+        ),
+        (
+            "@org/d",
+            json!({ "d-old": "cli.js" }),
+            json!({ "name": "@org/d", "version": "1.0.0", "bin": { "d-new": "other.js" } }),
+        ),
+        (
+            "e",
+            json!({ "we": "cli.js" }),
+            json!({ "name": "workspace-e", "version": "1.0.0", "directories": { "bin": "bin" } }),
+        ),
+        // npm 10 removes the empty `bin` before it expands `directories.bin`; npm 11.6.1 and
+        // later expand only when the raw `bin` is falsy.
+        (
+            "h",
+            json!({ "wh": "cli.js" }),
+            json!({ "name": "workspace-h", "version": "1.0.0", "bin": {}, "directories": { "bin": "bin" } }),
+        ),
+    ];
+    let dir = TempDir::new().unwrap();
+    let mut packages = serde_json::Map::new();
+    let folders: Vec<String> = workspaces
+        .iter()
+        .map(|(folder, ..)| format!("packages/{folder}"))
+        .collect();
+    packages.insert(
+        String::new(),
+        json!({ "name": "bin-app", "version": "1.0.0", "workspaces": folders }),
+    );
+    for (folder, lock_bin, manifest) in &workspaces {
+        let loc = format!("packages/{folder}");
+        let name = manifest["name"].as_str().unwrap();
+        let mut entry = json!({ "version": "1.0.0" });
+        if name != *folder {
+            entry["name"] = json!(name);
+        }
+        if !lock_bin.is_null() {
+            entry["bin"] = lock_bin.clone();
+        }
+        packages.insert(loc.clone(), entry);
+        packages.insert(
+            format!("node_modules/{name}"),
+            json!({ "resolved": loc, "link": true }),
+        );
+        let ws = dir.path().join(&loc);
+        fs::create_dir_all(ws.join("bin")).unwrap();
+        for file in ["cli.js", "other.js", "bin/tool.js"] {
+            fs::write(ws.join(file), "#!/usr/bin/env node\n").unwrap();
+        }
+        fs::write(ws.join("package.json"), manifest.to_string()).unwrap();
+    }
+    let lock_raw = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "name": "bin-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages
+        }))
+        .unwrap()
+    );
+    fs::write(dir.path().join("package-lock.json"), &lock_raw).unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        json!({ "name": "bin-app", "version": "1.0.0", "workspaces": folders }).to_string(),
+    )
+    .unwrap();
+
+    for (npm, h_links, h_hidden) in [
+        ("10.9.11", true, json!({ "tool.js": "bin/tool.js" })),
+        ("11.21.3", false, serde_json::Value::Null),
+    ] {
+        let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), npm, &["ci"])
+        else {
+            panic!("npm {npm}: expected eligible");
+        };
+        let links: BTreeMap<String, String> = npm_reflink_core::bin_links::plan_bin_links(&plan)
+            .unwrap()
+            .into_iter()
+            .map(|bin| (bin.link_rel_path, bin.symlink_target))
+            .collect();
+        let mut expected = BTreeMap::from([
+            ("node_modules/.bin/wa", "../workspace-a/cli.js"),
+            ("node_modules/.bin/d-old", "../@org/d/cli.js"),
+            ("node_modules/.bin/we", "../workspace-e/cli.js"),
+        ]);
+        if h_links {
+            expected.insert("node_modules/.bin/wh", "../workspace-h/cli.js");
+        }
+        let expected: BTreeMap<String, String> = expected
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert_eq!(links, expected, "npm {npm}");
+
+        // The Hidden Lockfile writes each entry from `package.json`.
+        let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+        let hidden: serde_json::Value = serde_json::from_str(
+            &npm_reflink_core::hidden_lockfile::format_hidden_lockfile(
+                &lock_raw, &plan, &manifests,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let bin = |loc: &str| hidden["packages"][loc]["bin"].clone();
+        assert_eq!(
+            bin("packages/a"),
+            json!({ "workspace-a": "cli.js" }),
+            "npm {npm}"
+        );
+        assert_eq!(bin("packages/b"), serde_json::Value::Null, "npm {npm}");
+        assert_eq!(bin("packages/c"), json!({ "wc": "cli.js" }), "npm {npm}");
+        assert_eq!(
+            bin("packages/@org/d"),
+            json!({ "d-new": "other.js" }),
+            "npm {npm}"
+        );
+        assert_eq!(
+            bin("packages/e"),
+            json!({ "tool.js": "bin/tool.js" }),
+            "npm {npm}"
+        );
+        assert_eq!(bin("packages/h"), h_hidden, "npm {npm}");
+    }
+
+    // npm 11.6.1 and later fail to load a `directories.bin` that isn't a string, so the
+    // Fast-Path leaves it to npm. npm 10 skips it.
+    let ws = dir.path().join("packages/h");
+    fs::write(
+        ws.join("package.json"),
+        r#"{"name":"workspace-h","version":"1.0.0","directories":{"bin":5}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_extraneous_project(dir.path(), "10.9.11", &["ci"]),
+        Eligibility::Eligible(_)
+    ));
+    match evaluate_extraneous_project(dir.path(), "11.21.3", &["ci"]) {
+        Eligibility::Ineligible(IneligibleReason::TopEntryRewrite { path, .. }) => {
+            assert_eq!(path, "packages/h");
+        }
+        other => panic!("expected a fallback for `packages/h`, got {other:?}"),
+    }
+}

@@ -250,11 +250,13 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     for (ws_target, ws_bins) in &workspace_targets {
         let mut entry = top_entry_or_source(plan, source_packages, ws_target)?;
 
-        if manifests
-            .workspaces
-            .get(ws_target)
-            .is_some_and(|m| m.bin.is_some())
-            || plan.link_target_bins.contains(ws_target)
+        // A rewritten entry already has the `bin` npm writes, `directories.bin` expanded.
+        if !plan.top_entries.contains_key(ws_target)
+            && (manifests
+                .workspaces
+                .get(ws_target)
+                .is_some_and(|m| m.bin.is_some())
+                || plan.link_target_bins.contains(ws_target))
         {
             if ws_bins.is_empty() {
                 entry.remove("bin");
@@ -788,6 +790,32 @@ fn is_hoisted_tree_up_to_date(
         // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
         if fs::symlink_metadata(&target_abs).is_ok() {
             return false;
+        }
+    }
+
+    // `diff.js` checks a workspace link's `binPaths` from its lockfile entry, linked or not.
+    if !plan.workspace_link_bins.is_empty() {
+        for node in &plan.nodes {
+            let PlannedNodeKind::Link { link_target } = &node.kind else {
+                continue;
+            };
+            let Some(ws) = plan.workspace_link_bins.get(&node.path) else {
+                continue;
+            };
+            let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
+                continue;
+            };
+            // The linked ones went through `planned_bins` above.
+            if ws.linked {
+                continue;
+            }
+            for (name, target_rel) in &ws.bins {
+                if fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_err()
+                    && fs::symlink_metadata(cwd.join(link_target).join(target_rel)).is_ok()
+                {
+                    return false;
+                }
+            }
         }
     }
 

@@ -189,7 +189,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             delta.added.insert((*loc).to_owned());
             continue;
         };
-        if is_unchanged(entry, node) && bins_in_place(cwd, node) {
+        if is_unchanged(entry, node) && bins_in_place(cwd, plan, node) {
             kept.insert(loc);
         } else {
             delta.changed.insert((*loc).to_owned());
@@ -750,7 +750,7 @@ fn same_bits(
 /// Whether every `.bin` path of `node` exists, as `diff.js` `getAction` checks
 /// (`ideal.binPaths.every(existsSync)`), over the node's own bins rather than the ones it wins.
 /// A bin whose target file is missing passes, since `bin-links` never links it.
-fn bins_in_place(cwd: &Path, node: &PlannedNode) -> bool {
+fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };
@@ -758,7 +758,7 @@ fn bins_in_place(cwd: &Path, node: &PlannedNode) -> bool {
         PlannedNodeKind::Link { link_target } => link_target.as_str(),
         _ => node.path.as_str(),
     };
-    node.bins.iter().all(|(name, target)| {
+    plan.bin_path_bins(node).iter().all(|(name, target)| {
         fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
             || fs::symlink_metadata(cwd.join(root).join(target)).is_err()
     })
@@ -1145,6 +1145,7 @@ mod tests {
                 orphaned_extraneous: Vec::new(),
                 materialize_bin_edits: BTreeMap::new(),
                 link_target_bins: BTreeSet::new(),
+                workspace_link_bins: BTreeMap::new(),
                 recomputed_flags: BTreeMap::new(),
                 top_entries: BTreeMap::new(),
                 workspace_entry_text: Default::default(),

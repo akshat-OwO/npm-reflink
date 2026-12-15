@@ -161,7 +161,7 @@ fn plan_bins_of(
     let mut link_nodes: Vec<&PlannedNode> = Vec::new();
 
     for node in &plan.nodes {
-        if node.bins.is_empty() || !include(node) {
+        if plan.linked_bins(node).is_empty() || !include(node) {
             continue;
         }
         match node.kind {
@@ -218,7 +218,7 @@ fn plan_bins_of(
             | PlannedNodeKind::Bundled { .. } => (None, None),
         };
 
-        for (bin_name, target_rel) in &node.bins {
+        for (bin_name, target_rel) in plan.linked_bins(node) {
             validate_bin_name(&node.path, bin_name, target_rel)?;
             validate_bin_rel_target(&node.path, bin_name, target_rel)?;
 
@@ -990,6 +990,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            workspace_link_bins: BTreeMap::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),

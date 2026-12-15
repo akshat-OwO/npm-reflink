@@ -325,6 +325,7 @@ fn js_truthy(val: &Value) -> bool {
 /// [`walk_bin_dir`]).
 fn normalize_top_manifest(
     mut data: Map<String, Value>,
+    bin_empty: bool,
     bin_dir: &BinDir<'_>,
 ) -> Option<(Map<String, Value>, bool)> {
     // `_attributes`
@@ -395,16 +396,18 @@ fn normalize_top_manifest(
         let funding = Map::from_iter([("url".to_owned(), Value::String(url.clone()))]);
         data.insert("funding".to_owned(), Value::Object(funding));
     }
-    // `directories.bin` without `bin`: `binDir` (`data.directories?.bin && !data.bin`), or
-    // `read-package-json-fast`'s `readBinDir`, which runs after `npm-normalize-package-bin`
-    // removed a falsy `bin`.
+    // `directories.bin` without `bin`: `binDir` (`data.directories?.bin && !data.bin`, the raw
+    // `bin`), or `read-package-json-fast`'s `readBinDir`, which runs after
+    // `npm-normalize-package-bin` removed a `bin` that names nothing (`bin_empty`).
+    let raw_bin = data.get("bin").is_some_and(js_truthy);
     if let Some(dir_bin) = data
         .get("directories")
         .and_then(|d| d.get("bin"))
         .filter(|v| js_truthy(v))
-        && !data.get("bin").is_some_and(js_truthy)
+        && (!raw_bin || bin_empty)
     {
         let bins = match (bin_dir.step)()? {
+            BinDirStep::Glob if raw_bin => return Some((data, false)),
             BinDirStep::Glob => {
                 // `unixifyPath` throws on anything but a string.
                 let bin_path = secure_path(&dir_bin.as_str()?.replace(['\\', ':'], "/"), true)?;
@@ -420,6 +423,54 @@ fn normalize_top_manifest(
         return Some((data, true));
     }
     Some((data, false))
+}
+
+/// Whether `rebuild.js` queues a workspace link for `bin-links`: it checks the `bin` of
+/// `node.target.package`, the workspace's `package.json` as `loadVirtual` reloads it (see
+/// [`normalize_top_manifest`]). `bin-links` then links the bins of `node.package`, which the Link
+/// took from the workspace's lockfile entry before that reload replaced the target's. `text` is the
+/// `package.json`, parsed only when its own `bin` normalizes to nothing and it mentions
+/// `directories`. `None` when npm fails to load it (`binDir` on a `directories.bin` that isn't a
+/// string, where `unixifyPath` throws and `npm ci` and `npm install` exit 1), or when the active
+/// npm's expansion is unknown and the two expansions disagree.
+pub(crate) fn workspace_declares_bin(
+    manifest: &Manifest<'_>,
+    text: &str,
+    step: &dyn Fn() -> Option<BinDirStep>,
+) -> Option<bool> {
+    // Both loaders keep a `bin` that names something, and neither expands `directories.bin` over
+    // it.
+    if !manifest.normalized_bins(None).is_empty() {
+        return Some(true);
+    }
+    // No member named `directories`, even escaped: nothing to expand.
+    if !text.contains("directories") && !text.contains("\\u") {
+        return Some(false);
+    }
+    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(text) else {
+        return Some(false);
+    };
+    let Some(dir_bin) = data
+        .get("directories")
+        .and_then(|d| d.get("bin"))
+        .filter(|v| js_truthy(v))
+    else {
+        return Some(false);
+    };
+    // `readBinDir` runs after `npm-normalize-package-bin` removed the `bin`, and expands only a
+    // string.
+    let walk = Some(dir_bin.is_string());
+    // `binDir` reads the raw `bin`, before the `bin` step would remove an empty one.
+    let glob = if data.get("bin").is_some_and(js_truthy) {
+        Some(false)
+    } else {
+        dir_bin.is_string().then_some(true)
+    };
+    match step() {
+        Some(BinDirStep::Walk) => walk,
+        Some(BinDirStep::Glob) => glob,
+        None => (walk == glob).then_some(walk).flatten(),
+    }
 }
 
 /// What a `directories.bin` expansion needs.
@@ -552,7 +603,8 @@ fn top_entry_meta(
     folder: Option<&str>,
     bin_dir: &BinDir<'_>,
 ) -> Option<Map<String, Value>> {
-    let (mut data, bin_from_dir) = normalize_top_manifest(pkg, bin_dir)?;
+    let bin_empty = manifest.normalized_bins(None).is_empty();
+    let (mut data, bin_from_dir) = normalize_top_manifest(pkg, bin_empty, bin_dir)?;
     let mut meta = Map::new();
     for key in PKG_META_KEYS {
         // The loop reads each of these keys once, and the code after it reads none of them.
@@ -1741,6 +1793,79 @@ fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
 mod tests {
     use super::*;
     use crate::lockfile::Lockfile;
+
+    /// Each `package.json` with whether each loader leaves the workspace a truthy `bin`: npm 10
+    /// (`Walk`), npm 11.6.1+ (`Glob`), and an npm whose loader is unknown. `None` is a load that
+    /// throws or isn't known.
+    #[test]
+    fn workspace_declares_bin_follows_each_loader() {
+        let cases = [
+            (
+                r#"{"name":"w","bin":"./cli.js"}"#,
+                Some(true),
+                Some(true),
+                Some(true),
+            ),
+            // A string `bin` without a `name` names nothing.
+            (
+                r#"{"bin":"./cli.js"}"#,
+                Some(false),
+                Some(false),
+                Some(false),
+            ),
+            (
+                r#"{"name":"w","bin":{}}"#,
+                Some(false),
+                Some(false),
+                Some(false),
+            ),
+            (r#"{"name":"w"}"#, Some(false), Some(false), Some(false)),
+            (
+                r#"{"name":"w","directories":{"bin":"bin"}}"#,
+                Some(true),
+                Some(true),
+                Some(true),
+            ),
+            (
+                r#"{"name":"w","directories":{"bin":""}}"#,
+                Some(false),
+                Some(false),
+                Some(false),
+            ),
+            (
+                r#"{"name":"w","bin":{},"directories":{"bin":"bin"}}"#,
+                Some(true),
+                Some(false),
+                None,
+            ),
+            (
+                r#"{"name":"w","directories":{"bin":5}}"#,
+                Some(false),
+                None,
+                None,
+            ),
+            (
+                r#"{"name":"w","\u0064irectories":{"bin":"bin"}}"#,
+                Some(true),
+                Some(true),
+                Some(true),
+            ),
+        ];
+        for (pkg, walk, glob, unknown) in cases {
+            let manifest = Manifest::parse(pkg).unwrap();
+            for (step, expected) in [
+                (Some(BinDirStep::Walk), walk),
+                (Some(BinDirStep::Glob), glob),
+                (None, unknown),
+            ] {
+                assert_eq!(
+                    workspace_declares_bin(&manifest, pkg, &|| step),
+                    expected,
+                    "{pkg} {step:?}"
+                );
+            }
+        }
+    }
 
     /// `top_entry_unchanged` skips `top_entry_from_disk` for most workspaces, so a `true` where npm
     /// rewrites the entry would keep a stale entry in both lockfiles. Each case pairs a
