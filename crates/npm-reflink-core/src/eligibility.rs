@@ -3872,6 +3872,7 @@ fn evaluate_inner<S: ReasonSink>(
     let mut non_ws_link_outcomes: BTreeMap<&str, Result<ValidNonWsLink, IneligibleReason>> =
         BTreeMap::new();
     let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
+    let mut omitted_link_errors: BTreeMap<&str, IneligibleReason> = BTreeMap::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if !entry.link
@@ -3899,6 +3900,10 @@ fn evaluate_inner<S: ReasonSink>(
         // (`workspaces/arborist/lib/arborist/load-virtual.js#L272-L276`), so resolve omission on
         // the target entry instead of the link metadata alone.
         if should_omit(target_entry, &effective.omit) {
+            if let Err(reason) = check_omitted_link_target_sync(loc_str, &target, target_entry, cwd)
+            {
+                omitted_link_errors.insert(loc_str, reason);
+            }
             continue;
         }
         handled_non_ws_link_targets.insert(target_key.as_ref());
@@ -3939,6 +3944,10 @@ fn evaluate_inner<S: ReasonSink>(
         // Mirrors `workspaces/arborist/lib/node.js#L496-L515` (`shouldOmit`) and
         // `load-virtual.js#L272-L276` (links inherit `target` dependency flags).
         if should_omit(omit_entry, &effective.omit) {
+            if let Some(reason) = omitted_link_errors.remove(loc_str) {
+                sink.report(reason)?;
+                continue;
+            }
             // npm 10's `#checkEngineAndPlatform` checks non-optional omitted dependencies too
             // (`npm/cli@v10.9.4` `build-ideal-tree.js#L193-L213`).
             if check_required_engines
@@ -9038,7 +9047,12 @@ fn validate_non_workspace_link<'e>(
             let Some(ver) = npm_semver::Version::parse(ver_raw) else {
                 return Err(reject());
             };
-            if npm_semver::Range::satisfies_include_prerelease_portable(&ver, spec) != Some(true) {
+            // `dep-valid.js` checks range edges with `semver.satisfies(version, spec, true)`
+            // (`loose`, without `includePrerelease`), so `^1.0.0` rejects `1.1.0-beta.1`.
+            let Some(range) = npm_semver::Range::parse(spec) else {
+                return Err(reject());
+            };
+            if !range.test(&ver) {
                 return Err(reject());
             }
         }
@@ -9047,44 +9061,11 @@ fn validate_non_workspace_link<'e>(
         return Err(reject());
     }
 
-    // Verify the loaded disk manifest matches the lockfile's target entry (`name`, `version`,
-    // dependencies, `bundleDependencies`, platform fields).
-    let fallback_name = name_from_folder(target);
-    check_name_and_version(
-        target,
-        target_manifest.name.as_deref(),
-        target_manifest.version.as_deref(),
-        target_entry.name.as_deref(),
-        target_entry.version.as_deref(),
-        fallback_name.as_deref(),
-    )?;
-    compare_manifest_dep_maps(
-        target,
-        &target_manifest.dependencies,
-        &target_manifest.dev_dependencies,
-        &target_manifest.optional_dependencies,
-        &target_manifest.peer_dependencies,
-        &target_manifest.peer_dependencies_meta,
-        &target_entry.dependencies,
-        &target_entry.dev_dependencies,
-        &target_entry.optional_dependencies,
-        &target_entry.peer_dependencies,
-        &target_entry.peer_dependencies_meta,
-    )?;
-    compare_bundle_deps(target, &target_manifest, target_entry)?;
+    check_link_target_lock_sync(target, &target_manifest, target_entry)?;
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),
             detail: "non-workspace link `bundleDependencies` is not eligible".to_owned(),
-        });
-    }
-    if target_manifest.os != target_entry.os
-        || target_manifest.cpu != target_entry.cpu
-        || target_manifest.libc != target_entry.libc
-    {
-        return Err(IneligibleReason::ManifestOutOfSync {
-            path: target.to_owned(),
-            detail: "platform constraints out of sync with lockfile".to_owned(),
         });
     }
 
@@ -9121,6 +9102,81 @@ fn validate_non_workspace_link<'e>(
     })
 }
 
+/// Verifies a non-workspace link target's disk manifest matches its lockfile entry (`name`,
+/// `version`, dependency sections, `bundleDependencies`, platform fields).
+fn check_link_target_lock_sync(
+    target: &str,
+    target_manifest: &Manifest<'_>,
+    target_entry: &LockfilePackage<'_>,
+) -> Result<(), IneligibleReason> {
+    let fallback_name = name_from_folder(target);
+    check_name_and_version(
+        target,
+        target_manifest.name.as_deref(),
+        target_manifest.version.as_deref(),
+        target_entry.name.as_deref(),
+        target_entry.version.as_deref(),
+        fallback_name.as_deref(),
+    )?;
+    compare_manifest_dep_maps(
+        target,
+        &target_manifest.dependencies,
+        &target_manifest.dev_dependencies,
+        &target_manifest.optional_dependencies,
+        &target_manifest.peer_dependencies,
+        &target_manifest.peer_dependencies_meta,
+        &target_entry.dependencies,
+        &target_entry.dev_dependencies,
+        &target_entry.optional_dependencies,
+        &target_entry.peer_dependencies,
+        &target_entry.peer_dependencies_meta,
+    )?;
+    compare_bundle_deps(target, target_manifest, target_entry)?;
+    if target_manifest.os != target_entry.os
+        || target_manifest.cpu != target_entry.cpu
+        || target_manifest.libc != target_entry.libc
+    {
+        return Err(IneligibleReason::ManifestOutOfSync {
+            path: target.to_owned(),
+            detail: "platform constraints out of sync with lockfile".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks an omitted non-workspace link target against its lockfile entry. Arborist reloads the
+/// `package.json` of every link target outside `node_modules`, omitted or not, and keeps the
+/// lockfile metadata when it can't (`load-virtual.js` `#resolveLinks`), so `npm ci` still reports
+/// drift such as a new required dependency. A missing manifest matches npm's fallback to the
+/// lockfile entry; any other read or parse failure falls back to npm.
+fn check_omitted_link_target_sync(
+    loc_str: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    cwd: Option<&Path>,
+) -> Result<(), IneligibleReason> {
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+    if is_inside_node_modules(target) {
+        return Ok(());
+    }
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let manifest_path = cwd.join(target).join("package.json");
+    let raw_manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(reject()),
+    };
+    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
+        return Err(reject());
+    };
+    check_link_target_lock_sync(target, &target_manifest, target_entry)
+}
+
 fn parse_dir_spec_path(spec: &str) -> Option<&str> {
     let trimmed = spec.trim();
     let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
@@ -9143,19 +9199,11 @@ fn is_file_spec(spec: &str) -> bool {
     parse_dir_spec_path(spec).is_some()
 }
 
-fn url_query(input: &str) -> Option<&str> {
-    let before_frag = input.split_once('#').map_or(input, |(a, _)| a);
-    before_frag.split_once('?').map(|(_, q)| q)
-}
-
+/// `dep-valid.js` accepts a `remote` edge only when `child.resolved === requested.fetchSpec`, and
+/// `npm-package-arg` sets an `http(s):` spec's `fetchSpec` to the raw spec. Compare the whole
+/// string so userinfo, query and any other difference reject the lockfile entry like npm does.
 fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {
-    let Some(spec_parsed) = ParsedHttpUrl::parse(spec_url) else {
-        return false;
-    };
-    let Some(resolved_parsed) = ParsedHttpUrl::parse(resolved) else {
-        return false;
-    };
-    spec_parsed == resolved_parsed && url_query(spec_url) == url_query(resolved)
+    ParsedHttpUrl::parse(spec_url).is_some() && spec_url == resolved
 }
 
 fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {

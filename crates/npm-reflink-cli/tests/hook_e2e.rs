@@ -12149,6 +12149,67 @@ fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
         "omit=dev hidden lockfile differed"
     );
 
+    // npm reloads omitted link targets too: a new dependency on the dev-only target fails
+    // `npm ci --omit=dev`, so the hook must fall back instead of skipping the omitted link.
+    for d in [&v_omit_dir, &h_omit_dir] {
+        fs::create_dir_all(d.join("vendor/extra")).unwrap();
+        fs::write(
+            d.join("vendor/extra/package.json"),
+            r#"{"name":"extra-code","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "dependencies": { "extra-code": "file:../extra" },
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let omit_args = [
+        "ci",
+        "--omit=dev",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    ];
+    let v_omit_sync = isolated_npm_cmd(&v_omit_dir, &scratch, &cache_dir)
+        .args(omit_args)
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+    let h_omit_sync = hooked_npm_cmd(
+        &h_omit_dir,
+        &scratch,
+        &cache_dir,
+        &store_dir,
+        &hook_path,
+        true,
+    )
+    .args(omit_args)
+    .env("npm_config_registry", registry.url(""))
+    .output()
+    .unwrap();
+    let h_omit_sync_err = String::from_utf8_lossy(&h_omit_sync.stderr);
+    assert!(
+        !v_omit_sync.status.success(),
+        "vanilla omit=dev ci with an out-of-sync dev link target should fail"
+    );
+    assert_eq!(
+        v_omit_sync.status.code(),
+        h_omit_sync.status.code(),
+        "exit code mismatch; vanilla:\n{}\nhook:\n{h_omit_sync_err}",
+        String::from_utf8_lossy(&v_omit_sync.stderr)
+    );
+    assert!(
+        h_omit_sync_err.contains("fast-path status=fallback"),
+        "expected fallback on out-of-sync omitted link target, got:\n{h_omit_sync_err}"
+    );
+
     // Required target declaring an unsupported OS falls back and matches vanilla `EBADPLATFORM`.
     let v_os_dir = tmp.path().join("vanilla-bad-os");
     let h_os_dir = tmp.path().join("hook-bad-os");

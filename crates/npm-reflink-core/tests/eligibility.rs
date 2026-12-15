@@ -7622,6 +7622,90 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         other => panic!("expected Eligible under --omit=dev, got {other:?}"),
     }
 
+    // Arborist reloads omitted link targets too, so `npm ci --omit=dev` reports a dependency the
+    // lockfile lacks. The omitted link must not skip the manifest check.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "extra": "1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval_args(tmp.path(), &["--omit=dev"]).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+
+    // A shared link target must satisfy registry range edges without `includePrerelease`, like
+    // `dep-valid.js`: `^0.1.0` accepts `0.1.0` but rejects `0.1.1-beta.1`.
+    for (version, expect_ok) in [("0.1.0", true), ("0.1.1-beta.1", false)] {
+        fs::write(
+            tmp.path().join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@demo/code",
+                "version": version,
+                "bin": { "demo-code": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "root",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": { "@demo/code": "^0.1.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut shared = lock.clone();
+        shared["packages"][""]["dependencies"] = json!({ "@demo/code": "^0.1.0" });
+        shared["packages"]["vendor/code"]["version"] = json!(version);
+        shared["packages"]["vendor/code"]["dev"] = json!(false);
+        fs::write(
+            tmp.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&shared).unwrap(),
+        )
+        .unwrap();
+        let decision = eval(tmp.path()).decision;
+        if expect_ok {
+            assert!(
+                matches!(decision, Eligibility::Eligible(_)),
+                "{version}: expected Eligible, got {decision:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+                ),
+                "{version}: expected NonWorkspaceLink, got {decision:?}"
+            );
+        }
+    }
+    fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
     // 1. Target `name`, `version`, and dependency mismatches fall back before mutating disk.
     fs::write(
         tmp.path().join("vendor/code/package.json"),
@@ -8058,4 +8142,20 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         )
         .is_eligible()
     );
+
+    // `dep-valid.js` compares the whole fetch spec, so a different userinfo falls back too.
+    assert!(matches!(
+        make_query_case(
+            "https://alice@cdn.example.com/pkg/pkg-1.0.0.tgz",
+            "https://bob@cdn.example.com/pkg/pkg-1.0.0.tgz",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
+    assert!(matches!(
+        make_query_case(
+            "https://cdn.example.com/pkg/pkg-1.0.0.tgz",
+            "https://alice@cdn.example.com/pkg/pkg-1.0.0.tgz",
+        ),
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+    ));
 }
