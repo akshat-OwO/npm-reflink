@@ -14425,6 +14425,38 @@ fn real_npm_workspace_metadata_parity() {
         written
     );
 
+    // 4c. A `scripts` without install scripts is in neither lockfile: a no-op `npm install` stays
+    //     on the Fast-Path.
+    let ws_scripts =
+        ws(r#","license":"ISC","engines":{"node":">=10"},"scripts":{"test":"node -v"}"#);
+    write(&root(r#","license":"MIT""#), &ws_scripts);
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    assert_eq!(read(v_dir.path(), "package-lock.json"), saved);
+
+    // 4d. npm drops a `scripts` it finds in the workspace's lockfile entry: `npm ci` from the
+    //     Hidden Lockfile, and `npm install`, here with a changed root `license`, from both.
+    let stray = saved.replacen(
+        "\"packages/w\": {\n",
+        "\"packages/w\": {\n      \"scripts\": {\n        \"test\": \"node -v\"\n      },\n",
+        1,
+    );
+    assert_ne!(stray, saved);
+    for dir in [v_dir.path(), h_dir.path()] {
+        fs::write(dir.join("package-lock.json"), &stray).unwrap();
+    }
+    let h_err = compare(&["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    assert_eq!(read(v_dir.path(), "package-lock.json"), stray);
+    assert_eq!(
+        entry(v_dir.path(), "node_modules/.package-lock.json"),
+        written
+    );
+    write(&root(r#","license":"ISC""#), &ws_scripts);
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    assert_eq!(entry(v_dir.path(), "package-lock.json"), written);
+
     // 5. A `directories.bin` without `bin`, which npm 11.6.1 and later expand from the files on
     //    disk into both lockfiles (npm 10 writes no `bin`), on `npm install` and then `npm ci`.
     //    npm 11.6.1 and later write `a:b` as `bin/a/b` (`secureAndUnixifyPath`).

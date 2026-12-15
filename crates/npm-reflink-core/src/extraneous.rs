@@ -623,6 +623,10 @@ const DEP_FLAG_KEYS: [&str; 6] = [
     "inBundle",
 ];
 
+/// `package.json` fields `Shrinkwrap.metaFromNode` never writes in an entry. One left in a
+/// lockfile entry, say by hand, is dropped once npm writes that entry.
+const PKG_ONLY_KEYS: [&str; 3] = ["scripts", "directories", "bundledDependencies"];
+
 /// What npm writes for the root or a workspace entry, compared with the lockfile's.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TopEntry {
@@ -631,7 +635,8 @@ pub(crate) enum TopEntry {
     /// npm writes this entry in its place.
     Rewritten(Map<String, Value>),
     /// The entry isn't modeled: `package.json` needs a normalization [`top_entry_meta`] doesn't
-    /// model, or the lockfile entry has keys `metaFromNode` doesn't write for a top node.
+    /// model, or the lockfile entry has a key other than the fields `metaFromNode` writes for a
+    /// top node and [`PKG_ONLY_KEYS`].
     Unmodeled,
 }
 
@@ -648,6 +653,7 @@ pub(crate) fn top_entry_from_disk(
     let modeled = |key: &str| {
         PKG_META_KEYS.contains(&key)
             || DEP_FLAG_KEYS.contains(&key)
+            || PKG_ONLY_KEYS.contains(&key)
             || matches!(key, "name" | "devDependencies")
     };
     if !lock_entry.keys().all(|key| modeled(key)) {
@@ -682,7 +688,14 @@ pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Optio
     };
     // A repeated member keeps its last value, and a lockfile key `top_entry_from_disk` neither
     // models nor copies from the lockfile can't be proven: both go to the full check.
-    if pkg.repeated || lock.repeated || lock.other {
+    // npm drops a key of [`PKG_ONLY_KEYS`] from the lockfile entry, which the full check models.
+    if pkg.repeated
+        || lock.repeated
+        || lock.other
+        || lock.slots[TopMembers::PKG_ONLY..]
+            .iter()
+            .any(Option::is_some)
+    {
         return false;
     }
     if TopMembers::FULL_CHECK
@@ -778,6 +791,8 @@ impl TopMembers<'_> {
     const COPIED: usize = 18;
     const NAME: usize = 18;
     const SCRIPTS: usize = 19;
+    /// The first of [`PKG_ONLY_KEYS`], which come last.
+    const PKG_ONLY: usize = 19;
     /// `bin`, `directories`, `bundleDependencies`, `bundledDependencies`, `optionalDependencies`
     /// and `hasInstallScript`, whose normalization only the full check models.
     const FULL_CHECK: [usize; 6] = [14, 20, 5, 21, 4, 13];
@@ -1862,6 +1877,15 @@ mod tests {
                 r#"{"version": "1.0.0", "scripts": {"install": "", "install": "x"}}"#,
                 r#"{"version": "1.0.0"}"#,
             ),
+            // npm drops a `scripts` it finds in the lockfile entry.
+            (
+                r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+                r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+            ),
+            (
+                r#"{"version": "1.0.0"}"#,
+                r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+            ),
         ];
         let full = |pkg: &str, lock: &str, folder: Option<&str>| {
             let manifest = Manifest::parse(pkg).unwrap();
@@ -1891,6 +1915,7 @@ mod tests {
         }
         assert_eq!(TopMembers::KEYS[TopMembers::NAME], "name");
         assert_eq!(TopMembers::KEYS[TopMembers::SCRIPTS], "scripts");
+        assert_eq!(TopMembers::KEYS[TopMembers::PKG_ONLY..], PKG_ONLY_KEYS);
         let full: Vec<&str> = TopMembers::FULL_CHECK
             .iter()
             .map(|&slot| TopMembers::KEYS[slot])
@@ -1906,6 +1931,62 @@ mod tests {
                 "hasInstallScript"
             ]
         );
+    }
+
+    /// Every key the raw check reads, on the lockfile side alone and on both sides with one
+    /// value: where `top_entry_from_disk` doesn't find the entry the same, the raw check must not
+    /// prove it unchanged.
+    #[test]
+    fn raw_top_entry_check_defers_every_slot_the_full_check_rewrites() {
+        let full = |pkg: &str, lock: &str| {
+            let manifest = Manifest::parse(pkg).ok()?;
+            let pkg: Map<String, Value> = serde_json::from_str(pkg).ok()?;
+            let lock: Map<String, Value> = serde_json::from_str(lock).ok()?;
+            let bin_dir = BinDir {
+                dir: Path::new("/nonexistent"),
+                step: &|| Some(BinDirStep::Glob),
+            };
+            Some(top_entry_from_disk(
+                pkg,
+                &manifest,
+                Some("a"),
+                &bin_dir,
+                &lock,
+            ))
+        };
+        let mut checked = 0;
+        for key in TopMembers::KEYS {
+            for value in [r#""x""#, r#"{"k": "v"}"#, r#"["x"]"#] {
+                let member = format!(r#", "{key}": {value}"#);
+                let lock = format!(r#"{{"version": "1.0.0"{member}}}"#);
+                for pkg in [
+                    r#"{"version": "1.0.0"}"#.to_owned(),
+                    format!(r#"{{"version": "1.0.0"{member}}}"#),
+                ] {
+                    let Some(outcome) = full(&pkg, &lock) else {
+                        continue;
+                    };
+                    checked += 1;
+                    assert!(
+                        outcome == TopEntry::Same || !top_entry_unchanged(&pkg, &lock, Some("a")),
+                        "{pkg} / {lock}: {outcome:?}"
+                    );
+                }
+            }
+        }
+        assert!(checked > TopMembers::KEYS.len() * 3, "{checked}");
+        // npm drops each of them from the lockfile entry.
+        for key in PKG_ONLY_KEYS {
+            let lock =
+                format!(r#"{{"version": "1.0.0", "license": "MIT", "{key}": {{"k": "v"}}}}"#);
+            assert_eq!(
+                full(r#"{"version": "1.0.0", "license": "MIT"}"#, &lock),
+                Some(TopEntry::Rewritten(
+                    serde_json::from_str(r#"{"version": "1.0.0", "license": "MIT"}"#).unwrap()
+                )),
+                "{key}"
+            );
+        }
     }
 
     fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
