@@ -287,8 +287,9 @@ pub(crate) fn verify_root_overrides<'a>(
                         .extend(loaded_contexts);
                 }
             }
-            // Without the replay (workspaces, links), any edge whose source owes its context to
-            // a nested rule may have loaded before the dependent that hands it on.
+            // Without the replay (links to folders that aren't workspaces), any edge whose source
+            // owes its context to a nested rule may have loaded before the dependent that hands it
+            // on.
             None => {
                 for &(from, name) in edges.keys() {
                     if !npm10_context_is_certain(&tree, packages, &contexts, from) {
@@ -574,8 +575,15 @@ struct LoadedEdge<'a> {
 /// source shadows its target. So a nested override that reaches a package through a dependent
 /// loaded after it never reaches that package's edges, though [`propagate_contexts`] hands it on.
 ///
-/// Links, workspaces and packages outside `node_modules` return `None`, as does any override rule
-/// this can't match.
+/// A workspace loads in lockfile order too, as an `fsChild` of the root: nothing reloads for it,
+/// and it has no parent to take a rule from, so it and the packages in its own `node_modules` load
+/// with no context. `#resolveLinks` places the links after every other package, and placing one
+/// reloads the edges with its name like any package; a link has no edges of its own and hands its
+/// target nothing. Only the edges of packages outside workspaces are returned: the others keep the
+/// contexts [`propagate_contexts`] gives them, which include the empty one.
+///
+/// Links to anything but a workspace, other packages outside `node_modules`, nested workspaces and
+/// any override rule this can't match return `None`.
 fn npm10_load_contexts<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
@@ -583,9 +591,24 @@ fn npm10_load_contexts<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
 ) -> Option<EdgeContexts<'a>> {
-    if !workspace_paths.is_empty() || package_order.len() != packages.len() {
+    if package_order.len() != packages.len() {
         return None;
     }
+    // A workspace inside another one is that one's `fsChild`, which `loaded_resolve` doesn't walk.
+    if workspace_paths.iter().any(|ws| {
+        workspace_paths.iter().any(|other| {
+            ws.strip_prefix(other.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }) {
+        return None;
+    }
+    let in_workspace = |loc: &str| {
+        workspace_paths.iter().any(|ws| {
+            loc.strip_prefix(ws.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("/node_modules/"))
+        })
+    };
     let (root_loc, root_entry) = packages.get_key_value("")?;
     let mut nodes: Vec<LoadedNode<'a>> = Vec::with_capacity(packages.len());
     let mut index: BTreeMap<&'a str, usize> = BTreeMap::new();
@@ -609,6 +632,7 @@ fn npm10_load_contexts<'a>(
     nodes.push(root);
     index.insert(root_loc.as_ref(), 0);
 
+    let mut links = Vec::new();
     for loc in package_order {
         let loc = loc.as_ref();
         if loc.is_empty() {
@@ -616,10 +640,19 @@ fn npm10_load_contexts<'a>(
         }
         let (loc, entry) = packages.get_key_value(loc)?;
         let loc = loc.as_ref();
-        if entry.link || !loc.starts_with("node_modules/") {
+        if entry.link {
+            let target = resolve_link_target(packages, entry)?;
+            if !loc.starts_with("node_modules/") || !workspace_paths.contains(target) {
+                return None;
+            }
+            links.push(loc);
+            continue;
+        }
+        // A workspace is an `fsChild` of the root.
+        let fs_child = workspace_paths.contains(loc);
+        if !fs_child && !loc.starts_with("node_modules/") && !in_workspace(loc) {
             return None;
         }
-        let name = loc.rsplit_once("node_modules/").map(|(_, name)| name)?;
         let parent = *index.get(crate::eligibility::parent_resolve_dir(loc))?;
         let id = nodes.len();
         nodes.push(LoadedNode {
@@ -629,50 +662,21 @@ fn npm10_load_contexts<'a>(
             edges: Vec::new(),
         });
         index.insert(loc, id);
-
-        // `parent[_reloadNamedEdges](name)` reloads the edges named `name` in the parent's subtree
-        // whose target changes. They walk the parent, then its children depth-first in insertion
-        // order, and the last one hands the new package its context.
-        let mut last: Option<(Vec<usize>, Context)> = None;
-        for &at in named.get(name).into_iter().flatten() {
-            let from = nodes[at].loc;
-            if !(parent == 0
-                || at == parent
-                || from
-                    .strip_prefix(nodes[parent].loc)
-                    .is_some_and(|rest| rest.starts_with("/node_modules/")))
-            {
-                continue;
+        if !fs_child {
+            let name = loc.rsplit_once("node_modules/").map(|(_, name)| name)?;
+            if let Some(ctx) = npm10_reload_named(tree, &mut nodes, &index, &named, id, name)? {
+                nodes[id].ctx = ctx;
             }
-            let to = loaded_resolve(&index, from, name);
-            let Some(pos) = nodes[at].edges.iter().position(|e| e.name == name) else {
-                continue;
-            };
-            if to == nodes[at].edges[pos].to {
-                continue;
+            if nodes[id].ctx.is_none() {
+                nodes[id].ctx =
+                    tree.node_rule(nodes[parent].ctx, name, entry.version.as_deref())?;
             }
-            let ctx = tree
-                .edge_rule(nodes[at].ctx, name, nodes[at].edges[pos].raw_spec)
-                .ok()?;
-            nodes[at].edges[pos].ctx = ctx;
-            nodes[at].edges[pos].to = to;
-            if to == Some(id) && ctx.is_some() {
-                let order = walk_order(&nodes, at);
-                if last.as_ref().is_none_or(|(prev, _)| *prev < order) {
-                    last = Some((order, ctx));
-                }
-            }
-        }
-        if let Some((_, ctx)) = last {
-            nodes[id].ctx = ctx;
-        }
-        if nodes[id].ctx.is_none() {
-            nodes[id].ctx = tree.node_rule(nodes[parent].ctx, name, entry.version.as_deref())?;
         }
 
         let ctx = nodes[id].ctx;
+        let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         let mut edges = Vec::new();
-        for (dep, (raw_spec, _)) in edge_specs(entry, false, legacy_peer_deps) {
+        for (dep, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
             let edge_ctx = tree.edge_rule(ctx, dep, raw_spec).ok()?;
             let to = loaded_resolve(&index, loc, dep);
             if let (Some(to), Some(_)) = (to, edge_ctx) {
@@ -689,8 +693,23 @@ fn npm10_load_contexts<'a>(
         nodes[id].edges = edges;
     }
 
+    // `#resolveLinks`: each link reloads the edges with its name once it has its target.
+    for loc in links {
+        let parent = *index.get(crate::eligibility::parent_resolve_dir(loc))?;
+        let name = loc.rsplit_once("node_modules/").map(|(_, name)| name)?;
+        let id = nodes.len();
+        nodes.push(LoadedNode {
+            loc,
+            ctx: None,
+            parent,
+            edges: Vec::new(),
+        });
+        index.insert(loc, id);
+        npm10_reload_named(tree, &mut nodes, &index, &named, id, name)?;
+    }
+
     let mut out = EdgeContexts::new();
-    for node in &nodes {
+    for node in nodes.iter().filter(|node| !in_workspace(node.loc)) {
         for edge in &node.edges {
             out.insert(
                 (node.loc, edge.name),
@@ -699,6 +718,52 @@ fn npm10_load_contexts<'a>(
         }
     }
     Some(out)
+}
+
+/// `parent[_reloadNamedEdges](name)` once the package `id` is placed: reloads the edges named
+/// `name` in the parent's subtree whose target changes. They walk the parent, then its children
+/// depth-first in insertion order, and the last one that resolves to `id` with an override hands
+/// it its context, returned here. `None` when an override rule can't be matched.
+fn npm10_reload_named(
+    tree: &OverrideTree,
+    nodes: &mut [LoadedNode<'_>],
+    index: &BTreeMap<&str, usize>,
+    named: &BTreeMap<&str, Vec<usize>>,
+    id: usize,
+    name: &str,
+) -> Option<Option<Context>> {
+    let parent = nodes[id].parent;
+    let mut last: Option<(Vec<usize>, Context)> = None;
+    for &at in named.get(name).into_iter().flatten() {
+        let from = nodes[at].loc;
+        if !(parent == 0
+            || at == parent
+            || from
+                .strip_prefix(nodes[parent].loc)
+                .is_some_and(|rest| rest.starts_with("/node_modules/")))
+        {
+            continue;
+        }
+        let to = loaded_resolve(index, from, name);
+        let Some(pos) = nodes[at].edges.iter().position(|e| e.name == name) else {
+            continue;
+        };
+        if to == nodes[at].edges[pos].to {
+            continue;
+        }
+        let ctx = tree
+            .edge_rule(nodes[at].ctx, name, nodes[at].edges[pos].raw_spec)
+            .ok()?;
+        nodes[at].edges[pos].ctx = ctx;
+        nodes[at].edges[pos].to = to;
+        if to == Some(id) && ctx.is_some() {
+            let order = walk_order(nodes, at);
+            if last.as_ref().is_none_or(|(prev, _)| *prev < order) {
+                last = Some((order, ctx));
+            }
+        }
+    }
+    Some(last.map(|(_, ctx)| ctx))
 }
 
 /// Where `_reloadNamedEdges` reaches the package `at`: the load order of it and its ancestors, from
@@ -802,7 +867,8 @@ fn check_context_chains(
 /// after its `loadVirtual` reloads), the target must satisfy the edge's own `rawSpec` as well.
 ///
 /// npm 10 may load an edge in `unverified` without its override: the replay shows it does
-/// ([`npm10_load_contexts`]), or can't run ([`npm10_context_is_certain`]). The target must
+/// ([`npm10_load_contexts`]), or can't run on a link to a folder that isn't a workspace
+/// ([`npm10_context_is_certain`]). The target must
 /// satisfy the override, as above. When it fails only the edge's `rawSpec`, npm may find the edge
 /// invalid: a peer is left to [`crate::ideal_tree::first_problem_edge`], which decides whether npm
 /// keeps it, warns `ERESOLVE overriding peer dependency` or rejects it, and a regular edge is
@@ -3386,87 +3452,155 @@ mod tests {
         );
     }
 
-    /// A workspace or a link turns the npm 10 replay off, so an edge whose package owes its
-    /// context to a nested rule is unverified there, whatever the lockfile order. Only a package
-    /// right under the root that takes the root's own rule for its name (`p`) is certain to have
-    /// it. npm 11.2+ needs neither.
+    /// npm 10 loads a workspace with no context and places links after every package, so the
+    /// replay follows workspace projects too: `d`, which loads before `p`, keeps the root
+    /// context, and `r`, which loads after `p`, takes the override, as without the workspace. A
+    /// link to a folder that isn't a workspace turns the replay off, so an edge whose package owes
+    /// its context to a nested rule is unverified there, whatever the lockfile order. Only a
+    /// package right under the root that takes the root's own rule for its name (`p`) is certain
+    /// to have it. npm 11.2+ needs neither.
     #[test]
-    fn npm10_nested_overrides_without_the_replay_go_to_npm() {
+    fn npm10_nested_overrides_follow_workspaces_and_go_to_npm_past_links() {
         let runtime = |matches_raw_spec| OverrideRuntime {
             conflict_mode: OverrideConflictMode::Semantic,
             matches_raw_spec,
             workspace_mode: WorkspaceOverrideMode::Conservative,
         };
-        let tree = |d_field: &str| {
-            json!({
-                "": {
-                    "name": "root",
-                    "workspaces": ["ws"],
-                    "dependencies": { "e": "9.0.0", "p": "^1" },
-                },
-                "node_modules/d": { "version": "1.0.0", d_field: { "e": "^8.0.0" } },
+        // `dep` (`d` or `r`) depends on `e` through `field`; `workspace` links a workspace, or
+        // else a folder that isn't one.
+        let tree = |dep: &str, field: &str, workspace: bool| {
+            let mut tree = json!({
+                "": { "name": "root", "dependencies": { "e": "9.0.0", "p": "^1" } },
                 "node_modules/e": { "version": "9.0.0" },
                 "node_modules/p": {
                     "version": "1.0.0",
-                    "dependencies": { "d": "^1" },
+                    "dependencies": { dep: "^1" },
                     "peerDependencies": { "e": "^8.0.0" },
                 },
-                "node_modules/unrelated": { "resolved": "ws", "link": true },
-                "ws": { "name": "unrelated", "version": "1.0.0" },
-            })
+            });
+            tree[format!("node_modules/{dep}")] =
+                json!({ "version": "1.0.0", field: { "e": "^8.0.0" } });
+            let target = if workspace {
+                tree[""]["workspaces"] = json!(["ws"]);
+                "ws"
+            } else {
+                tree[""]["dependencies"]["unrelated"] = json!("file:libs/unrelated");
+                "libs/unrelated"
+            };
+            tree["node_modules/unrelated"] = json!({ "resolved": target, "link": true });
+            tree[target] = json!({ "name": "unrelated", "version": "1.0.0" });
+            tree
         };
         let overrides = json!({ "p": { "e": "$e" } }).to_string();
-        let verified = |tree: &Value, matches_raw_spec| {
+        let workspaces = |workspace| if workspace { &["ws"][..] } else { &[][..] };
+        let verified = |tree: &Value, workspace, matches_raw_spec| {
             verified_overrides(
                 &tree.to_string(),
                 &overrides,
-                &["ws"],
+                workspaces(workspace),
                 runtime(matches_raw_spec),
             )
             .expect("verified")
         };
         let edge = |from: &str| (from.to_owned(), "e".to_owned());
-
-        // `d`'s peer is left to `first_problem_edge`; `p`'s own peer keeps the override.
-        let peer = verified(&tree("peerDependencies"), false);
-        assert_eq!(
-            peer.overridden.into_iter().collect::<Vec<_>>(),
-            vec![edge("node_modules/p")]
-        );
-        assert!(peer.resolved_again.is_empty());
-        let regular = verified(&tree("dependencies"), false);
-        assert_eq!(
-            regular
+        let resolved_again = |verified: &VerifiedOverrides| {
+            verified
                 .resolved_again
                 .iter()
-                .map(|edge| (edge.from.as_str(), edge.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("node_modules/d", "e")]
-        );
-        // The tree npm 10 resolves gives `d` its own `e`, which only the post-resolve run takes.
-        let mut nested = tree("dependencies");
-        nested["node_modules/d/node_modules/e"] = json!({ "version": "8.0.0" });
-        let nested = nested.to_string();
-        assert!(verified_overrides(&nested, &overrides, &["ws"], runtime(false)).is_err());
-        let after = verified_overrides_after(&nested, &overrides, &["ws"], runtime(false), true)
-            .expect("verified");
-        assert!(after.resolved_again.is_empty());
+                .map(|edge| (edge.from.clone(), edge.name.clone()))
+                .collect::<Vec<_>>()
+        };
 
-        for d_field in ["peerDependencies", "dependencies"] {
-            let modern = verified(&tree(d_field), true);
+        for workspace in [true, false] {
+            let what = if workspace {
+                "workspace"
+            } else {
+                "folder link"
+            };
+            // `d`'s peer is left to `first_problem_edge`; `p`'s own peer keeps the override.
+            let peer = verified(&tree("d", "peerDependencies", workspace), workspace, false);
             assert_eq!(
-                modern.overridden.into_iter().collect::<Vec<_>>(),
-                vec![edge("node_modules/d"), edge("node_modules/p")]
+                peer.overridden.into_iter().collect::<Vec<_>>(),
+                vec![edge("node_modules/p")],
+                "{what}"
             );
-            assert!(modern.resolved_again.is_empty());
-        }
+            assert!(peer.resolved_again.is_empty(), "{what}");
+            let regular = verified(&tree("d", "dependencies", workspace), workspace, false);
+            assert_eq!(
+                resolved_again(&regular),
+                vec![edge("node_modules/d")],
+                "{what}"
+            );
+            // The tree npm 10 resolves gives `d` its own `e`, which only the post-resolve run
+            // takes.
+            let mut nested = tree("d", "dependencies", workspace);
+            nested["node_modules/d/node_modules/e"] = json!({ "version": "8.0.0" });
+            let nested = nested.to_string();
+            assert!(
+                verified_overrides(&nested, &overrides, workspaces(workspace), runtime(false))
+                    .is_err(),
+                "{what}"
+            );
+            let after = verified_overrides_after(
+                &nested,
+                &overrides,
+                workspaces(workspace),
+                runtime(false),
+                true,
+            )
+            .expect("verified");
+            assert!(after.resolved_again.is_empty(), "{what}");
 
-        // A valid tree needs no override, so nothing changes.
-        let mut valid = tree("dependencies");
-        valid["node_modules/e"]["version"] = json!("8.1.0");
-        valid[""]["dependencies"]["e"] = json!("8.1.0");
-        let valid = verified(&valid, false);
-        assert!(valid.resolved_again.is_empty());
+            // `r` loads after `p`, so npm 10 hands it the override. Only the replay can tell.
+            for field in ["peerDependencies", "dependencies"] {
+                let late = verified(&tree("r", field, workspace), workspace, false);
+                if workspace {
+                    assert_eq!(
+                        late.overridden.into_iter().collect::<Vec<_>>(),
+                        vec![edge("node_modules/p"), edge("node_modules/r")],
+                        "{what} {field}"
+                    );
+                    assert!(late.resolved_again.is_empty(), "{what} {field}");
+                } else if field == "dependencies" {
+                    assert_eq!(
+                        resolved_again(&late),
+                        vec![edge("node_modules/r")],
+                        "{what}"
+                    );
+                } else {
+                    assert_eq!(
+                        late.overridden.into_iter().collect::<Vec<_>>(),
+                        vec![edge("node_modules/p")],
+                        "{what}"
+                    );
+                }
+            }
+
+            for (dep, field) in [
+                ("d", "peerDependencies"),
+                ("d", "dependencies"),
+                ("r", "dependencies"),
+            ] {
+                let modern = verified(&tree(dep, field, workspace), workspace, true);
+                let mut want = vec![edge(&format!("node_modules/{dep}")), edge("node_modules/p")];
+                want.sort();
+                assert_eq!(
+                    modern.overridden.into_iter().collect::<Vec<_>>(),
+                    want,
+                    "{what} {dep}"
+                );
+                assert!(modern.resolved_again.is_empty(), "{what} {dep}");
+            }
+
+            // A valid tree needs no override, so nothing changes.
+            let mut valid = tree("d", "dependencies", workspace);
+            valid["node_modules/e"]["version"] = json!("8.1.0");
+            valid[""]["dependencies"]["e"] = json!("8.1.0");
+            assert!(
+                verified(&valid, workspace, false).resolved_again.is_empty(),
+                "{what}"
+            );
+        }
     }
 
     /// `depValid` reads ranges loosely: `>=3.0.0 || insiders` is `>=3.0.0` to npm. Other syntax

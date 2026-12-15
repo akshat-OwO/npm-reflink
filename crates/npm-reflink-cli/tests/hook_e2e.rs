@@ -6346,12 +6346,14 @@ fn real_npm_invalid_peer_edges_match_npm() {
 /// warning by warning, and give the same exit code, tree and lockfiles. Where npm warns, the
 /// post-resolve Fast-Path installs the tree npm resolved. Where the peers hold (a valid peer,
 /// `legacy-peer-deps`, or npm 11.2+), the Fast-Path installs it directly. `--loglevel=error` hides
-/// the warnings on both sides. A workspace turns off the hook's replay of npm 10's load order, and
-/// the same peers must still go to npm. With regular dependencies instead of peers (`reg-*`),
-/// npm 10 resolves them again: `npm install` nests another `peer-lib` through the post-resolve
-/// Fast-Path, and `npm ci` rejects the lockfile as plain npm does. npm writes each lockfile. 39 npm
-/// launches: 7 lockfiles, then plain npm and the hook for 16 runs, since only npm's own resolver
-/// shows which runtimes resolve these edges again.
+/// the warnings on both sides. The hook follows that load order through a workspace too: the same
+/// peers still go to npm there, while `peer-a-plugin` and `reg-a-plugin`, which load before the
+/// packages they depend on, hand them the override, so npm accepts the tree and the Fast-Path
+/// installs it directly. With regular dependencies instead of peers (`reg-*`), npm 10 resolves
+/// them again: `npm install` nests another `peer-lib` through the post-resolve Fast-Path, and
+/// `npm ci` rejects the lockfile as plain npm does. npm writes each lockfile. 47 npm launches: 9
+/// lockfiles, then plain npm and the hook for 19 runs, since only npm's own resolver shows which
+/// runtimes resolve these edges again.
 #[test]
 fn real_npm_nested_peer_override_warnings_match_npm() {
     if !assert_npm_available() {
@@ -6387,6 +6389,22 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
             "1.0.0",
             serde_json::json!({
                 "dependencies": { "peer-mid": "1.0.0" },
+                "peerDependencies": peer(),
+            }),
+        ),
+        pkg(
+            "peer-a-plugin",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "peer-mid": "1.0.0" },
+                "peerDependencies": peer(),
+            }),
+        ),
+        pkg(
+            "reg-a-plugin",
+            "1.0.0",
+            serde_json::json!({
+                "dependencies": { "reg-mid": "1.0.0" },
                 "peerDependencies": peer(),
             }),
         ),
@@ -6450,7 +6468,7 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
         label: &'static str,
         plugin: &'static str,
         lib: &'static str,
-        /// Adds a dependency-free workspace, which the hook can't replay npm 10's load order for.
+        /// Adds a dependency-free workspace.
         workspace: bool,
         /// Arguments for writing the lockfile and for every run.
         lock_args: &'static [&'static str],
@@ -6480,6 +6498,8 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
         }
     }
     let (peer_plugin, reg_plugin) = ("peer-plugin", "reg-plugin");
+    // Plugins that npm loads before the packages they depend on.
+    let (peer_a_plugin, reg_a_plugin) = ("peer-a-plugin", "reg-a-plugin");
     let strict = "strict-peer-deps=true\n";
     const BOTH: Runs = &[("ci", &[]), ("install", &[])];
     let cases = [
@@ -6533,6 +6553,24 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
             "valid-workspace",
             peer_plugin,
             "1.0.0",
+            true,
+            &[],
+            "",
+            &[("ci", &[])],
+        ),
+        case(
+            "late-workspace",
+            peer_a_plugin,
+            "2.0.0",
+            true,
+            &[],
+            "",
+            BOTH,
+        ),
+        case(
+            "late-workspace-regular",
+            reg_a_plugin,
+            "2.0.0",
             true,
             &[],
             "",
@@ -6701,7 +6739,16 @@ fn real_npm_nested_peer_override_warnings_match_npm() {
             if extra.contains(&"--loglevel=error") {
                 assert!(!h_text.contains("npm warn"), "{what}: {h_stderr}");
             }
-            let resolved = warns && case.lib == "2.0.0" && case.lock_args.is_empty();
+            // npm hands the override on before the dependents of an `a-plugin` load.
+            let late = case.label.starts_with("late");
+            if late {
+                assert_eq!(
+                    warnings(&v_text),
+                    0,
+                    "{what}: npm applies the override: {v_text}"
+                );
+            }
+            let resolved = warns && !late && case.lib == "2.0.0" && case.lock_args.is_empty();
             if resolved {
                 assert!(
                     h_stderr.contains("post-resolve fast-path: status=done"),
