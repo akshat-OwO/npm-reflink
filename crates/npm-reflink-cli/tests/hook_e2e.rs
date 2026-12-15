@@ -5750,6 +5750,439 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
     }
 }
 
+/// A lockfile with peer edges npm's `buildIdealTree` resolves again (missing, outside their range,
+/// or `PEER LOCAL`) must end as plain npm ends: `ERESOLVE` and exit 1 where npm rejects it, with
+/// an existing `node_modules` left as it was, npm's `ERESOLVE overriding peer dependency` warning
+/// once where npm only warns, and the same tree, lockfile and output either way. Valid and absent
+/// optional peers keep the Fast-Path, and an install npm accepts with a warning takes the
+/// post-resolve Fast-Path. 38 npm launches: every case needs npm's own resolver output, and the
+/// rejected and warned cases need a run over an existing tree.
+#[test]
+fn real_npm_invalid_peer_edges_match_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let pkg = |name: &str, ver: &str, extra: serde_json::Value| {
+        let mut manifest = serde_json::json!({ "name": name, "version": ver });
+        for (k, v) in extra.as_object().unwrap() {
+            manifest[k] = v.clone();
+        }
+        let (tgz, int) = build_tgz(&[("package.json", manifest.to_string().as_bytes(), 0o644)]);
+        (name.to_owned(), ver.to_owned(), manifest, tgz, int)
+    };
+    let pkgs = vec![
+        pkg("peer-lib", "1.0.0", serde_json::json!({})),
+        pkg("peer-lib", "2.0.0", serde_json::json!({})),
+        pkg(
+            "peer-host",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "^2.0.0" } }),
+        ),
+        pkg(
+            "peer-host-ok",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "^1.0.0" } }),
+        ),
+        pkg(
+            "peer-host-opt",
+            "1.0.0",
+            serde_json::json!({
+                "peerDependencies": { "peer-lib": "^2.0.0" },
+                "peerDependenciesMeta": { "peer-lib": { "optional": true } },
+            }),
+        ),
+        pkg(
+            "mid",
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "peer-host": "1.0.0" } }),
+        ),
+    ];
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        let mut packs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for (name, ver, manifest, tgz, int) in &pkgs {
+            let path = format!("/{name}/-/{name}-{ver}.tgz");
+            routes.insert(path.clone(), tgz.clone());
+            let mut v = manifest.clone();
+            v["dist"] = serde_json::json!({
+                "tarball": format!("{base}{path}"),
+                "integrity": int.to_sri(),
+            });
+            let pack = packs.entry(name.clone()).or_insert_with(
+                || serde_json::json!({ "name": name, "versions": {}, "dist-tags": {} }),
+            );
+            pack["versions"][ver] = v;
+            pack["dist-tags"]["latest"] = serde_json::json!(ver);
+        }
+        for (name, pack) in packs {
+            routes.insert(format!("/{name}"), pack.to_string().into_bytes());
+        }
+        routes
+    });
+    // The lockfile entry npm writes for `name@ver`.
+    let entry = |name: &str, ver: &str, flags: serde_json::Value| {
+        let (_, _, manifest, _, int) = pkgs
+            .iter()
+            .find(|(n, v, ..)| n == name && v == ver)
+            .unwrap();
+        let mut e = serde_json::json!({
+            "version": ver,
+            "resolved": reg.url(&format!("/{name}/-/{name}-{ver}.tgz")),
+            "integrity": int.to_sri(),
+        });
+        for key in ["dependencies", "peerDependencies", "peerDependenciesMeta"] {
+            if let Some(v) = manifest.get(key) {
+                e[key] = v.clone();
+            }
+        }
+        for (k, v) in flags.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    };
+    let none = || serde_json::json!({});
+    let dev = || serde_json::json!({ "dev": true });
+    let root = |deps: serde_json::Value| serde_json::json!({ "name": "peers", "version": "1.0.0", "dependencies": deps });
+    let with_ws = |deps: serde_json::Value| {
+        serde_json::json!({
+            "name": "peers", "version": "1.0.0", "workspaces": ["w"], "dependencies": deps,
+        })
+    };
+
+    struct Case {
+        label: &'static str,
+        package: serde_json::Value,
+        packages: serde_json::Value,
+        npmrc: &'static str,
+        args: &'static [&'static str],
+        workspace: Option<serde_json::Value>,
+        /// `(command, over an existing node_modules)`.
+        runs: &'static [(&'static str, bool)],
+    }
+    let transitive = || {
+        serde_json::json!({
+            "": root(serde_json::json!({ "mid": "1.0.0", "peer-lib": "1.0.0" })),
+            "node_modules/mid": entry("mid", "1.0.0", none()),
+            "node_modules/peer-host": entry("peer-host", "1.0.0", none()),
+            "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+        })
+    };
+    let cases = vec![
+        Case {
+            label: "valid",
+            package: root(serde_json::json!({ "peer-host-ok": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-ok": "1.0.0", "peer-lib": "1.0.0" })),
+                "node_modules/peer-host-ok": entry("peer-host-ok", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("install", false)],
+        },
+        Case {
+            label: "optional-absent",
+            package: root(serde_json::json!({ "peer-host-opt": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-opt": "1.0.0" })),
+                "node_modules/peer-host-opt": entry("peer-host-opt", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "direct-invalid",
+            package: root(serde_json::json!({ "peer-host": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host": "1.0.0", "peer-lib": "1.0.0" })),
+                "node_modules/peer-host": entry("peer-host", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[
+                ("ci", false),
+                ("ci", true),
+                ("install", false),
+                ("install", true),
+            ],
+        },
+        Case {
+            label: "direct-invalid-omit-dev",
+            package: serde_json::json!({
+                "name": "peers", "version": "1.0.0",
+                "devDependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" },
+            }),
+            packages: serde_json::json!({
+                "": {
+                    "name": "peers", "version": "1.0.0",
+                    "devDependencies": { "peer-host": "1.0.0", "peer-lib": "1.0.0" },
+                },
+                "node_modules/peer-host": entry("peer-host", "1.0.0", dev()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", dev()),
+            }),
+            npmrc: "",
+            args: &["--omit=dev"],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "transitive-invalid",
+            package: root(serde_json::json!({ "mid": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: transitive(),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("ci", true), ("install", false)],
+        },
+        Case {
+            label: "transitive-invalid-strict",
+            package: root(serde_json::json!({ "mid": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: transitive(),
+            npmrc: "strict-peer-deps=true\n",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "transitive-peer-local",
+            package: root(serde_json::json!({ "mid": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "mid": "1.0.0" })),
+                "node_modules/mid": entry("mid", "1.0.0", none()),
+                "node_modules/peer-host": entry("peer-host", "1.0.0", none()),
+                "node_modules/peer-host/node_modules/peer-lib":
+                    entry("peer-lib", "2.0.0", serde_json::json!({ "peer": true })),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("install", false)],
+        },
+        Case {
+            label: "optional-incompatible",
+            package: root(serde_json::json!({ "peer-host-opt": "1.0.0", "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-opt": "1.0.0", "peer-lib": "1.0.0" })),
+                "node_modules/peer-host-opt": entry("peer-host-opt", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("install", false)],
+        },
+        Case {
+            label: "missing-required",
+            package: root(serde_json::json!({ "peer-host-ok": "1.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-ok": "1.0.0" })),
+                "node_modules/peer-host-ok": entry("peer-host-ok", "1.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "workspace-only-invalid",
+            package: with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
+                "node_modules/peer-host": entry("peer-host", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+                "node_modules/w": { "resolved": "w", "link": true },
+                "w": { "version": "1.0.0", "dependencies": { "peer-host": "1.0.0" } },
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: Some(serde_json::json!({
+                "name": "w", "version": "1.0.0", "dependencies": { "peer-host": "1.0.0" },
+            })),
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "workspace-peer-invalid",
+            package: with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
+            packages: serde_json::json!({
+                "": with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
+                "node_modules/peer-lib": entry("peer-lib", "1.0.0", none()),
+                "node_modules/w": { "resolved": "w", "link": true },
+                "w": { "version": "1.0.0", "peerDependencies": { "peer-lib": "^2.0.0" } },
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: Some(serde_json::json!({
+                "name": "w", "version": "1.0.0", "peerDependencies": { "peer-lib": "^2.0.0" },
+            })),
+            runs: &[("ci", false)],
+        },
+    ];
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm_major = npm_major_version().unwrap_or(11);
+    // npm's output without what the hook adds or what differs by run: the hook's debug lines,
+    // durations, and the path of npm's debug log.
+    let npm_text = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| !l.starts_with("[npm-reflink]") && !l.contains("_logs"))
+            .map(|l| {
+                let l = l.trim_end();
+                match l.rfind(" in ") {
+                    Some(at) if l[at + 4..].ends_with('s') => format!("{} in T", &l[..at]),
+                    _ => l.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut report = Vec::new();
+    for case in &cases {
+        let lock = npm_lockfile_text(&serde_json::json!({
+            "name": "peers",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": case.packages,
+        }));
+        for &(command, existing) in case.runs {
+            let mut outcome = Vec::new();
+            for hooked in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let proj = dir.path();
+                fs::write(proj.join("package.json"), case.package.to_string()).unwrap();
+                fs::write(proj.join("package-lock.json"), &lock).unwrap();
+                fs::write(
+                    proj.join(".npmrc"),
+                    format!("registry={}\n{}", reg.url(""), case.npmrc),
+                )
+                .unwrap();
+                if let Some(ws) = &case.workspace {
+                    fs::create_dir_all(proj.join("w")).unwrap();
+                    fs::write(proj.join("w/package.json"), ws.to_string()).unwrap();
+                }
+                let nm = proj.join("node_modules");
+                let before = existing.then(|| {
+                    fs::create_dir_all(nm.join("stale")).unwrap();
+                    fs::write(
+                        nm.join("stale/package.json"),
+                        r#"{"name":"stale","version":"1.0.0"}"#,
+                    )
+                    .unwrap();
+                    snapshot_tree(&nm)
+                });
+                let mut cmd = if hooked {
+                    hooked_npm_cmd(
+                        proj,
+                        scratch.path(),
+                        cache.path(),
+                        store_dir.path(),
+                        &hook_path,
+                        true,
+                    )
+                } else {
+                    isolated_npm_cmd(proj, scratch.path(), cache.path())
+                };
+                let out = cmd
+                    .args([command, "--ignore-scripts", "--no-audit", "--no-fund"])
+                    .args(case.args)
+                    .output()
+                    .unwrap();
+                let tree = nm.exists().then(|| snapshot_tree(&nm));
+                // npm rejects the lockfile before it changes `node_modules`.
+                if let Some(before) = &before
+                    && !out.status.success()
+                {
+                    assert_eq!(
+                        tree.as_ref(),
+                        Some(before),
+                        "{} `npm {command}` over node_modules (hooked: {hooked}): tree changed",
+                        case.label
+                    );
+                }
+                let lock_after = fs::read_to_string(proj.join("package-lock.json")).unwrap();
+                outcome.push((out, tree, lock_after, dir));
+            }
+            let (v, h) = (&outcome[0], &outcome[1]);
+            let over = if existing { " over node_modules" } else { "" };
+            let what = format!("{} `npm {command}`{over}", case.label);
+            let h_stderr = String::from_utf8_lossy(&h.0.stderr).into_owned();
+            let path = [
+                "post-resolve fast-path: status=done",
+                "fast-path status=done",
+                "fast-path status=noop",
+                "fast-path status=fallback",
+            ]
+            .into_iter()
+            .find(|p| h_stderr.contains(p))
+            .unwrap_or("none");
+            report.push(format!(
+                "{what}: npm exit {:?}, hook exit {:?}, {path}",
+                v.0.status.code(),
+                h.0.status.code()
+            ));
+            assert_eq!(
+                h.0.status.code(),
+                v.0.status.code(),
+                "{what}: exit code\nnpm stderr:\n{}\nhook stderr:\n{h_stderr}",
+                String::from_utf8_lossy(&v.0.stderr)
+            );
+            assert_eq!(
+                npm_text(&h.0.stdout),
+                npm_text(&v.0.stdout),
+                "{what}: stdout"
+            );
+            assert_eq!(
+                npm_text(&h.0.stderr),
+                npm_text(&v.0.stderr),
+                "{what}: stderr"
+            );
+            assert_eq!(h.2, v.2, "{what}: package-lock.json");
+            match (&v.1, &h.1) {
+                (Some(vt), Some(ht)) => assert_trees_match_npm(vt, ht, npm_major < 11),
+                (None, None) => {}
+                _ => panic!("{what}: node_modules exists for only one of npm and the hook"),
+            }
+            // Peers npm accepts as they are keep the Fast-Path, and so does an invalid peer of a
+            // package `buildIdealTree` never visits: one reached only through a workspace.
+            if matches!(
+                case.label,
+                "valid" | "optional-absent" | "workspace-only-invalid"
+            ) {
+                assert!(
+                    h_stderr.contains("fast-path status=done")
+                        && !h_stderr.contains("post-resolve fast-path"),
+                    "{what}: expected the Fast-Path: {h_stderr}"
+                );
+            }
+            // A transitive peer npm only warns about: npm resolves the tree, prints its warning,
+            // and the Fast-Path installs what it accepted.
+            if case.label == "transitive-invalid" {
+                assert!(
+                    h_stderr.contains("post-resolve fast-path: status=done"),
+                    "{what}: expected the post-resolve Fast-Path: {h_stderr}"
+                );
+                assert_eq!(
+                    npm_text(&h.0.stderr)
+                        .matches("ERESOLVE overriding peer dependency")
+                        .count(),
+                    1,
+                    "{what}: npm's warning once: {h_stderr}"
+                );
+            }
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+}
+
 /// A root `postinstall` script (such as `patch-package`) may edit a file inside a regular
 /// dependency that has no install script of its own. Both the Fast-Path Install and the Extract
 /// Hook must materialize private writable inodes so the in-place edit succeeds and never modifies

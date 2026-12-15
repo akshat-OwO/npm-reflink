@@ -12,6 +12,10 @@
 //!   duplicate below it that a higher copy satisfies (`place-dep.js`). Which of these happens
 //!   depends on the registry, so [`first_problem_edge`] finds such an edge and the install goes to
 //!   npm.
+//! - `#initTree` also queues every package it reaches from the root with an invalid edge, such as
+//!   a peer that a `--legacy-peer-deps` lockfile left outside its range. For a peer, npm then
+//!   fails with `ERESOLVE`, warns `ERESOLVE overriding peer dependency` and keeps the tree, or
+//!   changes it. [`first_problem_edge`] finds those edges too.
 
 use std::{
     borrow::Cow,
@@ -24,26 +28,39 @@ use crate::{
         resolve_link_target, resolve_raw_dep_location,
     },
     extraneous::PeerOptionalRule,
-    lockfile::LockfilePackage,
+    lockfile::{BundleDependencies, LockfilePackage},
 };
 
 type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
-/// Whether the edge from `entry` named `name` is `peerOptional` after later dependency types
-/// replace earlier ones (`node.js` `#loadDeps`).
-fn is_peer_optional(entry: &LockfilePackage<'_>, name: &str, top: bool) -> bool {
-    entry
-        .peer_dependencies_meta
-        .get(name)
-        .is_some_and(|meta| meta.optional)
-        && entry.peer_dependencies.contains_key(name)
+/// Whether the edge from `entry` named `name` is a peer edge after later dependency types replace
+/// earlier ones (`node.js` `#loadDeps`), and if so whether it is `peerOptional`.
+fn effective_peer(entry: &LockfilePackage<'_>, name: &str, top: bool) -> Option<bool> {
+    let peer = entry.peer_dependencies.contains_key(name)
         && !entry.dependencies.contains_key(name)
         && !entry.optional_dependencies.contains_key(name)
-        && !(top && entry.dev_dependencies.contains_key(name))
+        && !(top && entry.dev_dependencies.contains_key(name));
+    peer.then(|| {
+        entry
+            .peer_dependencies_meta
+            .get(name)
+            .is_some_and(|meta| meta.optional)
+    })
+}
+
+/// Whether `#problemEdges` takes the edge named `name` from `entry` as its bundle has it: the
+/// entry's own `bundleDependencies` lists it, unless it is the root or a workspace.
+fn bundles(entry: &LockfilePackage<'_>, name: &str) -> bool {
+    match &entry.bundle_dependencies {
+        Some(BundleDependencies::List(list)) => list.iter().any(|n| n == name),
+        Some(BundleDependencies::Flag(true)) => entry.dependencies.contains_key(name),
+        _ => false,
+    }
 }
 
 /// An edge `#buildDeps` resolves again: a missing or invalid dependency of the root, a workspace,
-/// or a link target the root's dependencies reach.
+/// or a link target the root's dependencies reach, or a missing or invalid peer of a package
+/// `#initTree` reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProblemEdge {
     /// The lockfile location the edge leaves from (`""` for the root).
@@ -54,21 +71,95 @@ pub(crate) struct ProblemEdge {
     pub detail: String,
 }
 
+/// What `#problemEdges` finds wrong with the edge named `name` (`spec`) from the node at `from`,
+/// and the link target the edge leads to. `peer` is `Some(optional)` for a peer edge.
+#[allow(clippy::too_many_arguments)]
+fn edge_problem<'a>(
+    packages: &'a Packages<'a>,
+    from: &str,
+    top: bool,
+    name: &str,
+    spec: &str,
+    peer: Option<bool>,
+    overridden: &crate::overrides::OverriddenEdges,
+    trusts_peer_optional: &mut dyn FnMut() -> bool,
+) -> (Option<String>, Option<&'a str>) {
+    let peer_optional = peer == Some(true);
+    let Some(raw_target) = resolve_raw_dep_location(packages, from, name) else {
+        // `#problemEdges` fetches any missing dependency but a `peerOptional` one.
+        return (
+            (!peer_optional).then(|| "no lockfile entry resolves it".to_owned()),
+            None,
+        );
+    };
+    let Some(raw_entry) = packages.get(raw_target) else {
+        return (None, None);
+    };
+    let link_target = if raw_entry.link {
+        // A link whose target is missing is reported where links are validated.
+        let Some(target) = resolve_link_target(packages, raw_entry) else {
+            return (None, None);
+        };
+        Some(target)
+    } else {
+        None
+    };
+    let target = link_target.unwrap_or(raw_target);
+    let Some(target_entry) = packages.get(target) else {
+        return (None, link_target);
+    };
+    // `Edge#error`: a peer in the dependent's own `node_modules` is `PEER LOCAL` unless the
+    // dependent is top-level, and an override of the edge replaces its spec.
+    let peer_local = peer.is_some() && !top && parent_resolve_dir(raw_target) == from;
+    let overrides = overridden.contains(&(from.to_owned(), name.to_owned()));
+    let valid = !peer_local
+        && (overrides
+            || crate::overrides::registry_spec_valid(target, target_entry, spec) != Some(false));
+    // `#problemEdges` skips an invalid `peerOptional` edge on an `npm ci` with npm/cli#8726.
+    if valid || (peer_optional && trusts_peer_optional()) {
+        return (None, link_target);
+    }
+    let version = target_entry.version.as_deref().unwrap_or("no version");
+    let detail = if peer_local {
+        format!("the peer is locked in its own `node_modules` at `{raw_target}` (`PEER LOCAL`)")
+    } else {
+        format!("locked `{target}` (`{version}`) does not satisfy it")
+    };
+    (
+        Some(format!(
+            "{detail}, so npm resolves `{name}` again and may reject the install, dedupe or \
+             replace packages"
+        )),
+        link_target,
+    )
+}
+
 /// The first edge `#problemEdges` reports for a node `#buildDeps` visits, in location and name
-/// order. `#buildDeps` visits the root and the workspaces, and the target of every link one of
-/// their dependencies resolves to, transitively (`build-ideal-tree.js` `#buildDepStep` and
-/// `#resolveLinks`); it never visits the packages below them unless it places one.
+/// order.
 ///
-/// An edge is a problem when nothing resolves it (unless it is `peerOptional`) or when the locked
-/// target fails `depValid`. An invalid `peerOptional` edge is a problem unless
-/// `trusts_peer_optional()`, which holds for an `npm ci` whose Arborist skips them (npm/cli#8726)
-/// and is called only for such an edge.
+/// `#buildDeps` visits the root and the workspaces, and the target of every link one of their
+/// dependencies resolves to, transitively (`build-ideal-tree.js` `#buildDepStep` and
+/// `#resolveLinks`); every edge of those counts. It also visits each package with an invalid
+/// edge that `#initTree` finds by walking `edgesOut` from the root, where a link ends the walk.
+/// Below the root those are checked for their peer edges only, which an npm-written lockfile can
+/// leave invalid (under `legacy-peer-deps`, or after an `ERESOLVE overriding peer dependency`
+/// warning).
+///
+/// An edge is a problem when nothing resolves it (unless it is `peerOptional`), when its locked target
+/// fails `depValid`, or when it is a peer that the dependent's own `node_modules` holds
+/// (`PEER LOCAL`, below the root and workspaces). An invalid `peerOptional` edge is a problem
+/// unless `trusts_peer_optional()`, which holds for an `npm ci` whose Arborist skips them
+/// (npm/cli#8726) and is called only for such an edge. A bundled edge is never a problem, except
+/// from the root or a workspace.
 /// `overridden` lists the edges a root override applies to, which
 /// [`crate::overrides::verify_root_overrides`] found valid; any other edge counts as invalid when
 /// its own spec fails. An edge whose spec this crate doesn't model (a tag, git, file or URL spec)
-/// counts as valid; the checks of those entries cover it.
+/// counts as valid; the checks of those entries cover it. `raw_edges` are the edges of
+/// [`crate::eligibility::build_lockfile_graph`] over `packages`, used only once a peer problem
+/// turns up below the root.
 pub(crate) fn first_problem_edge(
     packages: &Packages<'_>,
+    raw_edges: &[Vec<RawEdge<'_>>],
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     overridden: &crate::overrides::OverriddenEdges,
@@ -83,14 +174,6 @@ pub(crate) fn first_problem_edge(
     }
     let mut queue: Vec<&str> = visited.iter().copied().collect();
     let mut found: Option<ProblemEdge> = None;
-    let mut keep = |edge: ProblemEdge| {
-        let earlier = found
-            .as_ref()
-            .is_some_and(|f| (f.from.as_str(), f.name.as_str()) <= (&edge.from, &edge.name));
-        if !earlier {
-            found = Some(edge);
-        }
-    };
 
     while let Some(loc) = queue.pop() {
         let Some(entry) = packages.get(loc) else {
@@ -100,52 +183,129 @@ pub(crate) fn first_problem_edge(
             continue;
         }
         let top = is_top_node(loc, workspace_paths);
+        let checks_bundle = !loc.is_empty() && !workspace_paths.contains(loc);
         for (name, (spec, _)) in edge_specs(entry, top, legacy_peer_deps) {
-            let peer_optional = !legacy_peer_deps && is_peer_optional(entry, name, top);
-            let problem = |detail: String| ProblemEdge {
-                from: loc.to_owned(),
-                name: name.to_owned(),
-                spec: spec.to_owned(),
-                detail,
-            };
-            let Some(raw_target) = resolve_raw_dep_location(packages, loc, name) else {
-                if !peer_optional {
-                    keep(problem("no lockfile entry resolves it".to_owned()));
-                }
-                continue;
-            };
-            let Some(raw_entry) = packages.get(raw_target) else {
-                continue;
-            };
-            let target = if raw_entry.link {
-                // A link whose target is missing is reported where links are validated.
-                let Some(target) = resolve_link_target(packages, raw_entry) else {
-                    continue;
-                };
-                if visited.insert(target) {
-                    queue.push(target);
-                }
-                target
-            } else {
-                raw_target
-            };
-            let Some(target_entry) = packages.get(target) else {
-                continue;
-            };
-            let valid = crate::overrides::registry_spec_valid(target, target_entry, spec)
-                != Some(false)
-                || overridden.contains(&(loc.to_owned(), name.to_owned()));
-            if valid || (peer_optional && trusts_peer_optional()) {
+            if checks_bundle && bundles(entry, name) {
                 continue;
             }
-            let version = target_entry.version.as_deref().unwrap_or("no version");
-            keep(problem(format!(
-                "locked `{target}` (`{version}`) does not satisfy it, so npm resolves `{name}` \
-                 again and may dedupe or replace packages"
-            )));
+            let peer = if legacy_peer_deps {
+                None
+            } else {
+                effective_peer(entry, name, top)
+            };
+            let (detail, link_target) = edge_problem(
+                packages,
+                loc,
+                top,
+                name,
+                spec,
+                peer,
+                overridden,
+                trusts_peer_optional,
+            );
+            if let Some(target) = link_target
+                && visited.insert(target)
+            {
+                queue.push(target);
+            }
+            if let Some(detail) = detail {
+                keep(
+                    &mut found,
+                    ProblemEdge {
+                        from: loc.to_owned(),
+                        name: name.to_owned(),
+                        spec: spec.to_owned(),
+                        detail,
+                    },
+                );
+            }
+        }
+    }
+    if legacy_peer_deps {
+        return found;
+    }
+
+    // The peers of the other packages, in location order, so the first problem is the earliest.
+    // Most lockfiles have none, so the walk of `#initTree` runs only once one turns up.
+    let mut reached: Option<Vec<bool>> = None;
+    for (i, (loc, entry)) in packages.iter().enumerate() {
+        let loc = loc.as_ref();
+        if entry.link || entry.peer_dependencies.is_empty() || visited.contains(loc) {
+            continue;
+        }
+        if found.as_ref().is_some_and(|f| f.from.as_str() < loc) {
+            break;
+        }
+        let top = is_top_node(loc, workspace_paths);
+        for (name, spec) in &entry.peer_dependencies {
+            let (name, spec) = (name.as_ref(), spec.as_ref());
+            let Some(optional) = effective_peer(entry, name, top) else {
+                continue;
+            };
+            if bundles(entry, name) {
+                continue;
+            }
+            let (Some(detail), _) = edge_problem(
+                packages,
+                loc,
+                top,
+                name,
+                spec,
+                Some(optional),
+                overridden,
+                trusts_peer_optional,
+            ) else {
+                continue;
+            };
+            let reached = reached.get_or_insert_with(|| init_tree_walk(packages, raw_edges));
+            if !reached.get(i).copied().unwrap_or(false) {
+                break;
+            }
+            keep(
+                &mut found,
+                ProblemEdge {
+                    from: loc.to_owned(),
+                    name: name.to_owned(),
+                    spec: spec.to_owned(),
+                    detail,
+                },
+            );
+            return found;
         }
     }
     found
+}
+
+/// Keeps `edge` in `found` unless `found` holds an edge earlier in location and name order.
+fn keep(found: &mut Option<ProblemEdge>, edge: ProblemEdge) {
+    let earlier = found
+        .as_ref()
+        .is_some_and(|f| (f.from.as_str(), f.name.as_str()) <= (&edge.from, &edge.name));
+    if !earlier {
+        *found = Some(edge);
+    }
+}
+
+/// The packages, by index in `packages` order, that `#initTree` reaches walking `edgesOut` from
+/// the root. A link has no edges, so the walk never enters a workspace or other link target.
+fn init_tree_walk(packages: &Packages<'_>, raw_edges: &[Vec<RawEdge<'_>>]) -> Vec<bool> {
+    let mut reached = vec![false; packages.len()];
+    let Some(root) = packages.keys().position(|loc| loc.is_empty()) else {
+        return reached;
+    };
+    reached[root] = true;
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        for edge in raw_edges.get(i).into_iter().flatten() {
+            if let Some(seen) = reached.get_mut(edge.to)
+                && !*seen
+            {
+                *seen = true;
+                stack.push(edge.to);
+            }
+        }
+    }
+    reached
 }
 
 /// A node's dependency flags as `calcDepFlags` leaves them.
@@ -503,8 +663,10 @@ mod tests {
             .iter()
             .map(|(from, name)| ((*from).to_owned(), (*name).to_owned()))
             .collect();
+        let graph = crate::eligibility::build_lockfile_graph(packages, &ws(&["packages/a"]), false);
         first_problem_edge(
             packages,
+            &graph.raw_edges,
             &ws(&["packages/a"]),
             false,
             &overridden,
@@ -595,6 +757,146 @@ mod tests {
         assert_eq!(
             (found.from.as_str(), found.name.as_str()),
             ("vendor/code", "gone")
+        );
+    }
+
+    /// The lockfile of a root that depends on `mid`, which depends on `host`, whose peer `lib`
+    /// sits at `lib_loc` (if any), with `host` declaring `host_extra` on top of the peer.
+    fn peer_lock(host_extra: serde_json::Value, lib_loc: Option<&str>, lib: &str) -> String {
+        let mut host = serde_json::json!({
+            "version": "1.0.0",
+            "peerDependencies": { "lib": "^2.0.0" }
+        });
+        for (k, v) in host_extra.as_object().expect("object") {
+            host[k] = v.clone();
+        }
+        let mut packages = serde_json::json!({
+            "": { "workspaces": ["packages/a"], "dependencies": { "mid": "1.0.0" } },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "packages/a": { "version": "1.0.0" },
+            "node_modules/mid": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
+            "node_modules/host": host
+        });
+        if let Some(loc) = lib_loc {
+            packages[loc] = serde_json::json!({ "version": lib });
+        }
+        serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
+    }
+
+    fn found_at(found: Option<ProblemEdge>) -> Option<(String, String)> {
+        found.map(|f| (f.from, f.name))
+    }
+
+    #[test]
+    fn peers_of_packages_the_root_reaches_are_checked() {
+        let host = Some(("node_modules/host".to_owned(), "lib".to_owned()));
+        let lib = Some("node_modules/lib");
+        let nested = Some("node_modules/host/node_modules/lib");
+        let none = serde_json::json!({});
+        // Outside the range, missing, or in the dependent's own `node_modules` (`PEER LOCAL`).
+        for (lock, why) in [
+            (peer_lock(none.clone(), lib, "1.0.0"), "invalid"),
+            (peer_lock(none.clone(), None, "2.0.0"), "missing"),
+            (peer_lock(none.clone(), nested, "2.0.0"), "PEER LOCAL"),
+        ] {
+            let found = problem(&lock, &[], false);
+            assert_eq!(found_at(found.clone()), host, "{why}");
+            if why == "PEER LOCAL" {
+                assert!(found.expect("found").detail.contains("PEER LOCAL"));
+            }
+        }
+        // A valid peer, and the same edges an override, a regular dependency or a bundle covers.
+        for (lock, overridden, why) in [
+            (peer_lock(none.clone(), lib, "2.0.0"), &[][..], "valid"),
+            (
+                peer_lock(none.clone(), lib, "1.0.0"),
+                &[("node_modules/host", "lib")][..],
+                "overridden",
+            ),
+            (
+                peer_lock(
+                    serde_json::json!({ "dependencies": { "lib": "^1.0.0" } }),
+                    lib,
+                    "1.0.0",
+                ),
+                &[][..],
+                "a regular dependency replaces the peer",
+            ),
+            (
+                peer_lock(
+                    serde_json::json!({ "bundleDependencies": ["lib"] }),
+                    lib,
+                    "1.0.0",
+                ),
+                &[][..],
+                "bundled",
+            ),
+        ] {
+            assert_eq!(problem(&lock, overridden, false), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn optional_peers_below_the_root() {
+        let meta = serde_json::json!({ "peerDependenciesMeta": { "lib": { "optional": true } } });
+        assert_eq!(
+            problem(&peer_lock(meta.clone(), None, "2.0.0"), &[], false),
+            None
+        );
+        let invalid = peer_lock(meta.clone(), Some("node_modules/lib"), "1.0.0");
+        assert!(problem(&invalid, &[], false).is_some());
+        assert_eq!(
+            problem(&invalid, &[], true),
+            None,
+            "`npm ci` trusts it on npm/cli#8726"
+        );
+        let local = peer_lock(meta, Some("node_modules/host/node_modules/lib"), "2.0.0");
+        assert!(problem(&local, &[], false).is_some());
+        assert_eq!(problem(&local, &[], true), None);
+    }
+
+    #[test]
+    fn peers_only_a_workspace_or_nothing_reaches_are_not_checked() {
+        // `host` hangs off the workspace only, `orphan` off nothing: `#initTree` stops at links.
+        let raw = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "workspaces": ["packages/a"], "dependencies": { "lib": "1.0.0" } },
+                "node_modules/a": { "resolved": "packages/a", "link": true },
+                "packages/a": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
+                "node_modules/host": { "version": "1.0.0", "peerDependencies": { "lib": "^2.0.0" } },
+                "node_modules/lib": { "version": "1.0.0" },
+                "node_modules/orphan": { "version": "1.0.0", "peerDependencies": { "gone": "^1.0.0" } }
+            }
+        })
+        .to_string();
+        assert_eq!(problem(&raw, &[], false), None);
+        // `legacy-peer-deps` loads no peer edges.
+        let raw = peer_lock(serde_json::json!({}), None, "2.0.0");
+        let lock = parse(&raw);
+        let packages = lock.packages.as_ref().expect("packages");
+        let graph = crate::eligibility::build_lockfile_graph(packages, &ws(&["packages/a"]), true);
+        let found = first_problem_edge(
+            packages,
+            &graph.raw_edges,
+            &ws(&["packages/a"]),
+            true,
+            &crate::overrides::OverriddenEdges::new(),
+            &mut || false,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn the_earliest_problem_wins_across_top_nodes_and_peers() {
+        // `packages/a` sorts after `node_modules/host`; both have a problem.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&peer_lock(serde_json::json!({}), None, "2.0.0")).expect("json");
+        raw["packages"]["packages/a"]["dependencies"] = serde_json::json!({ "gone": "^1.0.0" });
+        let found = problem(&raw.to_string(), &[], false);
+        assert_eq!(
+            found_at(found),
+            Some(("node_modules/host".to_owned(), "lib".to_owned()))
         );
     }
 }

@@ -8853,6 +8853,85 @@ fn an_invalid_workspace_edge_sends_the_install_to_npm() {
     }
 }
 
+/// A transitive peer the lockfile locks outside its range (as `--legacy-peer-deps` writes it) goes
+/// to npm's resolver for `npm ci` and `npm install` on every npm: npm fails with `ERESOLVE`, or
+/// warns and keeps the tree, which the post-resolve Fast-Path then installs. Under
+/// `legacy-peer-deps` npm loads no peer edges and the Fast-Path takes it at once.
+#[test]
+fn an_invalid_transitive_peer_goes_to_npm_resolver() {
+    let dir = TempDir::new().unwrap();
+    let deps = json!({ "lib": "1.0.0", "mid": "1.0.0" });
+    fs::write(
+        dir.path().join("package.json"),
+        json!({ "name": "root", "version": "1.0.0", "dependencies": deps }).to_string(),
+    )
+    .unwrap();
+    let mut mid = registry_entry("mid", "1.0.0");
+    mid["dependencies"] = json!({ "host": "1.0.0" });
+    let mut host = registry_entry("host", "1.0.0");
+    host["peerDependencies"] = json!({ "lib": "^2.0.0" });
+    let lock = json!({
+        "lockfileVersion": 3,
+        "name": "root",
+        "packages": {
+            "": { "name": "root", "version": "1.0.0", "dependencies": deps },
+            "node_modules/host": host,
+            "node_modules/lib": registry_entry("lib", "1.0.0"),
+            "node_modules/mid": mid
+        },
+        "requires": true,
+        "version": "1.0.0"
+    })
+    .to_string();
+    fs::write(dir.path().join("package-lock.json"), &lock).unwrap();
+    for version in ["10.9.11", "11.21.3", "12.2.3"] {
+        let (_install, runtime) = npm_runtime_with_version(version);
+        let evaluate = |argv: &[&str], resolved: Option<&str>| {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            evaluate_dir_with_integrity_dirs(
+                dir.path(),
+                None,
+                &argv,
+                Platform::new("linux", "x64", Some("glibc")),
+                &empty_env(),
+                None,
+                Some(&runtime),
+                &IntegrityDirs {
+                    resolved_lockfile: resolved.map(std::sync::Arc::from),
+                    ..IntegrityDirs::default()
+                },
+            )
+        };
+        for command in ["ci", "install"] {
+            let evaluated = evaluate(&[command], None);
+            assert!(
+                matches!(
+                    &evaluated.decision,
+                    Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                        if path == "node_modules/host" && detail.contains("`lib` (`^2.0.0`)")
+                ),
+                "npm {version} {command}: {:?}",
+                evaluated.decision
+            );
+            assert!(evaluated.resolvable, "npm {version} {command}");
+            // The tree npm keeps after its warning.
+            let resolved = evaluate(&[command], Some(&lock));
+            assert!(
+                matches!(resolved.decision, Eligibility::Eligible(_)),
+                "npm {version} {command} resolved: {:?}",
+                resolved.decision
+            );
+            assert!(!resolved.resolvable);
+            let legacy = evaluate(&[command, "--legacy-peer-deps"], None);
+            assert!(
+                matches!(legacy.decision, Eligibility::Eligible(_)),
+                "npm {version} {command} --legacy-peer-deps: {:?}",
+                legacy.decision
+            );
+        }
+    }
+}
+
 #[test]
 fn an_invalid_optional_peer_of_the_root_is_a_problem_unless_npm_ci_skips_it() {
     let dir = TempDir::new().unwrap();

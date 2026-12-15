@@ -3737,8 +3737,9 @@ fn evaluate_inner<S: ReasonSink>(
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
     // 6e. What `buildIdealTree` changes in the loaded lockfile (see `crate::ideal_tree`): it
-    // resolves the problem edges of the root, the workspaces and the link targets they reach again,
-    // which depends on the registry, and it recomputes every dependency flag. A tree Arborist
+    // resolves the problem edges of the root, the workspaces and the link targets they reach, and
+    // the invalid peers of the packages below the root, again, which depends on the registry, and
+    // it recomputes every dependency flag. A tree Arborist
     // resolved itself already has both.
     let mut flagged_lockfile: Option<Lockfile<'_>> = None;
     let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
@@ -3747,6 +3748,7 @@ fn evaluate_inner<S: ReasonSink>(
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
         if let Some(edge) = crate::ideal_tree::first_problem_edge(
             packages,
+            &graph.raw_edges,
             &workspace_paths,
             effective.legacy_peer_deps,
             &overridden,
