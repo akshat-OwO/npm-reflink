@@ -21,9 +21,11 @@ use serde_json::{Map, Value};
 
 use crate::{
     eligibility::{normalize_relpath, parent_resolve_dir, resolve_link_target},
-    hidden_lockfile::{SW_KEY_ORDER, stringify_nice, sw_entry_cmp, sw_key_cmp},
+    hidden_lockfile::{
+        SW_KEY_ORDER, stringify_nice, stringify_nice_nested, sw_entry_cmp, sw_key_cmp,
+    },
     json_format::JsonFormat,
-    lockfile::{LockfilePackage, Manifest, ProjectManifests},
+    lockfile::{LockfilePackage, Manifest},
 };
 
 /// Which edges keep a package from staying `extraneous` in the active npm's `calcDepFlags`.
@@ -364,7 +366,6 @@ fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Va
         .and_then(Value::as_object)
         .cloned()
         && let Some(Value::Object(deps)) = data.get_mut("dependencies")
-        && js_truthy(&Value::Object(deps.clone()))
     {
         for name in optional.keys() {
             deps.remove(name);
@@ -404,16 +405,21 @@ fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Va
 /// normalized `package.json` (see [`normalize_top_manifest`]). `manifest` gives the normalized
 /// `bin` (the `bin` step, `npm-normalize-package-bin`). `None` when the normalization isn't
 /// modeled.
-fn top_entry_meta(pkg: &Value, manifest: &Manifest<'_>, folder: Option<&str>) -> Option<Value> {
-    let data = normalize_top_manifest(pkg.as_object()?.clone())?;
+fn top_entry_meta(
+    pkg: Map<String, Value>,
+    manifest: &Manifest<'_>,
+    folder: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let mut data = normalize_top_manifest(pkg)?;
     let mut meta = Map::new();
     for key in PKG_META_KEYS {
-        let Some(val) = data.get(key).filter(|v| js_truthy(v)) else {
+        // The loop reads each of these keys once, and the code after it reads none of them.
+        let Some(val) = data.remove(key).filter(js_truthy) else {
             continue;
         };
         let out = match (key, val) {
-            ("license", Value::Object(obj)) if obj.get("type").is_some_and(js_truthy) => {
-                obj.get("type").cloned().unwrap_or(Value::Null)
+            ("license", Value::Object(mut obj)) if obj.get("type").is_some_and(js_truthy) => {
+                obj.remove("type").unwrap_or(Value::Null)
             }
             ("bin", _) => {
                 let bins = manifest.normalized_bins(None);
@@ -428,7 +434,7 @@ fn top_entry_meta(pkg: &Value, manifest: &Manifest<'_>, folder: Option<&str>) ->
             }
             (_, Value::Object(obj)) if obj.is_empty() => continue,
             (_, Value::Array(arr)) if arr.is_empty() => continue,
-            _ => val.clone(),
+            (_, val) => val,
         };
         meta.insert(key.to_owned(), out);
     }
@@ -438,8 +444,8 @@ fn top_entry_meta(pkg: &Value, manifest: &Manifest<'_>, folder: Option<&str>) ->
     {
         meta.insert("name".to_owned(), Value::String(name.to_owned()));
     }
-    if let Some(dev) = data.get("devDependencies").filter(|v| js_truthy(v)) {
-        meta.insert("devDependencies".to_owned(), dev.clone());
+    if let Some(dev) = data.remove("devDependencies").filter(js_truthy) {
+        meta.insert("devDependencies".to_owned(), dev);
     }
     // `node.hasInstallScript` (`node.js`).
     let script = |event: &str| {
@@ -454,73 +460,225 @@ fn top_entry_meta(pkg: &Value, manifest: &Manifest<'_>, folder: Option<&str>) ->
     {
         meta.insert("hasInstallScript".to_owned(), Value::Bool(true));
     }
-    Some(Value::Object(meta))
+    Some(meta)
 }
 
-/// Where `npm install` would rewrite more of the lockfile `lock` than the pruned entries: the
-/// root and workspace entries and the top-level `name` and `version`, which npm writes from each
-/// `package.json` on disk. Returns the location and why, or `None` when npm keeps them as they
-/// are.
-pub(crate) fn top_entry_rewrite(
-    lock: &Value,
-    cwd: &Path,
-    workspace_paths: &BTreeSet<String>,
-    manifests: &ProjectManifests<'_>,
-) -> Option<(String, String)> {
-    let read = |dir: &Path| -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).ok()?).ok()
+/// The dependency flags `Shrinkwrap.metaFromNode` writes next to the `package.json` fields of an
+/// entry. npm computes them from the tree, not from `package.json`, so a rewritten top entry keeps
+/// the lockfile's.
+const DEP_FLAG_KEYS: [&str; 6] = [
+    "dev",
+    "optional",
+    "devOptional",
+    "peer",
+    "extraneous",
+    "inBundle",
+];
+
+/// What npm writes for the root or a workspace entry, compared with the lockfile's.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TopEntry {
+    /// npm writes the lockfile entry as it is.
+    Same,
+    /// npm writes this entry in its place.
+    Rewritten(Map<String, Value>),
+    /// The entry isn't modeled: `package.json` needs a normalization [`top_entry_meta`] doesn't
+    /// model, or the lockfile entry has keys `metaFromNode` doesn't write for a top node.
+    Unmodeled,
+}
+
+/// The entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, loaded from its
+/// `package.json` (`pkg`) as `loadVirtual` reloads both from disk, with the dependency flags of the
+/// lockfile entry `lock_entry`. `folder` is the workspace's folder name, `None` for the root.
+pub(crate) fn top_entry_from_disk(
+    pkg: Map<String, Value>,
+    manifest: &Manifest<'_>,
+    folder: Option<&str>,
+    lock_entry: &Map<String, Value>,
+) -> TopEntry {
+    let modeled = |key: &str| {
+        PKG_META_KEYS.contains(&key)
+            || DEP_FLAG_KEYS.contains(&key)
+            || matches!(key, "name" | "devDependencies")
     };
-    let packages = lock.get("packages");
-    let differs = |loc: &str, dir: &Path, manifest: &Manifest<'_>, folder: Option<&str>| {
-        let Some(pkg) = read(dir) else {
-            return Some((
-                loc.to_owned(),
-                "its `package.json` can't be read".to_owned(),
-            ));
-        };
-        let expected = top_entry_meta(&pkg, manifest, folder);
-        let actual = packages.and_then(|p| p.get(loc));
-        if expected.is_none() || expected.as_ref() != actual {
-            return Some((
-                loc.to_owned(),
-                "npm rewrites this entry from `package.json` when it saves the lockfile".to_owned(),
-            ));
-        }
-        if loc.is_empty() {
-            // `Shrinkwrap#buildLegacyLockfile` (`shrinkwrap.js`):
-            // `lock.name = node.packageName || node.name`, where an unnamed root gets
-            // `@npmcli/name-from-folder(cwd)`.
-            let expected_name = pkg
-                .get("name")
-                .filter(|v| js_truthy(v))
-                .cloned()
-                .or_else(|| name_from_folder(cwd).map(Value::String));
-            if expected_name.as_ref() != lock.get("name") {
-                return Some((
-                    String::new(),
-                    "npm rewrites the lockfile's `name` from `package.json`".to_owned(),
-                ));
-            }
-            if pkg.get("version").filter(|v| js_truthy(v)) != lock.get("version") {
-                return Some((
-                    String::new(),
-                    "npm rewrites the lockfile's `version` from `package.json`".to_owned(),
-                ));
-            }
-        }
-        None
-    };
-    if let Some(found) = differs("", cwd, &manifests.root, None) {
-        return Some(found);
+    if !lock_entry.keys().all(|key| modeled(key)) {
+        return TopEntry::Unmodeled;
     }
-    for ws in workspace_paths {
-        let Some(manifest) = manifests.workspaces.get(ws) else {
-            return Some((ws.clone(), "its `package.json` can't be read".to_owned()));
-        };
-        let folder = ws.rsplit('/').next();
-        if let Some(found) = differs(ws, &cwd.join(ws), manifest, folder) {
-            return Some(found);
+    let Some(mut entry) = top_entry_meta(pkg, manifest, folder) else {
+        return TopEntry::Unmodeled;
+    };
+    for key in DEP_FLAG_KEYS {
+        if let Some(flag) = lock_entry.get(key) {
+            entry.insert(key.to_owned(), flag.clone());
         }
+    }
+    if &entry == lock_entry {
+        TopEntry::Same
+    } else {
+        TopEntry::Rewritten(entry)
+    }
+}
+
+/// Whether [`top_entry_from_disk`] would find the entry `lock_text` unchanged, decided from the raw
+/// JSON of `pkg_text` (`package.json`) and `lock_text` without building either. `false` means
+/// "not proven": the caller runs [`top_entry_from_disk`]. It proves an entry unchanged only when
+/// every field npm copies is already in the form it writes, so each `package.json` value must match
+/// the lockfile's token for token, apart from a `funding` string and a `license` object, the two
+/// common forms npm normalizes. It leaves the rest of what npm normalizes to the full check:
+/// `bin`, `directories`, `bundleDependencies`, `optionalDependencies`, `hasInstallScript`, falsy or
+/// empty values, numbers, and escaped keys or names.
+pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Option<&str>) -> bool {
+    use serde_json::value::RawValue;
+    type RawMap<'a> = BTreeMap<&'a str, &'a RawValue>;
+
+    let (Ok(pkg), Ok(lock)) = (
+        serde_json::from_str::<RawMap<'_>>(pkg_text),
+        serde_json::from_str::<RawMap<'_>>(lock_text),
+    ) else {
+        return false;
+    };
+    const FULL_CHECK: [&str; 6] = [
+        "bin",
+        "directories",
+        "bundleDependencies",
+        "bundledDependencies",
+        "optionalDependencies",
+        "hasInstallScript",
+    ];
+    if FULL_CHECK
+        .iter()
+        .any(|key| pkg.contains_key(key) || lock.contains_key(key))
+    {
+        return false;
+    }
+    // Lockfile keys `top_entry_from_disk` doesn't model, or copies from the lockfile.
+    let modeled = |key: &str| PKG_META_KEYS.contains(&key) || key == "devDependencies";
+    if !lock
+        .keys()
+        .all(|key| modeled(key) || key == &"name" || DEP_FLAG_KEYS.contains(key))
+    {
+        return false;
+    }
+    for key in PKG_META_KEYS.iter().copied().chain(["devDependencies"]) {
+        match (pkg.get(key), lock.get(key)) {
+            (None, None) => {}
+            (Some(disk), Some(locked)) => {
+                let (disk, locked) = (disk.get(), locked.get());
+                let same = match (key, disk.as_bytes().first()) {
+                    // `PackageJson.normalize` turns a `funding` string into `{ url }`.
+                    ("funding", Some(b'"')) => {
+                        raw_truthy(disk)
+                            && serde_json::from_str::<RawMap<'_>>(locked).is_ok_and(|funding| {
+                                funding.len() == 1
+                                    && funding
+                                        .get("url")
+                                        .is_some_and(|url| json_tokens_eq(disk, url.get()))
+                            })
+                    }
+                    // `Shrinkwrap.metaFromNode` writes a `license` object's `type`.
+                    ("license", Some(b'{')) => {
+                        serde_json::from_str::<RawMap<'_>>(disk).is_ok_and(|license| {
+                            license.get("type").is_some_and(|kind| {
+                                let kind = kind.get();
+                                kind.starts_with('"')
+                                    && raw_truthy(kind)
+                                    && json_tokens_eq(kind, locked)
+                            })
+                        })
+                    }
+                    _ => raw_truthy(disk) && json_tokens_eq(disk, locked),
+                };
+                if !same {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // `name`, written unless it is the workspace's folder name.
+    let name = match pkg.get("name").map(|raw| raw.get()) {
+        Some(raw) if raw.len() > 2 && raw.starts_with('"') && !raw.contains('\\') => Some(raw),
+        Some(_) => return false,
+        None => None,
+    };
+    let written = name.filter(|raw| folder != Some(&raw[1..raw.len() - 1]));
+    match (written, lock.get("name")) {
+        (None, None) => {}
+        (Some(disk), Some(locked)) if json_tokens_eq(disk, locked.get()) => {}
+        _ => return false,
+    }
+    // `hasInstallScript`, which npm writes from the install scripts.
+    match pkg.get("scripts").map(|raw| raw.get()) {
+        None => true,
+        Some(raw) if raw.starts_with('{') => {
+            let Ok(scripts) = serde_json::from_str::<RawMap<'_>>(raw) else {
+                return false;
+            };
+            ["install", "preinstall", "postinstall"]
+                .iter()
+                .all(|event| scripts.get(event).is_none_or(|cmd| cmd.get() == "\"\""))
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether the raw JSON value `raw` is an object, array or string npm keeps: not empty, and not
+/// `null`, a boolean or a number, which the full check handles.
+fn raw_truthy(raw: &str) -> bool {
+    match raw.as_bytes().first() {
+        Some(b'"') => raw.len() > 2,
+        Some(b'{' | b'[') => raw[1..].trim_start().len() > 1,
+        _ => false,
+    }
+}
+
+/// Whether two raw JSON texts hold the same tokens in the same order, ignoring whitespace outside
+/// strings.
+fn json_tokens_eq(a: &str, b: &str) -> bool {
+    json_tokens(a).eq(json_tokens(b))
+}
+
+/// The bytes of the raw JSON `text` without the whitespace outside strings.
+fn json_tokens(text: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut in_string = false;
+    let mut escaped = false;
+    text.bytes().filter(move |&byte| {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            true
+        } else if byte == b'"' {
+            in_string = true;
+            true
+        } else {
+            !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+        }
+    })
+}
+
+/// Where `npm install` would rewrite the lockfile's top-level `name` or `version`, which npm takes
+/// from the root `package.json` (`pkg`) when it saves the lockfile. Returns why, or `None` when npm
+/// keeps both as they are. The root and workspace entries are rewritten separately (see
+/// [`top_entry_from_disk`]).
+pub(crate) fn root_header_rewrite(lock: &Value, pkg: &Value, cwd: &Path) -> Option<String> {
+    // `Shrinkwrap#buildLegacyLockfile` (`shrinkwrap.js`):
+    // `lock.name = node.packageName || node.name`, where an unnamed root gets
+    // `@npmcli/name-from-folder(cwd)`.
+    let expected_name = pkg
+        .get("name")
+        .filter(|v| js_truthy(v))
+        .cloned()
+        .or_else(|| name_from_folder(cwd).map(Value::String));
+    if expected_name.as_ref() != lock.get("name") {
+        return Some("npm rewrites the lockfile's `name` from `package.json`".to_owned());
+    }
+    if pkg.get("version").filter(|v| js_truthy(v)) != lock.get("version") {
+        return Some("npm rewrites the lockfile's `version` from `package.json`".to_owned());
     }
     None
 }
@@ -593,10 +751,34 @@ pub(crate) fn remove_entries(
 /// that already checked `raw` don't scan it twice. When `matches_format` holds, applies surgical
 /// byte-level edits so every untouched byte stays as it is. Otherwise, applies the edits and
 /// re-renders the lockfile with `json-stringify-nice` (`SW_KEY_ORDER`) in `format`.
+#[cfg(test)]
 pub(crate) fn edit_lockfile(
     raw: &str,
     pruned: &BTreeSet<&str>,
     bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    format: &JsonFormat,
+    matches_format: bool,
+) -> Result<String, String> {
+    edit_lockfile_entries(
+        raw,
+        pruned,
+        bin_edits,
+        &BTreeMap::new(),
+        packages,
+        format,
+        matches_format,
+    )
+}
+
+/// [`edit_lockfile`], also replacing each entry of `packages` named in `entry_edits` with its value
+/// there: the root and workspace entries npm writes from `package.json` (see
+/// [`top_entry_from_disk`]).
+pub(crate) fn edit_lockfile_entries(
+    raw: &str,
+    pruned: &BTreeSet<&str>,
+    bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
+    entry_edits: &BTreeMap<String, Map<String, Value>>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     format: &JsonFormat,
     matches_format: bool,
@@ -655,6 +837,34 @@ pub(crate) fn edit_lockfile(
         }
     }
 
+    let mut matched_entries = 0usize;
+    for (idx, entry_member) in entries.iter().enumerate() {
+        let Some(entry) = entry_edits.get(&entry_member.key) else {
+            continue;
+        };
+        if remove[idx] {
+            return Err(format!(
+                "lockfile entry `{}` is both pruned and rewritten",
+                entry_member.key
+            ));
+        }
+        matched_entries += 1;
+        if matches_format {
+            // `packages` is a top-level member, so its entries are two levels deep.
+            let text =
+                stringify_nice_nested(&Value::Object(entry.clone()), SW_KEY_ORDER, format, 2)
+                    .map_err(|err| err.to_string())?;
+            edits.push(Edit {
+                start: entry_member.value_start,
+                end: entry_member.value_end,
+                with: Cow::Owned(text),
+            });
+        }
+    }
+    if matched_entries != entry_edits.len() {
+        return Err("`packages` lists a rewritten entry twice or misses one".to_owned());
+    }
+
     if let Some(legacy) = top.iter().find(|m| m.key == "dependencies") {
         let (legacy_edits, emptied) = prune_legacy(b, legacy.value_start, "", pruned, packages)?;
         if emptied {
@@ -695,6 +905,15 @@ pub(crate) fn edit_lockfile(
 
     let mut value: Value = serde_json::from_str(&edited)
         .map_err(|err| format!("failed to parse lockfile JSON for formatting: {err}"))?;
+    if !entry_edits.is_empty() {
+        let packages_obj = value
+            .get_mut("packages")
+            .and_then(Value::as_object_mut)
+            .ok_or("the lockfile `packages` is not an object")?;
+        for (loc, entry) in entry_edits {
+            packages_obj.insert(loc.clone(), Value::Object(entry.clone()));
+        }
+    }
     if !bin_edits.is_empty() {
         let packages_obj = value
             .get_mut("packages")
@@ -1177,6 +1396,136 @@ fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
 mod tests {
     use super::*;
     use crate::lockfile::Lockfile;
+
+    /// `top_entry_unchanged` skips `top_entry_from_disk` for most workspaces, so a `true` where npm
+    /// rewrites the entry would keep a stale entry in both lockfiles. Each case pairs a
+    /// `package.json` with a lockfile entry for the workspace folder `a`, or the root.
+    #[test]
+    fn raw_top_entry_check_never_claims_an_entry_npm_rewrites() {
+        let unchanged = [
+            (
+                r#"{"name": "w", "version": "1.0.0", "license": "MIT", "funding": {"url": "https://f.example"}, "engines": {"node": ">=18"}, "description": "x y"}"#,
+                "{\n      \"name\": \"w\",\n      \"version\": \"1.0.0\",\n      \"dev\": true,\n      \"license\": \"MIT\",\n      \"funding\": {\n        \"url\": \"https://f.example\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    }",
+                Some("a"),
+            ),
+            (
+                r#"{"name": "a", "version": "1.0.0", "dependencies": {"x": "^1"}, "scripts": {"test": "t", "install": ""}}"#,
+                r#"{"version": "1.0.0", "dependencies": {"x": "^1"}}"#,
+                Some("a"),
+            ),
+            (
+                r#"{"version": "1.0.0", "funding": "https://f.example", "license": {"type": "MIT", "url": "u"}}"#,
+                r#"{"version": "1.0.0", "funding": {"url": "https://f.example"}, "license": "MIT"}"#,
+                Some("a"),
+            ),
+            (
+                r#"{"name": "a", "version": "1.0.0", "workspaces": ["packages/*"]}"#,
+                r#"{"name": "a", "version": "1.0.0", "workspaces": ["packages/*"]}"#,
+                None,
+            ),
+        ];
+        // npm rewrites most of these. The rest, such as an escaped name, are left to the full check.
+        let full_check = [
+            (
+                r#"{"version": "1.0.0", "funding": "u"}"#,
+                r#"{"version": "1.0.0", "funding": "u"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+                r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": "MIT", "license": {"type": "ISC"}}"#,
+                r#"{"version": "1.0.0", "license": "MIT"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": {"type": ""}}"#,
+                r#"{"version": "1.0.0", "license": ""}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+                r#"{"version": "1.0.0", "license": "ISC"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "funding": ""}"#,
+                r#"{"version": "1.0.0", "funding": {"url": ""}}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "funding": "u"}"#,
+                r#"{"version": "1.0.0", "funding": {"url": "u", "type": "x"}}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "engines": {}}"#,
+                r#"{"version": "1.0.0", "engines": {}}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "devDependencies": {}}"#,
+                r#"{"version": "1.0.0", "devDependencies": {}}"#,
+            ),
+            (r#"{"version": 1}"#, r#"{"version": 1}"#),
+            (
+                r#"{"name": "", "version": "1.0.0"}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"name": "a", "version": "1.0.0"}"#,
+                r#"{"name": "a", "version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"name": "\u0061", "version": "1.0.0"}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "scripts": {"postinstall": "x"}}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "scripts": "x"}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "bin": "cli.js"}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "directories": {"bin": "b"}}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0"}"#,
+                r#"{"version": "1.0.0", "resolved": "x"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0"}"#,
+                r#"{"version": "1.0.0", "license": "MIT"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": "MIT OR X"}"#,
+                r#"{"version": "1.0.0", "license": "MITOR X"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "license": "a\" b"}"#,
+                r#"{"version": "1.0.0", "license": "a\"b"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
+                r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
+            ),
+        ];
+        let full = |pkg: &str, lock: &str, folder: Option<&str>| {
+            let manifest = Manifest::parse(pkg).unwrap();
+            let pkg: Map<String, Value> = serde_json::from_str(pkg).unwrap();
+            let lock: Map<String, Value> = serde_json::from_str(lock).unwrap();
+            top_entry_from_disk(pkg, &manifest, folder, &lock)
+        };
+        for (pkg, lock, folder) in unchanged {
+            assert!(top_entry_unchanged(pkg, lock, folder), "{pkg}");
+            assert!(matches!(full(pkg, lock, folder), TopEntry::Same), "{pkg}");
+        }
+        for (pkg, lock) in full_check {
+            assert!(!top_entry_unchanged(pkg, lock, Some("a")), "{pkg} / {lock}");
+        }
+    }
 
     fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
         prune_in_format(raw, locs, &JsonFormat::default())

@@ -245,15 +245,10 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 
     // Include every workspace target referenced by a workspace link, matching
     // `shrinkwrap.js#L955-L985` (workspace fsChildren live in `root.inventory`) and
-    // `load-virtual.js#L228` (workspace manifests are normalized from disk).
+    // `load-virtual.js#L228` (workspace manifests are normalized from disk, so a workspace whose
+    // `package.json` changed gets the entry npm writes from it, `Plan::top_entries`).
     for (ws_target, ws_bins) in &workspace_targets {
-        let mut entry = source_packages
-            .get(ws_target)
-            .and_then(Value::as_object)
-            .cloned()
-            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
-                key: ws_target.clone(),
-            })?;
+        let mut entry = top_entry_or_source(plan, source_packages, ws_target)?;
 
         if manifests
             .workspaces
@@ -279,11 +274,14 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         if crate::eligibility::is_inside_node_modules(loc) || workspace_targets.contains_key(loc) {
             continue;
         }
-        let mut entry = copy_source_entry_preserving_or_normalizing_bin(
-            source_packages,
-            loc,
-            plan.node_constructor_normalizes_bin,
-        )?;
+        let mut entry = match plan.top_entries.get(loc) {
+            Some(top) => Value::Object(top.clone()),
+            None => copy_source_entry_preserving_or_normalizing_bin(
+                source_packages,
+                loc,
+                plan.node_constructor_normalizes_bin,
+            )?,
+        };
         if let (Some(flags), Some(obj)) = (plan.recomputed_flags.get(loc), entry.as_object_mut()) {
             flags.write_json(obj);
         }
@@ -314,6 +312,25 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+}
+
+/// The Hidden Lockfile entry of the workspace at `loc`: the one npm writes from its `package.json`
+/// when that differs from the lockfile's (`Plan::top_entries`), else the lockfile's.
+fn top_entry_or_source(
+    plan: &Plan,
+    source_packages: &Map<String, Value>,
+    loc: &str,
+) -> Result<Map<String, Value>, HiddenLockfileError> {
+    if let Some(entry) = plan.top_entries.get(loc) {
+        return Ok(entry.clone());
+    }
+    source_packages
+        .get(loc)
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
+            key: loc.to_owned(),
+        })
 }
 
 /// The format npm renders the Hidden Lockfile of `plan` with: the root `package.json`'s on a
@@ -855,13 +872,7 @@ fn format_linked_hidden_lockfile(
     }
 
     for (ws_rel, ws_meta) in &linked.workspaces {
-        let mut entry = source_packages
-            .get(ws_rel)
-            .and_then(Value::as_object)
-            .cloned()
-            .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
-                key: ws_rel.clone(),
-            })?;
+        let mut entry = top_entry_or_source(plan, source_packages, ws_rel)?;
         if let Some(ws_manifest) = manifests.workspaces.get(ws_rel)
             && ws_manifest.bin.is_some()
         {
@@ -1510,6 +1521,26 @@ pub(crate) fn stringify_nice(
     Ok(out)
 }
 
+/// `value` as [`stringify_nice`] renders it when it is nested `depth` levels deep, without a
+/// trailing newline: the text of one member's value inside a file [`stringify_nice`] rendered.
+pub(crate) fn stringify_nice_nested(
+    value: &Value,
+    pref_keys: &[&str],
+    format: &JsonFormat,
+    depth: usize,
+) -> Result<String, HiddenLockfileError> {
+    let newline = format.newline();
+    let indent = format.indent().replace('\n', newline);
+    let mut out = String::new();
+    let style = Style {
+        indent: &indent,
+        newline,
+        pref_keys,
+    };
+    write_nice_value(&mut out, value, &style, depth)?;
+    Ok(out)
+}
+
 /// How [`write_nice_value`] lays out its output.
 struct Style<'a> {
     indent: &'a str,
@@ -1841,6 +1872,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let mut manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"],"optionalDependencies":{"win-only":"1.0.0"}}"#,
@@ -1906,6 +1938,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"scope-demo","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
@@ -1985,6 +2018,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"nested-demo","version":"1.0.0","dependencies":{"a":"1.0.0","b":"1.0.0","ms":"2.1.3"}}"#,
@@ -2081,6 +2115,7 @@ mod tests {
         let package_json = "{\r\n\t\"name\": \"format-demo\",\r\n\t\"version\": \"1.0.0\",\r\n\t\"dependencies\": {\r\n\t\t\"ms\": \"2.1.3\"\r\n\t}\r\n}\r\n";
         let lock = Lockfile::parse(lock_raw).unwrap();
         let mut manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(package_json)
                 .unwrap()
@@ -2287,6 +2322,7 @@ mod tests {
 }"#;
         let lock = Lockfile::parse(lock_raw).unwrap();
         let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"bin-demo","version":"1.0.0","dependencies":{"vitest":"1.0.0","single":"1.0.0","empty-target":"1.0.0","empty-obj":"1.0.0"}}"#,

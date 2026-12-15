@@ -5603,10 +5603,11 @@ fn revalidate_under_lock(
 }
 
 /// On a `Noop` `npm install`, plain npm skips `bin-links` (empty diff) and writes the Hidden
-/// Lockfile with the source lockfile's raw `bin` values. When `plan.has_unnormalized_bins` is set
-/// and the existing Hidden Lockfile differs (e.g. `npm ci` followed by `npm install`), rewrites
-/// `node_modules/.package-lock.json` directly (or defers it to `hook.cjs` until workspace scripts
-/// succeed).
+/// Lockfile with the source lockfile's raw `bin` values and each workspace's entry from its
+/// `package.json`. When `plan.has_unnormalized_bins` is set or a workspace's `package.json` changed
+/// (`plan.top_entries`), and the existing Hidden Lockfile differs (e.g. `npm ci` followed by
+/// `npm install`), rewrites `node_modules/.package-lock.json` directly (or defers it to
+/// `hook.cjs` until workspace scripts succeed).
 fn sync_noop_hidden_lockfile(
     cwd: &Path,
     lockfile_raw: &str,
@@ -5616,7 +5617,7 @@ fn sync_noop_hidden_lockfile(
     umask: Umask,
     post_resolve: bool,
 ) -> Result<bool, FastPathError> {
-    if !plan.has_unnormalized_bins || plan.nodes.is_empty() {
+    if (!plan.has_unnormalized_bins || plan.nodes.is_empty()) && plan.top_entries.is_empty() {
         return Ok(true);
     }
     let expected = format_hidden_lockfile_with_mode(
@@ -7604,6 +7605,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         }
     }
 
@@ -7912,6 +7914,7 @@ mod tests {
         );
         let lock = crate::lockfile::Lockfile::parse(&lock_raw).unwrap();
         let manifests = crate::lockfile::ProjectManifests {
+            raw_text: BTreeMap::new(),
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
                 r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0"},"optionalDependencies":{"plat":"^1.0.0"}}"#,
@@ -8164,6 +8167,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -8374,6 +8378,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
         let deprecation = |id: &str, message: &str| Deprecation {
             id: id.to_owned(),
@@ -8464,6 +8469,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
         let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
             location: location.to_owned(),
@@ -8618,6 +8624,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -9219,6 +9226,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
 
         let isolator = CopyIsolator {
@@ -9502,6 +9510,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
 
         let mut entry_by_path = BTreeMap::new();
@@ -9658,6 +9667,7 @@ mod tests {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
+            top_entries: BTreeMap::new(),
         };
 
         let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();

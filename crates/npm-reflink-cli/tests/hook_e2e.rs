@@ -9309,12 +9309,18 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     let saved = fs::read_to_string(h_v2.path().join("package-lock.json")).unwrap();
     assert_eq!(saved.matches(r#""extraneous": true"#).count(), 1, "{saved}");
 
-    // 6. Where npm also rewrites the rest of the lockfile, the hook falls back and npm saves it:
-    //    `lockfile-version=2` converts the v3 lockfile, a `license` added to the root
-    //    `package.json` refreshes the root entry, and so does a `directories.bin` that npm 11 and
-    //    12 expand into `bin` (npm 10 doesn't; the hook falls back on every npm).
-    for (npmrc_extra, root, bin_dir) in [
-        ("lockfile-version=2\n", root_pkg.to_owned(), false),
+    // 6. A `license` added to the root `package.json` refreshes the root entry, which the hook
+    //    writes into the pruned lockfile as npm does. Where npm also rewrites the rest of the
+    //    lockfile, the hook falls back and npm saves it: `lockfile-version=2` converts the v3
+    //    lockfile, and a `directories.bin` that npm 11 and 12 expand into `bin` (npm 10 doesn't)
+    //    refreshes the root entry in a form the hook doesn't model, on every npm.
+    for (npmrc_extra, root, bin_dir, expect) in [
+        (
+            "lockfile-version=2\n",
+            root_pkg.to_owned(),
+            false,
+            "fallback",
+        ),
         (
             "",
             root_pkg.replacen(
@@ -9323,6 +9329,7 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
                 1,
             ),
             false,
+            "done",
         ),
         (
             "",
@@ -9332,6 +9339,7 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
                 1,
             ),
             true,
+            "fallback",
         ),
     ] {
         let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -9344,7 +9352,7 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
                 fs::write(dir.join("bin/tool.js"), "#!/usr/bin/env node\n").unwrap();
             }
         }
-        compare(&["install"], Some((v_dir.path(), h_dir.path())), "fallback");
+        compare(&["install"], Some((v_dir.path(), h_dir.path())), expect);
         if !bin_dir || npm_major >= 11 {
             assert_ne!(
                 fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
@@ -14208,5 +14216,184 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
     assert!(
         !v_alias.join("node_modules").exists() && !h_alias.join("node_modules").exists(),
         "a rejected remote alias must not create node_modules"
+    );
+}
+
+/// npm writes the root and workspace lockfile entries from each `package.json` on disk, so a
+/// `license`, `funding` or `engines` change with an unchanged dependency graph reaches the Hidden
+/// Lockfile on `npm ci` and `npm install`, and `package-lock.json` on `npm install` only. Forms npm
+/// normalizes to the lockfile's change nothing. Each step stays on the Fast-Path and matches plain
+/// npm's tree and both lockfiles.
+#[test]
+fn real_npm_workspace_metadata_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'dep';\n", 0o644),
+    ]);
+    let dep_path = "/dep/-/dep-1.0.0.tgz";
+    let reg = LocalTarballRegistry::start(BTreeMap::from([(dep_path.to_owned(), dep_tgz.clone())]));
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    fs::write(scratch.path().join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.path().join("empty-global.npmrc"), "").unwrap();
+
+    let root = |extra: &str| {
+        format!(
+            r#"{{"name":"meta-app","version":"1.0.0"{extra},"workspaces":["packages/w"],"dependencies":{{"dep":"1.0.0"}}}}"#
+        )
+    };
+    let ws = |extra: &str| format!(r#"{{"name":"w-pkg","version":"1.0.0"{extra}}}"#);
+    let lock = npm_lockfile_text(&serde_json::json!({
+        "name": "meta-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "meta-app",
+                "version": "1.0.0",
+                "workspaces": ["packages/w"],
+                "dependencies": { "dep": "1.0.0" }
+            },
+            "node_modules/dep": {
+                "version": "1.0.0",
+                "resolved": reg.url(dep_path),
+                "integrity": dep_int.to_sri(),
+            },
+            "node_modules/w-pkg": { "resolved": "packages/w", "link": true },
+            "packages/w": {
+                "name": "w-pkg",
+                "version": "1.0.0",
+                "license": "MIT",
+                "funding": { "url": "https://f.example" }
+            }
+        }
+    }));
+    let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let write = |root_json: &str, ws_json: &str| {
+        for dir in [v_dir.path(), h_dir.path()] {
+            fs::create_dir_all(dir.join("packages/w")).unwrap();
+            fs::write(dir.join("package.json"), root_json).unwrap();
+            fs::write(dir.join("packages/w/package.json"), ws_json).unwrap();
+            fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        }
+    };
+    let read = |dir: &Path, rel: &str| fs::read_to_string(dir.join(rel)).unwrap();
+    // Runs `args` with plain npm in `v_dir` and with the hook in `h_dir`, checks both end the same
+    // way, and returns the hooked run's stderr.
+    let compare = |args: &[&str]| {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(
+            v_out.status.success(),
+            "plain npm {args:?} failed: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        assert_trees_match_npm(
+            &snapshot_tree(&v_dir.path().join("node_modules")),
+            &snapshot_tree(&h_dir.path().join("node_modules")),
+            npm_major < 11,
+        );
+        for rel in ["package-lock.json", "node_modules/.package-lock.json"] {
+            assert_eq!(
+                read(h_dir.path(), rel),
+                read(v_dir.path(), rel),
+                "{rel} differs after {args:?}"
+            );
+        }
+        h_err
+    };
+    let entry = |dir: &Path, rel: &str| -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&read(dir, rel)).unwrap()["packages"]
+            ["packages/w"]
+            .clone()
+    };
+
+    // 1. The committed state installs on the Fast-Path.
+    write(
+        &root(""),
+        &ws(r#","license":"MIT","funding":{"url":"https://f.example"}"#),
+    );
+    for dir in [v_dir.path(), h_dir.path()] {
+        fs::write(dir.join("package-lock.json"), &lock).unwrap();
+    }
+    let h_err = compare(&["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+
+    // 2. A changed `license`, a removed `funding`, new `engines` and a new root `license`: a
+    //    no-op `npm install` writes them into both lockfiles.
+    write(
+        &root(r#","license":"MIT""#),
+        &ws(r#","license":"ISC","engines":{"node":">=10"}"#),
+    );
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    let written = serde_json::json!({
+        "name": "w-pkg",
+        "version": "1.0.0",
+        "license": "ISC",
+        "engines": { "node": ">=10" }
+    });
+    assert_eq!(entry(v_dir.path(), "package-lock.json"), written);
+    assert_eq!(
+        entry(v_dir.path(), "node_modules/.package-lock.json"),
+        written
+    );
+    let saved = read(v_dir.path(), "package-lock.json");
+    assert_ne!(saved, lock, "npm install should have saved the new entries");
+
+    // 3. A `license` object with that `type` is the same entry: nothing changes.
+    write(
+        &root(r#","license":"MIT""#),
+        &ws(r#","license":{"type":"ISC","url":"https://l.example"},"engines":{"node":">=10"}"#),
+    );
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    assert_eq!(read(v_dir.path(), "package-lock.json"), saved);
+
+    // 4. `npm ci` writes a changed workspace `funding` into the Hidden Lockfile only.
+    write(
+        &root(r#","license":"MIT""#),
+        &ws(r#","license":"ISC","engines":{"node":">=10"},"funding":"https://g.example""#),
+    );
+    let h_err = compare(&["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    assert_eq!(read(v_dir.path(), "package-lock.json"), saved);
+    assert_eq!(
+        entry(v_dir.path(), "node_modules/.package-lock.json")["funding"],
+        serde_json::json!({ "url": "https://g.example" })
     );
 }

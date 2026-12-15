@@ -1808,6 +1808,11 @@ pub struct Plan {
     /// writes them over the entries it copies. Never serialized.
     #[serde(skip)]
     pub(crate) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    /// The workspace entries npm writes from each workspace's `package.json` where they differ
+    /// from the lockfile's (see [`top_entry_rewrites`]), by location. The Hidden Lockfile writes
+    /// them in place of the lockfile's. Never serialized.
+    #[serde(skip)]
+    pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -1830,6 +1835,8 @@ pub(crate) enum LockfileSaveReason {
     ExtraneousPrune,
     /// One or more `bin` entries were normalized or reordered.
     NormalizedBin,
+    /// The root or a workspace entry is rewritten from its `package.json`.
+    TopEntry,
     /// Only the lockfile's indent/newline format differed from `package.json`.
     #[default]
     FormatMismatch,
@@ -2195,6 +2202,14 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    /// npm rewrites the root or a workspace lockfile entry from its `package.json`, and the
+    /// Fast-Path Install can't reproduce that: it doesn't model how npm normalizes this
+    /// `package.json`, or `package-lock.json` can't be saved as npm saves it (see
+    /// [`top_entry_rewrites`]).
+    TopEntryRewrite {
+        path: String,
+        detail: String,
+    },
     /// `npm install` would re-save `package-lock.json` in `package.json`'s format, and the
     /// Fast-Path Install can't reproduce that save safely.
     LockfileFormatMismatch {
@@ -2369,6 +2384,12 @@ impl fmt::Display for IneligibleReason {
             Self::UnnormalizedBin { path, detail } => {
                 write!(f, "unnormalized `bin` in lockfile entry `{path}`: {detail}")
             }
+            Self::TopEntryRewrite { path, detail } => {
+                write!(
+                    f,
+                    "npm rewrites lockfile entry `{path}` from `package.json`: {detail}"
+                )
+            }
             Self::LockfileFormatMismatch { detail } => {
                 write!(f, "lockfile format differs from `package.json`: {detail}")
             }
@@ -2456,6 +2477,7 @@ impl IneligibleReason {
             | Self::ExtraneousPackage { path, .. }
             | Self::DependencyFlags { path, .. }
             | Self::UnnormalizedBin { path, .. }
+            | Self::TopEntryRewrite { path, .. }
             | Self::NonWorkspaceLink { path, .. }
             | Self::MissingLinkTarget { path, .. }
             | Self::IncompatiblePlatform { path, .. }
@@ -2493,6 +2515,9 @@ impl IneligibleReason {
             Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
             Self::DependencyFlags { .. } => "dependency flags npm recomputes".to_owned(),
             Self::UnnormalizedBin { .. } => "unnormalized `bin` in lockfile entry".to_owned(),
+            Self::TopEntryRewrite { .. } => {
+                "lockfile entry npm rewrites from `package.json`".to_owned()
+            }
             Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
             Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
             Self::IncompatiblePlatform { .. } => {
@@ -3104,6 +3129,13 @@ fn evaluate_dir_in<S: ReasonSink>(
                                     ),
                                 }
                             }
+                            LockfileSaveReason::TopEntry => IneligibleReason::TopEntryRewrite {
+                                path: lock_path.display().to_string(),
+                                detail: format!(
+                                    "`npm install` saves this lockfile with root or workspace \
+                                     entries from `package.json`, and it can't be written: {err}"
+                                ),
+                            },
                             LockfileSaveReason::FormatMismatch => {
                                 IneligibleReason::LockfileFormatMismatch {
                                     detail: format!(
@@ -4955,24 +4987,39 @@ fn evaluate_inner<S: ReasonSink>(
     };
 
     let has_extraneous_prune = !pruned_set.is_empty();
-    let needs_format = cmd == InstallCommand::Install
-        && effective.save != Some(false)
-        && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
+    let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
+    let needs_format =
+        saves_lockfile && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
+    // `npm install` saves the root entry in `package-lock.json`; the Hidden Lockfile has none.
+    let TopEntryRewrites {
+        rewritten: mut top_entries,
+        unmodeled,
+    } = sink.check(
+        top_entry_rewrites(lockfile, cwd, &workspace_paths, manifests, saves_lockfile),
+        TopEntryRewrites::default,
+    )?;
     let saves = if cmd == InstallCommand::Install
         && (has_extraneous_prune
             || !fresh_bin_edits.is_empty()
             || !always_bin_edits.is_empty()
+            || (saves_lockfile && !top_entries.is_empty())
             || needs_format)
     {
+        let entry_edits = if saves_lockfile {
+            top_entries.clone()
+        } else {
+            BTreeMap::new()
+        };
         saved_lockfile_pair(
             sink,
             SaveInputs {
                 raw: lockfile_raw,
                 lockfile_version,
                 cwd,
-                workspace_paths: &workspace_paths,
                 manifests,
                 needs_format,
+                entry_edits: &entry_edits,
+                unmodeled: &unmodeled,
             },
             &pruned_set,
             &fresh_bin_edits,
@@ -4987,6 +5034,7 @@ fn evaluate_inner<S: ReasonSink>(
     // `fresh_bin_edits` holds every edit of `always_bin_edits` (a planned node's normalized `bin`
     // replaces a kept raw one), so a save for some materialized packages is the no-op save plus
     // their entries here.
+    top_entries.remove("");
     let materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> =
         if saves.fresh.is_some() {
             fresh_bin_edits
@@ -5033,6 +5081,7 @@ fn evaluate_inner<S: ReasonSink>(
         materialize_bin_edits,
         link_target_bins,
         recomputed_flags,
+        top_entries,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
@@ -8274,6 +8323,7 @@ fn with_dep_flags<'a>(
                 .collect(),
         ),
         package_order: lockfile.package_order.clone(),
+        top_entry_text: lockfile.top_entry_text.clone(),
     }
 }
 
@@ -8342,9 +8392,13 @@ struct SaveInputs<'s> {
     raw: Option<&'s str>,
     lockfile_version: u32,
     cwd: Option<&'s Path>,
-    workspace_paths: &'s BTreeSet<String>,
     manifests: &'s ProjectManifests<'s>,
     needs_format: bool,
+    /// The root and workspace entries npm rewrites from `package.json` (see
+    /// [`top_entry_rewrites`]).
+    entry_edits: &'s BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// The root and workspace entries npm writes in a form the Fast-Path doesn't model.
+    unmodeled: &'s BTreeSet<String>,
 }
 
 /// The `package-lock.json` contents `npm install` saves for fresh materialization vs. no-op.
@@ -8355,9 +8409,10 @@ struct LockfileSaves {
 }
 
 /// Builds the [`LockfileSaves`] `npm install` writes after pruning `pruned` and/or applying `bin`
-/// edits, or empty with `save=false`. Reports a reason when npm would also rewrite something else:
-/// convert the lockfile to another `lockfile-version`, or refresh the root or a workspace entry
-/// from its `package.json` (see [`crate::extraneous::top_entry_rewrite`]).
+/// edits and/or the root and workspace entries it rewrites from `package.json`, or empty with
+/// `save=false`. Reports a reason when npm would also rewrite something else: convert the lockfile
+/// to another `lockfile-version`, or refresh its top-level `name` or `version` from the root
+/// `package.json` (see [`crate::extraneous::root_header_rewrite`]).
 fn saved_lockfile_pair<S: ReasonSink>(
     sink: &mut S,
     inputs: SaveInputs<'_>,
@@ -8370,10 +8425,14 @@ fn saved_lockfile_pair<S: ReasonSink>(
     let needs_format = inputs.needs_format;
     let has_pruned = !pruned.is_empty();
     let has_bin_edits = !fresh_bin_edits.is_empty() || !always_bin_edits.is_empty();
+    let entry_edits = inputs.entry_edits;
+    let has_entry_edits = !entry_edits.is_empty();
     let save_reason = if has_pruned {
         LockfileSaveReason::ExtraneousPrune
     } else if has_bin_edits {
         LockfileSaveReason::NormalizedBin
+    } else if has_entry_edits {
+        LockfileSaveReason::TopEntry
     } else {
         LockfileSaveReason::FormatMismatch
     };
@@ -8383,6 +8442,7 @@ fn saved_lockfile_pair<S: ReasonSink>(
         fresh_bin_edits
             .keys()
             .chain(always_bin_edits.keys())
+            .chain(entry_edits.keys())
             .next()
             .cloned()
             .unwrap_or_default()
@@ -8396,11 +8456,18 @@ fn saved_lockfile_pair<S: ReasonSink>(
             path: first.clone(),
             detail,
         },
+        LockfileSaveReason::TopEntry => IneligibleReason::TopEntryRewrite {
+            path: first.clone(),
+            detail,
+        },
         LockfileSaveReason::FormatMismatch => IneligibleReason::LockfileFormatMismatch { detail },
     };
     let action_desc = match save_reason {
         LockfileSaveReason::ExtraneousPrune => "saves `package-lock.json` without it",
         LockfileSaveReason::NormalizedBin => "saves `package-lock.json` with normalized `bin`",
+        LockfileSaveReason::TopEntry => {
+            "saves `package-lock.json` with this entry from `package.json`"
+        }
         LockfileSaveReason::FormatMismatch => {
             "re-saves `package-lock.json` in `package.json`'s format"
         }
@@ -8421,13 +8488,32 @@ fn saved_lockfile_pair<S: ReasonSink>(
                 ));
             }
         };
-        if let Some(found) = crate::extraneous::top_entry_rewrite(
-            &lock,
-            inputs.cwd?,
-            inputs.workspace_paths,
-            inputs.manifests,
-        ) {
-            return Some(found);
+        if let Some(loc) = inputs.unmodeled.first() {
+            return Some((
+                loc.clone(),
+                "npm rewrites this entry from `package.json` when it saves the lockfile, in a \
+                 form the Fast-Path doesn't model"
+                    .to_owned(),
+            ));
+        }
+        let cwd = inputs.cwd?;
+        let read;
+        let root_text = match inputs.manifests.raw_text.get("") {
+            Some(text) => Some(text.as_str()),
+            None => {
+                read = fs::read_to_string(cwd.join("package.json")).ok();
+                read.as_deref()
+            }
+        };
+        let root_pkg = root_text.and_then(|text| {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            serde_json::from_str::<serde_json::Value>(text).ok()
+        });
+        let Some(root_pkg) = root_pkg else {
+            return Some((String::new(), "its `package.json` can't be read".to_owned()));
+        };
+        if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg, cwd) {
+            return Some((String::new(), why));
         }
         if needs_format {
             if lock.get("requires") != Some(&serde_json::Value::Bool(true)) {
@@ -8501,15 +8587,16 @@ fn saved_lockfile_pair<S: ReasonSink>(
         (Some(true), Some(raw)) => raw,
     };
 
-    let need_noop = has_pruned || !always_bin_edits.is_empty() || needs_format;
-    let need_fresh = has_pruned || !fresh_bin_edits.is_empty() || needs_format;
+    let need_noop = has_pruned || !always_bin_edits.is_empty() || has_entry_edits || needs_format;
+    let need_fresh = has_pruned || !fresh_bin_edits.is_empty() || has_entry_edits || needs_format;
     let root_format = &inputs.manifests.root_format;
 
     let noop = if need_noop {
-        match crate::extraneous::edit_lockfile(
+        match crate::extraneous::edit_lockfile_entries(
             raw,
             pruned,
             always_bin_edits,
+            entry_edits,
             packages,
             root_format,
             !needs_format,
@@ -8535,10 +8622,11 @@ fn saved_lockfile_pair<S: ReasonSink>(
     } else if fresh_bin_edits == always_bin_edits {
         noop.clone()
     } else {
-        match crate::extraneous::edit_lockfile(
+        match crate::extraneous::edit_lockfile_entries(
             raw,
             pruned,
             fresh_bin_edits,
+            entry_edits,
             packages,
             root_format,
             !needs_format,
@@ -8583,6 +8671,7 @@ fn without_entries<'a>(
             .filter(|loc| !pruned.contains(loc.as_ref()))
             .cloned()
             .collect(),
+        top_entry_text: lockfile.top_entry_text.clone(),
     }
 }
 
@@ -9884,6 +9973,133 @@ fn check_link_target_lock_meta(
             path: target.to_owned(),
             detail: format!("`{key}` in `package.json` differs from the lockfile entry"),
         }),
+    }
+}
+
+/// What [`top_entry_rewrites`] found.
+#[derive(Default)]
+struct TopEntryRewrites {
+    /// The entries npm writes in place of the lockfile's, by location.
+    rewritten: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// The locations whose entry npm writes in a form the Fast-Path doesn't model, with the same
+    /// metadata as the lockfile entry.
+    unmodeled: BTreeSet<String>,
+}
+
+/// The root and workspace entries npm writes from each `package.json` on disk where they differ
+/// from the lockfile, by location. `loadVirtual` reloads the root and every workspace from disk
+/// (`load-virtual.js` `#loadRoot` and `#resolveLinks`), and `Shrinkwrap.metaFromNode` writes their
+/// normalized manifest fields, so `npm ci` and `npm install` record a workspace's `license`,
+/// `funding` or `engines` in the Hidden Lockfile, and `npm install` saves them, and the root's, in
+/// `package-lock.json` too. `with_root` adds the root (`""`).
+///
+/// An entry the Fast-Path can't model (see [`crate::extraneous::TopEntry::Unmodeled`]) keeps the
+/// lockfile entry while the fields npm copies from `package.json` agree with it, and falls back
+/// once they differ. Such entries are listed in [`TopEntryRewrites::unmodeled`], so a save of
+/// `package-lock.json`, which may rewrite them anyway, falls back too.
+fn top_entry_rewrites(
+    lockfile: &Lockfile<'_>,
+    cwd: Option<&Path>,
+    workspace_paths: &BTreeSet<String>,
+    manifests: &ProjectManifests<'_>,
+    with_root: bool,
+) -> Result<TopEntryRewrites, IneligibleReason> {
+    use crate::extraneous::TopEntry;
+
+    let mut out = TopEntryRewrites::default();
+    let Some(cwd) = cwd else {
+        return Ok(out);
+    };
+    let root = with_root.then_some("");
+    for loc in root
+        .into_iter()
+        .chain(workspace_paths.iter().map(String::as_str))
+    {
+        match top_entry_outcome(lockfile, cwd, manifests, loc)? {
+            None | Some(TopEntry::Same) => {}
+            Some(TopEntry::Rewritten(entry)) => {
+                out.rewritten.insert(loc.to_owned(), entry);
+            }
+            Some(TopEntry::Unmodeled) => {
+                out.unmodeled.insert(loc.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What [`top_entry_rewrites`] finds for the entry at `loc`: `None` when it has nothing to check or
+/// npm keeps it as it is.
+fn top_entry_outcome(
+    lockfile: &Lockfile<'_>,
+    cwd: &Path,
+    manifests: &ProjectManifests<'_>,
+    loc: &str,
+) -> Result<Option<crate::extraneous::TopEntry>, IneligibleReason> {
+    use crate::extraneous::TopEntry;
+
+    let (manifest, folder) = if loc.is_empty() {
+        (&manifests.root, None)
+    } else {
+        let Some(manifest) = manifests.workspaces.get(loc) else {
+            return Ok(None);
+        };
+        (manifest, loc.rsplit('/').next())
+    };
+    let Some(&lock_text) = lockfile.top_entry_text.get(loc) else {
+        return Ok(None);
+    };
+    let path = if loc.is_empty() { "." } else { loc };
+    let reject = |detail: &str| IneligibleReason::ManifestOutOfSync {
+        path: path.to_owned(),
+        detail: detail.to_owned(),
+    };
+    let read;
+    let text = match manifests.raw_text.get(loc) {
+        Some(text) => text.as_str(),
+        None => {
+            let Ok(text) = fs::read_to_string(cwd.join(loc).join("package.json")) else {
+                return Err(reject("its `package.json` can't be read"));
+            };
+            read = text;
+            read.as_str()
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Most entries are unchanged, and proving that from the raw JSON costs a fraction of building
+    // both values, which adds up over hundreds of workspaces.
+    if crate::extraneous::top_entry_unchanged(text, lock_text, folder) {
+        return Ok(None);
+    }
+    // The typed parse already read every entry, so one that isn't an object never gets here.
+    let Ok(lock_entry) = serde_json::from_str::<serde_json::Map<_, _>>(lock_text) else {
+        return Ok(None);
+    };
+    let parse = || match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(pkg)) => Ok(pkg),
+        Ok(_) => Err(reject("its `package.json` is not an object")),
+        Err(_) => Err(reject("its `package.json` can't be parsed")),
+    };
+    // `top_entry_from_disk` consumes the parsed `package.json`, so the rare unmodeled case
+    // parses it again rather than cloning it for every entry.
+    match crate::extraneous::top_entry_from_disk(parse()?, manifest, folder, &lock_entry) {
+        TopEntry::Same => Ok(None),
+        TopEntry::Rewritten(entry) => Ok(Some(TopEntry::Rewritten(entry))),
+        TopEntry::Unmodeled => {
+            let disk = parse()?;
+            // Not `ManifestOutOfSync`, which sends `npm install` to the post-resolve
+            // Fast-Path: npm's resolved lockfile already has the new entry, so that run would
+            // keep the Hidden Lockfile's stale one.
+            if link_target_lock_meta(&disk) != link_target_lock_meta(&lock_entry) {
+                return Err(IneligibleReason::TopEntryRewrite {
+                    path: path.to_owned(),
+                    detail: "its metadata changed, and the Fast-Path doesn't model how npm \
+                             normalizes this `package.json`"
+                        .to_owned(),
+                });
+            }
+            Ok(Some(TopEntry::Unmodeled))
+        }
     }
 }
 

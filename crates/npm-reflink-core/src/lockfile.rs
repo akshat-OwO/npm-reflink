@@ -71,6 +71,13 @@ pub struct Lockfile<'a> {
     /// then first-seen JSON source order), matching Arborist's `loadVirtual` `#resolveNodes`.
     #[serde(skip)]
     pub(crate) package_order: Vec<Cow<'a, str>>,
+
+    /// The JSON text of each `packages` entry outside `node_modules` (the root, the workspaces and
+    /// other link targets), by location, as it appears in the lockfile. npm writes these entries
+    /// from each `package.json` on disk, so the Fast-Path compares them field by field, and keeping
+    /// the text here spares a second pass over a large lockfile.
+    #[serde(skip)]
+    pub(crate) top_entry_text: BTreeMap<Cow<'a, str>, &'a str>,
 }
 
 impl PartialEq for Lockfile<'_> {
@@ -84,7 +91,13 @@ impl PartialEq for Lockfile<'_> {
 
 impl Eq for Lockfile<'_> {}
 
-type OrderedCowMap<'a, V> = (BTreeMap<Cow<'a, str>, V>, Vec<Cow<'a, str>>);
+/// `packages` in key order, in source order (see [`Lockfile::package_order`]), and the text of the
+/// entries outside `node_modules` (see [`Lockfile::top_entry_text`]).
+type PackagesWire<'a> = (
+    BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    Vec<Cow<'a, str>>,
+    BTreeMap<Cow<'a, str>, &'a str>,
+);
 
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "'de: 'a"))]
@@ -98,15 +111,15 @@ struct LockfileWire<'a> {
     #[serde(default, rename = "lockfileVersion")]
     lockfile_version: Option<u32>,
 
-    #[serde(default, deserialize_with = "borrowed::opt_ordered_cow_keyed_map")]
-    packages: Option<OrderedCowMap<'a, LockfilePackage<'a>>>,
+    #[serde(default, deserialize_with = "borrowed::opt_packages_map")]
+    packages: Option<PackagesWire<'a>>,
 }
 
 impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
     fn from(wire: LockfileWire<'a>) -> Self {
-        let (packages, package_order) = match wire.packages {
-            Some((packages, order)) => (Some(packages), order),
-            None => (None, Vec::new()),
+        let (packages, package_order, top_entry_text) = match wire.packages {
+            Some((packages, order, top)) => (Some(packages), order, top),
+            None => (None, Vec::new(), BTreeMap::new()),
         };
         Self {
             name: wire.name,
@@ -114,6 +127,7 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
             lockfile_version: wire.lockfile_version,
             packages,
             package_order,
+            top_entry_text,
         }
     }
 }
@@ -1095,6 +1109,12 @@ impl OrderedJson {
 }
 
 /// Whether `key` is an ECMAScript array index, which `Object.entries` lists before other keys.
+/// Whether a `packages` location lies outside `node_modules`: the root, a workspace, or another
+/// link target.
+fn is_top_location(loc: &str) -> bool {
+    !(loc.starts_with("node_modules/") || loc.contains("/node_modules/"))
+}
+
 fn is_array_index(key: &str) -> bool {
     (key == "0" || (!key.starts_with('0') && !key.is_empty() && key.len() <= 10))
         && key.bytes().all(|b| b.is_ascii_digit())
@@ -1518,6 +1538,10 @@ pub struct ProjectManifests<'a> {
     /// Hidden Lockfile with.
     pub root_format: JsonFormat,
     pub workspaces: BTreeMap<String, Manifest<'a>>,
+    /// The text of each `package.json` loaded here, keyed like [`Self::workspaces`] with `""` for
+    /// the root, so later checks don't read the files again. A path missing here is read from
+    /// disk.
+    pub raw_text: BTreeMap<String, String>,
 }
 
 impl ProjectManifests<'static> {
@@ -1542,6 +1566,7 @@ impl ProjectManifests<'static> {
         })?;
         let root = Manifest::parse_with_path(&root_raw, &root_path)?.into_owned();
         let root_format = JsonFormat::detect(&root_raw);
+        let mut raw_text = BTreeMap::from([(String::new(), root_raw)]);
 
         let mut workspaces = BTreeMap::new();
         if let Some(ws_field) = &root.workspaces {
@@ -1580,6 +1605,7 @@ impl ProjectManifests<'static> {
                     .entry(pkg_name)
                     .or_default()
                     .push(rel_dir.clone());
+                raw_text.insert(rel_dir.clone(), raw);
                 workspaces.insert(rel_dir, manifest);
             }
 
@@ -1600,6 +1626,7 @@ impl ProjectManifests<'static> {
             root,
             root_format,
             workspaces,
+            raw_text,
         })
     }
 }
@@ -2210,7 +2237,7 @@ mod borrowed {
 
     use serde::{
         Deserialize, Deserializer,
-        de::{MapAccess, Visitor},
+        de::{self, MapAccess, Visitor},
     };
 
     #[repr(transparent)]
@@ -2480,17 +2507,19 @@ mod borrowed {
         deserializer.deserialize_map(CowKeyedMapVisitor(std::marker::PhantomData))
     }
 
-    pub(super) fn opt_ordered_cow_keyed_map<'de: 'a, 'a, D, V>(
+    /// The lockfile's `packages` (see [`super::PackagesWire`]). An entry outside `node_modules`
+    /// is read as raw text first and parsed from it, so its text costs nothing extra; every other
+    /// entry is parsed in place.
+    pub(super) fn opt_packages_map<'de: 'a, 'a, D>(
         deserializer: D,
-    ) -> Result<Option<super::OrderedCowMap<'a, V>>, D::Error>
+    ) -> Result<Option<super::PackagesWire<'a>>, D::Error>
     where
         D: Deserializer<'de>,
-        V: Deserialize<'de>,
     {
-        struct OrderedMapVisitor<'a, V>(std::marker::PhantomData<(&'a (), V)>);
+        struct PackagesVisitor<'a>(std::marker::PhantomData<&'a ()>);
 
-        impl<'de: 'a, 'a, V: Deserialize<'de>> Visitor<'de> for OrderedMapVisitor<'a, V> {
-            type Value = super::OrderedCowMap<'a, V>;
+        impl<'de: 'a, 'a> Visitor<'de> for PackagesVisitor<'a> {
+            type Value = super::PackagesWire<'a>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a map with string keys")
@@ -2503,9 +2532,20 @@ mod borrowed {
                 use std::collections::btree_map::Entry;
                 let mut out = BTreeMap::new();
                 let mut order = Vec::new();
+                let mut top = BTreeMap::new();
                 let mut has_array_index = false;
-                while let Some((k, v)) = map.next_entry::<BorrowedCow<'a>, V>()? {
-                    match out.entry(k.0) {
+                while let Some(k) = map.next_key::<BorrowedCow<'a>>()? {
+                    let key = k.0;
+                    let v: super::LockfilePackage<'a> = if super::is_top_location(&key) {
+                        let raw: &'de serde_json::value::RawValue = map.next_value()?;
+                        let text: &'a str = raw.get();
+                        let pkg = serde_json::from_str(text).map_err(de::Error::custom)?;
+                        top.insert(key.clone(), text);
+                        pkg
+                    } else {
+                        map.next_value()?
+                    };
+                    match out.entry(key) {
                         Entry::Vacant(slot) => {
                             let key = slot.key().clone();
                             if super::is_array_index(key.as_ref()) {
@@ -2528,14 +2568,14 @@ mod borrowed {
                         }
                     });
                 }
-                Ok((out, order))
+                Ok((out, order, top))
             }
         }
 
-        struct OptOrderedVisitor<'a, V>(std::marker::PhantomData<(&'a (), V)>);
+        struct OptPackagesVisitor<'a>(std::marker::PhantomData<&'a ()>);
 
-        impl<'de: 'a, 'a, V: Deserialize<'de>> Visitor<'de> for OptOrderedVisitor<'a, V> {
-            type Value = Option<super::OrderedCowMap<'a, V>>;
+        impl<'de: 'a, 'a> Visitor<'de> for OptPackagesVisitor<'a> {
+            type Value = Option<super::PackagesWire<'a>>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an optional map with string keys")
@@ -2554,12 +2594,12 @@ mod borrowed {
                 D: Deserializer<'de>,
             {
                 deserializer
-                    .deserialize_map(OrderedMapVisitor(std::marker::PhantomData))
+                    .deserialize_map(PackagesVisitor(std::marker::PhantomData))
                     .map(Some)
             }
         }
 
-        deserializer.deserialize_option(OptOrderedVisitor(std::marker::PhantomData))
+        deserializer.deserialize_option(OptPackagesVisitor(std::marker::PhantomData))
     }
 }
 
