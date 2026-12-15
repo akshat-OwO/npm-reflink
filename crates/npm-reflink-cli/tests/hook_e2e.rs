@@ -9032,16 +9032,22 @@ fn real_npm_recomputed_flags_and_invalid_workspace_edge_parity() {
     assert_ne!(saved, flags_project.2, "npm saves the flags it computes");
 
     // 4. The invalid workspace edge: npm keeps the root's `inner` and dedupes `shared` under
-    //    `dep`; the hook leaves the install to npm.
-    let (h_err, v_dir) = compare(&dedupe_project, &["ci"]);
-    assert!(
-        !v_dir
-            .path()
-            .join("node_modules/dep/node_modules/shared")
-            .exists(),
-        "npm dedupes the tree it resolves again"
-    );
-    assert!(!h_err.contains("fast-path status=done"), "{h_err}");
+    //    `dep`. The hook leaves resolving to npm, then installs the tree npm resolved.
+    for args in [&["ci"][..], &["ci", "--omit=dev"][..]] {
+        let (h_err, v_dir) = compare(&dedupe_project, args);
+        assert!(
+            !v_dir
+                .path()
+                .join("node_modules/dep/node_modules/shared")
+                .exists(),
+            "npm dedupes the tree it resolves again"
+        );
+        assert!(h_err.contains("fast-path status=fallback"), "{h_err}");
+        assert!(
+            h_err.contains("post-resolve fast-path: status=done"),
+            "{args:?}: {h_err}"
+        );
+    }
 }
 
 /// A link target outside `node_modules` is a top node in Arborist, so its `devDependencies` count:
@@ -11535,9 +11541,12 @@ const env = { npm_command: 'install' };
 const arb = { path: '/p', options: { workspacesEnabled: true, workspaces: [] } };
 assert.equal(postResolveOptionsDecline(arb, {}, env), null);
 assert.equal(postResolveOptionsDecline(arb, { add: [] }, env), null);
+// `npm ci` reifies with `save: false` once it has resolved and validated its lockfile.
+assert.equal(postResolveOptionsDecline(arb, { save: false }, { npm_command: 'ci' }), null);
 for (const [why, a, options, e] of [
   ['no project path', { ...arb, path: '' }, {}, env],
-  ['npm ci', arb, {}, { npm_command: 'ci' }],
+  ['npm update', arb, {}, { npm_command: 'update' }],
+  ['npm without a command', arb, {}, {}],
   ['global install', arb, { global: true }, env],
   ['dry run', { ...arb, options: { ...arb.options, dryRun: true } }, {}, env],
   ['package-lock-only', arb, { packageLockOnly: true }, env],
@@ -11609,6 +11618,12 @@ assert.equal(
 );
 const bundler = node('node_modules/b', { package: { bundleDependencies: ['c'] } });
 assert.equal(postResolveTreeDecline({}, makeTree([bundler])), 'bundled dependencies of node_modules/b');
+const inertBundler = node('node_modules/w', { inert: true, package: { bundleDependencies: ['c'] } });
+assert.equal(
+  postResolveTreeDecline({}, makeTree([inertBundler])),
+  null,
+  'reify never unpacks an inert bundler',
+);
 bundler.children.set('c', node('node_modules/b/node_modules/c', { inBundle: true }));
 assert.equal(postResolveTreeDecline({}, makeTree([bundler])), null);
 

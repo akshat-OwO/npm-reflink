@@ -8748,6 +8748,22 @@ fn an_invalid_workspace_edge_sends_the_install_to_npm() {
             ),
             "npm {version}: {decision:?}"
         );
+        // npm resolves the edge, then the Fast-Path installs the tree it resolved.
+        let (_install, runtime) = npm_runtime_with_version(version);
+        for argv in [&["ci"][..], &["ci", "--omit=dev"][..], &["install"][..]] {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            let evaluated = evaluate_dir_with_integrity_dirs(
+                dir.path(),
+                None,
+                &argv,
+                Platform::new("linux", "x64", Some("glibc")),
+                &empty_env(),
+                None,
+                Some(&runtime),
+                &IntegrityDirs::default(),
+            );
+            assert!(evaluated.resolvable, "npm {version} {argv:?}");
+        }
     }
 
     // A root override that gives the edge a spec the locked version satisfies keeps it valid.

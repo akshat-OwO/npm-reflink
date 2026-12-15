@@ -3135,8 +3135,50 @@ fn evaluate_dir_in<S: ReasonSink>(
                     | IneligibleReason::DependencyFlags { .. }
             )
         );
+    // `npm ci` resolves its lockfile too, before it empties `node_modules`: `buildIdealTree`
+    // resolves the problem edges again (asking the registry) and recomputes the dependency flags,
+    // and `validateLockfile` rejects a tree that no longer matches the lockfile. The Fast-Path
+    // then installs the tree npm accepted. Only a lockfile that passes every other check, with
+    // what `buildIdealTree` changes taken as done, goes that way: anything else would stop the
+    // post-resolve run as well.
+    if resolved.is_none()
+        && InstallCommand::parse(&command) == Some(InstallCommand::Ci)
+        && matches!(
+            decision,
+            Eligibility::Ineligible(
+                IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::DependencyFlags { .. }
+            )
+        )
+    {
+        let mut recheck = CliArgv {
+            args: &argv_refs,
+            command_at: args.command_at,
+            nopt: args.nopt,
+            normalized: None,
+        };
+        resolvable = evaluate_inner(
+            &command,
+            &mut recheck,
+            &config,
+            &config.platform,
+            &lockfile,
+            Some(&lock_raw),
+            dirs.resolved_key_orders.as_deref(),
+            &manifests,
+            Some(cwd),
+            &mut FirstReason,
+            &mut lookup,
+            true,
+        )
+        .is_ok();
+    }
     let mut unresolvable_because = None;
-    if resolvable && let Some(why) = in_place_blocker(cwd, &lockfile) {
+    // npm empties `node_modules` before `npm ci` installs, so only `npm install` updates in place.
+    if resolvable
+        && InstallCommand::parse(&command) == Some(InstallCommand::Install)
+        && let Some(why) = in_place_blocker(cwd, &lockfile)
+    {
         resolvable = false;
         unresolvable_because = Some(why);
     }
