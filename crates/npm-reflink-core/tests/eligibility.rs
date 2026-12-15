@@ -9536,3 +9536,148 @@ fn scoped_workspace_folder_names_its_entry() {
         }
     }
 }
+
+#[test]
+fn hoisted_workspace_bins_follow_lockfile_when_disk_has_bin() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("packages/a/bin")).unwrap();
+    fs::create_dir_all(dir.path().join("packages/a/empty-bin")).unwrap();
+    fs::write(
+        dir.path().join("packages/a/cli.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages/a/bin/tool.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/a"]}"#,
+    )
+    .unwrap();
+
+    let lock_with_wa = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/a"] },
+                "node_modules/workspace-a": { "resolved": "packages/a", "link": true },
+                "packages/a": { "name": "workspace-a", "version": "1.0.0", "bin": { "wa": "cli.js" } }
+            }
+        }))
+        .unwrap()
+    );
+    let lock_without_bin = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "name": "root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/a"] },
+                "node_modules/workspace-a": { "resolved": "packages/a", "link": true },
+                "packages/a": { "name": "workspace-a", "version": "1.0.0" }
+            }
+        }))
+        .unwrap()
+    );
+
+    let ws_bins = |lock_raw: &str, args: &[&str]| {
+        fs::write(dir.path().join("package-lock.json"), lock_raw).unwrap();
+        let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), "12.2.3", args)
+        else {
+            panic!("expected eligible for {args:?}");
+        };
+        let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+        let hidden: serde_json::Value = serde_json::from_str(
+            &npm_reflink_core::hidden_lockfile::format_hidden_lockfile(lock_raw, &plan, &manifests)
+                .unwrap(),
+        )
+        .unwrap();
+        let link = plan
+            .nodes
+            .iter()
+            .find(|n| n.path == "node_modules/workspace-a")
+            .unwrap();
+        (link.bins.clone(), hidden["packages"]["packages/a"].clone())
+    };
+
+    // 1. Lockfile has `wa`, disk changed `bin` to `"./cli.js"`: hoisted keeps `wa` from the
+    //    lockfile while Hidden Lockfile writes `workspace-a`, and linked uses `package.json`.
+    fs::write(
+        dir.path().join("packages/a/package.json"),
+        r#"{"name":"workspace-a","version":"1.0.0","bin":"./cli.js"}"#,
+    )
+    .unwrap();
+    for args in [&["ci"][..], &["install"]] {
+        let (bins, hidden_ws) = ws_bins(&lock_with_wa, args);
+        assert_eq!(
+            bins,
+            BTreeMap::from([("wa".to_owned(), "cli.js".to_owned())]),
+            "{args:?}"
+        );
+        assert_eq!(
+            hidden_ws["bin"],
+            json!({ "workspace-a": "cli.js" }),
+            "{args:?}"
+        );
+    }
+
+    // 2. Lockfile has `wa`, disk removes `bin` or empties it: hoisted skips queueing `.bin`.
+    for disk_pkg in [
+        r#"{"name":"workspace-a","version":"1.0.0"}"#,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":{}}"#,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":""}"#,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":[]}"#,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":null}"#,
+    ] {
+        fs::write(dir.path().join("packages/a/package.json"), disk_pkg).unwrap();
+        for args in [&["ci"][..], &["install"]] {
+            let (bins, hidden_ws) = ws_bins(&lock_with_wa, args);
+            assert!(bins.is_empty(), "{disk_pkg} {args:?}: {bins:?}");
+            assert!(
+                hidden_ws.get("bin").is_none(),
+                "{disk_pkg} {args:?}: {hidden_ws}"
+            );
+        }
+    }
+
+    // 3. Lockfile has no `bin`, disk adds one: hoisted links nothing while Hidden Lockfile writes it.
+    fs::write(
+        dir.path().join("packages/a/package.json"),
+        r#"{"name":"workspace-a","version":"1.0.0","bin":{"wb":"cli.js"}}"#,
+    )
+    .unwrap();
+    for args in [&["ci"][..], &["install"]] {
+        let (bins, hidden_ws) = ws_bins(&lock_without_bin, args);
+        assert!(bins.is_empty(), "{args:?}: {bins:?}");
+        assert_eq!(hidden_ws["bin"], json!({ "wb": "cli.js" }), "{args:?}");
+    }
+
+    // 4. `directories.bin` without `bin`: non-empty directory queues lockfile `wa`, empty clears it.
+    fs::write(
+        dir.path().join("packages/a/package.json"),
+        r#"{"name":"workspace-a","version":"1.0.0","directories":{"bin":"bin"}}"#,
+    )
+    .unwrap();
+    let (bins, _) = ws_bins(&lock_with_wa, &["ci"]);
+    assert_eq!(
+        bins,
+        BTreeMap::from([("wa".to_owned(), "cli.js".to_owned())])
+    );
+
+    fs::write(
+        dir.path().join("packages/a/package.json"),
+        r#"{"name":"workspace-a","version":"1.0.0","directories":{"bin":"empty-bin"}}"#,
+    )
+    .unwrap();
+    let (bins, _) = ws_bins(&lock_with_wa, &["ci"]);
+    assert!(bins.is_empty());
+}

@@ -4361,15 +4361,12 @@ fn evaluate_inner<S: ReasonSink>(
                 .or_else(|| name_from_folder(&target))
                 .unwrap_or_else(|| derived_name.clone());
 
-            let bins = manifests
-                .workspaces
-                .get(&target)
-                .and_then(|m| {
-                    m.bin
-                        .as_ref()
-                        .map(|b| crate::lockfile::normalize_bin_field(b, Some(&ws_name)))
-                })
-                .unwrap_or_else(|| target_entry.normalized_bins(Some(&ws_name)));
+            // Arborist keeps `link.package` on the lockfile entry (`target_entry`) even after
+            // `loadVirtual` reloads `link.target.package` from disk (`load-virtual.js#L189-L197`),
+            // and `bin-links` reads `node.package.bin` (`rebuild.js#L414`). So hoisted workspace
+            // `.bin` links come from `target_entry`, gated below on whether disk has `bin`
+            // (`rebuild.js#L199, L254`).
+            let bins = target_entry.normalized_bins(Some(&ws_name));
 
             nodes.push(PlannedNode {
                 path: loc_str.to_owned(),
@@ -4823,7 +4820,7 @@ fn evaluate_inner<S: ReasonSink>(
     by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
         a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
     });
-    let nodes: Vec<PlannedNode> = by_depth.into_iter().map(|(_, node)| node).collect();
+    let mut nodes: Vec<PlannedNode> = by_depth.into_iter().map(|(_, node)| node).collect();
 
     // Classify `bin` fields across planned nodes and kept non-planned entries so Fast-Path matches
     // npm's `Node` constructor (npm 10), `bin-links` (npm 11+), `Shrinkwrap.metaFromNode`, and
@@ -5139,6 +5136,45 @@ fn evaluate_inner<S: ReasonSink>(
     // replaces a kept raw one), so a save for some materialized packages is the no-op save plus
     // their entries here.
     top_entries.remove("");
+    // Hoisted rebuild queues a link for `.bin` creation only when its reloaded disk manifest
+    // (`link.target.package.bin`) is truthy (`rebuild.js#L199, L254`); `bin-links` then links from
+    // `target_entry` (`node.package.bin`). `build_linked_plan` handles `--install-strategy=linked`
+    // separately from `manifests.workspaces`.
+    if effective.install_strategy != InstallStrategy::Linked {
+        for node in &mut nodes {
+            let PlannedNodeKind::Link { link_target } = &node.kind else {
+                continue;
+            };
+            if !workspace_paths.contains(link_target.as_str()) {
+                continue;
+            }
+            let disk_has_bin = match top_entries.get(link_target.as_str()) {
+                Some(top) => top.contains_key("bin"),
+                None if cwd.is_some()
+                    && !unmodeled.contains(link_target.as_str())
+                    && lockfile.top_entry_text.contains_key(link_target.as_str()) =>
+                {
+                    !node.bins.is_empty()
+                }
+                None => manifests
+                    .workspaces
+                    .get(link_target.as_str())
+                    .is_some_and(|m| {
+                        let ws_name = packages
+                            .get(link_target.as_str())
+                            .and_then(|e| e.name.as_deref())
+                            .or(m.name.as_deref())
+                            .map(str::to_owned)
+                            .or_else(|| name_from_folder(link_target))
+                            .unwrap_or_else(|| node.name.clone());
+                        !m.normalized_bins(Some(&ws_name)).is_empty()
+                    }),
+            };
+            if !disk_has_bin {
+                node.bins.clear();
+            }
+        }
+    }
     // Only a no-op `npm install` reads them.
     let mut workspace_entry_text = EntryTexts::default();
     if cmd == InstallCommand::Install {

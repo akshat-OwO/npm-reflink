@@ -250,20 +250,18 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     for (ws_target, ws_bins) in &workspace_targets {
         let mut entry = top_entry_or_source(plan, source_packages, ws_target)?;
 
-        if manifests
-            .workspaces
-            .get(ws_target)
-            .is_some_and(|m| m.bin.is_some())
-            || plan.link_target_bins.contains(ws_target)
-        {
-            if ws_bins.is_empty() {
-                entry.remove("bin");
-            } else {
-                let bin_map: Map<String, Value> = ws_bins
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                    .collect();
-                entry.insert("bin".to_owned(), Value::Object(bin_map));
+        if !plan.top_entries.contains_key(ws_target) {
+            if let Some(ws_manifest) = manifests.workspaces.get(ws_target)
+                && ws_manifest.bin.is_some()
+            {
+                let ws_name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| crate::lockfile::name_from_folder(ws_target));
+                set_hidden_entry_bin(&mut entry, &ws_manifest.normalized_bins(ws_name.as_deref()));
+            } else if plan.link_target_bins.contains(ws_target) {
+                set_hidden_entry_bin(&mut entry, ws_bins);
             }
         }
 
@@ -312,6 +310,19 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+}
+
+/// Replaces or removes `bin` on a Hidden Lockfile entry using a pre-normalized bin map.
+fn set_hidden_entry_bin(entry: &mut Map<String, Value>, bins: &BTreeMap<String, String>) {
+    if bins.is_empty() {
+        entry.remove("bin");
+    } else {
+        let bin_map: Map<String, Value> = bins
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        entry.insert("bin".to_owned(), Value::Object(bin_map));
+    }
 }
 
 /// The Hidden Lockfile entry of the workspace at `loc`: the one npm writes from its `package.json`

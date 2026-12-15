@@ -14906,3 +14906,262 @@ fn real_npm_workspace_metadata_parity() {
         );
     }
 }
+
+/// Real-npm parity for issue #187: hoisted `npm ci` and `npm install` queue workspace `.bin` links
+/// only when the disk `package.json` has a truthy normalized `bin` and link from the lockfile entry,
+/// while Hidden Lockfile and `--install-strategy=linked` follow `package.json`.
+#[test]
+fn real_npm_workspace_bin_lockfile_vs_package_json_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'dep';\n", 0o644),
+    ]);
+    let dep_path = "/dep/-/dep-1.0.0.tgz";
+    let reg = LocalTarballRegistry::start(BTreeMap::from([(dep_path.to_owned(), dep_tgz.clone())]));
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    fs::write(scratch.path().join("empty.npmrc"), "").unwrap();
+    fs::write(scratch.path().join("empty-global.npmrc"), "").unwrap();
+
+    let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let lock = npm_lockfile_text(&serde_json::json!({
+        "name": "ws-bin-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "ws-bin-app",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "dep": "1.0.0" }
+            },
+            "node_modules/dep": {
+                "version": "1.0.0",
+                "resolved": reg.url(dep_path),
+                "integrity": dep_int.to_sri(),
+            },
+            "node_modules/workspace-a": { "resolved": "packages/a", "link": true },
+            "node_modules/workspace-b": { "resolved": "packages/b", "link": true },
+            "packages/a": {
+                "name": "workspace-a",
+                "version": "1.0.0",
+                "bin": { "wa": "a.js" }
+            },
+            "packages/b": {
+                "name": "workspace-b",
+                "version": "1.0.0",
+                "bin": { "wa": "cli.js" }
+            }
+        }
+    }));
+    let lock_no_bin = npm_lockfile_text(&serde_json::json!({
+        "name": "ws-bin-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "ws-bin-app",
+                "version": "1.0.0",
+                "workspaces": ["packages/*"],
+                "dependencies": { "dep": "1.0.0" }
+            },
+            "node_modules/dep": {
+                "version": "1.0.0",
+                "resolved": reg.url(dep_path),
+                "integrity": dep_int.to_sri(),
+            },
+            "node_modules/workspace-a": { "resolved": "packages/a", "link": true },
+            "packages/a": {
+                "name": "workspace-a",
+                "version": "1.0.0"
+            }
+        }
+    }));
+
+    let reset = |root_pkg: &str, ws_a: &str, ws_b: Option<&str>, lock_text: &str| {
+        for dir in [v_dir.path(), h_dir.path()] {
+            let _ = fs::remove_dir_all(dir.join("packages"));
+            let _ = fs::remove_dir_all(dir.join("node_modules"));
+            fs::create_dir_all(dir.join("packages/a")).unwrap();
+            fs::write(dir.join("package.json"), root_pkg).unwrap();
+            fs::write(dir.join("package-lock.json"), lock_text).unwrap();
+            fs::write(dir.join("packages/a/package.json"), ws_a).unwrap();
+            for file in ["a.js", "b.js"] {
+                let p = dir.join("packages/a").join(file);
+                fs::write(&p, "#!/usr/bin/env node\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+            }
+            if let Some(wb) = ws_b {
+                fs::create_dir_all(dir.join("packages/b")).unwrap();
+                fs::write(dir.join("packages/b/package.json"), wb).unwrap();
+                let p = dir.join("packages/b/cli.js");
+                fs::write(&p, "#!/usr/bin/env node\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+            }
+            fs::write(dir.join(".npmrc"), format!("registry={}/\n", reg.url(""))).unwrap();
+        }
+    };
+    let compare = |args: &[&str], expected_status: Option<&str>| {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--ignore-scripts", "--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(
+            v_out.status.success(),
+            "vanilla npm {args:?} failed: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        if let Some(status) = expected_status {
+            assert!(
+                h_err.contains(status),
+                "expected {status} for {args:?}, got:\n{h_err}"
+            );
+        }
+        assert_trees_match_npm(
+            &snapshot_tree(&v_dir.path().join("node_modules")),
+            &snapshot_tree(&h_dir.path().join("node_modules")),
+            npm_major < 11,
+        );
+        for rel in ["package-lock.json", "node_modules/.package-lock.json"] {
+            assert_eq!(
+                fs::read_to_string(h_dir.path().join(rel)).unwrap(),
+                fs::read_to_string(v_dir.path().join(rel)).unwrap(),
+                "{rel} differs after {args:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for rel in ["packages/a/a.js", "packages/a/b.js"] {
+                let v_mode = fs::metadata(v_dir.path().join(rel))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                let h_mode = fs::metadata(h_dir.path().join(rel))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(h_mode, v_mode, "mode mismatch for {rel} after {args:?}");
+            }
+        }
+    };
+
+    let root_ws = r#"{"name":"ws-bin-app","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"dep":"1.0.0"}}"#;
+
+    // 1. Lockfile has `wa: a.js`, `packages/a` changes to `bin: "./b.js"`: `npm ci` links `.bin/wa`
+    //    (and fixes `a.js` permissions, leaving `b.js` 0644), `npm install` saves `workspace-a` and
+    //    keeps `.bin/wa`, and a follow-up `npm install` adds `.bin/workspace-a` like npm.
+    reset(
+        root_ws,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":"./b.js"}"#,
+        Some(r#"{"name":"workspace-b","version":"1.0.0","bin":{"wb":"cli.js"}}"#),
+        &lock,
+    );
+    compare(&["ci"], Some("fast-path status=done"));
+    assert!(h_dir.path().join("node_modules/.bin/wa").exists());
+    assert!(!h_dir.path().join("node_modules/.bin/workspace-a").exists());
+
+    compare(&["install"], Some("fast-path status=noop"));
+    assert!(h_dir.path().join("node_modules/.bin/wa").exists());
+    assert!(!h_dir.path().join("node_modules/.bin/workspace-a").exists());
+
+    compare(&["install"], None);
+    assert!(h_dir.path().join("node_modules/.bin/workspace-a").exists());
+
+    // 2. When `packages/a` removes `bin` while `packages/b` also declares `wa`, `packages/b` wins
+    //    `.bin/wa` on `npm ci` because `packages/a` is skipped from the bin queue.
+    reset(
+        root_ws,
+        r#"{"name":"workspace-a","version":"1.0.0"}"#,
+        Some(r#"{"name":"workspace-b","version":"1.0.0","bin":{"wa":"cli.js"}}"#),
+        &lock,
+    );
+    compare(&["ci"], Some("fast-path status=done"));
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read_link(h_dir.path().join("node_modules/.bin/wa")).unwrap(),
+        std::path::PathBuf::from("../workspace-b/cli.js")
+    );
+
+    // 3. When lockfile has no `bin` and `packages/a` adds one, `npm ci` and `npm install` link no
+    //    `.bin` and leave `b.js` non-executable while recording the new `bin` in lockfiles.
+    reset(
+        root_ws,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":{"wb":"b.js"}}"#,
+        None,
+        &lock_no_bin,
+    );
+    compare(&["ci"], Some("fast-path status=done"));
+    assert!(!h_dir.path().join("node_modules/.bin").exists());
+
+    reset(
+        root_ws,
+        r#"{"name":"workspace-a","version":"1.0.0","bin":{"wb":"b.js"}}"#,
+        None,
+        &lock_no_bin,
+    );
+    compare(&["install"], Some("fast-path status=done"));
+    assert!(!h_dir.path().join("node_modules/.bin").exists());
+
+    // 4. `--install-strategy=linked` uses `package.json` bins on `npm ci` (matching npm).
+    if npm_major >= 12 {
+        let mut lock_linked: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        lock_linked["packages"][""]["dependencies"]["workspace-a"] = serde_json::json!("1.0.0");
+        let lock_linked_text = npm_lockfile_text(&lock_linked);
+        reset(
+            r#"{"name":"ws-bin-app","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"dep":"1.0.0","workspace-a":"1.0.0"}}"#,
+            r#"{"name":"workspace-a","version":"1.0.0","bin":{"wb":"b.js"}}"#,
+            Some(r#"{"name":"workspace-b","version":"1.0.0"}"#),
+            &lock_linked_text,
+        );
+        compare(
+            &["ci", "--install-strategy=linked"],
+            Some("fast-path status=done"),
+        );
+        assert!(h_dir.path().join("node_modules/.bin/wb").exists());
+        assert!(!h_dir.path().join("node_modules/.bin/wa").exists());
+    }
+}
