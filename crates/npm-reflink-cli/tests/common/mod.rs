@@ -177,6 +177,16 @@ pub fn active_npm_warns_unknown_config() -> bool {
     })
 }
 
+/// Whether the active npm validates unknown CLI and file configs in `BaseCommand.validateCli`
+/// (npm 12+): logs `env` unknowns first, logs file unknowns second, and fails with
+/// `EUNKNOWNCONFIG` on file unknowns when `strict-npmrc` is enabled.
+pub fn active_npm_has_validate_cli() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("lib/base-cmd.js"))
+            .is_ok_and(|source| source.contains("validateCli"))
+    })
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).

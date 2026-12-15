@@ -70,6 +70,26 @@ impl NoptTables {
         self.keys().find(|&(k, _)| k == key).map(|(_, ty)| ty)
     }
 
+    /// Whether `key` is defined in the selected npm release table.
+    pub(crate) fn contains_key(self, key: &str) -> bool {
+        let start = tables::KEYS.partition_point(|&(k, _, _)| k < key);
+        tables::KEYS[start..]
+            .iter()
+            .take_while(|&&(k, _, _)| k == key)
+            .any(|&(_, _, mask)| mask & self.mask != 0)
+    }
+
+    /// Whether `key` is defined across every npm major in [`tables::NPM_VERSIONS`].
+    pub(crate) fn is_common_key(key: &str) -> bool {
+        let all_versions = (1u8 << tables::NPM_VERSIONS.len()) - 1;
+        let start = tables::KEYS.partition_point(|&(k, _, _)| k < key);
+        let combined = tables::KEYS[start..]
+            .iter()
+            .take_while(|&&(k, _, _)| k == key)
+            .fold(0u8, |acc, &(_, _, mask)| acc | mask);
+        combined == all_versions
+    }
+
     fn shorthands(self) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
         tables::SHORTHANDS
             .iter()

@@ -365,10 +365,11 @@ struct ConfigLayer {
     globalconfig: Option<String>,
     prefix: Option<String>,
     read_error: Option<(String, String)>,
-    /// The Script Policy keys this layer sets, in the order npm loads them: as they first appear
-    /// in the file or on the command line (sorted for `npm_config_*`; the hook puts those in
-    /// `process.env` order). See [`ignored_policy_key_warnings`].
-    policy_keys: Vec<&'static str>,
+    strict_npmrc: Option<ConfigValue<bool>>,
+    /// Config keys this layer sets before `${VAR}` expansion, in the order npm loads them: as they
+    /// first appear in the `.npmrc` file or on the command line (sorted for `npm_config_*`; the hook
+    /// puts `env` warnings in `process.env` order). See [`collect_config_warnings_in`].
+    raw_keys: Vec<String>,
 }
 
 /// The Script Policy config keys (npm 11.16.0+, see [`defines_script_policy_keys`]).
@@ -380,16 +381,11 @@ const SCRIPT_POLICY_KEYS: [&str; 5] = [
     "allow-scripts-pin",
 ];
 
-/// `name` as one of [`SCRIPT_POLICY_KEYS`], if it is one.
-fn script_policy_key(name: &str) -> Option<&'static str> {
-    SCRIPT_POLICY_KEYS.iter().copied().find(|key| *key == name)
-}
-
 impl ConfigLayer {
-    /// Records that this layer sets the Script Policy key `key`, once, where npm first reads it.
-    fn note_policy_key(&mut self, key: &'static str) {
-        if !self.policy_keys.contains(&key) {
-            self.policy_keys.push(key);
+    /// Records that this layer sets config key `key`, once, where npm first reads it.
+    fn note_raw_key(&mut self, key: &str) {
+        if !self.raw_keys.iter().any(|existing| existing == key) {
+            self.raw_keys.push(key.to_owned());
         }
     }
 }
@@ -946,18 +942,247 @@ const UNKNOWN_CONFIG_WARNING_SINCE: (u32, u32, u32) = (11, 2, 0);
 /// `npm help npmrc`.
 const UNKNOWN_CONFIG_HINT_SINCE: (u32, u32, u32) = (11, 10, 1);
 
-/// The warnings npm 11.2 to 11.15 logs loading the Script Policy keys, which it has no definitions
-/// for: `Config#checkUnknown` warns once for each key in each layer that sets it, in load order
-/// (`builtin`, `cli`, `env`, `project`, `user`, `global`). npm 11.2 to 11.9 logs them as it
-/// loads; 11.10+ queues them until the command starts (`Config#logWarnings`). Empty for any other
-/// npm, or when the full version is unknown.
-fn ignored_policy_key_warnings(config: &NpmConfig, cli: &ConfigLayer) -> Vec<ConfigWarning> {
-    let Some(version) = config.npm_version.as_deref().and_then(parse_npm_semver_str) else {
-        return Vec::new();
-    };
-    if version < UNKNOWN_CONFIG_WARNING_SINCE || version >= SCRIPT_POLICY_SINCE {
-        return Vec::new();
+const DEFAULT_NERF_DARTS: [&str; 7] = [
+    "_auth",
+    "_authToken",
+    "_password",
+    "certfile",
+    "email",
+    "keyfile",
+    "username",
+];
+
+const DEFAULT_INTERNAL_ENV: [&str; 3] = ["npm-version", "global-prefix", "local-prefix"];
+
+const UNKNOWN_CONFIG_HINT: &str = " See `npm help npmrc` for supported config options.";
+
+/// Config definition rules read from an npm installation's `@npmcli/config` and `lib/base-cmd.js`
+/// (with `NoptTables` and semver fallback when only synthetic `package.json` metadata exists).
+#[derive(Debug, Clone)]
+struct ConfigDefinitions {
+    /// Defined config keys parsed from `definitions.js`, or `None` to fall back to `NoptTables`.
+    keys: Option<BTreeSet<String>>,
+    nerf_darts: Vec<String>,
+    internal_env: Vec<String>,
+    /// Whether `@npmcli/config` runs `Config#checkUnknown` (npm 11.2.0+).
+    has_check_unknown: bool,
+    /// Whether `BaseCommand.validateCli` logs file unknowns after `npm.load()` (`env` warnings
+    /// come first) and errors on `cli` / `strict-npmrc` unknowns (npm 12+).
+    has_validate_cli: bool,
+    /// Whether non-`cli` unknown warnings include [`UNKNOWN_CONFIG_HINT`] (npm 11.10.1+).
+    has_hint: bool,
+    /// Whether `env` unknown warnings say `error in a future major version of npm` (npm 12+).
+    env_errors_in_future: bool,
+    /// `true` when `definitions.js` exists on disk but could not be parsed cleanly.
+    unmodeled: bool,
+}
+
+impl ConfigDefinitions {
+    fn from_version_fallback(version: (u32, u32, u32)) -> Self {
+        Self {
+            keys: None,
+            nerf_darts: DEFAULT_NERF_DARTS.iter().map(|s| (*s).to_owned()).collect(),
+            internal_env: DEFAULT_INTERNAL_ENV
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            has_check_unknown: version >= UNKNOWN_CONFIG_WARNING_SINCE,
+            has_validate_cli: version >= (12, 0, 0),
+            has_hint: version >= UNKNOWN_CONFIG_HINT_SINCE,
+            env_errors_in_future: version >= (12, 0, 0),
+            unmodeled: false,
+        }
     }
+
+    fn from_npm_dir(npm_dir: &Path, version: (u32, u32, u32)) -> Self {
+        let mut defs = Self::from_version_fallback(version);
+        let config_lib = npm_dir.join("node_modules/@npmcli/config/lib");
+        let defs_js = config_lib.join("definitions/definitions.js");
+        let Ok(defs_src) = fs::read_to_string(defs_js) else {
+            return defs;
+        };
+        let parsed = parse_js_definitions(&defs_src);
+        if parsed.is_empty() {
+            defs.unmodeled = true;
+            return defs;
+        }
+        defs.keys = Some(parsed);
+
+        if let Ok(defs_index_src) = fs::read_to_string(config_lib.join("definitions/index.js")) {
+            if let Some(nerf) = parse_js_const_string_array(&defs_index_src, "const nerfDarts") {
+                defs.nerf_darts = nerf;
+            } else {
+                defs.nerf_darts.clear();
+            }
+        }
+        let idx_src = fs::read_to_string(config_lib.join("index.js")).ok();
+        let base_src = fs::read_to_string(npm_dir.join("lib/base-cmd.js")).ok();
+        if let Some(idx_src) = &idx_src {
+            defs.has_check_unknown = idx_src.contains("checkUnknown");
+            defs.env_errors_in_future = idx_src.contains("error in a future major version of npm");
+            if let Some(internal) = parse_js_const_string_array(idx_src, "const internalEnv") {
+                defs.internal_env = internal;
+            }
+        }
+        if let Some(base_src) = &base_src {
+            defs.has_validate_cli = base_src.contains("validateCli");
+        }
+        if idx_src.is_some() || base_src.is_some() {
+            defs.has_hint = idx_src
+                .as_deref()
+                .is_some_and(|s| s.contains(UNKNOWN_CONFIG_HINT.trim()))
+                || base_src
+                    .as_deref()
+                    .is_some_and(|s| s.contains(UNKNOWN_CONFIG_HINT.trim()));
+        }
+        defs
+    }
+
+    fn has_definition(&self, key: &str, version: (u32, u32, u32)) -> bool {
+        match &self.keys {
+            Some(keys) => keys.contains(key),
+            None => {
+                if !defines_script_policy_keys(Some(version.0), Some(version))
+                    && SCRIPT_POLICY_KEYS.contains(&key)
+                {
+                    return false;
+                }
+                crate::nopt::NoptTables::for_npm_major(Some(version.0)).contains_key(key)
+            }
+        }
+    }
+
+    fn is_known(&self, key: &str, version: (u32, u32, u32)) -> bool {
+        if self.has_definition(key, version) || self.internal_env.iter().any(|k| k == key) {
+            return true;
+        }
+        if let Some((_, base_key)) = key.rsplit_once(':') {
+            return self.has_definition(base_key, version)
+                || self.nerf_darts.iter().any(|k| k == base_key);
+        }
+        false
+    }
+}
+
+/// Extracts a quoted `'...'` or `"..."` literal from the start of `s`.
+fn parse_js_quoted_literal(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = match chars.next()? {
+        '\'' => '\'',
+        '"' => '"',
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let end = rest.find(quote)?;
+    let lit = &rest[..end];
+    (!lit.contains('\\')).then(|| lit.to_owned())
+}
+
+/// Parses `@npmcli/config/lib/definitions/definitions.js` entries (`key: new Definition('key', ...)`).
+fn parse_js_definitions(src: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let Some(start) = src.find("const definitions = {") else {
+        return keys;
+    };
+    let mut rest = &src[start..];
+    while let Some(pos) = rest.find("new Definition(") {
+        let before = rest[..pos].trim_end();
+        let after = rest[pos + "new Definition(".len()..].trim_start();
+        if before.ends_with(':')
+            && let Some(key) = parse_js_quoted_literal(after)
+        {
+            keys.insert(key);
+        }
+        rest = &rest[pos + "new Definition(".len()..];
+    }
+    keys
+}
+
+/// Extracts string literals from `const <name> = [ ... ]`.
+fn parse_js_const_string_array(src: &str, decl_prefix: &str) -> Option<Vec<String>> {
+    let start = src.find(decl_prefix)?;
+    let open = src[start..].find('[')?;
+    let body = &src[start + open + 1..];
+    let close = body.find(']')?;
+    let mut out = Vec::new();
+    for line in body[..close].lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut rest = code;
+        while let Some(pos) = rest.find(['\'', '"']) {
+            if let Some(lit) = parse_js_quoted_literal(&rest[pos..]) {
+                let len = lit.len() + 2;
+                out.push(lit);
+                rest = &rest[pos + len..];
+            } else {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `key` is defined across every supported npm release (10, 11, 12) so an install whose
+/// layers only set such keys avoids probing `npm_dir` on npm 11 and 12.
+fn is_common_known_without_probe(key: &str, version: (u32, u32, u32)) -> bool {
+    if !matches!(version.0, 11 | 12) {
+        return false;
+    }
+    if crate::nopt::NoptTables::is_common_key(key) || DEFAULT_INTERNAL_ENV.contains(&key) {
+        return true;
+    }
+    if let Some((_, base_key)) = key.rsplit_once(':') {
+        return crate::nopt::NoptTables::is_common_key(base_key)
+            || DEFAULT_NERF_DARTS.contains(&base_key);
+    }
+    false
+}
+
+fn format_unknown_config_warning(
+    source: ConfigSource,
+    key: &str,
+    defs: &ConfigDefinitions,
+) -> ConfigWarning {
+    let key_display = match key.rsplit_once(':') {
+        Some((_, base_key)) => format!("\"{base_key}\" ({key})"),
+        None if source == ConfigSource::Cli => format!("\"--{key}\""),
+        None => format!("\"{key}\""),
+    };
+    let lifecycle = if source == ConfigSource::Env && defs.env_errors_in_future {
+        "error in a future major version of npm"
+    } else {
+        "stop working in the next major version of npm"
+    };
+    let hint = if defs.has_hint && source != ConfigSource::Cli {
+        UNKNOWN_CONFIG_HINT
+    } else {
+        ""
+    };
+    let source_name = source.as_str();
+    ConfigWarning {
+        source: source_name.to_owned(),
+        key: key.to_owned(),
+        message: format!(
+            "Unknown {source_name} config {key_display}. This will {lifecycle}.{hint}"
+        ),
+    }
+}
+
+/// Collects unknown-config warnings (`Config#checkUnknown` / `BaseCommand.validateCli`) across all
+/// loaded config layers, or reports a fallback when npm 12+ would error (`--cli` or `strict-npmrc`
+/// with unknown file configs). Empty before npm 11.2.0 or when the full version is unknown.
+fn collect_config_warnings_in<S: ReasonSink>(
+    sink: &mut S,
+    config: &NpmConfig,
+    cli: &ConfigLayer,
+    precedence_layers: &[(ConfigSource, &ConfigLayer)],
+) -> Result<Vec<ConfigWarning>, IneligibleReason> {
+    let Some(version) = config.npm_version.as_deref().and_then(parse_npm_semver_str) else {
+        return Ok(Vec::new());
+    };
+    if version < UNKNOWN_CONFIG_WARNING_SINCE {
+        return Ok(Vec::new());
+    }
+
     let load_order: [(ConfigSource, &ConfigLayer); 6] = [
         (ConfigSource::Builtin, &config.builtin),
         (ConfigSource::Cli, cli),
@@ -966,28 +1191,98 @@ fn ignored_policy_key_warnings(config: &NpmConfig, cli: &ConfigLayer) -> Vec<Con
         (ConfigSource::User, &config.user),
         (ConfigSource::Global, &config.global),
     ];
-    let mut warnings = Vec::new();
-    for (source, layer) in load_order {
-        let (dashes, hint) = match source {
-            ConfigSource::Cli => ("--", ""),
-            _ if version >= UNKNOWN_CONFIG_HINT_SINCE => {
-                ("", " See `npm help npmrc` for supported config options.")
+
+    if load_order.iter().all(|(_, layer)| {
+        layer
+            .raw_keys
+            .iter()
+            .all(|key| is_common_known_without_probe(key, version))
+    }) {
+        return Ok(Vec::new());
+    }
+
+    let defs = match &config.npm_dir {
+        Some(npm_dir) => ConfigDefinitions::from_npm_dir(npm_dir, version),
+        None => ConfigDefinitions::from_version_fallback(version),
+    };
+    if !defs.has_check_unknown {
+        return Ok(Vec::new());
+    }
+    if defs.unmodeled {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: "config".to_owned(),
+            value: String::new(),
+            detail: "the active npm's `@npmcli/config` definitions could not be parsed".to_owned(),
+            path: None,
+        })?;
+        return Ok(Vec::new());
+    }
+
+    if defs.has_validate_cli {
+        for key in &cli.raw_keys {
+            if !defs.is_known(key, version) {
+                sink.report(IneligibleReason::UnsupportedFlag {
+                    flag: format!("--{key}"),
+                })?;
             }
-            _ => ("", ""),
-        };
-        let source = source.as_str();
-        for key in &layer.policy_keys {
-            warnings.push(ConfigWarning {
-                source: source.to_owned(),
-                key: (*key).to_owned(),
-                message: format!(
-                    "Unknown {source} config \"{dashes}{key}\". This will stop working in the next \
-                     major version of npm.{hint}"
-                ),
-            });
+        }
+        let has_file_unknown = [
+            &config.builtin,
+            &config.project,
+            &config.user,
+            &config.global,
+        ]
+        .into_iter()
+        .any(|layer| {
+            layer
+                .raw_keys
+                .iter()
+                .any(|key| !defs.is_known(key, version))
+        });
+        if has_file_unknown {
+            let strict_npmrc = resolve_bool_in(
+                sink,
+                precedence_layers,
+                "strict-npmrc",
+                |l| l.strict_npmrc.as_ref(),
+                false,
+            )?;
+            if strict_npmrc {
+                sink.report(IneligibleReason::UnsupportedConfigOption {
+                    key: "strict-npmrc".to_owned(),
+                    value: "true".to_owned(),
+                    detail: "unknown configuration keys fail under `strict-npmrc`".to_owned(),
+                    path: None,
+                })?;
+                return Ok(Vec::new());
+            }
         }
     }
-    warnings
+
+    // npm 12+ (`BaseCommand.validateCli`) logs queued `env` warnings inside `npm.load()` first,
+    // then logs file unknowns (`builtin`, `project`, `user`, `global`). npm 11.2 to 11.21 logs
+    // all layers in `Config#load()` order.
+    let order: &[(ConfigSource, &ConfigLayer)] = if defs.has_validate_cli {
+        &[
+            (ConfigSource::Env, &config.env),
+            (ConfigSource::Builtin, &config.builtin),
+            (ConfigSource::Project, &config.project),
+            (ConfigSource::User, &config.user),
+            (ConfigSource::Global, &config.global),
+        ]
+    } else {
+        &load_order
+    };
+
+    let mut warnings = Vec::new();
+    for &(source, layer) in order {
+        for key in &layer.raw_keys {
+            if !defs.is_known(key, version) {
+                warnings.push(format_unknown_config_warning(source, key, &defs));
+            }
+        }
+    }
+    Ok(warnings)
 }
 
 /// Whether npm `npm_version` (or, when the full version is unknown, npm `npm_major`) has the
@@ -997,7 +1292,7 @@ fn ignored_policy_key_warnings(config: &NpmConfig, cli: &ConfigLayer) -> Vec<Con
 /// ([`SCRIPT_POLICY_SINCE`]). npm 10 and npm 11.0 to 11.15 have no definitions for them: they
 /// keep them as unknown keys from `.npmrc`, `npm_config_*` and the command line, and their only
 /// use of them is to export them to lifecycle scripts as `npm_config_*` (`lib/set-envs.js`). npm
-/// 11.2 to 11.15 also warns about each one (see [`ignored_policy_key_warnings`]). A bare major 11
+/// 11.2 to 11.15 also warns about each one (see [`collect_config_warnings_in`]). A bare major 11
 /// and an unknown npm count as defining them.
 pub(crate) fn defines_script_policy_keys(
     npm_major: Option<u32>,
@@ -5787,10 +6082,12 @@ fn apply_cli_flag<'a>(
     match arg {
         "-s" | "--silent" => {
             state.layer.loglevel = Some(ConfigValue::Valid("silent".to_owned()));
+            state.layer.note_raw_key("loglevel");
             return Ok(());
         }
         "-q" | "--quiet" => {
             state.layer.loglevel = Some(ConfigValue::Valid("warn".to_owned()));
+            state.layer.note_raw_key("loglevel");
             return Ok(());
         }
         _ => {}
@@ -5812,9 +6109,6 @@ fn apply_cli_flag<'a>(
             | "--allow-scripts"
             | "--allow-scripts-pending"
             | "--allow-scripts-pin" => {
-                if let Some(key) = script_policy_key(&flag[2..]) {
-                    state.layer.note_policy_key(key);
-                }
                 // `--allow-scripts=--`: `nopt` splits off the value, and a value of two or more
                 // dashes then ends option parsing, so every later flag is a positional argument.
                 // Fall back rather than apply flags npm 10 ignores.
@@ -5826,7 +6120,10 @@ fn apply_cli_flag<'a>(
                             detail: "npm 10 reads this value as the end of its options".to_owned(),
                         })
                     }
-                    _ => Ok(()),
+                    _ => {
+                        state.layer.note_raw_key(&flag[2..]);
+                        Ok(())
+                    }
                 };
             }
             "--no-strict-allow-scripts"
@@ -5834,11 +6131,11 @@ fn apply_cli_flag<'a>(
             | "--no-allow-scripts"
             | "--no-allow-scripts-pending"
             | "--no-allow-scripts-pin" => {
-                if let Some(key) = script_policy_key(&flag[5..]) {
-                    state.layer.note_policy_key(key);
-                }
                 return match eq_val {
-                    None | Some("true" | "false") => Ok(()),
+                    None | Some("true" | "false") => {
+                        state.layer.note_raw_key(&flag[5..]);
+                        Ok(())
+                    }
                     Some(_) => reject_eq_val(flag, eq_val),
                 };
             }
@@ -5846,6 +6143,22 @@ fn apply_cli_flag<'a>(
         }
     }
 
+    apply_cli_flag_body(state, arg, flag, eq_val, argv, idx)?;
+    if let Some(key) = flag.strip_prefix("--") {
+        let key = key.strip_prefix("no-").unwrap_or(key);
+        state.layer.note_raw_key(key);
+    }
+    Ok(())
+}
+
+fn apply_cli_flag_body<'a>(
+    state: &mut CliFlagState,
+    arg: &'a str,
+    flag: &'a str,
+    eq_val: Option<&'a str>,
+    argv: &[&'a str],
+    idx: &mut usize,
+) -> Result<(), IneligibleReason> {
     match flag {
         "--ignore-scripts" => {
             let val = parse_cli_bool(flag, eq_val, true)?;
@@ -6132,7 +6445,7 @@ struct EffectiveConfig {
     save: Option<bool>,
     /// Effective `lockfile-version` as written, or `None` when unset or `null`.
     lockfile_version: Option<String>,
-    /// What npm logs loading this config (see [`ignored_policy_key_warnings`]).
+    /// What npm logs loading this config (see [`collect_config_warnings_in`]).
     config_warnings: Vec<ConfigWarning>,
 }
 
@@ -6335,9 +6648,11 @@ fn flatten_config_in<S: ReasonSink>(
         false,
     )?;
 
-    // `package-lock` / deprecated `shrinkwrap` (`definitions.js#L1715-L1729, L2327-L2340`).
-    // `npm ci` forces `packageLock: true` (`lib/commands/ci.js#L54`), whereas `npm install`
-    // skips `package-lock.json` when `package-lock=false` (`build-ideal-tree.js#L316`).
+    // `package-lock` / deprecated `shrinkwrap` (npm 10 and 11; npm 12 removed the `shrinkwrap`
+    // config key and warns on it as an unknown key). `npm ci` forces `packageLock: true`
+    // (`lib/commands/ci.js#L54`), whereas `npm install` skips `package-lock.json` when
+    // `package-lock=false` (`build-ideal-tree.js#L316`).
+    let has_shrinkwrap_key = config.npm_major.is_none_or(|major| major < 12);
     let mut package_lock = true;
     for (source, layer) in &layers {
         if let Some(val) = &layer.package_lock {
@@ -6345,7 +6660,7 @@ fn flatten_config_in<S: ReasonSink>(
                 package_lock
             })?;
         }
-        if let Some(val) = &layer.shrinkwrap {
+        if has_shrinkwrap_key && let Some(val) = &layer.shrinkwrap {
             package_lock = sink.check(unwrap_config_value("shrinkwrap", *source, val), || {
                 package_lock
             })?;
@@ -6405,13 +6720,13 @@ fn flatten_config_in<S: ReasonSink>(
 
     // npm before 11.16 does not define the Script Policy keys and ignores them from every source
     // (see `defines_script_policy_keys`), so neither their values nor their validity matter there.
-    let (strict_allow_scripts, dangerously_allow_all_scripts, config_warnings) =
+    let (strict_allow_scripts, dangerously_allow_all_scripts) =
         if config.defines_script_policy_keys() {
-            let (strict, all) = check_script_policy_keys_in(sink, config, &layers)?;
-            (strict, all, Vec::new())
+            check_script_policy_keys_in(sink, config, &layers)?
         } else {
-            (false, false, ignored_policy_key_warnings(config, cli))
+            (false, false)
         };
+    let config_warnings = collect_config_warnings_in(sink, config, cli, &layers)?;
 
     // `allow-directory` and `allow-file` only govern local directories and tarballs (see
     // `build-ideal-tree.js` `#checkAllow`). Fast-Path rejects those and only symlinks in-sync
@@ -6767,7 +7082,7 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
     let mut entries: BTreeMap<String, IniValue> = BTreeMap::new();
     // npm checks each key as `ini` wrote it, before `${VAR}` expansion, in the order it first
     // appears (`Config#loadObject`).
-    let mut policy_keys: Vec<&'static str> = Vec::new();
+    let mut raw_keys: Vec<String> = Vec::new();
     let mut in_section = false;
 
     for line in raw.split(['\r', '\n']) {
@@ -6775,9 +7090,16 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
             continue;
         }
-        // Section header `[section]` (`ini/lib/ini.js#L112, L124-L134`). Keys under a section are
-        // nested under `out[section]` in npm's `ini`, not at top-level config.
+        // Section header `[section]` (`ini/lib/ini.js#L112, L124-L134`): `ini` creates `out[section]`
+        // (checked as a top-level key by `Config#checkUnknown`) and nests following keys under it.
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = ini_unsafe(&trimmed[1..trimmed.len() - 1]);
+            if !section.is_empty() && section != "__proto__" {
+                let top = section.split('.').next().unwrap_or(&section);
+                if !raw_keys.iter().any(|existing| existing == top) {
+                    raw_keys.push(top.to_owned());
+                }
+            }
             in_section = true;
             continue;
         }
@@ -6800,10 +7122,8 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
         if base_key.is_empty() || base_key == "__proto__" {
             continue;
         }
-        if let Some(policy_key) = script_policy_key(base_key)
-            && !policy_keys.contains(&policy_key)
-        {
-            policy_keys.push(policy_key);
+        if !raw_keys.iter().any(|existing| existing == base_key) {
+            raw_keys.push(base_key.to_owned());
         }
         let key = env_replace(base_key, env);
 
@@ -6858,7 +7178,7 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
     for (key, value) in entries {
         apply_config_entry(&mut layer, &key, value, env);
     }
-    layer.policy_keys = policy_keys;
+    layer.raw_keys = raw_keys;
     layer
 }
 
@@ -6866,6 +7186,7 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
 /// `workspaces/config/lib/index.js#L343-L357` and `workspaces/config/lib/parse-field.js#L35-L37`.
 fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_keys: BTreeSet<String> = BTreeSet::new();
     let mut legacy_peer_deps_values: Vec<String> = Vec::new();
     for (env_key, env_val) in env {
         if env_val.is_empty() {
@@ -6890,6 +7211,7 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
             }
             out
         };
+        raw_keys.insert(key.clone());
         if env_replace(&key, env) == "legacy-peer-deps" {
             legacy_peer_deps_values.push(env_val.clone());
             continue;
@@ -6899,12 +7221,10 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
 
     let mut layer = ConfigLayer::default();
     for (key, raw_val) in normalized {
-        if let Some(policy_key) = script_policy_key(&key) {
-            layer.note_policy_key(policy_key);
-        }
         let key_expanded = env_replace(&key, env);
         apply_config_entry(&mut layer, &key_expanded, IniValue::String(raw_val), env);
     }
+    layer.raw_keys = raw_keys.into_iter().collect();
     // `env` is a sorted `BTreeMap` rather than process environment order, so if distinct
     // `npm_config_*` aliases for `legacy-peer-deps` (for example `npm_config_legacy_peer_deps`
     // and `NPM_CONFIG_LEGACY_PEER_DEPS`) have different raw values, fall back to npm instead of
@@ -7212,6 +7532,9 @@ fn apply_config_entry(
         }
         "engine-strict" => {
             layer.engine_strict = Some(parse_bool_value(&value, env));
+        }
+        "strict-npmrc" => {
+            layer.strict_npmrc = Some(parse_bool_value(&value, env));
         }
         "strict-allow-scripts" => {
             layer.strict_allow_scripts = Some(parse_bool_value(&value, env));
@@ -12899,5 +13222,213 @@ mod tests {
             .map(|effective| effective.config_warnings);
             assert_eq!(got.ok(), Some(want), "npm {version}");
         }
+    }
+
+    #[test]
+    fn unknown_config_keys_across_sources_and_npm_versions() {
+        let project = "\
+registry=https://registry.npmjs.org/\n\
+some-unknown-key=1\n\
+//registry.npmjs.org/:_authToken=tok\n\
+//registry.npmjs.org/:unknown-nerf=abc\n\
+silent=true\n\
+shrinkwrap=false\n\
+some-unknown-key=2\n\
+[mysec]\n\
+nested-ignored=1\n";
+        let user = "user-typo=yes\n";
+        let global = "global-typo=no\n";
+        let env: BTreeMap<String, String> = [
+            ("npm_config_env_unknown", "1"),
+            ("npm_config_//registry.npmjs.org/:env_nerf", "x"),
+            ("npm_config_local_prefix", "/x"),
+            ("npm_config_ignored_empty", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        let flatten_for = |version: &str, proj: &str| {
+            let config = NpmConfig::from_sources(
+                Some(global),
+                Some(user),
+                Some(proj),
+                &env,
+                test_platform(),
+            )
+            .with_npm_version(version);
+            flatten_config_in(
+                &mut AllReasons::default(),
+                &config,
+                &ConfigLayer::default(),
+                InstallCommand::Ci,
+            )
+        };
+
+        // npm 10 and 11.1.0 never warn on unknown config keys.
+        assert_eq!(
+            flatten_for("10.9.11", project).unwrap().config_warnings,
+            vec![]
+        );
+        assert_eq!(
+            flatten_for("11.1.0", project).unwrap().config_warnings,
+            vec![]
+        );
+
+        // npm 11.2.0 warns without the hint and treats `shrinkwrap` as known.
+        let w11_2: Vec<String> = flatten_for("11.2.0", project)
+            .unwrap()
+            .config_warnings
+            .into_iter()
+            .map(|w| w.message)
+            .collect();
+        assert_eq!(
+            w11_2,
+            vec![
+                r#"Unknown env config "env_nerf" (//registry.npmjs.org/:env_nerf). This will stop working in the next major version of npm."#,
+                r#"Unknown env config "env-unknown". This will stop working in the next major version of npm."#,
+                r#"Unknown project config "some-unknown-key". This will stop working in the next major version of npm."#,
+                r#"Unknown project config "unknown-nerf" (//registry.npmjs.org/:unknown-nerf). This will stop working in the next major version of npm."#,
+                r#"Unknown project config "silent". This will stop working in the next major version of npm."#,
+                r#"Unknown project config "mysec". This will stop working in the next major version of npm."#,
+                r#"Unknown user config "user-typo". This will stop working in the next major version of npm."#,
+                r#"Unknown global config "global-typo". This will stop working in the next major version of npm."#,
+            ]
+        );
+
+        // npm 11.21.3 appends the hint to all warnings.
+        let w11_21 = flatten_for("11.21.3", project).unwrap().config_warnings;
+        assert_eq!(w11_21.len(), w11_2.len());
+        assert!(
+            w11_21[0]
+                .message
+                .ends_with("See `npm help npmrc` for supported config options.")
+        );
+
+        // npm 12.2.1 logs `env` first with "error in a future major version of npm", treats
+        // `shrinkwrap` as unknown, and logs file layers afterward.
+        let w12: Vec<String> = flatten_for("12.2.1", project)
+            .unwrap()
+            .config_warnings
+            .into_iter()
+            .map(|w| w.message)
+            .collect();
+        assert_eq!(
+            w12,
+            vec![
+                r#"Unknown env config "env_nerf" (//registry.npmjs.org/:env_nerf). This will error in a future major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown env config "env-unknown". This will error in a future major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown project config "some-unknown-key". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown project config "unknown-nerf" (//registry.npmjs.org/:unknown-nerf). This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown project config "silent". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown project config "shrinkwrap". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown project config "mysec". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown user config "user-typo". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+                r#"Unknown global config "global-typo". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
+            ]
+        );
+
+        // `strict-npmrc=true` falls back when an unknown file config is present on npm 12+,
+        // but succeeds when only `env` has unknowns or no file keys are unknown.
+        let strict_cfg = NpmConfig::from_sources(
+            None,
+            None,
+            Some("strict-npmrc=true\nsome-unknown=1\n"),
+            &env,
+            test_platform(),
+        )
+        .with_npm_version("12.2.1");
+        let strict_with_file_err = flatten_config_in(
+            &mut FirstReason,
+            &strict_cfg,
+            &ConfigLayer::default(),
+            InstallCommand::Ci,
+        );
+        assert!(matches!(
+            strict_with_file_err,
+            Err(IneligibleReason::UnsupportedConfigOption { ref key, .. }) if key == "strict-npmrc"
+        ));
+
+        let strict_env_only = {
+            let config = NpmConfig::from_sources(
+                None,
+                None,
+                Some("strict-npmrc=true\nregistry=https://registry.npmjs.org/\n"),
+                &env,
+                test_platform(),
+            )
+            .with_npm_version("12.2.1");
+            flatten_config_in(
+                &mut AllReasons::default(),
+                &config,
+                &ConfigLayer::default(),
+                InstallCommand::Ci,
+            )
+            .unwrap()
+        };
+        assert_eq!(strict_env_only.config_warnings.len(), 2);
+
+        // On npm 11.21.3, `strict-npmrc=true` is itself an unknown config key that warns.
+        let w11_strict: Vec<String> = flatten_for("11.21.3", "strict-npmrc=true\n")
+            .unwrap()
+            .config_warnings
+            .into_iter()
+            .filter(|w| w.source == "project")
+            .map(|w| w.message)
+            .collect();
+        assert_eq!(
+            w11_strict,
+            vec![
+                r#"Unknown project config "strict-npmrc". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#
+            ]
+        );
+    }
+
+    #[test]
+    fn npm_runtime_config_definitions_probe_reads_definitions_and_detects_unmodeled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let npm_dir = dir.path();
+        let config_lib = npm_dir.join("node_modules/@npmcli/config/lib");
+        fs::create_dir_all(config_lib.join("definitions")).unwrap();
+        fs::create_dir_all(npm_dir.join("lib")).unwrap();
+        fs::write(
+            config_lib.join("definitions/definitions.js"),
+            "const definitions = {\n  registry: new Definition('registry', {}),\n  'custom-key': new Definition('custom-key', {}),\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            config_lib.join("definitions/index.js"),
+            "const nerfDarts = [\n  '_authToken',\n  '_customNerf',\n]\n",
+        )
+        .unwrap();
+        fs::write(
+            config_lib.join("index.js"),
+            "const internalEnv = ['npm-version']\ncheckUnknown() { /* error in a future major version of npm See `npm help npmrc` for supported config options. */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            npm_dir.join("lib/base-cmd.js"),
+            "validateCli () { /* See `npm help npmrc` for supported config options. */ }\n",
+        )
+        .unwrap();
+
+        let defs = ConfigDefinitions::from_npm_dir(npm_dir, (12, 2, 1));
+        assert!(!defs.unmodeled);
+        assert!(defs.has_check_unknown);
+        assert!(defs.has_validate_cli);
+        assert!(defs.has_hint);
+        assert!(defs.env_errors_in_future);
+        assert!(defs.is_known("custom-key", (12, 2, 1)));
+        assert!(defs.is_known("//reg.example/:_customNerf", (12, 2, 1)));
+        assert!(!defs.is_known("allow-scripts", (12, 2, 1)));
+
+        // Unparseable `definitions.js` marks `unmodeled` so callers fall back to npm.
+        fs::write(
+            config_lib.join("definitions/definitions.js"),
+            "module.exports = require('./dynamic.js')\n",
+        )
+        .unwrap();
+        let unmodeled = ConfigDefinitions::from_npm_dir(npm_dir, (12, 2, 1));
+        assert!(unmodeled.unmodeled);
     }
 }

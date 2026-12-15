@@ -12478,6 +12478,22 @@ function installExtractHook(
           if (typeof npm.config.logWarnings === 'function') {
             npm.config.logWarnings();
           }
+          // npm 12+ (`BaseCommand.validateCli`) reports file config unknowns after `npm.load()`,
+          // rather than queuing them inside `Config#logWarnings()`.
+          if (
+            typeof npm.config.getUnknownConfigs === 'function' &&
+            !npm.config.get('strict-npmrc')
+          ) {
+            for (const where of ['builtin', 'project', 'user', 'global']) {
+              for (const u of npm.config.getUnknownConfigs(where)) {
+                const display = u.baseKey ? `"${u.baseKey}" (${u.key})` : `"${u.key}"`;
+                log.warn(
+                  `Unknown ${u.where} config ${display}. This will stop working in the next ` +
+                    'major version of npm. See `npm help npmrc` for supported config options.',
+                );
+              }
+            }
+          }
           // What Arborist would have logged building the ideal tree, through npm's log.
           for (const args of engineWarnings) {
             log.warn('EBADENGINE', ...args);

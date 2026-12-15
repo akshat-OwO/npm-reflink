@@ -2992,6 +2992,287 @@ fn hook_ignored_script_policy_keys_keep_npm_config_warnings() {
     }
 }
 
+/// npm 11.2+ and 12 warn about any unknown key in `.npmrc` or `npm_config_*` (with different
+/// ordering, `env` wording, and `strict-npmrc` handling in npm 12), across both script-free
+/// Fast-Path installs and installs where scripts load npm without running `validateCli`.
+#[test]
+fn hook_unknown_config_warnings_match_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let npm_major = npm_major_version().unwrap_or(11);
+    let warns = active_npm_warns_unknown_config();
+    let has_validate_cli = active_npm_has_validate_cli();
+    let lifecycle_api = active_npm_has_lifecycle_api();
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"plain-dep","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'plain';\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/plain-dep/-/plain-dep-1.0.0.tgz".to_owned(), dep_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    let user_rc = scratch.path().join("unknown-user.npmrc");
+    fs::write(&user_rc, "user-unknown-key=yes\n").unwrap();
+    let empty_user_rc = scratch.path().join("empty-user.npmrc");
+    fs::write(&empty_user_rc, "").unwrap();
+    let write_proj = |dir: &Path, root_script: bool, npmrc_extra: &str| {
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n{npmrc_extra}", reg.url("")),
+        )
+        .unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "unknown-warnings",
+            "version": "1.0.0",
+            "dependencies": { "plain-dep": "1.0.0" }
+        });
+        if root_script {
+            pkg["scripts"] = serde_json::json!({
+                "postinstall": "node -e \"require('node:fs').writeFileSync('ran.txt','')\""
+            });
+        }
+        fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+        let lock = serde_json::json!({
+            "name": "unknown-warnings",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "unknown-warnings",
+                    "version": "1.0.0",
+                    "dependencies": { "plain-dep": "1.0.0" }
+                },
+                "node_modules/plain-dep": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/plain-dep/-/plain-dep-1.0.0.tgz"),
+                    "integrity": dep_int.to_sri(),
+                    "license": "MIT"
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Unsorted `process.env` order: `z` must come before `a` and scoped nerf-dart keys work.
+    let env_pairs = [
+        ("npm_config_env_unknown_z", "1"),
+        ("npm_config_env_unknown_a", "1"),
+        ("npm_config_//registry.npmjs.org/:env_nerf", "x"),
+        ("npm_config_local_prefix", "/x"),
+    ];
+    let run = |dir: &Path, hooked: bool, userconfig: &Path, args: &[&str]| -> Output {
+        let mut base = if hooked {
+            hooked_npm_cmd(
+                dir,
+                scratch.path(),
+                cache.path(),
+                store.path(),
+                &hook_path,
+                true,
+            )
+        } else {
+            isolated_npm_cmd(dir, scratch.path(), cache.path())
+        };
+        base.env("npm_config_userconfig", userconfig).args(args);
+        let mut cmd = Command::new("env");
+        cmd.current_dir(dir);
+        for (key, value) in base.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        for (key, _) in env_pairs {
+            cmd.env_remove(key)
+                .env_remove(key.to_ascii_lowercase())
+                .env_remove(key.to_ascii_uppercase());
+        }
+        cmd.args(env_pairs.iter().map(|(k, v)| format!("{k}={v}")))
+            .arg(base.get_program())
+            .args(base.get_args());
+        cmd.output().unwrap()
+    };
+    let normalize_stderr = |bytes: &[u8], dir: &Path| {
+        let dir_str = dir.to_string_lossy();
+        let canonical = fs::canonicalize(dir).unwrap();
+        let can_str = canonical.to_string_lossy();
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| {
+                !l.starts_with("[npm-reflink]")
+                    && !l.starts_with("npm-reflink:")
+                    && !l.starts_with("npm error A complete log")
+            })
+            .map(|l| {
+                let l = l
+                    .replace(can_str.as_ref(), "<DIR>")
+                    .replace(dir_str.as_ref(), "<DIR>");
+                match l.rfind(" in ") {
+                    Some(at) if l[at + 4..].ends_with('s') => format!("{} in T", &l[..at]),
+                    _ => l,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let default_npmrc = if has_validate_cli {
+        "some-unknown-key=1\n\
+         //registry.npmjs.org/:_authToken=tok\n\
+         //registry.npmjs.org/:unknown-nerf=abc\n\
+         silent=true\n\
+         shrinkwrap=false\n"
+    } else {
+        "some-unknown-key=1\n\
+         //registry.npmjs.org/:_authToken=tok\n\
+         //registry.npmjs.org/:unknown-nerf=abc\n\
+         silent=true\n"
+    };
+
+    type Steps<'a> = &'a [(&'a [&'a str], &'a str)];
+    let cases: [(&str, bool, &Path, &str, bool, Steps<'_>); 5] = [
+        (
+            "script-free",
+            false,
+            &user_rc,
+            default_npmrc,
+            true,
+            &[
+                (&["ci", "--no-audit", "--no-fund"], "done"),
+                (&["install", "--no-audit", "--no-fund"], "noop"),
+            ],
+        ),
+        (
+            "script-free, loglevel error",
+            false,
+            &user_rc,
+            default_npmrc,
+            true,
+            &[(
+                &["ci", "--no-audit", "--no-fund", "--loglevel=error"],
+                "done",
+            )],
+        ),
+        (
+            "root postinstall",
+            true,
+            &user_rc,
+            default_npmrc,
+            true,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+        (
+            "strict-npmrc with known files and env unknown",
+            false,
+            &empty_user_rc,
+            "strict-npmrc=true\n",
+            true,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+        (
+            "strict-npmrc with unknown file key",
+            false,
+            &user_rc,
+            "strict-npmrc=true\nsome-unknown-key=1\n",
+            !has_validate_cli,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+    ];
+
+    for (label, root_script, case_user_rc, npmrc_extra, expect_fast_path, steps) in cases {
+        if root_script && !lifecycle_api {
+            eprintln!("skipping {label}: active npm lacks the lifecycle API");
+            continue;
+        }
+        let v = TempDir::new().unwrap();
+        let h = TempDir::new().unwrap();
+        write_proj(v.path(), root_script, npmrc_extra);
+        write_proj(h.path(), root_script, npmrc_extra);
+        for &(args, status) in steps {
+            let what = format!("npm {npm_major}, {label}: npm {}", args.join(" "));
+            let v_out = run(v.path(), false, case_user_rc, args);
+            let h_out = run(h.path(), true, case_user_rc, args);
+            let h_stderr = String::from_utf8_lossy(&h_out.stderr).into_owned();
+            let v_text = normalize_stderr(&v_out.stderr, v.path());
+            let h_text = normalize_stderr(&h_out.stderr, h.path());
+            assert_eq!(
+                h_out.status.code(),
+                v_out.status.code(),
+                "{what}: exit code\nv stderr:\n{v_text}\nhook stderr:\n{h_stderr}"
+            );
+            assert_eq!(h_text, v_text, "{what}: stderr\nhook stderr:\n{h_stderr}");
+            let normalize_stdout = |bytes: &[u8]| {
+                String::from_utf8_lossy(bytes)
+                    .lines()
+                    .map(|l| match l.rfind(" in ") {
+                        Some(at) if l[at + 4..].ends_with('s') => format!("{} in T", &l[..at]),
+                        _ => l.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                normalize_stdout(&h_out.stdout),
+                normalize_stdout(&v_out.stdout),
+                "{what}: stdout"
+            );
+            assert_trees_match_npm(
+                &snapshot_tree(&v.path().join("node_modules")),
+                &snapshot_tree(&h.path().join("node_modules")),
+                npm_major < 11,
+            );
+            if expect_fast_path {
+                assert!(
+                    h_stderr.contains(&format!("fast-path status={status}")),
+                    "{what}: expected Fast-Path ({status}): {h_stderr}"
+                );
+            } else {
+                assert!(
+                    h_stderr.contains("fast-path status=fallback"),
+                    "{what}: expected Fast-Path fallback: {h_stderr}"
+                );
+            }
+            if warns
+                && expect_fast_path
+                && !args.contains(&"--loglevel=error")
+                && npmrc_extra == default_npmrc
+            {
+                assert!(
+                    v_text.contains("npm warn Unknown project config \"some-unknown-key\""),
+                    "{what}: expected unknown project warning in plain npm: {v_text}"
+                );
+                assert!(
+                    v_text.contains("npm warn Unknown env config \"env-unknown-z\""),
+                    "{what}: expected unknown env warning in plain npm: {v_text}"
+                );
+            }
+        }
+        if root_script {
+            assert!(
+                h.path().join("ran.txt").is_file(),
+                "{label}: postinstall ran"
+            );
+        }
+    }
+}
+
 #[test]
 fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     if !assert_npm_available() {
