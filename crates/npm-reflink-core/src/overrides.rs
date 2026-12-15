@@ -595,20 +595,12 @@ fn npm10_load_contexts<'a>(
         return None;
     }
     // A workspace inside another one is that one's `fsChild`, which `loaded_resolve` doesn't walk.
-    if workspace_paths.iter().any(|ws| {
-        workspace_paths.iter().any(|other| {
-            ws.strip_prefix(other.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
-    }) {
+    if workspace_paths
+        .iter()
+        .any(|ws| has_workspace_ancestor(ws, workspace_paths))
+    {
         return None;
     }
-    let in_workspace = |loc: &str| {
-        workspace_paths.iter().any(|ws| {
-            loc.strip_prefix(ws.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("/node_modules/"))
-        })
-    };
     let (root_loc, root_entry) = packages.get_key_value("")?;
     let mut nodes: Vec<LoadedNode<'a>> = Vec::with_capacity(packages.len());
     let mut index: BTreeMap<&'a str, usize> = BTreeMap::new();
@@ -650,7 +642,7 @@ fn npm10_load_contexts<'a>(
         }
         // A workspace is an `fsChild` of the root.
         let fs_child = workspace_paths.contains(loc);
-        if !fs_child && !loc.starts_with("node_modules/") && !in_workspace(loc) {
+        if !fs_child && !loc.starts_with("node_modules/") && !in_workspace(loc, workspace_paths) {
             return None;
         }
         let parent = *index.get(crate::eligibility::parent_resolve_dir(loc))?;
@@ -709,7 +701,10 @@ fn npm10_load_contexts<'a>(
     }
 
     let mut out = EdgeContexts::new();
-    for node in nodes.iter().filter(|node| !in_workspace(node.loc)) {
+    for node in nodes
+        .iter()
+        .filter(|node| !in_workspace(node.loc, workspace_paths))
+    {
         for edge in &node.edges {
             out.insert(
                 (node.loc, edge.name),
@@ -718,6 +713,22 @@ fn npm10_load_contexts<'a>(
         }
     }
     Some(out)
+}
+
+/// Whether a workspace path other than `ws` is a directory above it: each prefix of `ws` that ends
+/// before a `/` is looked up in `workspace_paths`, so `packages/a` doesn't hold `packages/ab`.
+fn has_workspace_ancestor(ws: &str, workspace_paths: &BTreeSet<String>) -> bool {
+    ws.match_indices('/')
+        .any(|(at, _)| workspace_paths.contains(&ws[..at]))
+}
+
+/// Whether `loc` is a workspace or a package in a workspace's own `node_modules`: `loc` itself and
+/// each prefix that ends before a `/node_modules/` are looked up in `workspace_paths`.
+fn in_workspace(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
+    workspace_paths.contains(loc)
+        || loc.match_indices('/').any(|(at, _)| {
+            loc[at..].starts_with("/node_modules/") && workspace_paths.contains(&loc[..at])
+        })
 }
 
 /// `parent[_reloadNamedEdges](name)` once the package `id` is placed: reloads the edges named
@@ -3599,6 +3610,143 @@ mod tests {
             assert!(
                 verified(&valid, workspace, false).resolved_again.is_empty(),
                 "{what}"
+            );
+        }
+    }
+
+    /// Workspace membership matches whole path components: `packages/a` holds neither
+    /// `packages/ab` nor `packages/a/lib`, a scoped workspace holds its own `node_modules`, and a
+    /// workspace path may itself end in `node_modules`.
+    #[test]
+    fn workspace_membership_matches_whole_components() {
+        let set = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let workspaces = set(&["packages/a", "packages/@s/b", "apps/node_modules"]);
+        for (loc, member) in [
+            ("packages/a", true),
+            ("packages/a/node_modules/x", true),
+            ("packages/a/node_modules/@s/x/node_modules/y", true),
+            ("packages/@s/b/node_modules/x", true),
+            ("apps/node_modules/node_modules/x", true),
+            ("packages/ab", false),
+            ("packages/ab/node_modules/x", false),
+            ("packages/a/lib", false),
+            ("packages/@s", false),
+            ("node_modules/a", false),
+            ("", false),
+        ] {
+            assert_eq!(in_workspace(loc, &workspaces), member, "{loc}");
+        }
+
+        let workspaces = set(&["packages/a", "packages/a/b", "packages/ab", "packages/@s/c"]);
+        for (ws, nested) in [
+            ("packages/a/b", true),
+            ("packages/a", false),
+            ("packages/ab", false),
+            ("packages/@s/c", false),
+        ] {
+            assert_eq!(has_workspace_ancestor(ws, &workspaces), nested, "{ws}");
+        }
+    }
+
+    /// The npm 10 replay returns the edges of packages outside workspaces, whichever order the
+    /// lockfile lists workspaces and links in, and turns off for a workspace nested in another.
+    #[test]
+    fn npm10_replay_leaves_workspace_edges_out_in_either_load_order() {
+        let replay = |workspaces: &[&str], workspaces_first: bool| {
+            let mut entries = vec![(
+                String::new(),
+                json!({
+                    "name": "root",
+                    "workspaces": workspaces,
+                    "dependencies": { "e": "9.0.0", "p": "^1" },
+                }),
+            )];
+            let mut hoisted = vec![
+                ("node_modules/e".to_owned(), json!({ "version": "9.0.0" })),
+                (
+                    "node_modules/p".to_owned(),
+                    json!({ "version": "1.0.0", "dependencies": { "e": "^8.0.0" } }),
+                ),
+            ];
+            let mut members = Vec::new();
+            for (i, ws) in workspaces.iter().enumerate() {
+                let name = format!("ws{i}");
+                hoisted.push((
+                    format!("node_modules/{name}"),
+                    json!({ "resolved": ws, "link": true }),
+                ));
+                members.push((
+                    (*ws).to_owned(),
+                    json!({ "name": name, "version": "1.0.0", "dependencies": { "x": "^1" } }),
+                ));
+                members.push((
+                    format!("{ws}/node_modules/x"),
+                    json!({ "version": "1.0.0", "dependencies": { "e": "^8.0.0" } }),
+                ));
+            }
+            if workspaces_first {
+                entries.extend(members);
+                entries.extend(hoisted);
+            } else {
+                entries.extend(hoisted);
+                entries.extend(members);
+            }
+            let body = entries
+                .iter()
+                .map(|(loc, entry)| format!("{}: {entry}", Value::from(loc.as_str())))
+                .collect::<Vec<_>>()
+                .join(",");
+            let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {{ {body} }} }}"#);
+            let lock = Lockfile::parse(&lock).expect("lockfile");
+            let packages = lock.packages.as_ref().expect("packages");
+            let manifest: Manifest<'_> = serde_json::from_str(
+                r#"{ "dependencies": { "e": "9.0.0", "p": "^1" },
+                     "overrides": { "p": { "e": "$e" } } }"#,
+            )
+            .expect("manifest");
+            let raw = manifest.overrides.as_ref().expect("overrides");
+            let tree = OverrideTree::build(raw, &manifest)
+                .expect("tree")
+                .expect("rules");
+            let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
+            npm10_load_contexts(
+                &tree,
+                packages,
+                &lock.package_order,
+                &workspace_paths,
+                false,
+            )
+            .map(|edges| {
+                edges
+                    .into_keys()
+                    .map(|(from, name)| format!("{from} > {name}"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        for workspaces_first in [false, true] {
+            for workspaces in [
+                &["packages/a", "packages/ab"][..],
+                &["packages/@s/a", "packages/@s/b"][..],
+            ] {
+                assert_eq!(
+                    replay(workspaces, workspaces_first),
+                    Some(vec![
+                        " > e".to_owned(),
+                        " > p".to_owned(),
+                        "node_modules/p > e".to_owned(),
+                    ]),
+                    "{workspaces:?} workspaces_first={workspaces_first}"
+                );
+            }
+            assert_eq!(
+                replay(&["packages/a", "packages/a/b"], workspaces_first),
+                None,
+                "workspaces_first={workspaces_first}"
             );
         }
     }
