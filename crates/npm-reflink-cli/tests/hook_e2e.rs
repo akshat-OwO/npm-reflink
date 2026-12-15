@@ -12351,6 +12351,155 @@ fn real_npm_disjoint_nested_overrides_and_non_workspace_link_parity() {
         &snapshot_tree(&hook_warm_dir.join("node_modules")),
         false,
     );
+
+    // A metadata-only edit to the target (`license`, same version and dependencies) makes npm
+    // write the new field into the Hidden Lockfile on `ci` and into both lockfiles on `install`.
+    // The hook must leave both lockfiles, the tree and the exit code as npm does.
+    let v_meta_dir = tmp.path().join("vanilla-meta");
+    let h_meta_dir = tmp.path().join("hook-meta");
+    for d in [&v_meta_dir, &h_meta_dir] {
+        init_project(d);
+        fs::write(
+            d.join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "@demo/code",
+                "version": "0.1.0",
+                "license": "MIT",
+                "bin": { "vendor-cli": "bin/cli.js" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    for command in ["ci", "install"] {
+        let args = [command, "--ignore-scripts", "--no-audit", "--no-fund"];
+        let v_meta = isolated_npm_cmd(&v_meta_dir, &scratch, &cache_dir)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let h_meta = hooked_npm_cmd(
+            &h_meta_dir,
+            &scratch,
+            &cache_dir,
+            &store_dir,
+            &hook_path,
+            true,
+        )
+        .args(args)
+        .env("npm_config_registry", registry.url(""))
+        .output()
+        .unwrap();
+        let h_meta_err = String::from_utf8_lossy(&h_meta.stderr);
+        assert!(
+            v_meta.status.success(),
+            "vanilla {command} with a license-only edit failed: {}",
+            String::from_utf8_lossy(&v_meta.stderr)
+        );
+        assert_eq!(
+            v_meta.status.code(),
+            h_meta.status.code(),
+            "{command} exit code mismatch:\n{h_meta_err}"
+        );
+        assert!(
+            h_meta_err.contains("fast-path status=fallback"),
+            "expected {command} to fall back on target metadata drift, got:\n{h_meta_err}"
+        );
+        for lockfile in ["package-lock.json", "node_modules/.package-lock.json"] {
+            assert_eq!(
+                fs::read_to_string(h_meta_dir.join(lockfile)).unwrap(),
+                fs::read_to_string(v_meta_dir.join(lockfile)).unwrap(),
+                "{command}: {lockfile} differed"
+            );
+        }
+        assert_trees_match_npm(
+            &snapshot_tree(&v_meta_dir.join("node_modules")),
+            &snapshot_tree(&h_meta_dir.join("node_modules")),
+            false,
+        );
+    }
+    let hidden: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(v_meta_dir.join("node_modules/.package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        hidden["packages"]["vendor/code"]["license"], "MIT",
+        "vanilla npm should record the edited license"
+    );
+
+    // `npm-package-arg` rejects a `link:` spec and a `npm:` alias of a directory. With either
+    // spec on a root dependency, the hook must fall back so npm reports the error, without
+    // creating `node_modules`.
+    for (spec, npm_error) in [
+        ("link:vendor/code", "EUNSUPPORTEDPROTOCOL"),
+        (
+            "npm:@demo/code@file:vendor/code",
+            "aliases only work for registry deps",
+        ),
+    ] {
+        let v_dir = tmp.path().join("vanilla-bad-spec");
+        let h_dir = tmp.path().join("hook-bad-spec");
+        for d in [&v_dir, &h_dir] {
+            let _ = fs::remove_dir_all(d);
+            init_project(d);
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(d.join("package.json")).unwrap()).unwrap();
+            manifest["dependencies"]["@demo/code"] = serde_json::json!(spec);
+            fs::write(
+                d.join("package.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let mut lock: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(d.join("package-lock.json")).unwrap())
+                    .unwrap();
+            lock["packages"][""]["dependencies"]["@demo/code"] = serde_json::json!(spec);
+            lock["packages"]["vendor/code"]
+                .as_object_mut()
+                .unwrap()
+                .remove("dev");
+            fs::write(
+                d.join("package-lock.json"),
+                serde_json::to_string_pretty(&lock).unwrap(),
+            )
+            .unwrap();
+        }
+        let args = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+        let v_out = isolated_npm_cmd(&v_dir, &scratch, &cache_dir)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(&h_dir, &scratch, &cache_dir, &store_dir, &hook_path, true)
+            .args(args)
+            .env("npm_config_registry", registry.url(""))
+            .output()
+            .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr);
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            !v_out.status.success() && v_err.contains(npm_error),
+            "vanilla npm should reject `{spec}` with `{npm_error}`:\n{v_err}"
+        );
+        assert_eq!(
+            v_out.status.code(),
+            h_out.status.code(),
+            "`{spec}` exit code mismatch:\n{h_err}"
+        );
+        assert!(
+            h_err.contains("fast-path status=fallback") && h_err.contains(npm_error),
+            "expected `{spec}` to fall back with `{npm_error}`, got:\n{h_err}"
+        );
+        assert_eq!(
+            h_dir.join("node_modules").exists(),
+            v_dir.join("node_modules").exists(),
+            "`{spec}`: node_modules presence differed"
+        );
+        assert!(
+            !h_dir.join("node_modules").exists(),
+            "`{spec}`: the hook created node_modules"
+        );
+    }
 }
 
 #[test]
@@ -12712,5 +12861,60 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
         &snapshot_tree(&v_q_dir.join("node_modules")),
         &snapshot_tree(&q_dir.join("node_modules")),
         false,
+    );
+
+    // 5. `npm-package-arg` rejects a `npm:` alias of a remote tarball, so with the tarball warm in
+    //    the store the hook must still fall back and let npm fail without creating `node_modules`.
+    let alias_spec = format!("npm:remote-pkg@{remote_url}");
+    let v_alias = tmp.path().join("vanilla-remote-alias");
+    let h_alias = tmp.path().join("hook-remote-alias");
+    for d in [&v_alias, &h_alias] {
+        write_proj(d, Some(&remote_sri), false);
+        for file in ["package.json", "package-lock.json"] {
+            let raw = fs::read_to_string(d.join(file)).unwrap();
+            let replaced = raw.replace(
+                &format!("\"remote-pkg\": \"{remote_url}\""),
+                &format!("\"remote-pkg\": \"{alias_spec}\""),
+            );
+            assert_ne!(raw, replaced, "{file} should declare the alias");
+            fs::write(d.join(file), replaced).unwrap();
+        }
+    }
+    let alias_args = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
+    let v_alias_out = isolated_npm_cmd(&v_alias, &scratch, &cache_dir)
+        .args(alias_args)
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &stub_opt)
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let h_alias_out = isolated_npm_cmd(&h_alias, &scratch, &cache_dir)
+        .args(alias_args)
+        .env("npm_config_allow_remote", "all")
+        .env("NODE_OPTIONS", &hooked_opt)
+        .env("NPM_REFLINK_DIR", &store_dir)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .env("FAKE_REMOTE_HTTP_URL", &ok_http_url)
+        .output()
+        .unwrap();
+    let v_alias_err = String::from_utf8_lossy(&v_alias_out.stderr);
+    let h_alias_err = String::from_utf8_lossy(&h_alias_out.stderr);
+    let alias_error = "aliases only work for registry deps";
+    assert!(
+        !v_alias_out.status.success() && v_alias_err.contains(alias_error),
+        "vanilla npm should reject the remote alias:\n{v_alias_err}"
+    );
+    assert_eq!(
+        v_alias_out.status.code(),
+        h_alias_out.status.code(),
+        "remote alias exit code mismatch:\n{h_alias_err}"
+    );
+    assert!(
+        h_alias_err.contains("fast-path status=fallback") && h_alias_err.contains(alias_error),
+        "expected the remote alias to fall back with npm's error, got:\n{h_alias_err}"
+    );
+    assert!(
+        !v_alias.join("node_modules").exists() && !h_alias.join("node_modules").exists(),
+        "a rejected remote alias must not create node_modules"
     );
 }

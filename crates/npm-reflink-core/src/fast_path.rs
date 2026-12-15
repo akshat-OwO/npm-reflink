@@ -3951,7 +3951,7 @@ const BUNDLED_META_KEYS: &[&str] = &[
     "workspaces",
 ];
 
-fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
+pub(crate) fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
     match val {
         serde_json::Value::Null => false,
         serde_json::Value::Bool(b) => *b,
@@ -3965,7 +3965,7 @@ fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
 /// Normalizes manifest-derived `Shrinkwrap.metaFromNode` fields from either an unpacked
 /// `package.json` or a `package-lock.json` `packages[loc]` entry so any metadata drift falls back
 /// to npm instead of leaking stale lockfile metadata into `node_modules/.package-lock.json`.
-fn extract_shrinkwrap_pkg_meta(
+pub(crate) fn extract_shrinkwrap_pkg_meta(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> BTreeMap<&'static str, serde_json::Value> {
     let mut out = BTreeMap::new();

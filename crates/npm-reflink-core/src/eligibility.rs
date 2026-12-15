@@ -3873,6 +3873,9 @@ fn evaluate_inner<S: ReasonSink>(
         BTreeMap::new();
     let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
     let mut omitted_link_errors: BTreeMap<&str, IneligibleReason> = BTreeMap::new();
+    // Links whose target passed the typed checks, for the lockfile metadata check below:
+    // `(link, target, omitted)`.
+    let mut meta_checks: Vec<(&str, String, bool)> = Vec::new();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if !entry.link
@@ -3900,9 +3903,11 @@ fn evaluate_inner<S: ReasonSink>(
         // (`workspaces/arborist/lib/arborist/load-virtual.js#L272-L276`), so resolve omission on
         // the target entry instead of the link metadata alone.
         if should_omit(target_entry, &effective.omit) {
-            if let Err(reason) = check_omitted_link_target_sync(loc_str, &target, target_entry, cwd)
-            {
-                omitted_link_errors.insert(loc_str, reason);
+            match check_omitted_link_target_sync(loc_str, &target, target_entry, cwd) {
+                Ok(()) => meta_checks.push((loc_str, target, true)),
+                Err(reason) => {
+                    omitted_link_errors.insert(loc_str, reason);
+                }
             }
             continue;
         }
@@ -3925,7 +3930,29 @@ fn evaluate_inner<S: ReasonSink>(
             &mut engine_eval,
             cwd,
         );
+        if outcome.is_ok() {
+            meta_checks.push((loc_str, target.clone(), false));
+        }
         non_ws_link_outcomes.insert(loc_str, outcome);
+    }
+    // Arborist reloads the `package.json` of every link target outside `node_modules` and writes
+    // `Shrinkwrap.metaFromNode` of it into the Hidden Lockfile, and `npm install` into
+    // `package-lock.json` too, so any drift in that projection (`license`, `funding`, `engines`,
+    // `hasInstallScript`, ...) must fall back before Fast-Path keeps the stale lockfile entry.
+    // Read the raw entries in one pass, only when such links exist.
+    if !meta_checks.is_empty() {
+        let wanted: BTreeSet<&str> = meta_checks.iter().map(|(_, t, _)| t.as_str()).collect();
+        let lock_entries = lockfile_raw.and_then(|raw| raw_lockfile_entries(raw, &wanted));
+        for (loc_str, target, omitted) in &meta_checks {
+            let lock_entry = lock_entries.as_ref().and_then(|m| m.get(target.as_str()));
+            if let Err(reason) = check_link_target_lock_meta(loc_str, target, lock_entry, cwd) {
+                if *omitted {
+                    omitted_link_errors.insert(loc_str, reason);
+                } else {
+                    non_ws_link_outcomes.insert(loc_str, Err(reason));
+                }
+            }
+        }
     }
     let mut link_target_bins: BTreeSet<String> = BTreeSet::new();
     for (loc, entry) in packages {
@@ -9177,22 +9204,169 @@ fn check_omitted_link_target_sync(
     check_link_target_lock_sync(target, &target_manifest, target_entry)
 }
 
-fn parse_dir_spec_path(spec: &str) -> Option<&str> {
-    let trimmed = spec.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
-        match rest.rfind('@') {
-            Some(at) if at > 0 => rest[at + 1..].trim(),
-            _ => return None,
-        }
-    } else {
-        trimmed
-    };
-    let lower = inner.to_ascii_lowercase();
-    if lower.starts_with("file:") || lower.starts_with("link:") {
-        Some(&inner[5..])
-    } else {
-        None
+/// JavaScript truthiness of a JSON value (an empty object or array is truthy).
+fn js_truthy(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
     }
+}
+
+/// The manifest-derived fields `Shrinkwrap.metaFromNode` (`shrinkwrap.js`) writes for a link
+/// target outside `node_modules`, from either the target's `package.json` (normalized like
+/// `PackageJson.normalize`) or its lockfile entry. `bin` is compared separately against both
+/// lockfiles' normalization, and `name` by [`check_name_and_version`]. Node-level keys
+/// (`integrity`, `inBundle`, flags) come from the lockfile, not the disk manifest.
+fn link_target_lock_meta(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<&'static str, serde_json::Value> {
+    let mut meta = crate::fast_path::extract_shrinkwrap_pkg_meta(obj);
+    if let Some(version) = obj.get("version").filter(|v| js_truthy(v)) {
+        meta.insert("version", version.clone());
+    }
+    // `node.isTop && node.package.devDependencies`: a target outside `node_modules` has no parent.
+    if let Some(dev) = obj.get("devDependencies").filter(|v| js_truthy(v)) {
+        meta.insert("devDependencies", dev.clone());
+    }
+    // `pkgMetaKeys` `hasInstallScript` plus `Node#hasInstallScript`, which also reads the string
+    // `install`, `preinstall` and `postinstall` scripts left by the `scripts` normalize step.
+    let scripts = obj.get("scripts").and_then(serde_json::Value::as_object);
+    let has_install_script = obj.get("hasInstallScript").is_some_and(js_truthy)
+        || ["install", "preinstall", "postinstall"].iter().any(|ev| {
+            scripts
+                .and_then(|s| s.get(*ev))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+    if has_install_script {
+        meta.insert("hasInstallScript", serde_json::Value::Bool(true));
+    }
+    meta
+}
+
+/// Compares a link target's disk manifest with its raw lockfile entry through
+/// [`link_target_lock_meta`]. A missing manifest keeps the lockfile entry, as npm does.
+fn check_link_target_lock_meta(
+    loc_str: &str,
+    target: &str,
+    lock_entry: Option<&serde_json::Map<String, serde_json::Value>>,
+    cwd: Option<&Path>,
+) -> Result<(), IneligibleReason> {
+    if is_inside_node_modules(target) {
+        return Ok(());
+    }
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let raw_manifest = match std::fs::read_to_string(cwd.join(target).join("package.json")) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(reject()),
+    };
+    let raw_manifest = raw_manifest
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&raw_manifest);
+    let Ok(disk) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_manifest)
+    else {
+        return Err(reject());
+    };
+    let Some(lock_entry) = lock_entry else {
+        return Err(reject());
+    };
+    let disk_meta = link_target_lock_meta(&disk);
+    let lock_meta = link_target_lock_meta(lock_entry);
+    let keys: BTreeSet<&str> = disk_meta.keys().chain(lock_meta.keys()).copied().collect();
+    match keys
+        .into_iter()
+        .find(|k| disk_meta.get(k) != lock_meta.get(k))
+    {
+        None => Ok(()),
+        Some(key) => Err(IneligibleReason::ManifestOutOfSync {
+            path: target.to_owned(),
+            detail: format!("`{key}` in `package.json` differs from the lockfile entry"),
+        }),
+    }
+}
+
+/// Reads the raw `packages` entries named in `wanted` from the lockfile text in one pass, skipping
+/// every other entry without building it. `None` when the text does not parse.
+fn raw_lockfile_entries(
+    raw: &str,
+    wanted: &BTreeSet<&str>,
+) -> Option<BTreeMap<String, serde_json::Map<String, serde_json::Value>>> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+
+    type Entries = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
+
+    struct Packages<'w>(&'w BTreeSet<&'w str>);
+    impl<'de> DeserializeSeed<'de> for Packages<'_> {
+        type Value = Entries;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Entries, D::Error> {
+            de.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Packages<'_> {
+        type Value = Entries;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a `packages` object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+            let mut out = Entries::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if self.0.contains(key.as_ref()) {
+                    // A duplicate key keeps the last value, like `JSON.parse`.
+                    let entry = map.next_value::<serde_json::Map<String, serde_json::Value>>()?;
+                    out.insert(key.into_owned(), entry);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    struct Root<'w>(&'w BTreeSet<&'w str>);
+    impl<'de> Visitor<'de> for Root<'_> {
+        type Value = Entries;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a lockfile object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+            let mut out = Entries::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == "packages" {
+                    out = map.next_value_seed(Packages(self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let entries = serde::Deserializer::deserialize_map(&mut de, Root(wanted)).ok()?;
+    de.end().ok()?;
+    Some(entries)
+}
+
+/// The path of a directory dependency spec. `npm-package-arg` reads only `file:` (any case) as
+/// a directory here: it rejects `link:` with `EUNSUPPORTEDPROTOCOL` and a `npm:` alias of a
+/// directory with "aliases only work for registry deps", so neither is a valid edge.
+fn parse_dir_spec_path(spec: &str) -> Option<&str> {
+    let inner = spec.trim();
+    inner
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &inner[5..])
 }
 
 fn is_file_spec(spec: &str) -> bool {
@@ -9206,16 +9380,10 @@ fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {
     ParsedHttpUrl::parse(spec_url).is_some() && spec_url == resolved
 }
 
+/// The URL of an `https://` remote tarball spec. A `npm:` alias never qualifies: `npm-package-arg`
+/// throws "aliases only work for registry deps" for a remote subspec.
 fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {
-    let trimmed = spec.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {
-        match rest.rfind('@') {
-            Some(at) if at > 0 => rest[at + 1..].trim(),
-            _ => return None,
-        }
-    } else {
-        trimmed
-    };
+    let inner = spec.trim();
     let lower = inner.to_ascii_lowercase();
     if !lower.starts_with("https://") || inner.contains('#') {
         return None;

@@ -7706,6 +7706,163 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
     )
     .unwrap();
 
+    // npm writes `Shrinkwrap.metaFromNode` of the reloaded target into both lockfiles, so a
+    // metadata-only edit leaves the locked entry stale and must fall back, on the omitted path
+    // too. Equal metadata in npm's normalized form stays eligible: a string `funding` matches
+    // `{ url }`, an object `license` its `type`, and empty `engines` its absence.
+    let write_target = |extra: serde_json::Value| {
+        let mut manifest = json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "bin": { "demo-code": "bin/cli.js" }
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            manifest[k] = v.clone();
+        }
+        fs::write(
+            tmp.path().join("vendor/code/package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+    for (extra, field) in [
+        (json!({ "license": "MIT" }), "license"),
+        (json!({ "funding": "https://example.com/fund" }), "funding"),
+        (json!({ "engines": { "node": ">=18" } }), "engines"),
+        (json!({ "deprecated": "use something else" }), "deprecated"),
+        (
+            json!({ "devDependencies": { "tool": "^1.0.0" } }),
+            "devDependencies",
+        ),
+        (
+            json!({ "scripts": { "postinstall": "node setup.js" } }),
+            "hasInstallScript",
+        ),
+    ] {
+        write_target(extra);
+        for args in [&[][..], &["--omit=dev"][..]] {
+            let decision = eval_args(tmp.path(), args).decision;
+            assert!(
+                matches!(
+                    &decision,
+                    Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                        if path == "vendor/code" && detail.contains(field)
+                ),
+                "{field} {args:?}: expected ManifestOutOfSync, got {decision:?}"
+            );
+        }
+    }
+    write_target(json!({
+        "license": { "type": "MIT", "url": "https://example.com/license" },
+        "funding": "https://example.com/fund",
+        "engines": {}
+    }));
+    let mut with_meta = lock.clone();
+    with_meta["packages"]["vendor/code"]["license"] = json!("MIT");
+    with_meta["packages"]["vendor/code"]["funding"] = json!({ "url": "https://example.com/fund" });
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_meta).unwrap(),
+    )
+    .unwrap();
+    for args in [&[][..], &["--omit=dev"][..]] {
+        let decision = eval_args(tmp.path(), args).decision;
+        assert!(
+            matches!(decision, Eligibility::Eligible(_)),
+            "normalized metadata {args:?}: expected Eligible, got {decision:?}"
+        );
+    }
+    // The lockfile entry drifting from the unchanged disk manifest falls back too.
+    with_meta["packages"]["vendor/code"]["license"] = json!("ISC");
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&with_meta).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        eval(tmp.path()).decision,
+        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { ref path, .. })
+            if path == "vendor/code"
+    ));
+    write_target(json!({}));
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    // `npm-package-arg` rejects `link:` (`EUNSUPPORTEDPROTOCOL`) and a `npm:` alias of a
+    // directory ("aliases only work for registry deps"), so neither edge may validate the link.
+    for spec in [
+        "link:../../vendor/code",
+        "npm:@demo/code@file:../../vendor/code",
+    ] {
+        let mut bad_lock = lock.clone();
+        bad_lock["packages"]["packages/api"]["dependencies"]["@demo/code"] = json!(spec);
+        fs::write(
+            tmp.path().join("packages/api/package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "@demo/api",
+                "version": "1.0.0",
+                "dependencies": { "@demo/code": spec }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("package-lock.json"),
+            serde_json::to_string_pretty(&bad_lock).unwrap(),
+        )
+        .unwrap();
+        let decision = eval(tmp.path()).decision;
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+            ),
+            "{spec}: expected NonWorkspaceLink, got {decision:?}"
+        );
+    }
+    // `FILE:` is a directory spec in any case.
+    let mut upper_lock = lock.clone();
+    upper_lock["packages"]["packages/api"]["dependencies"]["@demo/code"] =
+        json!("FILE:../../vendor/code");
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "dependencies": { "@demo/code": "FILE:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&upper_lock).unwrap(),
+    )
+    .unwrap();
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(decision, Eligibility::Eligible(_)),
+        "FILE: expected Eligible, got {decision:?}"
+    );
+    fs::write(
+        tmp.path().join("packages/api/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/api",
+            "version": "1.0.0",
+            "dependencies": { "@demo/code": "file:../../vendor/code" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
     // 1. Target `name`, `version`, and dependency mismatches fall back before mutating disk.
     fs::write(
         tmp.path().join("vendor/code/package.json"),
@@ -8158,4 +8315,15 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         ),
         Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
     ));
+
+    // `npm-package-arg` rejects a `npm:` alias of a remote tarball ("aliases only work for
+    // registry deps"), so it falls back for npm to report the error.
+    let alias = make_query_case(&format!("npm:pkg@{url}"), url);
+    assert!(
+        matches!(
+            alias,
+            Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
+        ),
+        "expected NonRegistryResolved for a remote alias, got {alias:?}"
+    );
 }
