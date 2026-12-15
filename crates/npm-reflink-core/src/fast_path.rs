@@ -1905,7 +1905,7 @@ fn run_fast_path_inner(
             match plan_in_place(opts, &plan, &manifests, materializer) {
                 Ok((delta, lock)) => {
                     let full = plan.clone();
-                    let keep = delta.materialized();
+                    let keep = delta.staged();
                     plan.nodes.retain(|node| keep.contains(node.path.as_str()));
                     in_place = Some(InPlace {
                         full,
@@ -2752,10 +2752,10 @@ enum InPlaceDelta {
 }
 
 impl InPlaceDelta {
-    /// Locations the update materializes.
-    fn materialized(&self) -> BTreeSet<&str> {
+    /// Locations the update stages: the materialized ones but the links it keeps.
+    fn staged(&self) -> BTreeSet<&str> {
         match self {
-            Self::Hoisted(delta) => delta.materialized(),
+            Self::Hoisted(delta) => delta.staged(),
             Self::Linked(delta) => delta.materialized(),
         }
     }

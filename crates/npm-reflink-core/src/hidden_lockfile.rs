@@ -783,12 +783,13 @@ fn is_hoisted_tree_up_to_date(
         if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
             continue;
         }
-        let target_abs = match &bin.workspace_target {
-            Some(ws) => cwd.join(ws).join(&bin.target_rel_in_pkg),
-            None => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
-        };
+        // `diff.js` checks only the `.bin` path (`existsSync`), so a workspace link whose bin is
+        // missing or dangles changes, whether its target exists or not.
+        if bin.workspace_target.is_some() {
+            return false;
+        }
         // Missing target file is skipped by `bin-links` (`link-gently.js#L50-L52`).
-        if fs::symlink_metadata(&target_abs).is_ok() {
+        if fs::symlink_metadata(cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg)).is_ok() {
             return false;
         }
     }
@@ -796,9 +797,9 @@ fn is_hoisted_tree_up_to_date(
     // `diff.js` checks a workspace link's `binPaths` from its lockfile entry, linked or not.
     if !plan.workspace_link_bins.is_empty() {
         for node in &plan.nodes {
-            let PlannedNodeKind::Link { link_target } = &node.kind else {
+            if !matches!(node.kind, PlannedNodeKind::Link { .. }) {
                 continue;
-            };
+            }
             let Some(ws) = plan.workspace_link_bins.get(&node.path) else {
                 continue;
             };
@@ -809,12 +810,12 @@ fn is_hoisted_tree_up_to_date(
             if ws.linked {
                 continue;
             }
-            for (name, target_rel) in &ws.bins {
-                if fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_err()
-                    && fs::symlink_metadata(cwd.join(link_target).join(target_rel)).is_ok()
-                {
-                    return false;
-                }
+            if ws
+                .bins
+                .keys()
+                .any(|name| fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_err())
+            {
+                return false;
             }
         }
     }

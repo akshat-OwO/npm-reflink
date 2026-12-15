@@ -14650,11 +14650,14 @@ if (entry.endsWith('/npm/bin/npm-cli.js') || entry.endsWith('/npm/lib/cli.js')) 
 /// `npm ci` links a workspace's bins from its lockfile entry, and only when its `package.json`
 /// declares a `bin`, while the Hidden Lockfile writes the entry from `package.json`. The
 /// workspaces change their `bin` after the lock: renamed as a string (`a`), removed (`b`), added
-/// (`c`), renamed in a scoped workspace (`@org/d`), and replaced by `directories.bin` (`e`). Only
-/// real npm shows which bins it links. Each `npm ci`, fresh and over the tree, stays on the
-/// Fast-Path and matches plain npm's `.bin` links, bin file modes, tree, both lockfiles and output.
-/// The `npm install` after them matches too: npm changes the link of `b`, whose lockfile bin is
-/// missing from `.bin`.
+/// (`c`), renamed in a scoped workspace (`@org/d`), replaced by `directories.bin` (`e`), and
+/// removed with its file (`i`). Only real npm shows which bins it links. Each `npm ci`, fresh and
+/// over the tree, stays on the Fast-Path and matches plain npm's `.bin` links, bin file modes,
+/// tree, both lockfiles and output. So do the `npm install` runs after them, each on the
+/// Fast-Path: the first changes the links of `b` and `i`, whose lockfile bins are missing from
+/// `.bin` (`diff.js` checks the path whether its target exists or not), and saves the lockfile
+/// from `package.json`. The second changes the links whose new lockfile bins are missing, and the
+/// third is a no-op.
 #[test]
 fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
     if npm_major_version().is_none() {
@@ -14703,6 +14706,7 @@ fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
             Some(r#"{"we":"cli.js"}"#),
             r#","directories":{"bin":"bin"}"#,
         ),
+        ("i", "workspace-i", Some(r#"{"wi":"cli.js"}"#), ""),
     ];
     let folders: Vec<String> = workspaces
         .iter()
@@ -14756,7 +14760,9 @@ fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
             let ws = dir.join("packages").join(folder);
             fs::create_dir_all(ws.join("bin")).unwrap();
             for file in ["cli.js", "other.js", "bin/tool.js"] {
-                fs::write(ws.join(file), "#!/usr/bin/env node\n").unwrap();
+                if (*folder, file) != ("i", "cli.js") {
+                    fs::write(ws.join(file), "#!/usr/bin/env node\n").unwrap();
+                }
             }
             fs::write(
                 ws.join("package.json"),
@@ -14860,11 +14866,28 @@ fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
         serde_json::json!({ "workspace-a": "cli.js" })
     );
 
-    // 2. `npm install` changes the link of `b`, whose lockfile bin isn't in `.bin`, and saves the
-    //    entries from `package.json`.
-    compare(&["install"]);
+    // 2. `npm install` changes the links of `b` and `i`, whose lockfile bins aren't in `.bin`,
+    //    and saves the entries from `package.json`. The Fast-Path updates the tree in place.
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=done"), "install: {h_err}");
     assert_eq!(bins(v_dir.path()), expected);
     assert_ne!(read(v_dir.path(), "package-lock.json"), lock);
+
+    // 3. The saved lockfile names the bins of each `package.json`, such as `wc`, and npm changes
+    //    the links whose bins are missing from `.bin`, then links them.
+    let h_err = compare(&["install"]);
+    assert!(
+        h_err.contains("fast-path status=done"),
+        "second install: {h_err}"
+    );
+    assert!(bins(v_dir.path()).contains_key("wc"));
+
+    // 4. Every lockfile bin is in `.bin` now: a no-op.
+    let h_err = compare(&["install"]);
+    assert!(
+        h_err.contains("fast-path status=noop"),
+        "third install: {h_err}"
+    );
 }
 
 /// npm writes the root and workspace lockfile entries from each `package.json` on disk, so a
