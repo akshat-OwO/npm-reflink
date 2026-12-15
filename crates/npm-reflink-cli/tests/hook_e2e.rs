@@ -14888,6 +14888,73 @@ fn real_npm_ci_links_workspace_bins_from_the_lockfile() {
         h_err.contains("fast-path status=noop"),
         "third install: {h_err}"
     );
+
+    // Steps 5 and 6 write their own symlink text, which Windows junctions don't keep.
+    #[cfg(unix)]
+    {
+        // Replaces the workspace link `loc` with a symlink whose text is `text(dir)`, optionally
+        // removes `.bin/<bin>`, and makes the Hidden Lockfile newer than the change, so npm
+        // trusts it.
+        let relink = |loc: &str, text: &dyn Fn(&Path) -> std::path::PathBuf, bin: Option<&str>| {
+            for dir in [v_dir.path(), h_dir.path()] {
+                let link = dir.join(loc);
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(text(dir), &link).unwrap();
+                if let Some(bin) = bin {
+                    fs::remove_file(dir.join("node_modules/.bin").join(bin)).unwrap();
+                }
+                let hidden = fs::File::options()
+                    .write(true)
+                    .open(dir.join("node_modules/.package-lock.json"))
+                    .unwrap();
+                hidden
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                    .unwrap();
+            }
+        };
+        let raw = |dir: &Path, loc: &str| fs::read_link(dir.join(loc)).unwrap();
+
+        // 5. A link to the same folder through other text, with its bins in place: npm keeps it.
+        relink(
+            "node_modules/workspace-c",
+            &|_| std::path::PathBuf::from("../packages/./c"),
+            None,
+        );
+        let h_err = compare(&["install"]);
+        assert!(
+            h_err.contains("fast-path status=noop"),
+            "install over a noncanonical link: {h_err}"
+        );
+        assert_eq!(
+            raw(v_dir.path(), "node_modules/workspace-c"),
+            Path::new("../packages/./c")
+        );
+
+        // 6. The same with a missing bin: npm changes the links and writes its relative path
+        //    over an absolute one and over other text. The Fast-Path writes the same.
+        relink(
+            "node_modules/workspace-c",
+            &|dir| fs::canonicalize(dir.join("packages/c")).unwrap(),
+            Some("wc"),
+        );
+        relink(
+            "node_modules/@org/d",
+            &|_| std::path::PathBuf::from("../../packages/@org/./d/"),
+            Some("d-new"),
+        );
+        let h_err = compare(&["install"]);
+        assert!(
+            h_err.contains("fast-path status=done"),
+            "install over rewritten links: {h_err}"
+        );
+        for (loc, text) in [
+            ("node_modules/workspace-c", "../packages/c"),
+            ("node_modules/@org/d", "../../packages/@org/d"),
+        ] {
+            assert_eq!(raw(v_dir.path(), loc), Path::new(text), "{loc}");
+            assert_eq!(raw(h_dir.path(), loc), Path::new(text), "{loc}");
+        }
+    }
 }
 
 /// npm writes the root and workspace lockfile entries from each `package.json` on disk, so a

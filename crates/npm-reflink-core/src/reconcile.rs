@@ -48,6 +48,10 @@ pub struct Reconcile {
     /// npm `CHANGE`s only because a `.bin` path is missing. npm moves each aside and makes the
     /// same symlink again; the update keeps it and rebuilds its bins. In `changed` too.
     pub relinked: BTreeSet<String>,
+    /// The [`Self::relinked`] links whose symlink text isn't the relative path npm writes, such
+    /// as an absolute path to the same folder. npm makes the symlink again with its own text
+    /// (`reify.js` `[_symlink]`), so the update stages that symlink and swaps it in.
+    pub rewritten: BTreeSet<String>,
 }
 
 impl Reconcile {
@@ -220,9 +224,11 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             return Err(format!("link `{loc}` is new"));
         }
         if delta.changed.contains(loc) {
-            delta
-                .retired_bins
-                .extend(relink_in_place(cwd, old, node, link_target)?);
+            let relink = relink_in_place(cwd, old, node, link_target)?;
+            delta.retired_bins.extend(relink.retired_bins);
+            if relink.rewrite {
+                delta.rewritten.insert(loc.to_owned());
+            }
             delta.relinked.insert(loc.to_owned());
         }
     }
@@ -267,9 +273,20 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     Ok(delta)
 }
 
-/// Checks that the update can keep the workspace link `node`, which npm `CHANGE`s, as it is
+/// What [`relink_in_place`] keeps of a workspace link npm `CHANGE`s.
+#[derive(Debug, PartialEq, Eq)]
+struct Relink {
+    /// The `.bin` paths npm retires with the link.
+    retired_bins: Vec<String>,
+    /// Whether the symlink resolves to the target through text other than npm's relative path,
+    /// which npm writes again (see [`Reconcile::rewritten`]).
+    rewrite: bool,
+}
+
+/// Checks that the update can keep the workspace link `node`, which npm `CHANGE`s, in place
 /// (see [`Reconcile::relinked`]), and returns the `.bin` paths npm retires with it: its target is
-/// the one the Hidden Lockfile records, and its symlink on disk resolves to that target.
+/// the one the Hidden Lockfile records, and its symlink on disk resolves to that target. A
+/// symlink whose text differs from npm's relative path is marked for a rewrite.
 ///
 /// npm retires the `binPaths` of the actual Link. `loadVirtual` gives it the Hidden Lockfile's
 /// target entry, and a tree read from disk the `package.json`, whose bins are
@@ -281,7 +298,7 @@ fn relink_in_place(
     old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
     node: &PlannedNode,
     link_target: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Relink, String> {
     let loc = node.path.as_str();
     let changes = || format!("link `{loc}` changes");
     if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
@@ -316,7 +333,17 @@ fn relink_in_place(
     if !is_symlink || !resolves {
         return Err(format!("link `{loc}` doesn't point at `{link_target}`"));
     }
-    Ok(retired)
+    // `[_symlink]` writes `relative(dirname(link.path), target.realpath)`, which is this text
+    // since every folder above `loc` is a real one (`RealDirs`).
+    let parent = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let expected = crate::bin_links::relative_posix_path(parent, link_target);
+    // Compared as bytes: `Path` equality ignores a `.` component and a trailing `/`.
+    let rewrite = !fs::read_link(cwd.join(loc))
+        .is_ok_and(|text| text.as_os_str() == std::ffi::OsStr::new(&expected));
+    Ok(Relink {
+        retired_bins: retired,
+        rewrite,
+    })
 }
 
 /// What an in-place update of an existing `install-strategy=linked` tree changes, as npm's reify
@@ -1060,6 +1087,7 @@ mod tests {
             .into(),
             retired_bins: BTreeSet::new(),
             relinked: BTreeSet::new(),
+            rewritten: BTreeSet::new(),
         };
         assert_eq!(
             delta.top_materialized(),
@@ -1524,6 +1552,12 @@ mod tests {
                 let old = lock.packages.as_ref().unwrap();
                 relink_in_place(dir, old, node, "packages/ws")
             };
+            let kept = |bins: &[&str], rewrite: bool| {
+                Ok(Relink {
+                    retired_bins: bins.iter().map(|bin| (*bin).to_owned()).collect(),
+                    rewrite,
+                })
+            };
 
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
@@ -1533,7 +1567,7 @@ mod tests {
             // `package.json` dropped `old`; nothing is at `.bin/old`.
             assert_eq!(
                 check(dir, &dropped, &link(WS, "packages/ws", &[])),
-                Ok(vec!["node_modules/.bin/old".to_owned()])
+                kept(&["node_modules/.bin/old"], false)
             );
             // Both name `tool`, so npm retires it whichever it reads.
             write_link(dir, "node_modules/.bin/tool", "packages/ws/cli.js");
@@ -1543,7 +1577,7 @@ mod tests {
                     &hidden(r#","bin":{"tool":"cli.js"}"#),
                     &link(WS, "packages/ws", &["tool"])
                 ),
-                Ok(vec!["node_modules/.bin/tool".to_owned()])
+                kept(&["node_modules/.bin/tool"], false)
             );
             // Another package's `.bin/old`, which only the Hidden Lockfile names.
             write_link(dir, "node_modules/.bin/old", "node_modules/other/cli.js");
@@ -1553,6 +1587,26 @@ mod tests {
 
             // A target other than the Hidden Lockfile's is a real change.
             assert!(check(dir, &dropped, &link(WS, "packages/other", &[])).is_err());
+
+            // Other text for the same folder stays in place, and npm's relative path replaces it.
+            let real = fs::canonicalize(dir).unwrap();
+            for text in [
+                real.join("packages/ws").into_os_string(),
+                "../packages/./ws".into(),
+                "../packages/ws/".into(),
+                "./../packages/ws".into(),
+                "../node_modules/../packages/ws".into(),
+            ] {
+                fs::remove_file(dir.join(WS)).unwrap();
+                symlink(&text, dir.join(WS)).unwrap();
+                assert_eq!(
+                    check(dir, &dropped, &link(WS, "packages/ws", &[])),
+                    kept(&["node_modules/.bin/old"], true),
+                    "{text:?}"
+                );
+            }
+            fs::remove_file(dir.join(WS)).unwrap();
+            write_link(dir, WS, "packages/ws");
 
             // A symlink that points elsewhere, or a folder, is one npm replaces.
             fs::remove_file(dir.join(WS)).unwrap();

@@ -1461,8 +1461,24 @@ fn verify_single_entry(
             if !ft.is_symlink() {
                 return false;
             }
-            fs::read_link(entry.path())
+            let path = entry.path();
+            if fs::read_link(&path)
                 .is_ok_and(|actual| actual.to_string_lossy().replace('\\', "/") == *expected_target)
+            {
+                return true;
+            }
+            // npm compares realpaths, so other text for the same folder, such as an absolute
+            // path, is up to date too. Only a link npm didn't write pays for the two lookups.
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            match (
+                fs::canonicalize(&path),
+                fs::canonicalize(parent.join(expected_target)),
+            ) {
+                (Ok(live), Ok(target)) => live == target,
+                _ => false,
+            }
         }
     }
 }

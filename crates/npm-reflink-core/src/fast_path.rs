@@ -3120,6 +3120,35 @@ fn publish_in_place(
         publish_tx.push(handle);
         touched_dirs.insert(parent.to_path_buf());
     }
+    // A kept workspace link whose symlink text isn't npm's gets npm's relative path, swapped in
+    // like a package so a rollback restores the old symlink.
+    for loc in &delta.rewritten {
+        let link_target = full.nodes.iter().find_map(|node| match &node.kind {
+            PlannedNodeKind::Link { link_target } if node.path == *loc => Some(link_target),
+            _ => None,
+        });
+        let live = cwd.join(loc);
+        let (Some(link_target), Some(parent)) = (link_target, live.parent()) else {
+            return Err(FastPathError::Io {
+                operation: "stage_swap",
+                path: live,
+                source: io::Error::new(io::ErrorKind::InvalidInput, "link is not in the plan"),
+            });
+        };
+        let parent_posix = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
+        create_dir_symlink(
+            Path::new(&relative_posix_path(parent_posix, link_target)),
+            &beside,
+        )?;
+        staging_guard.track(format!("link:{loc}"), beside.clone());
+        let handle = materializer
+            .stage_swap(&beside, &live, false, None)
+            .map_err(io_err("stage_swap", &live))?;
+        staging_guard.take(&format!("link:{loc}"));
+        publish_tx.push(handle);
+        touched_dirs.insert(parent.to_path_buf());
+    }
     for loc in delta.top_removed() {
         let live = cwd.join(loc);
         let Some(parent) = live.parent().map(Path::to_path_buf) else {
