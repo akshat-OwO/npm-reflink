@@ -8000,9 +8000,22 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
     .unwrap();
 
     // 2. Target with its own `node_modules` listed in lockfile falls back.
+    fs::write(
+        tmp.path().join("vendor/code/package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@demo/code",
+            "version": "0.1.0",
+            "dependencies": { "sub": "1.0.0" },
+            "bin": { "demo-code": "bin/cli.js" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let mut with_nm = lock.clone();
+    with_nm["packages"]["vendor/code"]["dependencies"] = json!({ "sub": "1.0.0" });
     with_nm["packages"]["vendor/code/node_modules/sub"] = json!({
         "version": "1.0.0",
+        "dev": true,
         "resolved": "https://registry.npmjs.org/sub/-/sub-1.0.0.tgz",
         "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
     });
@@ -8011,12 +8024,18 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         serde_json::to_string_pretty(&with_nm).unwrap(),
     )
     .unwrap();
-    assert!(matches!(
-        eval(tmp.path()).decision,
-        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
-    ));
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ),
+        "{decision:?}"
+    );
+    write_target(json!({}));
 
-    // 3. Unreferenced entry outside `node_modules` keeps reporting `InvalidLocation`.
+    // 3. An unreferenced entry outside `node_modules` falls back: nothing reaches it, so npm
+    //    prunes it, and it is no link target either.
     let mut stray = lock.clone();
     stray["packages"]["vendor/unlinked"] = json!({ "name": "stray", "version": "1.0.0" });
     fs::write(
@@ -8024,11 +8043,17 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         serde_json::to_string_pretty(&stray).unwrap(),
     )
     .unwrap();
-    assert!(matches!(
-        eval(tmp.path()).decision,
-        Eligibility::Ineligible(IneligibleReason::InvalidLocation { ref path, .. })
-            if path == "vendor/unlinked"
-    ));
+    let decision = eval(tmp.path()).decision;
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(
+                IneligibleReason::InvalidLocation { path, .. }
+                    | IneligibleReason::ExtraneousPackage { path, .. }
+            ) if path == "vendor/unlinked"
+        ),
+        "{decision:?}"
+    );
 
     // 4. Target normalized path escaping root falls back.
     let mut escaping = lock.clone();
@@ -8326,4 +8351,211 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         ),
         "expected NonRegistryResolved for a remote alias, got {alias:?}"
     );
+}
+
+/// The lockfile `npm install --package-lock-only` (npm 12.2.3) writes for a root that depends on
+/// `file:vendor/code`, whose only `devDependencies` entry is `extra: file:../extra`.
+const DEV_LINK_LOCK: &str = r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "dependencies": {
+        "@demo/code": "file:vendor/code"
+      }
+    },
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "node_modules/extra": {
+      "resolved": "vendor/extra",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}
+"#;
+
+/// The Hidden Lockfile npm 12.2.3 writes for [`DEV_LINK_LOCK`], without and with `--omit=dev`.
+const DEV_LINK_HIDDEN: [&str; 2] = [
+    r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "node_modules/extra": {
+      "resolved": "vendor/extra",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}"#,
+    r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "node_modules/@demo/code": {
+      "resolved": "vendor/code",
+      "link": true
+    },
+    "vendor/code": {
+      "name": "@demo/code",
+      "version": "0.1.0",
+      "devDependencies": {
+        "extra": "file:../extra"
+      }
+    },
+    "vendor/extra": {
+      "version": "2.0.0",
+      "dev": true,
+      "bin": {
+        "extra": "cli.js"
+      }
+    }
+  }
+}"#,
+];
+
+/// Arborist loads the `devDependencies` of every link target outside `node_modules` (`isTop`),
+/// not only of the root and workspaces. `vendor/code` reaches the link `node_modules/extra` only
+/// through one, so without that edge the link had no incoming spec and the install fell back.
+#[test]
+fn a_link_target_outside_node_modules_loads_its_dev_dependencies() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("vendor/code")).unwrap();
+    fs::create_dir_all(root.join("vendor/extra")).unwrap();
+    let root_manifest = json!({"name": "root", "version": "1.0.0", "dependencies": {"@demo/code": "file:vendor/code"}});
+    fs::write(root.join("package.json"), root_manifest.to_string()).unwrap();
+    fs::write(
+        root.join("vendor/code/package.json"),
+        r#"{"name":"@demo/code","version":"0.1.0","devDependencies":{"extra":"file:../extra"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("vendor/extra/package.json"),
+        r#"{"name":"extra","version":"2.0.0","bin":{"extra":"cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("vendor/extra/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    fs::write(root.join("package-lock.json"), DEV_LINK_LOCK).unwrap();
+    let manifests = ProjectManifests::load_from_dir(root).unwrap();
+    let link = |plan: &npm_reflink_core::eligibility::Plan, path: &str| {
+        let node = plan.nodes.iter().find(|n| n.path == path);
+        node.map(|n| match &n.kind {
+            PlannedNodeKind::Link { link_target } => (link_target.clone(), n.dev),
+            other => panic!("{path}: {other:?}"),
+        })
+    };
+    let hidden = |plan: &npm_reflink_core::eligibility::Plan| -> String {
+        npm_reflink_core::hidden_lockfile::format_hidden_lockfile(DEV_LINK_LOCK, plan, &manifests)
+            .unwrap()
+    };
+
+    for version in ["10.9.4", "12.2.3"] {
+        for cmd in ["ci", "install"] {
+            let decision = evaluate_extraneous_project(root, version, &[cmd]);
+            let Eligibility::Eligible(plan) = &decision else {
+                panic!("npm {version} {cmd}: {decision:?}");
+            };
+            assert_eq!(
+                link(plan, "node_modules/@demo/code"),
+                Some(("vendor/code".to_owned(), false))
+            );
+            assert_eq!(
+                link(plan, "node_modules/extra"),
+                Some(("vendor/extra".to_owned(), true))
+            );
+            let extra = plan
+                .nodes
+                .iter()
+                .find(|n| n.path == "node_modules/extra")
+                .unwrap();
+            assert_eq!(extra.bins.get("extra").map(String::as_str), Some("cli.js"));
+            assert_eq!(
+                hidden(plan).trim_end(),
+                DEV_LINK_HIDDEN[0],
+                "npm {version} {cmd}"
+            );
+        }
+
+        let decision = evaluate_extraneous_project(root, version, &["ci", "--omit=dev"]);
+        let Eligibility::Eligible(plan) = &decision else {
+            panic!("npm {version} ci --omit=dev: {decision:?}");
+        };
+        assert!(link(plan, "node_modules/@demo/code").is_some());
+        assert_eq!(link(plan, "node_modules/extra"), None);
+        assert!(plan.omitted.contains("node_modules/extra"));
+        assert_eq!(hidden(plan).trim_end(), DEV_LINK_HIDDEN[1], "npm {version}");
+    }
+
+    // The target gets no root privileges: under `allow-directory=root` its directory edge still
+    // falls back, as for a target without `devDependencies`.
+    fs::write(root.join(".npmrc"), "allow-directory=root\n").unwrap();
+    let decision = evaluate_extraneous_project(root, "12.2.3", &["ci"]);
+    assert!(
+        matches!(
+            &decision,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { key, path, .. })
+                if key == "allow-directory" && path.as_deref() == Some("node_modules/extra")
+        ),
+        "{decision:?}"
+    );
+    fs::remove_file(root.join(".npmrc")).unwrap();
+
+    // A registry package in `node_modules` is no top node: a `devDependencies` entry nothing
+    // resolves stays out of the graph instead of failing the install.
+    let mut lock: serde_json::Value = serde_json::from_str(DEV_LINK_LOCK).unwrap();
+    lock["packages"][""]["dependencies"]["reg"] = json!("1.0.0");
+    let mut reg = registry_entry("reg", "1.0.0");
+    reg["devDependencies"] = json!({"ghost": "1.0.0"});
+    lock["packages"]["node_modules/reg"] = reg;
+    fs::write(
+        root.join("package-lock.json"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    let mut with_reg = root_manifest;
+    with_reg["dependencies"]["reg"] = json!("1.0.0");
+    fs::write(root.join("package.json"), with_reg.to_string()).unwrap();
+    let decision = evaluate_extraneous_project(root, "12.2.3", &["ci"]);
+    assert!(matches!(decision, Eligibility::Eligible(_)), "{decision:?}");
 }

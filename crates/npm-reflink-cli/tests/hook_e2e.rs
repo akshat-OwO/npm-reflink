@@ -8727,6 +8727,108 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     }
 }
 
+/// A link target outside `node_modules` is a top node in Arborist, so its `devDependencies` count:
+/// the root depends on `file:vendor/code`, whose only `devDependencies` entry links
+/// `vendor/extra`. npm writes the lockfile; `npm ci` (with and without `--omit=dev`) and
+/// `npm install` then take the Fast-Path and end like plain npm, Hidden Lockfile included.
+#[test]
+fn real_npm_link_target_dev_dependencies_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let write_sources = |dir: &Path| {
+        fs::create_dir_all(dir.join("vendor/code")).unwrap();
+        fs::create_dir_all(dir.join("vendor/extra")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","dependencies":{"@demo/code":"file:vendor/code"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/code/package.json"),
+            r#"{"name":"@demo/code","version":"0.1.0","devDependencies":{"extra":"file:../extra"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vendor/extra/package.json"),
+            r#"{"name":"extra","version":"2.0.0","bin":{"extra":"cli.js"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("vendor/extra/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    };
+    let template = TempDir::new().unwrap();
+    write_sources(template.path());
+    let out = isolated_npm_cmd(template.path(), scratch.path(), cache.path())
+        .args(["install", "--package-lock-only", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = fs::read_to_string(template.path().join("package-lock.json")).unwrap();
+    assert!(lock.contains(r#""resolved": "vendor/extra""#), "{lock}");
+
+    for args in [&["ci"][..], &["ci", "--omit=dev"][..], &["install"][..]] {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for dir in [v_dir.path(), h_dir.path()] {
+            write_sources(dir);
+            fs::write(dir.join("package-lock.json"), &lock).unwrap();
+        }
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            v_out.status.success(),
+            "plain npm {args:?}: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(h_out.status.success(), "hooked npm {args:?}: {h_err}");
+        assert!(h_err.contains("fast-path status=done"), "{args:?}: {h_err}");
+        // The targets too: npm makes the `bin` of a linked target executable in place.
+        for tree in ["node_modules", "vendor"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.path().join(tree)),
+                &snapshot_tree(&h_dir.path().join(tree)),
+                npm_major < 11,
+            );
+        }
+        for file in ["node_modules/.package-lock.json", "package-lock.json"] {
+            assert_eq!(
+                fs::read_to_string(h_dir.path().join(file)).unwrap(),
+                fs::read_to_string(v_dir.path().join(file)).unwrap(),
+                "{file} after {args:?}"
+            );
+        }
+        assert_eq!(
+            h_dir.path().join("node_modules/extra").exists(),
+            args.len() == 1,
+            "{args:?}"
+        );
+    }
+}
+
 /// Lockfile entries with unnormalized `bin` fields (`./vitest.mjs`, backslashes, `.`/`..`,
 /// string/array `bin`, key normalization, unsorted keys, empty `{}`/`""`, and invalid `"."`
 /// targets): verifies byte-for-byte parity with plain npm across `npm ci`, fresh `npm install`

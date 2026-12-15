@@ -7562,7 +7562,7 @@ fn build_lockfile_graph<'a>(
         if entry.link {
             continue;
         }
-        let is_top = loc_str.is_empty() || workspace_paths.contains(loc_str);
+        let is_top = is_top_node(loc_str, workspace_paths);
 
         for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
             // `resolve_dep_location`: the nearest entry named `dep_name`, or a link's target.
@@ -7605,8 +7605,15 @@ fn resolve_link_target_index(locs: &[&str], entry: &LockfilePackage<'_>) -> Opti
         .ok()
 }
 
+/// Whether Arborist loads the `devDependencies` of the node at `loc` (`node.isTop`): the root, a
+/// workspace, or any other link target outside `node_modules`, which `loadVirtual` gives no
+/// parent. Registry packages always sit in `node_modules`, so their `devDependencies` never count.
+pub(crate) fn is_top_node(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
+    loc.is_empty() || workspace_paths.contains(loc) || !is_inside_node_modules(loc)
+}
+
 /// Computes a node's edges out as `name -> (spec, optional)` (`node.js#L894-L947`): later
-/// dependency types replace earlier ones, only top nodes (the root and workspaces) load
+/// dependency types replace earlier ones, only top nodes ([`is_top_node`]) load
 /// `devDependencies`, and `legacy_peer_deps` omits `peerDependencies` (`node.js#L911`).
 pub(crate) fn edge_specs<'a>(
     entry: &'a LockfilePackage<'a>,
@@ -7792,9 +7799,9 @@ fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
         }
 
         // Collect outgoing non-peer edges in Arborist's priority order (`node.js#L926-L951`):
-        // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (root & workspaces).
+        // `workspace` (never overwritten) -> `prod` -> `optional` -> `dev` (top nodes).
         let node_edges = edges[i].get_or_insert_with(|| {
-            let is_top = loc.is_empty() || workspace_paths.contains(loc);
+            let is_top = is_top_node(loc, workspace_paths);
             let mut edges_out: BTreeMap<&'a str, (bool, bool, usize)> = BTreeMap::new();
             if loc.is_empty() {
                 for (&ws_name, &link) in &workspace_links {

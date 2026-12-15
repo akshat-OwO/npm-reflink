@@ -139,7 +139,7 @@ pub(crate) fn computed_extraneous<'a>(
             }
             continue;
         }
-        let is_top = loc.is_empty() || workspace_paths.contains(loc);
+        let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         for (name, peer_optional) in edges_out(entry, is_top, legacy_peer_deps) {
             if peer_optional && rule == PeerOptionalRule::Ignored {
                 continue;

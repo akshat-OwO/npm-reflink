@@ -284,7 +284,7 @@ fn has_deps(
     legacy_peer_deps: bool,
 ) -> bool {
     packages.get(loc).is_some_and(|entry| {
-        let is_top = loc.is_empty() || workspace_paths.contains(loc);
+        let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         !entry.link && !edge_specs(entry, is_top, legacy_peer_deps).is_empty()
     })
 }
@@ -400,7 +400,7 @@ fn propagate_contexts<'a>(
             }
             continue;
         }
-        let is_top = loc.is_empty() || workspace_paths.contains(loc);
+        let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         for (name, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
             let edge_ctx = tree.edge_rule(ctx, name, raw_spec)?;
             if !matches_raw_spec {
