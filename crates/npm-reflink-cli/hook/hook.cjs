@@ -415,16 +415,82 @@ function writeInterrupted(startedAt, state, { color = true, silent = false } = {
   }
 }
 
+// The `npm warn <title>` prefix of npm's display: `npm` bold, `warn` yellow, the title bright
+// blue, when `paint`.
+function warnPrefix(title, paint) {
+  return paint
+    ? ['\x1b[1mnpm\x1b[22m', '\x1b[33mwarn\x1b[39m', `\x1b[94m${title}\x1b[39m`]
+    : ['npm', 'warn', title];
+}
+
 // Writes `npm warn deprecated <id>: <message>` to stderr the way npm's display does, for when
 // npm hasn't loaded: `npm` bold, `warn` yellow, `deprecated` bright blue, when stderr is a TTY
 // and color is on.
 function writeDeprecations(deprecations, color) {
   const paint = color && process.stderr.isTTY && !process.env.NO_COLOR;
-  const prefix = paint
-    ? '\x1b[1mnpm\x1b[22m \x1b[33mwarn\x1b[39m \x1b[94mdeprecated\x1b[39m'
-    : 'npm warn deprecated';
+  const prefix = warnPrefix('deprecated', paint).join(' ');
   for (const { id, message } of deprecations) {
     process.stderr.write(`${prefix} ${id}: ${message}\n`);
+  }
+}
+
+// The `engineWarnings` a Fast-Path result lists: what Arborist's `#checkEngineAndPlatform` logs
+// for each node whose `engines` the runtime fails, without `engine-strict`, as the arguments of its
+// `log.warn('EBADENGINE', 'Unsupported engine', { package, required, current })`. `required`
+// keeps the key order of the lockfile or `package.json`, as npm prints it.
+function resultEngineWarnings(result) {
+  if (!Array.isArray(result.engineWarnings)) {
+    return [];
+  }
+  const out = [];
+  for (const w of result.engineWarnings) {
+    if (!w || typeof w.requiredJson !== 'string') {
+      continue;
+    }
+    let required;
+    try {
+      required = JSON.parse(w.requiredJson);
+    } catch {
+      continue;
+    }
+    const str = (v) => (typeof v === 'string' ? v : undefined);
+    out.push([
+      'Unsupported engine',
+      { package: str(w.id), required, current: { node: str(w.node), npm: str(w.npm) } },
+    ]);
+  }
+  return out;
+}
+
+// Writes the `EBADENGINE` warnings to stderr the way npm's display does, for when npm hasn't
+// loaded: npm's own `lib/utils/format.js` lays out and cleans the lines, with its colors when
+// stderr is a TTY and color is on.
+function writeEngineWarnings(npmDir, warnings, color) {
+  if (warnings.length === 0) {
+    return;
+  }
+  const paint = Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+  const prefix = warnPrefix('EBADENGINE', paint);
+  let format;
+  try {
+    format = require(require('node:path').join(npmDir, 'lib', 'utils', 'format.js'))
+      .formatWithOptions;
+  } catch {
+    format = null;
+  }
+  for (const args of warnings) {
+    if (typeof format === 'function') {
+      process.stderr.write(format({ colors: paint, prefix }, ...args));
+      continue;
+    }
+    const head = prefix.join(' ');
+    const text = require('node:util').formatWithOptions({ colors: paint }, ...args);
+    process.stderr.write(
+      text
+        .split(/\r?\n/)
+        .map((l) => `${head}${l ? ' ' : ''}${l}\n`)
+        .join(''),
+    );
   }
 }
 
@@ -11898,12 +11964,17 @@ function installExtractHook(
     const deprecations = showsWarnings(result.loglevel || 'notice')
       ? resultDeprecations(result, () => npmTextCleaner(npmDir))
       : [];
+    // npm logs these building the ideal tree, before anything it installs.
+    const engineWarnings = resultEngineWarnings(result);
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
         options;
       // The summary takes the progress display's place.
       if (ui) {
         ui.close();
+      }
+      if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
+        writeEngineWarnings(npmDir, engineWarnings, colorNow);
       }
       const write = options.write || ((line) => process.stdout.write(`${line}\n`));
       const mode = installUiMode({ silent: silentNow, color: colorNow });
@@ -12090,6 +12161,10 @@ function installExtractHook(
           }
 
           process.env.npm_command = parsed.command;
+          // What Arborist would have logged building the ideal tree, through npm's log.
+          for (const args of engineWarnings) {
+            log.warn('EBADENGINE', ...args);
+          }
           // What pacote would have logged extracting the Git dependencies, through npm's log.
           for (const message of gitWarnings) {
             log.warn(message);

@@ -876,6 +876,38 @@ fn npm10_toggle_ends_applied<'a>(
     current_len == target.len() && reloads.is_multiple_of(2)
 }
 
+/// Whether `depValid` accepts the locked package at `loc` for `spec`, or `None` when `spec` is not
+/// a registry range, `*`, or `npm:` alias this module models (a tag, git, file or URL spec).
+pub(crate) fn registry_spec_valid(
+    loc: &str,
+    entry: &LockfilePackage<'_>,
+    spec: &str,
+) -> Option<bool> {
+    dep_valid(loc, entry, &parse_dep_spec(spec)?).ok()
+}
+
+/// Every spec a root `overrides` rule can give an edge, by package name, with `$name` references
+/// resolved. A rule whose value is `*` leaves the edge's own spec. `None` when the overrides fall
+/// outside the subset this module reads, which [`verify_root_overrides`] reports.
+pub(crate) fn override_specs(root: &Manifest<'_>) -> Option<BTreeMap<String, Vec<String>>> {
+    let mut specs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(raw) = root.overrides.as_ref() else {
+        return Some(specs);
+    };
+    let Some(tree) = OverrideTree::build(raw, root).ok()? else {
+        return Some(specs);
+    };
+    for set in tree.sets.iter().skip(1).filter(|set| !set.inert) {
+        if let Some((spec, _)) = &set.spec {
+            specs
+                .entry(set.name.clone())
+                .or_default()
+                .push(spec.clone());
+        }
+    }
+    Some(specs)
+}
+
 /// Mirrors `depValid` (`workspaces/arborist/lib/dep-valid.js`) for registry specs. An alias must
 /// also name the locked package, which npm does not check.
 fn dep_valid(

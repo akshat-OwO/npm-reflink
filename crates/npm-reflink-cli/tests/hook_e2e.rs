@@ -7973,6 +7973,67 @@ fn real_npm_ci_and_install_engine_strict_dev_engines_and_optional_pruning_parity
         "expected Fast-Path done with --no-engine-strict on compatible package, got: {h_nostrict_ok_stderr}"
     );
 
+    // 2a. With `engine-strict` unset, the incompatible package stays on the Fast-Path, which
+    //     prints npm's `EBADENGINE` warning with `required` in the lockfile's key order (`npm`
+    //     before `node`), on the fresh install and on the no-op repeat.
+    let lock_warn = lock_bad.replace(
+        r#""engines":{"node":">=999.0.0"}"#,
+        r#""engines":{"npm":">=1.0.0","node":">=999.0.0"}"#,
+    );
+    assert_ne!(lock_warn, lock_bad, "fixture must reorder `engines`");
+    let v_warn = TempDir::new().unwrap();
+    let h_warn = TempDir::new().unwrap();
+    for dir in [v_warn.path(), h_warn.path()] {
+        fs::write(dir.join("package.json"), &root_bad).unwrap();
+        fs::write(dir.join("package-lock.json"), &lock_warn).unwrap();
+        fs::write(dir.join(".npmrc"), &registry_line).unwrap();
+    }
+    let ebadengine = |stderr: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(stderr)
+            .lines()
+            .filter(|l| l.starts_with("npm warn EBADENGINE"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let v_warn_out = isolated_npm_cmd(v_warn.path(), scratch.path(), cache.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(v_warn_out.status.success());
+    let v_warn_lines = ebadengine(&v_warn_out.stderr);
+    assert!(
+        v_warn_lines
+            .iter()
+            .any(|l| l.contains("required: { npm: '>=1.0.0', node: '>=999.0.0' }")),
+        "vanilla npm must warn: {v_warn_lines:?}"
+    );
+    for args in [["ci"], ["install"]] {
+        let h_warn_out = hooked_npm_cmd(
+            h_warn.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(args)
+        .args(["--offline", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        let h_warn_stderr = String::from_utf8_lossy(&h_warn_out.stderr);
+        let status = if args == ["ci"] { "done" } else { "noop" };
+        assert!(
+            h_warn_out.status.success()
+                && h_warn_stderr.contains(&format!("fast-path status={status}")),
+            "expected Fast-Path {status} with engine-strict unset, got: {h_warn_stderr}"
+        );
+        assert_eq!(
+            ebadengine(&h_warn_out.stderr),
+            v_warn_lines,
+            "npm {args:?}: EBADENGINE warnings differ from plain npm"
+        );
+    }
+
     // 2b. `--engine-strict --omit=dev` with an incompatible devDependency: npm 10 rejects it
     //     with `EBADENGINE` (so Fast-Path must fall back), whereas npm 11+ skips omitted
     //     dependencies (so Fast-Path takes `status=done`).
@@ -8725,6 +8786,262 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     } else {
         compare(&["ci", "--install-strategy=linked"], None, "fallback");
     }
+}
+
+/// What `buildIdealTree` changes in a lockfile it loads, on the active npm: it recomputes the
+/// dependency flags (a workspace listing `kind` in both `dependencies` and `devDependencies` makes
+/// `kind` `dev`, which the lockfile records as prod), and it resolves an invalid edge of a
+/// workspace again, whose `PlaceDep` keeps the root's copy and dedupes the tree below it. The
+/// Fast-Path Install takes npm's flags (`--omit=dev` too) and leaves the invalid edge to npm.
+#[test]
+fn real_npm_recomputed_flags_and_invalid_workspace_edge_parity() {
+    let Some(npm_major) = npm_major_version() else {
+        eprintln!("skipping: npm not available on PATH");
+        return;
+    };
+    let ci_recomputes = common::active_npm_ci_prunes_extraneous();
+
+    let pkg = |name: &str, version: &str, extra: &str| {
+        build_tgz(&[
+            (
+                "package.json",
+                format!(r#"{{"name":"{name}","version":"{version}"{extra}}}"#).as_bytes(),
+                0o644,
+            ),
+            (
+                "index.js",
+                format!("module.exports = '{name}';\n").as_bytes(),
+                0o644,
+            ),
+        ])
+    };
+    let tarballs = [
+        (
+            "dep",
+            "1.0.0",
+            pkg("dep", "1.0.0", r#","dependencies":{"shared":"^1.0.0"}"#),
+        ),
+        ("shared", "1.0.0", pkg("shared", "1.0.0", "")),
+        ("kind", "1.0.0", pkg("kind", "1.0.0", "")),
+        ("inner", "1.0.0", pkg("inner", "1.0.0", "")),
+        ("inner", "2.0.0", pkg("inner", "2.0.0", "")),
+    ];
+    let tgz_path = |name: &str, version: &str| format!("/{name}/-/{name}-{version}.tgz");
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes: BTreeMap<String, Vec<u8>> = tarballs
+            .iter()
+            .map(|(name, version, (tgz, _))| (tgz_path(name, version), tgz.clone()))
+            .collect();
+        // `PlaceDep` asks for the manifest of the edge it resolves again.
+        let mut versions = serde_json::Map::new();
+        for (name, version, (_, int)) in &tarballs {
+            if *name == "inner" {
+                versions.insert(
+                    (*version).to_owned(),
+                    serde_json::json!({
+                        "name": name,
+                        "version": version,
+                        "dist": {
+                            "tarball": format!("{base}{}", tgz_path(name, version)),
+                            "integrity": int.to_sri(),
+                        },
+                    }),
+                );
+            }
+        }
+        let packument = serde_json::json!({
+            "name": "inner",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": versions,
+        });
+        routes.insert("/inner".to_owned(), packument.to_string().into_bytes());
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for (_, _, (tgz, int)) in &tarballs {
+        write_cacache_blob(cache.path(), int, tgz);
+    }
+    let entry = |name: &str, version: &str| {
+        let (_, _, (_, int)) = tarballs
+            .iter()
+            .find(|(n, v, _)| *n == name && *v == version)
+            .unwrap();
+        serde_json::json!({
+            "version": version,
+            "resolved": reg.url(&tgz_path(name, version)),
+            "integrity": int.to_sri(),
+        })
+    };
+    let mut dep = entry("dep", "1.0.0");
+    dep["dependencies"] = serde_json::json!({ "shared": "^1.0.0" });
+    let npmrc = format!("registry={}/\n", reg.url(""));
+
+    // `(root package.json, workspace package.json, lockfile)`.
+    let flags_project = {
+        let root = r#"{"name":"flags-app","version":"1.0.0","workspaces":["packages/w"],"dependencies":{"dep":"1.0.0"}}"#;
+        let ws = r#"{"name":"w","version":"1.0.0","dependencies":{"kind":"1.0.0"},"devDependencies":{"kind":"1.0.0"}}"#;
+        let lock = serde_json::json!({
+            "name": "flags-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "flags-app",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/w"],
+                    "dependencies": { "dep": "1.0.0" }
+                },
+                "node_modules/dep": dep.clone(),
+                "node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/w": { "resolved": "packages/w", "link": true },
+                "packages/w": {
+                    "version": "1.0.0",
+                    "dependencies": { "kind": "1.0.0" },
+                    "devDependencies": { "kind": "1.0.0" }
+                },
+                // npm computes `dev`: the workspace's `dev` edge replaces its prod edge.
+                "packages/w/node_modules/kind": entry("kind", "1.0.0")
+            }
+        });
+        (root, ws, npm_lockfile_text(&lock))
+    };
+    let dedupe_project = {
+        let root = r#"{"name":"dedupe-app","version":"1.0.0","workspaces":["packages/w"],"dependencies":{"dep":"1.0.0","inner":"1.0.0","shared":"1.0.0"}}"#;
+        let ws = r#"{"name":"w","version":"1.0.0","devDependencies":{"inner":"^1.0.0"}}"#;
+        let mut stale = entry("inner", "2.0.0");
+        stale["dev"] = serde_json::Value::Bool(true);
+        let lock = serde_json::json!({
+            "name": "dedupe-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "dedupe-app",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/w"],
+                    "dependencies": { "dep": "1.0.0", "inner": "1.0.0", "shared": "1.0.0" }
+                },
+                "node_modules/dep": dep.clone(),
+                // A duplicate of the root's `shared`, which `pruneDedupable` removes.
+                "node_modules/dep/node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/inner": entry("inner", "1.0.0"),
+                "node_modules/shared": entry("shared", "1.0.0"),
+                "node_modules/w": { "resolved": "packages/w", "link": true },
+                "packages/w": { "version": "1.0.0", "devDependencies": { "inner": "^1.0.0" } },
+                // `inner@2.0.0` doesn't satisfy the workspace's `^1.0.0`.
+                "packages/w/node_modules/inner": stale
+            }
+        });
+        (root, ws, npm_lockfile_text(&lock))
+    };
+    let write = |dir: &Path, (root, ws, lock): &(&str, &str, String)| {
+        fs::create_dir_all(dir.join("packages/w")).unwrap();
+        fs::write(dir.join("package.json"), root).unwrap();
+        fs::write(dir.join("packages/w/package.json"), ws).unwrap();
+        fs::write(dir.join("package-lock.json"), lock).unwrap();
+        fs::write(dir.join(".npmrc"), &npmrc).unwrap();
+    };
+
+    // Runs `args` with plain npm and with the hook on fresh copies of `project`, checks both end
+    // the same way, and returns the hooked run's stderr and the plain project.
+    let compare = |project: &(&str, &str, String), args: &[&str]| {
+        let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        write(v_dir.path(), project);
+        write(h_dir.path(), project);
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--no-audit", "--no-fund"]);
+        let v_out = isolated_npm_cmd(v_dir.path(), scratch.path(), cache.path())
+            .args(&full)
+            .output()
+            .unwrap();
+        let h_out = hooked_npm_cmd(
+            h_dir.path(),
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+        .args(&full)
+        .output()
+        .unwrap();
+        let v_err = String::from_utf8_lossy(&v_out.stderr).into_owned();
+        let h_err = String::from_utf8_lossy(&h_out.stderr).into_owned();
+        assert!(v_out.status.success(), "plain npm {args:?} failed: {v_err}");
+        assert!(
+            h_out.status.success(),
+            "hooked npm {args:?} failed: {h_err}"
+        );
+        // The summary without its timing (`added 4 packages in 22ms`).
+        let summary = |out: &std::process::Output| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find(|l| l.starts_with("added"))
+                .and_then(|l| l.split(" in ").next())
+                .map(str::to_owned)
+        };
+        assert_eq!(summary(&h_out), summary(&v_out), "{args:?} summary");
+        for tree in ["node_modules", "packages/w/node_modules"] {
+            assert_trees_match_npm(
+                &snapshot_tree(&v_dir.path().join(tree)),
+                &snapshot_tree(&h_dir.path().join(tree)),
+                npm_major < 11,
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(h_dir.path().join("package-lock.json")).unwrap(),
+            fs::read_to_string(v_dir.path().join("package-lock.json")).unwrap(),
+            "package-lock.json differs after {args:?}"
+        );
+        (h_err, v_dir)
+    };
+    let kind = "packages/w/node_modules/kind";
+
+    // 1. `npm ci` takes the Fast-Path with npm's flags in the Hidden Lockfile.
+    let (h_err, v_dir) = compare(&flags_project, &["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    let hidden: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(v_dir.path().join("node_modules/.package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        hidden["packages"][kind]["dev"] == serde_json::Value::Bool(true),
+        ci_recomputes,
+        "npm records the flags it computes (recomputes: {ci_recomputes}): {hidden}"
+    );
+
+    // 2. `--omit=dev` leaves out what npm computes as `dev`.
+    let (h_err, v_dir) = compare(&flags_project, &["ci", "--omit=dev"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    assert_eq!(v_dir.path().join(kind).exists(), !ci_recomputes);
+
+    // 3. `npm install` saves npm's flags in `package-lock.json`: only Arborist's own tree goes to
+    //    the Fast-Path.
+    let (h_err, v_dir) = compare(&flags_project, &["install"]);
+    assert!(
+        !h_err.contains("fast-path status=done") || h_err.contains("post-resolve fast-path"),
+        "{h_err}"
+    );
+    let saved = fs::read_to_string(v_dir.path().join("package-lock.json")).unwrap();
+    assert_ne!(saved, flags_project.2, "npm saves the flags it computes");
+
+    // 4. The invalid workspace edge: npm keeps the root's `inner` and dedupes `shared` under
+    //    `dep`; the hook leaves the install to npm.
+    let (h_err, v_dir) = compare(&dedupe_project, &["ci"]);
+    assert!(
+        !v_dir
+            .path()
+            .join("node_modules/dep/node_modules/shared")
+            .exists(),
+        "npm dedupes the tree it resolves again"
+    );
+    assert!(!h_err.contains("fast-path status=done"), "{h_err}");
 }
 
 /// A link target outside `node_modules` is a top node in Arborist, so its `devDependencies` count:

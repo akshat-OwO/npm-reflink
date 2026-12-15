@@ -220,6 +220,10 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                     let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
                         || bin_mode.normalizes(plan, node);
                     apply_hidden_entry_bin(obj, &node.bins, normalize);
+                    // npm writes the flags its `calcDepFlags` computed, not the lockfile's.
+                    if let Some(flags) = plan.recomputed_flags.get(&node.path) {
+                        flags.write_json(obj);
+                    }
                 }
                 packages.insert(node.path.clone(), entry);
             }
@@ -275,11 +279,14 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         if crate::eligibility::is_inside_node_modules(loc) || workspace_targets.contains_key(loc) {
             continue;
         }
-        let entry = copy_source_entry_preserving_or_normalizing_bin(
+        let mut entry = copy_source_entry_preserving_or_normalizing_bin(
             source_packages,
             loc,
             plan.node_constructor_normalizes_bin,
         )?;
+        if let (Some(flags), Some(obj)) = (plan.recomputed_flags.get(loc), entry.as_object_mut()) {
+            flags.write_json(obj);
+        }
         packages.insert(loc.clone(), entry);
     }
 
@@ -1795,7 +1802,10 @@ mod tests {
     "": {
       "name": "ws-test",
       "version": "1.0.0",
-      "workspaces": ["packages/*"]
+      "workspaces": ["packages/*"],
+      "optionalDependencies": {
+        "win-only": "1.0.0"
+      }
     },
     "node_modules/@demo/pkg-a": {
       "resolved": "packages/pkg-a",
@@ -1833,7 +1843,7 @@ mod tests {
         let mut manifests = ProjectManifests {
             root_format: Default::default(),
             root: crate::lockfile::Manifest::parse(
-                r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"]}"#,
+                r#"{"name":"ws-test","version":"1.0.0","workspaces":["packages/*"],"optionalDependencies":{"win-only":"1.0.0"}}"#,
             )
             .unwrap()
             .into_owned(),

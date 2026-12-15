@@ -981,6 +981,7 @@ mod tests {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            engine_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,
@@ -989,6 +990,7 @@ mod tests {
             orphaned_extraneous: Vec::new(),
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
+            recomputed_flags: BTreeMap::new(),
         }
     }
 
