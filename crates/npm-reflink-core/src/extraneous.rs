@@ -499,10 +499,11 @@ fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
 }
 
 /// The `bin` the `binDir` step builds from `glob('**', { cwd: <folder>/<bin_path> })`: each path
-/// glob lists, keyed by its file name, as `<bin_path>/<path>`. glob lists files, directories and
-/// symlinks (broken ones too) at any depth, skips names starting with `.` and doesn't descend into
-/// a dot directory or a symlinked one. A missing folder, or a file, lists nothing. `None` when two
-/// paths share a file name, where the last one glob lists wins, or a name isn't UTF-8.
+/// glob lists, keyed by its file name, as `<bin_path>/<secureAndUnixifyPath(path)>`. glob lists
+/// files, directories and symlinks (broken ones too) at any depth, skips names starting with `.`
+/// and doesn't descend into a dot directory or a symlinked one. A missing folder, or a file, lists
+/// nothing. `None` when two paths share a file name, where the last one glob lists wins, or a name
+/// isn't UTF-8.
 fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
     let mut bins = Map::new();
     let mut pending = vec![(folder.join(bin_path), String::new())];
@@ -524,8 +525,15 @@ fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
             if entry.file_type().ok()?.is_dir() {
                 pending.push((entry.path(), path.clone()));
             }
-            let target = Value::String(format!("{bin_path}/{path}"));
-            if bins.insert(name, target).is_some() {
+            // `secureAndUnixifyPath(binFile)`, which turns `\` and `:` into `/` and gives `''`
+            // for a path that resolves to the folder itself. The key keeps the raw file name.
+            let target = if path.contains(['\\', ':']) {
+                let secured = secure_path(&path.replace(['\\', ':'], "/"), true);
+                format!("{bin_path}/{}", secured.unwrap_or_default())
+            } else {
+                format!("{bin_path}/{path}")
+            };
+            if bins.insert(name, Value::String(target)).is_some() {
                 return None;
             }
         }
@@ -535,8 +543,9 @@ fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
 
 /// The lockfile entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, from its
 /// normalized `package.json` (see [`normalize_top_manifest`]). `manifest` gives the normalized
-/// `bin` (the `bin` step, `npm-normalize-package-bin`) unless `directories.bin` built it. `None` when the
-/// normalization isn't modeled.
+/// `bin` (the `bin` step, `npm-normalize-package-bin`) unless `directories.bin` built it. `None`
+/// when the normalization isn't modeled. `folder` is the scope-aware folder name
+/// (`@npmcli/name-from-folder`), `None` for the root.
 fn top_entry_meta(
     pkg: Map<String, Value>,
     manifest: &Manifest<'_>,
@@ -668,63 +677,31 @@ pub(crate) fn top_entry_from_disk(
 /// `bin`, `directories`, `bundleDependencies`, `optionalDependencies`, `hasInstallScript`, falsy or
 /// empty values, numbers, and escaped keys or names.
 pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Option<&str>) -> bool {
-    type RawMap<'a> = RawMembers<'a>;
-
-    let (Ok(pkg), Ok(lock)) = (
-        serde_json::from_str::<RawMap<'_>>(pkg_text),
-        serde_json::from_str::<RawMap<'_>>(lock_text),
-    ) else {
+    let (Some(pkg), Some(lock)) = (TopMembers::scan(pkg_text), TopMembers::scan(lock_text)) else {
         return false;
     };
-    const FULL_CHECK: [&str; 6] = [
-        "bin",
-        "directories",
-        "bundleDependencies",
-        "bundledDependencies",
-        "optionalDependencies",
-        "hasInstallScript",
-    ];
-    if FULL_CHECK
+    // A repeated member keeps its last value, and a lockfile key `top_entry_from_disk` neither
+    // models nor copies from the lockfile can't be proven: both go to the full check.
+    if pkg.repeated || lock.repeated || lock.other {
+        return false;
+    }
+    if TopMembers::FULL_CHECK
         .iter()
-        .any(|key| pkg.contains_key(key) || lock.contains_key(key))
+        .any(|&slot| pkg.slots[slot].is_some() || lock.slots[slot].is_some())
     {
         return false;
     }
-    // Lockfile keys `top_entry_from_disk` doesn't model, or copies from the lockfile.
-    let modeled = |key: &str| PKG_META_KEYS.contains(&key) || key == "devDependencies";
-    if !lock
-        .keys()
-        .all(|key| modeled(key) || key == &"name" || DEP_FLAG_KEYS.contains(key))
-    {
-        return false;
-    }
-    for key in PKG_META_KEYS.iter().copied().chain(["devDependencies"]) {
-        match (pkg.get(key), lock.get(key)) {
+    for (slot, key) in TopMembers::KEYS[..TopMembers::COPIED].iter().enumerate() {
+        match (pkg.slots[slot], lock.slots[slot]) {
             (None, None) => {}
             (Some(disk), Some(locked)) => {
-                let (disk, locked) = (disk.get(), locked.get());
-                let same = match (key, disk.as_bytes().first()) {
+                let same = match (*key, disk.as_bytes().first()) {
                     // `PackageJson.normalize` turns a `funding` string into `{ url }`.
-                    ("funding", Some(b'"')) => {
-                        raw_truthy(disk)
-                            && serde_json::from_str::<RawMap<'_>>(locked).is_ok_and(|funding| {
-                                funding.len() == 1
-                                    && funding
-                                        .get("url")
-                                        .is_some_and(|url| json_tokens_eq(disk, url.get()))
-                            })
-                    }
+                    ("funding", Some(b'"')) => raw_truthy(disk) && is_url_object(locked, disk),
                     // `Shrinkwrap.metaFromNode` writes a `license` object's `type`.
-                    ("license", Some(b'{')) => {
-                        serde_json::from_str::<RawMap<'_>>(disk).is_ok_and(|license| {
-                            license.get("type").is_some_and(|kind| {
-                                let kind = kind.get();
-                                kind.starts_with('"')
-                                    && raw_truthy(kind)
-                                    && json_tokens_eq(kind, locked)
-                            })
-                        })
-                    }
+                    ("license", Some(b'{')) => license_type(disk).is_some_and(|kind| {
+                        kind.starts_with('"') && raw_truthy(kind) && json_tokens_eq(kind, locked)
+                    }),
                     _ => raw_truthy(disk) && json_tokens_eq(disk, locked),
                 };
                 if !same {
@@ -735,83 +712,210 @@ pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Optio
         }
     }
     // `name`, written unless it is the workspace's folder name.
-    let name = match pkg.get("name").map(|raw| raw.get()) {
+    let name = match pkg.slots[TopMembers::NAME] {
         Some(raw) if raw.len() > 2 && raw.starts_with('"') && !raw.contains('\\') => Some(raw),
         Some(_) => return false,
         None => None,
     };
     let written = name.filter(|raw| folder != Some(&raw[1..raw.len() - 1]));
-    match (written, lock.get("name")) {
+    match (written, lock.slots[TopMembers::NAME]) {
         (None, None) => {}
-        (Some(disk), Some(locked)) if json_tokens_eq(disk, locked.get()) => {}
+        (Some(disk), Some(locked)) if json_tokens_eq(disk, locked) => {}
         _ => return false,
     }
     // `hasInstallScript`, which npm writes from the install scripts.
-    match pkg.get("scripts").map(|raw| raw.get()) {
+    match pkg.slots[TopMembers::SCRIPTS] {
         None => true,
-        Some(raw) if raw.starts_with('{') => {
-            let Ok(scripts) = serde_json::from_str::<RawMap<'_>>(raw) else {
-                return false;
-            };
-            ["install", "preinstall", "postinstall"]
-                .iter()
-                .all(|event| scripts.get(event).is_none_or(|cmd| cmd.get() == "\"\""))
-        }
+        // Each of `install`, `preinstall` and `postinstall` is missing or `""` (any of its values
+        // when it repeats).
+        Some(raw) if raw.starts_with('{') => raw_members(raw, |key, cmd| {
+            (!matches!(key, "install" | "preinstall" | "postinstall") || cmd == "\"\"")
+                .then_some(())
+        })
+        .is_some(),
         Some(_) => false,
     }
 }
 
-/// The members of a raw JSON object in source order, unparsed: a list is cheaper to build than a
-/// map for the dozen members of a `package.json` or a lockfile entry. Keys must be unescaped.
-struct RawMembers<'a>(Vec<(&'a str, &'a serde_json::value::RawValue)>);
+/// The members of a `package.json` or a lockfile entry that [`top_entry_unchanged`] reads, as raw
+/// JSON, from one pass that skips every other member without keeping it. Keys must be unescaped.
+struct TopMembers<'a> {
+    /// The raw value of each key of [`Self::KEYS`], by index.
+    slots: [Option<&'a str>; TopMembers::KEYS.len()],
+    /// A key other than [`Self::KEYS`] and [`DEP_FLAG_KEYS`].
+    other: bool,
+    /// A key of [`Self::KEYS`] appears twice.
+    repeated: bool,
+}
 
-impl<'a> RawMembers<'a> {
-    /// The value of `key`, the last one when it repeats, as `JSON.parse` keeps it.
-    fn get(&self, key: &str) -> Option<&'a serde_json::value::RawValue> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| *v)
-    }
+impl TopMembers<'_> {
+    /// [`PKG_META_KEYS`] and `devDependencies`, the fields npm copies (the first
+    /// [`Self::COPIED`]), then the other keys the check reads.
+    const KEYS: [&'static str; 22] = [
+        "version",
+        "dependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+        "optionalDependencies",
+        "bundleDependencies",
+        "acceptDependencies",
+        "funding",
+        "engines",
+        "os",
+        "cpu",
+        "libc",
+        "license",
+        "hasInstallScript",
+        "bin",
+        "deprecated",
+        "workspaces",
+        "devDependencies",
+        "name",
+        "scripts",
+        "directories",
+        "bundledDependencies",
+    ];
+    const COPIED: usize = 18;
+    const NAME: usize = 18;
+    const SCRIPTS: usize = 19;
+    /// `bin`, `directories`, `bundleDependencies`, `bundledDependencies`, `optionalDependencies`
+    /// and `hasInstallScript`, whose normalization only the full check models.
+    const FULL_CHECK: [usize; 6] = [14, 20, 5, 21, 4, 13];
 
-    fn contains_key(&self, key: &str) -> bool {
-        self.0.iter().any(|(k, _)| *k == key)
-    }
-
-    fn keys(&self) -> impl Iterator<Item = &&'a str> {
-        self.0.iter().map(|(k, _)| k)
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
+    /// The index of `key` in [`Self::KEYS`].
+    fn slot(key: &str) -> Option<usize> {
+        Some(match key {
+            "version" => 0,
+            "dependencies" => 1,
+            "peerDependencies" => 2,
+            "peerDependenciesMeta" => 3,
+            "optionalDependencies" => 4,
+            "bundleDependencies" => 5,
+            "acceptDependencies" => 6,
+            "funding" => 7,
+            "engines" => 8,
+            "os" => 9,
+            "cpu" => 10,
+            "libc" => 11,
+            "license" => 12,
+            "hasInstallScript" => 13,
+            "bin" => 14,
+            "deprecated" => 15,
+            "workspaces" => 16,
+            "devDependencies" => 17,
+            "name" => 18,
+            "scripts" => 19,
+            "directories" => 20,
+            "bundledDependencies" => 21,
+            _ => return None,
+        })
     }
 }
 
-impl<'de: 'a, 'a> serde::Deserialize<'de> for RawMembers<'a> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Members<'a>(std::marker::PhantomData<&'a ()>);
-
-        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Members<'a> {
-            type Value = RawMembers<'a>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
+impl<'a> TopMembers<'a> {
+    /// The members of the raw JSON object `text`, `None` when a key is escaped.
+    fn scan(text: &'a str) -> Option<Self> {
+        let mut out = TopMembers {
+            slots: [None; TopMembers::KEYS.len()],
+            other: false,
+            repeated: false,
+        };
+        raw_members(text, |key, value| {
+            match TopMembers::slot(key) {
+                Some(slot) => out.repeated |= out.slots[slot].replace(value).is_some(),
+                None => out.other |= !DEP_FLAG_KEYS.contains(&key),
             }
+            Some(())
+        })?;
+        Some(out)
+    }
+}
 
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<Self::Value, M::Error> {
-                let mut members = Vec::with_capacity(map.size_hint().unwrap_or(16));
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
+/// The raw `type` of a raw `license` object, the last one when it repeats.
+fn license_type(raw: &str) -> Option<&str> {
+    let mut kind = None;
+    raw_members(raw, |key, value| {
+        if key == "type" {
+            kind = Some(value);
+        }
+        Some(())
+    })?;
+    kind
+}
+
+/// Calls `member` with each key and raw value of `text`, a JSON object already known to be valid
+/// (it parsed before), in source order. `None` when `member` returns `None`, a key holds an
+/// escape (whose unescaped name could be any key), or `text` isn't an object. Scanning only for
+/// string and nesting boundaries costs a fraction of a JSON parser's validation.
+fn raw_members<'a>(
+    text: &'a str,
+    mut member: impl FnMut(&'a str, &'a str) -> Option<()>,
+) -> Option<()> {
+    let b = text.as_bytes();
+    let ws = |mut i: usize| {
+        while b.get(i).is_some_and(|c| is_json_ws(*c)) {
+            i += 1;
+        }
+        i
+    };
+    // The index past the string that starts at `i`, and whether it holds an escape.
+    let string_end = |mut i: usize| -> Option<(usize, bool)> {
+        let mut escaped = false;
+        i += 1;
+        loop {
+            i += memchr::memchr2(b'"', b'\\', b.get(i..)?)?;
+            if b[i] == b'"' {
+                return Some((i + 1, escaped));
+            }
+            escaped = true;
+            i += 2;
+        }
+    };
+    let mut i = ws(0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = ws(i + 1);
+    if b.get(i) == Some(&b'}') {
+        return Some(());
+    }
+    loop {
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let (key_end, escaped) = string_end(i)?;
+        if escaped {
+            return None;
+        }
+        let key = &text[i + 1..key_end - 1];
+        i = ws(key_end);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        let start = ws(i + 1);
+        let mut end = start;
+        let mut depth = 0usize;
+        loop {
+            match *b.get(end)? {
+                b'"' => end = string_end(end)?.0,
+                b'{' | b'[' => {
+                    depth += 1;
+                    end += 1;
                 }
-                Ok(RawMembers(members))
+                b'}' | b']' if depth > 0 => {
+                    depth -= 1;
+                    end += 1;
+                }
+                b',' | b'}' | b']' if depth == 0 => break,
+                _ => end += 1,
             }
         }
-
-        deserializer.deserialize_map(Members(std::marker::PhantomData))
+        member(key, trim_json_ws(&text[start..end]))?;
+        match b[end] {
+            b',' => i = ws(end + 1),
+            b'}' => return Some(()),
+            _ => return None,
+        }
     }
 }
 
@@ -827,31 +931,64 @@ fn raw_truthy(raw: &str) -> bool {
 
 /// Whether two raw JSON texts hold the same tokens in the same order, ignoring whitespace outside
 /// strings.
-fn json_tokens_eq(a: &str, b: &str) -> bool {
-    json_tokens(a).eq(json_tokens(b))
+pub(crate) fn json_tokens_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    // While the texts agree, both are in the same place in or out of a string.
+    let (mut in_string, mut escaped) = (false, false);
+    loop {
+        if !in_string {
+            while a.get(i).is_some_and(|c| is_json_ws(*c)) {
+                i += 1;
+            }
+            while b.get(j).is_some_and(|c| is_json_ws(*c)) {
+                j += 1;
+            }
+        }
+        match (a.get(i), b.get(j)) {
+            (None, None) => return true,
+            (Some(&x), Some(&y)) if x == y => {
+                if escaped {
+                    escaped = false;
+                } else if x == b'"' {
+                    in_string = !in_string;
+                } else if in_string && x == b'\\' {
+                    escaped = true;
+                }
+                i += 1;
+                j += 1;
+            }
+            _ => return false,
+        }
+    }
 }
 
-/// The bytes of the raw JSON `text` without the whitespace outside strings.
-fn json_tokens(text: &str) -> impl Iterator<Item = u8> + '_ {
-    let mut in_string = false;
-    let mut escaped = false;
-    text.bytes().filter(move |&byte| {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            true
-        } else if byte == b'"' {
-            in_string = true;
-            true
-        } else {
-            !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-        }
-    })
+/// Whether the raw JSON object `locked` is `{ "url": <url> }`, the form `PackageJson.normalize`
+/// gives a `funding` string, ignoring whitespace.
+fn is_url_object(locked: &str, url: &str) -> bool {
+    let Some(inner) = trim_json_ws(locked)
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let Some(rest) = trim_json_ws(inner).strip_prefix("\"url\"") else {
+        return false;
+    };
+    trim_json_ws(rest)
+        .strip_prefix(':')
+        .is_some_and(|value| json_tokens_eq(trim_json_ws(value), url))
+}
+
+fn is_json_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn trim_json_ws(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 /// Where `npm install` would rewrite the lockfile's top-level `name` or `version`, which npm takes
@@ -1616,6 +1753,11 @@ mod tests {
                 r#"{"name": "a", "version": "1.0.0", "workspaces": ["packages/*"]}"#,
                 None,
             ),
+            (
+                r#"{"name": "@org/foo", "version": "1.0.0", "funding": "https://f.example", "scripts": {"install": "", "test": "t"}}"#,
+                r#"{"version": "1.0.0", "funding": { "url" : "https://f.example" }}"#,
+                Some("@org/foo"),
+            ),
         ];
         // npm rewrites most of these. The rest, such as an escaped name, are left to the full check.
         let full_check = [
@@ -1704,6 +1846,22 @@ mod tests {
                 r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
                 r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
             ),
+            (
+                r#"{"version": "1.0.0", "license": "MIT"}"#,
+                r#"{"version": "1.0.0", "license": "ISC", "license": "MIT"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "funding": "u"}"#,
+                r#"{"version": "1.0.0", "funding": {"url": "u", "url": "u"}}"#,
+            ),
+            (
+                r#"{"name": "@org/foo", "version": "1.0.0"}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
+            (
+                r#"{"version": "1.0.0", "scripts": {"install": "", "install": "x"}}"#,
+                r#"{"version": "1.0.0"}"#,
+            ),
         ];
         let full = |pkg: &str, lock: &str, folder: Option<&str>| {
             let manifest = Manifest::parse(pkg).unwrap();
@@ -1722,6 +1880,32 @@ mod tests {
         for (pkg, lock) in full_check {
             assert!(!top_entry_unchanged(pkg, lock, Some("a")), "{pkg} / {lock}");
         }
+    }
+
+    #[test]
+    fn top_members_slots_follow_their_keys() {
+        assert_eq!(TopMembers::KEYS[..PKG_META_KEYS.len()], PKG_META_KEYS);
+        assert_eq!(TopMembers::KEYS[TopMembers::COPIED - 1], "devDependencies");
+        for (index, key) in TopMembers::KEYS.iter().enumerate() {
+            assert_eq!(TopMembers::slot(key), Some(index), "{key}");
+        }
+        assert_eq!(TopMembers::KEYS[TopMembers::NAME], "name");
+        assert_eq!(TopMembers::KEYS[TopMembers::SCRIPTS], "scripts");
+        let full: Vec<&str> = TopMembers::FULL_CHECK
+            .iter()
+            .map(|&slot| TopMembers::KEYS[slot])
+            .collect();
+        assert_eq!(
+            full,
+            [
+                "bin",
+                "directories",
+                "bundleDependencies",
+                "bundledDependencies",
+                "optionalDependencies",
+                "hasInstallScript"
+            ]
+        );
     }
 
     fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {

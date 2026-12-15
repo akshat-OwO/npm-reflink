@@ -761,6 +761,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         }
     }
 

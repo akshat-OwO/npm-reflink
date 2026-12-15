@@ -40,7 +40,7 @@ use crate::{
         HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError,
         HiddenLockfileRewrite, en_locale_cmp, format_hidden_lockfile,
         format_hidden_lockfile_with_mode, hidden_lockfile_format, hidden_lockfile_needs_format,
-        is_tree_up_to_date, join_posix, rewrite_hidden_lockfile_format,
+        join_posix, noop_tree_state, rewrite_hidden_lockfile_format,
     },
     integrity_lookup::{
         ManifestBins, ManifestBinsMemo, PackumentMiss, Sha1Digest, read_packument_bin_targets,
@@ -1845,11 +1845,11 @@ fn run_fast_path_inner(
     //    anything so unchanged packages keep script-generated build outputs.
     if plan.command == InstallCommand::Install && plan.integrity_fetches.is_empty() && !plan_only {
         let t_noop = Instant::now();
-        let up_to_date = is_tree_up_to_date(&opts.cwd, &plan, &manifests);
+        let tree_state = noop_tree_state(&opts.cwd, &plan, &manifests);
         timings.noop_check = t_noop.elapsed();
         // `None`: another install changed the tree while this one waited to rewrite the Hidden
         // Lockfile, so carry on as if it were out of date.
-        if up_to_date
+        if let Some(entries_current) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
                 opts,
                 &plan,
@@ -1891,6 +1891,7 @@ fn run_fast_path_inner(
                     &mut res,
                     materializer.umask(),
                     opts.post_resolve(),
+                    entries_current,
                 )? {
                     return Ok(emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON, &timings));
                 }
@@ -5497,7 +5498,7 @@ fn revalidate_under_lock(
     let is_install = plan.command == InstallCommand::Install;
     // The caller holds the project lock, so the tree can't change before the no-op decision.
     if is_install
-        && is_tree_up_to_date(&opts.cwd, plan, manifests)
+        && let Some(entries_current) = noop_tree_state(&opts.cwd, plan, manifests)
         && let Some(mut res) = build_noop_or_fallback(
             opts,
             plan,
@@ -5561,6 +5562,7 @@ fn revalidate_under_lock(
                 &mut res,
                 materializer.umask(),
                 opts.post_resolve(),
+                entries_current,
             )? {
                 let elapsed = total_start.elapsed();
                 if opts.debug {
@@ -5605,9 +5607,15 @@ fn revalidate_under_lock(
 /// On a `Noop` `npm install`, plain npm skips `bin-links` (empty diff) and writes the Hidden
 /// Lockfile with the source lockfile's raw `bin` values and each workspace's entry from its
 /// `package.json`. When `plan.has_unnormalized_bins` is set or a workspace's `package.json` changed
-/// (`plan.top_entries`), and the existing Hidden Lockfile differs (e.g. `npm ci` followed by
-/// `npm install`), rewrites `node_modules/.package-lock.json` directly (or defers it to
-/// `hook.cjs` until workspace scripts succeed).
+/// (`plan.top_entries`) or the Hidden Lockfile's workspace entries aren't the lockfile's
+/// (`entries_current` is `false`, such as after an `npm ci` with an edit since reverted), and the
+/// existing Hidden Lockfile differs (e.g. `npm ci` followed by `npm install`), rewrites
+/// `node_modules/.package-lock.json` directly (or defers it to `hook.cjs` until workspace
+/// scripts succeed).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the no-op paths pass what they already hold rather than reading it again"
+)]
 fn sync_noop_hidden_lockfile(
     cwd: &Path,
     lockfile_raw: &str,
@@ -5616,8 +5624,12 @@ fn sync_noop_hidden_lockfile(
     res: &mut FastPathResult,
     umask: Umask,
     post_resolve: bool,
+    entries_current: bool,
 ) -> Result<bool, FastPathError> {
-    if (!plan.has_unnormalized_bins || plan.nodes.is_empty()) && plan.top_entries.is_empty() {
+    if (!plan.has_unnormalized_bins || plan.nodes.is_empty())
+        && plan.top_entries.is_empty()
+        && entries_current
+    {
         return Ok(true);
     }
     let expected = format_hidden_lockfile_with_mode(
@@ -7606,6 +7618,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         }
     }
 
@@ -8168,6 +8181,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
         let url_a = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
         let url_b = "https://registry.npmjs.org/b/-/b-1.0.0.tgz";
@@ -8379,6 +8393,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
         let deprecation = |id: &str, message: &str| Deprecation {
             id: id.to_owned(),
@@ -8470,6 +8485,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
         let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
             location: location.to_owned(),
@@ -8625,6 +8641,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
 
         let roots = collect_top_nm_roots(&plan);
@@ -9227,6 +9244,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
 
         let isolator = CopyIsolator {
@@ -9511,6 +9529,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
 
         let mut entry_by_path = BTreeMap::new();
@@ -9668,6 +9687,7 @@ mod tests {
             link_target_bins: BTreeSet::new(),
             recomputed_flags: BTreeMap::new(),
             top_entries: BTreeMap::new(),
+            workspace_entry_text: Default::default(),
         };
 
         let cli: BTreeSet<String> = ["cli.js".to_owned()].into_iter().collect();

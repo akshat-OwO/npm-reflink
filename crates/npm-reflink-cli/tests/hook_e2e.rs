@@ -14384,6 +14384,20 @@ fn real_npm_workspace_metadata_parity() {
     assert!(h_err.contains("fast-path status=noop"), "{h_err}");
     assert_eq!(read(v_dir.path(), "package-lock.json"), saved);
 
+    // The files step 5 expands, created before step 4's `npm ci` writes the Hidden Lockfile: a
+    // new folder in the workspace later would make the workspace newer than the Hidden Lockfile,
+    // which sends the no-op `npm install` to a full load (`assertNoNewer`).
+    for dir in [v_dir.path(), h_dir.path()] {
+        fs::create_dir_all(dir.join("packages/w/bin/sub")).unwrap();
+        for file in ["tool.js", "sub/deep.js", "a:b", ".hidden"] {
+            fs::write(
+                dir.join("packages/w/bin").join(file),
+                "#!/usr/bin/env node\n",
+            )
+            .unwrap();
+        }
+    }
+
     // 4. `npm ci` writes a changed workspace `funding` into the Hidden Lockfile only.
     write(
         &root(r#","license":"MIT""#),
@@ -14397,19 +14411,24 @@ fn real_npm_workspace_metadata_parity() {
         serde_json::json!({ "url": "https://g.example" })
     );
 
+    // 4b. With the `funding` edit reverted, `package.json` matches `package-lock.json` again, and
+    //     a no-op `npm install` writes that entry over the one step 4 left in the Hidden Lockfile.
+    write(
+        &root(r#","license":"MIT""#),
+        &ws(r#","license":"ISC","engines":{"node":">=10"}"#),
+    );
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    assert_eq!(read(v_dir.path(), "package-lock.json"), saved);
+    assert_eq!(
+        entry(v_dir.path(), "node_modules/.package-lock.json"),
+        written
+    );
+
     // 5. A `directories.bin` without `bin`, which npm 11.6.1 and later expand from the files on
     //    disk into both lockfiles (npm 10 writes no `bin`), on `npm install` and then `npm ci`.
+    //    npm 11.6.1 and later write `a:b` as `bin/a/b` (`secureAndUnixifyPath`).
     let ws_bin = ws(r#","license":"ISC","directories":{"bin":"bin"}"#);
-    for dir in [v_dir.path(), h_dir.path()] {
-        fs::create_dir_all(dir.join("packages/w/bin/sub")).unwrap();
-        fs::write(dir.join("packages/w/bin/tool.js"), "#!/usr/bin/env node\n").unwrap();
-        fs::write(
-            dir.join("packages/w/bin/sub/deep.js"),
-            "#!/usr/bin/env node\n",
-        )
-        .unwrap();
-        fs::write(dir.join("packages/w/bin/.hidden"), "").unwrap();
-    }
     write(&root(r#","license":"MIT""#), &ws_bin);
     let h_err = compare(&["install"]);
     assert!(h_err.contains("fast-path status=noop"), "{h_err}");
@@ -14419,6 +14438,7 @@ fn real_npm_workspace_metadata_parity() {
         assert_eq!(
             entry(v_dir.path(), "package-lock.json")["bin"],
             serde_json::json!({
+                "a:b": "bin/a/b",
                 "deep.js": "bin/sub/deep.js",
                 "sub": "bin/sub",
                 "tool.js": "bin/tool.js"

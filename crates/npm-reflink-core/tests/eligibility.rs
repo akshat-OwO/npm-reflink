@@ -9389,13 +9389,27 @@ fn root_and_workspace_metadata_come_from_package_json() {
     let bin = dir.path().join("packages/a/bin");
     fs::create_dir_all(bin.join("sub")).unwrap();
     fs::create_dir_all(bin.join(".cache")).unwrap();
-    for file in ["tool.js", "sub/deep.js", ".hidden", ".cache/x.js"] {
+    // Each key is the file name as listed. The `binDir` step rewrites `\` and `:` in the target
+    // (`secureAndUnixifyPath`), which `read-package-json-fast` keeps.
+    for file in [
+        "tool.js",
+        "sub/deep.js",
+        "a:b",
+        "sub/x:.",
+        ".hidden",
+        ".cache/x.js",
+    ] {
         fs::write(bin.join(file), "").unwrap();
     }
     let dirs = r#","directories":{"bin":"./bin"},"funding":{"url":"https://f.example"}"#;
     write("", &format!(r#","license":"MIT"{dirs}"#));
     let mut walked = lock_entry.clone();
-    walked["bin"] = json!({ "tool.js": "bin/tool.js", "deep.js": "bin/sub/deep.js" });
+    walked["bin"] = json!({
+        "a:b": "bin/a:b",
+        "x:.": "bin/sub/x:.",
+        "tool.js": "bin/tool.js",
+        "deep.js": "bin/sub/deep.js"
+    });
     for npm in ["10.9.4", "11.6.0"] {
         for argv in [&["ci"][..], &["install"]] {
             let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), npm, argv)
@@ -9412,6 +9426,8 @@ fn root_and_workspace_metadata_come_from_package_json() {
     }
     let mut bin_entry = lock_entry.clone();
     bin_entry["bin"] = json!({
+        "a:b": "bin/a/b",
+        "x:.": "bin/sub/x",
         "tool.js": "bin/tool.js",
         "sub": "bin/sub",
         "deep.js": "bin/sub/deep.js"
@@ -9427,7 +9443,7 @@ fn root_and_workspace_metadata_come_from_package_json() {
         .clone();
     assert!(
         saved.contains(
-            "      \"bin\": {\n        \"deep.js\": \"bin/sub/deep.js\",\n        \"sub\": \"bin/sub\",\n        \"tool.js\": \"bin/tool.js\"\n      },\n"
+            "      \"bin\": {\n        \"a:b\": \"bin/a/b\",\n        \"deep.js\": \"bin/sub/deep.js\",\n        \"sub\": \"bin/sub\",\n        \"tool.js\": \"bin/tool.js\",\n        \"x:.\": \"bin/sub/x\"\n      },\n"
         ),
         "{saved}"
     );
@@ -9437,16 +9453,86 @@ fn root_and_workspace_metadata_come_from_package_json() {
 
     // Two paths with one file name, where the last one glob lists wins, aren't modeled: the
     // lockfile entry stays while the metadata npm copies agrees, and a change falls back.
+    let unmodeled = |npm: &str| {
+        for argv in [&["ci"][..], &["install"]] {
+            let decision = evaluate_extraneous_project(dir.path(), npm, argv);
+            assert!(
+                matches!(
+                    decision,
+                    Eligibility::Ineligible(IneligibleReason::TopEntryRewrite { ref path, .. })
+                        if path == "packages/a"
+                ),
+                "{npm} {argv:?}: {decision:?}"
+            );
+        }
+    };
     fs::write(bin.join("sub/tool.js"), "").unwrap();
-    for argv in [&["ci"][..], &["install"]] {
-        let decision = evaluate_extraneous_project(dir.path(), "11.21.3", argv);
-        assert!(
-            matches!(
-                decision,
-                Eligibility::Ineligible(IneligibleReason::TopEntryRewrite { ref path, .. })
-                    if path == "packages/a"
-            ),
-            "{argv:?}: {decision:?}"
-        );
+    unmodeled("11.21.3");
+    unmodeled("10.9.4");
+}
+
+/// npm leaves `name` out of a workspace entry when it is the scope-aware folder name
+/// (`@npmcli/name-from-folder`): `@org/foo` at `packages/@org/foo`. An unchanged scoped
+/// workspace keeps both lockfiles as they are, and one whose name differs from its folder keeps
+/// its `name`.
+#[test]
+fn scoped_workspace_folder_names_its_entry() {
+    let lock = |pkg_name: &str, name: Option<&str>| {
+        let mut entry = json!({ "version": "1.0.0", "license": "MIT" });
+        if let Some(name) = name {
+            entry["name"] = json!(name);
+        }
+        let mut lock = json!({
+            "name": "scoped-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "scoped-app", "version": "1.0.0", "workspaces": ["packages/@org/*"] },
+                "packages/@org/foo": entry
+            }
+        });
+        lock["packages"][format!("node_modules/{pkg_name}")] =
+            json!({ "resolved": "packages/@org/foo", "link": true });
+        format!("{}\n", serde_json::to_string_pretty(&lock).unwrap())
+    };
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("packages/@org/foo");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"scoped-app","version":"1.0.0","workspaces":["packages/@org/*"]}"#,
+    )
+    .unwrap();
+    for (pkg_name, lock_name) in [("@org/foo", None), ("@other/foo", Some("@other/foo"))] {
+        let lock_raw = lock(pkg_name, lock_name);
+        fs::write(dir.path().join("package-lock.json"), &lock_raw).unwrap();
+        fs::write(
+            ws.join("package.json"),
+            format!(r#"{{"name":"{pkg_name}","version":"1.0.0","license":"MIT"}}"#),
+        )
+        .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&lock_raw).unwrap();
+        for argv in [&["ci"][..], &["install"]] {
+            let Eligibility::Eligible(plan) =
+                evaluate_extraneous_project(dir.path(), "11.21.3", argv)
+            else {
+                panic!("{pkg_name} {argv:?}: expected eligible");
+            };
+            let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+            let hidden: serde_json::Value = serde_json::from_str(
+                &npm_reflink_core::hidden_lockfile::format_hidden_lockfile(
+                    &lock_raw, &plan, &manifests,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                hidden["packages"]["packages/@org/foo"], expected["packages"]["packages/@org/foo"],
+                "{pkg_name} {argv:?}"
+            );
+            assert_eq!(plan.lockfile_save, None, "{pkg_name} {argv:?}");
+            assert_eq!(plan.noop_lockfile_save, None, "{pkg_name} {argv:?}");
+        }
     }
 }

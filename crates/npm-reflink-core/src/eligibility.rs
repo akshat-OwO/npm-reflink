@@ -1857,6 +1857,39 @@ pub struct Plan {
     /// them in place of the lockfile's. Never serialized.
     #[serde(skip)]
     pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// With `npm install`, the lockfile text of each workspace entry npm keeps as it is (not in
+    /// `top_entries`), by location. A no-op install compares the Hidden Lockfile's entries with it
+    /// (see `crate::hidden_lockfile::noop_tree_state`). Never serialized.
+    #[serde(skip)]
+    pub(crate) workspace_entry_text: EntryTexts,
+}
+
+/// Lockfile entry texts by location, in one buffer: a project with hundreds of workspaces keeps
+/// them without an allocation each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntryTexts {
+    buf: String,
+    /// Where each location, then its text, ends in `buf`, in order.
+    ends: Vec<(usize, usize)>,
+}
+
+impl EntryTexts {
+    fn push(&mut self, loc: &str, text: &str) {
+        self.buf.push_str(loc);
+        let loc_end = self.buf.len();
+        self.buf.push_str(text);
+        self.ends.push((loc_end, self.buf.len()));
+    }
+
+    /// Each location with its text.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(loc_end, end)| {
+            let item = (&self.buf[start..loc_end], &self.buf[loc_end..end]);
+            start = end;
+            item
+        })
+    }
 }
 
 /// Whether npm normalizes `node`'s `bin` during materialization: `bin-links` mutates
@@ -5088,6 +5121,17 @@ fn evaluate_inner<S: ReasonSink>(
     // replaces a kept raw one), so a save for some materialized packages is the no-op save plus
     // their entries here.
     top_entries.remove("");
+    // Only a no-op `npm install` reads them.
+    let mut workspace_entry_text = EntryTexts::default();
+    if cmd == InstallCommand::Install {
+        for loc in &workspace_paths {
+            if let Some(text) = lockfile.top_entry_text.get(loc.as_str())
+                && !top_entries.contains_key(loc.as_str())
+            {
+                workspace_entry_text.push(loc, text);
+            }
+        }
+    }
     let materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> =
         if saves.fresh.is_some() {
             fresh_bin_edits
@@ -5135,6 +5179,7 @@ fn evaluate_inner<S: ReasonSink>(
         link_target_bins,
         recomputed_flags,
         top_entries,
+        workspace_entry_text,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
@@ -10099,7 +10144,9 @@ fn top_entry_outcome(
         let Some(manifest) = manifests.workspaces.get(loc) else {
             return Ok(None);
         };
-        (manifest, loc.rsplit('/').next())
+        // `Shrinkwrap.metaFromNode` writes `name` unless it is `node.name`, the scope-aware
+        // `@npmcli/name-from-folder` of the workspace path.
+        (manifest, Some(crate::lockfile::location_folder_name(loc)))
     };
     let Some(&lock_text) = lockfile.top_entry_text.get(loc) else {
         return Ok(None);
@@ -11414,6 +11461,47 @@ pub(crate) fn rfind_nm_sep(loc: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wrong text here only sends every no-op `npm install` through the full Hidden Lockfile
+    /// comparison, which no parity check would notice.
+    #[test]
+    fn entry_texts_keep_each_location_with_its_text() {
+        let mut texts = EntryTexts::default();
+        assert_eq!(texts.iter().count(), 0);
+        for (loc, text) in [
+            ("packages/a", "{}"),
+            ("packages/@s/b", "{\n  \"x\": 1\n}"),
+            ("c", ""),
+        ] {
+            texts.push(loc, text);
+        }
+        assert_eq!(
+            texts.iter().collect::<Vec<_>>(),
+            [
+                ("packages/a", "{}"),
+                ("packages/@s/b", "{\n  \"x\": 1\n}"),
+                ("c", "")
+            ]
+        );
+    }
+
+    #[test]
+    fn location_folder_name_matches_name_from_folder() {
+        for loc in [
+            "a",
+            "packages/a",
+            "packages/@org/a",
+            "@org/a",
+            "x/@org/a/b",
+            "@org",
+        ] {
+            assert_eq!(
+                Some(crate::lockfile::location_folder_name(loc).to_owned()),
+                crate::lockfile::name_from_folder(loc),
+                "{loc}"
+            );
+        }
+    }
 
     /// The `directories.bin` expansion comes from the loader `load-virtual.js` uses, so a probe
     /// that read only npm's version would pick the wrong walker on a patched npm.

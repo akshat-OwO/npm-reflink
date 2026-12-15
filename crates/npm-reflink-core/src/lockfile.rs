@@ -1651,6 +1651,20 @@ pub fn name_from_folder(path: &str) -> Option<String> {
     Some(last.to_owned())
 }
 
+/// [`name_from_folder`] of a normalized lockfile location (`/`-separated, no empty segments),
+/// borrowed from it: `packages/@org/foo` gives `@org/foo`, `packages/foo` gives `foo`.
+pub(crate) fn location_folder_name(loc: &str) -> &str {
+    let Some((parent, _)) = loc.rsplit_once('/') else {
+        return loc;
+    };
+    let scope_start = parent.rfind('/').map_or(0, |i| i + 1);
+    if parent[scope_start..].starts_with('@') {
+        &loc[scope_start..]
+    } else {
+        &loc[parent.len() + 1..]
+    }
+}
+
 /// Classification of a lockfile entry's raw `bin` field relative to `npm-normalize-package-bin`,
 /// `Shrinkwrap.metaFromNode`, and `json-stringify-nice`.
 #[derive(Debug, Clone, PartialEq, Eq)]

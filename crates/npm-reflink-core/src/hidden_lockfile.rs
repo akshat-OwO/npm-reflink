@@ -482,9 +482,47 @@ fn starts_in_format(path: &Path, format: &JsonFormat) -> io::Result<bool> {
 /// Any uncertainty, staleness, missing bin, or unexpected extra non-dot entry returns `false` so
 /// the Fast-Path proceeds to full materialization.
 pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<'_>) -> bool {
-    if let Some(linked) = plan.linked.as_ref() {
-        return is_linked_tree_up_to_date(cwd, plan, linked, manifests);
-    }
+    noop_tree_state(cwd, plan, manifests).is_some()
+}
+
+/// [`is_tree_up_to_date`], from the same single read of the Hidden Lockfile: `None` when the tree
+/// is out of date, else whether the Hidden Lockfile's workspace entries are the ones npm writes
+/// now (see [`workspace_entries_current`]). A no-op `npm install` rewrites the Hidden Lockfile
+/// when they aren't.
+pub(crate) fn noop_tree_state(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> Option<bool> {
+    let mut entries_current = true;
+    let up_to_date = match plan.linked.as_ref() {
+        Some(linked) => {
+            is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut entries_current)
+        }
+        None => is_hoisted_tree_up_to_date(cwd, plan, manifests, &mut entries_current),
+    };
+    up_to_date.then_some(entries_current)
+}
+
+/// Whether the workspace entries of the Hidden Lockfile `hidden` hold the lockfile's text for
+/// each workspace npm keeps as it is (`Plan::workspace_entry_text`), ignoring whitespace. An
+/// `npm ci` after a metadata edit wrote another entry, which npm replaces once `package.json`
+/// matches the lockfile again. `false` only costs the full comparison of the rewrite.
+fn workspace_entries_current(hidden: &Lockfile<'_>, plan: &Plan) -> bool {
+    plan.workspace_entry_text.iter().all(|(loc, text)| {
+        hidden
+            .top_entry_text
+            .get(loc)
+            .is_some_and(|hidden_text| crate::extraneous::json_tokens_eq(hidden_text, text))
+    })
+}
+
+fn is_hoisted_tree_up_to_date(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    entries_current: &mut bool,
+) -> bool {
     if plan.nodes.is_empty() {
         return is_empty_tree_up_to_date(cwd, manifests);
     }
@@ -757,6 +795,7 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
         return false;
     }
 
+    *entries_current = workspace_entries_current(&hidden, plan);
     true
 }
 
@@ -909,6 +948,7 @@ fn is_linked_tree_up_to_date(
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
     manifests: &ProjectManifests<'_>,
+    entries_current: &mut bool,
 ) -> bool {
     if plan.nodes.is_empty() && linked.workspaces.is_empty() {
         return is_empty_tree_up_to_date(cwd, manifests);
@@ -1134,6 +1174,7 @@ fn is_linked_tree_up_to_date(
         return false;
     }
 
+    *entries_current = workspace_entries_current(&hidden, plan);
     true
 }
 
