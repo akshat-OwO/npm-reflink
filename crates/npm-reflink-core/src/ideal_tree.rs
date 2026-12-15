@@ -63,14 +63,15 @@ pub(crate) struct ProblemEdge {
 /// target fails `depValid`. An invalid `peerOptional` edge is a problem unless
 /// `trusts_peer_optional()`, which holds for an `npm ci` whose Arborist skips them (npm/cli#8726)
 /// and is called only for such an edge.
-/// `override_specs` lists the specs a root override can give an edge: an edge counts as invalid
-/// only when its own spec and every one of those fail. An edge whose spec this crate doesn't model
-/// (a tag, git, file or URL spec) counts as valid; the checks of those entries cover it.
+/// `overridden` lists the edges a root override applies to, which
+/// [`crate::overrides::verify_root_overrides`] found valid; any other edge counts as invalid when
+/// its own spec fails. An edge whose spec this crate doesn't model (a tag, git, file or URL spec)
+/// counts as valid; the checks of those entries cover it.
 pub(crate) fn first_problem_edge(
     packages: &Packages<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-    override_specs: &BTreeMap<String, Vec<String>>,
+    overridden: &crate::overrides::OverriddenEdges,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
 ) -> Option<ProblemEdge> {
     let mut visited: BTreeSet<&str> = BTreeSet::new();
@@ -131,12 +132,9 @@ pub(crate) fn first_problem_edge(
             let Some(target_entry) = packages.get(target) else {
                 continue;
             };
-            let overrides = override_specs.get(name).map(Vec::as_slice).unwrap_or(&[]);
-            let valid = std::iter::once(spec)
-                .chain(overrides.iter().map(String::as_str))
-                .any(|s| {
-                    crate::overrides::registry_spec_valid(target, target_entry, s) != Some(false)
-                });
+            let valid = crate::overrides::registry_spec_valid(target, target_entry, spec)
+                != Some(false)
+                || overridden.contains(&(loc.to_owned(), name.to_owned()));
             if valid || (peer_optional && trusts_peer_optional()) {
                 continue;
             }
@@ -498,19 +496,20 @@ mod tests {
         assert!(!p.extraneous && p.peer && p.optional, "{p:?}");
     }
 
-    fn problem(raw: &str, overrides: &[(&str, &str)], trusts: bool) -> Option<ProblemEdge> {
+    fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<ProblemEdge> {
         let lock = parse(raw);
         let packages = lock.packages.as_ref().expect("packages");
-        let mut specs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, spec) in overrides {
-            specs
-                .entry((*name).to_owned())
-                .or_default()
-                .push((*spec).to_owned());
-        }
-        first_problem_edge(packages, &ws(&["packages/a"]), false, &specs, &mut || {
-            trusts
-        })
+        let overridden = overridden
+            .iter()
+            .map(|(from, name)| ((*from).to_owned(), (*name).to_owned()))
+            .collect();
+        first_problem_edge(
+            packages,
+            &ws(&["packages/a"]),
+            false,
+            &overridden,
+            &mut || trusts,
+        )
     }
 
     fn workspace_lock(spec: &str, nested_version: &str) -> String {
@@ -544,10 +543,11 @@ mod tests {
     }
 
     #[test]
-    fn an_override_spec_can_make_an_edge_valid() {
+    fn only_a_verified_override_of_the_edge_itself_makes_it_valid() {
         let raw = workspace_lock("^1.0.0", "2.0.0");
-        assert_eq!(problem(&raw, &[("x", "^2.0.0")], false), None);
-        assert!(problem(&raw, &[("x", "^3.0.0")], false).is_some());
+        assert_eq!(problem(&raw, &[("packages/a", "x")], false), None);
+        // An override of `x` on another edge says nothing about this one.
+        assert!(problem(&raw, &[("", "x"), ("node_modules/deep", "x")], false).is_some());
     }
 
     #[test]

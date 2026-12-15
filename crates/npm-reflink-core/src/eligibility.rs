@@ -3649,7 +3649,7 @@ fn evaluate_inner<S: ReasonSink>(
     } else {
         crate::overrides::WorkspaceOverrideMode::Conservative
     };
-    sink.check(
+    let overridden = sink.check(
         crate::overrides::verify_root_overrides(
             packages,
             &lockfile.package_order,
@@ -3662,7 +3662,7 @@ fn evaluate_inner<S: ReasonSink>(
                 workspace_mode,
             },
         ),
-        || (),
+        crate::overrides::OverriddenEdges::new,
     )?;
 
     // 6c. Lockfile entries marked `extraneous` (see `crate::extraneous`). `npm install`, and
@@ -3743,14 +3743,13 @@ fn evaluate_inner<S: ReasonSink>(
     let mut flagged_lockfile: Option<Lockfile<'_>> = None;
     let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
     if !resolved_by_npm {
-        let override_specs = crate::overrides::override_specs(&manifests.root).unwrap_or_default();
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
         if let Some(edge) = crate::ideal_tree::first_problem_edge(
             packages,
             &workspace_paths,
             effective.legacy_peer_deps,
-            &override_specs,
+            &overridden,
             &mut trusts_peer_optional,
         ) {
             sink.report(IneligibleReason::ManifestOutOfSync {

@@ -163,8 +163,15 @@ pub(crate) struct OverrideRuntime {
     pub workspace_mode: WorkspaceOverrideMode,
 }
 
-/// Verifies root `overrides` against the locked tree. Returns `Ok` when npm would keep every
-/// locked package with the overrides applied.
+/// The edges, as `(from location, dependency name)`, that a root override applies to in at least
+/// one of their override contexts, which [`verify_root_overrides`] found the locked target
+/// satisfies under every override that applies. An edge is listed only where its override scope
+/// reaches it: a `name@range` rule whose range the edge's spec doesn't intersect, or a rule nested
+/// under a parent the edge doesn't leave from, doesn't list it.
+pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
+
+/// Verifies root `overrides` against the locked tree. Returns the edges the overrides apply to
+/// when npm would keep every locked package with the overrides applied.
 pub(crate) fn verify_root_overrides<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     package_order: &[Cow<'a, str>],
@@ -172,12 +179,12 @@ pub(crate) fn verify_root_overrides<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     runtime: OverrideRuntime,
-) -> Result<(), IneligibleReason> {
+) -> Result<OverriddenEdges, IneligibleReason> {
     let Some(raw) = root.overrides.as_ref() else {
-        return Ok(());
+        return Ok(OverriddenEdges::new());
     };
     let Some(tree) = OverrideTree::build(raw, root)? else {
-        return Ok(());
+        return Ok(OverriddenEdges::new());
     };
     if runtime.conflict_mode == OverrideConflictMode::UnsupportedRuntime {
         return Err(unsupported(
@@ -504,6 +511,7 @@ fn check_context_chains(
 /// The locked target must satisfy every applied overriding spec. When an override might not apply
 /// (another candidate context applies no override, or on npm 10 a `name@range` rule stops matching
 /// after its `loadVirtual` reloads), the target must satisfy the edge's own `rawSpec` as well.
+/// Returns the edges an override applies to.
 fn check_overridden_edges<'a>(
     tree: &OverrideTree,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
@@ -512,7 +520,8 @@ fn check_overridden_edges<'a>(
     edges: &EdgeContexts<'a>,
     legacy_peer_deps: bool,
     matches_raw_spec: bool,
-) -> Result<(), IneligibleReason> {
+) -> Result<OverriddenEdges, IneligibleReason> {
+    let mut overridden = OverriddenEdges::new();
     let mut order_index: Option<BTreeMap<&'a str, usize>> = None;
     let mut name_tainted: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     for (&(from, name), (raw_spec, edge_contexts)) in edges {
@@ -590,8 +599,9 @@ fn check_overridden_edges<'a>(
                 return Err(not_satisfied(from, name, target, entry, raw_spec));
             }
         }
+        overridden.insert((from.to_owned(), name.to_owned()));
     }
-    Ok(())
+    Ok(overridden)
 }
 
 /// Whether `id` stays matched across npm 10's `Edge#reload()` calls (where `getEdgeRule` matches
@@ -884,28 +894,6 @@ pub(crate) fn registry_spec_valid(
     spec: &str,
 ) -> Option<bool> {
     dep_valid(loc, entry, &parse_dep_spec(spec)?).ok()
-}
-
-/// Every spec a root `overrides` rule can give an edge, by package name, with `$name` references
-/// resolved. A rule whose value is `*` leaves the edge's own spec. `None` when the overrides fall
-/// outside the subset this module reads, which [`verify_root_overrides`] reports.
-pub(crate) fn override_specs(root: &Manifest<'_>) -> Option<BTreeMap<String, Vec<String>>> {
-    let mut specs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let Some(raw) = root.overrides.as_ref() else {
-        return Some(specs);
-    };
-    let Some(tree) = OverrideTree::build(raw, root).ok()? else {
-        return Some(specs);
-    };
-    for set in tree.sets.iter().skip(1).filter(|set| !set.inert) {
-        if let Some((spec, _)) = &set.spec {
-            specs
-                .entry(set.name.clone())
-                .or_default()
-                .push(spec.clone());
-        }
-    }
-    Some(specs)
 }
 
 /// Mirrors `depValid` (`workspaces/arborist/lib/dep-valid.js`) for registry specs. An alias must
@@ -1573,6 +1561,15 @@ mod tests {
         workspaces: &[&str],
         runtime: OverrideRuntime,
     ) -> Result<(), IneligibleReason> {
+        overridden_edges(packages_json, overrides, workspaces, runtime).map(|_| ())
+    }
+
+    fn overridden_edges(
+        packages_json: &str,
+        overrides: &str,
+        workspaces: &[&str],
+        runtime: OverrideRuntime,
+    ) -> Result<OverriddenEdges, IneligibleReason> {
         let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {packages_json} }}"#);
         let lock = Lockfile::parse(&lock).unwrap();
         let packages = lock.packages.as_ref().unwrap();
@@ -2764,5 +2761,52 @@ mod tests {
             ),
             "has nested overrides and shares its package name",
         );
+    }
+
+    #[test]
+    fn overridden_edges_keep_each_override_scope() {
+        let npm12 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Semantic,
+            matches_raw_spec: true,
+            workspace_mode: WorkspaceOverrideMode::Forwarded,
+        };
+        let edges = |tree: &Value, overrides: Value| {
+            overridden_edges(&tree.to_string(), &overrides.to_string(), &[], npm12)
+                .expect("verified")
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let edge = |from: &str, name: &str| (from.to_owned(), name.to_owned());
+        let both = vec![edge("node_modules/a", "c"), edge("node_modules/b", "c")];
+
+        // `a -> c@^1` and `b -> c@^1` lock `c@2.1.0`.
+        let mut tree = hoisted_tree();
+        tree["node_modules/c"]["version"] = json!("2.1.0");
+        assert_eq!(edges(&tree, json!({ "c": "^2" })), both);
+        assert_eq!(edges(&tree, json!({ "c@^1": "^2" })), both);
+        // A range the edges' spec doesn't intersect, or a rule nested under a parent an edge
+        // doesn't leave from, doesn't reach it.
+        assert_eq!(edges(&tree, json!({ "c@^3": "^2" })), vec![]);
+        assert_eq!(
+            edges(&tree, json!({ "a": { "c": "^2" } })),
+            vec![edge("node_modules/a", "c")]
+        );
+        // A `*` value leaves the edge's own spec.
+        assert_eq!(edges(&tree, json!({ "c": "*" })), vec![]);
+
+        let mut referenced = tree.clone();
+        referenced[""]["devDependencies"] = json!({ "c": "^2.0.0" });
+        assert_eq!(
+            edges(&referenced, json!({ "c": "$c" })),
+            vec![
+                edge("", "c"),
+                edge("node_modules/a", "c"),
+                edge("node_modules/b", "c")
+            ]
+        );
+
+        let mut aliased = hoisted_tree();
+        aliased["node_modules/c"] = json!({ "name": "c-fork", "version": "2.1.0" });
+        assert_eq!(edges(&aliased, json!({ "c": "npm:c-fork@^2" })), both);
     }
 }

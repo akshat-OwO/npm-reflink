@@ -8766,15 +8766,91 @@ fn an_invalid_workspace_edge_sends_the_install_to_npm() {
         }
     }
 
-    // A root override that gives the edge a spec the locked version satisfies keeps it valid.
-    let dir = TempDir::new().unwrap();
-    write_dev_flag_project(
-        dir.path(),
-        "^2.0.0",
-        json!({ "overrides": { "is-odd": "3.0.1" } }),
-    );
-    let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["ci"]);
-    assert!(matches!(decision, Eligibility::Eligible(_)), "{decision:?}");
+    // A root override that applies to the edge and gives it a spec the locked version satisfies
+    // keeps it valid: unqualified, range-qualified, or an alias of the same package.
+    for overrides in [
+        json!({ "is-odd": "3.0.1" }),
+        json!({ "is-odd@^2": "3.0.1" }),
+        json!({ "is-odd": "npm:is-odd@^3.0.0" }),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_dev_flag_project(dir.path(), "^2.0.0", json!({ "overrides": overrides }));
+        let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["ci"]);
+        assert!(
+            matches!(decision, Eligibility::Eligible(_)),
+            "{overrides}: {decision:?}"
+        );
+        // `npm install` saves the dependency flags npm computes for this lockfile, which a later
+        // check reports; no edge goes back to the resolver.
+        let decision = evaluate_extraneous_project(dir.path(), "12.2.3", &["install"]);
+        assert!(
+            matches!(
+                decision,
+                Eligibility::Ineligible(IneligibleReason::DependencyFlags { .. })
+            ),
+            "{overrides} install: {decision:?}"
+        );
+    }
+
+    // An override for the same name that doesn't apply to the edge leaves it invalid: a range
+    // that doesn't intersect `^2.0.0` (npm's Arborist marks the edge `INVALID`), or a rule nested
+    // under a parent the edge doesn't leave from.
+    for overrides in [
+        json!({ "is-odd@^3": "3.0.1" }),
+        json!({ "kind-of": { "is-odd": "3.0.1" } }),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_dev_flag_project(dir.path(), "^2.0.0", json!({ "overrides": overrides }));
+        let mut resolved: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("package-lock.json")).unwrap(),
+        )
+        .unwrap();
+        let mut is_odd = registry_entry("is-odd", "2.0.0");
+        is_odd["dev"] = serde_json::Value::Bool(true);
+        resolved["packages"]["packages/a/node_modules/is-odd"] = is_odd;
+        let resolved = resolved.to_string();
+        for version in ["10.9.11", "11.21.3", "12.2.3"] {
+            let (_install, runtime) = npm_runtime_with_version(version);
+            for argv in [&["ci"][..], &["install"][..]] {
+                let decision = evaluate_extraneous_project(dir.path(), version, argv);
+                assert!(
+                    matches!(
+                        &decision,
+                        Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, detail })
+                            if path == "packages/a" && detail.contains("`is-odd` (`^2.0.0`)")
+                    ),
+                    "{overrides} npm {version} {argv:?}: {decision:?}"
+                );
+                let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+                let evaluate = |dirs: &IntegrityDirs| {
+                    evaluate_dir_with_integrity_dirs(
+                        dir.path(),
+                        None,
+                        &argv,
+                        Platform::new("linux", "x64", Some("glibc")),
+                        &empty_env(),
+                        None,
+                        Some(&runtime),
+                        dirs,
+                    )
+                };
+                assert!(
+                    evaluate(&IntegrityDirs::default()).resolvable,
+                    "{overrides} npm {version} {argv:?}"
+                );
+                // The tree Arborist resolves keeps the Fast-Path.
+                let evaluated = evaluate(&IntegrityDirs {
+                    resolved_lockfile: Some(std::sync::Arc::from(resolved.as_str())),
+                    ..IntegrityDirs::default()
+                });
+                assert!(
+                    matches!(evaluated.decision, Eligibility::Eligible(_)),
+                    "{overrides} npm {version} {argv:?} resolved: {:?}",
+                    evaluated.decision
+                );
+            }
+        }
+    }
 }
 
 #[test]
