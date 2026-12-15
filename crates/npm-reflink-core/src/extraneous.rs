@@ -668,8 +668,7 @@ pub(crate) fn top_entry_from_disk(
 /// `bin`, `directories`, `bundleDependencies`, `optionalDependencies`, `hasInstallScript`, falsy or
 /// empty values, numbers, and escaped keys or names.
 pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Option<&str>) -> bool {
-    use serde_json::value::RawValue;
-    type RawMap<'a> = BTreeMap<&'a str, &'a RawValue>;
+    type RawMap<'a> = RawMembers<'a>;
 
     let (Ok(pkg), Ok(lock)) = (
         serde_json::from_str::<RawMap<'_>>(pkg_text),
@@ -759,6 +758,60 @@ pub(crate) fn top_entry_unchanged(pkg_text: &str, lock_text: &str, folder: Optio
                 .all(|event| scripts.get(event).is_none_or(|cmd| cmd.get() == "\"\""))
         }
         Some(_) => false,
+    }
+}
+
+/// The members of a raw JSON object in source order, unparsed: a list is cheaper to build than a
+/// map for the dozen members of a `package.json` or a lockfile entry. Keys must be unescaped.
+struct RawMembers<'a>(Vec<(&'a str, &'a serde_json::value::RawValue)>);
+
+impl<'a> RawMembers<'a> {
+    /// The value of `key`, the last one when it repeats, as `JSON.parse` keeps it.
+    fn get(&self, key: &str) -> Option<&'a serde_json::value::RawValue> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| *k == key)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &&'a str> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for RawMembers<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Members<'a> {
+            type Value = RawMembers<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut members = Vec::with_capacity(map.size_hint().unwrap_or(16));
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(RawMembers(members))
+            }
+        }
+
+        deserializer.deserialize_map(Members(std::marker::PhantomData))
     }
 }
 

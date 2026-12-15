@@ -11442,7 +11442,11 @@ mod tests {
         let npmcli = dir.path().join("node_modules/@npmcli");
         let load_virtual = npmcli.join("arborist/lib/arborist/load-virtual.js");
         fs::create_dir_all(load_virtual.parent().unwrap()).unwrap();
-        fs::write(&load_virtual, "const rpj = require('read-package-json-fast')\n").unwrap();
+        fs::write(
+            &load_virtual,
+            "const rpj = require('read-package-json-fast')\n",
+        )
+        .unwrap();
         assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Walk));
         fs::write(&load_virtual, "await PackageJson.normalize(this.path)\n").unwrap();
         let index = npmcli.join("package-json/lib/index.js");
