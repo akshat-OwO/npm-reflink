@@ -462,15 +462,53 @@ function resultEngineWarnings(result) {
   return out;
 }
 
+// The `configWarnings` a Fast-Path result lists: what npm's `Config#checkUnknown` logs loading
+// its config, in npm's load order. npm reads `npm_config_*` in `process.env` order (`loadEnv`),
+// which the Fast-Path's sorted environment can't tell, so the `env` ones are put in that order
+// here: by the first variable npm reads as each key.
+function resultConfigWarnings(result, env = process.env) {
+  if (!Array.isArray(result.configWarnings)) {
+    return [];
+  }
+  const warnings = result.configWarnings.filter(
+    (w) => w && typeof w.message === 'string' && typeof w.source === 'string',
+  );
+  const envOrder = new Map();
+  for (const name of Object.keys(env)) {
+    if (!/^npm_config_/i.test(name) || env[name] === '') {
+      continue;
+    }
+    let key = name.slice('npm_config_'.length);
+    if (!key.startsWith('//')) {
+      key = key.replace(/(?!^)_/g, '-').toLowerCase();
+    }
+    if (!envOrder.has(key)) {
+      envOrder.set(key, envOrder.size);
+    }
+  }
+  const envWarnings = warnings
+    .filter((w) => w.source === 'env')
+    .sort(
+      (a, b) =>
+        (envOrder.get(a.key) ?? envOrder.size) - (envOrder.get(b.key) ?? envOrder.size),
+    );
+  return warnings.map((w) => (w.source === 'env' ? envWarnings.shift() : w));
+}
+
 // Writes the `EBADENGINE` warnings to stderr the way npm's display does, for when npm hasn't
-// loaded: npm's own `lib/utils/format.js` lays out and cleans the lines, with its colors when
-// stderr is a TTY and color is on.
+// loaded (see `writeNpmWarnings`).
 function writeEngineWarnings(npmDir, warnings, color) {
+  writeNpmWarnings(npmDir, warnings.map((args) => ['EBADENGINE', ...args]), color);
+}
+
+// Writes each `log.warn(title, ...args)` in `warnings` to stderr the way npm's display does, for
+// when npm hasn't loaded: npm's own `lib/utils/format.js` lays out and cleans the lines, with its
+// colors when stderr is a TTY and color is on. A lone argument is all title, as in npm.
+function writeNpmWarnings(npmDir, warnings, color) {
   if (warnings.length === 0) {
     return;
   }
   const paint = Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
-  const prefix = warnPrefix('EBADENGINE', paint);
   let format;
   try {
     format = require(require('node:path').join(npmDir, 'lib', 'utils', 'format.js'))
@@ -478,7 +516,8 @@ function writeEngineWarnings(npmDir, warnings, color) {
   } catch {
     format = null;
   }
-  for (const args of warnings) {
+  for (const [title, ...args] of warnings) {
+    const prefix = warnPrefix(title, paint);
     if (typeof format === 'function') {
       process.stderr.write(format({ colors: paint, prefix }, ...args));
       continue;
@@ -12235,6 +12274,8 @@ function installExtractHook(
       : [];
     // npm logs these building the ideal tree, before anything it installs.
     const engineWarnings = resultEngineWarnings(result);
+    // npm logs these loading its config, before the command starts.
+    const configWarnings = resultConfigWarnings(result);
     const writeSummary = (where, count, options = {}) => {
       const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
         options;
@@ -12243,6 +12284,7 @@ function installExtractHook(
         ui.close();
       }
       if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
+        writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
         writeEngineWarnings(npmDir, engineWarnings, colorNow);
       }
       const write = options.write || ((line) => process.stdout.write(`${line}\n`));
@@ -12430,6 +12472,12 @@ function installExtractHook(
           }
 
           process.env.npm_command = parsed.command;
+          // npm 11.10+ holds the warnings from loading its config (unknown keys) until a command
+          // without its own definitions starts, as `ci` and `install` are (`Npm#exec`); this npm
+          // starts none. npm 11.2 to 11.9 logged them as it loaded.
+          if (typeof npm.config.logWarnings === 'function') {
+            npm.config.logWarnings();
+          }
           // What Arborist would have logged building the ideal tree, through npm's log.
           for (const args of engineWarnings) {
             log.warn('EBADENGINE', ...args);

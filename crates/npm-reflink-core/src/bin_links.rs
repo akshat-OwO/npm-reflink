@@ -982,6 +982,7 @@ mod tests {
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
             lockfile_save: None,
             noop_lockfile_save: None,
             has_unnormalized_bins: false,

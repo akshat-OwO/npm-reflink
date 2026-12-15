@@ -168,6 +168,15 @@ pub fn active_npm_has_script_policy() -> bool {
         .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file())
 }
 
+/// Whether the active npm warns about each config key it has no definition for
+/// (`Config#checkUnknown` in `@npmcli/config`), which npm 11.2.0 introduced.
+pub fn active_npm_warns_unknown_config() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/@npmcli/config/lib/index.js"))
+            .is_ok_and(|source| source.contains("checkUnknown"))
+    })
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).

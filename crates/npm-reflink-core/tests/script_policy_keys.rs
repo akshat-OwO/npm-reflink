@@ -2,8 +2,9 @@
 //!
 //! npm 10 and npm 11 before 11.16.0 have no definitions for `strict-allow-scripts`, `dangerously-allow-all-scripts`,
 //! `allow-scripts`, `allow-scripts-pending` or `allow-scripts-pin`: it ignores them from `.npmrc`,
-//! `npm_config_*` and the command line, prints no warning, and runs install scripts unless
-//! `ignore-scripts`. npm 11.16.0+ and 12 act on them.
+//! `npm_config_*` and the command line, and runs install scripts unless `ignore-scripts`. npm 11.2
+//! to 11.15 warns about each one (`Unknown <source> config`), which the hook prints when npm
+//! doesn't start. npm 11.16.0+ and 12 act on them.
 
 use std::{collections::BTreeMap, fs, path::Path};
 

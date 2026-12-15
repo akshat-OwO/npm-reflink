@@ -365,6 +365,47 @@ struct ConfigLayer {
     globalconfig: Option<String>,
     prefix: Option<String>,
     read_error: Option<(String, String)>,
+    /// The Script Policy keys this layer sets, in the order npm loads them: as they first appear
+    /// in the file or on the command line (sorted for `npm_config_*`; the hook puts those in
+    /// `process.env` order). See [`ignored_policy_key_warnings`].
+    policy_keys: Vec<&'static str>,
+}
+
+/// The Script Policy config keys (npm 11.16.0+, see [`defines_script_policy_keys`]).
+const SCRIPT_POLICY_KEYS: [&str; 5] = [
+    "strict-allow-scripts",
+    "dangerously-allow-all-scripts",
+    "allow-scripts",
+    "allow-scripts-pending",
+    "allow-scripts-pin",
+];
+
+/// `name` as one of [`SCRIPT_POLICY_KEYS`], if it is one.
+fn script_policy_key(name: &str) -> Option<&'static str> {
+    SCRIPT_POLICY_KEYS.iter().copied().find(|key| *key == name)
+}
+
+impl ConfigLayer {
+    /// Records that this layer sets the Script Policy key `key`, once, where npm first reads it.
+    fn note_policy_key(&mut self, key: &'static str) {
+        if !self.policy_keys.contains(&key) {
+            self.policy_keys.push(key);
+        }
+    }
+}
+
+/// A warning npm logs while it loads its config, before the command runs (`log.warn(message)`,
+/// which npm's display prints as `npm warn <message>`). The hook prints it when npm doesn't load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigWarning {
+    /// The layer npm names in the message: `builtin`, `cli`, `env`, `project`, `user` or
+    /// `global`.
+    pub source: String,
+    /// The key as npm read it (for `npm_config_*`, after npm's `_` to `-` normalization).
+    pub key: String,
+    /// The message npm logs.
+    pub message: String,
 }
 
 /// Location of the Node.js and npm installation that runs the install. npm derives its builtin
@@ -897,14 +938,67 @@ pub struct NpmConfig {
 /// the strict preflight and the unreviewed-scripts report all arrived in npm 11.16.0.
 const SCRIPT_POLICY_SINCE: (u32, u32, u32) = (11, 16, 0);
 
+/// The first npm whose `@npmcli/config` warns about each unknown key it loads
+/// (`Config#checkUnknown`). npm 10, 11.0 and 11.1 accept unknown keys without a word.
+const UNKNOWN_CONFIG_WARNING_SINCE: (u32, u32, u32) = (11, 2, 0);
+
+/// The first npm whose unknown-key warning for a layer other than `cli` ends with a pointer to
+/// `npm help npmrc`.
+const UNKNOWN_CONFIG_HINT_SINCE: (u32, u32, u32) = (11, 10, 1);
+
+/// The warnings npm 11.2 to 11.15 logs loading the Script Policy keys, which it has no definitions
+/// for: `Config#checkUnknown` warns once for each key in each layer that sets it, in load order
+/// (`builtin`, `cli`, `env`, `project`, `user`, `global`). npm 11.2 to 11.9 logs them as it
+/// loads; 11.10+ queues them until the command starts (`Config#logWarnings`). Empty for any other
+/// npm, or when the full version is unknown.
+fn ignored_policy_key_warnings(config: &NpmConfig, cli: &ConfigLayer) -> Vec<ConfigWarning> {
+    let Some(version) = config.npm_version.as_deref().and_then(parse_npm_semver_str) else {
+        return Vec::new();
+    };
+    if version < UNKNOWN_CONFIG_WARNING_SINCE || version >= SCRIPT_POLICY_SINCE {
+        return Vec::new();
+    }
+    let load_order: [(ConfigSource, &ConfigLayer); 6] = [
+        (ConfigSource::Builtin, &config.builtin),
+        (ConfigSource::Cli, cli),
+        (ConfigSource::Env, &config.env),
+        (ConfigSource::Project, &config.project),
+        (ConfigSource::User, &config.user),
+        (ConfigSource::Global, &config.global),
+    ];
+    let mut warnings = Vec::new();
+    for (source, layer) in load_order {
+        let (dashes, hint) = match source {
+            ConfigSource::Cli => ("--", ""),
+            _ if version >= UNKNOWN_CONFIG_HINT_SINCE => {
+                ("", " See `npm help npmrc` for supported config options.")
+            }
+            _ => ("", ""),
+        };
+        let source = source.as_str();
+        for key in &layer.policy_keys {
+            warnings.push(ConfigWarning {
+                source: source.to_owned(),
+                key: (*key).to_owned(),
+                message: format!(
+                    "Unknown {source} config \"{dashes}{key}\". This will stop working in the next \
+                     major version of npm.{hint}"
+                ),
+            });
+        }
+    }
+    warnings
+}
+
 /// Whether npm `npm_version` (or, when the full version is unknown, npm `npm_major`) has the
 /// Script Policy, so defines its config keys (`strict-allow-scripts`,
 /// `dangerously-allow-all-scripts`, `allow-scripts`, `allow-scripts-pending`,
 /// `allow-scripts-pin`) and reads `package.json#allowScripts`. They arrived in npm 11.16.0
 /// ([`SCRIPT_POLICY_SINCE`]). npm 10 and npm 11.0 to 11.15 have no definitions for them: they
-/// keep them as unknown keys from `.npmrc`, `npm_config_*` and the command line without a
-/// warning, and their only use of them is to export them to lifecycle scripts as `npm_config_*`
-/// (`lib/set-envs.js`). A bare major 11 and an unknown npm count as defining them.
+/// keep them as unknown keys from `.npmrc`, `npm_config_*` and the command line, and their only
+/// use of them is to export them to lifecycle scripts as `npm_config_*` (`lib/set-envs.js`). npm
+/// 11.2 to 11.15 also warns about each one (see [`ignored_policy_key_warnings`]). A bare major 11
+/// and an unknown npm count as defining them.
 pub(crate) fn defines_script_policy_keys(
     npm_major: Option<u32>,
     npm_version: Option<(u32, u32, u32)>,
@@ -1818,6 +1912,9 @@ pub struct Plan {
     /// order (see [`collect_engine_warnings`]). Never serialized.
     #[serde(skip)]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    /// What npm logs loading its config (see [`ConfigWarning`]), in its order. Never serialized.
+    #[serde(skip)]
+    pub config_warnings: Vec<ConfigWarning>,
     /// With `npm install`, the `package-lock.json` npm saves after a fresh materialization once
     /// dependency scripts succeed (extraneous pruning and/or normalized `bin` entries). `None`
     /// when npm leaves the lockfile as it is. Never serialized.
@@ -5269,6 +5366,7 @@ fn evaluate_inner<S: ReasonSink>(
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
         engine_warnings,
+        config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
@@ -5714,6 +5812,9 @@ fn apply_cli_flag<'a>(
             | "--allow-scripts"
             | "--allow-scripts-pending"
             | "--allow-scripts-pin" => {
+                if let Some(key) = script_policy_key(&flag[2..]) {
+                    state.layer.note_policy_key(key);
+                }
                 // `--allow-scripts=--`: `nopt` splits off the value, and a value of two or more
                 // dashes then ends option parsing, so every later flag is a positional argument.
                 // Fall back rather than apply flags npm 10 ignores.
@@ -5733,6 +5834,9 @@ fn apply_cli_flag<'a>(
             | "--no-allow-scripts"
             | "--no-allow-scripts-pending"
             | "--no-allow-scripts-pin" => {
+                if let Some(key) = script_policy_key(&flag[5..]) {
+                    state.layer.note_policy_key(key);
+                }
                 return match eq_val {
                     None | Some("true" | "false") => Ok(()),
                     Some(_) => reject_eq_val(flag, eq_val),
@@ -6028,6 +6132,8 @@ struct EffectiveConfig {
     save: Option<bool>,
     /// Effective `lockfile-version` as written, or `None` when unset or `null`.
     lockfile_version: Option<String>,
+    /// What npm logs loading this config (see [`ignored_policy_key_warnings`]).
+    config_warnings: Vec<ConfigWarning>,
 }
 
 #[cfg(test)]
@@ -6299,11 +6405,12 @@ fn flatten_config_in<S: ReasonSink>(
 
     // npm before 11.16 does not define the Script Policy keys and ignores them from every source
     // (see `defines_script_policy_keys`), so neither their values nor their validity matter there.
-    let (strict_allow_scripts, dangerously_allow_all_scripts) =
+    let (strict_allow_scripts, dangerously_allow_all_scripts, config_warnings) =
         if config.defines_script_policy_keys() {
-            check_script_policy_keys_in(sink, config, &layers)?
+            let (strict, all) = check_script_policy_keys_in(sink, config, &layers)?;
+            (strict, all, Vec::new())
         } else {
-            (false, false)
+            (false, false, ignored_policy_key_warnings(config, cli))
         };
 
     // `allow-directory` and `allow-file` only govern local directories and tarballs (see
@@ -6475,6 +6582,7 @@ fn flatten_config_in<S: ReasonSink>(
         npm_major: config.npm_major,
         save,
         lockfile_version,
+        config_warnings,
     })
 }
 
@@ -6657,6 +6765,9 @@ enum IniScalar {
 /// `workspaces/config/lib/env-replace.js`, and `workspaces/config/lib/parse-field.js`.
 fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
     let mut entries: BTreeMap<String, IniValue> = BTreeMap::new();
+    // npm checks each key as `ini` wrote it, before `${VAR}` expansion, in the order it first
+    // appears (`Config#loadObject`).
+    let mut policy_keys: Vec<&'static str> = Vec::new();
     let mut in_section = false;
 
     for line in raw.split(['\r', '\n']) {
@@ -6688,6 +6799,11 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
         };
         if base_key.is_empty() || base_key == "__proto__" {
             continue;
+        }
+        if let Some(policy_key) = script_policy_key(base_key)
+            && !policy_keys.contains(&policy_key)
+        {
+            policy_keys.push(policy_key);
         }
         let key = env_replace(base_key, env);
 
@@ -6742,6 +6858,7 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
     for (key, value) in entries {
         apply_config_entry(&mut layer, &key, value, env);
     }
+    layer.policy_keys = policy_keys;
     layer
 }
 
@@ -6782,6 +6899,9 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
 
     let mut layer = ConfigLayer::default();
     for (key, raw_val) in normalized {
+        if let Some(policy_key) = script_policy_key(&key) {
+            layer.note_policy_key(policy_key);
+        }
         let key_expanded = env_replace(&key, env);
         apply_config_entry(&mut layer, &key_expanded, IniValue::String(raw_val), env);
     }
@@ -12688,6 +12808,96 @@ mod tests {
             assert_eq!(first.as_ref(), want.first(), "{args:?}");
             assert_eq!(all.reasons, want, "{args:?}");
             assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
+        }
+    }
+
+    /// npm 11.2 to 11.15 has no Script Policy and warns about each of its keys it loads, once per
+    /// key and layer, in load order (`builtin`, `cli`, `env`, `project`, `user`, `global`) and
+    /// each file's own order. The texts come from `Config#checkUnknown` in those releases.
+    #[test]
+    fn ignored_policy_keys_get_npm_unknown_config_warnings() {
+        let global = "allow-scripts-pin=true\n";
+        let user = "dangerously-allow-all-scripts=false\n";
+        // Not in sorted order, with a repeated key and an `ini` array.
+        let project =
+            "strict-allow-scripts=false\nallow-scripts[]=dep\nstrict-allow-scripts=true\n";
+        let env: BTreeMap<String, String> = [
+            ("npm_config_allow_scripts_pending", "true"),
+            // An empty value is no setting (`loadEnv`).
+            ("npm_config_allow_scripts", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let argv = [
+            "--no-allow-scripts-pin",
+            "--allow-scripts=dep",
+            "--allow-scripts-pin",
+        ];
+        let expected = |hint: bool| {
+            let tail = |source: &str| {
+                if hint && source != "cli" {
+                    " See `npm help npmrc` for supported config options."
+                } else {
+                    ""
+                }
+            };
+            [
+                ("cli", "allow-scripts-pin"),
+                ("cli", "allow-scripts"),
+                ("env", "allow-scripts-pending"),
+                ("project", "strict-allow-scripts"),
+                ("project", "allow-scripts"),
+                ("user", "dangerously-allow-all-scripts"),
+                ("global", "allow-scripts-pin"),
+            ]
+            .into_iter()
+            .map(|(source, key)| ConfigWarning {
+                source: source.to_owned(),
+                key: key.to_owned(),
+                message: format!(
+                    "Unknown {source} config \"{}{key}\". This will stop working in the next major \
+                     version of npm.{}",
+                    if source == "cli" { "--" } else { "" },
+                    tail(source),
+                ),
+            })
+            .collect::<Vec<_>>()
+        };
+        for (version, want) in [
+            ("10.9.11", Vec::new()),
+            ("11.1.0", Vec::new()),
+            ("11.2.0", expected(false)),
+            ("11.10.0", expected(false)),
+            ("11.10.1", expected(true)),
+            ("11.15.0", expected(true)),
+            ("11.16.0", Vec::new()),
+            ("12.0.0", Vec::new()),
+        ] {
+            let config = NpmConfig::from_sources(
+                Some(global),
+                Some(user),
+                Some(project),
+                &env,
+                test_platform(),
+            )
+            .with_npm_version(version);
+            let policy_keys = config.defines_script_policy_keys();
+            let cli = parse_cli_flags_in(
+                &mut FirstReason,
+                &mut CliArgv::plain(&argv),
+                policy_keys,
+                config.npm_major,
+            )
+            .unwrap_or_default();
+            let got = flatten_config_in(
+                &mut AllReasons::default(),
+                &config,
+                &cli,
+                InstallCommand::Ci,
+            )
+            .map(|effective| effective.config_warnings);
+            assert_eq!(got.ok(), Some(want), "npm {version}");
         }
     }
 }

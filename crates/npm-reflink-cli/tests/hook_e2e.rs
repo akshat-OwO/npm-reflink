@@ -2739,6 +2739,259 @@ fn hook_script_policy_strict_mode_fallback_and_covered_fast_path() {
     }
 }
 
+/// npm 11.2 to 11.15 has no Script Policy, so it warns `Unknown <source> config "<key>"` about each
+/// Script Policy key it loads, once per layer, in load order; other npm releases say nothing about
+/// them. A script-free Fast-Path never starts npm, and one with scripts loads npm without running
+/// its command, which is where npm 11.10+ logs the warnings. Both must print npm's warnings as plain
+/// npm does: same text, order and count, and none under `--loglevel=error`.
+#[test]
+fn hook_ignored_script_policy_keys_keep_npm_config_warnings() {
+    if !assert_npm_available() {
+        return;
+    }
+    let npm_major = npm_major_version().unwrap_or(11);
+    let script_policy = active_npm_has_script_policy();
+    let warns = active_npm_warns_unknown_config() && !script_policy;
+    // npm 11.16+ rejects `--allow-scripts` in a project (`EALLOWSCRIPTS`).
+    let cli_flags: &[&str] = if script_policy {
+        &["--no-dangerously-allow-all-scripts"]
+    } else {
+        &[
+            "--allow-scripts=plain-dep",
+            "--no-dangerously-allow-all-scripts",
+        ]
+    };
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (dep_tgz, dep_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"plain-dep","version":"1.0.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'plain';\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &dep_int, &dep_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/plain-dep/-/plain-dep-1.0.0.tgz".to_owned(), dep_tgz);
+    let reg = LocalTarballRegistry::start(routes);
+
+    // A key in every layer the Fast-Path reads, two in the project `.npmrc` and in the
+    // environment, each pair out of sorted order.
+    let user_rc = scratch.path().join("policy-user.npmrc");
+    fs::write(&user_rc, "allow-scripts-pin=true\n").unwrap();
+    let write_proj = |dir: &Path, root_script: bool| {
+        fs::write(
+            dir.join(".npmrc"),
+            format!(
+                "registry={}/\nstrict-allow-scripts=false\nallow-scripts-pending=true\n",
+                reg.url("")
+            ),
+        )
+        .unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "policy-warnings",
+            "version": "1.0.0",
+            "dependencies": { "plain-dep": "1.0.0" }
+        });
+        if root_script {
+            pkg["scripts"] = serde_json::json!({
+                "postinstall": "node -e \"require('node:fs').writeFileSync('ran.txt','')\""
+            });
+        }
+        fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+        let lock = serde_json::json!({
+            "name": "policy-warnings",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "policy-warnings",
+                    "version": "1.0.0",
+                    "dependencies": { "plain-dep": "1.0.0" }
+                },
+                "node_modules/plain-dep": {
+                    "version": "1.0.0",
+                    "resolved": reg.url("/plain-dep/-/plain-dep-1.0.0.tgz"),
+                    "integrity": dep_int.to_sri(),
+                    "license": "MIT"
+                }
+            }
+        });
+        fs::write(
+            dir.join("package-lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+    };
+    // `Command` passes its environment sorted, so `env` appends these two in npm's reading order:
+    // the reverse of their keys' sorted order.
+    let env_pairs = [
+        ("NPM_CONFIG_STRICT_ALLOW_SCRIPTS", "false"),
+        ("npm_config_allow_scripts_pin", "true"),
+    ];
+    let run = |dir: &Path, hooked: bool, args: &[&str]| -> Output {
+        let mut base = if hooked {
+            hooked_npm_cmd(
+                dir,
+                scratch.path(),
+                cache.path(),
+                store.path(),
+                &hook_path,
+                true,
+            )
+        } else {
+            isolated_npm_cmd(dir, scratch.path(), cache.path())
+        };
+        base.env("npm_config_userconfig", &user_rc)
+            .args(args)
+            .args(cli_flags);
+        let mut cmd = Command::new("env");
+        cmd.current_dir(dir);
+        for (key, value) in base.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        for (key, _) in env_pairs {
+            cmd.env_remove(key)
+                .env_remove(key.to_ascii_lowercase())
+                .env_remove(key.to_ascii_uppercase());
+        }
+        cmd.args(env_pairs.iter().map(|(k, v)| format!("{k}={v}")))
+            .arg(base.get_program())
+            .args(base.get_args());
+        cmd.output().unwrap()
+    };
+    let npm_text = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| !l.starts_with("[npm-reflink]") && !l.starts_with("npm-reflink:"))
+            .map(|l| match l.rfind(" in ") {
+                Some(at) if l[at + 4..].ends_with('s') => format!("{} in T", &l[..at]),
+                _ => l.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let hint = " See `npm help npmrc` for supported config options.";
+    let expected = [
+        r#"npm warn Unknown cli config "--allow-scripts"."#,
+        r#"npm warn Unknown cli config "--dangerously-allow-all-scripts"."#,
+        r#"npm warn Unknown env config "strict-allow-scripts"."#,
+        r#"npm warn Unknown env config "allow-scripts-pin"."#,
+        r#"npm warn Unknown project config "strict-allow-scripts"."#,
+        r#"npm warn Unknown project config "allow-scripts-pending"."#,
+        r#"npm warn Unknown user config "allow-scripts-pin"."#,
+    ];
+
+    let lifecycle_api = active_npm_has_lifecycle_api();
+    // (label, root script, then each run's args and the Fast-Path status it takes where npm warns)
+    type Steps<'a> = &'a [(&'a [&'a str], &'a str)];
+    let cases: [(&str, bool, Steps<'_>); 3] = [
+        (
+            "script-free",
+            false,
+            &[
+                (&["ci", "--no-audit", "--no-fund"], "done"),
+                (&["install", "--no-audit", "--no-fund"], "noop"),
+            ],
+        ),
+        (
+            "script-free, loglevel error",
+            false,
+            &[(
+                &["ci", "--no-audit", "--no-fund", "--loglevel=error"],
+                "done",
+            )],
+        ),
+        (
+            "root postinstall",
+            true,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+    ];
+    for (label, root_script, steps) in cases {
+        if root_script && !lifecycle_api {
+            eprintln!("skipping {label}: active npm lacks the lifecycle API");
+            continue;
+        }
+        let v = TempDir::new().unwrap();
+        let h = TempDir::new().unwrap();
+        write_proj(v.path(), root_script);
+        write_proj(h.path(), root_script);
+        for &(args, status) in steps {
+            let what = format!("npm {npm_major}, {label}: npm {}", args.join(" "));
+            let v_out = run(v.path(), false, args);
+            let h_out = run(h.path(), true, args);
+            let h_stderr = String::from_utf8_lossy(&h_out.stderr).into_owned();
+            let (v_text, h_text) = (npm_text(&v_out.stderr), npm_text(&h_out.stderr));
+            assert!(v_out.status.success(), "{what}: plain npm failed: {v_text}");
+            assert_eq!(
+                h_out.status.code(),
+                v_out.status.code(),
+                "{what}: exit code\n{h_stderr}"
+            );
+            assert_eq!(h_text, v_text, "{what}: stderr\nhook stderr:\n{h_stderr}");
+            assert_eq!(
+                npm_text(&h_out.stdout),
+                npm_text(&v_out.stdout),
+                "{what}: stdout"
+            );
+            assert_trees_match_npm(
+                &snapshot_tree(&v.path().join("node_modules")),
+                &snapshot_tree(&h.path().join("node_modules")),
+                npm_major < 11,
+            );
+            if !warns {
+                continue;
+            }
+            // npm 11.2 to 11.15: the Fast-Path takes it, and plain npm's warnings are the ones
+            // expected, so equal output is not two empty outputs.
+            assert!(
+                h_stderr.contains(&format!("fast-path status={status}")),
+                "{what}: expected the Fast-Path ({status}): {h_stderr}"
+            );
+            if args.contains(&"--loglevel=error") {
+                assert_eq!(v_text, "", "{what}: plain npm stderr");
+                continue;
+            }
+            let with_hint = v_text.contains(hint);
+            let want = expected
+                .iter()
+                .map(|line| {
+                    let line = line.replace(
+                        "\".",
+                        "\". This will stop working in the next major version of npm.",
+                    );
+                    if with_hint && !line.contains(" cli config ") {
+                        format!("{line}{hint}")
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>();
+            let got = v_text
+                .lines()
+                .filter(|l| l.starts_with("npm warn Unknown "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(got, want, "{what}: plain npm's warnings");
+        }
+        if root_script {
+            assert!(
+                h.path().join("ran.txt").is_file(),
+                "{label}: postinstall ran"
+            );
+        }
+    }
+}
+
 #[test]
 fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     if !assert_npm_available() {
