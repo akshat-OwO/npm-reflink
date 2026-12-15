@@ -5758,7 +5758,8 @@ fn real_npm_legacy_peer_deps_fast_path_and_fallback_parity() {
 /// post-resolve Fast-Path. So does a peer spec npm reads loosely (`^02.0.0` is `^2.0.0` to npm),
 /// which npm-reflink can't check: npm rejects it or accepts it. A peer range with an alternative
 /// loose node-semver drops (`^2.0.0 || insiders`) is checked as npm reads it and keeps the
-/// Fast-Path when valid. 54 npm launches: every case needs npm's own resolver output, and the
+/// Fast-Path when valid; the `*` left of `* || insiders`, plain or in an `npm:` alias, still
+/// rejects a prerelease. 64 npm launches: every case needs npm's own resolver output, and the
 /// rejected and warned cases need a run over an existing tree.
 #[test]
 fn real_npm_invalid_peer_edges_match_npm() {
@@ -5775,6 +5776,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
     };
     let pkgs = vec![
         pkg("peer-lib", "1.0.0", serde_json::json!({})),
+        pkg("peer-lib", "2.0.0-rc.1", serde_json::json!({})),
         pkg("peer-lib", "2.0.0", serde_json::json!({})),
         pkg(
             "peer-host",
@@ -5803,6 +5805,16 @@ fn real_npm_invalid_peer_edges_match_npm() {
             "peer-host-insiders",
             "1.0.0",
             serde_json::json!({ "peerDependencies": { "peer-lib": "^2.0.0 || insiders" } }),
+        ),
+        pkg(
+            "peer-host-star",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "* || insiders" } }),
+        ),
+        pkg(
+            "peer-host-star-alias",
+            "1.0.0",
+            serde_json::json!({ "peerDependencies": { "peer-lib": "npm:peer-lib@* || insiders" } }),
         ),
         pkg(
             "mid",
@@ -6057,6 +6069,54 @@ fn real_npm_invalid_peer_edges_match_npm() {
             workspace: None,
             runs: &[("ci", false)],
         },
+        // `*` left by the dropped alternative is a semver range to npm, which skips prereleases;
+        // only a literal `*` matches every version.
+        Case {
+            label: "dropped-alternative-star-valid",
+            package: root(serde_json::json!({ "peer-host-star": "1.0.0", "peer-lib": "2.0.0" })),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-star": "1.0.0", "peer-lib": "2.0.0" })),
+                "node_modules/peer-host-star": entry("peer-host-star", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "2.0.0", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
+        Case {
+            label: "dropped-alternative-star-prerelease",
+            package: root(
+                serde_json::json!({ "peer-host-star": "1.0.0", "peer-lib": "2.0.0-rc.1" }),
+            ),
+            packages: serde_json::json!({
+                "": root(serde_json::json!({ "peer-host-star": "1.0.0", "peer-lib": "2.0.0-rc.1" })),
+                "node_modules/peer-host-star": entry("peer-host-star", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "2.0.0-rc.1", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false), ("ci", true), ("install", false)],
+        },
+        Case {
+            label: "dropped-alternative-star-alias-prerelease",
+            package: root(
+                serde_json::json!({ "peer-host-star-alias": "1.0.0", "peer-lib": "2.0.0-rc.1" }),
+            ),
+            packages: serde_json::json!({
+                "": root(
+                    serde_json::json!({ "peer-host-star-alias": "1.0.0", "peer-lib": "2.0.0-rc.1" }),
+                ),
+                "node_modules/peer-host-star-alias":
+                    entry("peer-host-star-alias", "1.0.0", none()),
+                "node_modules/peer-lib": entry("peer-lib", "2.0.0-rc.1", none()),
+            }),
+            npmrc: "",
+            args: &[],
+            workspace: None,
+            runs: &[("ci", false)],
+        },
         Case {
             label: "workspace-only-invalid",
             package: with_ws(serde_json::json!({ "peer-lib": "1.0.0" })),
@@ -6228,6 +6288,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
                     | "optional-absent"
                     | "workspace-only-invalid"
                     | "dropped-alternative-valid"
+                    | "dropped-alternative-star-valid"
             ) {
                 assert!(
                     h_stderr.contains("fast-path status=done")
@@ -6238,7 +6299,13 @@ fn real_npm_invalid_peer_edges_match_npm() {
             // npm rejects a loose peer spec the locked version fails, and accepts one it meets;
             // npm-reflink can't check either, so npm resolves both and the Fast-Path installs the
             // tree it accepted.
-            if matches!(case.label, "loose-rejected" | "dropped-alternative-invalid") {
+            if matches!(
+                case.label,
+                "loose-rejected"
+                    | "dropped-alternative-invalid"
+                    | "dropped-alternative-star-prerelease"
+                    | "dropped-alternative-star-alias-prerelease"
+            ) {
                 assert!(
                     !v.0.status.success() && npm_text(&v.0.stderr).contains("ERESOLVE"),
                     "{what}: expected npm's ERESOLVE"
