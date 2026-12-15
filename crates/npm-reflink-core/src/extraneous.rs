@@ -317,10 +317,16 @@ fn js_truthy(val: &Value) -> bool {
 
 /// `package.json` as Arborist reads the root and the workspaces: `PackageJson.normalize` with its
 /// `normalizeSteps` (`@npmcli/package-json/lib/normalize.js`, the same steps in npm 10, 11 and 12
-/// for the fields a lockfile entry copies). `None` when a `directories.bin` without `bin` would
-/// expand into bins from the files on disk (the `binDir` step, npm 11 and 12 only), or when
-/// `bundleDependencies` expands into several names in `package.json` key order.
-fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Value>> {
+/// for the fields a lockfile entry copies), and the `directories.bin` expansion of the active npm
+/// (see [`BinDirStep`]). The flag says whether that expansion built the `bin`, which npm then
+/// leaves as it is. `None` when the outcome isn't modeled: `bundleDependencies` expands into
+/// several names in `package.json` key order, or the expansion would throw, list the package
+/// folder itself, or depend on the order it lists files in (see [`glob_bin_dir`] and
+/// [`walk_bin_dir`]).
+fn normalize_top_manifest(
+    mut data: Map<String, Value>,
+    bin_dir: &BinDir<'_>,
+) -> Option<(Map<String, Value>, bool)> {
     // `_attributes`
     data.retain(|key, _| !key.starts_with('_'));
     // `bundledDependencies`
@@ -389,28 +395,155 @@ fn normalize_top_manifest(mut data: Map<String, Value>) -> Option<Map<String, Va
         let funding = Map::from_iter([("url".to_owned(), Value::String(url.clone()))]);
         data.insert("funding".to_owned(), Value::Object(funding));
     }
-    // `binDir`
-    if data
+    // `directories.bin` without `bin`: `binDir` (`data.directories?.bin && !data.bin`), or
+    // `read-package-json-fast`'s `readBinDir`, which runs after `npm-normalize-package-bin`
+    // removed a falsy `bin`.
+    if let Some(dir_bin) = data
         .get("directories")
         .and_then(|d| d.get("bin"))
-        .is_some_and(js_truthy)
+        .filter(|v| js_truthy(v))
         && !data.get("bin").is_some_and(js_truthy)
     {
+        let bins = match (bin_dir.step)()? {
+            BinDirStep::Glob => {
+                // `unixifyPath` throws on anything but a string.
+                let bin_path = secure_path(&dir_bin.as_str()?.replace(['\\', ':'], "/"), true)?;
+                glob_bin_dir(bin_dir.dir, &bin_path)?
+            }
+            BinDirStep::Walk => match dir_bin.as_str() {
+                Some(raw) => walk_bin_dir(bin_dir.dir, &secure_path(raw, false)?)?,
+                // `readBinDir` skips anything but a string.
+                None => return Some((data, false)),
+            },
+        };
+        data.insert("bin".to_owned(), Value::Object(bins));
+        return Some((data, true));
+    }
+    Some((data, false))
+}
+
+/// What a `directories.bin` expansion needs.
+pub(crate) struct BinDir<'a> {
+    /// The folder of the `package.json`.
+    pub(crate) dir: &'a Path,
+    /// How the active npm expands it (see
+    /// [`crate::eligibility::NpmRuntime::top_bin_dir_step`]), `None` when unknown.
+    pub(crate) step: &'a dyn Fn() -> Option<BinDirStep>,
+}
+
+/// How the active npm expands a `directories.bin` without `bin` when it loads the root or a
+/// workspace `package.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinDirStep {
+    /// `read-package-json-fast` (npm 10 to 11.6.0): [`walk_bin_dir`].
+    Walk,
+    /// `PackageJson.normalize`'s `binDir` step (npm 11.6.1 and later): [`glob_bin_dir`].
+    Glob,
+}
+
+/// `path.join('.', path.join('/', raw))`, which keeps the path inside the package: its segments
+/// joined by `/`, plus the trailing `/` of `raw` when `keep_trailing` holds (`secureAndUnixifyPath`
+/// keeps it, `path.relative` in [`walk_bin_dir`] drops it). `None` for the package folder itself,
+/// which both expansions would list whole.
+fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
         return None;
     }
-    Some(data)
+    let mut out = segments.join("/");
+    // `path.normalize` keeps a trailing separator, but not a trailing `.` or `..` segment.
+    if keep_trailing && raw.ends_with('/') {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// The `bin` `read-package-json-fast`'s `walkBinDir` builds from `<folder>/<bin_path>`: each
+/// regular file at any depth, keyed by its file name, as its path from `folder`. It skips names starting
+/// with `.`, symlinks and other file types, and lists nothing for a missing folder. `None` when
+/// two files share a name, where the last one `readdir` lists wins, or a name isn't UTF-8.
+fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+    let mut bins = Map::new();
+    let mut pending = vec![bin_path.to_owned()];
+    while let Some(rel) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(folder.join(&rel)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{rel}/{name}");
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && bins.insert(name, Value::String(path)).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(bins)
+}
+
+/// The `bin` the `binDir` step builds from `glob('**', { cwd: <folder>/<bin_path> })`: each path
+/// glob lists, keyed by its file name, as `<bin_path>/<path>`. glob lists files, directories and
+/// symlinks (broken ones too) at any depth, skips names starting with `.` and doesn't descend into
+/// a dot directory or a symlinked one. A missing folder, or a file, lists nothing. `None` when two
+/// paths share a file name, where the last one glob lists wins, or a name isn't UTF-8.
+fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+    let mut bins = Map::new();
+    let mut pending = vec![(folder.join(bin_path), String::new())];
+    while let Some((dir, rel)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type().ok()?.is_dir() {
+                pending.push((entry.path(), path.clone()));
+            }
+            let target = Value::String(format!("{bin_path}/{path}"));
+            if bins.insert(name, target).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(bins)
 }
 
 /// The lockfile entry `Shrinkwrap.metaFromNode` writes for the root or a workspace, from its
 /// normalized `package.json` (see [`normalize_top_manifest`]). `manifest` gives the normalized
-/// `bin` (the `bin` step, `npm-normalize-package-bin`). `None` when the normalization isn't
-/// modeled.
+/// `bin` (the `bin` step, `npm-normalize-package-bin`) unless `directories.bin` built it. `None` when the
+/// normalization isn't modeled.
 fn top_entry_meta(
     pkg: Map<String, Value>,
     manifest: &Manifest<'_>,
     folder: Option<&str>,
+    bin_dir: &BinDir<'_>,
 ) -> Option<Map<String, Value>> {
-    let mut data = normalize_top_manifest(pkg)?;
+    let (mut data, bin_from_dir) = normalize_top_manifest(pkg, bin_dir)?;
     let mut meta = Map::new();
     for key in PKG_META_KEYS {
         // The loop reads each of these keys once, and the code after it reads none of them.
@@ -420,6 +553,12 @@ fn top_entry_meta(
         let out = match (key, val) {
             ("license", Value::Object(mut obj)) if obj.get("type").is_some_and(js_truthy) => {
                 obj.remove("type").unwrap_or(Value::Null)
+            }
+            ("bin", Value::Object(bins)) if bin_from_dir => {
+                if bins.is_empty() {
+                    continue;
+                }
+                Value::Object(bins)
             }
             ("bin", _) => {
                 let bins = manifest.normalized_bins(None);
@@ -494,6 +633,7 @@ pub(crate) fn top_entry_from_disk(
     pkg: Map<String, Value>,
     manifest: &Manifest<'_>,
     folder: Option<&str>,
+    bin_dir: &BinDir<'_>,
     lock_entry: &Map<String, Value>,
 ) -> TopEntry {
     let modeled = |key: &str| {
@@ -504,7 +644,7 @@ pub(crate) fn top_entry_from_disk(
     if !lock_entry.keys().all(|key| modeled(key)) {
         return TopEntry::Unmodeled;
     }
-    let Some(mut entry) = top_entry_meta(pkg, manifest, folder) else {
+    let Some(mut entry) = top_entry_meta(pkg, manifest, folder, bin_dir) else {
         return TopEntry::Unmodeled;
     };
     for key in DEP_FLAG_KEYS {
@@ -1516,7 +1656,11 @@ mod tests {
             let manifest = Manifest::parse(pkg).unwrap();
             let pkg: Map<String, Value> = serde_json::from_str(pkg).unwrap();
             let lock: Map<String, Value> = serde_json::from_str(lock).unwrap();
-            top_entry_from_disk(pkg, &manifest, folder, &lock)
+            let bin_dir = BinDir {
+                dir: Path::new("/nonexistent"),
+                step: &|| Some(BinDirStep::Glob),
+            };
+            top_entry_from_disk(pkg, &manifest, folder, &bin_dir, &lock)
         };
         for (pkg, lock, folder) in unchanged {
             assert!(top_entry_unchanged(pkg, lock, folder), "{pkg}");

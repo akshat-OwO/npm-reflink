@@ -22,6 +22,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    extraneous::BinDirStep,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
         Sha1Digest, TarballRewrite,
@@ -389,6 +390,15 @@ fn parse_npm_semver_str(version: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// [`NpmRuntime::top_bin_dir_step`] from npm's version, when its files don't say.
+fn top_bin_dir_step_of(version: (u32, u32, u32)) -> BinDirStep {
+    if version >= (11, 6, 1) {
+        BinDirStep::Glob
+    } else {
+        BinDirStep::Walk
+    }
+}
+
 impl NpmRuntime {
     /// Reads the full `version` string from npm's own `package.json` (preserving prerelease tags),
     /// or `None` when it cannot be read.
@@ -522,6 +532,28 @@ impl NpmRuntime {
             }
         }
         self.npm_semver().map(|version| version >= (11, 11, 1))
+    }
+
+    /// How `loadVirtual` expands a `directories.bin` without `bin` when it loads the root and
+    /// workspace manifests, or `None` when unknown: `read-package-json-fast` walks the files (npm
+    /// 10 to 11.6.0), and `PackageJson.normalize` globs every path when its `normalizeSteps` run
+    /// `binDir` (`@npmcli/package-json` 7, npm 11.6.1 and later).
+    pub(crate) fn top_bin_dir_step(&self) -> Option<BinDirStep> {
+        let npmcli = self.npm_dir.join("node_modules/@npmcli");
+        if let Ok(src) = fs::read_to_string(npmcli.join("arborist/lib/arborist/load-virtual.js")) {
+            if src.contains("read-package-json-fast") {
+                return Some(BinDirStep::Walk);
+            }
+            if let Ok(index) = fs::read_to_string(npmcli.join("package-json/lib/index.js"))
+                && let Some(start) = index.find("static normalizeSteps")
+                && let Some(len) = index[start..].find(']')
+            {
+                return index[start..start + len]
+                    .contains("'binDir'")
+                    .then_some(BinDirStep::Glob);
+            }
+        }
+        self.npm_semver().map(top_bin_dir_step_of)
     }
 
     /// Whether `#problemEdges` skips an invalid `peerOptional` edge when the install saves nothing
@@ -1067,6 +1099,18 @@ impl NpmConfig {
         }
         self.runtime_probe()
             .and_then(|runtime| runtime.ci_skips_invalid_peer_optional())
+    }
+
+    /// How the active npm expands a top `directories.bin` (see
+    /// [`NpmRuntime::top_bin_dir_step`]), or `None` when unknown.
+    pub(crate) fn top_bin_dir_step(&self) -> Option<BinDirStep> {
+        if let Some(runtime) = self.runtime_probe() {
+            return runtime.top_bin_dir_step();
+        }
+        self.npm_version
+            .as_deref()
+            .and_then(parse_npm_semver_str)
+            .map(top_bin_dir_step_of)
     }
 
     /// Whether the active npm's `npm ci` prunes extraneous lockfile entries (see
@@ -4991,11 +5035,20 @@ fn evaluate_inner<S: ReasonSink>(
     let needs_format =
         saves_lockfile && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
     // `npm install` saves the root entry in `package-lock.json`; the Hidden Lockfile has none.
+    // Probed only for a `directories.bin` without `bin`.
+    let bin_dir_step = std::cell::OnceCell::new();
     let TopEntryRewrites {
         rewritten: mut top_entries,
         unmodeled,
     } = sink.check(
-        top_entry_rewrites(lockfile, cwd, &workspace_paths, manifests, saves_lockfile),
+        top_entry_rewrites(
+            lockfile,
+            cwd,
+            &workspace_paths,
+            manifests,
+            saves_lockfile,
+            &|| *bin_dir_step.get_or_init(|| config.top_bin_dir_step()),
+        ),
         TopEntryRewrites::default,
     )?;
     let saves = if cmd == InstallCommand::Install
@@ -10003,6 +10056,7 @@ fn top_entry_rewrites(
     workspace_paths: &BTreeSet<String>,
     manifests: &ProjectManifests<'_>,
     with_root: bool,
+    bin_dir_step: &dyn Fn() -> Option<BinDirStep>,
 ) -> Result<TopEntryRewrites, IneligibleReason> {
     use crate::extraneous::TopEntry;
 
@@ -10015,7 +10069,7 @@ fn top_entry_rewrites(
         .into_iter()
         .chain(workspace_paths.iter().map(String::as_str))
     {
-        match top_entry_outcome(lockfile, cwd, manifests, loc)? {
+        match top_entry_outcome(lockfile, cwd, manifests, loc, bin_dir_step)? {
             None | Some(TopEntry::Same) => {}
             Some(TopEntry::Rewritten(entry)) => {
                 out.rewritten.insert(loc.to_owned(), entry);
@@ -10035,6 +10089,7 @@ fn top_entry_outcome(
     cwd: &Path,
     manifests: &ProjectManifests<'_>,
     loc: &str,
+    bin_dir_step: &dyn Fn() -> Option<BinDirStep>,
 ) -> Result<Option<crate::extraneous::TopEntry>, IneligibleReason> {
     use crate::extraneous::TopEntry;
 
@@ -10082,7 +10137,12 @@ fn top_entry_outcome(
     };
     // `top_entry_from_disk` consumes the parsed `package.json`, so the rare unmodeled case
     // parses it again rather than cloning it for every entry.
-    match crate::extraneous::top_entry_from_disk(parse()?, manifest, folder, &lock_entry) {
+    let bin_dir = crate::extraneous::BinDir {
+        dir: &cwd.join(loc),
+        step: bin_dir_step,
+    };
+    match crate::extraneous::top_entry_from_disk(parse()?, manifest, folder, &bin_dir, &lock_entry)
+    {
         TopEntry::Same => Ok(None),
         TopEntry::Rewritten(entry) => Ok(Some(TopEntry::Rewritten(entry))),
         TopEntry::Unmodeled => {
@@ -11354,6 +11414,52 @@ pub(crate) fn rfind_nm_sep(loc: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `directories.bin` expansion comes from the loader `load-virtual.js` uses, so a probe
+    /// that read only npm's version would pick the wrong walker on a patched npm.
+    #[test]
+    fn top_bin_dir_probe_reads_the_loader_before_the_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runtime = NpmRuntime {
+            node_exec_path: PathBuf::new(),
+            npm_dir: dir.path().to_path_buf(),
+            node_version: None,
+        };
+        assert_eq!(runtime.top_bin_dir_step(), None);
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"npm","version":"11.6.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Walk));
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"npm","version":"11.6.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Glob));
+
+        let npmcli = dir.path().join("node_modules/@npmcli");
+        let load_virtual = npmcli.join("arborist/lib/arborist/load-virtual.js");
+        fs::create_dir_all(load_virtual.parent().unwrap()).unwrap();
+        fs::write(&load_virtual, "const rpj = require('read-package-json-fast')\n").unwrap();
+        assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Walk));
+        fs::write(&load_virtual, "await PackageJson.normalize(this.path)\n").unwrap();
+        let index = npmcli.join("package-json/lib/index.js");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(
+            &index,
+            "static normalizeSteps = Object.freeze([\n  'bin',\n])\nstatic prepareSteps = Object.freeze([\n  'binDir',\n])\n",
+        )
+        .unwrap();
+        assert_eq!(runtime.top_bin_dir_step(), None);
+        fs::write(
+            &index,
+            "static normalizeSteps = Object.freeze([\n  'bin',\n  'binDir',\n])\n",
+        )
+        .unwrap();
+        assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Glob));
+    }
 
     #[test]
     fn node_modules_separator_helpers_match_str_searches() {

@@ -6650,7 +6650,8 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile_than_it_mo
     let saved = plan.lockfile_save.unwrap().contents;
     assert!(saved.contains(r#""hasInstallScript": true"#), "{saved}");
 
-    // A `directories.bin` without `bin`, which npm 11 and 12 expand from the files on disk.
+    // A `directories.bin` without `bin`, which npm 12 expands from the files on disk into the
+    // root entry it saves.
     let bin_dir = TempDir::new().unwrap();
     write_extraneous_project(bin_dir.path(), "");
     fs::write(
@@ -6658,8 +6659,18 @@ fn npm_install_falls_back_when_npm_would_rewrite_more_of_the_lockfile_than_it_mo
         r#"{"name":"root","version":"1.0.0","directories":{"bin":"bin"},"workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}}"#,
     )
     .unwrap();
-    let decision = evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"]);
-    assert!(is_save_fallback(&decision, "at the root"), "{decision:?}");
+    fs::create_dir_all(bin_dir.path().join("bin")).unwrap();
+    fs::write(bin_dir.path().join("bin/tool"), "").unwrap();
+    let Eligibility::Eligible(plan) =
+        evaluate_extraneous_project(bin_dir.path(), "12.2.3", &["install"])
+    else {
+        panic!("expected eligible with a root `directories.bin` npm expands");
+    };
+    let saved = plan.lockfile_save.unwrap().contents;
+    assert!(
+        saved.contains("\"bin\": {\n        \"tool\": \"bin/tool\"\n      }"),
+        "{saved}"
+    );
 
     // `bundleDependencies: true` expands into the dependency names in `package.json` key order,
     // which the check can't see.
@@ -9372,13 +9383,61 @@ fn root_and_workspace_metadata_come_from_package_json() {
     assert_eq!(plan.lockfile_save, None);
     assert_eq!(plan.noop_lockfile_save, None);
 
-    // 3. `directories.bin` without `bin` expands from the files on disk, which the Fast-Path
-    //    doesn't model: it keeps the lockfile entry while the metadata agrees, and falls back
-    //    once it differs.
-    let dirs = r#","directories":{"bin":"bin"},"funding":{"url":"https://f.example"}"#;
+    // 3. `directories.bin` without `bin` expands into a `bin` from the files on disk, which both
+    //    lockfiles get: npm 10 to 11.6.0 (`read-package-json-fast`) list the files, and npm 11.6.1
+    //    and later (`binDir`, `glob('**')`) list directories too. Neither lists dot entries.
+    let bin = dir.path().join("packages/a/bin");
+    fs::create_dir_all(bin.join("sub")).unwrap();
+    fs::create_dir_all(bin.join(".cache")).unwrap();
+    for file in ["tool.js", "sub/deep.js", ".hidden", ".cache/x.js"] {
+        fs::write(bin.join(file), "").unwrap();
+    }
+    let dirs = r#","directories":{"bin":"./bin"},"funding":{"url":"https://f.example"}"#;
     write("", &format!(r#","license":"MIT"{dirs}"#));
-    assert_eq!(hidden_entry(&eligible(&["ci"])), lock_entry);
+    let mut walked = lock_entry.clone();
+    walked["bin"] = json!({ "tool.js": "bin/tool.js", "deep.js": "bin/sub/deep.js" });
+    for npm in ["10.9.4", "11.6.0"] {
+        for argv in [&["ci"][..], &["install"]] {
+            let Eligibility::Eligible(plan) = evaluate_extraneous_project(dir.path(), npm, argv)
+            else {
+                panic!("{npm} {argv:?}: expected eligible");
+            };
+            assert_eq!(hidden_entry(&plan), walked, "{npm} {argv:?}");
+            assert_eq!(
+                plan.lockfile_save.is_some(),
+                argv == ["install"],
+                "{npm} {argv:?}"
+            );
+        }
+    }
+    let mut bin_entry = lock_entry.clone();
+    bin_entry["bin"] = json!({
+        "tool.js": "bin/tool.js",
+        "sub": "bin/sub",
+        "deep.js": "bin/sub/deep.js"
+    });
+    assert_eq!(hidden_entry(&eligible(&["ci"])), bin_entry);
+    let plan = eligible(&["install"]);
+    assert_eq!(hidden_entry(&plan), bin_entry);
+    let saved = plan
+        .lockfile_save
+        .as_deref()
+        .expect("`npm install` saves the expanded `bin`")
+        .contents
+        .clone();
+    assert!(
+        saved.contains(
+            "      \"bin\": {\n        \"deep.js\": \"bin/sub/deep.js\",\n        \"sub\": \"bin/sub\",\n        \"tool.js\": \"bin/tool.js\"\n      },\n"
+        ),
+        "{saved}"
+    );
     write("", &format!(r#","license":"ISC"{dirs}"#));
+    bin_entry["license"] = json!("ISC");
+    assert_eq!(hidden_entry(&eligible(&["ci"])), bin_entry);
+
+    // Two paths with one file name, where the last one glob lists wins, aren't modeled: the
+    // lockfile entry stays while the metadata npm copies agrees, and a change falls back.
+    fs::write(bin.join("sub/tool.js"), "").unwrap();
     for argv in [&["ci"][..], &["install"]] {
         let decision = evaluate_extraneous_project(dir.path(), "11.21.3", argv);
         assert!(

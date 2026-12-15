@@ -9310,10 +9310,10 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
     assert_eq!(saved.matches(r#""extraneous": true"#).count(), 1, "{saved}");
 
     // 6. A `license` added to the root `package.json` refreshes the root entry, which the hook
-    //    writes into the pruned lockfile as npm does. Where npm also rewrites the rest of the
-    //    lockfile, the hook falls back and npm saves it: `lockfile-version=2` converts the v3
-    //    lockfile, and a `directories.bin` that npm 11 and 12 expand into `bin` (npm 10 doesn't)
-    //    refreshes the root entry in a form the hook doesn't model, on every npm.
+    //    writes into the pruned lockfile as npm does, and so is a `directories.bin` that npm
+    //    11.6.1 and later expand into `bin` (npm 10 doesn't). Where npm also rewrites the rest of
+    //    the lockfile, the hook falls back and npm saves it: `lockfile-version=2` converts the v3
+    //    lockfile.
     for (npmrc_extra, root, bin_dir, expect) in [
         (
             "lockfile-version=2\n",
@@ -9339,7 +9339,7 @@ fn real_npm_ci_and_install_extraneous_lockfile_entries_parity() {
                 1,
             ),
             true,
-            "fallback",
+            "done",
         ),
     ] {
         let (v_dir, h_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -14396,4 +14396,33 @@ fn real_npm_workspace_metadata_parity() {
         entry(v_dir.path(), "node_modules/.package-lock.json")["funding"],
         serde_json::json!({ "url": "https://g.example" })
     );
+
+    // 5. A `directories.bin` without `bin`, which npm 11.6.1 and later expand from the files on
+    //    disk into both lockfiles (npm 10 writes no `bin`), on `npm install` and then `npm ci`.
+    let ws_bin = ws(r#","license":"ISC","directories":{"bin":"bin"}"#);
+    for dir in [v_dir.path(), h_dir.path()] {
+        fs::create_dir_all(dir.join("packages/w/bin/sub")).unwrap();
+        fs::write(dir.join("packages/w/bin/tool.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::write(
+            dir.join("packages/w/bin/sub/deep.js"),
+            "#!/usr/bin/env node\n",
+        )
+        .unwrap();
+        fs::write(dir.join("packages/w/bin/.hidden"), "").unwrap();
+    }
+    write(&root(r#","license":"MIT""#), &ws_bin);
+    let h_err = compare(&["install"]);
+    assert!(h_err.contains("fast-path status=noop"), "{h_err}");
+    let h_err = compare(&["ci"]);
+    assert!(h_err.contains("fast-path status=done"), "{h_err}");
+    if npm_major >= 12 {
+        assert_eq!(
+            entry(v_dir.path(), "package-lock.json")["bin"],
+            serde_json::json!({
+                "deep.js": "bin/sub/deep.js",
+                "sub": "bin/sub",
+                "tool.js": "bin/tool.js"
+            })
+        );
+    }
 }
