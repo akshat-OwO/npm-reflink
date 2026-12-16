@@ -182,6 +182,10 @@ impl Lexer<'_> {
             .unwrap_or_default()
     }
 
+    fn is_member_prefix(&self, token: Option<&Token>) -> bool {
+        token.is_some_and(|t| t.kind == Kind::Punct && matches!(self.token_text(t), "." | "#"))
+    }
+
     fn preceded_by_control_keyword(&self) -> bool {
         let mut prev = self.tokens.iter().rev().filter(|t| !t.kind.is_comment());
         let Some(first) = prev.next() else {
@@ -193,14 +197,12 @@ impl Lexer<'_> {
         let first_text = self.token_text(first);
         let second = prev.next();
         if CONTROL_PAREN_KEYWORDS.contains(&first_text) {
-            return !second.is_some_and(|t| t.kind == Kind::Punct && self.token_text(t) == ".");
+            return !self.is_member_prefix(second);
         }
         if first_text == "await"
             && second.is_some_and(|t| t.kind == Kind::Ident && self.token_text(t) == "for")
         {
-            return !prev
-                .next()
-                .is_some_and(|t| t.kind == Kind::Punct && self.token_text(t) == ".");
+            return !self.is_member_prefix(prev.next());
         }
         false
     }

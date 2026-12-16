@@ -226,6 +226,19 @@ fn control_paren_before_slash_is_regex() {
                 (Literal, "2"),
             ],
         ),
+        (
+            "this.#if() / 2",
+            &[
+                (Ident, "this"),
+                (Punct, "."),
+                (Punct, "#"),
+                (Ident, "if"),
+                (Punct, "("),
+                (Punct, ")"),
+                (Punct, "/"),
+                (Literal, "2"),
+            ],
+        ),
     ]);
 }
 
