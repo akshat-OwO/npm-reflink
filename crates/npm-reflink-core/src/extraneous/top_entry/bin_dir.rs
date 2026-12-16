@@ -1,0 +1,134 @@
+use std::path::Path;
+
+use serde_json::{Map, Value};
+
+use super::js_truthy;
+use crate::lockfile::Manifest;
+
+pub(crate) fn workspace_declares_bin(
+    manifest: &Manifest<'_>,
+    text: &str,
+    step: &dyn Fn() -> Option<BinDirStep>,
+) -> Option<bool> {
+    if !manifest.normalized_bins(None).is_empty() {
+        return Some(true);
+    }
+    if !text.contains("directories") && !text.contains("\\u") {
+        return Some(false);
+    }
+    let Ok(Value::Object(data)) = serde_json::from_str::<Value>(text) else {
+        return Some(false);
+    };
+    let Some(dir_bin) = data
+        .get("directories")
+        .and_then(|d| d.get("bin"))
+        .filter(|v| js_truthy(v))
+    else {
+        return Some(false);
+    };
+    let walk = Some(dir_bin.is_string());
+    let glob = if data.get("bin").is_some_and(js_truthy) {
+        Some(false)
+    } else {
+        dir_bin.is_string().then_some(true)
+    };
+    match step() {
+        Some(BinDirStep::Walk) => walk,
+        Some(BinDirStep::Glob) => glob,
+        None => (walk == glob).then_some(walk).flatten(),
+    }
+}
+
+pub(crate) struct BinDir<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) step: &'a dyn Fn() -> Option<BinDirStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinDirStep {
+    Walk,
+    Glob,
+}
+
+pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut out = segments.join("/");
+    if keep_trailing && raw.ends_with('/') {
+        out.push('/');
+    }
+    Some(out)
+}
+
+pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+    let mut bins = Map::new();
+    let mut pending = vec![bin_path.to_owned()];
+    while let Some(rel) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(folder.join(&rel)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{rel}/{name}");
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && bins.insert(name, Value::String(path)).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(bins)
+}
+
+pub(super) fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+    let mut bins = Map::new();
+    let mut pending = vec![(folder.join(bin_path), String::new())];
+    while let Some((dir, rel)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type().ok()?.is_dir() {
+                pending.push((entry.path(), path.clone()));
+            }
+            let target = if path.contains(['\\', ':']) {
+                let secured = secure_path(&path.replace(['\\', ':'], "/"), true);
+                format!("{bin_path}/{}", secured.unwrap_or_default())
+            } else {
+                format!("{bin_path}/{path}")
+            };
+            if bins.insert(name, Value::String(target)).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(bins)
+}

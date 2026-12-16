@@ -1,0 +1,177 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+
+use crate::lockfile::LockfilePackage;
+
+pub(super) fn assert_no_newer(
+    cwd: &Path,
+    old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
+    deadline: SystemTime,
+) -> bool {
+    let keys: BTreeSet<&str> = old.keys().map(AsRef::as_ref).collect();
+    let links: BTreeSet<&str> = old
+        .iter()
+        .filter(|(_, entry)| entry.link)
+        .map(|(loc, _)| loc.as_ref())
+        .collect();
+    let mut walk = NoNewerWalk {
+        cwd: lexical_normalize(cwd),
+        keys: &keys,
+        links: &links,
+        deadline,
+        seen: BTreeSet::new(),
+    };
+    walk.seen.insert(String::new());
+    if !walk.visit("node_modules") {
+        return false;
+    }
+
+    let link_targets: BTreeSet<String> = old
+        .values()
+        .filter(|entry| entry.link)
+        .filter_map(|entry| entry.resolved.as_deref())
+        .map(|resolved| resolved.replace('\\', "/"))
+        .collect();
+    let mut extra: BTreeSet<&str> = BTreeSet::new();
+    for loc in &keys {
+        if loc.contains("/.store/") {
+            return false;
+        }
+        let root = loc.find("/node_modules/").map_or(*loc, |i| &loc[..i]);
+        if !root.is_empty()
+            && !root.split('/').any(|seg| seg == "node_modules")
+            && !link_targets.contains(root)
+        {
+            extra.insert(root);
+        }
+    }
+    for rel in extra {
+        if !walk.visit(rel) {
+            return false;
+        }
+    }
+    keys.iter().all(|loc| walk.seen.contains(*loc))
+}
+
+struct NoNewerWalk<'k> {
+    cwd: PathBuf,
+    keys: &'k BTreeSet<&'k str>,
+    links: &'k BTreeSet<&'k str>,
+    deadline: SystemTime,
+    seen: BTreeSet<String>,
+}
+
+impl NoNewerWalk<'_> {
+    fn visit(&mut self, rel: &str) -> bool {
+        self.seen.insert(rel.to_owned());
+        let abs = self.cwd.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        if !meta.modified().is_ok_and(|mtime| mtime <= self.deadline) {
+            return false;
+        }
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        let is_nm = base == "node_modules";
+        let is_scope = base.starts_with('@');
+        if !is_scope && !is_nm && !self.keys.contains(rel) {
+            return false;
+        }
+        let parent_rel = if is_nm || is_scope {
+            rel.to_owned()
+        } else {
+            format!("{rel}/node_modules")
+        };
+        let parent_abs = self.cwd.join(&parent_rel);
+        if parent_rel != rel {
+            match fs::symlink_metadata(&parent_abs) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => return false,
+            }
+        }
+        let Ok(entries) = fs::read_dir(&parent_abs) else {
+            return true;
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        let mut links: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return false;
+            };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            let child_rel = format!("{parent_rel}/{name}");
+            if ft.is_dir() && !name.starts_with('.') {
+                dirs.push(child_rel);
+            } else if ft.is_symlink() {
+                if !self.links.contains(child_rel.as_str()) {
+                    return false;
+                }
+                let Ok(target) = fs::read_link(entry.path()) else {
+                    return false;
+                };
+                links.push((child_rel, parent_abs.join(target)));
+            }
+        }
+        for child in dirs {
+            if !self.visit(&child) {
+                return false;
+            }
+        }
+        for (child_rel, target) in links {
+            self.seen.insert(child_rel);
+            let target = lexical_normalize(&target);
+            let Some(target_rel) = relative_to(&self.cwd, &target) else {
+                continue;
+            };
+            let is_dir = fs::metadata(&target).is_ok_and(|m| m.is_dir());
+            if is_dir && !self.seen.contains(&target_rel) && !self.visit(&target_rel) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn relative_to(base: &Path, target: &Path) -> Option<String> {
+    let base: Vec<Component<'_>> = base.components().collect();
+    let target: Vec<Component<'_>> = target.components().collect();
+    let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = vec!["..".to_owned(); base.len() - common];
+    parts.extend(
+        target[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    Some(parts.join("/"))
+}
+
+pub(super) fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}

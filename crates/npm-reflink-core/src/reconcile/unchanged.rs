@@ -1,0 +1,112 @@
+use std::{fs, path::Path};
+
+use crate::{
+    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind, normalize_relpath},
+    hidden_lockfile::split_nm_dir_and_entry,
+    lockfile::LockfilePackage,
+    store::Integrity,
+};
+
+pub(super) fn check_plan_supported(plan: &Plan) -> Result<(), String> {
+    if !cfg!(unix) {
+        return Err("in-place updates need Unix symlinks".to_owned());
+    }
+    if plan.command != InstallCommand::Install {
+        return Err("only `npm install` updates a tree in place".to_owned());
+    }
+    if !plan.raw_bin_diff_checks.is_empty() {
+        return Err("this npm checks a kept package's raw `bin` keys".to_owned());
+    }
+    if plan.is_linked() && !plan.materialize_bin_edits.is_empty() {
+        return Err("npm saves package-lock.json differently after an update".to_owned());
+    }
+    if let Some(node) = plan.nodes.iter().find(|node| {
+        node.in_bundle
+            || node.has_bundle_dependencies
+            || matches!(node.kind, PlannedNodeKind::Bundled { .. })
+    }) {
+        return Err(format!("`{}` is a bundled dependency", node.path));
+    }
+    Ok(())
+}
+
+pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> bool {
+    match &node.kind {
+        PlannedNodeKind::Link { link_target } => {
+            entry.link
+                && entry
+                    .resolved
+                    .as_deref()
+                    .is_some_and(|resolved| normalize_relpath(resolved) == *link_target)
+        }
+        PlannedNodeKind::Package {
+            integrity,
+            resolved,
+            derived,
+        } => {
+            let ideal_integrity = match derived {
+                Some(derived) => derived.lockfile.as_deref(),
+                None => Some(integrity.as_str()),
+            };
+            !entry.link
+                && entry.version.as_deref() == node.version.as_deref()
+                && same_bits(
+                    ideal_integrity,
+                    entry.integrity.as_deref(),
+                    resolved.as_deref(),
+                    entry.resolved.as_deref(),
+                )
+        }
+        PlannedNodeKind::Git {
+            resolved,
+            integrity,
+            ..
+        } => {
+            !entry.link
+                && entry.version.as_deref() == node.version.as_deref()
+                && same_bits(
+                    integrity.as_deref(),
+                    entry.integrity.as_deref(),
+                    Some(resolved.as_str()),
+                    entry.resolved.as_deref(),
+                )
+        }
+        PlannedNodeKind::Bundled { .. } => false,
+    }
+}
+
+fn same_bits(
+    ideal_integrity: Option<&str>,
+    actual_integrity: Option<&str>,
+    ideal_resolved: Option<&str>,
+    actual_resolved: Option<&str>,
+) -> bool {
+    if ideal_integrity.is_none() && actual_integrity.is_none() {
+        return match (ideal_resolved, actual_resolved) {
+            (None, None) => true,
+            (Some(ideal), Some(actual)) => ideal == actual,
+            _ => false,
+        };
+    }
+    let (Some(ideal), Some(actual)) = (ideal_integrity, actual_integrity) else {
+        return false;
+    };
+    if ideal == actual {
+        return true;
+    }
+    match (Integrity::parse(ideal), Integrity::parse(actual)) {
+        (Ok(ideal), Ok(actual)) => ideal == actual,
+        _ => false,
+    }
+}
+
+pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {
+    let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
+        return true;
+    };
+    let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
+    plan.bin_path_bins(node).iter().all(|(name, target)| {
+        fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
+            || (!is_link && fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err())
+    })
+}
