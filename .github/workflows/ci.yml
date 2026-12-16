@@ -120,7 +120,7 @@ jobs:
         run: rustup toolchain install --profile minimal
 
       - name: Lint repository structure and comments
-        run: cargo repo-lint --report-only
+        run: cargo repo-lint
 
   check:
     name: check (${{ matrix.os }})

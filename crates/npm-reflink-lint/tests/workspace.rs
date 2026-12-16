@@ -1,7 +1,6 @@
 use std::path::Path;
 
 #[test]
-#[ignore = "enabled in the final rollout PR"]
 fn workspace_has_no_violations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

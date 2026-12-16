@@ -39,6 +39,7 @@ thiserror = "2"
 unexpected_cfgs = "warn"
 
 [workspace.lints.clippy]
+self_named_module_files = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 
