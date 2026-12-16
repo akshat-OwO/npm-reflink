@@ -1,0 +1,278 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+    time::Instant,
+};
+
+use super::RunCtx;
+use crate::{
+    cacache::CacacheBridge,
+    eligibility::PlannedNodeKind,
+    fast_path::{
+        CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
+        git::{
+            GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
+            resolve_git_nodes,
+        },
+        noop::root_has_project_scripts,
+        prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
+        prefetch_session::{self, EarlyStaging},
+        result::{FastPathError, FastPathResult, FastPathStatus},
+        store_access::{
+            collect_sha1_aliases, collect_unique_integrities, open_cacache_bridge,
+            store_check_summary,
+        },
+    },
+    progress,
+    store::{Integrity, Store, StoreEntry},
+    store_lock::StoreReadGuard,
+};
+
+pub(super) struct Ensured {
+    pub(super) entries: BTreeMap<Integrity, StoreEntry>,
+    pub(super) git_locations: BTreeSet<String>,
+    pub(super) store_guard: Option<StoreReadGuard>,
+    pub(super) bridge: Option<CacacheBridge>,
+}
+
+pub(super) fn ensure_store_entries(
+    ctx: &mut RunCtx<'_>,
+    store: &Store,
+    required_nm_roots: &BTreeSet<String>,
+    no_in_place: bool,
+    mut session: Option<&mut dyn GitSession>,
+    mut early: Option<&mut EarlyStaging<'_>>,
+) -> Result<ControlFlow<FastPathResult, Ensured>, FastPathError> {
+    let opts = ctx.opts;
+    let git_locations: BTreeSet<String> = ctx
+        .plan
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
+        .map(|node| node.path.clone())
+        .collect();
+    let mut git_keys = opts.git.clone();
+    let mut probed = false;
+    let mut ensured: BTreeSet<Integrity> = BTreeSet::new();
+    let mut fetched: BTreeSet<Integrity> = BTreeSet::new();
+    let mut prepared: BTreeSet<String> = BTreeSet::new();
+    let mut store_guard = None;
+    let mut bridge: Option<CacacheBridge> = None;
+    let mut store_reported = false;
+    let integrities = loop {
+        let t_git = Instant::now();
+        let git = resolve_git_nodes(opts, git_keys.as_ref(), &ctx.plan, store, opts.prefetch);
+        ctx.timings.git += t_git.elapsed();
+        if let GitResolution::Fallback(reason) = &git {
+            return Ok(ControlFlow::Break(ctx.emit_fallback(reason)));
+        }
+
+        let t_cacache = Instant::now();
+        let registry = collect_unique_integrities(&ctx.plan)?;
+        let mut integrities = registry.clone();
+        let mut git_entries: BTreeMap<Integrity, Vec<usize>> = BTreeMap::new();
+        if let GitResolution::Keyed(keyed) = &git {
+            for &(i, integrity) in &keyed.found {
+                git_entries.entry(integrity).or_default().push(i);
+                integrities.push(integrity);
+            }
+            if !opts.prefetch && !keyed.probes.is_empty() {
+                integrities.extend(keyed.candidates.iter().copied());
+            }
+            integrities.sort();
+            integrities.dedup();
+        }
+        let pending: Vec<Integrity> = integrities
+            .iter()
+            .filter(|integrity| !ensured.contains(*integrity))
+            .copied()
+            .collect();
+        let mut missing: Vec<Integrity> = Vec::new();
+        if !pending.is_empty() {
+            if store_guard.is_none() {
+                store_guard = Some(store.read_guard()?);
+            }
+            let bridge = match &mut bridge {
+                Some(bridge) => bridge,
+                None => bridge.insert(open_cacache_bridge(store.clone(), opts, &ctx.config)?),
+            };
+            let aliases = collect_sha1_aliases(&ctx.plan, bridge.cacache_dir());
+            progress::start("Checking store", pending.len());
+            let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
+            if !store_reported {
+                store_reported = true;
+                progress::done(progress::StepKind::StoreCheck, || {
+                    store_check_summary(&report)
+                });
+            }
+            missing = report.missing;
+            ensured.extend(
+                pending
+                    .into_iter()
+                    .filter(|integrity| !missing.contains(integrity)),
+            );
+        }
+        ctx.timings.cacache += t_cacache.elapsed();
+
+        let mut requests: Vec<PrefetchRequest> = Vec::new();
+        let mut prepare: Vec<usize> = match &git {
+            GitResolution::Keyed(keyed) => keyed.prepare.clone(),
+            _ => Vec::new(),
+        };
+        if !missing.is_empty() {
+            if !opts.prefetch {
+                return Ok(ControlFlow::Break(ctx.emit_fallback(CACHE_MISS_REASON)));
+            }
+            let mut registry_missing: Vec<Integrity> = Vec::new();
+            for integrity in &missing {
+                if let Some(nodes) = git_entries.get(integrity) {
+                    prepare.extend(nodes.iter().copied());
+                }
+                if registry.binary_search(integrity).is_ok() {
+                    registry_missing.push(*integrity);
+                }
+            }
+            if registry_missing
+                .iter()
+                .any(|integrity| fetched.contains(integrity))
+            {
+                return Ok(ControlFlow::Break(ctx.emit_fallback(CACHE_MISS_REASON)));
+            }
+            match prefetch_requests(&ctx.plan, &registry_missing) {
+                Some(found) => requests = found,
+                None => return Ok(ControlFlow::Break(ctx.emit_fallback(CACHE_MISS_REASON))),
+            }
+        }
+        requests.extend(integrity_fetch_requests(&ctx.plan));
+        prepare.sort_unstable();
+        prepare.dedup();
+        if let Some(path) = prepare
+            .iter()
+            .map(|&i| &ctx.plan.nodes[i].path)
+            .find(|path| prepared.contains(*path))
+        {
+            let reason = format!("{GIT_MISS_REASON}: `{path}` is still missing after preparing it");
+            return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+        }
+
+        let elapsed = ctx.total_start.elapsed();
+        let answer = match git {
+            GitResolution::Fallback(reason) => {
+                return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+            }
+            GitResolution::NeedKeys(nodes) => {
+                let mut result = FastPathResult::fallback(String::new(), elapsed);
+                result.status = FastPathStatus::Git;
+                result.reason = None;
+                result.git_nodes = nodes;
+                result
+            }
+            GitResolution::NoGit if requests.is_empty() && !ctx.plan_only => break integrities,
+            GitResolution::NoGit => {
+                prefetch_answer(&ctx.plan, elapsed, requests, Vec::new(), Vec::new())
+            }
+            GitResolution::Keyed(keyed)
+                if requests.is_empty()
+                    && prepare.is_empty()
+                    && keyed.probes.is_empty()
+                    && !ctx.plan_only =>
+            {
+                resolve_found_git_nodes(&mut ctx.plan, &keyed.found);
+                break collect_unique_integrities(&ctx.plan)?;
+            }
+            GitResolution::Keyed(keyed) => {
+                if probed && let Some(probe) = keyed.probes.first() {
+                    let reason = format!(
+                        "{GIT_KEY_REASON}: `{}` has no probed source",
+                        probe.location
+                    );
+                    return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+                }
+                if !requests.is_empty() || !prepare.is_empty() {
+                    let prepare = prepare
+                        .iter()
+                        .map(|&i| GitPrepareRequest {
+                            location: ctx.plan.nodes[i].path.clone(),
+                        })
+                        .collect();
+                    prefetch_answer(&ctx.plan, elapsed, requests, prepare, keyed.probes)
+                } else {
+                    let mut result = FastPathResult::fallback(String::new(), elapsed);
+                    result.status = FastPathStatus::GitProbe;
+                    result.reason = None;
+                    result.git_probe = keyed.probes;
+                    result
+                }
+            }
+        };
+        if opts.debug {
+            ctx.timings.emit_debug(answer.status, None, elapsed);
+        }
+        let Some(session) = session.as_deref_mut() else {
+            let mut answer = answer;
+            if answer.status == FastPathStatus::Prefetch
+                && no_in_place
+                && answer.git_prepare.is_empty()
+                && answer.git_probe.is_empty()
+            {
+                answer.early_staging =
+                    prefetch_session::can_stage_early(&opts.cwd, &ctx.plan, &ctx.manifests);
+            }
+            if answer.status == FastPathStatus::Prefetch
+                && let Some(early) = early.as_deref_mut()
+            {
+                if answer.early_staging {
+                    early.plan_round(&prefetch_session::RoundPlan {
+                        cwd: &opts.cwd,
+                        plan: &ctx.plan,
+                        store,
+                        required_nm_roots,
+                        present: &ensured,
+                        root_scripts: root_has_project_scripts(&ctx.manifests.root, &opts.cwd),
+                    });
+                } else {
+                    early.discard();
+                }
+            }
+            return Ok(ControlFlow::Break(answer));
+        };
+        probed |= !answer.git_probe.is_empty();
+        fetched.extend(
+            answer
+                .prefetch
+                .iter()
+                .filter_map(|request| Integrity::parse(request.integrity.as_deref()?).ok()),
+        );
+        prepared.extend(
+            answer
+                .git_prepare
+                .iter()
+                .map(|request| request.location.clone()),
+        );
+        match session.exchange(&answer) {
+            Ok(keys) => git_keys = Some(keys),
+            Err(err) => {
+                return Ok(ControlFlow::Break(
+                    ctx.emit_fallback(&format!("{GIT_SESSION_REASON}: {err}")),
+                ));
+            }
+        }
+    };
+
+    let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
+    for integrity in integrities {
+        let entry = store
+            .lookup(&integrity)
+            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                integrity: integrity.to_string(),
+                path: store.entry_path(&integrity),
+            })?;
+        entries.insert(integrity, entry);
+    }
+    Ok(ControlFlow::Continue(Ensured {
+        entries,
+        git_locations,
+        store_guard,
+        bridge,
+    }))
+}

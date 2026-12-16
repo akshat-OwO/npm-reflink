@@ -1,0 +1,400 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use crate::{
+    bin_links::{PlannedBinLink, plan_bin_links},
+    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind, Platform},
+    fast_path::{
+        in_place::CreatedDirs,
+        materializer::{PackageMaterializer, SwapHandle, SwapHandleKind},
+        noop::link_noop_bins,
+        publish::{publish_hidden_lockfile_in, relink_bins_in, transaction::PublishTransaction},
+        result::FastPathResult,
+        scripts::{
+            LifecycleEvent, NodeScriptInfo,
+            rebuild_order::{BinPhaseSlots, assemble_rebuild_ordered_scripts, noop_bin_phases},
+        },
+    },
+    store::StoreEntry,
+    umask::Umask,
+};
+
+#[cfg(unix)]
+#[test]
+fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
+    let node = |path: &str, kind: PlannedNodeKind| PlannedNode {
+        path: path.to_owned(),
+        name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind,
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: BTreeMap::from([("tool".to_owned(), "cli.js".to_owned())]),
+    };
+    let plan = Plan {
+        command: InstallCommand::Install,
+        lockfile_version: 3,
+        install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+        ignore_scripts: false,
+        rebuild_bundle: true,
+        foreground_scripts: false,
+        strict_allow_scripts: false,
+        dangerously_allow_all_scripts: false,
+        color: true,
+        loglevel: "notice".to_owned(),
+        progress: true,
+        timing: false,
+        script_shell: None,
+        npm_umask: 0,
+        legacy_peer_deps: false,
+        omit: BTreeSet::new(),
+        platform: Platform::new("darwin", "arm64", None::<String>),
+        nodes: vec![
+            node(
+                "node_modules/ws",
+                PlannedNodeKind::Link {
+                    link_target: "packages/ws".to_owned(),
+                },
+            ),
+            node(
+                "node_modules/zz",
+                PlannedNodeKind::Package {
+                    integrity: "sha512-x".to_owned(),
+                    resolved: None,
+                    derived: None,
+                },
+            ),
+        ],
+        linked: None,
+        prefetch: BTreeMap::new(),
+        registry_manifests: BTreeMap::new(),
+        integrity_fetches: BTreeMap::new(),
+        omitted: Default::default(),
+        inert: Default::default(),
+        deprecations: BTreeMap::new(),
+        engine_warnings: Vec::new(),
+        config_warnings: Vec::new(),
+        lockfile_save: None,
+        noop_lockfile_save: None,
+        has_unnormalized_bins: false,
+        node_constructor_normalizes_bin: false,
+        raw_bin_diff_checks: Box::default(),
+        orphaned_extraneous: Vec::new(),
+        materialize_bin_edits: BTreeMap::new(),
+        link_target_bins: BTreeSet::new(),
+        workspace_link_bins: BTreeMap::new(),
+        recomputed_flags: BTreeMap::new(),
+        top_entries: BTreeMap::new(),
+        workspace_entry_text: Default::default(),
+    };
+    let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
+        location: location.to_owned(),
+        node: None,
+        cwd_rel: cwd_rel.to_owned(),
+        is_workspace: true,
+        events: events.iter().map(|ev| (*ev, "true".to_owned())).collect(),
+    };
+    let all = [
+        LifecycleEvent::Preinstall,
+        LifecycleEvent::Prepare,
+        LifecycleEvent::Install,
+        LifecycleEvent::Postinstall,
+    ];
+    let slots_for = |deps: &[LifecycleEvent], links: &[LifecycleEvent]| {
+        let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
+        if !deps.is_empty() {
+            dep_runs.push(run("node_modules/zz", "node_modules/zz", deps));
+        }
+        let mut link_runs = vec![run("node_modules/ws", "packages/ws", links)];
+        let planned = plan_bin_links(&plan).unwrap();
+        let (_, script_plan, slots) =
+            assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned);
+        (script_plan.len(), slots)
+    };
+    assert_eq!(
+        slots_for(&[], &all),
+        (4, BinPhaseSlots { deps: 0, links: 2 })
+    );
+    assert_eq!(
+        slots_for(&[], &[LifecycleEvent::Preinstall]),
+        (1, BinPhaseSlots { deps: 0, links: 1 })
+    );
+    assert_eq!(
+        slots_for(&[], &[LifecycleEvent::Install]),
+        (1, BinPhaseSlots { deps: 0, links: 0 })
+    );
+    assert_eq!(
+        slots_for(&[LifecycleEvent::Postinstall], &[LifecycleEvent::Install]),
+        (2, BinPhaseSlots { deps: 0, links: 1 })
+    );
+    assert_eq!(
+        slots_for(&[LifecycleEvent::Preinstall], &[]),
+        (1, BinPhaseSlots { deps: 1, links: 1 })
+    );
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    fs::create_dir_all(cwd.join("packages/ws")).unwrap();
+    fs::write(cwd.join("packages/ws/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    fs::create_dir_all(cwd.join("node_modules/zz")).unwrap();
+    fs::write(cwd.join("node_modules/zz/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
+    std::os::unix::fs::symlink("../packages/ws", cwd.join("node_modules/ws")).unwrap();
+    std::os::unix::fs::symlink("../zz/cli.js", cwd.join("node_modules/.bin/tool")).unwrap();
+    let tool = || fs::read_link(cwd.join("node_modules/.bin/tool")).unwrap();
+    let umask = Umask::new(0o022);
+
+    let slots = BinPhaseSlots { deps: 0, links: 2 };
+    let mut res = FastPathResult::fallback("", Duration::ZERO);
+    res.bin_phases = noop_bin_phases(cwd, &plan, slots).unwrap();
+    link_noop_bins(cwd, &mut res, umask, false).unwrap();
+    assert_eq!(tool(), Path::new("../zz/cli.js"));
+    assert_eq!(res.bin_phases.len(), 1);
+    assert_eq!(res.bin_phases[0].before, 2);
+    assert_eq!(res.bin_phases[0].links[0].symlink_target, "../ws/cli.js");
+
+    let slots = BinPhaseSlots { deps: 0, links: 0 };
+    res.bin_phases = noop_bin_phases(cwd, &plan, slots).unwrap();
+    link_noop_bins(cwd, &mut res, umask, false).unwrap();
+    assert_eq!(tool(), Path::new("../ws/cli.js"));
+    assert!(res.bin_phases.is_empty());
+
+    assert!(
+        noop_bin_phases(cwd, &plan, BinPhaseSlots { deps: 0, links: 0 })
+            .unwrap()
+            .is_empty()
+    );
+    let deferred = noop_bin_phases(cwd, &plan, BinPhaseSlots { deps: 0, links: 2 }).unwrap();
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].before, 2);
+    assert_eq!(deferred[0].links[0].symlink_target, "../ws/cli.js");
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_restores_bin_targets_outside_swapped_trees() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    struct Renames {
+        fail: bool,
+    }
+
+    impl PackageMaterializer for Renames {
+        fn materialize_package(
+            &self,
+            _entry: &StoreEntry,
+            _dst: &Path,
+            _mutable: bool,
+            _npm_umask: Umask,
+        ) -> io::Result<()> {
+            unreachable!()
+        }
+        fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+            unreachable!()
+        }
+        fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+            unreachable!()
+        }
+        fn stage_swap(
+            &self,
+            staging: &Path,
+            target: &Path,
+            _preserve_dot_entries: bool,
+            _touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            if self.fail {
+                return Err(io::Error::other("Hidden Lockfile swap failed"));
+            }
+            fs::rename(staging, target)?;
+            Ok(SwapHandle {
+                target: target.to_path_buf(),
+                kind: SwapHandleKind::Created {
+                    staging: staging.to_path_buf(),
+                },
+            })
+        }
+        fn stage_remove(
+            &self,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            unreachable!()
+        }
+        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            match handle.kind {
+                SwapHandleKind::DisplacedForRemoval { displaced } => fs::remove_file(displaced),
+                _ => Ok(()),
+            }
+        }
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            match handle.kind {
+                SwapHandleKind::Created { .. } => {
+                    if fs::symlink_metadata(&handle.target)?.is_dir() {
+                        fs::remove_dir_all(&handle.target)
+                    } else {
+                        fs::remove_file(&handle.target)
+                    }
+                }
+                SwapHandleKind::DisplacedForRemoval { displaced } => {
+                    fs::rename(displaced, &handle.target)
+                }
+                SwapHandleKind::Replaced { .. } => unreachable!(),
+            }
+        }
+        fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn umask(&self) -> Umask {
+            Umask::new(0o022)
+        }
+    }
+
+    const CRLF: &[u8] = b"#!/usr/bin/env node\r\nconsole.log('ws');\r\n";
+    const FIXED_CRLF: &[u8] = b"#!/usr/bin/env node\nconsole.log('ws');\r\n";
+    const LF: &[u8] = b"#!/usr/bin/env node\nconsole.log('kept');\n";
+    let umask = Umask::new(0o022);
+    let bin = |name: &str, node_path: &str, workspace: Option<&str>| PlannedBinLink {
+        link_rel_path: format!("node_modules/.bin/{name}"),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: format!("../{}/cli.js", &node_path["node_modules/".len()..]),
+        node_path: node_path.to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: workspace.map(str::to_owned),
+        store_target: None,
+    };
+    let bins = [
+        bin("ws-tool", "node_modules/ws", Some("packages/ws")),
+        bin("kept", "node_modules/kept", None),
+        bin("fresh", "node_modules/fresh", None),
+    ];
+    let leftovers = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".npm-reflink-"))
+            .collect()
+    };
+
+    for commit in [false, true] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path();
+        let nm = cwd.join("node_modules");
+        let ws = cwd.join("packages/ws");
+        for dir in [&ws, &nm.join(".bin"), &nm.join("kept"), &nm.join("fresh")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink("../packages/ws", nm.join("ws")).unwrap();
+        for (path, bytes) in [
+            (ws.join("cli.js"), CRLF),
+            (nm.join("kept/cli.js"), LF),
+            (nm.join("fresh/cli.js"), CRLF),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::os::unix::fs::symlink("../gone/cli.js", nm.join(".bin/ws-tool")).unwrap();
+        let ws_ino = fs::metadata(ws.join("cli.js")).unwrap().ino();
+
+        let m = Renames { fail: !commit };
+        let mut created = CreatedDirs {
+            dirs: Vec::new(),
+            armed: true,
+        };
+        let mut tx = PublishTransaction::new(&m);
+        tx.push(SwapHandle {
+            target: nm.join("fresh"),
+            kind: SwapHandleKind::Created {
+                staging: nm.join(".fresh-staging"),
+            },
+        });
+        relink_bins_in(cwd, &bins, umask, &mut created, &mut tx).unwrap();
+        for (path, bytes) in [
+            (ws.join("cli.js"), FIXED_CRLF),
+            (nm.join("kept/cli.js"), LF),
+            (nm.join("fresh/cli.js"), FIXED_CRLF),
+        ] {
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(leftovers(&nm.join("fresh")), Vec::<String>::new());
+
+        let hidden = publish_hidden_lockfile_in(&m, &mut tx, &nm, "{}\n", umask);
+        if commit {
+            hidden.unwrap();
+            tx.commit(None, false);
+            assert_eq!(fs::read(ws.join("cli.js")).unwrap(), FIXED_CRLF);
+            assert_eq!(
+                fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                Path::new("../ws/cli.js")
+            );
+        } else {
+            assert!(hidden.is_err());
+            drop(tx);
+            assert_eq!(
+                fs::read_link(nm.join(".bin/ws-tool")).unwrap(),
+                Path::new("../gone/cli.js"),
+                "the replaced `.bin` entry is back"
+            );
+            assert!(fs::symlink_metadata(nm.join(".bin/kept")).is_err());
+            for (path, bytes) in [(ws.join("cli.js"), CRLF), (nm.join("kept/cli.js"), LF)] {
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                    0o644,
+                    "{}",
+                    path.display()
+                );
+            }
+            assert_eq!(fs::metadata(ws.join("cli.js")).unwrap().ino(), ws_ino);
+            assert!(!nm.join("fresh").exists());
+        }
+        for dir in [&ws, &nm.join("kept"), &nm.join(".bin"), &nm] {
+            assert_eq!(leftovers(dir), Vec::<String>::new(), "{}", dir.display());
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("packages/ws");
+    fs::create_dir_all(&ws).unwrap();
+    let cli = ws.join("cli.js");
+    fs::write(&cli, CRLF).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+    let cli_ino = fs::metadata(&cli).unwrap().ino();
+    let m = Renames { fail: true };
+    let mut tx = PublishTransaction::new(&m);
+    tx.guard_bin_target(&cli, &BTreeSet::new(), umask).unwrap();
+    assert_eq!(leftovers(&ws).len(), 1, "backup hardlink was created");
+    drop(tx);
+    assert_eq!(
+        leftovers(&ws),
+        Vec::<String>::new(),
+        "same-inode backup must be removed on rollback"
+    );
+    assert_eq!(fs::read(&cli).unwrap(), CRLF);
+    assert_eq!(fs::metadata(&cli).unwrap().ino(), cli_ino);
+    assert_eq!(
+        fs::metadata(&cli).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+}

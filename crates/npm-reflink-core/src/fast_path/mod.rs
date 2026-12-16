@@ -1,0 +1,90 @@
+mod bundled;
+mod git;
+mod in_place;
+mod isolation;
+mod manifest_bins;
+mod materialize;
+mod materializer;
+mod metadata_ops;
+mod noop;
+mod options;
+mod prefetch;
+mod prefetch_session;
+mod preflight;
+mod project_lock;
+mod publish;
+mod result;
+mod run;
+mod scripts;
+mod store_access;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use bundled::{
+    DiskBundledPkg, extract_shrinkwrap_pkg_meta, verify::discover_bundled_packages,
+};
+pub use git::{
+    GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
+    GitSessionError,
+};
+pub use isolation::isolate_hardlinked_tree_in_cwd;
+pub use materializer::{DeferredTrash, PackageMaterializer, SwapHandle, SwapHandleKind};
+pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
+pub use prefetch::PrefetchRequest;
+pub use prefetch_session::{
+    PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,
+};
+pub use preflight::all_reasons;
+pub(crate) use publish::rollback::fs_identity;
+pub use publish::{
+    PublicationOutcome, publication_outcome,
+    rollback::{FsIdentity, PublishedTree, RollbackOutcome, rollback_publication},
+    set_publication_listener,
+};
+pub use result::{
+    Deprecation, FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations,
+};
+pub use run::{run_fast_path, run_fast_path_with_git_session};
+pub use scripts::{BinPhase, LifecycleEvent, PlannedScript, ScriptEventCommand, UnreviewedScript};
+
+pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
+
+pub const CACHE_MISS_REASON: &str = "cache-miss";
+
+pub const EXISTING_TREE_REASON: &str = "existing-tree";
+
+pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
+
+pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
+
+pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
+
+pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
+
+pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
+
+pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
+
+pub const POST_RESOLVE_INERT_REASON: &str = "post-resolve-inert";
+
+pub const HIDDEN_LOCKFILE_FORMAT_REASON: &str = "hidden-lockfile-format";
+
+pub const NO_ROLLBACK_IDENTITY_REASON: &str = "no-rollback-identity";
+
+pub const GIT_CACHE_ENV: &str = "NPM_REFLINK_GIT_CACHE";
+
+pub const GIT_MISS_REASON: &str = "git-miss";
+
+pub const GIT_CACHE_DISABLED_REASON: &str = "git-cache-disabled";
+
+pub const GIT_KEY_REASON: &str = "git-key";
+
+pub const GIT_SESSION_REASON: &str = "git-session";
+
+pub const BUNDLED_MISMATCH_REASON: &str = "bundled-mismatch";
+
+pub const WORKSPACE_ALLOW_SCRIPTS_REASON: &str = "workspace-allow-scripts";
+
+pub const SYNC_DELETE_ENV: &str = "NPM_REFLINK_SYNC_DELETE";
+
+pub const DETACH_DELETE_MIN_ENTRIES: usize = 16;

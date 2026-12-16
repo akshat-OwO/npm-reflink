@@ -1,0 +1,200 @@
+use std::{collections::BTreeSet, io, path::Path, time::Instant};
+
+use crate::{
+    eligibility::{InstallCommand, Plan},
+    fast_path::{
+        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNSAFE_COMMIT_REASON,
+        isolation::isolate_hardlinked_packages,
+        materializer::PackageMaterializer,
+        noop::{
+            build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
+            project_has_any_scripts, root_has_project_scripts, sync_noop_hidden_lockfile,
+        },
+        options::{FastPathOptions, PhaseTimings, debug_log},
+        preflight::{can_commit_plan_safely, post_resolve_noop_declines},
+        result::{FastPathError, FastPathResult, FastPathStatus},
+        store_access::resolve_store_root_for_opts,
+    },
+    hidden_lockfile::noop_tree_state,
+    policy::Policy,
+    store::Store,
+};
+
+pub(crate) fn lock_error_fallback(
+    err: &FastPathError,
+    opts: &FastPathOptions,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> FastPathResult {
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        debug_log(format_args!("[npm-reflink] hidden lockfile: {err}"));
+        timings.emit_debug(
+            FastPathStatus::Fallback,
+            Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+            elapsed,
+        );
+    }
+    FastPathResult::fallback(HIDDEN_LOCKFILE_FORMAT_REASON, elapsed)
+}
+
+pub(crate) enum LockOutcome {
+    Acquired(Box<dyn Send>),
+    Fallback(Box<FastPathResult>),
+}
+
+pub(crate) fn acquire_project_lock_or_fallback(
+    materializer: &dyn PackageMaterializer,
+    root_nm_abs: &Path,
+    timings: &PhaseTimings,
+    debug: bool,
+    total_start: Instant,
+) -> Result<LockOutcome, FastPathError> {
+    match materializer.acquire_project_lock(root_nm_abs) {
+        Ok(guard) => Ok(LockOutcome::Acquired(guard)),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            let elapsed = total_start.elapsed();
+            if debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(UNSAFE_COMMIT_REASON),
+                    elapsed,
+                );
+            }
+            Ok(LockOutcome::Fallback(Box::new(FastPathResult::fallback(
+                UNSAFE_COMMIT_REASON,
+                elapsed,
+            ))))
+        }
+        Err(source) => Err(FastPathError::Io {
+            operation: "acquire_project_lock",
+            path: root_nm_abs.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "lock-protected revalidation needs the same inputs as pre-staging checks"
+)]
+pub(crate) fn revalidate_under_lock(
+    opts: &FastPathOptions,
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &crate::lockfile::ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
+    required_nm_roots: &BTreeSet<String>,
+    materializer: &dyn PackageMaterializer,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> Result<Option<FastPathResult>, FastPathError> {
+    let is_install = plan.command == InstallCommand::Install;
+    if is_install
+        && let Some(entries_current) = noop_tree_state(&opts.cwd, plan, manifests)
+        && let Some(mut res) = build_noop_or_fallback(
+            opts,
+            plan,
+            manifests,
+            policy,
+            npm_major,
+            timings,
+            total_start,
+            None,
+        )
+    {
+        if post_resolve_noop_declines(opts, &res) {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(
+                    FastPathStatus::Fallback,
+                    Some(POST_RESOLVE_SCRIPTS_REASON),
+                    elapsed,
+                );
+            }
+            return Ok(Some(FastPathResult::fallback(
+                POST_RESOLVE_SCRIPTS_REASON,
+                elapsed,
+            )));
+        }
+        let need_isolate = !materializer.hardlinks_enabled()
+            || (!plan.ignore_scripts
+                && (root_has_project_scripts(&manifests.root, &opts.cwd)
+                    || !res.script_plan.is_empty()));
+        if res.status == FastPathStatus::Noop {
+            if opts.post_resolve() && need_isolate {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(POST_RESOLVE_SCRIPTS_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    POST_RESOLVE_SCRIPTS_REASON,
+                    elapsed,
+                )));
+            }
+            if need_isolate {
+                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+                let _ = isolate_hardlinked_packages(
+                    &opts.cwd,
+                    plan,
+                    store.as_ref(),
+                    materializer,
+                    false,
+                );
+            }
+            link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
+            if !sync_noop_hidden_lockfile(
+                &opts.cwd,
+                lockfile_raw,
+                plan,
+                manifests,
+                &mut res,
+                materializer.umask(),
+                opts.post_resolve(),
+                entries_current,
+            )? {
+                let elapsed = total_start.elapsed();
+                if opts.debug {
+                    timings.emit_debug(
+                        FastPathStatus::Fallback,
+                        Some(HIDDEN_LOCKFILE_FORMAT_REASON),
+                        elapsed,
+                    );
+                }
+                return Ok(Some(FastPathResult::fallback(
+                    HIDDEN_LOCKFILE_FORMAT_REASON,
+                    elapsed,
+                )));
+            }
+        }
+        return Ok(Some(res));
+    }
+    let reason = if is_install
+        && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
+    {
+        if !opts.post_resolve()
+            && (!materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
+        {
+            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+            let _ =
+                isolate_hardlinked_packages(&opts.cwd, plan, store.as_ref(), materializer, false);
+        }
+        EXISTING_TREE_REASON
+    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+        UNSAFE_COMMIT_REASON
+    } else {
+        return Ok(None);
+    };
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
+    }
+    Ok(Some(FastPathResult::fallback(reason, elapsed)))
+}
