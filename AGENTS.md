@@ -17,8 +17,9 @@ Apply these invariants to every Rust change; read `docs/agents/rust.md` when add
 
 - **No panics in production code:** Propagate typed errors (`thiserror` in library crates, `miette`/`anyhow` at CLI boundaries). `unwrap()` and `expect()` are denied outside `#[cfg(test)]` via workspace Clippy lints.
 - **Deterministic hashing & ordering:** Use explicit cryptographic/deterministic hashes (SHA-512 for npm SRI, BLAKE3/SHAKE256 for store/tree keys) and `BTreeMap`/`BTreeSet` wherever order affects disk layout or output; never use `DefaultHasher` for persisted keys.
-- **Atomic store writes & isolated `unsafe`:** Extract/write into a sibling temp path and atomically `rename` into the global store. Confine OS syscalls (`clonefile`, `FICLONE`, `FSCTL_DUPLICATE_EXTENTS`) to a dedicated platform module with a `// SAFETY:` comment on every `unsafe` block.
-- **Verification gate:** Before finishing any Rust change, run `cargo +nightly-2026-11-20 fmt --check` (the import rules in `.rustfmt.toml` are nightly-only), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+- **Atomic store writes & isolated `unsafe`:** Extract/write into a sibling temp path and atomically `rename` into the global store. Confine OS syscalls (`clonefile`, `FICLONE`, `FSCTL_DUPLICATE_EXTENTS`) to a `sys/` platform module with a `// SAFETY:` comment on every `unsafe` block.
+- **Size and comments:** Production files have at most 500 lines and test files at most 800. Nothing under `crates/` has comments except a `// SAFETY:` block on each `unsafe` ([ADR 0010](docs/adr/0010-no-comments-in-crates.md)). Put explanations in names, types, `docs/`, ADRs and commit messages: `docs/how-it-works.md` maps the modules ("Where the code lives"), and `docs/adr/` records the decisions. `cargo repo-lint` enforces both; `docs/agents/rust.md` lists its rules.
+- **Verification gate:** Before finishing any Rust change, run `cargo +nightly-2026-11-20 fmt --check` (the import rules in `.rustfmt.toml` are nightly-only), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo repo-lint`, and `cargo test --workspace`.
 
 ## Working here
 

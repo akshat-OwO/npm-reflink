@@ -166,3 +166,79 @@ npm-reflink uses the fastest method the filesystem supports:
 - **Store and project on different filesystems:** a real copy.
 
 [Platforms and limitations](platforms.md#materialization-by-filesystem) has the full table.
+
+## Where the code lives
+
+Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implements. Code under `crates/` has no comments ([ADR 0010](adr/0010-no-comments-in-crates.md)), so this map and the ADRs record what spans files.
+
+### Crates
+
+| Directory | What it holds |
+| --- | --- |
+| `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `gc`, `doctor` and the shell profile. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
+| `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
+| `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
+| `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree and swaps it into `node_modules` under the project lock. `sys/` holds the platform syscalls. |
+| `crates/npm-reflink-lint/` | `cargo repo-lint`, which enforces file size, the comment ban and module layout ([rules](agents/rust.md#module-layout-and-the-repo-linter)). |
+
+| `npm-reflink-core` module | What it does |
+| --- | --- |
+| `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
+| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
+| `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
+| `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
+| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
+| `cacache/`, `extract/` | The Cacache Bridge and tarball extraction. |
+| `bin_links/` | `.bin` links. |
+| `integrity_lookup/` | The Integrity Memo. |
+| `packument_index/` | The Packument Index. |
+| `git_cache/` | The Git Memo. |
+| `build_cache/` | Built Store Entries. |
+| `policy/` | The Script Policy. |
+| `npm_semver/`, `nopt/` | Ports of npm's `semver` and `nopt`. `scripts/gen-nopt-tables.cjs` generates `nopt/tables/`. Regenerate it, never edit it by hand. |
+
+### The hook bundle
+
+`hook/loader.cjs` is the loader that `npm-reflink enable` installs as `~/.npm-reflink/hook.cjs`. The hook itself, `hook-main-<digest>.cjs`, is built from the fragments under `hook/main/`:
+
+- `build.rs` writes the version header and `'use strict';`, then concatenates the fragments in the order `hook/main.order` lists them, into `$OUT_DIR/hook.bundle.cjs`. `src/hook/` embeds the bundle and fills in its placeholders.
+- The bundle is one script with one top-level scope, as if the hook were one file. Fragments hold only top-level declarations and never `require` each other. A function in one fragment calls a function in another by name.
+- Top-level `function` declarations are hoisted, so calls between fragments at run time work in any order. Top-level `const` and `let` bindings stay in the temporal dead zone until their fragment runs, so an expression evaluated at load may use only bindings from fragments earlier in `main.order`. Moving a fragment in the manifest changes the load order.
+- Module state, such as `fastPathFailed`, `packumentIndexState` and `npmStderrColor`, is one top-level binding that every fragment shares. Never declare a top-level name another fragment declares, and never shadow module state in a function. `build.rs` rejects duplicate top-level functions.
+- `prelude.cjs` comes first. It holds the version and binary placeholders, and `const RECORDED_BIN` stays on one line, because `scripts/release/verify-package.sh` matches it.
+- `entry/main.cjs`, the `npmReflinkHook` IIFE that runs the hook, comes last, followed only by `exports.cjs`, the test-only `module.exports`.
+- To add a fragment, create the file and add its path to `main.order`. `cargo build` and `cargo repo-lint` fail on a fragment the manifest doesn't list.
+
+| `hook/main/` directory | What it does |
+| --- | --- |
+| `cli/` | Parses the npm command and decides which commands the hook acts on. |
+| `ui/` | Warnings, the progress display, the patch to npm's spinner ([ADR 0009](adr/0009-one-progress-display-drawn-by-whoever-runs.md)) and the install summary. |
+| `config/` | Reads npm's config and the toolchain inputs that keys and child processes need. |
+| `worker/` | The client for `npm-reflink worker`. |
+| `fast-path-install/` | Root lifecycle scripts, the bin phase and rollback around a Fast-Path Install. |
+| `fast-path-prefetch/` | Downloads missing tarballs and prepares Git dependencies through npm's pacote ([ADR 0005](adr/0005-prepare-git-dependencies-before-npm-loads.md)). |
+| `store-trees/` | Moves `node_modules` trees aside and puts them back. |
+| `build-cache/` | Built Store Entry keys and the build plan of the Extract Hook. |
+| `npm-patches/` | Exact-text patches to npm's source ([ADR 0008](adr/0008-patch-npm-source-only-on-an-exact-text-match.md)) and the reader that strips comments from npm's files. |
+| `post-resolve/` | Hands the tree Arborist resolved to the Fast-Path. |
+| `hidden-lockfile/` | Checks and reads the Hidden Lockfile. |
+| `extract-hook/` | The Extract Hook: the `pacote.extract` replacement and the wrappers around Arborist's reify, rebuild and `buildIdealTree`, npm's run-script and bin links. |
+| `resolution-prefetch/` | Resolution Prefetch, and the wrappers around `hosted-git-info`, `semver` and `npm-pick-manifest`. |
+| `packument-index/` | The hook's side of the Packument Index: BLAKE3, checks, indexed packuments, cold ingest and the registry fetch wrapper. |
+| `entry/` | The hook's entry point: guards, dispatch, the Fast-Path session and the finish. |
+
+A directory groups one concept, and `main.order` keeps the load order. A concept whose code sits in two places in that order, such as `resolution-prefetch/` and `packument-index/`, has fragments listed in two places.
+
+### The progress display in two places
+
+`crates/npm-reflink-cli/src/progress.rs` draws the progress display while `fast-path` runs, and `createInstallProgress` in `hook/main/ui/` draws it in the hook ([ADR 0009](adr/0009-one-progress-display-drawn-by-whoever-runs.md)). The user sees one display, so both draw it the same way:
+
+- nothing for the first 200 ms
+- the spinner frames `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, every 80 ms
+- a 24-cell bar, `━` for done, `╸` for a half cell and `─` for the rest
+- step labels padded to 17 characters when a bar follows
+- step times as `40ms`, `4.1s`, `12s` or `2m 5s`, from `stepDuration` in the hook
+- the colors of `UI_SGR`
+- each line cut to fit the terminal's width, so it never wraps
+
+A change to one side is a change to the other. Tests pin the shared format on both sides.

@@ -22,6 +22,69 @@ For a new or expanded end-to-end case, report the extra npm launches and why a c
 
 When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage without `NODE_COMPILE_CACHE` so cached code cannot distort the report.
 
+## Keep the suite lean
+
+PR #199 removed a net 39,000 lines of tests across the workspace without losing coverage. `hook_e2e.rs` alone went from 15,858 lines to 4,739. Nothing caps the number of tests. These rules and the 800-line limit per test file keep the bloat from coming back.
+
+- **One regression, one owner.** Before adding a test, `rg` for the behaviour's name, its reason code (an `IneligibleReason` variant or a `FALLBACK_REASONS` key) and its fixture. If a test already sets up the same inputs, add your assertion to that test. Never copy its setup into a new one. Name a test after the behaviour a user sees, not after the function it calls.
+- **Pick the cheapest layer that can fail.** Take the first rung that can observe the regression:
+  1. A table case in the module's `tests.rs`, for parsing, planning, keys and eligibility reasons.
+  2. A temporary-directory test, for filesystem behaviour.
+  3. A Node test that `require`s the hook bundle and calls a test-only export ([Test hook code](#test-hook-code)).
+  4. A real npm e2e test.
+
+  State the rung in the PR, and why the rung above it misses the regression.
+- **Tables, not copies.** Tests that differ only in inputs become one table-driven test. Put a `case` label in every assertion message, so a new case is one row and a failure names its row.
+- **Every real-npm test pays for itself.** Count the npm launches it adds, as above. Extend an existing scenario with one more assertion before you add a scenario. Never loop over npm majors inside a test. CI already runs the matrix.
+- **Split by behaviour before 800 lines.** When a test file nears the limit, split it into a directory test target or a `tests/` directory beside the module ([Where tests live](#where-tests-live)). Don't get under the limit by moving setup into helpers that hide what a test checks. When a topic module passes about 600 lines, look for duplicate setup first.
+- **Shared setup lives in `support.rs` or `tests/common/`.** Search `tests/common/` before writing a helper. A helper returns values. It doesn't assert on behaviour the calling test doesn't name.
+- **Delete as you replace.** A PR that adds a stronger test for a behaviour removes the weaker one in the same PR, and lists the old test and its surviving assertions, as above.
+
+Don't write these:
+
+- An assertion on source text or comments, such as slicing the hook between two comments. The comment ban removes the anchors, and any reorganization breaks the test.
+- A mock that returns the expected answer.
+- A second copy of the implementation used as the oracle.
+- A Fast-Path test that checks only for exit status 0.
+- Several tests that differ only in a flag a table already covers.
+- A unit test for a private one-line helper that its caller's tests already cover.
+
+Copy this checklist into the description of a PR that adds tests:
+
+```markdown
+- [ ] Regression: <what a user would notice>
+- [ ] Layer: <rung>, because <the cheaper rung misses it>
+- [ ] npm launches added: <n>
+- [ ] No setup copied from another test
+- [ ] Every touched test file is at most 800 lines
+- [ ] Replaced tests removed, or kept because <reason>
+```
+
+## Where tests live
+
+- Unit tests sit beside their module: `#[cfg(test)] mod tests;` in `foo/mod.rs`, with the tests in `foo/tests.rs`, or in a `foo/tests/` directory once they pass 800 lines. Never write an inline `mod tests { ... }` block in a production file.
+- An integration test that outgrows one file becomes a directory target. The binary keeps its name, so `--test hook_e2e` still works:
+
+  ```text
+  crates/npm-reflink-cli/tests/
+    common/mod.rs        helpers shared by every test binary
+    hook_e2e/
+      main.rs            #[path = "../common/mod.rs"] mod common; then one #[cfg(test)] mod <topic>; per topic
+      support.rs         helpers for this binary only
+      activation.rs      one behaviour per topic module
+  ```
+
+- Don't split a target into several top-level files. Each one is another test binary that links the whole crate, and CI pays for it in `cargo test --no-run`.
+- When you move tests, keep their function names, so PR history and issue links still find them. Compare `cargo test -p <crate> -- --list` before and after.
+
+## Test hook code
+
+The hook's source is a set of fragments under `crates/npm-reflink-cli/hook/main/`, and `build.rs` bundles them into `$OUT_DIR/hook.bundle.cjs` ([Where the code lives](../how-it-works.md#where-the-code-lives)). A Node-level test `require`s that bundle and calls a name from its test-only `module.exports`. Requiring the bundle outside npm installs nothing.
+
+- In `crates/npm-reflink-cli/tests/`, get the path from `common::hook_bundle_path()`. Tests under `src/` use `concat!(env!("OUT_DIR"), "/hook.bundle.cjs")`.
+- To test a function the exports lack, add it to `module.exports` in the last fragment of `main.order`.
+- Never read, slice or `eval` the hook's text. It has no comments to anchor on, and fragments move.
+
 ## Make the failure reproducible
 
 - Wait for an observable event. Have the fixture signal that a script started, then release it after the competing operation completes. A sleep cannot establish that order. Bound waits and print the last observed state on timeout.
@@ -38,7 +101,7 @@ The e2e tests in `crates/npm-reflink-cli/tests/` drive whichever `npm` is first 
 
 A local run proves only the npm on your `PATH`. Check which one that is (`command -v npm`, `npm --version`). npm majors differ in the environment variables they set and in which builds they run, so a change can pass on one major and fail on another.
 
-Before pushing a change to `hook.cjs`, Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too:
+Before pushing a change under `crates/npm-reflink-cli/hook/`, to Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too:
 
 ```bash
 NPM10="$(scripts/e2e/install-npm.sh 10 "$TMPDIR/npm-10")"          # prints the bin directory
@@ -53,7 +116,7 @@ The `npm` on `PATH` may be a toolchain shim (corepack, volta, a version manager)
 
 ## Write tests that hold on every npm and every run
 
-- Gate a test on the npm capability it needs, not on a major version number: npm 10.0 and 10.9 differ. Use or add a probe in `tests/common/mod.rs`, such as `active_npm_has_lifecycle_api()`.
+- Gate a test on the npm capability it needs, not on a major version number: npm 10.0 and 10.9 differ. Use or add a probe in `tests/common/`, such as `active_npm_has_lifecycle_api()`.
 - Take expected counts and trees from a plain npm run with the same inputs, not from numbers written into the test. A hooked run must not set its own expectations.
 - Assert outcomes, never durations or retry counts. npm retries a varying number of times after an integrity error, and script and worker timings vary under CI load, so a test that asserts either one flakes.
 

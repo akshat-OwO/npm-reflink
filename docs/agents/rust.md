@@ -16,12 +16,53 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
 - **Clippy lints (`Cargo.toml`):**
   - `clippy::unwrap_used = "deny"`
   - `clippy::expect_used = "deny"`
+  - `clippy::self_named_module_files = "deny"`
   - `rust::unexpected_cfgs = "warn"`
 - **`clippy.toml`:**
   - `allow-unwrap-in-tests = true` and `allow-expect-in-tests = true` so tests stay concise while production code stays panic-free.
   - `disallowed-types = ["std::collections::hash_map::DefaultHasher"]` to prevent non-deterministic cache/store keys.
 - **Formatting (`.rustfmt.toml`):** `max_width = 100`, `imports_granularity = "Crate"`, `group_imports = "StdExternalCrate"`. The two import options are nightly-only, so format with the nightly pinned in `.github/workflows/ci.yml` (`RUSTFMT_TOOLCHAIN`): `cargo +nightly-2026-11-20 fmt`. Stable `cargo fmt` silently skips them.
-- **Cargo alias (`.cargo/config.toml`):** Define `lint = "clippy --workspace --all-targets -- -D warnings"` and keep all warnings fixed rather than suppressed; any `#[allow(...)]` requires a `reason = "..."` explaining the invariant.
+- **Cargo aliases (`.cargo/config.toml`):** `lint = "clippy --workspace --all-targets -- -D warnings"` and `repo-lint = "run --quiet --locked -p npm-reflink-lint --"`. Keep all warnings fixed rather than suppressed; any `#[allow(...)]` requires a `reason = "..."` explaining the invariant.
+
+## Module layout and the repo linter
+
+`cargo repo-lint` (the `npm-reflink-lint` crate) checks every `.rs`, `.cjs` and `.js` file under `crates/`. It runs in `cargo test --workspace` and in the `repo-lint` CI job.
+
+A test file is one of `crates/*/tests/**/*.rs`, `src/**/tests.rs`, `src/**/tests/**/*.rs` or `src/**/*_tests.rs`. Every other file is production code, including `build.rs` and the hook fragments. Line counts include blank lines.
+
+| Rule | Checks |
+| --- | --- |
+| L1 `max-lines` | At most 500 lines in a production file, 800 in a test file. |
+| L2 `js-line-width` | At most 100 characters per JavaScript line. rustfmt covers Rust. |
+| L3 `no-comments` | No comments, doc comments included. Allowed: a `// SAFETY:` block (L4), a `#!` shebang on line 1, and the version header on line 1 of `hook/loader.cjs`. |
+| L4 `safety-comment` | Each `unsafe` keyword has a `// SAFETY:` block directly before it, and each such block precedes an `unsafe`. |
+| L5 `test-file-legitimacy` | A test file under `src/` is reachable only through a `#[cfg(test)] mod` declaration. |
+| L6 `unsafe-location` | `unsafe` appears only in a file under a `sys/` directory or named `sys.rs`. |
+| L7 `no-inline-test-module` | No `#[cfg(test)] mod name { ... }` in a production file. |
+| L8 `no-path-attr` | No `#[path = ...]`, except `#[path = "../common/mod.rs"] mod common;` in `tests/<name>/main.rs`. |
+| L9 `no-doc-attr` | No `#[doc = ...]` or `#![doc = ...]`. `#[doc(hidden)]` is allowed. |
+| L10 `hook-manifest` | `hook/main.order` lists every fragment under `hook/main/` exactly once and nothing else. Fragments are kebab-case `.cjs` files. |
+| L11 `hook-header` | `loader.cjs` keeps its line-1 header. `'__NPM_REFLINK_VERSION__'` and `'__NPM_REFLINK_BIN__'` occur once each, in `prelude.cjs`. |
+
+- **Module roots are `foo/mod.rs`.** Never put `foo.rs` beside a `foo/` directory. `clippy::self_named_module_files` denies it.
+- **Tests sit beside the module, never inline.** Write `#[cfg(test)] mod tests;` in `foo/mod.rs` and put the tests in `foo/tests.rs`, or in `foo/tests/mod.rs` and its children past 800 lines. `use super::*` works unchanged. An integration test that outgrows one file becomes a directory target ([testing guide](testing.md#where-tests-live)).
+- **`unsafe` only in `sys/`.** Other modules call the safe wrappers `sys/` exports.
+- **clap help comes from attributes.** clap derive turns doc comments into `--help` text, so the comment ban would change the help. Write `#[command(about = "...")]` on commands, `#[arg(help = "...")]` on arguments and `#[value(help = "...")]` on `ValueEnum` variants. A one-paragraph doc comment rendered with no trailing period and no `long_about` or `long_help`, so write it the same way. Diff `--help` for every command, hidden ones included, before and after a change: help text is user-visible output.
+- **No comments.** Put the reason in a name, a type, `docs/how-it-works.md`, an ADR or the commit message. A protocol or an on-disk format goes in `docs/`, as the worker protocol does in `docs/worker-protocol.md`. Text inside string literals is data: npm source in ADR 0008 patches and Node scripts embedded in tests keep their `//` lines.
+
+### Split a file that outgrows its limit
+
+1. Cut along `GLOSSARY.md` concepts, one module per concept a reader looks up, such as `store/ingest.rs` for Ingestion or `integrity_lookup/memo.rs` for the Integrity Memo. Never cut by item kind into `types.rs`, `helpers.rs` or `utils.rs`.
+2. Turn `foo.rs` into `foo/mod.rs` and move items into child modules without editing their bodies. Only visibility and `use` lines change in a move.
+3. Siblings share items through `pub(super)` or `pub(crate)`, never `pub`.
+4. Keep every existing path. `foo/mod.rs` re-exports with `pub use` whatever other modules, crates and tests already import.
+5. Split a function that passes about 450 lines by extracting named helpers with explicit parameters, or a context struct when the helpers share state. Don't add a trait or generic that has a single implementation.
+
+### Fix a violation
+
+The linter prints `path:line: [L3 no-comments] message`, sorted by path and line. It exits 0 when clean, 1 on violations and 2 on a usage or I/O error. Pass paths to lint part of the tree, as in `cargo repo-lint crates/npm-reflink-fs`.
+
+`cargo repo-lint strip <path>...` removes banned comments and keeps SAFETY blocks, shebangs and the loader header. It refuses any file whose non-comment tokens would change. Never strip comments with `sed` or a regex: string literals in the hook and the tests contain `//` and `/*`. Before stripping, move anything a comment alone records, such as a protocol, a file format or a cross-file invariant, into `docs/`. Run `cargo +nightly-2026-11-20 fmt` after stripping Rust.
 
 ## Error Handling
 
@@ -37,11 +78,11 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
   - Linux Btrfs/XFS: per-file `FICLONE`
   - Windows ReFS / Dev Drive: `FSCTL_DUPLICATE_EXTENTS`
   - Fallback (ext4 / NTFS): per-file hardlink for read-only packages, real copy for packages with `hasInstallScript: true` so install scripts never mutate shared store files
-- **Minimal `unsafe`:** Keep `unsafe` strictly inside FFI wrappers for OS syscalls; every `unsafe` block must document its safety preconditions with `// SAFETY:`.
+- **Minimal `unsafe`:** Keep `unsafe` inside the FFI wrappers in `sys/` modules: `npm-reflink-fs/src/sys/` and `npm-reflink-core/src/store/sys/`. The crate root has `#![deny(unsafe_code)]`, and only `mod sys` carries `#[allow(unsafe_code, reason = "...")]`. A `// SAFETY:` block directly before each `unsafe` states its preconditions.
 - **Path hygiene:** Validate tar entry paths against traversal (`..`, absolute paths, prefixes) before extraction. Never follow symlinks outside the destination directory.
 
 ## Performance & Testing
 
 - **Pre-allocate on hot paths:** Use `with_capacity` for lockfile package maps, path collections, and buffers; avoid redundant clones inside `rayon` parallel iterators.
 - **Measure before optimizing:** Verify optimizations against real lockfiles (`microsoft/TypeScript`, `WordPress/gutenberg`) and track parse, plan, materialize, bin-link, and hidden-lockfile timings separately.
-- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; run the full gate (`cargo +nightly-2026-11-20 fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) before completion.
+- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; lint only the files you touched with `cargo repo-lint <path>`. Run the full gate (`cargo +nightly-2026-11-20 fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo repo-lint`, `cargo test --workspace`) before completion.
