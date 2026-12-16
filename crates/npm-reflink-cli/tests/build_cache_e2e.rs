@@ -375,10 +375,13 @@ impl Env {
 
     fn fixture_env(&self, mut cmd: Command) -> Command {
         // macOS `ld` records each object file's mtime in the debug map unless `ZERO_AR_DATE` is
-        // set, so two builds of the same addon by plain npm differ byte for byte without it.
+        // set, so two builds of the same addon by plain npm differ byte for byte without it. The
+        // gyp in node-gyp 11.0 (npm 11.0 and 11.1) writes the `Makefile` regeneration
+        // dependencies in Python set order, which `PYTHONHASHSEED` fixes.
         cmd.env("FIXTURE_LOG", &self.log)
             .env("FIXTURE_BINARY_URL", self.server.url(BINARY_PATH))
             .env("ZERO_AR_DATE", "1")
+            .env("PYTHONHASHSEED", "0")
             .env_remove("NPM_REFLINK_BUILD_CACHE");
         if let Some(nodedir) = &self.nodedir {
             cmd.env("npm_config_nodedir", nodedir);
@@ -532,6 +535,27 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// What a failed linked npm run left in a project.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+struct LinkedRerunLeft {
+    node_modules: Option<BTreeMap<String, TreeEntry>>,
+    lockfile: Option<Vec<u8>>,
+    /// npm's errors, which must be the second run of `fixture-inner`'s script (see
+    /// [`linked_rerun_failure`]).
+    errors: Vec<String>,
+}
+
+#[cfg(test)]
+fn linked_rerun_left(dir: &Path, out: &Output) -> LinkedRerunLeft {
+    let node_modules = dir.join("node_modules");
+    LinkedRerunLeft {
+        node_modules: node_modules.exists().then(|| snapshot_tree(&node_modules)),
+        lockfile: fs::read(dir.join("package-lock.json")).ok(),
+        errors: linked_rerun_failure(&stderr(out), dir, &["fixture-inner"]),
+    }
+}
+
 #[cfg(test)]
 fn assert_fast_path(out: &Output, what: &str) {
     assert!(
@@ -546,9 +570,12 @@ impl Env {
     /// Asserts that `dir/node_modules` matches plain npm's tree, and that no file in it that
     /// shares an inode with a Package Store file can be written.
     fn parity(&self, vanilla: &BTreeMap<String, TreeEntry>, dir: &Path) {
-        let npm_major = npm_major_version().unwrap_or(11);
         let node_modules = dir.join("node_modules");
-        assert_trees_match_npm(vanilla, &snapshot_tree(&node_modules), npm_major < 11);
+        assert_trees_match_npm(
+            vanilla,
+            &snapshot_tree(&node_modules),
+            npm_leaves_empty_scope_dirs(),
+        );
         assert_store_links_read_only(self.store.path(), &node_modules);
         if self.store.path().join("v2/packages").is_dir()
             || self.store.path().join("v2/writable-packages").is_dir()
@@ -2644,6 +2671,25 @@ fn linked_install_strategy_uses_the_build_cache() {
     let hits = |err: &str| err.matches("build hit ").count();
 
     let out = env.vanilla(dir);
+    if !out.status.success() && !modern_linked {
+        // npm 11.1's `linked` reifier runs a store package's script a second time in its store
+        // folder, and that run fails. The hook leaves the install to npm, which must fail the
+        // same way from the same project and leave the same files.
+        let first = linked_rerun_left(dir, &out);
+        if dir.join("node_modules").exists() {
+            fs::remove_dir_all(dir.join("node_modules")).unwrap();
+        }
+        let hooked = env.hooked(dir);
+        assert!(
+            stderr(&hooked).contains("install-strategy")
+                && !stderr(&hooked).contains("fast-path status=done"),
+            "{test}: must fall back on npm without modern linked layout:\n{}",
+            stderr(&hooked)
+        );
+        assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
+        assert_eq!(linked_rerun_left(dir, &hooked), first, "{test}");
+        return;
+    }
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
     let vanilla_lock = hidden_lockfile(dir);

@@ -271,7 +271,10 @@ impl Env {
     }
 
     fn with_env(&self, mut cmd: Command, args: &[&str]) -> Command {
+        // The gyp in node-gyp 11.0 (npm 11.0 and 11.1) writes the `Makefile` regeneration
+        // dependencies in Python set order, so two builds match only with a fixed hash seed.
         cmd.env("FIXTURE_LOG", &self.log)
+            .env("PYTHONHASHSEED", "0")
             .env_remove("NPM_REFLINK_BUILD_CACHE")
             .args(["ci", "--no-audit", "--no-fund"])
             .args(args);
@@ -595,10 +598,43 @@ fn linked_install_keys_builds_of_packages_without_a_sha512() {
     // A linked store node of a lockfile entry without `resolved` has none, so npm 12 skips
     // `nr-shasum-built`'s script. Plain npm decides which scripts the hooked installs must run.
     let vanilla = env.project("vanilla", linked);
-    assert_ok(
-        &env.vanilla(&vanilla, "vanilla-cache"),
-        "vanilla linked npm ci",
-    );
+    let out = env.vanilla(&vanilla, "vanilla-cache");
+    if !out.status.success() && !active_npm_supports_modern_linked_layout() {
+        // npm 11.1's `linked` reifier runs a store package's script a second time in its store
+        // folder, and that run fails. The hook leaves the install to npm, which must fail the
+        // same way and leave the same files.
+        let first = env.project("first", linked);
+        let hooked = env.hooked(&first, &[]);
+        assert!(
+            !stderr(&hooked).contains("fast-path status=done"),
+            "{test}: must leave the install to npm:\n{}",
+            stderr(&hooked)
+        );
+        assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
+        let scripted = env.scripted_names();
+        let scripted: Vec<&str> = scripted.iter().map(String::as_str).collect();
+        assert_eq!(
+            linked_rerun_failure(&stderr(&hooked), &first, &scripted),
+            linked_rerun_failure(&stderr(&out), &vanilla, &scripted),
+            "{test}: errors"
+        );
+        let node_modules = |dir: &Path| {
+            let path = dir.join("node_modules");
+            path.exists().then(|| snapshot_tree(&path))
+        };
+        assert_eq!(
+            node_modules(&first),
+            node_modules(&vanilla),
+            "{test}: node_modules"
+        );
+        assert_eq!(
+            fs::read(first.join("package-lock.json")).ok(),
+            fs::read(vanilla.join("package-lock.json")).ok(),
+            "{test}: package-lock.json"
+        );
+        return;
+    }
+    assert_ok(&out, "vanilla linked npm ci");
     let expected = env.script_runs();
     if npm_major_version().unwrap_or(11) < 12 {
         assert_eq!(expected, env.scripted_names());

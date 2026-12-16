@@ -302,14 +302,15 @@ fn extract_counts(err: &str) -> (usize, usize, usize) {
     (number("hits="), number(" ("), number("misses="))
 }
 
-/// `plat-helper` is needed only by `plat-only`, which this platform excludes. npm 11 and later
-/// leave both out (Arborist's inert optional set), and so does the prefetch. npm 10 still extracts
-/// `plat-helper` before it rolls back the failed optional, so there npm downloads it itself: one
-/// Extract Hook miss, and no request from the prefetch. Returns the misses it accounts for.
+/// `plat-helper` is needed only by `plat-only`, which this platform excludes. npm 11.6.2 and later
+/// leave both out (Arborist's inert optional set), and so does the prefetch. npm 10 and earlier
+/// npm 11 releases still extract `plat-helper` before they roll back the failed optional, so there
+/// npm downloads it itself: one Extract Hook miss, and no request from the prefetch. Returns the
+/// misses it accounts for.
 fn assert_plat_helper(requests: &[String], err: &str) -> usize {
     let helper = tarball_path("plat-helper", "1.0.0");
     let fetched = requests.iter().filter(|path| **path == helper).count();
-    if npm_major_version().is_some_and(|major| major <= 10) {
+    if !active_npm_marks_inert_optionals() {
         assert!(fetched <= 1, "{requests:?}\n{err}");
         fetched
     } else {
@@ -750,7 +751,10 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     assert!(hits > 0 && prefetched == hits, "{err}");
 
     // A URL dependency on the registry's own host: npm refuses it, and the prefetch never
-    // requests it either.
+    // requests it either. An npm without the setting fetches it.
+    if !active_npm_defines_allow_remote() {
+        return;
+    }
     let with_remote = fx.project_with("with-remote", &remote_deps);
     fx.vanilla(
         &with_remote,

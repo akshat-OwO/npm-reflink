@@ -902,7 +902,7 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
     // 3. Full recursive tree comparison: paths, contents, modes, symlinks, `.bin`, Hidden Lockfile.
     let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
     let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
+    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
 
     // 4. Fast-Path `install` immediately after `fast-path ci` must return `noop`.
     let noop_out = run_fast_path_cli(
@@ -963,11 +963,12 @@ fn real_npm_ci_vs_fast_path_typescript_parity() {
         "expected `up to date` from `npm install` in fast-path dir B (npm {npm_ver}), got: {inst_stdout}"
     );
 
-    // On npm 11+, `tree_b_after` must match `tree_b` with zero differences. On npm 10, Arborist
-    // 7's older `optionalSet` pruning leaves 3 empty `@scope` dirs (`@emnapi`, `@napi-rs`,
-    // `@tybys`) after pruning skipped transitive optional deps while still reporting `up to date`.
+    // Where npm marks inert optionals, `tree_b_after` must match `tree_b` with zero differences.
+    // npm 10 and npm 11 before 11.6.2 extract and then trash the skipped transitive optional deps,
+    // which leaves 3 empty `@scope` dirs (`@emnapi`, `@napi-rs`, `@tybys`) while still reporting
+    // `up to date` (see `active_npm_marks_inert_optionals`).
     let tree_b_after = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_b_after, &tree_b, npm_major < 11);
+    assert_trees_match_npm(&tree_b_after, &tree_b, npm_leaves_empty_scope_dirs());
 
     // On npm 11+, even after vanilla `npm install` re-saves `.package-lock.json`, Fast-Path
     // `install` must still return `noop`.
@@ -1339,7 +1340,7 @@ fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
 
     let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
     let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
+    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
 }
 
 /// Runs vanilla `npm ci` and the Fast-Path under the process umask `process_umask`, with
@@ -1535,7 +1536,7 @@ fn assert_fast_path_matches_npm_ci_under_umask(
 
     let tree_a = snapshot_tree(&nm_a);
     let tree_b = snapshot_tree(&nm_b);
-    assert_trees_match_npm(&tree_a, &tree_b, npm_major < 11);
+    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
 }
 
 #[cfg(unix)]

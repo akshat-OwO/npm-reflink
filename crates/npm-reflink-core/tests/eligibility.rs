@@ -2813,7 +2813,7 @@ fn real_npm_parity_root_overrides() {
             Expect::Eligible,
         ),
         // Two unrelated nested overrides with genuinely conflicting ranges for the same key fall
-        // back (`npm 11+` rejects the lockfile via `Edge#error`; `npm 10` accepts it).
+        // back (npm 11.2+ rejects the lockfile via `Edge#error`; npm 10 and 11.0 to 11.1 accept it).
         (
             r#"{ "eslint": { "unused-x": "1.0.0" }, "mocha": { "unused-x": "2.0.0" } }"#,
             Expect::Unsupported("conflicting overrides"),
@@ -2858,10 +2858,15 @@ fn real_npm_parity_root_overrides() {
     ];
     let npm = npm_available();
     let npm_ver = npm_version_on_path();
-    let npm_major = npm_ver
+    // npm 11.2.0 added `OverrideSet.doOverrideSetsConflict` to `Edge#error`; npm 10 and npm 11.0
+    // to 11.1 accept conflicting rules in unrelated override sets.
+    let npm_checks_override_set_conflicts = npm_ver
         .as_deref()
-        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
-        .unwrap_or(11);
+        .and_then(|v| {
+            let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
+            Some((parts.next()??, parts.next()??))
+        })
+        .is_none_or(|version| version >= (11, 2));
     let (_rt_tmp, runtime) = npm_runtime_with_version(npm_ver.as_deref().unwrap_or("11.20.0"));
     let host = Platform::detect_best_effort();
     for (overrides, expect) in cases {
@@ -2928,10 +2933,10 @@ fn real_npm_parity_root_overrides() {
                 !out.status.success() && stderr.contains("conflicts with direct dependency"),
                 "expected real npm ci to raise EOVERRIDE for {overrides}: {stderr}"
             ),
-            (Expect::Unsupported(_), _) if npm_major >= 11 => assert!(
+            (Expect::Unsupported(_), _) if npm_checks_override_set_conflicts => assert!(
                 !out.status.success()
                     && (stderr.contains("in sync") || stderr.contains("ENOTCACHED")),
-                "expected real npm {npm_major} ci to reject conflicting {overrides}: {stderr}"
+                "expected real npm {npm_ver:?} ci to reject conflicting {overrides}: {stderr}"
             ),
             (Expect::Unsupported(_), _) => {}
             (Expect::Eligible, _) => unreachable!(),
@@ -3006,8 +3011,8 @@ fn early_npm11_preserves_structural_override_fallback() {
         )
     };
 
-    // npm 11.0.0–11.6.2 preserve the structural fallback.
-    for ver in ["11.0.0", "11.6.2"] {
+    // npm 11.2.0–11.6.2 preserve the structural fallback.
+    for ver in ["11.2.0", "11.6.2"] {
         let (_dir, rt) = npm_runtime_with_version(ver);
         let decision = eval(&rt);
         assert!(
@@ -3041,8 +3046,11 @@ fn early_npm11_preserves_structural_override_fallback() {
         "unknown runtime should stay conservative"
     );
 
-    // npm 10, npm 11.6.4+, and npm 12+ accept non-conflicting unrelated override contexts.
-    for ver in ["10.9.3", "10.9.11", "11.6.4", "11.21.3", "12.2.3"] {
+    // npm 10, npm 11.0–11.1 (whose `edge.js` is npm 10's), npm 11.6.4+, and npm 12+ accept
+    // non-conflicting unrelated override contexts.
+    for ver in [
+        "10.9.3", "10.9.11", "11.0.0", "11.1.0", "11.6.4", "11.21.3", "12.2.3",
+    ] {
         let (_dir, rt) = npm_runtime_with_version(ver);
         let decision = eval(&rt);
         assert!(
