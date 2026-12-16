@@ -1,0 +1,34 @@
+#![cfg(unix)]
+
+#[cfg(test)]
+#[path = "../common/mod.rs"]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, BufReader, Read as _},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Output},
+    time::SystemTime,
+};
+
+use harness::*;
+use post_resolve::*;
+use registry::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use updates::*;
+
+use crate::common::*;
+
+#[cfg(test)]
+mod harness;
+#[cfg(test)]
+mod post_resolve;
+#[cfg(test)]
+mod publication_gate;
+#[cfg(test)]
+mod registry;
+#[cfg(test)]
+mod updates;

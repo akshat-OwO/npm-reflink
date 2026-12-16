@@ -1,7 +1,3 @@
-//! Fast-Path Install of bundled dependencies (`bundleDependencies` / `inBundle`), end to end:
-//! real npm with `hook.cjs`, a local tarball registry, local Git repositories, and an isolated
-//! Package Store. Every install is compared with vanilla npm byte for byte.
-
 #[cfg(test)]
 mod common;
 
@@ -34,8 +30,6 @@ fn npm_warnings(out: &Output) -> Vec<String> {
         .collect()
 }
 
-/// Asserts `actual` matches the vanilla project: identical `node_modules` tree (contents, modes,
-/// symlinks), and byte-identical `package.json`, `package-lock.json`, and Hidden Lockfile.
 #[cfg(test)]
 #[cfg(unix)]
 fn assert_project_matches(vanilla: &Path, actual: &Path) {
@@ -58,7 +52,6 @@ fn assert_project_matches(vanilla: &Path, actual: &Path) {
     }
 }
 
-/// Reads lines written by lifecycle scripts, sorted within each phase-independent run.
 #[cfg(test)]
 #[cfg(unix)]
 fn read_sorted_log(path: &Path) -> Vec<String> {
@@ -83,7 +76,6 @@ fn start_bundled_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let mut routes = BTreeMap::new();
 
-        // Non-bundled `shared-dep@1.0.0` (nested inside bundler-pkg) and `shared-dep@2.0.0` (root).
         let mut shared_versions = serde_json::Map::new();
         for (ver, bin_name) in [("1.0.0", "shared-v1"), ("2.0.0", "shared-v2")] {
             let manifest = json!({
@@ -119,9 +111,6 @@ fn start_bundled_registry() -> LocalTarballRegistry {
             .unwrap(),
         );
 
-        // `bundler-pkg@1.0.0`: bundles `inner-a` (with nested `deep-leaf`, bin, preinstall &
-        // postinstall) and scoped `@demo/inner-b` (with bin), and also has a non-bundled nested
-        // dependency `shared-dep@1.0.0`.
         let bundler_manifest = json!({
             "name": "bundler-pkg",
             "version": "1.0.0",
@@ -265,7 +254,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         },
     });
 
-    // Generate a real npm lockfile using vanilla `npm install --ignore-scripts`.
     let seed = make_project(&work.path().join("seed"), &registry, &base_pkg);
     let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
         .args(["install", "--ignore-scripts"])
@@ -285,9 +273,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         dir
     };
 
-    // 1. Default `npm ci` (with prefetch into cold store, then warm Fast-Path):
-    //    verifies bundled `.bin` links, non-bundled nested dep coexistence, lifecycle scripts,
-    //    Hidden Lockfile, and unreviewed warnings across npm 10/11/12.
     let v_default = copy_seed_into("v-default", &base_pkg);
     let h_default = copy_seed_into("h-default", &base_pkg);
     let v_log = work.path().join("v-default.log");
@@ -355,7 +340,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         "deeply nested bundled grandchild must be present"
     );
 
-    // 2. Second `npm install` on the already-materialized tree hits Fast-Path `noop`.
     let noop_log = work.path().join("h-noop.log");
     let noop_out = hooked_npm_cmd(&h_default, &scratch, &hooked_cache, &store, &hook, true)
         .arg("install")
@@ -370,8 +354,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
     );
     assert!(read_sorted_log(&noop_log).is_empty());
 
-    // 3. `npm --no-rebuild-bundle ci` (pre-command flag): skips bundled `.bin` links and bundled
-    //    lifecycle scripts while keeping non-bundled nested `.bin` links and bundler scripts.
     let v_no_rb = copy_seed_into("v-no-rb", &base_pkg);
     let h_no_rb = copy_seed_into("h-no-rb", &base_pkg);
     let v_no_rb_log = work.path().join("v-no-rb.log");
@@ -412,10 +394,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         "--no-rebuild-bundle must still link non-bundled nested dep bin"
     );
 
-    // 4. Script Policy (`allowScripts`) on npm 11 and 12:
-    //    - npm 11 denies `bundler-pkg`, still runs `inner-a` (`inBundle` returns `null` -> not denied).
-    //    - npm 12 denies `bundler-pkg` and skips `inner-a` (`inBundle` cannot be allowlisted),
-    //      while `--dangerously-allow-all-scripts` runs both.
     if npm_major >= 11 {
         let mut deny_pkg = base_pkg.clone();
         deny_pkg["allowScripts"] = json!({
@@ -475,11 +453,6 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
     }
 }
 
-/// A lockfile can declare a bundler's `bundleDependencies` without listing the packages inside
-/// its tarball (`npm install --package-lock-only` writes one when its cache path goes through a
-/// symlink). `npm ci` takes them from the bundler's Store Entry, as npm takes them from the
-/// tarball, and matches vanilla npm. `npm install` still falls back, so npm adds them to
-/// `package-lock.json`, and the next `npm install` is a no-op.
 #[cfg(test)]
 #[cfg(unix)]
 #[test]
@@ -513,8 +486,6 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         .unwrap();
     assert_ok(&seed_out, "seed vanilla npm install");
 
-    // Drop every `inBundle` entry; the bundler keeps `bundleDependencies`, and its non-bundled
-    // nested `shared-dep@1.0.0` stays.
     let mut lock: Value =
         serde_json::from_str(&fs::read_to_string(seed.join("package-lock.json")).unwrap()).unwrap();
     let packages = lock["packages"].as_object_mut().unwrap();
@@ -556,7 +527,6 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
             && h_err.contains("bundled packages missing from the lockfile: added 3"),
         "expected a Fast-Path Install with the omitted bundled packages:\n{h_err}"
     );
-    // npm leaves `package-lock.json` alone and records the bundle in the Hidden Lockfile.
     assert_eq!(
         fs::read_to_string(hooked.join("package-lock.json")).unwrap(),
         omitted_lock
@@ -571,8 +541,6 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out));
     assert_eq!(npm_summary(&h_out), npm_summary(&v_out));
 
-    // `npm install` over that tree falls back: npm writes the bundled entries into
-    // `package-lock.json`, as vanilla npm does, and the next `npm install` is a no-op.
     let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
         .arg("install")
         .env("BUNDLE_LOG", work.path().join("v-install.log"))
@@ -670,9 +638,6 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         return;
     }
     let work = TempDir::new().unwrap();
-    // Canonicalize so macOS `/var -> /private/var` doesn't make npm's
-    // cacache git-clone dir look like a symlink to Arborist's loadActual
-    // when DirFetcher packs bundled deps via npm-packlist.
     let work_root = fs::canonicalize(work.path()).unwrap();
     let scratch = work_root.join("scratch");
     let home = work_root.join("home");
@@ -696,7 +661,6 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
     });
     let npmrc = "allow-git=all\n";
 
-    // Seed lockfile with vanilla npm.
     let seed = work_root.join("seed");
     fs::create_dir_all(&seed).unwrap();
     fs::write(
@@ -729,7 +693,6 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         dir
     };
 
-    // A cold install prepares the Git bundler on the Fast-Path and matches vanilla `npm ci`.
     let v_proj = make_copy("vanilla");
     let v_log = work_root.join("v-git.log");
     let v_out = isolated_npm_cmd(&v_proj, &scratch, &v_cache)
@@ -756,7 +719,6 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
     assert_project_matches(&v_proj, &cold);
     assert_eq!(read_sorted_log(&cold_log), read_sorted_log(&v_log));
 
-    // A warm install in a fresh directory serves the recorded Git bundler from the store.
     let h_proj = make_copy("fast-path");
     let h_log = work_root.join("h-git.log");
     let h_out = hooked_npm_cmd(&h_proj, &scratch, &cache, &store, &hook, true)

@@ -1,9 +1,3 @@
-//! Resolution Prefetch: when npm resolves (no lockfile, `npm install <pkg>`, `--package-lock-only`),
-//! the hook fetches every packument the resolution needs at once, shares them with Arborist in
-//! memory, and downloads the tarballs it expects npm to install into the Package Store. Every
-//! scenario runs real npm against a local registry that logs each request, and compares the
-//! lockfile with plain npm's.
-
 #[cfg(test)]
 mod common;
 
@@ -19,12 +13,10 @@ use common::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// One published version of a registry package.
 #[cfg(test)]
 struct Version {
     name: &'static str,
     version: &'static str,
-    /// Extra `package.json` fields (dependencies, `os`, ...).
     fields: Value,
 }
 
@@ -37,7 +29,6 @@ fn version(name: &'static str, version: &'static str, fields: Value) -> Version 
     }
 }
 
-/// `len` bytes gzip can't shrink (a xorshift sequence), for a tarball over 1 MiB.
 #[cfg(test)]
 fn incompressible(len: usize) -> Vec<u8> {
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -56,14 +47,6 @@ fn tarball_path(name: &str, version: &str) -> String {
     format!("/{name}/-/{name}-{version}.tgz")
 }
 
-/// The registry's packages:
-/// - `app-a` depends on `shared@^1` and `pinned@^1`, optionally on `plat-only` (which no
-///   platform installs, nor `plat-helper`, which only it depends on), and on the peer `peer-x`.
-/// - `shared` has 1.0.0, 1.1.0 and 2.0.0; the root also aliases `npm:shared@^2`.
-/// - `pinned` has 1.0.0 and 1.2.0; the root overrides it to 1.0.0.
-/// - `dev-tool` is a root devDependency, `extra` is only ever added with `npm install extra`.
-/// - `big-blob`'s tarball is over 1 MiB, so the hook unpacks it into the Package Store as it
-///   downloads.
 #[cfg(test)]
 fn versions() -> Vec<Version> {
     vec![
@@ -176,13 +159,10 @@ impl Fixture {
         }
     }
 
-    /// A project without a lockfile: `app-a`, the `npm:shared@^2` alias, the dev tool, and an
-    /// override pinning `pinned` to 1.0.0.
     fn project(&self, label: &str) -> PathBuf {
         self.project_with(label, &json!({}))
     }
 
-    /// [`Fixture::project`] with `extra` added to its dependencies.
     fn project_with(&self, label: &str, extra: &Value) -> PathBuf {
         let dir = self.scratch.path().join("projects").join(label);
         fs::create_dir_all(&dir).unwrap();
@@ -260,7 +240,6 @@ fn lockfile(project: &Path) -> String {
     fs::read_to_string(project.join("package-lock.json")).unwrap()
 }
 
-/// How many times each path was requested.
 #[cfg(test)]
 fn counts(requests: &[String]) -> BTreeMap<&str, usize> {
     let mut out = BTreeMap::new();
@@ -270,7 +249,6 @@ fn counts(requests: &[String]) -> BTreeMap<&str, usize> {
     out
 }
 
-/// The Extract Hook's `hits=N (M prefetched) misses=K` counts from a debug run.
 #[cfg(test)]
 fn extract_counts(err: &str) -> (usize, usize, usize) {
     let line = err
@@ -287,11 +265,6 @@ fn extract_counts(err: &str) -> (usize, usize, usize) {
     (number("hits="), number(" ("), number("misses="))
 }
 
-/// `plat-helper` is needed only by `plat-only`, which this platform excludes. npm 11.6.2 and later
-/// leave both out (Arborist's inert optional set), and so does the prefetch. npm 10 and earlier
-/// npm 11 releases still extract `plat-helper` before they roll back the failed optional, so there
-/// npm downloads it itself: one Extract Hook miss, and no request from the prefetch. Returns the
-/// misses it accounts for.
 fn assert_plat_helper(requests: &[String], err: &str) -> usize {
     let helper = tarball_path("plat-helper", "1.0.0");
     let fetched = requests.iter().filter(|path| **path == helper).count();
@@ -329,8 +302,6 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         "lockfile differs\n{err}"
     );
     assert!(err.contains("resolution prefetch: started"), "{err}");
-    // The resolution wrappers are in place on this npm. A `hosted-git-info` or semver major they
-    // weren't checked against fails here instead of silently costing the speedup.
     let wrapped = err
         .lines()
         .find_map(|line| line.split("resolution wrappers: ").nth(1))
@@ -344,13 +315,9 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         assert!(count > 0, "{module} not wrapped: {wrapped}\n{err}");
     }
 
-    // Every packument and tarball once: Arborist read the prefetched packuments, and reify's
-    // extractions were Store hits on what the prefetch downloaded.
     for (path, n) in counts(&requests) {
         assert_eq!(n, 1, "{path} requested {n} times: {requests:?}\n{err}");
     }
-    // The override, the platform filter, and the resolved ranges left nothing to guess wrong:
-    // the hooked install made exactly the requests plain npm made.
     let mut expected: Vec<&String> = vanilla_requests.iter().collect();
     let mut actual: Vec<&String> = requests.iter().collect();
     expected.sort();
@@ -369,7 +336,6 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         "big-blob wasn't streamed:\n{err}"
     );
 
-    // Another project and an empty npm cache: only the Package Store has the tarballs.
     let second = fx.project("second");
     let out = fx.hooked(
         &second,
@@ -385,17 +351,13 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     assert_eq!(lockfile(&hooked), lockfile(&second));
     let (hits, prefetched, misses) = extract_counts(&err);
     assert_eq!((prefetched, misses), (0, 0), "{err}");
-    // The post-resolve Fast-Path Install builds the tree Arborist resolved from the Package
-    // Store; otherwise the Extract Hook serves each tarball from it.
     assert!(
         hits > 0 || err.contains("post-resolve fast-path: status=done"),
         "{err}"
     );
 
-    // Add to the original locked projects. The warm check used a separate project and cache.
     fx.vanilla(&vanilla, &["install", "extra", "--no-audit", "--no-fund"]);
     fx.take_requests();
-    // A fresh npm cache: whatever the hook fetches shows in the log.
     let out = fx.hooked(
         &hooked,
         &fx.cache("hooked-add"),
@@ -404,7 +366,6 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
-    // `extra`'s own `shared@^1` is already locked at the root: the walk stops there.
     assert!(requests.contains(&"/extra".to_owned()), "{requests:?}");
     assert!(
         !requests
@@ -446,9 +407,6 @@ fn package_lock_only_fetches_packuments_but_no_tarball() {
     assert_eq!(lockfile(&vanilla), lockfile(&hooked));
 }
 
-/// A cold install from a lockfile on npm's path (here `npm ci` with the Fast-Path off, as for an
-/// `install-strategy=linked` project) downloads every tarball the lockfile pins while Arborist
-/// resolves, and reify's extractions are all Store hits on those downloads.
 #[test]
 fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
     if !assert_npm_available() {
@@ -478,7 +436,6 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
     let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
-    // A lockfile install fetches no packument, and each tarball once.
     assert!(
         requests.iter().all(|p| p.ends_with(".tgz")),
         "{requests:?}\n{err}"
@@ -497,7 +454,6 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
     );
 }
 
-/// Runs `cmd` to completion, or panics after `secs` seconds instead of hanging the suite.
 #[cfg(test)]
 fn output_within(cmd: &mut Command, secs: u64) -> Output {
     use std::{
@@ -551,8 +507,6 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
         return;
     }
     let fx = Fixture::new();
-    // `ingest-stream` exits without reading a byte, so writes back up and the pipe closes while
-    // the download is paused. Every other call runs the real binary.
     let wrapper = fx.scratch.path().join("npm-reflink-early-exit");
     fs::write(
         &wrapper,
@@ -580,8 +534,6 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
     assert_ok(&out, "hooked npm install");
     let err = stderr_str(&out);
     let requests = fx.take_requests();
-    // The download finished through pacote, and the Package Store took `big-blob` from
-    // `_cacache`: reify served it from the store without a request of its own.
     assert_eq!(
         counts(&requests)
             .get(tarball_path("big-blob", "1.0.0").as_str())
@@ -597,10 +549,6 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
     assert!(hits > 0 && prefetched == hits, "{err}");
 }
 
-/// npm 11 and later gate URL dependencies with `allow-remote`. Arborist exempts a tarball only
-/// when every edge to it is a registry spec and its URL is on that package's registry, and so does
-/// the prefetch: under `allow-remote=none` it still downloads every registry package, but never a
-/// URL dependency npm refuses, even one whose URL is on the registry.
 #[test]
 fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     if !assert_npm_available() || npm_major_version().is_some_and(|major| major <= 10) {
@@ -620,7 +568,6 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
         .unwrap()
     };
 
-    // Registry packages only: every tarball is prefetched, and npm extracts each from the store.
     let locked = fx.project("locked");
     fx.vanilla(
         &locked,
@@ -636,8 +583,6 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     assert_eq!(misses, helper_misses, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
 
-    // A URL dependency on the registry's own host: npm refuses it, and the prefetch never
-    // requests it either. An npm without the setting fetches it.
     if !active_npm_defines_allow_remote() {
         return;
     }
@@ -679,9 +624,6 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     );
 }
 
-/// The `allow-remote` exemption follows Arborist's `#isRegistryResolvedTarball`, on the URL npm
-/// actually fetches: a URL that `replace-registry-host` moves, for example a scoped tarball that
-/// `always` sends to the default registry, gets none.
 #[test]
 fn allow_remote_exemption_matches_arborist_after_registry_rewrites() {
     if !assert_npm_available() {
