@@ -1,7 +1,3 @@
-//! Eligibility verdicts for lockfile entries without a SHA-512 integrity: entries without
-//! `integrity` (with or without `resolved`) and entries with only `sha1-`, resolved from the
-//! integrity memo and npm's `_cacache`.
-
 #![cfg(test)]
 
 use std::{
@@ -102,8 +98,6 @@ impl Project {
     }
 }
 
-/// A project with one entry of each kind: `plain` (no resolved/integrity), `@scope/pkg` (scoped),
-/// `old` (sha1 + resolved), `bare` (resolved, no integrity), and `pinned` (sha512, no resolved).
 fn project(npmrc: &str) -> Project {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("app");
@@ -150,7 +144,6 @@ fn project(npmrc: &str) -> Project {
     }
 }
 
-/// Fills npm's cache (and the memo, for `bare`) so every entry resolves.
 fn fill_sources(p: &Project) {
     put_packument(
         &p.cacache,
@@ -255,7 +248,6 @@ fn entries_without_sha512_are_eligible_with_local_sources() {
         &pkg(sha512_of(b"pinned"), None, None)
     );
 
-    // The packument and SHA-1 results went into the memo: a second evaluation needs no cache.
     fs::remove_dir_all(&p.cacache).unwrap();
     assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));
 }
@@ -310,7 +302,6 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
     assert!(!kinds.contains_key("node_modules/old") && !kinds.contains_key("node_modules/bare"));
     assert!(kinds.contains_key("node_modules/plain"));
 
-    // Without `fetch_misses`, falls back at `bare`; without `resolved`, never fetches.
     assert!(matches!(
         p.evaluate().0,
         Eligibility::Ineligible(IneligibleReason::MissingIntegrity { ref path, .. })
@@ -349,7 +340,6 @@ fn the_scope_registry_decides_which_packument_is_read() {
             if path == "node_modules/@scope/pkg"
     ));
 
-    // Without the scope's registry config, the default registry's packument answers.
     let p = project("");
     fill_sources(&p);
     put_packument(
@@ -405,14 +395,12 @@ fn a_registry_switch_reads_the_rewritten_tarball_url_only() {
         "1.0.0",
         serde_json::json!({ "integrity": sha512_of(b"plain").to_sri() }),
     );
-    // The npmjs memo entry does not answer when npm would fetch from the mirror.
     assert!(matches!(
         p.evaluate().0,
         Eligibility::Ineligible(IneligibleReason::MissingIntegrity { ref path, .. })
             if path == "node_modules/bare"
     ));
 
-    // Mirror cache answers and populates the memo under the rewritten URL, keeping lockfile URL.
     put_cacache(&p.cacache, MIRRORED, b"mirrored bare");
     let Eligibility::Eligible(plan) = p.evaluate().0 else {
         panic!("expected eligible");
@@ -430,7 +418,6 @@ fn a_registry_switch_reads_the_rewritten_tarball_url_only() {
         Some(sha512_of(b"mirrored bare"))
     );
 
-    // `replace-registry-host=never` sends npm to npmjs (not the mirror), so fall back.
     let p = project(&format!("{npmrc}replace-registry-host=never\n"));
     fill_sources(&p);
     assert!(matches!(
