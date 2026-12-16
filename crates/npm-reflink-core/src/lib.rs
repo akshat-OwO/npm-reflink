@@ -1,6 +1,4 @@
-//! Core Package Store, Cacache Bridge, lockfile model, Fast-Path Install engine, Extract Hook
-//! service, and Script Policy primitives.
-
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod bin_links;
