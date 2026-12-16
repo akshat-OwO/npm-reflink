@@ -313,6 +313,9 @@ jobs:
           pnpm: ${{ needs.resolve.outputs.pnpm }}
           bun: ${{ needs.resolve.outputs.bun }}
 
+      - name: Test mirror recording and recovery
+        run: bash scripts/bench-ci/test-mirror.sh
+
       - name: Claim the work directory
         run: |
           mkdir -p "$RUNNER_TEMP/bench-prep"
@@ -411,6 +414,7 @@ jobs:
 
       - name: Benchmark
         env:
+          NPM_REFLINK_BENCH_REPAIR: "1"
           REPO: ${{ matrix.repo }}
           SCENARIO_INPUT: ${{ inputs.scenario }}
           MAIN: ${{ needs.resolve.outputs.main }}

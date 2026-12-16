@@ -1154,14 +1154,14 @@ record_mirror() {
     esac
   done
   local modes=("lock")
-  if [ "$with_nolock" = "1" ]; then
+  if [ "$with_nolock" != "0" ]; then
     modes+=("nolock")
   fi
   if [ "$with_update" = "1" ]; then
     modes+=("update")
   fi
 
-  local started=0 family mode tool marker
+  local started=0 family mode tool marker record_warm
   local wt="${work_dir}/worktrees/${repo}/mirror-record"
   local tmp_cache="${MIRROR_DIR}/record-cache"
   mkdir -p "${MIRROR_DIR}/recorded"
@@ -1170,6 +1170,12 @@ record_mirror() {
       # Its lockfile installs fetch what npm ci fetches.
       case "$family" in npm-reflink*) [ "$mode" = "lock" ] && continue ;; esac
       marker="${MIRROR_DIR}/recorded/${repo}-${family}-${mode}"
+      record_warm=0
+      # A cold-only recording from an earlier harness cannot cover warm guesses.
+      if [ "$mode" = nolock ] && [[ "$family" = npm-reflink* ]] && [ "$with_nolock" = warm ]; then
+        record_warm=1
+        marker="${marker}-warm"
+      fi
       [ -f "$marker" ] && continue
       if [ "$started" = "0" ]; then
         echo "  -> Recording registry responses for ${repo} into ${MIRROR_DIR}..."
@@ -1198,6 +1204,14 @@ record_mirror() {
         run_tool_install "$tool" "$wt" "$tmp_cache" "$mode"
       fi
       remove_worktree "$repo" "$work_dir" "$wt"
+      # A populated Packument Index can change which tarballs prefetch requests.
+      # Keep the seed cache, but discard node_modules and the generated lockfile.
+      if [ "$record_warm" = 1 ]; then
+        echo "     ${tool} (warm-nolock)"
+        prepare_scenario_worktree "$repo" warm-nolock "$tool" "$work_dir" "$wt"
+        NPM_REFLINK_RESOLVE_PREFETCH_DRAIN=1 run_tool_install "$tool" "$wt" "$tmp_cache" nolock
+        remove_worktree "$repo" "$work_dir" "$wt"
+      fi
       touch "$marker"
     done
   done
@@ -1500,7 +1514,11 @@ run_benchmark_suite() {
   for i in "${!scenarios[@]}"; do
     sc="${scenarios[$i]}"
     if scenario_is_nolock "$sc"; then
-      with_nolock=1
+      if [ "$sc" = warm-nolock ]; then
+        with_nolock=warm
+      elif [ "$with_nolock" = 0 ]; then
+        with_nolock=cold
+      fi
       last_nolock="$i"
     fi
     if [ "$sc" = "update" ]; then with_update=1; fi
@@ -1707,7 +1725,7 @@ run_scenario() {
   # tree, such as a `repeat` seed without an optional package, that the timed
   # runs reuse without asking for the package again. Its variant is rejected
   # before it is timed, and the miss is not charged to another variant.
-  local rejected=" "
+  local rejected=" " first_miss=$((MIRROR_MISSES_SEEN + 1))
   for v in "${active[@]}"; do
     setup_scenario_variant "$repo" "$scenario" "$v" "$work_dir"
     if ! check_mirror_misses "${repo}/${scenario}/${v} (setup)"; then
@@ -1760,6 +1778,24 @@ run_scenario() {
       fi
     done
   done
+
+  # A speculative request can vary even between warm installs. In CI, discard
+  # the entire comparison before retrying once with a verified tarball. Never
+  # fetch upstream during timing or retain a cache seeded by a missed request.
+  if [ "$scenario" = warm-nolock ] && [ "$rejected" != " " ] && [ "${NPM_REFLINK_BENCH_REPAIR:-0}" = 1 ]; then
+    if tail -n "+$first_miss" "$MIRROR_DIR/misses.log" | node "$SCRIPT_DIR/bench-registry.mjs" \
+        --mode repair --dir "$MIRROR_DIR" --port "$MIRROR_PORT"; then
+      echo "  -> Repeating ${repo}/${scenario} with the repaired mirror"
+      for v in "${active[@]}"; do
+        remove_worktree "$repo" "$work_dir" "$work_dir/worktrees/$repo/${scenario}-$v"
+        remove_tree "$(scenario_cache_dir "$repo" "$scenario" "$v" "$work_dir")"
+        rm -f "$rounds_dir/$repo-$scenario-$v".*.json
+      done
+      NPM_REFLINK_BENCH_REPAIR=0 run_scenario "$repo" "$scenario" "$work_dir" "$results_dir" \
+        "$timing_tsv" "$runs_n" "$warmup_n" "$interleave" "${active[@]}"
+      return
+    fi
+  fi
 
   local json_out stats files r
   for v in "${active[@]}"; do
@@ -2187,4 +2223,4 @@ main() {
     "$prepare_only"
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

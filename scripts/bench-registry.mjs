@@ -28,6 +28,7 @@
 // ended). 304s and replay misses are recorded too, with no bytes. bench.sh records the cold path
 // probe this way (see bench-report.mjs, "Cold timeline"). Outside a recording nothing is kept.
 //
+// In --mode repair, reads misses from stdin and exits without listening.
 // Prints `ready <port>` on stdout once listening. Stops on SIGINT or SIGTERM.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, existsSync } from 'node:fs';
@@ -59,7 +60,7 @@ function parseArgs(argv) {
   }
   if (!out.dir) throw new Error('--dir is required');
   if (!(out.port > 0)) throw new Error('--port is required: stored packuments name its origin');
-  if (out.mode !== 'record' && out.mode !== 'replay') throw new Error('--mode is record or replay');
+  if (!['record', 'replay', 'repair'].includes(out.mode)) throw new Error('unknown mirror mode');
   return out;
 }
 
@@ -219,6 +220,40 @@ async function record(kind, path, file) {
   return { meta, body };
 }
 
+// One-shot CI repair between runs. Only a tarball pinned by a recorded
+// packument is eligible. Never refresh metadata or follow a URL from the log.
+async function repair(line) {
+  const match = /^GET tarball (\/(?:@[^/]+%2f)?[^/]+)\/-\/[^/]+\.tgz$/.exec(line);
+  if (!match) throw new Error(`Cannot repair mirror miss: ${line}`);
+  const path = line.slice('GET tarball '.length);
+  const file = entryPath('tarball', path);
+  if (load(file)) return;
+  let integrity;
+  for (const kind of ['full', 'corgi']) {
+    const entry = load(entryPath(kind, match[1]));
+    if (entry?.meta.status !== 200) continue;
+    const doc = JSON.parse(gunzipSync(entry.body));
+    for (const { dist } of Object.values(doc.versions || {})) {
+      if (dist?.tarball !== origin + path || !dist.integrity?.startsWith('sha512-')) continue;
+      if (integrity && integrity !== dist.integrity) throw new Error(`Conflicting integrity for ${path}`);
+      integrity = dist.integrity;
+    }
+  }
+  if (!integrity) throw new Error(`No recorded SHA-512 for ${path}`);
+  const res = await fetch(opts.upstream + path, { redirect: 'error', signal: AbortSignal.timeout(30000) });
+  if (res.status !== 200) throw new Error(`HTTP ${res.status} for ${path}`);
+  const body = Buffer.from(await res.arrayBuffer());
+  if ('sha512-' + createHash('sha512').update(body).digest('base64') !== integrity) {
+    throw new Error(`Integrity mismatch for ${path}`);
+  }
+  const headers = {};
+  for (const h of KEEP_HEADERS) {
+    if (res.headers.has(h)) headers[h] = res.headers.get(h);
+  }
+  store(file, { status: 200, headers }, body);
+  console.log(`Restored ${path} from recorded integrity`);
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -281,11 +316,18 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.keepAliveTimeout = 60_000;
+if (opts.mode === 'repair') {
+  let input = '';
+  for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk;
+  const lines = new Set(input.trimEnd().split('\n'));
+  for (const line of lines) await repair(line);
+} else {
+  server.keepAliveTimeout = 60_000;
 
-server.listen(opts.port, '127.0.0.1', () => {
-  process.stdout.write(`ready ${server.address().port}\n`);
-});
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => server.close(() => process.exit(0)));
+  server.listen(opts.port, '127.0.0.1', () => {
+    process.stdout.write(`ready ${server.address().port}\n`);
+  });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => server.close(() => process.exit(0)));
+  }
 }
