@@ -1,5 +1,3 @@
-//! `npm-reflink status`.
-
 use std::{fmt::Write as _, path::PathBuf};
 
 use npm_reflink_core::{
@@ -7,9 +5,12 @@ use npm_reflink_core::{
     store::Store,
 };
 
-use super::{AdminEnv, AdminError, format_bytes, format_utc, node_options::HookState};
+use super::{
+    AdminEnv, AdminError,
+    format::{format_bytes, format_utc},
+    node_options::HookState,
+};
 
-/// Facts `status` reports.
 #[derive(Debug)]
 pub struct Status {
     store_root: PathBuf,
@@ -18,7 +19,6 @@ pub struct Status {
     hook: HookState,
 }
 
-/// Collects store usage and hook state.
 pub fn gather(env: &AdminEnv) -> Result<Status, AdminError> {
     let store_root = env.store_root();
     let usage = usage(&Store::new(&store_root)).map_err(|source| AdminError::Store {
@@ -37,7 +37,6 @@ pub fn gather(env: &AdminEnv) -> Result<Status, AdminError> {
     })
 }
 
-/// Renders `status` output.
 pub fn render(env: &AdminEnv, status: &Status) -> String {
     let mut out = String::new();
     let u = &status.usage;

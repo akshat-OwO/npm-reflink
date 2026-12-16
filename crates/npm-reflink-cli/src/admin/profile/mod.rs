@@ -1,45 +1,44 @@
-//! Shell profile edits behind `enable` and `disable`.
-//!
-//! `enable` appends one fenced block per profile, separated from existing content by a single
-//! newline; `disable` deletes the block and, when it ends the file, that separator, so the two
-//! round-trip to the original bytes. A profile that `enable` created carries [`CREATED_NOTE`] in
-//! its block, and `disable` deletes that file (never a symlink to it) once nothing else is left.
+mod block;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     fs, io,
-    ops::Range,
     path::{Path, PathBuf},
 };
 
 use clap::ValueEnum;
 
+use self::block::{created_by_enable, remove_blocks, upsert_block};
 use super::{
     AdminEnv, AdminError,
     atomic::{read_optional, resolve_symlinks, write_atomic},
     node_options::{HookState, require_fragment},
 };
 
-/// First line of every block `enable` writes.
 pub const BLOCK_START: &str = "# >>> npm-reflink >>>";
-/// Last line of every block `enable` writes.
+
 pub const BLOCK_END: &str = "# <<< npm-reflink <<<";
+
 const BLOCK_NOTE: &str = "# Added by `npm-reflink enable`; remove with `npm-reflink disable`.";
-/// Extra block line marking a file that `enable` created, so `disable` may delete it.
+
 const CREATED_NOTE: &str =
     "# `npm-reflink enable` created this file; `npm-reflink disable` deletes it.";
+
 const FISH_FILE: &str = "npm-reflink.fish";
 
-/// Shells whose profiles `enable` can edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum Shell {
-    /// `$ZDOTDIR/.zshrc` (default `~/.zshrc`).
+    #[value(help = "`$ZDOTDIR/.zshrc` (default `~/.zshrc`)")]
     Zsh,
-    /// `~/.bashrc`, plus an existing `~/.bash_profile` on macOS when it does not source
-    /// `~/.bashrc`.
+    #[value(
+        help = "`~/.bashrc`, plus an existing `~/.bash_profile` on macOS when it does not source \
+                `~/.bashrc`"
+    )]
     Bash,
-    /// `~/.config/fish/conf.d/npm-reflink.fish`.
+    #[value(help = "`~/.config/fish/conf.d/npm-reflink.fish`")]
     Fish,
 }
 
@@ -55,13 +54,10 @@ impl Shell {
     }
 }
 
-/// Renders the block that appends `--require <hook>` to `NODE_OPTIONS` once, even when the
-/// profile is sourced again.
 pub fn snippet(shell: Shell, hook: &Path) -> String {
     block(shell, hook, false)
 }
 
-/// [`snippet`], plus [`CREATED_NOTE`] when `created` is set.
 fn block(shell: Shell, hook: &Path, created: bool) -> String {
     let fragment = require_fragment(hook);
     let created = if created {
@@ -107,7 +103,6 @@ fn fish_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-/// Implements `npm-reflink enable` and returns the text to print.
 pub fn enable(
     env: &AdminEnv,
     shells: &[Shell],
@@ -151,7 +146,6 @@ pub fn enable(
     Ok(out)
 }
 
-/// Implements `npm-reflink disable` and returns the text to print.
 pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
     let mut out = String::new();
     let mut seen = BTreeSet::new();
@@ -174,7 +168,6 @@ pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
             continue;
         };
         let shown = describe(env, &path, &resolved);
-        // Delete only a file `enable` created, and through any symlink, never the link itself.
         if created_by_enable(&bytes) && rest.is_empty() {
             fs::remove_file(&resolved).map_err(profile_err("delete", &resolved))?;
             let _ = writeln!(out, "  deleted {shown}");
@@ -193,8 +186,6 @@ pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
     Ok(out)
 }
 
-/// Picks the profiles to edit: those of `shells`, or by default those of the login shell plus
-/// every shell that already has a profile, so `enable` never creates files for unused shells.
 fn enable_targets(env: &AdminEnv, shells: &[Shell]) -> Result<Vec<(Shell, PathBuf)>, AdminError> {
     let login = Shell::from_login(env);
     let bashrc = env.home.join(".bashrc");
@@ -223,8 +214,6 @@ fn enable_targets(env: &AdminEnv, shells: &[Shell]) -> Result<Vec<(Shell, PathBu
                 Some(bytes) => !sources_bashrc(&bytes),
                 None => false,
             };
-        // Interactive non-login shells read only `~/.bashrc`, and on macOS login shells read
-        // only `~/.bash_profile`, so both get the block.
         targets.push((Shell::Bash, bashrc));
         if profile_needs_block {
             targets.push((Shell::Bash, bash_profile));
@@ -261,7 +250,6 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Detects a `source ~/.bashrc` or `. ~/.bashrc` line outside comments.
 fn sources_bashrc(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).lines().any(|line| {
         let code = line.split('#').next().unwrap_or("");
@@ -336,200 +324,5 @@ fn unterminated(path: &Path) -> AdminError {
         path: path.to_path_buf(),
         start: BLOCK_START,
         end: BLOCK_END,
-    }
-}
-
-/// Byte ranges of every fenced block, each from the start of its `BLOCK_START` line through the
-/// end of its `BLOCK_END` line. Errors when a block is never closed.
-fn find_blocks(bytes: &[u8]) -> Result<Vec<Range<usize>>, ()> {
-    let mut blocks = Vec::new();
-    let mut open = None;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let end = bytes[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |i| pos + i + 1);
-        let line = bytes[pos..end].trim_ascii();
-        match open {
-            None if line == BLOCK_START.as_bytes() => open = Some(pos),
-            Some(start) if line == BLOCK_END.as_bytes() => {
-                blocks.push(start..end);
-                open = None;
-            }
-            _ => {}
-        }
-        pos = end;
-    }
-    match open {
-        Some(_) => Err(()),
-        None => Ok(blocks),
-    }
-}
-
-/// Whether a block in `bytes` carries [`CREATED_NOTE`].
-fn created_by_enable(bytes: &[u8]) -> bool {
-    find_blocks(bytes).is_ok_and(|blocks| {
-        blocks.into_iter().any(|range| {
-            bytes[range]
-                .split(|&b| b == b'\n')
-                .any(|line| line.trim_ascii() == CREATED_NOTE.as_bytes())
-        })
-    })
-}
-
-/// Appends `block` (after a one-newline separator) or replaces the existing block. Returns
-/// `None` when the file already holds exactly this block.
-fn upsert_block(bytes: &[u8], block: &str) -> Result<Option<Vec<u8>>, ()> {
-    let blocks = find_blocks(bytes)?;
-    let Some(first) = blocks.first() else {
-        let mut out = Vec::with_capacity(bytes.len() + block.len() + 1);
-        out.extend_from_slice(bytes);
-        if !out.is_empty() {
-            out.push(b'\n');
-        }
-        out.extend_from_slice(block.as_bytes());
-        return Ok(Some(out));
-    };
-    if blocks.len() == 1 && bytes[first.clone()] == *block.as_bytes() {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(bytes.len() + block.len());
-    out.extend_from_slice(&bytes[..first.start]);
-    out.extend_from_slice(block.as_bytes());
-    let mut cursor = first.end;
-    for extra in &blocks[1..] {
-        out.extend_from_slice(&bytes[cursor..extra.start]);
-        cursor = extra.end;
-    }
-    out.extend_from_slice(&bytes[cursor..]);
-    Ok(Some(out))
-}
-
-/// Removes every block, plus the separator newline before a block that ends the file. Returns
-/// `None` when there is no block.
-fn remove_blocks(bytes: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let blocks = find_blocks(bytes)?;
-    if blocks.is_empty() {
-        return Ok(None);
-    }
-    let mut out = bytes.to_vec();
-    for range in blocks.into_iter().rev() {
-        let at_eof = range.end == out.len();
-        let start = range.start;
-        out.drain(range);
-        if at_eof && start > 0 && out.last() == Some(&b'\n') {
-            out.pop();
-        }
-    }
-    Ok(Some(out))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-
-    const HOOK: &str = "/home/u/.npm-reflink/hook.cjs";
-
-    #[test]
-    fn upsert_replaces_stale_block_in_place_and_drops_duplicates() {
-        let old = snippet(Shell::Zsh, Path::new("/old/hook.cjs"));
-        let new = snippet(Shell::Zsh, Path::new(HOOK));
-        let file = format!("top\n{old}middle\n{old}bottom\n");
-        let out = upsert_block(file.as_bytes(), &new).unwrap().unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            format!("top\n{new}middle\nbottom\n")
-        );
-        // A block the user moved mid-file is removed without touching neighbouring lines.
-        let removed = remove_blocks(format!("a\n{new}b\n").as_bytes())
-            .unwrap()
-            .unwrap();
-        assert_eq!(removed, b"a\nb\n");
-    }
-
-    #[test]
-    fn unterminated_block_is_an_error() {
-        let file = format!("x\n{BLOCK_START}\nexport A=1\n");
-        assert!(find_blocks(file.as_bytes()).is_err());
-        assert!(remove_blocks(file.as_bytes()).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn disable_deletes_only_profiles_enable_created_and_never_symlinks() {
-        use std::{collections::BTreeMap, fs};
-
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let env = AdminEnv::for_test(BTreeMap::new(), home, home, false);
-        let conf_d = home.join(".config/fish/conf.d");
-        let fish = conf_d.join(FISH_FILE);
-        fs::create_dir_all(&conf_d).unwrap();
-
-        // A symlink to a blank file in a dotfiles repo: the target is restored through the link.
-        let dotfiles = home.join("dotfiles");
-        fs::create_dir(&dotfiles).unwrap();
-        fs::write(dotfiles.join("blank.fish"), "  \n").unwrap();
-        std::os::unix::fs::symlink(dotfiles.join("blank.fish"), &fish).unwrap();
-        enable(&env, &[Shell::Fish], false, None).unwrap();
-        assert!(
-            fs::read_to_string(dotfiles.join("blank.fish"))
-                .unwrap()
-                .contains(BLOCK_START)
-        );
-        let out = disable(&env).unwrap();
-        assert!(out.contains("removed block from"), "{out}");
-        assert!(fs::symlink_metadata(&fish).unwrap().is_symlink());
-        assert_eq!(
-            fs::read_to_string(dotfiles.join("blank.fish")).unwrap(),
-            "  \n"
-        );
-
-        // A pre-existing empty file is kept.
-        fs::remove_file(&fish).unwrap();
-        fs::write(&fish, "").unwrap();
-        enable(&env, &[Shell::Fish], false, None).unwrap();
-        disable(&env).unwrap();
-        assert_eq!(fs::read(&fish).unwrap(), b"");
-
-        // A file `enable` created is deleted, even after a second `enable`.
-        fs::remove_file(&fish).unwrap();
-        enable(&env, &[Shell::Fish], false, None).unwrap();
-        let created = fs::read_to_string(&fish).unwrap();
-        assert!(created.contains(CREATED_NOTE), "{created}");
-        assert!(
-            enable(&env, &[Shell::Fish], false, None)
-                .unwrap()
-                .contains("unchanged")
-        );
-        let out = disable(&env).unwrap();
-        assert!(
-            out.contains("deleted ~/.config/fish/conf.d/npm-reflink.fish"),
-            "{out}"
-        );
-        assert!(!fish.exists());
-
-        // Whitespace the user added to a file `enable` created is kept.
-        enable(&env, &[Shell::Fish], false, None).unwrap();
-        let mut appended = fs::read(&fish).unwrap();
-        appended.extend_from_slice(b"  \n");
-        fs::write(&fish, &appended).unwrap();
-        let out = disable(&env).unwrap();
-        assert!(out.contains("removed block from"), "{out}");
-        assert_eq!(fs::read(&fish).unwrap(), b"  \n");
-        fs::remove_file(&fish).unwrap();
-
-        // A dangling symlink: `enable` creates the target, `disable` deletes only that target.
-        std::os::unix::fs::symlink(dotfiles.join("new.fish"), &fish).unwrap();
-        enable(&env, &[Shell::Fish], false, None).unwrap();
-        assert!(dotfiles.join("new.fish").is_file());
-        disable(&env).unwrap();
-        assert!(fs::symlink_metadata(&fish).unwrap().is_symlink());
-        assert!(!dotfiles.join("new.fish").exists());
     }
 }

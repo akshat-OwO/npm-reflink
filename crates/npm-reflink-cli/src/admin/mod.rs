@@ -1,11 +1,8 @@
-//! Management commands: `enable`, `disable`, `status`, `gc`, and `doctor`.
-//!
-//! Every command reads the process environment once into an [`AdminEnv`] and works only from
-//! that snapshot, so tests can run each command against a temporary `HOME`.
-
 mod atomic;
 mod benchmark;
 mod doctor;
+mod error;
+mod format;
 mod gc;
 pub(crate) mod node_options;
 mod profile;
@@ -14,74 +11,77 @@ mod status;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 use clap::Args;
 use miette::Diagnostic;
-use npm_reflink_core::{
-    maintenance::MaintenanceError,
-    store::{STORE_DIR_ENV, resolve_store_root},
-};
-use thiserror::Error;
+use npm_reflink_core::store::{STORE_DIR_ENV, resolve_store_root};
 
-pub use self::{gc::Age, profile::Shell};
+pub use self::{error::AdminError, gc::Age, profile::Shell};
 use crate::stdio::{errln, print_out, write_err};
 
-/// Arguments for `npm-reflink enable`.
 #[derive(Debug, Args)]
 pub struct EnableArgs {
-    /// Print the shell snippet instead of writing the hook and editing shell profiles.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Print the shell snippet instead of writing the hook and editing shell profiles"
+    )]
     print: bool,
 
-    /// Shell whose profile to edit (repeatable). Defaults to your login shell plus every shell
-    /// that already has a profile file.
-    #[arg(long, value_enum)]
+    #[arg(
+        long,
+        value_enum,
+        help = "Shell whose profile to edit (repeatable). Defaults to your login shell plus \
+                every shell that already has a profile file"
+    )]
     shell: Vec<Shell>,
 }
 
-/// Arguments for `npm-reflink disable`.
 #[derive(Debug, Args)]
 pub struct DisableArgs {}
 
-/// Arguments for `npm-reflink status`.
 #[derive(Debug, Args)]
 pub struct StatusArgs {}
 
-/// Arguments for `npm-reflink gc`.
 #[derive(Debug, Args)]
 pub struct GcArgs {
-    /// Delete Store Entries not used for this long (`<n>` followed by s, m, h, d, or w).
-    #[arg(long, default_value = "30d")]
+    #[arg(
+        long,
+        default_value = "30d",
+        help = "Delete Store Entries not used for this long (`<n>` followed by s, m, h, d, or w)"
+    )]
     older_than: Age,
 
-    /// List what would be deleted without deleting anything.
-    #[arg(long)]
+    #[arg(long, help = "List what would be deleted without deleting anything")]
     dry_run: bool,
 }
 
-/// Arguments for `npm-reflink doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Also time `npm ci` with and without npm-reflink in a copy of this project, using this
-    /// machine's npm cache and Package Store. Runs with `--ignore-scripts`.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Also time `npm ci` with and without npm-reflink in a copy of this project, using \
+                this machine's npm cache and Package Store. Runs with `--ignore-scripts`"
+    )]
     benchmark: bool,
 
-    /// Timed runs of each install for `--benchmark`, after one warm-up of each.
-    #[arg(long, default_value_t = 3, requires = "benchmark", value_parser = clap::value_parser!(u32).range(1..=50))]
+    #[arg(
+        long,
+        default_value_t = 3,
+        requires = "benchmark",
+        value_parser = clap::value_parser!(u32).range(1..=50),
+        help = "Timed runs of each install for `--benchmark`, after one warm-up of each"
+    )]
     runs: u32,
 
-    /// Print the report as JSON.
-    #[arg(long)]
+    #[arg(long, help = "Print the report as JSON")]
     json: bool,
 }
 
-/// Runs `npm-reflink enable`.
 pub fn run_enable(args: EnableArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let out = profile::enable(&env, &args.shell, args.print, current_exe().as_deref())?;
@@ -89,7 +89,6 @@ pub fn run_enable(args: EnableArgs) -> ExitCode {
     }))
 }
 
-/// Runs `npm-reflink disable`.
 pub fn run_disable(_args: DisableArgs) -> ExitCode {
     report(
         AdminEnv::from_process()
@@ -97,7 +96,6 @@ pub fn run_disable(_args: DisableArgs) -> ExitCode {
     )
 }
 
-/// Runs `npm-reflink status`.
 pub fn run_status(_args: StatusArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let text = status::render(&env, &status::gather(&env)?);
@@ -105,7 +103,6 @@ pub fn run_status(_args: StatusArgs) -> ExitCode {
     }))
 }
 
-/// Runs `npm-reflink gc`.
 pub fn run_gc(args: GcArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let (out, failed) = gc::run(&env, &args.older_than, args.dry_run, SystemTime::now())?;
@@ -118,7 +115,6 @@ pub fn run_gc(args: GcArgs) -> ExitCode {
     }))
 }
 
-/// Runs `npm-reflink doctor`.
 pub fn run_doctor(args: DoctorArgs) -> ExitCode {
     report(AdminEnv::from_process().map(|env| {
         let exe = current_exe();
@@ -143,7 +139,6 @@ pub fn run_doctor(args: DoctorArgs) -> ExitCode {
         } else {
             let mut text = doctor::render(&checks);
             if let Some(bench) = &bench {
-                // Above the summary line, with the checks.
                 let summary_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
                 text.insert_str(summary_at, &benchmark::render(&env, bench, args.runs));
             }
@@ -167,7 +162,6 @@ fn report(result: Result<ExitCode, AdminError>) -> ExitCode {
     })
 }
 
-/// Renders a diagnostic as `error:` plus its cause chain and help, one per line.
 fn render_diagnostic(diag: &dyn Diagnostic) -> String {
     let mut out = format!("npm-reflink: error: {diag}\n");
     let mut source = diag.source();
@@ -187,79 +181,12 @@ fn current_exe() -> Option<PathBuf> {
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
 }
 
-/// User-facing errors of the management commands.
-#[derive(Debug, Error, Diagnostic)]
-pub enum AdminError {
-    /// No home directory in the environment.
-    #[error("could not determine your home directory")]
-    #[diagnostic(help("set the HOME environment variable"))]
-    NoHome,
-
-    /// The current directory is unavailable.
-    #[error("could not read the current directory")]
-    Cwd(#[source] io::Error),
-
-    /// Failed to write `hook.cjs`.
-    #[error("failed to write the hook to `{path}`")]
-    #[diagnostic(help("check that `{}` is writable", path.parent().map_or(path.display(), Path::display)))]
-    WriteHook {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-
-    /// `enable` found no shell profile to edit.
-    #[error("no shell profile found to edit")]
-    #[diagnostic(help("pass `--shell zsh`, `--shell bash`, or `--shell fish`"))]
-    NoShell,
-
-    /// A profile contains a start marker without its end marker.
-    #[error("`{path}` has `{start}` without a matching `{end}`")]
-    #[diagnostic(help("fix or delete the npm-reflink block by hand, then run the command again"))]
-    UnterminatedBlock {
-        path: PathBuf,
-        start: &'static str,
-        end: &'static str,
-    },
-
-    /// Reading or writing a shell profile failed.
-    #[error("failed to {action} `{path}`")]
-    Profile {
-        action: &'static str,
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-
-    /// An install holds the store lock, so `gc` deleted nothing.
-    #[error("the Package Store at `{root}` is in use by an install; nothing was deleted")]
-    #[diagnostic(help("run `npm-reflink gc` again after the install finishes"))]
-    StoreBusy { root: PathBuf },
-
-    /// Walking or cleaning the Package Store failed.
-    #[error("failed to scan the Package Store at `{root}`")]
-    #[diagnostic(help(
-        "check the store's permissions, or point {STORE_DIR_ENV} at a directory whose `v1` layout is not a symlink"
-    ))]
-    Store {
-        root: PathBuf,
-        #[source]
-        source: MaintenanceError,
-    },
-}
-
-/// Snapshot of the environment the management commands depend on.
 #[derive(Debug, Clone)]
 pub struct AdminEnv {
-    /// Environment variables (non-UTF-8 entries are dropped).
     pub vars: BTreeMap<String, String>,
-    /// Raw `$NPM_REFLINK_DIR`, kept even when it is not UTF-8.
     pub store_dir: Option<OsString>,
-    /// User home directory.
     pub home: PathBuf,
-    /// Current working directory.
     pub cwd: PathBuf,
-    /// Whether to apply macOS-only profile rules (`~/.bash_profile`).
     pub macos: bool,
 }
 
@@ -282,7 +209,6 @@ impl AdminEnv {
         })
     }
 
-    /// Returns a non-empty environment variable.
     fn var(&self, key: &str) -> Option<&str> {
         self.vars
             .get(key)
@@ -290,9 +216,6 @@ impl AdminEnv {
             .filter(|v| !v.is_empty())
     }
 
-    /// Package Store root, resolved like installs do (`$NPM_REFLINK_DIR`, else
-    /// `~/.npm-reflink`) and made absolute against [`Self::cwd`], which is the process's
-    /// current directory outside tests.
     fn store_root(&self) -> PathBuf {
         let root = resolve_store_root(self.store_dir.as_deref(), Some(self.home.as_os_str()))
             .unwrap_or_else(|_| {
@@ -302,7 +225,6 @@ impl AdminEnv {
         self.cwd.join(root)
     }
 
-    /// Builds an environment for tests, taking `store_dir` from `vars`.
     #[cfg(all(test, unix))]
     pub(crate) fn for_test(
         vars: BTreeMap<String, String>,
@@ -323,7 +245,6 @@ impl AdminEnv {
         crate::hook::hook_file_path(&self.home)
     }
 
-    /// Shortens paths under the home directory to `~/...` for display.
     fn display(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
             Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
@@ -331,47 +252,4 @@ impl AdminEnv {
             Err(_) => path.display().to_string(),
         }
     }
-}
-
-/// Formats a byte count with binary units (`1.5 MiB`).
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = UNITS[0];
-    for next in &UNITS[1..] {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = next;
-    }
-    format!("{value:.1} {unit}")
-}
-
-/// Formats a timestamp as UTC `YYYY-MM-DD HH:MM`.
-fn format_utc(time: SystemTime) -> String {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    // Howard Hinnant's `civil_from_days`.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        rem / 3600,
-        rem % 3600 / 60
-    )
 }

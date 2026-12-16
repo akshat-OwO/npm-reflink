@@ -1,5 +1,3 @@
-//! `npm-reflink gc`.
-
 use std::{
     fmt,
     fmt::Write as _,
@@ -12,9 +10,11 @@ use npm_reflink_core::{
     store::Store,
 };
 
-use super::{AdminEnv, AdminError, format_bytes, format_utc};
+use super::{
+    AdminEnv, AdminError,
+    format::{format_bytes, format_utc},
+};
 
-/// A `--older-than` age such as `30d`, `12h`, or `2w`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Age {
     text: String,
@@ -22,7 +22,6 @@ pub struct Age {
 }
 
 impl Age {
-    /// The age as a [`Duration`].
     pub fn duration(&self) -> Duration {
         self.duration
     }
@@ -59,7 +58,6 @@ impl fmt::Display for Age {
     }
 }
 
-/// Runs a collection and returns the text to print, plus whether any item failed.
 pub fn run(
     env: &AdminEnv,
     older_than: &Age,

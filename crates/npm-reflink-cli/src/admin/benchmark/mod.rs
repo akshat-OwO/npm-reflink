@@ -1,15 +1,7 @@
-//! `npm-reflink doctor --benchmark`: times `npm ci` with and without the hook in a copy of the
-//! current project, on this machine, with this machine's npm cache and Package Store.
-//!
-//! The copy holds only `package.json`, the lockfile, and `.npmrc`, in a scratch directory inside
-//! the project, so it sits on the project's filesystem. Every run starts without
-//! `node_modules`, like a fresh worktree. One untimed run of each warms the npm cache and the
-//! Package Store first, and the timed runs alternate between the two so a slow moment hurts both.
-//! Every run passes `--ignore-scripts`: a benchmark should not run the project's install scripts.
+mod report;
 
 use std::{
     ffi::OsString,
-    fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -18,18 +10,16 @@ use std::{
 
 use serde_json::{Value, json};
 
+pub use self::report::{render, to_json};
 use super::{
     AdminEnv,
     node_options::{HookState, require_fragment},
 };
 
-/// What `npm ci` runs with in every timed and warm-up run.
 const NPM_ARGS: [&str; 4] = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 
-/// Timings of one way of installing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timings {
-    /// Every timed run, in run order.
     pub samples: Vec<Duration>,
 }
 
@@ -40,7 +30,6 @@ impl Timings {
         sorted
     }
 
-    /// The median run; the mean of the middle two for an even count.
     pub fn median(&self) -> Duration {
         let sorted = self.sorted();
         match sorted.len() {
@@ -69,49 +58,32 @@ impl Timings {
     }
 }
 
-/// How the hooked install ran, from its debug output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookPath {
-    /// The Fast-Path Install built `node_modules`.
     FastPath,
-    /// The hook handed the install to npm, with the reason it gave.
     Fallback(String),
-    /// The debug output had no Fast-Path line.
     Unknown,
 }
 
-/// The result of `--benchmark`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Benchmark {
-    /// Both ways of installing ran every time.
     Done {
-        /// The project directory.
         project: PathBuf,
-        /// Packages in the lockfile, not counting the root.
         packages: usize,
-        /// `npm ci`.
         npm: Timings,
-        /// `npm ci` with the hook.
         hooked: Timings,
-        /// What the hook did in its warm-up run.
         path: HookPath,
     },
-    /// The project can't be benchmarked this way.
     Skipped {
-        /// Why.
         reason: String,
-        /// What to do about it.
         help: Option<String>,
     },
-    /// An install failed.
     Failed {
-        /// Which install, and what it printed last.
         detail: String,
     },
 }
 
 impl Benchmark {
-    /// Whether the benchmark failed, which makes `doctor` exit with an error.
     pub fn failed(&self) -> bool {
         matches!(self, Self::Failed { .. })
     }
@@ -124,7 +96,6 @@ fn skipped(reason: impl Into<String>, help: Option<&str>) -> Benchmark {
     }
 }
 
-/// Deletes the scratch project when the benchmark ends, however it ends.
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -133,18 +104,14 @@ impl Drop for Scratch {
     }
 }
 
-/// The first `npm` on `PATH`, as found there: a version-manager shim may dispatch on its own
-/// file name, so it is not resolved further.
 fn npm_on_path(env: &AdminEnv) -> Option<PathBuf> {
     let path_var = env.vars.get("PATH").map(OsString::from)?;
     let name = if cfg!(windows) { "npm.cmd" } else { "npm" };
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
-        .find(|candidate| crate::is_executable_file(candidate))
+        .find(|candidate| crate::runtime_env::is_executable_file(candidate))
 }
 
-/// Runs the benchmark in `env.cwd`, `runs` timed runs of each way of installing. `progress`
-/// receives one line before each install.
 pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchmark {
     let project = env.cwd.clone();
     let manifest = project.join("package.json");
@@ -154,7 +121,6 @@ pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchma
             Some("run `npm-reflink doctor --benchmark` in a project directory"),
         );
     };
-    // npm reads `npm-shrinkwrap.json` before `package-lock.json`.
     let Some(lockfile) = ["npm-shrinkwrap.json", "package-lock.json"]
         .into_iter()
         .find(|name| project.join(name).is_file())
@@ -242,7 +208,6 @@ pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchma
         progress(&format!("[{step}/{total}] {label}"));
     };
 
-    // Warm-ups: npm fills its cache, the hook fills the Package Store and reports its path.
     announce("npm ci (warm-up)");
     if let Err(detail) = installer.install(Mode::Npm, false) {
         return Benchmark::Failed { detail };
@@ -266,7 +231,6 @@ pub fn run(env: &AdminEnv, runs: u32, progress: &mut dyn FnMut(&str)) -> Benchma
         };
         for mode in order {
             announce(mode.label());
-            // Outside the timer, so neither mode pays for deleting the other's tree.
             if let Err(detail) = installer.reset() {
                 return Benchmark::Failed { detail };
             }
@@ -317,7 +281,6 @@ struct Installer<'a> {
 }
 
 impl Installer<'_> {
-    /// Deletes the previous install's `node_modules`.
     fn reset(&self) -> Result<(), String> {
         match fs::remove_dir_all(self.dir.join("node_modules")) {
             Ok(()) => Ok(()),
@@ -326,8 +289,6 @@ impl Installer<'_> {
         }
     }
 
-    /// Runs one `npm ci`. Call [`Installer::reset`] first so it starts without `node_modules`.
-    /// Returns npm's stderr, or what went wrong.
     fn install(&self, mode: Mode, debug: bool) -> Result<String, String> {
         let mut cmd = Command::new(self.npm);
         cmd.args(NPM_ARGS)
@@ -340,8 +301,6 @@ impl Installer<'_> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         match mode {
-            // The hook stays loaded if `enable` put it in NODE_OPTIONS, but does nothing, so
-            // both installs start Node the same way and keep the user's other flags.
             Mode::Npm => {
                 cmd.env("NPM_REFLINK", "0");
             }
@@ -380,7 +339,6 @@ impl Installer<'_> {
     }
 }
 
-/// Reads the last `fast-path status=` line the hook printed with `NPM_REFLINK_DEBUG=1`.
 fn hook_path_from_debug(stderr: &str) -> HookPath {
     let Some(line) = stderr
         .lines()
@@ -404,112 +362,6 @@ fn hook_path_from_debug(stderr: &str) -> HookPath {
                 .filter(|r| !r.is_empty())
                 .unwrap_or(status);
             HookPath::Fallback(reason.to_owned())
-        }
-    }
-}
-
-fn secs(d: Duration) -> String {
-    format!("{:.3} s", d.as_secs_f64())
-}
-
-/// Renders the benchmark below the doctor report, aligned with its checks.
-pub fn render(env: &AdminEnv, benchmark: &Benchmark, runs: u32) -> String {
-    let mut out = String::new();
-    match benchmark {
-        Benchmark::Skipped { reason, help } => {
-            let _ = writeln!(out, "  {:<5} {:<13} skipped: {reason}", "warn", "benchmark");
-            if let Some(help) = help {
-                let _ = writeln!(out, "  {:<5} {:<13} help: {help}", "", "");
-            }
-        }
-        Benchmark::Failed { detail } => {
-            let mut lines = detail.lines();
-            let first = lines.next().unwrap_or("");
-            let _ = writeln!(out, "  {:<5} {:<13} {first}", "FAIL", "benchmark");
-            for line in lines {
-                let _ = writeln!(out, "  {:<5} {:<13} {line}", "", "");
-            }
-        }
-        Benchmark::Done {
-            project,
-            packages,
-            npm,
-            hooked,
-            path,
-        } => {
-            let runs_word = if runs == 1 { "run" } else { "runs" };
-            let _ = writeln!(
-                out,
-                "  {:<5} {:<13} npm ci in a copy of {} ({packages} packages), median of {runs} \
-                 {runs_word} after a warm-up, --ignore-scripts",
-                "ok",
-                "benchmark",
-                env.display(project)
-            );
-            let row = |label: &str, t: &Timings| {
-                format!(
-                    "  {:<5} {:<13} {label:<22} {:>9}  ({} to {})",
-                    "",
-                    "",
-                    secs(t.median()),
-                    secs(t.min()),
-                    secs(t.max())
-                )
-            };
-            let _ = writeln!(out, "{}", row("npm ci", npm));
-            let mut hooked_row = row("npm ci + npm-reflink", hooked);
-            let (n, h) = (npm.median().as_secs_f64(), hooked.median().as_secs_f64());
-            if h > 0.0 {
-                let ratio = n / h;
-                if ratio >= 1.0 {
-                    let _ = write!(hooked_row, ", {ratio:.1}x faster");
-                } else {
-                    let _ = write!(hooked_row, ", {:.1}x slower", 1.0 / ratio);
-                }
-            }
-            match path {
-                HookPath::FastPath => hooked_row.push_str(", Fast-Path Install"),
-                HookPath::Fallback(reason) => {
-                    let _ = write!(hooked_row, ", fell back to npm ({reason})");
-                }
-                HookPath::Unknown => {}
-            }
-            let _ = writeln!(out, "{hooked_row}");
-        }
-    }
-    out
-}
-
-/// The benchmark as JSON, for `doctor --json`.
-pub fn to_json(benchmark: &Benchmark, runs: u32) -> Value {
-    match benchmark {
-        Benchmark::Skipped { reason, help } => {
-            json!({ "status": "skipped", "reason": reason, "help": help })
-        }
-        Benchmark::Failed { detail } => json!({ "status": "failed", "detail": detail }),
-        Benchmark::Done {
-            project,
-            packages,
-            npm,
-            hooked,
-            path,
-        } => {
-            let (path, reason) = match path {
-                HookPath::FastPath => ("fast-path", None),
-                HookPath::Fallback(reason) => ("fallback", Some(reason.as_str())),
-                HookPath::Unknown => ("unknown", None),
-            };
-            json!({
-                "status": "done",
-                "project": project.display().to_string(),
-                "packages": packages,
-                "runs": runs,
-                "command": format!("npm {}", NPM_ARGS.join(" ")),
-                "npm": npm.to_json(),
-                "npmReflink": hooked.to_json(),
-                "hookPath": path,
-                "fallbackReason": reason,
-            })
         }
     }
 }

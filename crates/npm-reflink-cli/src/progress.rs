@@ -1,15 +1,3 @@
-//! The progress display `npm-reflink fast-path` draws while `hook.cjs` waits for it.
-//!
-//! The hook runs `fast-path` synchronously, so its own display can't move until the run ends.
-//! When the hook passes `--progress-fd`, the run draws on that descriptor (the hook's stderr, a
-//! terminal) in the hook's style: a line for each step that ended (`✓ Read lockfile · …  40ms`)
-//! and one live line for the running step, with a bar where the total is known. It never shows
-//! anything before 200 ms into the install, as npm waits before its spinner. Before it exits, the
-//! run clears its live line and hands the hook a [`Report`] of its steps, which the hook keeps on
-//! screen until it prints the install summary in their place.
-//!
-//! Keep the look in step with `createInstallProgress` in `hook/hook.cjs`.
-
 use std::{
     fs::File,
     io::Write as _,
@@ -24,20 +12,14 @@ use std::{
 
 use npm_reflink_core::progress::{Report, Reporter, Step, StepKind, count};
 
-/// How long into the install nothing is drawn, so a fast install never flickers.
 const SHOW_AFTER_MS: u64 = 200;
-/// How often the spinner moves.
 const FRAME: Duration = Duration::from_millis(80);
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const BAR_WIDTH: usize = 24;
-/// Labels of steps with a bar are padded to this width, so the bars line up.
 const LABEL_WIDTH: usize = 17;
-// `UI_SGR` in `hook/hook.cjs`.
 const SGR_MARK: &str = "38;5;132";
 const SGR_GREEN: &str = "38;5;78";
 
-/// The display of one `fast-path` run. [`Self::reporter`] goes to
-/// [`npm_reflink_core::progress::set_reporter`]; [`Self::finish`] ends the display.
 pub struct TtyProgress {
     inner: Arc<Inner>,
     ticker: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
@@ -45,13 +27,9 @@ pub struct TtyProgress {
 
 struct Inner {
     state: Mutex<State>,
-    /// Units of the running step done so far.
     advanced: AtomicUsize,
-    /// When the install started, in ms since the Unix epoch.
     since_ms: u64,
     columns: usize,
-    /// An earlier run of this install already showed reading the lockfile and checking the
-    /// store.
     resumed: bool,
 }
 
@@ -65,7 +43,6 @@ struct State {
     live: Option<Live>,
     live_drawn: bool,
     frame: usize,
-    /// When the running step started: the previous step's end.
     mark: Instant,
 }
 
@@ -75,11 +52,6 @@ struct Live {
 }
 
 impl TtyProgress {
-    /// Opens descriptor `fd` for the display. `since_ms` is when the install started, in ms since
-    /// the Unix epoch, and `columns` the terminal's width. With `resumed`, an earlier run of the
-    /// install already showed reading the lockfile and checking the store, so this one leaves
-    /// them out. Returns `None` when `fd` can't be opened (or on a platform without `/dev/fd`),
-    /// so the run goes on without a display.
     pub fn open(
         fd: u32,
         since_ms: Option<u64>,
@@ -110,7 +82,6 @@ impl TtyProgress {
         let ticker = std::thread::Builder::new()
             .name("progress".to_owned())
             .spawn(move || {
-                // Dropping the sender ends the wait at once.
                 while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(FRAME) {
                     ticking.tick();
                 }
@@ -120,12 +91,10 @@ impl TtyProgress {
         Some(Self { inner, ticker })
     }
 
-    /// The handle library code reports to.
     pub fn reporter(&self) -> Box<dyn Reporter> {
         Box::new(Handle(Arc::clone(&self.inner)))
     }
 
-    /// Stops the display, clears its live line, and returns what it showed.
     pub fn finish(mut self) -> Report {
         if let Some((stop, handle)) = self.ticker.take() {
             drop(stop);
@@ -166,7 +135,6 @@ impl Reporter for Handle {
         let mut state = self.0.lock();
         state.live = None;
         if self.0.resumed && matches!(kind, StepKind::Plan | StepKind::StoreCheck) {
-            // Counted in the next step's time instead.
             return;
         }
         let ms = u64::try_from(state.mark.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -183,7 +151,6 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the display shows now: npm shows progress, and the install has run long enough.
     fn shows(&self, state: &mut State) -> bool {
         if state.show && !state.visible && now_ms().saturating_sub(self.since_ms) >= SHOW_AFTER_MS {
             state.visible = true;
@@ -200,7 +167,6 @@ impl Inner {
         self.draw(&mut state);
     }
 
-    /// Prints the steps not printed yet, then the live line, in one write.
     fn draw(&self, state: &mut State) {
         if !state.show {
             return;
@@ -219,7 +185,6 @@ impl Inner {
             buf.push_str(&fit(&line, self.columns));
             state.live_drawn = true;
         }
-        // The terminal may be gone; the install goes on.
         let _ = state.out.write_all(buf.as_bytes());
     }
 }
@@ -277,7 +242,6 @@ fn live_line(style: Style, frame: char, label: &str, done: usize, total: usize) 
     )
 }
 
-/// `━━━━━━╸─────`: `done` of `total` filled, with a half cell at the edge.
 fn bar(style: Style, done: usize, total: usize) -> String {
     let halves = (done * BAR_WIDTH * 2).checked_div(total).unwrap_or(0);
     let full = halves / 2;
@@ -294,7 +258,6 @@ fn bar(style: Style, done: usize, total: usize) -> String {
     )
 }
 
-/// A step's time: `40ms`, `4.1s`, `12s`, `2m 5s`. Keep in step with `stepDuration` in the hook.
 fn step_duration(ms: u64) -> String {
     match ms {
         0..1_000 => format!("{ms}ms"),
@@ -304,8 +267,6 @@ fn step_duration(ms: u64) -> String {
     }
 }
 
-/// Cuts `line` to fewer than `columns` visible characters, so it never wraps (a wrapped line
-/// can't be cleared). Escape sequences don't count.
 fn fit(line: &str, columns: usize) -> String {
     let max = columns.saturating_sub(1);
     let mut out = String::with_capacity(line.len());
@@ -340,7 +301,6 @@ fn now_ms() -> u64 {
 
 #[cfg(unix)]
 fn open_fd(fd: u32) -> Option<File> {
-    // `/dev/fd/<n>` opens the descriptor the hook passed without taking ownership of it.
     std::fs::OpenOptions::new()
         .append(true)
         .open(format!("/dev/fd/{fd}"))
