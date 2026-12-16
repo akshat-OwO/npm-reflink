@@ -7671,10 +7671,15 @@ fn ini_decode_tree(raw: &str) -> Result<IniTree, String> {
         }
         // `p[nl] = out[k]`
         let slot = tree.slot(p, &new_last)?;
-        if matches!(slot, IniSlot::Length(_)) {
-            return Err(length_to_section(&k));
+        if let IniSlot::Length(arr) = slot {
+            // Dotted nulls move alongside sections. Only null converts to a valid length.
+            if !tree.is_null(value) {
+                return Err(length_to_section(&k));
+            }
+            tree.set_length(arr, &IniScalar::Null)?;
+        } else {
+            tree.set(slot, &new_last, value);
         }
-        tree.set(slot, &new_last, value);
         remove.push(k);
     }
     for k in remove {
@@ -13205,7 +13210,8 @@ mod tests {
             (arr.length, items)
         }
         type Case<'a> = (&'a str, &'a [&'a str], u32, &'a [(u32, &'a str)]);
-        let cases: [Case<'_>; 14] = [
+        let cases: [Case<'_>; 15] = [
+            ("s[]=a\ns.length=null\n", &["s"], 0, &[]),
             // A dotted section replaces an element of a nested array.
             (
                 "[unrelated]\ncustom[]=a\n[unrelated.custom.0]\n",

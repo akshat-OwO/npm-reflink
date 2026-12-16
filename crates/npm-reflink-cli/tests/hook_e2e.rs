@@ -3151,6 +3151,8 @@ fn hook_unknown_config_warnings_match_npm() {
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
          silent=true\n\
+         cleared[]=a\n\
+         cleared.length=null\n\
          sparse[]=a\n\
          shrinkwrap=false\n\
          [dotted.section]\n\
@@ -3169,6 +3171,8 @@ fn hook_unknown_config_warnings_match_npm() {
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
          silent=true\n\
+         cleared[]=a\n\
+         cleared.length=null\n\
          sparse[]=a\n\
          [dotted.section]\n\
          x=1\n\
