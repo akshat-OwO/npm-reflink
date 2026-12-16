@@ -2266,3 +2266,102 @@ fs.writeFileSync('out/seen.txt', fs.existsSync(path.join(dep, 'out/built.txt')) 
         hooked_dir.path(),
     );
 }
+
+/// If a package's `postinstall` removes execute bits from a shipped bin, neither path saves the
+/// build so a dependent's `install` script still sees the executable bin before `postinstall` runs,
+/// matching plain npm.
+#[test]
+fn a_bin_whose_mode_a_script_changes_is_never_saved() {
+    let test = "a_bin_whose_mode_a_script_changes_is_never_saved";
+    if skip(test) {
+        return;
+    }
+    let tool = pkg(
+        "fixture-chmod-bin",
+        "1.0.0",
+        json!({
+            "bin": { "chmod-bin": "bin/chmod-bin.js" },
+            "scripts": { "postinstall": "node build.js" },
+        }),
+        &[
+            (
+                "bin/chmod-bin.js",
+                b"#!/usr/bin/env node\nconsole.log('tool ran');\n",
+                0o755,
+            ),
+            (
+                "build.js",
+                format!(
+                    "{LOG_JS}require('node:fs').chmodSync('bin/chmod-bin.js', 0o666 & ~process.umask());\n"
+                )
+                .as_bytes(),
+                0o644,
+            ),
+        ],
+        json!({ "hasInstallScript": true, "bin": { "chmod-bin": "bin/chmod-bin.js" } }),
+    );
+    let user = pkg(
+        "fixture-bin-user",
+        "1.0.0",
+        json!({
+            "dependencies": { "fixture-chmod-bin": "^1.0.0" },
+            "scripts": { "install": "node build.js" },
+        }),
+        &[(
+            "build.js",
+            format!(
+                "{LOG_JS}const out = require('node:child_process')\n\
+  .execFileSync(require.resolve('fixture-chmod-bin/bin/chmod-bin.js'));\n\
+require('node:fs').writeFileSync('ran.txt', out);\n"
+            )
+            .as_bytes(),
+            0o644,
+        )],
+        json!({ "hasInstallScript": true, "dependencies": { "fixture-chmod-bin": "^1.0.0" } }),
+    );
+    let env = Env::new(&[&tool, &user]);
+    let skipped = "build save skipped (a script changed bin target ";
+
+    let project = TempDir::new().unwrap();
+    let dir = project.path();
+    env.write_project(dir, &[&tool], &[&tool], json!({}));
+    let out = env.vanilla(dir);
+    assert_ok(&out, "vanilla npm ci");
+    let vanilla = snapshot_tree(&dir.join("node_modules"));
+    let out = env.npm_path(dir);
+    assert_ok(&out, "npm-path install");
+    assert!(
+        stderr_str(&out).contains(skipped),
+        "{test}:\n{}",
+        stderr_str(&out)
+    );
+    env.parity(&vanilla, dir);
+    let out = env.hooked(dir);
+    assert_ok(&out, "Fast-Path install");
+    assert_fast_path(&out, "Fast-Path install");
+    assert!(
+        stderr_str(&out).contains(skipped),
+        "{test}:\n{}",
+        stderr_str(&out)
+    );
+    env.parity(&vanilla, dir);
+    assert_eq!(env.built_entries(), 0);
+
+    // A dependent runs the tool from its `install` script, before the tool's `postinstall`.
+    let with_user =
+        |dir: &Path| env.write_project(dir, &[&tool, &user], &[&tool, &user], json!({}));
+    let vanilla_dir = TempDir::new().unwrap();
+    with_user(vanilla_dir.path());
+    let out = env.vanilla(vanilla_dir.path());
+    assert_ok(&out, "vanilla npm ci with a dependent");
+    let vanilla = snapshot_tree(&vanilla_dir.path().join("node_modules"));
+    let hooked = TempDir::new().unwrap();
+    with_user(hooked.path());
+    let out = env.npm_path(hooked.path());
+    assert_ok(&out, "npm-path install with a dependent");
+    assert_eq!(
+        fs::read_to_string(hooked.path().join("node_modules/fixture-bin-user/ran.txt")).unwrap(),
+        "tool ran\n"
+    );
+    env.parity(&vanilla, hooked.path());
+}

@@ -229,6 +229,20 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
             }),
             files: vec![("index.js", b"module.exports = 'ws-scripted-user';\n", 0o644)],
         },
+        // Competing provider of `tool` bin for repeat-install bin-phase ordering checks.
+        LinkedPkg {
+            name: "bin-host",
+            version: "1.0.0",
+            manifest: json!({
+                "bin": { "tool": "cli.js" },
+                "dependencies": { "ws-tool": "^1.0.0" }
+            }),
+            files: vec![(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('bin-host');\n",
+                0o755,
+            )],
+        },
     ]
 }
 
@@ -588,15 +602,6 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
     assert_dir_parity(&vanilla, &warm, "warm linked ci");
     assert_ws_nm_parity(&vanilla, &warm, "packages/ws-declared", "warm linked ci");
     assert_ws_nm_parity(&vanilla, &warm, "packages/ws-undeclared", "warm linked ci");
-    // A later `npm install` trusts the Hidden Lockfile only while no workspace directory is newer
-    // (npm allows 10 ms, which removing a large tree can exceed).
-    let mtime = |rel: &str| fs::metadata(warm.join(rel)).unwrap().modified().unwrap();
-    for ws in ["packages/ws-declared", "packages/ws-undeclared"] {
-        assert!(
-            mtime(ws) <= mtime("node_modules/.package-lock.json"),
-            "{ws} is newer than the Hidden Lockfile"
-        );
-    }
 
     // Repeat `npm install` on the warm tree: `fast-path status=noop` on modern npm.
     let noop_out = h.hooked(&warm, &["install", "--no-audit", "--no-fund"]);
@@ -608,6 +613,46 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
         );
     }
     assert_dir_parity(&vanilla, &warm, "repeat linked install noop");
+
+    // Run Fast-Path `ci --ignore-scripts` over the existing workspace `node_modules` trees so old
+    // workspace trees are actually replaced and no post-script timestamp refresh runs: removing an
+    // old workspace tree bumps the workspace directory mtime, so the post-cleanup Hidden Lockfile
+    // refresh must keep the Hidden Lockfile at least as new for the next `npm install` to noop.
+    for ws in ["packages/ws-declared", "packages/ws-undeclared"] {
+        assert!(
+            warm.join(ws).join("node_modules").is_dir(),
+            "expected existing workspace tree at {ws}/node_modules before replacement ci"
+        );
+    }
+    let replace_out = h.hooked(
+        &warm,
+        &["ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+    );
+    let replace_err = String::from_utf8_lossy(&replace_out.stderr);
+    if modern {
+        assert!(
+            replace_err.contains("fast-path status=done"),
+            "expected warm replacement linked Fast-Path done:\n{replace_err}"
+        );
+    }
+    let mtime = |rel: &str| fs::metadata(warm.join(rel)).unwrap().modified().unwrap();
+    for ws in ["packages/ws-declared", "packages/ws-undeclared"] {
+        assert!(
+            mtime(ws) <= mtime("node_modules/.package-lock.json"),
+            "{ws} is newer than the Hidden Lockfile after replacing its node_modules"
+        );
+    }
+    let after_replace_out = h.hooked(
+        &warm,
+        &["install", "--ignore-scripts", "--no-audit", "--no-fund"],
+    );
+    let after_replace_err = String::from_utf8_lossy(&after_replace_out.stderr);
+    if modern {
+        assert!(
+            after_replace_err.contains("fast-path status=noop"),
+            "expected repeat linked npm install noop after workspace replacement:\n{after_replace_err}"
+        );
+    }
 
     // `--omit=dev` parity.
     let omit_vanilla = h.path("omit-vanilla");
@@ -1472,4 +1517,102 @@ fn linked_npm_path_caches_get_key_with_parity() {
         "updated Hidden Lockfile"
     );
     assert_dir_parity(&vanilla, &hooked, "linked update with loadActual skip");
+}
+
+/// On a repeat `npm install`, `hook.cjs` must relink competing bins after `preinstall` and before
+/// `install` (matching npm's `rebuild.js` `#build` phase): `ws-tool`'s `preinstall` still sees
+/// `bin-host`'s `.bin/tool`, while its `install` sees its own.
+#[test]
+fn repeat_install_relinks_bins_between_scripts_like_vanilla() {
+    if !assert_npm_available() {
+        return;
+    }
+    const BIN_OBSERVER: &str = r#"node -e "const fs = require('fs'), p = require('path'), nm = p.join(process.env.INIT_CWD, 'node_modules'); let target = null; try { target = fs.readlinkSync(p.join(nm, '.bin/tool')); } catch {} fs.appendFileSync(p.join(process.env.INIT_CWD, 'bins.log'), JSON.stringify([process.env.npm_lifecycle_event, target]) + '\n')""#;
+    let h = LinkedHarness::new();
+    let template = h.path("binphase-template");
+    h.write_npmrc_at(&template, "install-strategy=hoisted\n");
+    write_json_file(
+        &template.join("package.json"),
+        &json!({
+            "name": "bin-phase",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "bin-host": "1.0.0", "ws-tool": "*" }
+        }),
+    );
+    write_json_file(
+        &template.join("packages/ws-tool/package.json"),
+        &json!({
+            "name": "ws-tool",
+            "version": "1.0.0",
+            "bin": { "tool": "cli.js" },
+            "scripts": { "preinstall": BIN_OBSERVER, "install": BIN_OBSERVER },
+        }),
+    );
+    let cli = template.join("packages/ws-tool/cli.js");
+    fs::write(&cli, "#!/usr/bin/env node\nconsole.log('ws-tool');\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    h.vanilla(
+        &template,
+        &[
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ],
+    );
+
+    let vanilla = h.path("binphase-vanilla");
+    let hooked = h.path("binphase-hooked");
+    for dir in [&vanilla, &hooked] {
+        copy_dir_recursive(&template, dir);
+        h.vanilla(
+            dir,
+            &["ci", "--foreground-scripts", "--no-audit", "--no-fund"],
+        );
+        fs::remove_file(dir.join("bins.log")).ok();
+    }
+    let install_args = ["install", "--foreground-scripts", "--no-audit", "--no-fund"];
+    let v_out = h.vanilla_output(&vanilla, &install_args);
+    let h_out = h.hooked_output(&hooked, &install_args);
+    if active_npm_has_lifecycle_api() {
+        let err = String::from_utf8_lossy(&h_out.stderr);
+        assert!(
+            err.contains("fast-path status=noop"),
+            "expected repeat install noop:\n{err}"
+        );
+    }
+    assert_eq!(h_out.status.code(), v_out.status.code());
+    assert_dir_parity(&vanilla, &hooked, "bin phase repeat install");
+    let v_log = fs::read_to_string(vanilla.join("bins.log")).unwrap_or_default();
+    assert_eq!(
+        fs::read_to_string(hooked.join("bins.log")).unwrap_or_default(),
+        v_log,
+        "bin targets observed by scripts differ from vanilla npm"
+    );
+    let seen: Vec<(String, String)> = v_log
+        .lines()
+        .map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            (
+                entry[0].as_str().unwrap().to_owned(),
+                entry[1].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let target = |event: &str| {
+        seen.iter()
+            .find(|(ev, _)| ev == event)
+            .map(|(_, at)| at.as_str())
+            .unwrap_or_default()
+    };
+    assert!(
+        target("preinstall").contains("bin-host") && target("install").contains("ws-tool"),
+        "expected scripts to observe bin switch between preinstall and install: {seen:?}"
+    );
 }
