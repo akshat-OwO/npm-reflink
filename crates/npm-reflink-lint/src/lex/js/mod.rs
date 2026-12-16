@@ -23,15 +23,23 @@ const REGEX_AFTER_KEYWORDS: [&str; 14] = [
     "yield",
 ];
 
+pub(crate) fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+const CONTROL_PAREN_KEYWORDS: [&str; 4] = ["for", "if", "while", "with"];
+
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     let mut lexer = Lexer {
         cursor: Cursor::new(src),
         tokens: Vec::new(),
         templates: Vec::new(),
+        parens: Vec::new(),
+        last_paren_control: false,
         line_start: true,
     };
     if src.starts_with("#!") {
-        lexer.cursor.eat_while(|c| c != '\n');
+        lexer.cursor.eat_while(|c| !is_line_terminator(c));
         lexer.push(Kind::Shebang, 0, 1);
     }
     while let Some(ch) = lexer.cursor.peek(0) {
@@ -55,6 +63,8 @@ struct Lexer<'a> {
     cursor: Cursor<'a>,
     tokens: Vec<Token>,
     templates: Vec<usize>,
+    parens: Vec<bool>,
+    last_paren_control: bool,
     line_start: bool,
 }
 
@@ -73,7 +83,7 @@ impl Lexer<'_> {
         let line = self.cursor.line;
         let rest = self.cursor.rest();
         match ch {
-            '\n' => {
+            c if is_line_terminator(c) => {
                 self.cursor.bump();
                 self.line_start = true;
                 return Ok(());
@@ -88,7 +98,7 @@ impl Lexer<'_> {
             '/' if rest.starts_with("/*") => {
                 self.cursor.block_comment(false, line)?;
                 self.push(Kind::Comment(CommentStyle::Block), start, line);
-                if self.cursor.since(start).contains('\n') {
+                if self.cursor.since(start).chars().any(is_line_terminator) {
                     self.line_start = true;
                 }
                 return Ok(());
@@ -107,6 +117,7 @@ impl Lexer<'_> {
 
     fn token(&mut self, ch: char, start: usize, line: usize) -> Result<(), LexError> {
         let next = self.cursor.peek(1);
+        let mut closed_control_paren = false;
         match ch {
             '\'' | '"' => {
                 self.string(ch, line)?;
@@ -125,6 +136,17 @@ impl Lexer<'_> {
                 if let Some(depth) = self.templates.last_mut() {
                     *depth = if ch == '{' { *depth + 1 } else { *depth - 1 };
                 }
+                self.cursor.bump();
+                self.push(Kind::Punct, start, line);
+            }
+            '(' => {
+                let control = self.preceded_by_control_keyword();
+                self.parens.push(control);
+                self.cursor.bump();
+                self.push(Kind::Punct, start, line);
+            }
+            ')' => {
+                closed_control_paren = self.parens.pop().unwrap_or(false);
                 self.cursor.bump();
                 self.push(Kind::Punct, start, line);
             }
@@ -149,7 +171,38 @@ impl Lexer<'_> {
                 self.push(Kind::Punct, start, line);
             }
         }
+        self.last_paren_control = closed_control_paren;
         Ok(())
+    }
+
+    fn token_text(&self, token: &Token) -> &str {
+        self.cursor
+            .since(0)
+            .get(token.start..token.end)
+            .unwrap_or_default()
+    }
+
+    fn preceded_by_control_keyword(&self) -> bool {
+        let mut prev = self.tokens.iter().rev().filter(|t| !t.kind.is_comment());
+        let Some(first) = prev.next() else {
+            return false;
+        };
+        if first.kind != Kind::Ident {
+            return false;
+        }
+        let first_text = self.token_text(first);
+        let second = prev.next();
+        if CONTROL_PAREN_KEYWORDS.contains(&first_text) {
+            return !second.is_some_and(|t| t.kind == Kind::Punct && self.token_text(t) == ".");
+        }
+        if first_text == "await"
+            && second.is_some_and(|t| t.kind == Kind::Ident && self.token_text(t) == "for")
+        {
+            return !prev
+                .next()
+                .is_some_and(|t| t.kind == Kind::Punct && self.token_text(t) == ".");
+        }
+        false
     }
 
     fn line_comment(
@@ -158,7 +211,7 @@ impl Lexer<'_> {
         start: usize,
         line: usize,
     ) -> Result<(), LexError> {
-        self.cursor.eat_while(|c| c != '\n');
+        self.cursor.eat_while(|c| !is_line_terminator(c));
         self.push(Kind::Comment(style), start, line);
         Ok(())
     }
@@ -167,7 +220,7 @@ impl Lexer<'_> {
         self.cursor.bump();
         loop {
             match self.cursor.bump() {
-                None | Some('\n') => return Err(unterminated(line, "string")),
+                None | Some('\n' | '\r') => return Err(unterminated(line, "string")),
                 Some('\\') => {
                     if self.cursor.rest().starts_with("\r\n") {
                         self.cursor.bump();
@@ -205,9 +258,12 @@ impl Lexer<'_> {
         let mut class = false;
         loop {
             match self.cursor.bump() {
-                None | Some('\n') => return Err(unterminated(line, "regular expression")),
+                None => return Err(unterminated(line, "regular expression")),
+                Some(c) if is_line_terminator(c) => {
+                    return Err(unterminated(line, "regular expression"));
+                }
                 Some('\\') => {
-                    if matches!(self.cursor.bump(), None | Some('\n')) {
+                    if self.cursor.bump().is_none_or(is_line_terminator) {
                         return Err(unterminated(line, "regular expression"));
                     }
                 }
@@ -225,13 +281,10 @@ impl Lexer<'_> {
         let Some(token) = self.tokens.iter().rev().find(|t| !t.kind.is_comment()) else {
             return true;
         };
-        let text = self
-            .cursor
-            .since(0)
-            .get(token.start..token.end)
-            .unwrap_or_default();
+        let text = self.token_text(token);
         match token.kind {
-            Kind::Punct => !matches!(text, ")" | "]" | "}" | "++" | "--"),
+            Kind::Punct if text == ")" => self.last_paren_control,
+            Kind::Punct => !matches!(text, "]" | "}" | "++" | "--"),
             Kind::Ident => REGEX_AFTER_KEYWORDS.contains(&text),
             Kind::Literal => text.ends_with("${"),
             Kind::Shebang => true,

@@ -149,6 +149,31 @@ fn test_files_must_be_reached_through_cfg_test() {
     let open = legitimacy(ok, "crates/a/src/foo/bar_tests.rs");
     assert_eq!(open.len(), 1);
     assert!(open[0].contains("reachable without"), "{open:?}");
+
+    let shared_ungated: &[(&str, &str)] = &[
+        ("crates/a/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("crates/a/src/main.rs", "mod tests;\n"),
+    ];
+    let shared = legitimacy(shared_ungated, "crates/a/src/tests.rs");
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].contains("reachable without"), "{shared:?}");
+
+    let shared_gated: &[(&str, &str)] = &[
+        ("crates/a/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("crates/a/src/main.rs", "#[cfg(test)]\nmod tests;\n"),
+    ];
+    assert_eq!(
+        legitimacy(shared_gated, "crates/a/src/tests.rs"),
+        Vec::<String>::new()
+    );
+
+    let duplicate_decl: &[(&str, &str)] = &[(
+        "crates/a/src/lib.rs",
+        "#[cfg(test)]\nmod tests;\nmod tests;\n",
+    )];
+    let dup = legitimacy(duplicate_decl, "crates/a/src/tests.rs");
+    assert_eq!(dup.len(), 1);
+    assert!(dup[0].contains("reachable without"), "{dup:?}");
 }
 
 #[test]

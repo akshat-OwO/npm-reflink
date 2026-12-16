@@ -145,30 +145,101 @@ fn regex_versus_division() {
 }
 
 #[test]
-fn ambiguous_paren_before_slash_is_division() {
-    check(&[(
-        "if (x) /re/.test(y)",
-        &[
-            (Ident, "if"),
-            (Punct, "("),
-            (Ident, "x"),
-            (Punct, ")"),
-            (Punct, "/"),
-            (Ident, "re"),
-            (Punct, "/"),
-            (Punct, "."),
-            (Ident, "test"),
-            (Punct, "("),
-            (Ident, "y"),
-            (Punct, ")"),
-        ],
-    )]);
+fn control_paren_before_slash_is_regex() {
+    check(&[
+        (
+            "if (x) /re/.test(y)",
+            &[
+                (Ident, "if"),
+                (Punct, "("),
+                (Ident, "x"),
+                (Punct, ")"),
+                (Literal, "/re/"),
+                (Punct, "."),
+                (Ident, "test"),
+                (Punct, "("),
+                (Ident, "y"),
+                (Punct, ")"),
+            ],
+        ),
+        (
+            "if (true) /[/*abc*/]/.test(\"a\")",
+            &[
+                (Ident, "if"),
+                (Punct, "("),
+                (Ident, "true"),
+                (Punct, ")"),
+                (Literal, "/[/*abc*/]/"),
+                (Punct, "."),
+                (Ident, "test"),
+                (Punct, "("),
+                (Literal, "\"a\""),
+                (Punct, ")"),
+            ],
+        ),
+        (
+            "while ((a)) /* c */ /re/",
+            &[
+                (Ident, "while"),
+                (Punct, "("),
+                (Punct, "("),
+                (Ident, "a"),
+                (Punct, ")"),
+                (Punct, ")"),
+                (Comment(Block), "/* c */"),
+                (Literal, "/re/"),
+            ],
+        ),
+        (
+            "for await (x of y) /re/",
+            &[
+                (Ident, "for"),
+                (Ident, "await"),
+                (Punct, "("),
+                (Ident, "x"),
+                (Ident, "of"),
+                (Ident, "y"),
+                (Punct, ")"),
+                (Literal, "/re/"),
+            ],
+        ),
+        (
+            "with (o) /re/",
+            &[
+                (Ident, "with"),
+                (Punct, "("),
+                (Ident, "o"),
+                (Punct, ")"),
+                (Literal, "/re/"),
+            ],
+        ),
+        (
+            "obj.if(x) / 2",
+            &[
+                (Ident, "obj"),
+                (Punct, "."),
+                (Ident, "if"),
+                (Punct, "("),
+                (Ident, "x"),
+                (Punct, ")"),
+                (Punct, "/"),
+                (Literal, "2"),
+            ],
+        ),
+    ]);
 }
 
 #[test]
 fn comments_shebang_and_html_like_comments() {
     check(&[
         ("// a\nx", &[(Comment(Line), "// a"), (Ident, "x")]),
+        ("// a\rx", &[(Comment(Line), "// a"), (Ident, "x")]),
+        ("// a\u{2028}x", &[(Comment(Line), "// a"), (Ident, "x")]),
+        ("// a\u{2029}x", &[(Comment(Line), "// a"), (Ident, "x")]),
+        (
+            "x\u{2028}--> a",
+            &[(Ident, "x"), (Comment(HtmlClose), "--> a")],
+        ),
         (
             "/* a */ /b/",
             &[(Comment(Block), "/* a */"), (Literal, "/b/")],

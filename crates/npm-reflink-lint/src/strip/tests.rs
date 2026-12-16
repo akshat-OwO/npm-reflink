@@ -75,6 +75,14 @@ fn js_cases() {
             "const s = '/* not */'; /* yes */\n",
             "const s = '/* not */';\n",
         ),
+        ("// note\u{2028}console.log(42)", "console.log(42)"),
+        ("// note\u{2029}console.log(42)", "console.log(42)"),
+        ("// note\rconsole.log(42)", "console.log(42)"),
+        ("a(); // note\u{2028}b();", "a();\u{2028}b();"),
+        (
+            "if (true) /[/*abc*/]/.test(\"a\"); // drop\n",
+            "if (true) /[/*abc*/]/.test(\"a\");\n",
+        ),
     ];
     for (src, want) in cases {
         assert_eq!(strip(Lang::Js, JS, src), want, "{src:?}");
@@ -95,6 +103,7 @@ fn files_without_removable_comments_are_untouched() {
         (Lang::Rust, "fn f() {}\n\n\n\nfn g() {}\n"),
         (Lang::Rust, "// SAFETY: ok\nunsafe fn f() {}\n"),
         (Lang::Js, "if (a) {\n\n  b();\n}\n"),
+        (Lang::Js, "if (true) /[/*abc*/]/.test(\"a\");\n"),
     ];
     for (lang, src) in cases {
         assert_eq!(strip_source(lang, RS, src), Ok(None), "{src:?}");

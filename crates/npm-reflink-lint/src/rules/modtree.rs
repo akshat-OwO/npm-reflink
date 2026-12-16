@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::attrs;
 use crate::{
     Rule, Violation,
@@ -47,35 +49,49 @@ fn declaration(src: &str, name: &str) -> Option<bool> {
         .into_iter()
         .filter(|t| !t.kind.is_comment())
         .collect();
-    attrs::mod_decls(src, &code)
-        .into_iter()
-        .find(|d| d.name == name && !d.inline && d.depth == 0)
-        .map(|d| d.cfg_test)
+    let mut found = false;
+    let mut all_cfg_test = true;
+    for decl in attrs::mod_decls(src, &code) {
+        if decl.name == name && !decl.inline && decl.depth == 0 {
+            found = true;
+            all_cfg_test &= decl.cfg_test;
+        }
+    }
+    found.then_some(all_cfg_test)
 }
 
 pub fn check_test_file(rel: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<Violation> {
-    let mut current = rel.to_owned();
-    for _ in 0..MAX_DEPTH {
+    let mut stack = vec![(rel.to_owned(), 0usize)];
+    let mut visited = BTreeSet::new();
+    while let Some((current, depth)) = stack.pop() {
+        if depth >= MAX_DEPTH || !visited.insert(current.clone()) {
+            continue;
+        }
         let Some(step) = declarer(&current) else {
             let message = "test file is reachable without `#[cfg(test)]`; declare it as \
                            `#[cfg(test)] mod <name>;`";
             return vec![Violation::new(Rule::TestFileLegitimacy, rel, 1, message)];
         };
-        let found = step.candidates.iter().find_map(|candidate| {
-            let src = read(candidate)?;
-            declaration(&src, &step.name).map(|cfg_test| (candidate.clone(), cfg_test))
-        });
-        match found {
-            None => {
-                let message = format!(
-                    "no parent module declares `mod {};` (looked in {})",
-                    step.name,
-                    step.candidates.join(", ")
-                );
-                return vec![Violation::new(Rule::TestFileLegitimacy, rel, 1, message)];
+        let parents: Vec<(String, bool)> = step
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let src = read(candidate)?;
+                declaration(&src, &step.name).map(|cfg_test| (candidate.clone(), cfg_test))
+            })
+            .collect();
+        if parents.is_empty() {
+            let message = format!(
+                "no parent module declares `mod {};` (looked in {})",
+                step.name,
+                step.candidates.join(", ")
+            );
+            return vec![Violation::new(Rule::TestFileLegitimacy, rel, 1, message)];
+        }
+        for (parent, cfg_test) in parents {
+            if !cfg_test {
+                stack.push((parent, depth + 1));
             }
-            Some((_, true)) => return Vec::new(),
-            Some((parent, false)) => current = parent,
         }
     }
     Vec::new()

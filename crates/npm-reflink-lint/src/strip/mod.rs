@@ -93,6 +93,14 @@ fn horizontal(c: char) -> bool {
     c == ' ' || c == '\t'
 }
 
+fn is_terminator(lang: Lang, c: char) -> bool {
+    if lang == Lang::Js {
+        lex::js::is_line_terminator(c)
+    } else {
+        c == '\n'
+    }
+}
+
 fn edit_for(
     lang: Lang,
     src: &str,
@@ -102,8 +110,25 @@ fn edit_for(
 ) -> Edit {
     let head = src.get(..token.start).unwrap_or_default();
     let tail = src.get(token.end..).unwrap_or_default();
-    let line_begin = head.rfind('\n').map_or(0, |p| p + 1);
-    let line_end = tail.find('\n').map_or(src.len(), |p| token.end + p);
+    let line_begin = head.rfind(|c| is_terminator(lang, c)).map_or(0, |p| {
+        p + head
+            .get(p..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8)
+    });
+    let (line_end, after_line) = match tail.find(|c| is_terminator(lang, c)) {
+        Some(p) => {
+            let end = token.end + p;
+            let rest = tail.get(p..).unwrap_or_default();
+            let term_len = if rest.starts_with("\r\n") {
+                2
+            } else {
+                rest.chars().next().map_or(0, char::len_utf8)
+            };
+            (end, end + term_len)
+        }
+        None => (src.len(), src.len()),
+    };
     let leading = prev_end.is_none_or(|e| e <= line_begin);
     let trailing = next_start.is_none_or(|s| s > line_end);
     let start = token.start - (head.len() - head.trim_end_matches(horizontal).len());
@@ -111,7 +136,7 @@ fn edit_for(
     match (leading, trailing) {
         (true, true) => Edit {
             start: line_begin,
-            end: (line_end + 1).min(src.len()),
+            end: after_line.min(src.len()),
             with: "",
         },
         (false, true) => Edit {
@@ -133,7 +158,7 @@ fn edit_for(
 }
 
 fn joiner(lang: Lang, src: &str, token: Token, start: usize, end: usize) -> &'static str {
-    if lang == Lang::Js && token.text(src).contains('\n') {
+    if lang == Lang::Js && token.text(src).chars().any(lex::js::is_line_terminator) {
         return "\n";
     }
     let prev = src.get(..start).and_then(|s| s.chars().next_back());
