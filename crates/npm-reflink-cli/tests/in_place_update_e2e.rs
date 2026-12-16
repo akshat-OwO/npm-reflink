@@ -618,6 +618,26 @@ mod in_place {
             .unwrap();
     }
 
+    /// Checks the build output [`add_build_output`] wrote into `keep`: the hooked run leaves it as
+    /// npm's does, and keeps it where `kept` says npm and the Fast-Path keep `keep`. npm 11.1's
+    /// `linked` update replaces `keep`'s store entry, so the output is gone from both trees.
+    fn assert_build_output_like_npm(label: &str, vanilla: &Path, hooked: &Path, kept: bool) {
+        let read =
+            |dir: &Path| fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).ok();
+        assert_eq!(
+            read(hooked),
+            read(vanilla),
+            "{label}: build output of a kept package"
+        );
+        if kept {
+            assert_eq!(
+                read(hooked).as_deref(),
+                Some("built\n"),
+                "{label}: build output of a kept package"
+            );
+        }
+    }
+
     /// npm's closing summary line without its duration.
     fn summary(out: &Output) -> String {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -783,13 +803,7 @@ mod in_place {
         }
         assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
         assert_projects_match(vanilla, hooked);
-        for dir in [vanilla, hooked] {
-            assert_eq!(
-                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
-                "built\n",
-                "{label}: build output of a kept package"
-            );
-        }
+        assert_build_output_like_npm(label, vanilla, hooked, expect == Expect::InPlace);
 
         // The next install changes what npm's changes, and nothing when npm's is up to date.
         let plain = h.npm(vanilla, false, &["install"]);
@@ -1091,13 +1105,12 @@ mod in_place {
         };
         assert_eq!(summary(fast), summary(plain));
         assert_projects_match(vanilla, hooked);
-        for dir in [vanilla, hooked] {
-            assert_eq!(
-                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
-                "built\n",
-                "build output of a kept store entry"
-            );
-        }
+        assert_build_output_like_npm(
+            "scripted",
+            vanilla,
+            hooked,
+            active_npm_supports_linked_in_place(),
+        );
     }
 
     /// `files` without its lockfile: switching an installed project to it leaves the project's
@@ -1188,13 +1201,7 @@ mod in_place {
         }
         assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
         assert_projects_match(&vanilla, &hooked);
-        for dir in [&vanilla, &hooked] {
-            assert_eq!(
-                fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),
-                "built\n",
-                "{label}: build output of a kept package"
-            );
-        }
+        assert_build_output_like_npm(label, &vanilla, &hooked, expect == Expect::InPlace);
 
         let plain = h.npm(&vanilla, false, &["install"]);
         let fast = h.npm(&hooked, true, &["install"]);

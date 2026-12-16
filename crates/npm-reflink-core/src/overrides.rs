@@ -18,11 +18,11 @@
 //!
 //! `override-set.js` in npm 11.6.4+ and 12 resolves incomparable override sets on a shared
 //! package via `haveConflictingRules` (and `findCommonAncestor` in 11.12+) and checks
-//! `doOverrideSetsConflict` in `Edge#error` when the target has outgoing edges. Earlier npm 11
-//! releases (`11.0.0`–`11.6.2`) treat every incomparable pair as a structural conflict in
-//! `doOverrideSetsConflict` (and `11.6.3` lacks a `#to.overrides` guard in `Edge#error`), so
-//! `semantic_conflicts = false` preserves the structural fallback for them. npm 10 does not run
-//! `doOverrideSetsConflict` and assigns the last incoming edge's override set (`addEdgeIn`), and
+//! `doOverrideSetsConflict` in `Edge#error` when the target has outgoing edges. npm 11.2.0 to
+//! 11.6.2 treat every incomparable pair as a structural conflict in `doOverrideSetsConflict` (and
+//! `11.6.3` lacks a `#to.overrides` guard in `Edge#error`), so `semantic_conflicts = false`
+//! preserves the structural fallback for them. npm 10 and npm 11.0 to 11.1 (whose `edge.js` is
+//! npm 10's) do not run `doOverrideSetsConflict` and assigns the last incoming edge's override set (`addEdgeIn`), and
 //! its `getEdgeRule` matches `edge.spec` (already overridden) where later versions match
 //! `edge.rawSpec`. All versions try same-name rules in `package.json` key order and treat a `*`
 //! key as a rule for a package named `*`.
@@ -121,10 +121,11 @@ struct OverrideTree {
 /// dependencies (`Edge#error` / `OverrideSet.doOverrideSetsConflict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverrideConflictMode {
-    /// npm 10 (no `doOverrideSetsConflict`), npm 11.6.4+, and npm 12+: incomparable override
-    /// contexts are accepted when `haveConflictingRules` finds no incompatible ranges.
+    /// npm 10 and npm 11.0–11.1 (no `doOverrideSetsConflict`), npm 11.6.4+, and npm 12+:
+    /// incomparable override contexts are accepted when `haveConflictingRules` finds no
+    /// incompatible ranges.
     Semantic,
-    /// npm 11.0.0–11.6.2 (or an unknown runtime): any incomparable pair of override contexts on a
+    /// npm 11.2.0–11.6.2 (or an unknown runtime): any incomparable pair of override contexts on a
     /// package with outgoing edges falls back to npm.
     Structural,
     /// npm 11.6.3: `Edge#error` passes `this.#to.overrides` to `doOverrideSetsConflict` without
@@ -397,7 +398,7 @@ fn has_deps(
 }
 
 /// First pair of distinct same-name sibling rules that actually reached a target via incoming
-/// edges (used to preserve structural conflict fallback on npm 11.0.0–11.6.3 even though a
+/// edges (used to preserve structural conflict fallback on npm 11.2.0–11.6.3 even though a
 /// same-name group expands as a unit into `contexts`).
 type MultiMemberGroups<'a> = BTreeMap<&'a str, (SetId, SetId)>;
 
@@ -811,7 +812,7 @@ fn loaded_resolve(index: &BTreeMap<&str, usize>, from: &str, name: &str) -> Opti
 
 /// Mirrors `Edge#error` (`edge.js#L278-L289`) and `OverrideSet.doOverrideSetsConflict`
 /// (`override-set.js#L223-L301`): when a package with outgoing edges is reached through
-/// incomparable override sets, npm 11.0.0–11.6.2 (`!semantic_conflicts`) always mark the edge
+/// incomparable override sets, npm 11.2.0–11.6.2 (`!semantic_conflicts`) always mark the edge
 /// `INVALID`, while npm 11.6.4+ and 12 (`semantic_conflicts`) only reject when the two rulesets
 /// define conflicting version requirements for the same key and otherwise settle on their common
 /// ancestor (already added to `contexts` by [`propagate_contexts`]).
@@ -2377,7 +2378,7 @@ mod tests {
 
     #[test]
     fn structural_mode_preserves_fallback_for_incomparable_overrides() {
-        // Early npm 11 (`11.0.0`–`11.6.2`) rejects every incomparable pair on a package with deps,
+        // Early npm 11 (`11.2.0`–`11.6.2`) rejects every incomparable pair on a package with deps,
         // including flat non-conflicting overrides and distinct same-name sibling rules.
         assert_unsupported(
             verify_raw_with_mode(

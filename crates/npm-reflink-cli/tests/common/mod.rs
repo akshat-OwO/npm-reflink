@@ -177,6 +177,37 @@ pub fn active_npm_warns_unknown_config() -> bool {
     })
 }
 
+/// Whether the active npm defines the `allow-remote` setting, which npm 11.1 and earlier lack.
+/// Older npm ignores `--allow-remote=none` and fetches remote tarballs.
+pub fn active_npm_defines_allow_remote() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(
+            npm_dir.join("node_modules/@npmcli/config/lib/definitions/definitions.js"),
+        )
+        .is_ok_and(|source| source.contains("'allow-remote'"))
+    })
+}
+
+/// Whether the active npm marks the optional packages it can't install on this platform `inert`
+/// while it builds the ideal tree, as npm 11.6.2 and later do, and never extracts them. npm 10 and
+/// earlier npm 11 releases extract each one and then trash it with its optional set, which leaves
+/// an empty `@scope` directory behind in `node_modules` (`reify.js` `_handleOptionalFailure`). The
+/// Fast-Path never creates those directories.
+pub fn active_npm_marks_inert_optionals() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(
+            npm_dir.join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js"),
+        )
+        .is_ok_and(|source| source.contains("node.inert = true"))
+    })
+}
+
+/// Whether plain npm can leave empty `@scope` directories that the Fast-Path doesn't create (see
+/// [`active_npm_marks_inert_optionals`]), for [`assert_trees_match_npm`].
+pub fn npm_leaves_empty_scope_dirs() -> bool {
+    !active_npm_marks_inert_optionals()
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).

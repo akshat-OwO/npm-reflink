@@ -708,8 +708,9 @@ impl NpmRuntime {
     ///
     /// Inspects Arborist's installed `edge.js` and `override-set.js` when present, falling back
     /// to npm's `package.json` version:
-    /// - npm 10 (`edge.js` has no `doOverrideSetsConflict`): [`OverrideConflictMode::Semantic`]
-    /// - npm 11.0.0–11.6.2 (`override-set.js` lacks `haveConflictingRules`):
+    /// - npm 10 and npm 11.0.0–11.1.x (`edge.js` has no `doOverrideSetsConflict`, which npm
+    ///   11.2.0 added): [`OverrideConflictMode::Semantic`]
+    /// - npm 11.2.0–11.6.2 (`override-set.js` lacks `haveConflictingRules`):
     ///   [`OverrideConflictMode::Structural`]
     /// - npm 11.6.3 (`haveConflictingRules` is present, but `edge.js` calls
     ///   `doOverrideSetsConflict` without guarding `this.#to.overrides` before the call):
@@ -738,6 +739,7 @@ impl NpmRuntime {
         }
         match self.npm_semver() {
             Some((major, _, _)) if major <= 10 || major >= 12 => OverrideConflictMode::Semantic,
+            Some((11, minor, _)) if minor < 2 => OverrideConflictMode::Semantic,
             Some((11, 6, 3)) => OverrideConflictMode::UnsupportedRuntime,
             Some((11, minor, patch)) if (minor, patch) >= (6, 4) => OverrideConflictMode::Semantic,
             _ => OverrideConflictMode::Structural,
