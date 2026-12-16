@@ -1,0 +1,417 @@
+use super::*;
+
+pub(super) struct ValidNonWsLink {
+    pub(super) bins: BTreeMap<String, String>,
+    pub(super) has_manifest_bin: bool,
+}
+
+pub(super) fn resolved_link_target<'a>(
+    entry: &LockfilePackage<'_>,
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Option<&'a LockfilePackage<'a>> {
+    if !entry.link {
+        return None;
+    }
+    let target = normalize_relpath(entry.resolved.as_deref()?);
+    packages.get(target.as_str())
+}
+
+fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+    if spec_rel.is_empty() || spec_rel.starts_with('/') || spec_rel.contains('\\') {
+        return None;
+    }
+    if spec_rel.as_bytes().get(1).is_some_and(|b| *b == b':')
+        && spec_rel.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let mut segs: Vec<&str> = if from.is_empty() {
+        Vec::new()
+    } else {
+        from.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in spec_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_non_workspace_link<'e>(
+    loc_str: &str,
+    target: &str,
+    target_entry: &LockfilePackage<'_>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    workspace_paths: &BTreeSet<String>,
+    inert: &BTreeSet<&str>,
+    effective: &EffectiveConfig,
+    graph: &LockfileGraph<'_>,
+    platform: &Platform,
+    host_libc: Option<&str>,
+    opt_os: &str,
+    opt_cpu: &str,
+    opt_libc: Option<&str>,
+    check_required_engines: bool,
+    engine_eval: &mut EngineEvaluator<'e>,
+    cwd: Option<&Path>,
+) -> Result<ValidNonWsLink, IneligibleReason> {
+    let reject = || IneligibleReason::NonWorkspaceLink {
+        path: loc_str.to_owned(),
+        target: target.to_owned(),
+    };
+
+    if !is_inside_node_modules(loc_str)
+        || effective.install_strategy == InstallStrategy::Linked
+        || target.is_empty()
+        || target.split('/').any(|seg| seg == "..")
+        || target_entry.link
+        || target_entry.extraneous
+        || inert.contains(target)
+    {
+        return Err(reject());
+    }
+
+    let nm_prefix = format!("{target}/node_modules/");
+    let has_own_nm = packages
+        .range::<str, _>((
+            std::ops::Bound::Included(nm_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&nm_prefix));
+    if has_own_nm {
+        return Err(reject());
+    }
+
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_directory
+    {
+        let root_allowed = match mode {
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let edges = graph.edges_in.get(target);
+                let specs = graph.incoming_specs.get(target);
+                let has_root_edge = edges.is_some_and(|list| {
+                    list.iter()
+                        .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+                });
+                let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
+                    e_list.iter().zip(s_list).any(|((from, _), spec)| {
+                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                    })
+                });
+                has_root_edge && !non_root_dir_edge
+            }
+            AllowSourceMode::All => true,
+        };
+        if !root_allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-directory".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses the directory link `{loc_str}` -> `{target}`"),
+                path: Some(loc_str.to_owned()),
+            });
+        }
+    }
+
+    let Some(cwd) = cwd else {
+        return Err(reject());
+    };
+    let Ok(canon_root) = std::fs::canonicalize(cwd) else {
+        return Err(reject());
+    };
+    let mut cur = cwd.to_path_buf();
+    for seg in target.split('/') {
+        cur.push(seg);
+        let Ok(canon_seg) = std::fs::canonicalize(&cur) else {
+            return Err(reject());
+        };
+        if !canon_seg.starts_with(&canon_root) {
+            return Err(reject());
+        }
+    }
+    let Ok(canon_target) = std::fs::canonicalize(&cur) else {
+        return Err(reject());
+    };
+    let Ok(target_meta) = std::fs::metadata(&cur) else {
+        return Err(reject());
+    };
+    if !target_meta.is_dir() {
+        return Err(reject());
+    }
+
+    let manifest_path = cur.join("package.json");
+    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
+        return Err(reject());
+    };
+    if !canon_manifest.starts_with(&canon_root)
+        || !std::fs::metadata(&manifest_path).is_ok_and(|m| m.is_file())
+    {
+        return Err(reject());
+    }
+    let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+        return Err(reject());
+    };
+    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
+        return Err(reject());
+    };
+
+    if !target_entry.optional {
+        if !check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            &platform.os,
+            &platform.cpu,
+            host_libc,
+        ) {
+            return Err(IneligibleReason::IncompatiblePlatform {
+                path: target.to_owned(),
+                detail: format!(
+                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
+                    platform.os,
+                    platform.cpu,
+                    host_libc,
+                    target_manifest.os,
+                    target_manifest.cpu,
+                    target_manifest.libc,
+                ),
+            });
+        }
+        if check_required_engines {
+            match engine_eval.check(target_manifest.engines.as_ref()) {
+                EngineCheck::Pass => {}
+                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                    return Err(IneligibleReason::IncompatibleEngine {
+                        path: target.to_owned(),
+                        detail,
+                    });
+                }
+            }
+        }
+    } else {
+        let platform_ok = check_platform_fields(
+            target_manifest.os.as_ref(),
+            target_manifest.cpu.as_ref(),
+            target_manifest.libc.as_ref(),
+            opt_os,
+            opt_cpu,
+            opt_libc,
+        );
+        let engine_ok = if platform_ok {
+            matches!(
+                engine_eval.check(target_manifest.engines.as_ref()),
+                EngineCheck::Pass
+            )
+        } else {
+            true
+        };
+        if !platform_ok || !engine_ok {
+            return Err(reject());
+        }
+    }
+
+    let (Some(edges), Some(specs)) = (graph.edges_in.get(target), graph.incoming_specs.get(target))
+    else {
+        return Err(reject());
+    };
+    let mut has_dir_edge = false;
+    for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
+        if let Some(dir_rel) = parse_dir_spec_path(spec) {
+            if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {
+                return Err(reject());
+            }
+            let req_path = if from.is_empty() {
+                cwd.join(dir_rel)
+            } else {
+                cwd.join(from).join(dir_rel)
+            };
+            let Ok(canon_req) = std::fs::canonicalize(&req_path) else {
+                return Err(reject());
+            };
+            if canon_req != canon_target {
+                return Err(reject());
+            }
+            has_dir_edge = true;
+        } else if is_non_registry_spec(spec) {
+            return Err(reject());
+        } else if spec.trim() != "*" {
+            let Some(ver_raw) = target_manifest.version.as_deref() else {
+                return Err(reject());
+            };
+            let Some(ver) = npm_semver::Version::parse(ver_raw) else {
+                return Err(reject());
+            };
+            let Some(range) = npm_semver::Range::parse(spec) else {
+                return Err(reject());
+            };
+            if !range.test(&ver) {
+                return Err(reject());
+            }
+        }
+    }
+    if !has_dir_edge {
+        return Err(reject());
+    }
+
+    check_link_target_lock_sync(target, &target_manifest, target_entry)?;
+    if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
+        return Err(IneligibleReason::BundledDependency {
+            path: target.to_owned(),
+            detail: "non-workspace link `bundleDependencies` is not eligible".to_owned(),
+        });
+    }
+
+    if !effective.ignore_scripts {
+        let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
+            .iter()
+            .any(|ev| target_manifest.scripts.contains_key(*ev));
+        let has_gyp = cur.join("binding.gyp").is_file()
+            && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
+        if target_entry.has_install_script || has_manifest_script || has_gyp {
+            return Err(reject());
+        }
+    }
+
+    let pkg_name = target_manifest
+        .name
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| target_entry.name.as_deref().map(str::to_owned))
+        .or_else(|| name_from_folder(target))
+        .unwrap_or_else(|| name_from_folder(loc_str).unwrap_or_default());
+    let lock_bins = target_entry.normalized_bins(Some(&pkg_name));
+    let manifest_bins = target_manifest
+        .bin
+        .as_ref()
+        .map(|b| crate::lockfile::normalize_bin_field(b, Some(&pkg_name)));
+    if manifest_bins.as_ref().unwrap_or(&BTreeMap::new()) != &lock_bins {
+        return Err(reject());
+    }
+
+    Ok(ValidNonWsLink {
+        bins: lock_bins,
+        has_manifest_bin: target_manifest.bin.is_some(),
+    })
+}
+
+pub(super) struct LinkChecks<'a> {
+    pub(super) non_ws_link_outcomes: BTreeMap<&'a str, Result<ValidNonWsLink, IneligibleReason>>,
+    pub(super) handled_non_ws_link_targets: BTreeSet<&'a str>,
+    pub(super) omitted_link_errors: BTreeMap<&'a str, IneligibleReason>,
+}
+
+pub(super) fn check_links<'a>(
+    ctx: &PlanContext<'a>,
+    engine_eval: &mut EngineEvaluator<'_>,
+    opt_os: &str,
+    opt_cpu: &str,
+    opt_libc: Option<&str>,
+) -> LinkChecks<'a> {
+    let PlanContext {
+        packages,
+        workspace_paths,
+        inert,
+        effective,
+        graph,
+        platform,
+        host_libc,
+        check_required_engines,
+        cwd,
+        lockfile_raw,
+        ..
+    } = *ctx;
+    let unsupported_bundled = &ctx.bundles.unsupported_bundled;
+    let mut non_ws_link_outcomes: BTreeMap<&str, Result<ValidNonWsLink, IneligibleReason>> =
+        BTreeMap::new();
+    let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
+    let mut omitted_link_errors: BTreeMap<&str, IneligibleReason> = BTreeMap::new();
+    let mut meta_checks: Vec<(&str, String, bool)> = Vec::new();
+    for (loc, entry) in packages {
+        let loc_str = loc.as_ref();
+        if !entry.link
+            || loc_str.is_empty()
+            || workspace_paths.contains(loc_str)
+            || inert.contains(loc_str)
+            || unsupported_bundled.contains_key(loc_str)
+        {
+            continue;
+        }
+        let Some(target_raw) = entry.resolved.as_deref() else {
+            continue;
+        };
+        if validate_contained_relpath(target_raw, loc_str).is_err() {
+            continue;
+        }
+        let target = normalize_relpath(target_raw);
+        if workspace_paths.contains(target.as_str()) {
+            continue;
+        }
+        let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
+            continue;
+        };
+        if should_omit(target_entry, &effective.omit) {
+            match check_omitted_link_target_sync(loc_str, &target, target_entry, cwd) {
+                Ok(()) => meta_checks.push((loc_str, target, true)),
+                Err(reason) => {
+                    omitted_link_errors.insert(loc_str, reason);
+                }
+            }
+            continue;
+        }
+        handled_non_ws_link_targets.insert(target_key.as_ref());
+        let outcome = validate_non_workspace_link(
+            loc_str,
+            &target,
+            target_entry,
+            packages,
+            workspace_paths,
+            inert,
+            effective,
+            graph,
+            platform,
+            host_libc,
+            opt_os,
+            opt_cpu,
+            opt_libc,
+            check_required_engines,
+            engine_eval,
+            cwd,
+        );
+        if outcome.is_ok() {
+            meta_checks.push((loc_str, target.clone(), false));
+        }
+        non_ws_link_outcomes.insert(loc_str, outcome);
+    }
+    if !meta_checks.is_empty() {
+        let wanted: BTreeSet<&str> = meta_checks.iter().map(|(_, t, _)| t.as_str()).collect();
+        let lock_entries = lockfile_raw.and_then(|raw| raw_lockfile_entries(raw, &wanted));
+        for (loc_str, target, omitted) in &meta_checks {
+            let lock_entry = lock_entries.as_ref().and_then(|m| m.get(target.as_str()));
+            if let Err(reason) = check_link_target_lock_meta(loc_str, target, lock_entry, cwd) {
+                if *omitted {
+                    omitted_link_errors.insert(loc_str, reason);
+                } else {
+                    non_ws_link_outcomes.insert(loc_str, Err(reason));
+                }
+            }
+        }
+    }
+    LinkChecks {
+        non_ws_link_outcomes,
+        handled_non_ws_link_targets,
+        omitted_link_errors,
+    }
+}
+
+mod target_sync;
+pub(super) use target_sync::*;

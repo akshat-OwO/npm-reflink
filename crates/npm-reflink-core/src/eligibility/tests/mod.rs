@@ -1,0 +1,20 @@
+use support::*;
+
+use super::*;
+
+#[cfg(test)]
+mod cli;
+#[cfg(test)]
+mod config_layers;
+#[cfg(test)]
+mod git_edges;
+#[cfg(test)]
+mod known_keys;
+#[cfg(test)]
+mod npmrc;
+#[cfg(test)]
+mod platform;
+#[cfg(test)]
+mod registry_urls;
+#[cfg(test)]
+mod support;

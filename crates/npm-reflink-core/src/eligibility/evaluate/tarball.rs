@@ -1,0 +1,254 @@
+use super::*;
+
+impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
+    fn miss(
+        &mut self,
+        loc_str: &str,
+        folder_name: &str,
+        pkg_name: &str,
+        fetch_on_miss: Option<(&str, bool)>,
+        reason: IneligibleReason,
+        integrity: Option<&str>,
+    ) -> Result<(), IneligibleReason> {
+        match (fetch_on_miss, self.lookup.fetches_miss()) {
+            (Some((url, allow_remote_all)), true) => {
+                self.integrity_fetches.insert(
+                    loc_str.to_owned(),
+                    IntegrityFetch {
+                        name: folder_name.to_owned(),
+                        package_name: pkg_name.to_owned(),
+                        resolved: url.to_owned(),
+                        integrity: integrity.map(str::to_owned),
+                        allow_remote_all,
+                        reason,
+                    },
+                );
+                Ok(())
+            }
+            _ => self.sink.report(reason),
+        }
+    }
+    pub(in crate::eligibility) fn derived(
+        lockfile: Option<&str>,
+        found: FoundIntegrity,
+    ) -> (Integrity, Option<DerivedIntegrity>) {
+        (
+            found.sha512,
+            Some(DerivedIntegrity {
+                lockfile: lockfile.map(str::to_owned),
+                sha1: found.sha1.map(Sha1Digest::to_sri),
+            }),
+        )
+    }
+    pub(super) fn plan_tarball(
+        &mut self,
+        ctx: &PlanContext<'a>,
+        loc_str: &str,
+        entry: &LockfilePackage<'_>,
+        folder_name: String,
+        blocked: bool,
+        has_bundle_dependencies: bool,
+    ) -> Result<(), IneligibleReason> {
+        let PlanContext {
+            effective,
+            workspace_paths,
+            graph,
+            ..
+        } = *ctx;
+        let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
+        let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
+        let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
+
+        let mut registry_fetch = None;
+        let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
+            Some(resolved) => {
+                match validate_registry_resolved(
+                    loc_str,
+                    pkg_name,
+                    resolved,
+                    has_sha512_integrity,
+                    effective,
+                    &mut self.registry_urls,
+                    workspace_paths,
+                    graph.edges_in.get(loc_str),
+                    graph.incoming_specs.get(loc_str),
+                ) {
+                    Ok(fetch) => {
+                        registry_fetch = Some(fetch);
+                        Ok(Some(resolved))
+                    }
+                    Err(reason) => {
+                        self.sink.report(reason)?;
+                        Err(())
+                    }
+                }
+            }
+            None => match validate_registry_fetch_without_resolved(
+                loc_str,
+                entry.version.as_deref(),
+                effective,
+                graph.incoming_specs.get(loc_str),
+            ) {
+                Ok(()) => Ok(None),
+                Err(reason) => {
+                    self.sink.report(reason)?;
+                    Err(())
+                }
+            },
+        };
+        let fetch_on_miss = match (resolved, registry_fetch) {
+            (Ok(Some(url)), Some(fetch))
+                if !blocked
+                    && !fetch.is_remote_tarball
+                    && fetch.spec_is_resolved
+                    && configured_registry(pkg_name, effective)
+                        == configured_registry(&folder_name, effective) =>
+            {
+                Some((url, fetch.allow_remote_all))
+            }
+            _ => None,
+        };
+        let parsed_integrity = match lock_integrity {
+            Some(raw_integrity) => match Integrity::parse(raw_integrity) {
+                Ok(parsed) => Some((parsed, None)),
+                Err(err) => match (Sha1Digest::parse_sri_only(raw_integrity), resolved) {
+                    (Some(sha1), Ok(resolved)) => {
+                        match self.lookup.lookup(&IntegrityRequest {
+                            path: loc_str,
+                            version: entry.version.as_deref(),
+                            tarball_url: resolved.map(|url| tarball_fetch_url(url, effective)),
+                            sha1: Some(sha1),
+                            packument_url: packument_url(pkg_name, effective),
+                            rewrite: tarball_rewrite(effective),
+                        }) {
+                            Ok(found) => Some(Self::derived(Some(raw_integrity), found)),
+                            Err(detail) => {
+                                self.miss(
+                                    loc_str,
+                                    &folder_name,
+                                    pkg_name,
+                                    fetch_on_miss,
+                                    IneligibleReason::UnsupportedIntegrity {
+                                        path: loc_str.to_owned(),
+                                        integrity: raw_integrity.to_owned(),
+                                        detail: format!("only `sha1`: {detail}"),
+                                    },
+                                    Some(raw_integrity),
+                                )?;
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        self.sink.report(IneligibleReason::UnsupportedIntegrity {
+                            path: loc_str.to_owned(),
+                            integrity: raw_integrity.to_owned(),
+                            detail: err.to_string(),
+                        })?;
+                        None
+                    }
+                },
+            },
+            None => {
+                let found = match resolved {
+                    Ok(resolved) => self.lookup.lookup(&IntegrityRequest {
+                        path: loc_str,
+                        version: entry.version.as_deref(),
+                        tarball_url: resolved.map(|url| tarball_fetch_url(url, effective)),
+                        sha1: None,
+                        packument_url: packument_url(pkg_name, effective),
+                        rewrite: tarball_rewrite(effective),
+                    }),
+                    Err(()) => Err("not looked up for a non-registry entry".to_owned()),
+                };
+                match found {
+                    Ok(found) => Some(Self::derived(None, found)),
+                    Err(detail) => {
+                        self.miss(
+                            loc_str,
+                            &folder_name,
+                            pkg_name,
+                            fetch_on_miss,
+                            IneligibleReason::MissingIntegrity {
+                                path: loc_str.to_owned(),
+                                detail,
+                            },
+                            None,
+                        )?;
+                        None
+                    }
+                }
+            }
+        };
+        let (false, Ok(resolved), Some((parsed_integrity, derived))) =
+            (blocked, resolved, parsed_integrity)
+        else {
+            if entry.has_install_script {
+                self.sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                    path: loc_str.to_owned(),
+                    name: folder_name,
+                    version: entry.version.as_deref().map(str::to_owned),
+                    resolved: entry.resolved.as_deref().map(str::to_owned),
+                    in_bundle: entry.in_bundle,
+                });
+            }
+            return Ok(());
+        };
+
+        let bins = entry.normalized_bins(Some(&folder_name));
+        let optional_set = if entry.optional {
+            self.collect_optional_set(ctx, loc_str)
+        } else {
+            Vec::new()
+        };
+
+        if let Some(fetch) = registry_fetch
+            && fetch.spec_is_resolved
+            && derived.is_none()
+            && resolved.is_some()
+            && (fetch.is_remote_tarball
+                || configured_registry(pkg_name, effective)
+                    == configured_registry(&folder_name, effective))
+        {
+            self.prefetch.insert(
+                loc_str.to_owned(),
+                PrefetchSpec {
+                    allow_remote_all: fetch.allow_remote_all,
+                    is_root: fetch.is_root,
+                },
+            );
+        }
+        if resolved.is_none()
+            && let Some(version) = entry.version.as_deref()
+        {
+            self.registry_manifests.insert(
+                loc_str.to_owned(),
+                RegistryManifest {
+                    packument_url: packument_url(pkg_name, effective),
+                    version: version.to_owned(),
+                },
+            );
+        }
+
+        self.nodes.push(PlannedNode {
+            path: loc_str.to_owned(),
+            name: folder_name,
+            version: entry.version.as_deref().map(str::to_owned),
+            kind: PlannedNodeKind::Package {
+                integrity: parsed_integrity.to_sri(),
+                resolved: resolved.map(str::to_owned),
+                derived,
+            },
+            mutable: entry.has_install_script,
+            in_bundle: entry.in_bundle,
+            has_bundle_dependencies,
+            optional: entry.optional,
+            dev: entry.dev,
+            peer: entry.peer,
+            dev_optional: entry.dev_optional,
+            optional_set,
+            bins,
+        });
+        Ok(())
+    }
+}

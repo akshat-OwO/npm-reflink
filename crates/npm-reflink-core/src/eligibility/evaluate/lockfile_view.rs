@@ -1,0 +1,148 @@
+use super::*;
+
+pub(super) struct PrunedView<'a> {
+    pub(super) lockfile: Option<Lockfile<'a>>,
+    pub(super) pruned_set: BTreeSet<&'a str>,
+    pub(super) left_out: BTreeSet<&'a str>,
+    pub(super) orphaned_extraneous: Vec<String>,
+}
+
+pub(super) fn prune_lockfile<'a>(
+    sink: &mut impl ReasonSink,
+    cmd: InstallCommand,
+    config: &NpmConfig,
+    effective: &EffectiveConfig,
+    lockfile: &Lockfile<'a>,
+    packages: &'a Packages<'a>,
+    workspace_paths: &BTreeSet<String>,
+) -> Result<PrunedView<'a>, IneligibleReason> {
+    let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
+    let mut orphaned_extraneous: Vec<String> = Vec::new();
+    let mut left_out: BTreeSet<&str> = BTreeSet::new();
+    if let Some(first) = first_extraneous(packages) {
+        let prunes = match cmd {
+            InstallCommand::Install => Some(true),
+            InstallCommand::Ci => config.ci_prunes_extraneous(),
+        };
+        let decided = match prunes {
+            None => Err((
+                first.to_owned(),
+                "npm's version is unknown: `npm ci` installs extraneous entries before npm \
+                 11.11.1 and prunes them since"
+                    .to_owned(),
+            )),
+            Some(false) => {
+                check_kept_extraneous(sink, packages, effective.install_strategy)?;
+                crate::extraneous::orphaned(packages).map(|orphans| (BTreeSet::new(), orphans))
+            }
+            Some(true) => crate::extraneous::pruned_locations(
+                packages,
+                workspace_paths,
+                effective.legacy_peer_deps,
+                &config.peer_optional_rules(),
+            ),
+        };
+        match decided {
+            Err((path, detail)) => {
+                sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;
+            }
+            Ok((pruned, orphans)) => {
+                orphaned_extraneous = orphans.iter().map(|o| (*o).to_owned()).collect();
+                left_out = pruned.union(&orphans).copied().collect();
+                pruned_set = pruned;
+            }
+        }
+    }
+
+    let lockfile = (!left_out.is_empty()).then(|| without_entries(lockfile, packages, &left_out));
+    Ok(PrunedView {
+        lockfile,
+        pruned_set,
+        left_out,
+        orphaned_extraneous,
+    })
+}
+
+pub(super) struct FlaggedView<'a> {
+    pub(super) lockfile: Option<Lockfile<'a>>,
+    pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dependency flags depend on the pruned graph, npm runtime and overrides"
+)]
+pub(super) fn lockfile_view<'a>(
+    sink: &mut impl ReasonSink,
+    cmd: InstallCommand,
+    config: &NpmConfig,
+    effective: &EffectiveConfig,
+    lockfile: &Lockfile<'a>,
+    packages: &Packages<'a>,
+    workspace_paths: &BTreeSet<String>,
+    graph: &LockfileGraph<'_>,
+    left_out: &BTreeSet<&str>,
+    overrides: crate::overrides::VerifiedOverrides,
+    resolved_by_npm: bool,
+) -> Result<FlaggedView<'a>, IneligibleReason> {
+    let crate::overrides::VerifiedOverrides {
+        overridden,
+        resolved_again,
+    } = overrides;
+    let mut flagged_lockfile: Option<Lockfile<'_>> = None;
+    let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
+    if !resolved_by_npm {
+        let mut trusts_peer_optional =
+            || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
+        if let Some(edge) = crate::ideal_tree::first_problem_edge(
+            packages,
+            &graph.raw_edges,
+            workspace_paths,
+            effective.legacy_peer_deps,
+            &overridden,
+            &mut trusts_peer_optional,
+        ) {
+            sink.report(IneligibleReason::ManifestOutOfSync {
+                path: edge.from,
+                detail: format!(
+                    "dependency `{}` (`{}`): {}",
+                    edge.name, edge.spec, edge.detail
+                ),
+            })?;
+        } else if let Some(edge) = resolved_again
+            .into_iter()
+            .find(|edge| !left_out.contains(edge.from.as_str()))
+        {
+            sink.report(IneligibleReason::ManifestOutOfSync {
+                path: edge.from,
+                detail: format!(
+                    "dependency `{}` (`{}`): {}, so npm resolves `{}` again and may nest, replace \
+                     or reject packages",
+                    edge.name, edge.spec, edge.detail, edge.name
+                ),
+            })?;
+        }
+        if !effective.legacy_peer_deps {
+            let changed = recompute_dep_flags(
+                sink,
+                packages,
+                &graph.raw_edges,
+                workspace_paths,
+                config,
+                cmd,
+            )?;
+            if !changed.is_empty() {
+                flagged_lockfile = Some(with_dep_flags(lockfile, packages, &changed));
+                recomputed_flags = changed
+                    .into_iter()
+                    .map(|(loc, flags)| (loc.to_owned(), flags))
+                    .collect();
+            }
+        }
+    }
+
+    Ok(FlaggedView {
+        lockfile: flagged_lockfile,
+        recomputed_flags,
+    })
+}

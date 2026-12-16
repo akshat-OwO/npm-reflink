@@ -1,0 +1,325 @@
+use super::*;
+
+impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
+    pub(super) fn plan_entries(
+        &mut self,
+        ctx: &PlanContext<'a>,
+        links: LinkChecks<'_>,
+        engine_eval: &mut EngineEvaluator<'_>,
+    ) -> Result<(), IneligibleReason> {
+        let PlanContext {
+            packages,
+            workspace_paths,
+            inert,
+            effective,
+            platform,
+            host_libc,
+            check_required_engines,
+            skips_omitted_engines,
+            cwd,
+            manifests,
+            config,
+            ..
+        } = *ctx;
+        let BundleIndex {
+            dep_bundler_of,
+            bundled_children_of,
+            unsupported_bundled,
+        } = &ctx.bundles;
+        let LinkChecks {
+            non_ws_link_outcomes,
+            handled_non_ws_link_targets,
+            mut omitted_link_errors,
+        } = links;
+        for (loc, entry) in packages {
+            let loc_str = loc.as_ref();
+            if loc_str.is_empty() || workspace_paths.contains(loc_str) {
+                continue;
+            }
+
+            if inert.contains(loc_str) {
+                continue;
+            }
+
+            let link_target_entry = resolved_link_target(entry, packages);
+            let omit_entry = link_target_entry.unwrap_or(entry);
+
+            if should_omit(omit_entry, &effective.omit) {
+                if let Some(reason) = omitted_link_errors.remove(loc_str) {
+                    self.sink.report(reason)?;
+                    continue;
+                }
+                if check_required_engines
+                    && !skips_omitted_engines
+                    && !omit_entry.optional
+                    && !entry.link
+                {
+                    match engine_eval.check(entry.engines.as_ref()) {
+                        EngineCheck::Pass => {}
+                        EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                            self.sink.report(IneligibleReason::IncompatibleEngine {
+                                path: loc_str.to_owned(),
+                                detail,
+                            })?;
+                        }
+                    }
+                }
+                self.omitted.insert(loc_str.to_owned());
+                continue;
+            }
+
+            if entry.link {
+                if let Some(detail) = unsupported_bundled.get(loc_str) {
+                    self.sink.report(IneligibleReason::BundledDependency {
+                        path: loc_str.to_owned(),
+                        detail: detail.clone(),
+                    })?;
+                    continue;
+                }
+                let Some(target_raw) = entry.resolved.as_deref() else {
+                    self.sink.report(IneligibleReason::MissingLinkTarget {
+                        path: loc_str.to_owned(),
+                        target: String::new(),
+                    })?;
+                    continue;
+                };
+                let target = normalize_relpath(target_raw);
+
+                let Some(target_entry) = packages.get(target.as_str()) else {
+                    self.sink.report(IneligibleReason::MissingLinkTarget {
+                        path: loc_str.to_owned(),
+                        target,
+                    })?;
+                    continue;
+                };
+
+                if !workspace_paths.contains(target.as_str()) {
+                    match non_ws_link_outcomes.get(loc_str) {
+                        Some(Ok(valid)) => {
+                            if valid.has_manifest_bin {
+                                self.link_target_bins.insert(target.clone());
+                            }
+                            let derived_name = name_from_folder(loc_str).unwrap_or_default();
+                            self.nodes.push(PlannedNode {
+                                path: loc_str.to_owned(),
+                                name: derived_name,
+                                version: target_entry.version.as_deref().map(str::to_owned),
+                                kind: PlannedNodeKind::Link {
+                                    link_target: target,
+                                },
+                                mutable: false,
+                                in_bundle: false,
+                                has_bundle_dependencies: false,
+                                optional: target_entry.optional,
+                                dev: target_entry.dev,
+                                peer: target_entry.peer,
+                                dev_optional: target_entry.dev_optional,
+                                optional_set: Vec::new(),
+                                bins: valid.bins.clone(),
+                            });
+                        }
+                        Some(Err(reason)) => {
+                            self.sink.report(reason.clone())?;
+                        }
+                        None => {
+                            self.sink.report(IneligibleReason::NonWorkspaceLink {
+                                path: loc_str.to_owned(),
+                                target,
+                            })?;
+                        }
+                    }
+                    continue;
+                }
+
+                let derived_name = name_from_folder(loc_str).unwrap_or_default();
+                let ws_name = target_entry
+                    .name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| name_from_folder(&target))
+                    .unwrap_or_else(|| derived_name.clone());
+
+                let lock_bins = target_entry.normalized_bins(Some(&ws_name));
+                let manifest = manifests.workspaces.get(&target);
+                let bins = manifest
+                    .and_then(|m| {
+                        m.bin
+                            .as_ref()
+                            .map(|b| crate::lockfile::normalize_bin_field(b, Some(&ws_name)))
+                    })
+                    .unwrap_or_else(|| lock_bins.clone());
+                if let Some(manifest) = manifest {
+                    let declares =
+                        workspace_declares_bin_at(manifest, manifests, cwd, &target, &|| {
+                            *self.bin_dir_step.get_or_init(|| config.top_bin_dir_step())
+                        });
+                    let Some(linked) = declares else {
+                        self.sink.report(IneligibleReason::TopEntryRewrite {
+                            path: target.clone(),
+                            detail: "the active npm's load of its `directories.bin` isn't modeled"
+                                .to_owned(),
+                        })?;
+                        continue;
+                    };
+                    if !(lock_bins == bins && (linked || bins.is_empty())) {
+                        self.workspace_link_bins.insert(
+                            loc_str.to_owned(),
+                            WorkspaceLinkBins {
+                                bins: lock_bins,
+                                linked,
+                            },
+                        );
+                    }
+                }
+
+                self.nodes.push(PlannedNode {
+                    path: loc_str.to_owned(),
+                    name: derived_name,
+                    version: target_entry.version.as_deref().map(str::to_owned),
+                    kind: PlannedNodeKind::Link {
+                        link_target: target,
+                    },
+                    mutable: false,
+                    in_bundle: false,
+                    has_bundle_dependencies: false,
+                    optional: target_entry.optional,
+                    dev: target_entry.dev,
+                    peer: target_entry.peer,
+                    dev_optional: target_entry.dev_optional,
+                    optional_set: Vec::new(),
+                    bins,
+                });
+                continue;
+            }
+
+            if !is_inside_node_modules(loc_str) {
+                if handled_non_ws_link_targets.contains(loc_str) {
+                    continue;
+                }
+                self.sink.report(IneligibleReason::InvalidLocation {
+                    path: loc_str.to_owned(),
+                    detail: "non-workspace package entry is outside `node_modules`".to_owned(),
+                })?;
+                continue;
+            }
+
+            let mut blocked = false;
+            if entry.has_shrinkwrap {
+                self.sink.report(IneligibleReason::NestedShrinkwrap {
+                    path: loc_str.to_owned(),
+                })?;
+                blocked = true;
+            }
+
+            if !entry.optional
+                && !check_platform_entry(entry, &platform.os, &platform.cpu, host_libc)
+            {
+                self.sink.report(IneligibleReason::IncompatiblePlatform {
+                path: loc_str.to_owned(),
+                detail: format!(
+                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
+                    platform.os, platform.cpu, host_libc, entry.os, entry.cpu, entry.libc
+                ),
+            })?;
+                blocked = true;
+            }
+            if check_required_engines && !entry.optional {
+                match engine_eval.check(entry.engines.as_ref()) {
+                    EngineCheck::Pass => {}
+                    EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
+                        self.sink.report(IneligibleReason::IncompatibleEngine {
+                            path: loc_str.to_owned(),
+                            detail,
+                        })?;
+                        blocked = true;
+                    }
+                }
+            }
+
+            let folder_name = name_from_folder(loc_str).unwrap_or_default();
+
+            if let Some(&bundler_loc) = dep_bundler_of.get(loc_str) {
+                if blocked {
+                    if entry.has_install_script {
+                        self.sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                            path: loc_str.to_owned(),
+                            name: folder_name,
+                            version: entry.version.as_deref().map(str::to_owned),
+                            resolved: entry.resolved.as_deref().map(str::to_owned),
+                            in_bundle: true,
+                        });
+                    }
+                    continue;
+                }
+                let bins = entry.normalized_bins(Some(&folder_name));
+                let optional_set = if entry.optional {
+                    self.collect_optional_set(ctx, loc_str)
+                } else {
+                    Vec::new()
+                };
+                self.nodes.push(PlannedNode {
+                    path: loc_str.to_owned(),
+                    name: folder_name,
+                    version: entry.version.as_deref().map(str::to_owned),
+                    kind: PlannedNodeKind::Bundled {
+                        bundler: bundler_loc.to_owned(),
+                        resolved: entry.resolved.as_deref().map(str::to_owned),
+                        integrity: entry.integrity.as_deref().map(str::to_owned),
+                    },
+                    mutable: entry.has_install_script,
+                    in_bundle: true,
+                    has_bundle_dependencies: entry.has_bundle_dependencies(),
+                    optional: entry.optional,
+                    dev: entry.dev,
+                    peer: entry.peer,
+                    dev_optional: entry.dev_optional,
+                    optional_set,
+                    bins,
+                });
+                continue;
+            }
+
+            if let Some(detail) = unsupported_bundled.get(loc_str) {
+                self.sink.report(IneligibleReason::BundledDependency {
+                    path: loc_str.to_owned(),
+                    detail: detail.clone(),
+                })?;
+                if entry.has_install_script {
+                    self.sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                        path: loc_str.to_owned(),
+                        name: folder_name,
+                        version: entry.version.as_deref().map(str::to_owned),
+                        resolved: entry.resolved.as_deref().map(str::to_owned),
+                        in_bundle: true,
+                    });
+                }
+                continue;
+            }
+
+            let has_bundle_dependencies =
+                entry.has_bundle_dependencies() || bundled_children_of.contains_key(loc_str);
+
+            if let Some(resolved) = entry.resolved.as_deref().filter(|r| is_git_resolved(r)) {
+                self.plan_git(
+                    ctx,
+                    loc_str,
+                    entry,
+                    folder_name,
+                    resolved,
+                    blocked,
+                    has_bundle_dependencies,
+                )?;
+            } else {
+                self.plan_tarball(
+                    ctx,
+                    loc_str,
+                    entry,
+                    folder_name,
+                    blocked,
+                    has_bundle_dependencies,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

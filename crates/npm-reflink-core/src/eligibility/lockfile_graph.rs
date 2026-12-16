@@ -1,0 +1,252 @@
+use super::*;
+
+pub(crate) struct LockfileGraph<'a> {
+    pub(super) edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
+    pub(super) edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
+    pub(super) incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawEdge<'a> {
+    pub name: &'a str,
+    pub to: usize,
+    pub dev: bool,
+    pub optional: bool,
+    pub peer: bool,
+}
+
+pub(crate) fn build_lockfile_graph<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+) -> LockfileGraph<'a> {
+    let locs: Vec<&'a str> = packages.keys().map(AsRef::as_ref).collect();
+    let entries: Vec<&'a LockfilePackage<'a>> = packages.values().collect();
+    let mut outs: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
+    let mut ins: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
+    let mut specs: Vec<Vec<&'a str>> = vec![Vec::new(); locs.len()];
+    let mut raw_edges: Vec<Vec<RawEdge<'a>>> = vec![Vec::new(); locs.len()];
+    let mut candidate = String::new();
+
+    for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
+        if entry.link {
+            continue;
+        }
+        let is_top = is_top_node(loc_str, workspace_paths);
+
+        for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
+            let Some(found) = resolve_raw_dep_index(&locs, loc_str, dep_name, &mut candidate)
+            else {
+                continue;
+            };
+            let dev = is_top && entry.dev_dependencies.contains_key(dep_name);
+            let peer = !legacy_peer_deps
+                && !dev
+                && entry.peer_dependencies.contains_key(dep_name)
+                && !entry.dependencies.contains_key(dep_name)
+                && !entry.optional_dependencies.contains_key(dep_name);
+            raw_edges[i].push(RawEdge {
+                name: dep_name,
+                to: found,
+                dev,
+                optional: is_optional,
+                peer,
+            });
+            let target = resolve_link_target_index(&locs, entries[found]).unwrap_or(found);
+            outs[i].push((locs[target], is_optional));
+            ins[target].push((loc_str, is_optional));
+            specs[target].push(spec);
+        }
+    }
+
+    LockfileGraph {
+        edges_out: by_location(&locs, outs),
+        edges_in: by_location(&locs, ins),
+        incoming_specs: by_location(&locs, specs),
+        raw_edges,
+    }
+}
+
+fn by_location<'a, T>(locs: &[&'a str], lists: Vec<Vec<T>>) -> BTreeMap<&'a str, Vec<T>> {
+    locs.iter()
+        .zip(lists)
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(&loc, list)| (loc, list))
+        .collect()
+}
+
+fn resolve_link_target_index(locs: &[&str], entry: &LockfilePackage<'_>) -> Option<usize> {
+    if !entry.link {
+        return None;
+    }
+    let raw = entry.resolved.as_deref()?;
+    locs.binary_search(&raw)
+        .or_else(|_| locs.binary_search(&normalize_relpath(raw).as_str()))
+        .ok()
+}
+
+pub(crate) fn is_top_node(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
+    loc.is_empty() || workspace_paths.contains(loc) || !is_inside_node_modules(loc)
+}
+
+pub(crate) fn edge_specs<'a>(
+    entry: &'a LockfilePackage<'a>,
+    is_top: bool,
+    legacy_peer_deps: bool,
+) -> BTreeMap<&'a str, (&'a str, bool)> {
+    let mut dep_specs: BTreeMap<&'a str, (&'a str, bool)> = BTreeMap::new();
+    if !legacy_peer_deps {
+        for (name, spec) in &entry.peer_dependencies {
+            let is_opt = entry
+                .peer_dependencies_meta
+                .get(name.as_ref())
+                .is_some_and(|m| m.optional);
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), is_opt));
+        }
+    }
+    for (name, spec) in &entry.dependencies {
+        dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+    }
+    for (name, spec) in &entry.optional_dependencies {
+        dep_specs.insert(name.as_ref(), (spec.as_ref(), true));
+    }
+    if is_top {
+        for (name, spec) in &entry.dev_dependencies {
+            dep_specs.insert(name.as_ref(), (spec.as_ref(), false));
+        }
+    }
+    dep_specs
+}
+
+pub(crate) fn resolve_raw_dep_location<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+) -> Option<&'a str> {
+    let mut candidate = String::with_capacity(from_loc.len() + NM_SEP.len() + dep_name.len());
+    let mut cur = from_loc;
+    loop {
+        set_dep_candidate(&mut candidate, cur, dep_name);
+        if let Some((key, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
+}
+
+pub(super) fn set_dep_candidate(candidate: &mut String, parent: &str, dep_name: &str) {
+    candidate.clear();
+    if !parent.is_empty() {
+        candidate.push_str(parent);
+        candidate.push('/');
+    }
+    candidate.push_str("node_modules/");
+    candidate.push_str(dep_name);
+}
+
+pub(crate) fn resolve_link_target<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    entry: &LockfilePackage<'_>,
+) -> Option<&'a str> {
+    if !entry.link {
+        return None;
+    }
+    let raw = entry.resolved.as_deref()?;
+    if let Some((target_key, _)) = packages.get_key_value(raw) {
+        return Some(target_key.as_ref());
+    }
+    let normalized = normalize_relpath(raw);
+    packages
+        .get_key_value(normalized.as_str())
+        .map(|(k, _)| k.as_ref())
+}
+
+pub(crate) fn resolve_dep_location<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+) -> Option<&'a str> {
+    let mut candidate = String::with_capacity(from_loc.len() + NM_SEP.len() + dep_name.len());
+    let mut cur = from_loc;
+    loop {
+        set_dep_candidate(&mut candidate, cur, dep_name);
+        if let Some((key, pkg)) = packages.get_key_value(candidate.as_str()) {
+            if let Some(target_key) = resolve_link_target(packages, pkg) {
+                return Some(target_key);
+            }
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
+}
+
+pub(crate) fn parent_resolve_dir(loc: &str) -> &str {
+    rfind_nm_sep(loc).map_or("", |at| &loc[..at])
+}
+
+pub(super) fn compute_optional_set<'a>(
+    start: &'a str,
+    graph: &LockfileGraph<'a>,
+    inert: &BTreeSet<&'a str>,
+    workspace_paths: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    let mut boundary: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: VecDeque<&'a str> = VecDeque::new();
+    boundary.insert(start);
+    queue.push_back(start);
+
+    while let Some(node) = queue.pop_front() {
+        if let Some(in_edges) = graph.edges_in.get(node) {
+            for &(from, is_optional) in in_edges {
+                if !is_optional
+                    && !from.is_empty()
+                    && !workspace_paths.contains(from)
+                    && boundary.insert(from)
+                {
+                    queue.push_back(from);
+                }
+            }
+        }
+    }
+
+    let mut deps: BTreeSet<&'a str> = boundary.clone();
+    let mut expand: VecDeque<&'a str> = boundary.iter().copied().collect();
+    while let Some(node) = expand.pop_front() {
+        if let Some(out_edges) = graph.edges_out.get(node) {
+            for &(to, _) in out_edges {
+                if !boundary.contains(to) && !inert.contains(node) && deps.insert(to) {
+                    expand.push_back(to);
+                }
+            }
+        }
+    }
+
+    let mut changed = true;
+    while changed && !deps.is_empty() {
+        changed = false;
+        let snapshot: Vec<&'a str> = deps.iter().copied().collect();
+        for dep in snapshot {
+            if boundary.contains(dep) {
+                continue;
+            }
+            let has_external_dependent = graph.edges_in.get(dep).is_some_and(|in_edges| {
+                in_edges
+                    .iter()
+                    .any(|&(from, _)| !deps.contains(from) && !inert.contains(from))
+            });
+            if has_external_dependent {
+                deps.remove(dep);
+                changed = true;
+            }
+        }
+    }
+
+    deps
+}

@@ -1,0 +1,254 @@
+use super::*;
+
+pub(super) struct Assembly<'a> {
+    pub(super) cmd: InstallCommand,
+    pub(super) config: &'a NpmConfig,
+    pub(super) platform: &'a Platform,
+    pub(super) lockfile: &'a Lockfile<'a>,
+    pub(super) lockfile_version: u32,
+    pub(super) lockfile_raw: Option<&'a str>,
+    pub(super) key_orders: Option<&'a BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+    pub(super) manifests: &'a ProjectManifests<'a>,
+    pub(super) cwd: Option<&'a Path>,
+    pub(super) packages: &'a Packages<'a>,
+    pub(super) workspace_paths: &'a BTreeSet<String>,
+    pub(super) all_packages: &'a Packages<'a>,
+    pub(super) pruned_set: BTreeSet<&'a str>,
+    pub(super) orphaned_extraneous: Vec<String>,
+    pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    pub(super) inert: BTreeSet<&'a str>,
+    pub(super) deprecations: BTreeMap<String, String>,
+    pub(super) supports_dev_engines: bool,
+    pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
+    pub(super) nodes: Vec<PlannedNode>,
+    pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
+    pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
+    pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(super) omitted: BTreeSet<String>,
+    pub(super) link_target_bins: BTreeSet<String>,
+    pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
+}
+
+pub(super) fn assemble(
+    sink: &mut impl ReasonSink,
+    inputs: Assembly<'_>,
+    effective: EffectiveConfig,
+    bins: BinEdits,
+    engine_eval: &mut EngineEvaluator<'_>,
+) -> Result<Plan, IneligibleReason> {
+    let Assembly {
+        cmd,
+        config,
+        platform,
+        lockfile,
+        lockfile_version,
+        lockfile_raw,
+        key_orders,
+        manifests,
+        cwd,
+        packages,
+        workspace_paths,
+        all_packages,
+        pruned_set,
+        orphaned_extraneous,
+        recomputed_flags,
+        inert,
+        deprecations,
+        supports_dev_engines,
+        bin_dir_step,
+        nodes,
+        prefetch,
+        registry_manifests,
+        integrity_fetches,
+        omitted,
+        link_target_bins,
+        workspace_link_bins,
+    } = inputs;
+    let BinEdits {
+        fresh_bin_edits,
+        always_bin_edits,
+        has_unnormalized_bins,
+        cached_node_norm_bin,
+        raw_bin_diff_checks,
+        linked_raw_bin_nodes,
+    } = bins;
+    let engine_warnings = if effective.engine_strict {
+        Vec::new()
+    } else {
+        collect_engine_warnings(
+            &EngineWarningScan {
+                order: &lockfile.package_order,
+                packages,
+                workspace_paths,
+                manifests,
+                omitted: &omitted,
+                root_has_dev_engines: supports_dev_engines,
+                lockfile_raw,
+                cwd,
+            },
+            config,
+            engine_eval,
+        )
+    };
+
+    let has_extraneous_prune = !pruned_set.is_empty();
+    let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
+    let needs_format =
+        saves_lockfile && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
+    let TopEntryRewrites {
+        rewritten: mut top_entries,
+        unmodeled,
+    } = sink.check(
+        top_entry_rewrites(
+            lockfile,
+            cwd,
+            workspace_paths,
+            manifests,
+            saves_lockfile,
+            &|| *bin_dir_step.get_or_init(|| config.top_bin_dir_step()),
+        ),
+        TopEntryRewrites::default,
+    )?;
+    let saves = if cmd == InstallCommand::Install
+        && (has_extraneous_prune
+            || !fresh_bin_edits.is_empty()
+            || !always_bin_edits.is_empty()
+            || (saves_lockfile && !top_entries.is_empty())
+            || needs_format)
+    {
+        let entry_edits = if saves_lockfile {
+            top_entries.clone()
+        } else {
+            BTreeMap::new()
+        };
+        saved_lockfile_pair(
+            sink,
+            SaveInputs {
+                raw: lockfile_raw,
+                lockfile_version,
+                cwd,
+                manifests,
+                needs_format,
+                entry_edits: &entry_edits,
+                unmodeled: &unmodeled,
+            },
+            &pruned_set,
+            &fresh_bin_edits,
+            &always_bin_edits,
+            all_packages,
+            &effective,
+        )?
+    } else {
+        LockfileSaves::default()
+    };
+
+    top_entries.remove("");
+    let mut workspace_entry_text = EntryTexts::default();
+    if cmd == InstallCommand::Install {
+        for loc in workspace_paths {
+            if let Some(text) = lockfile.top_entry_text.get(loc.as_str())
+                && !top_entries.contains_key(loc.as_str())
+            {
+                workspace_entry_text.push(loc, text);
+            }
+        }
+    }
+    let materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> =
+        if saves.fresh.is_some() {
+            fresh_bin_edits
+                .into_iter()
+                .filter(|(loc, edit)| always_bin_edits.get(loc) != Some(edit))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
+    let plan = Plan {
+        command: cmd,
+        lockfile_version,
+        install_strategy: effective.install_strategy,
+        ignore_scripts: effective.ignore_scripts,
+        rebuild_bundle: effective.rebuild_bundle,
+        foreground_scripts: effective.foreground_scripts,
+        strict_allow_scripts: effective.strict_allow_scripts,
+        dangerously_allow_all_scripts: effective.dangerously_allow_all_scripts,
+        color: effective.color,
+        loglevel: effective.loglevel,
+        progress: effective.progress,
+        timing: effective.timing,
+        script_shell: effective.script_shell,
+        npm_umask: effective.npm_umask.bits(),
+        legacy_peer_deps: effective.legacy_peer_deps,
+        omit: effective.omit,
+        platform: platform.clone(),
+        nodes,
+        linked: None,
+        prefetch,
+        registry_manifests,
+        integrity_fetches,
+        omitted,
+        inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
+        deprecations,
+        engine_warnings,
+        config_warnings: effective.config_warnings,
+        lockfile_save: saves.fresh,
+        noop_lockfile_save: saves.noop,
+        has_unnormalized_bins,
+        node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
+        raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),
+        orphaned_extraneous,
+        materialize_bin_edits,
+        link_target_bins,
+        workspace_link_bins,
+        recomputed_flags,
+        top_entries,
+        workspace_entry_text,
+    };
+    if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
+        match crate::linked::build_linked_plan(
+            plan,
+            lockfile_raw,
+            key_orders,
+            lockfile,
+            manifests,
+            cwd,
+        ) {
+            Ok(mut linked_plan) => {
+                linked_plan.workspace_link_bins.clear();
+                if !linked_raw_bin_nodes.is_empty()
+                    && let Some(linked_meta) = linked_plan.linked.as_ref()
+                {
+                    let mut checks = Vec::new();
+                    for (store_path, source_hoisted) in &linked_meta.source_lockfile_paths {
+                        let Some(raw_keys) = linked_raw_bin_nodes.get(source_hoisted) else {
+                            continue;
+                        };
+                        let Some(link_paths) = linked_meta.store_package_link_paths.get(store_path)
+                        else {
+                            continue;
+                        };
+                        for link_path in link_paths {
+                            let Some((nm_dir, _)) =
+                                crate::hidden_lockfile::split_nm_dir_and_entry(link_path)
+                            else {
+                                continue;
+                            };
+                            let bin_dir = format!("{nm_dir}/.bin");
+                            for key in raw_keys {
+                                checks.push((bin_dir.clone(), key.clone()));
+                            }
+                        }
+                    }
+                    linked_plan.raw_bin_diff_checks = checks.into_boxed_slice();
+                }
+                Ok(linked_plan)
+            }
+            Err(reason) => {
+                sink.report(reason.clone())?;
+                Err(reason)
+            }
+        }
+    } else {
+        Ok(plan)
+    }
+}
