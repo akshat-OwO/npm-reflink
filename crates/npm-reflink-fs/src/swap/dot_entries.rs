@@ -1,0 +1,131 @@
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::Path,
+    time::SystemTime,
+};
+
+use crate::FsError;
+
+fn is_preserved_user_dot_name(name: &str) -> bool {
+    name.starts_with('.')
+        && !matches!(name, ".bin" | ".package-lock.json" | ".store")
+        && !name.starts_with(".npm-reflink-")
+}
+
+fn is_preserved_user_dot_os_name(os_name: &OsStr) -> bool {
+    if let Some(name) = os_name.to_str() {
+        return is_preserved_user_dot_name(name);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = os_name.as_bytes();
+        bytes.starts_with(b".") && !bytes.starts_with(b".npm-reflink-")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(super) fn inspect_dot_entries(dir: &Path) -> Result<(bool, bool), FsError> {
+    let rd = fs::read_dir(dir).map_err(|source| FsError::Io {
+        operation: "read_dir",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut has_preserved = false;
+    let mut has_non_preserved = false;
+    for entry_res in rd {
+        let entry = entry_res.map_err(|source| FsError::Io {
+            operation: "read_dir",
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if is_preserved_user_dot_os_name(&entry.file_name()) {
+            has_preserved = true;
+        } else {
+            has_non_preserved = true;
+        }
+    }
+    Ok((has_preserved, has_non_preserved))
+}
+
+pub(super) fn restore_moved_dot_entries(from_dir: &Path, to_dir: &Path, moved: &[OsString]) {
+    for name in moved.iter().rev() {
+        let _ = fs::rename(from_dir.join(name), to_dir.join(name));
+    }
+}
+
+pub(super) fn preserve_user_dot_entries(
+    old_dir: &Path,
+    new_dir: &Path,
+    touch_after_preserve: Option<&str>,
+) -> Result<Vec<OsString>, FsError> {
+    let meta = match fs::symlink_metadata(old_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(FsError::Metadata {
+                path: old_dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let rd = fs::read_dir(old_dir).map_err(|source| FsError::Io {
+        operation: "read_dir",
+        path: old_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut moved: Vec<OsString> = Vec::new();
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(source) => {
+                restore_moved_dot_entries(new_dir, old_dir, &moved);
+                return Err(FsError::Io {
+                    operation: "read_dir",
+                    path: old_dir.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let os_name = entry.file_name();
+        if !is_preserved_user_dot_os_name(&os_name) {
+            continue;
+        }
+        let dst = new_dir.join(&os_name);
+        match fs::symlink_metadata(&dst) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                restore_moved_dot_entries(new_dir, old_dir, &moved);
+                return Err(FsError::Metadata { path: dst, source });
+            }
+        }
+        let src = entry.path();
+        if let Err(source) = fs::rename(&src, &dst) {
+            restore_moved_dot_entries(new_dir, old_dir, &moved);
+            return Err(FsError::Io {
+                operation: "preserve_dot_entry",
+                path: src,
+                source,
+            });
+        }
+        moved.push(os_name);
+    }
+
+    if !moved.is_empty()
+        && let Some(rel) = touch_after_preserve
+        && let Ok(file) = fs::File::open(new_dir.join(rel))
+    {
+        let _ = file.set_modified(SystemTime::now());
+    }
+
+    Ok(moved)
+}
