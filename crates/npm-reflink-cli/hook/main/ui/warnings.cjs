@@ -1,0 +1,188 @@
+const UI_MARK_ROWS = ['   ⣤⣶⣿⣿⣶⣆', ' ⢀⣴⣿⣝⣿⣿⣿⣷⣦⡀', ' ⠈⠋⠉⠙⣾⣿⠟⠉⠛⠃', '     ⢸⠇'];
+const UI_MARK_COLORS = ['   PPPPPP', ' PPPPPPGGGG', ' PPPPPGGGGG', '     PG'];
+const UI_SGR = {
+  P: '38;5;132',
+  G: '38;5;178',
+  green: '38;5;78',
+  yellow: '38;5;179',
+  red: '38;5;167',
+};
+
+function showsWarnings(loglevel) {
+  return loglevel !== 'silent' && loglevel !== 'error';
+}
+
+function stripControl(text) {
+  const control = /[\x00-\x08\x0c\x0e-\x1f\x7f-\x9f]/;
+  if (!control.test(text)) {
+    return text;
+  }
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const code = char.charCodeAt(0);
+    if (!control.test(char)) {
+      out += char;
+    } else if (code === 27 && /^\[[0-9;]{0,8}m/.test(text.slice(i + 1, i + 11))) {
+      out += char;
+    } else {
+      out += `^${String.fromCharCode(code <= 31 ? code + 64 : code - 64)}`;
+    }
+  }
+  return out;
+}
+
+function npmTextCleaner(npmDir) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  let redact = (text) => text;
+  try {
+    const format = fs.readFileSync(path.join(npmDir, 'lib', 'utils', 'format.js'), 'utf8');
+    const mod = format.includes('redactLog')
+      ? require(require.resolve('@npmcli/redact', { paths: [npmDir] }))
+      : null;
+    if (mod && typeof mod.redactLog === 'function') {
+      redact = mod.redactLog;
+    }
+  } catch {
+  }
+  const seen = new Map();
+  return (text) => {
+    const raw = String(text);
+    let out = seen.get(raw);
+    if (out === undefined) {
+      const cleaned = redact(stripControl(raw));
+      out = typeof cleaned === 'string' ? cleaned : raw;
+      seen.set(raw, out);
+    }
+    return out;
+  };
+}
+
+function resultDeprecations(result, cleaner = () => (text) => text) {
+  const listed = Array.isArray(result.deprecations)
+    ? result.deprecations.filter(
+        (d) => d && typeof d.id === 'string' && typeof d.message === 'string',
+      )
+    : [];
+  if (listed.length === 0) {
+    return [];
+  }
+  const clean = cleaner();
+  return listed.map((d) => ({ id: clean(d.id), message: clean(d.message) }));
+}
+
+function writeInterrupted(startedAt, state, { color = true, silent = false } = {}) {
+  const ui = installProgress();
+  if (ui) {
+    ui.close();
+  }
+  if (silent || !process.stderr.isTTY) {
+    return;
+  }
+  const mark = color && !process.env.NO_COLOR ? `\x1b[${UI_SGR.red}m✗\x1b[39m` : '✗';
+  const elapsed = formatDuration(Math.max(0, Date.now() - startedAt));
+  try {
+    process.stderr.write(`\r\x1b[2K${mark} interrupted after ${elapsed} · ${state}\n`);
+  } catch {
+  }
+}
+
+function warnPrefix(title, paint) {
+  return paint
+    ? ['\x1b[1mnpm\x1b[22m', '\x1b[33mwarn\x1b[39m', `\x1b[94m${title}\x1b[39m`]
+    : ['npm', 'warn', title];
+}
+
+function writeDeprecations(deprecations, color) {
+  const paint = color && process.stderr.isTTY && !process.env.NO_COLOR;
+  const prefix = warnPrefix('deprecated', paint).join(' ');
+  for (const { id, message } of deprecations) {
+    process.stderr.write(`${prefix} ${id}: ${message}\n`);
+  }
+}
+
+function resultEngineWarnings(result) {
+  if (!Array.isArray(result.engineWarnings)) {
+    return [];
+  }
+  const out = [];
+  for (const w of result.engineWarnings) {
+    if (!w || typeof w.requiredJson !== 'string') {
+      continue;
+    }
+    let required;
+    try {
+      required = JSON.parse(w.requiredJson);
+    } catch {
+      continue;
+    }
+    const str = (v) => (typeof v === 'string' ? v : undefined);
+    out.push([
+      'Unsupported engine',
+      { package: str(w.id), required, current: { node: str(w.node), npm: str(w.npm) } },
+    ]);
+  }
+  return out;
+}
+
+function resultConfigWarnings(result, env = process.env) {
+  if (!Array.isArray(result.configWarnings)) {
+    return [];
+  }
+  const warnings = result.configWarnings.filter(
+    (w) => w && typeof w.message === 'string' && typeof w.source === 'string',
+  );
+  const conf = Object.create(null);
+  for (const name of Object.keys(env)) {
+    if (!/^npm_config_/i.test(name) || env[name] === '') {
+      continue;
+    }
+    let key = name.slice('npm_config_'.length);
+    if (!key.startsWith('//')) {
+      key = key.replace(/(?!^)_/g, '-').toLowerCase();
+    }
+    conf[key] = true;
+  }
+  const envOrder = new Map(Object.keys(conf).map((key, idx) => [key, idx]));
+  const envWarnings = warnings
+    .filter((w) => w.source === 'env')
+    .sort(
+      (a, b) =>
+        (envOrder.get(a.key) ?? envOrder.size) - (envOrder.get(b.key) ?? envOrder.size),
+    );
+  return warnings.map((w) => (w.source === 'env' ? envWarnings.shift() : w));
+}
+
+function writeEngineWarnings(npmDir, warnings, color) {
+  writeNpmWarnings(npmDir, warnings.map((args) => ['EBADENGINE', ...args]), color);
+}
+
+function writeNpmWarnings(npmDir, warnings, color) {
+  if (warnings.length === 0) {
+    return;
+  }
+  const paint = Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+  let format;
+  try {
+    format = require(require('node:path').join(npmDir, 'lib', 'utils', 'format.js'))
+      .formatWithOptions;
+  } catch {
+    format = null;
+  }
+  for (const [title, ...args] of warnings) {
+    const prefix = warnPrefix(title, paint);
+    if (typeof format === 'function') {
+      process.stderr.write(format({ colors: paint, prefix }, ...args));
+      continue;
+    }
+    const head = prefix.join(' ');
+    const text = require('node:util').formatWithOptions({ colors: paint }, ...args);
+    process.stderr.write(
+      text
+        .split(/\r?\n/)
+        .map((l) => `${head}${l ? ' ' : ''}${l}\n`)
+        .join(''),
+    );
+  }
+}

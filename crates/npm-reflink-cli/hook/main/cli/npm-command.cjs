@@ -1,0 +1,273 @@
+const VALUE_TAKING_PRE_FLAGS = new Set([
+  '--loglevel',
+  '--omit',
+  '--include',
+  '--install-strategy',
+]);
+const KNOWN_PRE_FLAGS = new Set([
+  '--ignore-scripts',
+  '--no-ignore-scripts',
+  '--rebuild-bundle',
+  '--no-rebuild-bundle',
+  '--legacy-peer-deps',
+  '--no-legacy-peer-deps',
+  '--engine-strict',
+  '--no-engine-strict',
+  '--no-audit',
+  '--audit',
+  '--no-fund',
+  '--fund',
+  '--prefer-offline',
+  '--no-prefer-offline',
+  '--prefer-online',
+  '--no-prefer-online',
+  '--timing',
+  '--no-timing',
+  '--offline',
+  '--no-offline',
+  '--loglevel',
+  '--silent',
+  '-s',
+  '--quiet',
+  '-q',
+  '--omit',
+  '--include',
+  '--install-strategy',
+  '--production',
+  '--no-production',
+  '--no-save',
+  '--save',
+  '--no-progress',
+  '--progress',
+  '--foreground-scripts',
+  '--no-foreground-scripts',
+  '--strict-allow-scripts',
+  '--no-strict-allow-scripts',
+  '--dangerously-allow-all-scripts',
+  '--no-dangerously-allow-all-scripts',
+]);
+
+const EXTRACT_ONLY_COMMANDS = new Set(['update', 'up', 'upgrade', 'udpate']);
+
+const ROOT_LIFECYCLE_EVENTS = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'prepublish',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+
+const POST_REIFY_ROOT_LIFECYCLE_EVENTS = [
+  'install',
+  'postinstall',
+  'prepublish',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+
+function isDebugEnabled() {
+  const val = process.env.NPM_REFLINK_DEBUG;
+  return Boolean(val && val !== '0');
+}
+
+const prefetchTimeline = { lastByte: 0, lastStored: 0 };
+
+function noteTimeline(field) {
+  if (isDebugEnabled()) {
+    prefetchTimeline[field] = Math.max(prefetchTimeline[field], Date.now());
+  }
+}
+
+function logPrefetchTimeline(start, count) {
+  if (isDebugEnabled()) {
+    debugLog(
+      `timeline prefetch start=${start} last_byte=${prefetchTimeline.lastByte} last_stored=${prefetchTimeline.lastStored} settled=${Date.now()} packages=${count}`,
+    );
+  }
+}
+
+function prefetchLimit(opts) {
+  const sockets = opts && opts.maxSockets;
+  if (typeof sockets !== 'number' || !(sockets > 0)) {
+    return 30;
+  }
+  return Number.isFinite(sockets) ? Math.ceil(sockets) * 2 : Infinity;
+}
+
+function requestOrigin(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+async function settleBounded(items, limit, keyOf, task) {
+  const outcomes = new Array(items.length);
+  const running = [];
+  const groups = new Map();
+  items.forEach((item, i) => {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) {
+      group.push(i);
+    } else {
+      groups.set(key, [i]);
+    }
+  });
+  const lanes = [];
+  for (const indices of groups.values()) {
+    let next = 0;
+    const lane = async () => {
+      while (next < indices.length) {
+        const i = indices[next++];
+        let release;
+        const released = new Promise((resolve) => {
+          release = () => resolve();
+        });
+        const settled = (async () => task(items[i], release))().then(
+          (value) => {
+            outcomes[i] = { status: 'fulfilled', value };
+          },
+          (reason) => {
+            outcomes[i] = { status: 'rejected', reason };
+          },
+        );
+        running.push(settled);
+        await Promise.race([released, settled]);
+      }
+    };
+    for (let n = Math.min(limit, indices.length); n > 0; n--) {
+      lanes.push(lane());
+    }
+  }
+  await Promise.all(lanes);
+  await Promise.all(running);
+  return outcomes;
+}
+
+function debugLog(msg) {
+  if (isDebugEnabled()) {
+    try {
+      process.stderr.write(`[npm-reflink] hook ${msg}\n`);
+    } catch {
+    }
+  }
+}
+
+function shellQuote(arg) {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg)) {
+    return arg;
+  }
+  if (process.platform === 'win32') {
+    return `"${arg.replace(/"/g, '""')}"`;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+function parseNpmCommand(rawArgv) {
+  let command = null;
+  const rest = [];
+
+  for (let i = 0; i < rawArgv.length; i += 1) {
+    const arg = rawArgv[i];
+    if (command !== null) {
+      rest.push(arg);
+      continue;
+    }
+
+    if (arg === '--') {
+      return null;
+    }
+
+    if (arg.startsWith('-')) {
+      if (VALUE_TAKING_PRE_FLAGS.has(arg)) {
+        rest.push(arg);
+        if (i + 1 < rawArgv.length) {
+          i += 1;
+          rest.push(rawArgv[i]);
+        }
+        continue;
+      }
+
+      const eqIdx = arg.indexOf('=');
+      const name = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+      if (!KNOWN_PRE_FLAGS.has(name)) {
+        return null;
+      }
+      rest.push(arg);
+    } else {
+      command = arg;
+    }
+  }
+
+  if (command === 'ci' || command === 'clean-install') {
+    return { command: 'ci', rest };
+  }
+  if (command === 'install' || command === 'i' || command === 'add') {
+    return { command: 'install', rest };
+  }
+  if (EXTRACT_ONLY_COMMANDS.has(command)) {
+    return { command: 'update', rest, extractOnly: true };
+  }
+  return null;
+}
+
+function formatDuration(ms) {
+  const abs = Math.abs(ms);
+  if (abs >= 86_400_000) return `${Math.round(ms / 86_400_000)}d`;
+  if (abs >= 3_600_000) return `${Math.round(ms / 3_600_000)}h`;
+  if (abs >= 60_000) return `${Math.round(ms / 60_000)}m`;
+  if (abs >= 1_000) return `${Math.round(ms / 1_000)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function resolveBinary(fs, path) {
+  if (process.env.NPM_REFLINK_BIN) {
+    return process.env.NPM_REFLINK_BIN;
+  }
+  if (
+    RECORDED_BIN &&
+    !RECORDED_BIN.startsWith('__NPM_REFLINK_') &&
+    fs.existsSync(RECORDED_BIN)
+  ) {
+    return RECORDED_BIN;
+  }
+  const exeName = process.platform === 'win32' ? 'npm-reflink.exe' : 'npm-reflink';
+  const sibling = path.join(__dirname, exeName);
+  if (fs.existsSync(sibling)) {
+    return sibling;
+  }
+  return 'npm-reflink';
+}
+
+function formatSummaryLine(added, startedAt, removed = 0, changed = 0) {
+  const dur = formatDuration(Math.max(0, Date.now() - startedAt));
+  if (added === 0 && removed === 0 && changed === 0) {
+    return `\nup to date in ${dur}`;
+  }
+  const plural = (n) => `${n} package${n === 1 ? '' : 's'}`;
+  let msg = '\n';
+  if (added) {
+    msg += `added ${plural(added)}`;
+  }
+  if (removed) {
+    if (added) {
+      msg += ', ';
+    }
+    if (added && !changed) {
+      msg += 'and ';
+    }
+    msg += `removed ${plural(removed)}`;
+  }
+  if (changed) {
+    if (added || removed) {
+      msg += ', and ';
+    }
+    msg += `changed ${plural(changed)}`;
+  }
+  return `${msg} in ${dur}`;
+}
