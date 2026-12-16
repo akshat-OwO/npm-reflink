@@ -1,0 +1,89 @@
+mod cli;
+mod config;
+mod dep_flags;
+mod dev_engines;
+mod engines;
+mod evaluate;
+mod git;
+mod install_options;
+mod links;
+mod lockfile_graph;
+mod lockfile_paths;
+mod lockfile_save;
+mod manifest_sync;
+mod plan;
+mod platform;
+mod project_dir;
+mod reason;
+mod registry;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub use cli::split_npm_argv;
+use cli::*;
+pub use config::*;
+use dep_flags::*;
+use dev_engines::*;
+use engines::*;
+use evaluate::*;
+use git::*;
+pub(crate) use install_options::should_omit;
+use install_options::*;
+pub use install_options::{IncludeType, InstallCommand, InstallStrategy, OmitType};
+use links::*;
+use lockfile_graph::*;
+pub(crate) use lockfile_graph::{
+    LockfileGraph, RawEdge, build_lockfile_graph, edge_specs, is_top_node, parent_resolve_dir,
+    resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
+};
+use lockfile_paths::*;
+pub(crate) use lockfile_paths::{
+    is_inside_node_modules, node_modules_depth, normalize_relpath, rfind_nm_sep,
+};
+use lockfile_save::*;
+use manifest_sync::*;
+use plan::default_loglevel;
+pub use plan::{
+    DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,
+    PlannedNodeKind, PrefetchSpec, RegistryManifest,
+};
+pub(crate) use plan::{
+    EntryTexts, LockfileSaveReason, WorkspaceLinkBins, normalizes_bin_on_materialize,
+};
+pub use platform::Platform;
+use platform::*;
+pub use project_dir::{
+    EvaluatedDir, IntegrityDirs, evaluate_dir, evaluate_dir_all_reasons, evaluate_dir_with_context,
+    evaluate_dir_with_integrity_dirs,
+};
+pub(crate) use project_dir::{evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw};
+pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
+pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
+pub(crate) use registry::dist_tarball_fetch_url;
+use registry::*;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    extraneous::BinDirStep,
+    integrity_lookup::{
+        FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
+        Sha1Digest, TarballRewrite,
+    },
+    lockfile::{
+        BinField, BinNormalization, EnginesField, Lockfile, LockfilePackage, Manifest,
+        ProjectManifests, StringOrList, matches_workspace_patterns, name_from_folder,
+        parse_workspace_patterns, workspace_pattern_supported,
+    },
+    nopt, npm_semver,
+    store::Integrity,
+    umask::{Umask, parse_npm_umask},
+};

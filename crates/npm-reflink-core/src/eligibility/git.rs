@@ -1,0 +1,288 @@
+use super::*;
+
+pub(super) fn is_git_resolved(resolved: &str) -> bool {
+    resolved.starts_with("git+") || resolved.starts_with("git://")
+}
+
+fn validate_git_entry(
+    loc: &str,
+    resolved: &str,
+    root_dependency: bool,
+    effective: &EffectiveConfig,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    let reject = |detail: String| IneligibleReason::NonRegistryResolved {
+        path: loc.to_owned(),
+        resolved: Some(resolved.to_owned()),
+        detail,
+    };
+    let normalized = crate::git_cache::normalize_git_resolved(resolved)
+        .map_err(|err| reject(format!("Git dependency: {err}")))?;
+    let commit = normalized
+        .rsplit_once('#')
+        .map_or("", |(_, fragment)| fragment)
+        .split("::")
+        .find(|part| !part.starts_with("path:"))
+        .unwrap_or_default();
+    if effective.npm_major.is_none_or(|major| major < 11) && commit.len() != 40 {
+        return Err(reject(
+            "Git dependency pinned to a SHA-256 commit, which npm 10 treats as unpinned".to_owned(),
+        ));
+    }
+    if let Some(major) = effective.npm_major.filter(|major| *major >= 11) {
+        let mode = effective.allow_git.unwrap_or(if major >= 12 {
+            AllowSourceMode::None
+        } else {
+            AllowSourceMode::All
+        });
+        if mode == AllowSourceMode::None || (mode == AllowSourceMode::Root && !root_dependency) {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-git".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses to fetch the Git dependency `{loc}`"),
+                path: Some(loc.to_owned()),
+            });
+        }
+    }
+    if !matches!(
+        normalized_replace_registry_host(&effective.replace_registry_host),
+        "registry.npmjs.org" | "never"
+    ) {
+        return Err(IneligibleReason::UnsupportedConfigOption {
+            key: "replace-registry-host".to_owned(),
+            value: effective.replace_registry_host.clone(),
+            detail: format!("may rewrite the Git dependency `{loc}` into a registry URL"),
+            path: Some(loc.to_owned()),
+        });
+    }
+    for &spec in incoming_specs.into_iter().flatten() {
+        check_git_edge(spec, resolved, commit)
+            .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_git_edge(spec: &str, resolved: &str, commit: &str) -> Result<(), &'static str> {
+    let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
+    if committish.starts_with("semver:") {
+        return Err("is a Git semver range");
+    }
+    if !same_git_repository(spec, resolved) {
+        return Err("may name another repository");
+    }
+    let names_commit =
+        matches!(committish.len(), 40 | 64) && committish.bytes().all(|b| b.is_ascii_hexdigit());
+    if names_commit && committish != commit {
+        return Err("names another commit");
+    }
+    Ok(())
+}
+
+const GIT_HOSTS: [&str; 5] = [
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "gist.github.com",
+    "git.sr.ht",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GitRepository<'a> {
+    Hosted {
+        host: &'static str,
+        user: String,
+        project: String,
+    },
+    Url(&'a str),
+    Unknown,
+}
+
+fn same_git_repository(spec: &str, resolved: &str) -> bool {
+    match (git_repository(spec), git_repository(resolved)) {
+        (GitRepository::Unknown, _) | (_, GitRepository::Unknown) => false,
+        (a, b) => a == b,
+    }
+}
+
+pub(super) fn git_repository(spec: &str) -> GitRepository<'_> {
+    let base = spec.split_once('#').map_or(spec, |(base, _)| base);
+    if base.is_empty()
+        || base
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b"\\?%".contains(&b))
+    {
+        return GitRepository::Unknown;
+    }
+    for (shortcut, host) in [
+        ("github:", "github.com"),
+        ("gitlab:", "gitlab.com"),
+        ("bitbucket:", "bitbucket.org"),
+    ] {
+        if let Some(path) = base.strip_prefix(shortcut) {
+            return hosted_repository(host, path);
+        }
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        if !base.contains([':', '@']) && !base.starts_with('.') && base.matches('/').count() == 1 {
+            return hosted_repository("github.com", base);
+        }
+        return GitRepository::Unknown;
+    };
+    if !matches!(
+        scheme,
+        "git+ssh" | "git+https" | "git+http" | "git+file" | "git+rsync" | "git+ftp" | "git"
+    ) {
+        return GitRepository::Unknown;
+    }
+    if base.matches('@').count() > 1 {
+        return GitRepository::Unknown;
+    }
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    let lower = host.to_ascii_lowercase();
+    if !GIT_HOSTS.contains(&lower.strip_prefix("www.").unwrap_or(&lower)) {
+        return GitRepository::Url(base);
+    }
+    let host = match (host, scheme) {
+        ("github.com" | "www.github.com", "git+ssh" | "git+https" | "git") => "github.com",
+        ("gitlab.com" | "www.gitlab.com", "git+ssh" | "git+https") => "gitlab.com",
+        ("bitbucket.org" | "www.bitbucket.org", "git+ssh" | "git+https") => "bitbucket.org",
+        _ => return GitRepository::Unknown,
+    };
+    match port {
+        "" => path
+            .strip_prefix('/')
+            .map_or(GitRepository::Unknown, |path| hosted_repository(host, path)),
+        owner if scheme == "git+ssh" && !userinfo.is_empty() => {
+            if owner.bytes().all(|b| b.is_ascii_digit()) {
+                return GitRepository::Unknown;
+            }
+            hosted_repository(host, &format!("{owner}{path}"))
+        }
+        _ => GitRepository::Unknown,
+    }
+}
+
+fn hosted_repository(host: &'static str, path: &str) -> GitRepository<'static> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |s: &&str| {
+        !matches!(*s, "" | "-" | "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let shape_ok = match host {
+        "gitlab.com" => segments.len() >= 2 && !path.contains("archive.tar.gz"),
+        _ => segments.len() == 2,
+    };
+    let Some((last, owner)) = segments.split_last() else {
+        return GitRepository::Unknown;
+    };
+    let project = last.strip_suffix(".git").unwrap_or(last);
+    if !shape_ok || !segments.iter().all(plain) || !plain(&project) {
+        return GitRepository::Unknown;
+    }
+    GitRepository::Hosted {
+        host,
+        user: owner.join("/"),
+        project: project.to_owned(),
+    }
+}
+
+fn git_spec_committish(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    let lower = spec.to_ascii_lowercase();
+    let is_git = lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || (!spec.starts_with(['@', '.', '/', '\\', '~'])
+            && !lower.contains(':')
+            && spec
+                .split('#')
+                .next()
+                .is_some_and(|repo| repo.contains('/')));
+    if !is_git {
+        return None;
+    }
+    Some(
+        spec.split_once('#')
+            .map_or("", |(_, committish)| committish),
+    )
+}
+
+impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the entry and its validated metadata accompany the resolved Git URL"
+    )]
+    pub(super) fn plan_git(
+        &mut self,
+        ctx: &PlanContext<'a>,
+        loc_str: &str,
+        entry: &LockfilePackage<'_>,
+        folder_name: String,
+        resolved: &str,
+        blocked: bool,
+        has_bundle_dependencies: bool,
+    ) -> Result<(), IneligibleReason> {
+        let PlanContext {
+            graph,
+            workspace_paths,
+            effective,
+            ..
+        } = *ctx;
+        let root_dependency = graph.edges_in.get(loc_str).is_some_and(|from| {
+            from.iter()
+                .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+        });
+        let checked = validate_git_entry(
+            loc_str,
+            resolved,
+            root_dependency,
+            effective,
+            graph.incoming_specs.get(loc_str),
+        );
+        if let Err(reason) = &checked {
+            self.sink.report(reason.clone())?;
+        }
+        if blocked || checked.is_err() {
+            if entry.has_install_script {
+                self.sink.unplanned_script_entry(|| UnplannedScriptEntry {
+                    path: loc_str.to_owned(),
+                    name: folder_name,
+                    version: entry.version.as_deref().map(str::to_owned),
+                    resolved: Some(resolved.to_owned()),
+                    in_bundle: entry.in_bundle,
+                });
+            }
+            return Ok(());
+        }
+        let optional_set = if entry.optional {
+            self.collect_optional_set(ctx, loc_str)
+        } else {
+            Vec::new()
+        };
+        self.nodes.push(PlannedNode {
+            path: loc_str.to_owned(),
+            bins: entry.normalized_bins(Some(&folder_name)),
+            name: folder_name,
+            version: entry.version.as_deref().map(str::to_owned),
+            kind: PlannedNodeKind::Git {
+                resolved: resolved.to_owned(),
+                integrity: entry.integrity.as_deref().map(str::to_owned),
+                root_dependency,
+            },
+            mutable: entry.has_install_script,
+            in_bundle: entry.in_bundle,
+            has_bundle_dependencies,
+            optional: entry.optional,
+            dev: entry.dev,
+            peer: entry.peer,
+            dev_optional: entry.dev_optional,
+            optional_set,
+        });
+        Ok(())
+    }
+}

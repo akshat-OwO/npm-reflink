@@ -1,0 +1,281 @@
+use super::*;
+
+#[derive(Debug)]
+pub struct EvaluatedDir {
+    pub decision: Eligibility,
+    pub config: Option<NpmConfig>,
+    pub lockfile_raw: Option<String>,
+    pub manifests: Option<ProjectManifests<'static>>,
+    pub argv: Vec<String>,
+    pub integrity_lookup: LookupStats,
+    pub resolvable: bool,
+    pub unresolvable_because: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IntegrityDirs {
+    pub store_dir: Option<PathBuf>,
+    pub cacache_dir: Option<PathBuf>,
+    pub fetch_misses: bool,
+    pub resolved_lockfile: Option<Arc<str>>,
+    pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
+}
+
+impl IntegrityDirs {
+    pub(super) fn lookup(
+        &self,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        config: &NpmConfig,
+    ) -> LocalLookup {
+        let store_root = self
+            .store_dir
+            .clone()
+            .or_else(|| {
+                env.get(crate::store::STORE_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)));
+        let cacache_dir = self
+            .cacache_dir
+            .clone()
+            .or_else(|| {
+                config
+                    .cache_dir(cwd, home)
+                    .map(|root| root.join(crate::cacache::CACACHE_DIR_NAME))
+            })
+            .or_else(|| {
+                home.map(|h| {
+                    h.join(crate::cacache::DEFAULT_NPM_CACHE_DIR_NAME)
+                        .join(crate::cacache::CACACHE_DIR_NAME)
+                })
+            });
+        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
+    }
+}
+
+pub fn evaluate_dir(
+    cwd: &Path,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> Eligibility {
+    evaluate_dir_with_context(cwd, None, raw_npm_argv, platform, env, home, runtime).decision
+}
+
+pub fn evaluate_dir_with_context(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> EvaluatedDir {
+    evaluate_dir_with_integrity_dirs(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        &IntegrityDirs::default(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the integrity lookup directories"
+)]
+pub fn evaluate_dir_with_integrity_dirs(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
+) -> EvaluatedDir {
+    evaluate_dir_skipping(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        dirs,
+        &BTreeSet::new(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the staging trees to skip"
+)]
+pub(crate) fn evaluate_dir_skipping(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
+    owned: &BTreeSet<String>,
+) -> EvaluatedDir {
+    evaluate_dir_in(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        dirs,
+        owned,
+        &mut FirstReason,
+    )
+}
+
+pub fn evaluate_dir_all_reasons(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+) -> (Vec<IneligibleReason>, EvaluatedDir) {
+    let (all, evaluated) = evaluate_dir_collect(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        &IntegrityDirs::default(),
+        &BTreeSet::new(),
+    );
+    (all.reasons, evaluated)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the public wrapper's arguments plus the integrity lookup directories and the \
+              staging trees to skip"
+)]
+pub(crate) fn evaluate_dir_collect(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    dirs: &IntegrityDirs,
+    owned: &BTreeSet<String>,
+) -> (AllReasons, EvaluatedDir) {
+    let mut all = AllReasons::default();
+    let evaluated = evaluate_dir_in(
+        cwd,
+        explicit_command,
+        raw_npm_argv,
+        platform,
+        env,
+        home,
+        runtime,
+        dirs,
+        owned,
+        &mut all,
+    );
+    if let Eligibility::Ineligible(stop) = &evaluated.decision {
+        let _ = all.report(stop.clone());
+    }
+    (all, evaluated)
+}
+
+pub(super) fn in_place_blocker(cwd: &Path, lockfile: &Lockfile<'_>) -> Option<&'static str> {
+    let packages = lockfile.packages.as_ref()?;
+    let orphans = match crate::extraneous::orphaned(packages) {
+        Ok(orphans) if orphans.is_empty() => return None,
+        Ok(orphans) => orphans,
+        Err(_) => return Some("the lockfile has extraneous entries npm can't install"),
+    };
+    let hidden = fs::read_to_string(cwd.join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)).ok()?;
+    orphans
+        .iter()
+        .any(|loc| serde_json::to_string(loc).is_ok_and(|key| hidden.contains(&format!("{key}:"))))
+        .then_some("the Hidden Lockfile lists extraneous entries npm never installs")
+}
+
+pub(super) fn install_flags_and_config_supported(
+    command: &str,
+    args: &CommandArgs,
+    config: &NpmConfig,
+) -> bool {
+    if InstallCommand::parse(command) != Some(InstallCommand::Install) {
+        return false;
+    }
+    let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
+    let mut cli = CliArgv {
+        args: &argv_refs,
+        command_at: args.command_at,
+        nopt: args.nopt,
+        normalized: None,
+    };
+    parse_cli_flags_in(
+        &mut FirstReason,
+        &mut cli,
+        config.defines_script_policy_keys(),
+        config.npm_major,
+    )
+    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, InstallCommand::Install))
+    .is_ok()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the loaded project inputs plus the integrity lookup context"
+)]
+pub(crate) fn evaluate_lockfile_raw(
+    cwd: &Path,
+    command: &str,
+    argv: &[&str],
+    config: &NpmConfig,
+    manifests: &ProjectManifests<'_>,
+    lockfile_raw: &str,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    dirs: &IntegrityDirs,
+) -> Result<Plan, IneligibleReason> {
+    let lockfile =
+        Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
+            detail: err.to_string(),
+        })?;
+    let mut lookup = dirs.lookup(cwd, env, home, config);
+    evaluate_inner(
+        command,
+        &mut CliArgv::plain(argv),
+        config,
+        &config.platform,
+        &lockfile,
+        Some(lockfile_raw),
+        dirs.resolved_key_orders.as_deref(),
+        manifests,
+        Some(cwd),
+        &mut FirstReason,
+        &mut lookup,
+        dirs.resolved_lockfile.is_some(),
+    )
+}
+
+mod load;
+use load::*;

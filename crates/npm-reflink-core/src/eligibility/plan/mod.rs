@@ -1,0 +1,262 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+pub enum Eligibility {
+    Eligible(Box<Plan>),
+    Ineligible(IneligibleReason),
+}
+
+impl Eligibility {
+    pub fn is_eligible(&self) -> bool {
+        matches!(self, Self::Eligible(_))
+    }
+
+    pub fn evaluate(
+        command: &str,
+        argv: &[&str],
+        config: &NpmConfig,
+        lockfile: &Lockfile<'_>,
+        manifests: &ProjectManifests<'_>,
+    ) -> Self {
+        Self::evaluate_for_platform(command, argv, config, &config.platform, lockfile, manifests)
+    }
+
+    pub fn evaluate_for_platform(
+        command: &str,
+        argv: &[&str],
+        config: &NpmConfig,
+        platform: &Platform,
+        lockfile: &Lockfile<'_>,
+        manifests: &ProjectManifests<'_>,
+    ) -> Self {
+        match evaluate_inner(
+            command,
+            &mut CliArgv::plain(argv),
+            config,
+            platform,
+            lockfile,
+            None,
+            None,
+            manifests,
+            None,
+            &mut FirstReason,
+            &mut NoLookup,
+            false,
+        ) {
+            Ok(plan) => Self::Eligible(Box::new(plan)),
+            Err(reason) => Self::Ineligible(reason),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub command: InstallCommand,
+    pub lockfile_version: u32,
+    #[serde(default)]
+    pub install_strategy: InstallStrategy,
+    pub ignore_scripts: bool,
+    #[serde(default = "default_true")]
+    pub rebuild_bundle: bool,
+    #[serde(default)]
+    pub foreground_scripts: bool,
+    #[serde(default)]
+    pub strict_allow_scripts: bool,
+    #[serde(default)]
+    pub dangerously_allow_all_scripts: bool,
+    #[serde(default = "default_true")]
+    pub color: bool,
+    #[serde(default = "default_loglevel")]
+    pub loglevel: String,
+    #[serde(default = "default_true")]
+    pub progress: bool,
+    #[serde(default)]
+    pub timing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_shell: Option<String>,
+    #[serde(default)]
+    pub npm_umask: u32,
+    #[serde(default)]
+    pub legacy_peer_deps: bool,
+    pub omit: BTreeSet<OmitType>,
+    pub platform: Platform,
+    pub nodes: Vec<PlannedNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Box<crate::linked::LinkedPlanMeta>>,
+    #[serde(skip)]
+    pub prefetch: BTreeMap<String, PrefetchSpec>,
+    #[serde(skip)]
+    pub registry_manifests: BTreeMap<String, RegistryManifest>,
+    #[serde(skip)]
+    pub integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    #[serde(skip)]
+    pub omitted: BTreeSet<String>,
+    #[serde(skip)]
+    pub inert: BTreeSet<String>,
+    #[serde(skip)]
+    pub deprecations: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    #[serde(skip)]
+    pub config_warnings: Vec<ConfigWarning>,
+    #[serde(skip)]
+    pub lockfile_save: Option<Box<LockfileSave>>,
+    #[serde(skip)]
+    pub noop_lockfile_save: Option<Box<LockfileSave>>,
+    #[serde(skip)]
+    pub has_unnormalized_bins: bool,
+    #[serde(skip)]
+    pub(crate) node_constructor_normalizes_bin: bool,
+    #[serde(skip)]
+    pub(crate) raw_bin_diff_checks: Box<[(String, String)]>,
+    #[serde(skip)]
+    pub orphaned_extraneous: Vec<String>,
+    #[serde(skip)]
+    pub materialize_bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>>,
+    #[serde(skip)]
+    pub(crate) link_target_bins: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
+    #[serde(skip)]
+    pub(crate) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    #[serde(skip)]
+    pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    #[serde(skip)]
+    pub(crate) workspace_entry_text: EntryTexts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntryTexts {
+    buf: String,
+    ends: Vec<(usize, usize)>,
+}
+
+impl EntryTexts {
+    pub(super) fn push(&mut self, loc: &str, text: &str) {
+        self.buf.push_str(loc);
+        let loc_end = self.buf.len();
+        self.buf.push_str(text);
+        self.ends.push((loc_end, self.buf.len()));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(loc_end, end)| {
+            let item = (&self.buf[start..loc_end], &self.buf[loc_end..end]);
+            start = end;
+            item
+        })
+    }
+}
+
+pub(crate) fn normalizes_bin_on_materialize(node: &PlannedNode) -> bool {
+    matches!(
+        node.kind,
+        PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. }
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LockfileSaveReason {
+    ExtraneousPrune,
+    NormalizedBin,
+    TopEntry,
+    #[default]
+    FormatMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockfileSave {
+    pub file: String,
+    pub contents: String,
+    #[serde(skip)]
+    pub(crate) reason: LockfileSaveReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceLinkBins {
+    pub(crate) bins: BTreeMap<String, String>,
+    pub(crate) linked: bool,
+}
+
+static NO_BINS: BTreeMap<String, String> = BTreeMap::new();
+
+impl Plan {
+    pub(crate) fn linked_bins<'a>(&'a self, node: &'a PlannedNode) -> &'a BTreeMap<String, String> {
+        match self.workspace_link_bins.get(&node.path) {
+            Some(link) if link.linked => &link.bins,
+            Some(_) => &NO_BINS,
+            None => &node.bins,
+        }
+    }
+
+    pub(crate) fn bin_path_bins<'a>(
+        &'a self,
+        node: &'a PlannedNode,
+    ) -> &'a BTreeMap<String, String> {
+        self.workspace_link_bins
+            .get(&node.path)
+            .map_or(&node.bins, |link| &link.bins)
+    }
+
+    pub fn in_place_lockfile_save(
+        &self,
+        lockfile_raw: &str,
+        materialized: &BTreeSet<&str>,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<Option<LockfileSave>, String> {
+        let edits: BTreeMap<String, Option<BTreeMap<String, String>>> = self
+            .materialize_bin_edits
+            .iter()
+            .filter(|(loc, _)| materialized.contains(loc.as_str()))
+            .map(|(loc, edit)| (loc.clone(), edit.clone()))
+            .collect();
+        let noop = self.noop_lockfile_save.as_deref();
+        if edits.is_empty() {
+            return Ok(noop.cloned());
+        }
+        let Some(fresh) = self.lockfile_save.as_deref() else {
+            return Err("a `bin` edit without a lockfile save".to_owned());
+        };
+        let base = noop.map_or(lockfile_raw, |save| save.contents.as_str());
+        let base = base.strip_prefix('\u{feff}').unwrap_or(base);
+        let contents = crate::extraneous::edit_lockfile_bins(base, &edits, format.newline())?;
+        Ok(Some(LockfileSave {
+            file: fresh.file.clone(),
+            contents,
+            reason: fresh.reason,
+        }))
+    }
+
+    pub fn is_linked(&self) -> bool {
+        self.install_strategy == InstallStrategy::Linked && self.linked.is_some()
+    }
+
+    pub fn source_lockfile_path<'a>(&'a self, node_path: &'a str) -> &'a str {
+        self.linked
+            .as_ref()
+            .and_then(|l| l.source_lockfile_paths.get(node_path))
+            .map(String::as_str)
+            .unwrap_or(node_path)
+    }
+
+    pub fn is_store_link(&self, node_path: &str) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|l| l.store_links.contains(node_path))
+    }
+
+    pub fn store_node_modules_dir(&self, node_path: &str) -> Option<&str> {
+        self.linked
+            .as_ref()
+            .and_then(|l| l.store_node_modules_dirs.get(node_path))
+            .map(String::as_str)
+    }
+}
+
+mod node;
+pub use node::*;
