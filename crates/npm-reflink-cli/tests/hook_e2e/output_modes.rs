@@ -1,0 +1,182 @@
+use super::*;
+
+#[test]
+fn hook_output_modes_silent_quiet_json_and_tty() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let hook_cmd = |dir: &Path, debug: bool| {
+        hooked_npm_cmd(
+            dir,
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            debug,
+        )
+    };
+    let _reg = create_warm_fixture(proj.path(), cache.path(), serde_json::Value::Null);
+
+    for extra in [
+        vec!["ci", "--no-audit", "--no-fund", "--silent"],
+        vec!["ci", "--no-audit", "--no-fund", "-s"],
+        vec!["ci", "--no-audit", "--no-fund", "--loglevel=silent"],
+    ] {
+        let out = hook_cmd(proj.path(), true).args(&extra).output().unwrap();
+        assert!(out.status.success(), "{extra:?} failed");
+        assert!(
+            stderr_str(&out).contains("[npm-reflink] fast-path status=done"),
+            "{extra:?} should still run Fast-Path"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "{extra:?} must emit empty stdout"
+        );
+    }
+
+    let env_silent = hook_cmd(proj.path(), true)
+        .env("npm_config_loglevel", "silent")
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(env_silent.status.success());
+    assert!(stderr_str(&env_silent).contains("[npm-reflink] fast-path status=done"));
+    assert_eq!(String::from_utf8_lossy(&env_silent.stdout), "");
+
+    let quiet_out = hook_cmd(proj.path(), true)
+        .args(["ci", "--no-audit", "--no-fund", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(quiet_out.status.success());
+    assert!(stderr_str(&quiet_out).contains("[npm-reflink] fast-path status=done"));
+    let quiet_stdout = String::from_utf8_lossy(&quiet_out.stdout);
+    assert!(
+        quiet_stdout.starts_with("\nadded 3 packages in "),
+        "unexpected --quiet stdout: {quiet_stdout:?}"
+    );
+    assert!(!quiet_stdout.contains("(npm-reflink)"));
+
+    for (args, env_json) in [
+        (vec!["ci", "--no-audit", "--no-fund", "--json"], false),
+        (vec!["ci", "--no-audit", "--no-fund"], true),
+    ] {
+        let mut cmd = hook_cmd(proj.path(), false);
+        if env_json {
+            cmd.env("npm_config_json", "true");
+        }
+        let out = cmd.args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "json mode ({args:?}, env={env_json}) failed: {}",
+            stderr_str(&out)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected valid npm JSON output ({e}): {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(parsed["added"], 3);
+    }
+
+    #[cfg(unix)]
+    {
+        let tty_cmd = |extra: &[&str], no_color: bool| {
+            let mut c = hook_cmd(proj.path(), false);
+            c.args(["ci", "--no-audit", "--no-fund"]).args(extra);
+            c.env_remove("NO_COLOR")
+                .env_remove("FORCE_COLOR")
+                .env_remove("npm_config_color")
+                .env_remove("NPM_CONFIG_COLOR")
+                .env("TERM", "xterm-256color");
+            if no_color {
+                c.env("NO_COLOR", "1");
+            }
+            c
+        };
+        let strip_ansi = |text: &str| {
+            let mut out = String::new();
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                    for next in chars.by_ref() {
+                        if next.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else if ch != '\r' {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+        if let Some(tty_out) = run_in_pty(&tty_cmd(&[], false)) {
+            assert!(tty_out.status.success());
+            let raw = String::from_utf8_lossy(&tty_out.stdout);
+            let text = strip_ansi(&raw);
+            for expected in [
+                "⣤⣶⣿⣿⣶⣆",
+                "npm-reflink v",
+                " · fast path",
+                "3 packages installed [",
+                "· 3 from store · 0 downloaded",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "TTY UI lacks {expected:?}: {text:?}"
+                );
+            }
+            assert!(
+                text.lines().any(|l| l.starts_with("+ ") && l.contains('@')),
+                "TTY UI lists direct dependencies: {text:?}"
+            );
+            assert!(
+                !text.contains("added 3 packages"),
+                "the UI replaces npm's summary line: {text:?}"
+            );
+            assert!(
+                raw.contains("\u{1b}[38;5;132m"),
+                "the mark is plum: {raw:?}"
+            );
+
+            let quiet = run_in_pty(&tty_cmd(&["--quiet"], false)).unwrap();
+            assert!(quiet.status.success());
+            let quiet_text = strip_ansi(&String::from_utf8_lossy(&quiet.stdout));
+            assert!(
+                quiet_text.contains("npm-reflink v") && quiet_text.contains("3 packages installed"),
+                "TTY --quiet keeps the full UI: {quiet_text:?}"
+            );
+
+            let no_color = run_in_pty(&tty_cmd(&[], true)).unwrap();
+            assert!(no_color.status.success());
+            let no_color_raw = String::from_utf8_lossy(&no_color.stdout);
+            assert!(
+                no_color_raw.contains("npm-reflink v") && !no_color_raw.contains("\u{1b}["),
+                "NO_COLOR turns color off: {no_color_raw:?}"
+            );
+
+            for silent_flag in ["--silent", "--loglevel=silent"] {
+                let tty_silent = run_in_pty(&tty_cmd(&[silent_flag], false)).unwrap();
+                assert!(tty_silent.status.success());
+                let silent_text = strip_ansi(&String::from_utf8_lossy(&tty_silent.stdout));
+                let lines: Vec<&str> = silent_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                assert_eq!(lines.len(), 1, "TTY {silent_flag}: {silent_text:?}");
+                assert!(
+                    lines[0].starts_with("npm-reflink: 3 packages installed ["),
+                    "TTY {silent_flag} shows the one-line form: {silent_text:?}"
+                );
+            }
+        }
+    }
+}

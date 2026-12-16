@@ -1,0 +1,56 @@
+#[cfg(test)]
+#[path = "../common/mod.rs"]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+use common::*;
+use tempfile::TempDir;
+
+#[cfg(test)]
+mod support;
+
+#[cfg(test)]
+mod activation;
+
+#[cfg(test)]
+mod parity;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod pty;
+
+#[cfg(test)]
+mod output_modes;
+
+#[cfg(test)]
+mod root_scripts;
+
+#[cfg(test)]
+mod script_policy;
+
+#[cfg(test)]
+mod dependency_scripts;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod interrupts;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod entry_modes;
+
+#[cfg(test)]
+mod npm_checks;
+
+#[cfg(test)]
+mod resolution_wrappers;
+
+#[cfg(unix)]
+use pty::*;
+use support::*;

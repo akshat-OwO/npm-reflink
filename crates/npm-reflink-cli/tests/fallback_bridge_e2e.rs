@@ -1,6 +1,3 @@
-//! End-to-end tests of bridging on npm's path: when the Fast-Path falls back, packages whose
-//! lockfile entry has no SHA-512 (no integrity, or only `sha1-`) still reach the Package Store,
-//! the integrity memo, and the build cache, so the next Fast-Path Install serves them all.
 #![cfg(unix)]
 
 #[cfg(test)]
@@ -19,28 +16,20 @@ use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 use tempfile::TempDir;
 
-/// Appends the running package's name to `$FIXTURE_LOG`, then writes `out/built.txt`.
 #[cfg(test)]
 const BUILD_JS: &str = "require('node:fs').appendFileSync(process.env.FIXTURE_LOG, \
                         require('./package.json').name + '\\n');\n\
                         require('node:fs').mkdirSync('out');\n\
                         require('node:fs').writeFileSync('out/built.txt', 'built\\n');\n";
 
-/// How a package's lockfile entry records where it came from.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lock {
-    /// `resolved` and a SHA-512 `integrity`, as npm writes today.
     Sha512,
-    /// `resolved` and no `integrity`.
     Resolved,
-    /// Neither: npm asks the packument, which has `dist.integrity`.
     Bare,
-    /// Neither, and the packument has only `dist.shasum`, as for packages published long ago.
     BareShasum,
-    /// `resolved` and a `sha1-` `integrity`, as npm 5 and older wrote.
     Sha1,
-    /// A `sha1-` `integrity` and no `resolved`.
     Sha1Bare,
 }
 
@@ -94,8 +83,6 @@ impl Pkg {
     }
 }
 
-/// The fixture: one package per lockfile shape, the build candidates among them, and a SHA-512
-/// package with install scripts whose dependency has no integrity, so its build key covers it.
 #[cfg(test)]
 fn fixture() -> Vec<Pkg> {
     let none = json!({});
@@ -116,7 +103,6 @@ fn fixture() -> Vec<Pkg> {
     ]
 }
 
-/// Serves each package's packument and tarball.
 #[cfg(test)]
 fn start_registry(pkgs: &[Pkg]) -> LocalTarballRegistry {
     let pkgs: Vec<(String, Value, Vec<u8>, Integrity, Sha1Digest, Lock)> = pkgs
@@ -162,7 +148,6 @@ fn start_registry(pkgs: &[Pkg]) -> LocalTarballRegistry {
     })
 }
 
-/// Isolated scratch space, Package Store, hook, script log, and registry for one test.
 #[cfg(test)]
 struct Env {
     root: TempDir,
@@ -194,7 +179,6 @@ impl Env {
         self.root.path().join(name)
     }
 
-    /// Writes a project depending on every fixture package, with its lockfile.
     fn project(&self, name: &str, npmrc: &str) -> PathBuf {
         let dir = self.path(name);
         fs::create_dir_all(&dir).unwrap();
@@ -271,8 +255,6 @@ impl Env {
     }
 
     fn with_env(&self, mut cmd: Command, args: &[&str]) -> Command {
-        // The gyp in node-gyp 11.0 (npm 11.0 and 11.1) writes the `Makefile` regeneration
-        // dependencies in Python set order, so two builds match only with a fixed hash seed.
         cmd.env("FIXTURE_LOG", &self.log)
             .env("PYTHONHASHSEED", "0")
             .env_remove("NPM_REFLINK_BUILD_CACHE")
@@ -286,8 +268,6 @@ impl Env {
         self.with_env(cmd, &[]).output().unwrap()
     }
 
-    /// A hooked `npm ci` with an empty npm cache. The cache path stays the same, since npm's
-    /// configuration is part of a build key.
     fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
         let cache = self.path("npm-cache");
         if cache.exists() {
@@ -318,7 +298,6 @@ impl Env {
         names
     }
 
-    /// The hex names of the Package Store's Store Entries.
     fn store_entries(&self) -> Vec<String> {
         store_entry_dirs(&self.store)
             .iter()
@@ -329,7 +308,6 @@ impl Env {
             .collect()
     }
 
-    /// The keys of the integrity memo's records.
     fn memo_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = integrity_memo_files(&self.store)
             .iter()
@@ -355,11 +333,6 @@ fn skip(test: &str) -> bool {
     false
 }
 
-/// A cold install that falls back to npm's path puts every package without a SHA-512 in its
-/// lockfile entry into the Package Store and integrity memo (finishing after npm exits), and saves the
-/// builds of those with install scripts (and of a package depending on one) under the keys the
-/// Fast-Path computes. The next Fast-Path Install, even with an empty npm cache, then serves every
-/// package from the Package Store and every build from the build cache, as plain npm would install.
 #[test]
 fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     let test = "fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path";
@@ -375,9 +348,6 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     assert_eq!(env.script_runs(), env.scripted_names());
     fs::remove_file(&env.log).unwrap();
 
-    // 1. Cold: nothing is cached, so the Fast-Path can't learn the missing digests and falls
-    //    back. npm downloads and extracts every package, and the worker bridges each one without
-    //    a SHA-512 from npm's fresh `_cacache`.
     let cold = env.project("cold", "");
     let out = env.hooked(&cold, &[]);
     assert_ok(&out, "cold hooked npm ci");
@@ -417,7 +387,6 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
         sha1("nr-sha1-built"),
     ];
     want.sort();
-    // npm doesn't wait for bridging: the worker finishes it after npm exits.
     let bridged = || {
         let entries = env.store_entries();
         env.pkgs.iter().all(|p| entries.contains(&p.sha512.hex())) && env.memo_keys() == want
@@ -442,8 +411,6 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     );
     fs::remove_file(&env.log).unwrap();
 
-    // 2. Warm, with another empty npm cache: the memo supplies every digest, the Package Store
-    //    every package, and the build cache every build, so nothing is downloaded or rebuilt.
     let warm = env.project("warm", "");
     let out = env.hooked(&warm, &[]);
     assert_ok(&out, "warm hooked npm ci");

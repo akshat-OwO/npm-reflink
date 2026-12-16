@@ -1,7 +1,3 @@
-//! End-to-end tests of `enable`, `disable`, `status`, `gc`, and `doctor` against a temporary
-//! `HOME`, and of commands whose stdout or stderr reader has gone away. The child environment is
-//! cleared so the real profiles and store are never touched.
-
 #[cfg(test)]
 mod common;
 
@@ -29,7 +25,6 @@ impl Sandbox {
         Self { _tmp: tmp, home }
     }
 
-    /// Runs the binary in a sandbox with explicit settings and optional LLVM profiling.
     fn run(&self, args: &[&str], vars: &[(&str, &Path)]) -> Output {
         let mut cmd = Command::new(bin_path());
         cmd.args(args)
@@ -38,8 +33,6 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "/bin/zsh");
-        // Without LLVM's output path the instrumented CLI writes default.profraw
-        // into the sandbox, and the coverage report misses the child process.
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", profile);
         }
@@ -107,18 +100,15 @@ fn enable_twice_then_disable_restores_original_bytes() {
     let home = &sb.home;
     let zdot = home.join("zdot");
     fs::create_dir(&zdot).unwrap();
-    // No trailing newline, an existing NODE_OPTIONS export, and private permissions.
     let zshrc = b"export NODE_OPTIONS=\"--max-old-space-size=4096\"\nalias ll='ls -l'".to_vec();
     fs::write(zdot.join(".zshrc"), &zshrc).unwrap();
     fs::set_permissions(zdot.join(".zshrc"), fs::Permissions::from_mode(0o600)).unwrap();
-    // `.bashrc` lives in a dotfiles repo behind a symlink.
     let dotfiles = home.join("dotfiles");
     fs::create_dir(&dotfiles).unwrap();
     let bashrc = b"# bash\nexport NODE_OPTIONS=--trace-warnings\n".to_vec();
     fs::write(dotfiles.join("bashrc"), &bashrc).unwrap();
     std::os::unix::fs::symlink("dotfiles/bashrc", home.join(".bashrc")).unwrap();
     fs::create_dir_all(home.join(".config/fish")).unwrap();
-    // A home `.zshrc` that ZDOTDIR shadows must not be edited by `enable`.
     fs::write(home.join(".zshrc"), "# shadowed\n").unwrap();
 
     let vars = [("ZDOTDIR", zdot.as_path())];
@@ -156,7 +146,6 @@ fn enable_twice_then_disable_restores_original_bytes() {
     );
     assert_eq!(fs::read(zdot.join(".zshrc")).unwrap(), after_first);
 
-    // With the exported value in the environment, `status` sees the hook as active.
     let node_options = format!("--max-old-space-size=4096 --require {}", hook.display());
     let status = sb.ok(&["status"], &[("NODE_OPTIONS", Path::new(&node_options))]);
     assert!(status.contains("Hook:     active"), "{status}");
@@ -176,7 +165,6 @@ fn enable_twice_then_disable_restores_original_bytes() {
     );
     assert_eq!(mode(&zdot.join(".zshrc")), 0o600);
     assert!(!home.join(".config/fish/conf.d/npm-reflink.fish").exists());
-    // `disable` leaves the hook itself in place and never leaves temp files behind.
     assert!(hook.is_file());
     for dir in [&zdot, &dotfiles, &home.join(".config/fish/conf.d")] {
         for entry in fs::read_dir(dir).unwrap() {
@@ -254,7 +242,6 @@ fn doctor_runs_against_the_sandbox() {
     assert!(out.contains("  filesystem    store <-> ~: "), "{out}");
 }
 
-/// The write end of a pipe whose read end is already closed: every write fails with `EPIPE`.
 #[cfg(test)]
 fn closed_pipe() -> Stdio {
     let (reader, writer) = std::io::pipe().unwrap();
@@ -262,8 +249,6 @@ fn closed_pipe() -> Stdio {
     Stdio::from(writer)
 }
 
-/// A command with a sandboxed `HOME` and Package Store, inheriting only LLVM profiling. With
-/// `runtime`, it runs `plan` or `fast-path` for the `multi-blocker` fixture with a fake Node/npm.
 #[cfg(test)]
 fn sandboxed(home: &Path, args: &[&str], runtime: bool) -> Command {
     let mut cmd = Command::new(bin_path());
@@ -292,8 +277,6 @@ fn sandboxed(home: &Path, args: &[&str], runtime: bool) -> Command {
     cmd
 }
 
-/// Commands whose stdout or stderr reader has gone away (`npm-reflink plan | head -1`) finish
-/// with their own exit code instead of panicking with 101 (issue #46).
 #[test]
 fn commands_handle_closed_stdout_and_stderr_cleanly() {
     let sb = Sandbox::new();
@@ -304,7 +287,6 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
         assert!(!stderr.contains("panicked"), "{what} panicked:\n{stderr}");
     };
 
-    // Human output on a closed stdout.
     let out = sandboxed(home, &["plan", "--all-reasons"], true)
         .stdout(closed_pipe())
         .output()
@@ -313,7 +295,6 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty(), "{out:?}");
 
-    // A JSON answer on a closed stdout.
     let out = sandboxed(home, &["fast-path"], true)
         .stdout(closed_pipe())
         .output()
@@ -321,7 +302,6 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
     assert_no_panic("fast-path", &out);
     assert_eq!(out.status.code(), Some(0));
 
-    // `NPM_REFLINK_DEBUG=1` timing lines go to a closed stderr; the answer still reaches stdout.
     let out = sandboxed(home, &["fast-path"], true)
         .env("NPM_REFLINK_DEBUG", "1")
         .stderr(closed_pipe())
@@ -331,7 +311,6 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
     let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["status"], "fallback", "{answer}");
 
-    // An error reported only on a closed stderr keeps its exit code.
     let mut child = sandboxed(
         home,
         &["rollback-publication", "--cwd", ".", "--command", "bogus"],

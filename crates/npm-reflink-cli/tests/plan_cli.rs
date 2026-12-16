@@ -1,6 +1,3 @@
-//! `npm-reflink plan` and the progress display `npm-reflink fast-path` draws on `--progress-fd`
-//! for `hook.cjs`.
-
 #[cfg(test)]
 mod common;
 
@@ -68,11 +65,9 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     assert_eq!(monorepo["status"], "eligible");
     assert_eq!(monorepo, run("workspace-monorepo", &["ci", "--no-audit"]));
 
-    // TypeScript's root `overrides` hold for its locked tree.
     let ts = run("typescript", &["ci", "--no-audit"]);
     assert_eq!(ts["status"], "eligible");
 
-    // With no `--node`/`--npm-dir` and nothing on PATH, npm's config files are unknown.
     let unknown = run_with("workspace-monorepo", &["ci"], false);
     assert_eq!(unknown["detail"]["reason"], "unknown_npm_runtime");
 
@@ -89,8 +84,6 @@ fn plan_subcommand_outputs_deterministic_json_for_fixtures() {
     assert_eq!(out_of_sync["detail"]["reason"], "manifest_out_of_sync");
 }
 
-/// Runs `npm-reflink <subcommand> --cwd <fixture> ... -- ci` with a fake runtime and empty npm
-/// config.
 #[cfg(test)]
 fn run_isolated(subcommand: &[&str], fixture: &str, debug: bool) -> Output {
     let home = TempDir::new().unwrap();
@@ -132,14 +125,12 @@ fn run_isolated(subcommand: &[&str], fixture: &str, debug: bool) -> Output {
 
 #[test]
 fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
-    // Default `plan`: only the first reason, as before.
     let first: serde_json::Value =
         serde_json::from_slice(&run_isolated(&["plan"], "multi-blocker", false).stdout).unwrap();
     assert_eq!(first["status"], "ineligible");
     assert_eq!(first["detail"]["reason"], "unsupported_config_option");
     assert_eq!(first["detail"]["key"], "bin-links");
 
-    // `--all-reasons --json`: every reason with every lockfile path, byte-for-byte stable.
     let json_out = run_isolated(&["plan", "--all-reasons", "--json"], "multi-blocker", false);
     assert_eq!(
         json_out.stdout,
@@ -178,7 +169,6 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
     }
     assert_eq!(summary, expected);
 
-    // Human output groups lockfile paths: a count plus the first five.
     let human =
         String::from_utf8(run_isolated(&["plan", "--all-reasons"], "multi-blocker", false).stdout)
             .unwrap();
@@ -197,7 +187,6 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
          node_modules/no-meta-d, node_modules/no-meta-e, and 2 more\n"
     );
 
-    // An eligible project.
     let eligible: serde_json::Value = serde_json::from_slice(
         &run_isolated(&["plan", "--all-reasons", "--json"], "typescript", false).stdout,
     )
@@ -208,8 +197,6 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
     );
 }
 
-/// A project without dependencies: every Fast-Path run of it is `done`, right after reading the
-/// lockfile.
 #[cfg(unix)]
 #[cfg(test)]
 fn dependency_free_project() -> TempDir {
@@ -234,8 +221,6 @@ fn dependency_free_project() -> TempDir {
     project
 }
 
-/// Runs `fast-path` with its display on its own stderr (descriptor 2), as the hook passes its
-/// stderr as descriptor 3.
 #[cfg(unix)]
 #[cfg(test)]
 fn run_with_display(project: &Path, display_args: &[&str], npmrc: &str) -> Output {
@@ -264,8 +249,6 @@ fn run_with_display(project: &Path, display_args: &[&str], npmrc: &str) -> Outpu
         .unwrap()
 }
 
-/// The display shows each step at once when the run started long ago, nothing before 200 ms or
-/// when npm hides progress, and leaves out the steps a resumed run showed before.
 #[cfg(unix)]
 #[test]
 fn fast_path_progress_fd_reports_steps_and_honors_hide_and_resume() {
@@ -283,7 +266,6 @@ fn fast_path_progress_fd_reports_steps_and_honors_hide_and_resume() {
         .collect();
     assert_eq!(steps, ["Read lockfile · 0 packages"]);
     assert_eq!(report["printed"], 1, "{report}");
-    // Each step on its own line, and no live line left behind.
     let drawn = String::from_utf8_lossy(&out.stderr);
     let lines: Vec<&str> = drawn
         .split('\n')
@@ -301,7 +283,6 @@ fn fast_path_progress_fd_reports_steps_and_honors_hide_and_resume() {
         "{drawn:?}"
     );
 
-    // Started a minute from now: the steps go to the hook, which prints them if it shows.
     let later = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -314,7 +295,6 @@ fn fast_path_progress_fd_reports_steps_and_honors_hide_and_resume() {
     assert_eq!(json["progressReport"]["steps"].as_array().unwrap().len(), 1);
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 
-    // `progress=false` or `loglevel=silent`: nothing at all, and the hook is told.
     for npmrc in ["progress=false\n", "loglevel=silent\n"] {
         let out = run_with_display(project.path(), &["--progress-since", "0"], npmrc);
         let json = parse_single_json_stdout(&out);
@@ -326,7 +306,6 @@ fn fast_path_progress_fd_reports_steps_and_honors_hide_and_resume() {
         }
     }
 
-    // The run after a prefetch leaves out reading the lockfile, which the first run showed.
     let out = run_with_display(
         project.path(),
         &["--progress-since", "0", "--progress-resumed"],

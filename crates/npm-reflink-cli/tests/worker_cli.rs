@@ -1,5 +1,3 @@
-//! `npm-reflink worker` NDJSON protocol tests against the real binary.
-
 #[cfg(test)]
 mod common;
 
@@ -55,7 +53,6 @@ impl Worker {
         stdin.flush().unwrap();
     }
 
-    /// Reads `n` responses; every stdout line must be a JSON object.
     fn recv(&mut self, n: usize) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
         for _ in 0..n {
@@ -77,7 +74,6 @@ impl Worker {
         self.recv(1).into_values().next().unwrap()
     }
 
-    /// Closes stdin and asserts the worker exits successfully without further output.
     fn finish(mut self) {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -166,7 +162,6 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
 
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
 
-    // Pipelined requests are all answered, in any order.
     let requests = [
         json!({"id": 1, "op": "extract", "integrity": plain.to_sri(), "dest": nm.join("plain"), "mutable": false}),
         json!({"id": 2, "op": "extract", "integrity": unknown.to_sri(), "dest": nm.join("unknown")}),
@@ -200,8 +195,6 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
         b"module.exports = 1;\n"
     );
 
-    // An empty dest (created by npm) is replaced; a dest holding only a concurrently extracted
-    // `node_modules` receives the package next to it.
     let empty = nm.join("empty");
     fs::create_dir(&empty).unwrap();
     let nested = nm.join("nested");
@@ -217,7 +210,6 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     }
     assert!(nested.join("node_modules/child/package.json").is_file());
 
-    // A dest with other content is left for npm to extract.
     let occupied = nm.join("occupied");
     fs::create_dir(&occupied).unwrap();
     fs::write(occupied.join("stale.js"), "stale").unwrap();
@@ -234,9 +226,6 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
 
     #[cfg(unix)]
     {
-        // Materialized packages look like pacote's output (or, on non-CoW filesystems, are
-        // read-only hardlinks into the store), and npm's `chmod +x` on a bin target never
-        // reaches a hardlinked Store Entry file.
         for dest in [nm.join("plain"), empty.clone(), nested.clone()] {
             let index = dest.join("index.js");
             let expected = if nlink(&index) > 1 { 0o444 } else { 0o644 };
@@ -259,7 +248,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     let (tgz, bridged) = pkg_tgz("bridged", "", &[("index.js", b"1\n", 0o644)]);
     write_cacache_blob(&cache, &bridged, &tgz);
 
-    // `src` stands in for npm's own extraction of a package whose tarball is not in `_cacache`.
     let copied = Integrity::from_sha512_bytes([1; 64]);
     let src = tmp.path().join("extracted/copied");
     fs::create_dir_all(src.join("lib")).unwrap();
@@ -276,7 +264,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     let nested = Integrity::from_sha512_bytes([2; 64]);
     let (_, missing) = pkg_tgz("missing", "", &[("index.js", b"2\n", 0o644)]);
     let (_, corrupt) = pkg_tgz("corrupt", "", &[("index.js", b"3\n", 0o644)]);
-    // A blob under `corrupt`'s digest whose bytes are another tarball's.
     write_cacache_blob(&cache, &corrupt, &tgz);
 
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
@@ -288,8 +275,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
         "the cached tarball wins over src"
     );
 
-    // `ingest-cached` reads only npm's `_cacache`: without a usable blob it publishes nothing,
-    // even when a directory sits where `ingest` would copy from.
     let resp =
         worker.call(&json!({"id": "a2", "op": "ingest-cached", "integrity": bridged.to_sri()}));
     assert_eq!(resp, json!({"id": "a2", "ok": true, "ingested": "present"}));
@@ -334,7 +319,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     let resp = worker
         .call(&json!({"id": "e", "op": "extract", "integrity": copied.to_sri(), "dest": dest}));
     assert_eq!(resp["hit"], true, "{resp}");
-    // Same paths, contents, and modes, allowing read-only hardlinks on non-CoW filesystems.
     assert_trees_match_npm(&snapshot_tree(&src), &snapshot_tree(&dest), false);
     let resp = worker.call(&json!({"id": "f", "op": "extract", "integrity": nested.to_sri(), "dest": tmp.path().join("project/node_modules/nested")}));
     assert_eq!(resp["hit"], false, "{resp}");
@@ -344,8 +328,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     worker.finish();
 }
 
-/// A pre-populated store the worker can only read or traverse still serves hits under the Store
-/// Lock.
 #[cfg(unix)]
 #[test]
 fn worker_serves_a_read_only_store() {
@@ -364,12 +346,10 @@ fn worker_serves_a_read_only_store() {
     let set_mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o555);
     if fs::write(store.join("probe"), b"").is_ok() {
-        // Running as root ignores the mode bits.
         set_mode(0o755);
         return;
     }
     set_mode(0o755);
-    // A read-only root, then a search-only root that cannot even be listed.
     for (n, mode) in [0o555, 0o111].into_iter().enumerate() {
         set_mode(mode);
         let mut worker = Worker::spawn(&store, &tmp.path().join("empty/_cacache"));
@@ -396,8 +376,6 @@ fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
 
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
 
-    // Reject malformed requests without publishing a destination or poisoning the
-    // protocol. A ping and a concurrent batch on this same worker must still succeed.
     worker.send("{not json");
     let resp = worker.recv(1);
     assert_eq!(resp["null"]["ok"], false);
@@ -484,7 +462,6 @@ fn worker_builds_packument_index_sync_and_deferred() {
 
     let mut worker = Worker::spawn(&store, &cacache);
 
-    // Synchronous build returns `built`, then `present`.
     let resp = worker.call(&json!({
         "id": 1,
         "op": "packument-index",
@@ -504,7 +481,6 @@ fn worker_builds_packument_index_sync_and_deferred() {
     }));
     assert_eq!(resp, json!({ "id": 2, "ok": true, "indexed": "present" }));
 
-    // Deferred build acknowledges immediately and completes once stdin closes.
     let resp = worker.call(&json!({
         "id": 3,
         "op": "packument-index",
@@ -513,8 +489,6 @@ fn worker_builds_packument_index_sync_and_deferred() {
     }));
     assert_eq!(resp, json!({ "id": 3, "ok": true, "queued": true }));
 
-    // A later request for the same digest supplies the usable cache path.
-    // It must not cancel the earlier request to repair an existing index.
     let index = pstore.index_path(&int1);
     let original = fs::read(&index).unwrap();
     fs::remove_file(&index).unwrap();
@@ -531,7 +505,6 @@ fn worker_builds_packument_index_sync_and_deferred() {
     }
     assert_eq!(fs::read(&index).unwrap(), b"corrupt");
 
-    // `ingest-packument` decodes a gzipped body, writes the blob and its index, and deletes src.
     let body = br#"{"name":"ingested-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"ingested-pkg","version":"1.0.0"}}}"#;
     let src_gz = tmp.path().join("valid.gz");
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

@@ -1,0 +1,42 @@
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant, SystemTime},
+};
+
+use npm_reflink_core::{
+    eligibility::{NpmRuntime, Platform},
+    fast_path::{FastPathOptions, FastPathStatus, PackageMaterializer, SwapHandle, run_fast_path},
+    store::{Store, StoreEntry},
+    umask::Umask,
+};
+use npm_reflink_fs::Materializer;
+use tempfile::TempDir;
+
+#[cfg(test)]
+#[path = "../common/mod.rs"]
+mod common;
+
+use common::*;
+
+#[cfg(test)]
+mod support;
+
+#[cfg(test)]
+mod fallback;
+
+#[cfg(test)]
+mod workspaces;
+
+#[cfg(test)]
+mod publication;
+
+#[cfg(test)]
+mod concurrency;
+
+#[cfg(test)]
+mod trash;
+
+use support::*;

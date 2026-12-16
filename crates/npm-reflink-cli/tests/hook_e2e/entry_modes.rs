@@ -1,0 +1,438 @@
+use super::*;
+
+#[cfg(unix)]
+#[cfg(test)]
+fn npm_ci_under_umask(
+    cwd: &Path,
+    scratch: &Path,
+    cache_dir: &Path,
+    store_dir: Option<&Path>,
+    hook_path: Option<&Path>,
+    process_umask: &str,
+    npm_umask: Option<&str>,
+) -> Output {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "umask \"$1\" && shift && exec npm ci --no-audit --no-fund",
+        "sh",
+        process_umask,
+    ])
+    .current_dir(cwd)
+    .env("npm_config_userconfig", scratch.join("empty.npmrc"))
+    .env(
+        "npm_config_globalconfig",
+        scratch.join("empty-global.npmrc"),
+    )
+    .env("npm_config_cache", cache_dir)
+    .env("npm_config_update_notifier", "false")
+    .env("npm_config_audit", "false")
+    .env("npm_config_fund", "false")
+    .env_remove("NODE_ENV")
+    .env_remove("NODE_OPTIONS")
+    .env_remove("NPM_REFLINK")
+    .env_remove("NPM_REFLINK_BIN")
+    .env_remove("NPM_REFLINK_DIR")
+    .env_remove("NPM_REFLINK_DEBUG")
+    .env_remove("NPM_REFLINK_ACTIVE_DIRS")
+    .env_remove("NPM_REFLINK_TIMEOUT_MS")
+    .env_remove("NPM_REFLINK_WORKER_TIMEOUT_MS")
+    .env_remove("npm_config_umask")
+    .env_remove("npm_config_omit")
+    .env_remove("npm_config_include")
+    .env_remove("npm_config_production")
+    .env_remove("npm_config_install_strategy")
+    .env_remove("npm_config_loglevel")
+    .env_remove("npm_config_silent")
+    .env_remove("npm_config_quiet")
+    .env_remove("npm_config_json");
+    if let Some(mask) = npm_umask {
+        cmd.env("npm_config_umask", mask);
+    }
+    if let (Some(store), Some(hook)) = (store_dir, hook_path) {
+        cmd.env("NODE_OPTIONS", node_options_for_hook(hook))
+            .env("NPM_REFLINK_DIR", store)
+            .env("NPM_REFLINK_DEBUG", "1");
+    }
+    cmd.output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_writable_entries_match_vanilla_npm_under_umasks_and_npm_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+
+    let (alpha_tgz, alpha_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"alpha-pkg","version":"1.0.0","license":"MIT","bin":{"alpha-bin":"bin/cli.js"}}"#,
+            0o644,
+        ),
+        ("lib/nested/index.js", b"module.exports = 'alpha';\n", 0o644),
+        (
+            "bin/cli.js",
+            b"#!/usr/bin/env node\nconsole.log('alpha');\n",
+            0o755,
+        ),
+        ("scripts/owner.sh", b"#!/bin/sh\necho owner\n", 0o744),
+    ]);
+    write_cacache_blob(cache.path(), &alpha_int, &alpha_tgz);
+    let mut routes = BTreeMap::new();
+    routes.insert("/alpha-pkg/-/alpha-pkg-1.0.0.tgz".to_owned(), alpha_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    let write_project = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            format!("registry={}/\n", registry.url("")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"umask-parity","version":"1.0.0","dependencies":{"alpha-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let lock = serde_json::json!({
+            "name": "umask-parity",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "umask-parity",
+                    "version": "1.0.0",
+                    "dependencies": { "alpha-pkg": "1.0.0" }
+                },
+                "node_modules/alpha-pkg": {
+                    "version": "1.0.0",
+                    "resolved": registry.url("/alpha-pkg/-/alpha-pkg-1.0.0.tgz"),
+                    "integrity": alpha_int.to_sri(),
+                    "license": "MIT",
+                    "bin": { "alpha-bin": "bin/cli.js" }
+                }
+            }
+        });
+        write_json_file(&dir.join("package-lock.json"), &lock);
+    };
+
+    let npm_major = npm_major_version().unwrap_or(11);
+    let cases: &[(&str, Option<&str>)] = &[
+        ("022", None),
+        ("002", None),
+        ("022", Some("0044")),
+        ("002", Some("0022")),
+        ("027", None),
+    ];
+
+    for (i, &(process_umask, npm_umask)) in cases.iter().enumerate() {
+        let vanilla = scratch.path().join(format!("vanilla-{i}"));
+        let hooked = scratch.path().join(format!("hooked-{i}"));
+        write_project(&vanilla);
+        write_project(&hooked);
+
+        let v_out = npm_ci_under_umask(
+            &vanilla,
+            scratch.path(),
+            cache.path(),
+            None,
+            None,
+            process_umask,
+            npm_umask,
+        );
+        assert!(
+            v_out.status.success(),
+            "vanilla npm ci failed ({process_umask}, {npm_umask:?}):\n{}",
+            stderr_str(&v_out)
+        );
+        let h_out = npm_ci_under_umask(
+            &hooked,
+            scratch.path(),
+            cache.path(),
+            Some(store.path()),
+            Some(&hook_path),
+            process_umask,
+            npm_umask,
+        );
+        let h_stderr = stderr_str(&h_out);
+        assert!(
+            h_out.status.success(),
+            "hooked npm ci failed ({process_umask}, {npm_umask:?}):\n{h_stderr}"
+        );
+        assert!(
+            h_stderr.contains("fast-path status=done"),
+            "expected Fast-Path ({process_umask}, {npm_umask:?}):\n{h_stderr}"
+        );
+
+        let v_tree = snapshot_tree(&vanilla.join("node_modules"));
+        let h_tree = snapshot_tree(&hooked.join("node_modules"));
+        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+        for rel in ["node_modules", "node_modules/.package-lock.json"] {
+            let mode =
+                |root: &Path| fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                mode(&hooked),
+                mode(&vanilla),
+                "{rel} mode must match vanilla npm ({process_umask}, {npm_umask:?})"
+            );
+        }
+    }
+
+    let writable = assert_store_entries_published(store.path());
+    let clone_supported = cfg!(target_os = "macos")
+        && npm_reflink_fs::probe(store.path(), store.path()).is_ok_and(|c| c.clone_supported);
+    if clone_supported {
+        assert_eq!(
+            writable, 1,
+            "APFS store should publish writable Store Entry"
+        );
+    } else {
+        assert_eq!(
+            writable, 0,
+            "non-APFS store must keep Store Entry read-only"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if skip_without_npm_lifecycle_api(
+        "hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out",
+    ) {
+        return;
+    }
+
+    let original_body = "module.exports = 'original';\n";
+    let patched_body = "module.exports = 'patched-by-root-postinstall';\n";
+
+    let (tgz, parsed_integrity) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"plain-dep","version":"1.0.0","license":"MIT","main":"index.js"}"#
+                .as_slice(),
+            0o644,
+        ),
+        ("index.js", original_body.as_bytes(), 0o644),
+    ]);
+    let integrity = parsed_integrity.to_sri();
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        routes.insert("/plain-dep/-/plain-dep-1.0.0.tgz".to_owned(), tgz.clone());
+        let pack = serde_json::json!({
+            "name": "plain-dep",
+            "versions": {
+                "1.0.0": {
+                    "name": "plain-dep",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{base}/plain-dep/-/plain-dep-1.0.0.tgz"),
+                        "integrity": integrity,
+                    }
+                }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+        });
+        routes.insert("/plain-dep".to_owned(), pack.to_string().into_bytes());
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let hook_cmd = |dir: &Path| {
+        hooked_npm_cmd(
+            dir,
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+    };
+
+    let patch_js = format!(
+        "const fs = require('node:fs');\nfs.writeFileSync('node_modules/plain-dep/index.js', {});\n",
+        serde_json::to_string(patched_body).unwrap()
+    );
+
+    let make_project = |with_postinstall: bool, extra_npmrc: &str| {
+        let dir = TempDir::new().unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "patch-consumer",
+            "version": "1.0.0",
+            "dependencies": { "plain-dep": "1.0.0" }
+        });
+        if with_postinstall {
+            fs::write(dir.path().join("patch.js"), &patch_js).unwrap();
+            pkg["scripts"] = serde_json::json!({ "postinstall": "node patch.js" });
+        }
+        fs::write(dir.path().join("package.json"), pkg.to_string()).unwrap();
+        fs::write(
+            dir.path().join("package-lock.json"),
+            npm_lockfile_text(&serde_json::json!({
+                "name": "patch-consumer",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "patch-consumer",
+                        "version": "1.0.0",
+                        "dependencies": { "plain-dep": "1.0.0" }
+                    },
+                    "node_modules/plain-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/plain-dep/-/plain-dep-1.0.0.tgz"),
+                        "integrity": integrity
+                    }
+                }
+            })),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".npmrc"),
+            format!("registry={}\n{extra_npmrc}", reg.url("")),
+        )
+        .unwrap();
+        dir
+    };
+
+    let warm = make_project(false, "");
+    let warm_out = hook_cmd(warm.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        warm_out.status.success(),
+        "warm install failed: {}",
+        stderr_str(&warm_out)
+    );
+
+    let store = npm_reflink_core::store::Store::new(store_dir.path());
+    let store_entry = store
+        .lookup(&parsed_integrity)
+        .expect("plain-dep must be in the Package Store");
+
+    for (label, extra_npmrc, expect_lines) in [
+        ("Fast-Path", "", &["fast-path status=done"][..]),
+        (
+            "Extract Hook",
+            "install-strategy=nested\n",
+            &["fast-path status=fallback", "extract hit"][..],
+        ),
+    ] {
+        let proj = make_project(true, extra_npmrc);
+        let out = hook_cmd(proj.path())
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(
+            out.status.success(),
+            "{label} install with root postinstall patch failed: {stderr}"
+        );
+        for line in expect_lines {
+            assert!(
+                stderr.contains(line),
+                "{label}: expected `{line}`: {stderr}"
+            );
+        }
+        let index = proj.path().join("node_modules/plain-dep/index.js");
+        assert_eq!(fs::read_to_string(&index).unwrap(), patched_body);
+        assert_eq!(fs::symlink_metadata(&index).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+            original_body,
+            "{label} root postinstall patch must never modify the Package Store"
+        );
+    }
+
+    let noop_proj = make_project(true, "");
+    let ign_out = hook_cmd(noop_proj.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let ign_stderr = stderr_str(&ign_out);
+    assert!(
+        ign_out.status.success(),
+        "initial --ignore-scripts ci failed: {ign_stderr}"
+    );
+    assert!(
+        ign_stderr.contains("fast-path status=done"),
+        "expected Fast-Path done on --ignore-scripts ci: {ign_stderr}"
+    );
+    let bare_out = hook_cmd(noop_proj.path())
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let bare_stderr = stderr_str(&bare_out);
+    assert!(
+        bare_out.status.success(),
+        "bare npm install after --ignore-scripts ci failed: {bare_stderr}"
+    );
+    assert!(
+        bare_stderr.contains("fast-path status=noop"),
+        "expected Fast-Path noop on bare npm install: {bare_stderr}"
+    );
+    let noop_index = noop_proj.path().join("node_modules/plain-dep/index.js");
+    assert_eq!(fs::read_to_string(&noop_index).unwrap(), patched_body);
+    assert_eq!(fs::symlink_metadata(&noop_index).unwrap().nlink(), 1);
+    assert_eq!(
+        fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+        original_body,
+        "bare npm install root postinstall patch must never modify the Package Store"
+    );
+
+    for (label, extra_npmrc, expect_line) in [
+        ("fast-path", "", "fast-path status=done"),
+        ("extract-hook", "install-strategy=nested\n", "extract hit"),
+    ] {
+        let opt_proj = make_project(false, extra_npmrc);
+        let opt_out = hook_cmd(opt_proj.path())
+            .env("NPM_REFLINK_HARDLINKS", "0")
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let opt_stderr = stderr_str(&opt_out);
+        assert!(
+            opt_out.status.success(),
+            "NPM_REFLINK_HARDLINKS=0 ({label}) failed: {opt_stderr}"
+        );
+        assert!(
+            opt_stderr.contains(expect_line),
+            "expected `{expect_line}` for {label}: {opt_stderr}"
+        );
+        let idx = opt_proj.path().join("node_modules/plain-dep/index.js");
+        let meta = fs::metadata(&idx).unwrap();
+        assert_eq!(
+            meta.nlink(),
+            1,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must produce private inodes"
+        );
+        assert_ne!(
+            meta.permissions().mode() & 0o200,
+            0,
+            "NPM_REFLINK_HARDLINKS=0 ({label}) must keep owner write bit"
+        );
+        fs::write(&idx, patched_body).unwrap();
+        assert_eq!(
+            fs::read_to_string(store_entry.path().join("index.js")).unwrap(),
+            original_body,
+            "post-install edit with NPM_REFLINK_HARDLINKS=0 ({label}) must not modify Store Entry"
+        );
+    }
+}
