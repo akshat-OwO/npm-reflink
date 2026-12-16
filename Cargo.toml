@@ -4,6 +4,7 @@ members = [
   "crates/npm-reflink-core",
   "crates/npm-reflink-fs",
   "crates/npm-reflink-cli",
+  "crates/npm-reflink-lint",
 ]
 
 [workspace.package]
