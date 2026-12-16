@@ -1,0 +1,270 @@
+mod flags;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+pub(crate) use flags::{DepFlags, calc_dep_flags};
+
+use crate::{
+    eligibility::{
+        RawEdge, edge_specs, is_top_node, normalize_relpath, parent_resolve_dir,
+        resolve_link_target, resolve_raw_dep_location,
+    },
+    extraneous::PeerOptionalRule,
+    lockfile::{BundleDependencies, LockfilePackage},
+};
+
+type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
+
+pub(crate) fn effective_peer(entry: &LockfilePackage<'_>, name: &str, top: bool) -> Option<bool> {
+    let peer = entry.peer_dependencies.contains_key(name)
+        && !entry.dependencies.contains_key(name)
+        && !entry.optional_dependencies.contains_key(name)
+        && !(top && entry.dev_dependencies.contains_key(name));
+    peer.then(|| {
+        entry
+            .peer_dependencies_meta
+            .get(name)
+            .is_some_and(|meta| meta.optional)
+    })
+}
+
+fn bundles(entry: &LockfilePackage<'_>, name: &str) -> bool {
+    match &entry.bundle_dependencies {
+        Some(BundleDependencies::List(list)) => list.iter().any(|n| n == name),
+        Some(BundleDependencies::Flag(true)) => entry.dependencies.contains_key(name),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProblemEdge {
+    pub from: String,
+    pub name: String,
+    pub spec: String,
+    pub detail: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_problem<'a>(
+    packages: &'a Packages<'a>,
+    from: &str,
+    top: bool,
+    name: &str,
+    spec: &str,
+    peer: Option<bool>,
+    overridden: &crate::overrides::OverriddenEdges,
+    trusts_peer_optional: &mut dyn FnMut() -> bool,
+) -> (Option<String>, Option<&'a str>) {
+    let peer_optional = peer == Some(true);
+    let Some(raw_target) = resolve_raw_dep_location(packages, from, name) else {
+        return (
+            (!peer_optional).then(|| "no lockfile entry resolves it".to_owned()),
+            None,
+        );
+    };
+    let Some(raw_entry) = packages.get(raw_target) else {
+        return (None, None);
+    };
+    let link_target = if raw_entry.link {
+        let Some(target) = resolve_link_target(packages, raw_entry) else {
+            return (None, None);
+        };
+        Some(target)
+    } else {
+        None
+    };
+    let target = link_target.unwrap_or(raw_target);
+    let Some(target_entry) = packages.get(target) else {
+        return (None, link_target);
+    };
+    let peer_local = peer.is_some() && !top && parent_resolve_dir(raw_target) == from;
+    let overrides = overridden.contains(&(from.to_owned(), name.to_owned()));
+    let verdict = if overrides {
+        Some(true)
+    } else {
+        crate::overrides::registry_spec_valid(target, target_entry, spec)
+    };
+    let valid = !peer_local && verdict.unwrap_or(peer.is_none());
+    if valid || (peer_optional && trusts_peer_optional()) {
+        return (None, link_target);
+    }
+    let version = target_entry.version.as_deref().unwrap_or("no version");
+    let detail = if peer_local {
+        format!("the peer is locked in its own `node_modules` at `{raw_target}` (`PEER LOCAL`)")
+    } else if verdict.is_none() {
+        format!("npm-reflink can't check locked `{target}` (`{version}`) against the peer spec")
+    } else {
+        format!("locked `{target}` (`{version}`) does not satisfy it")
+    };
+    (
+        Some(format!(
+            "{detail}, so npm resolves `{name}` again and may reject the install, dedupe or \
+             replace packages"
+        )),
+        link_target,
+    )
+}
+
+pub(crate) fn first_problem_edge(
+    packages: &Packages<'_>,
+    raw_edges: &[Vec<RawEdge<'_>>],
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    overridden: &crate::overrides::OverriddenEdges,
+    trusts_peer_optional: &mut dyn FnMut() -> bool,
+) -> Option<ProblemEdge> {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    visited.insert("");
+    for path in workspace_paths {
+        if let Some((loc, _)) = packages.get_key_value(path.as_str()) {
+            visited.insert(loc.as_ref());
+        }
+    }
+    let mut queue: Vec<&str> = visited.iter().copied().collect();
+    let mut found: Option<ProblemEdge> = None;
+
+    while let Some(loc) = queue.pop() {
+        let Some(entry) = packages.get(loc) else {
+            continue;
+        };
+        if entry.link {
+            continue;
+        }
+        let top = is_top_node(loc, workspace_paths);
+        let checks_bundle = !loc.is_empty() && !workspace_paths.contains(loc);
+        for (name, (spec, _)) in edge_specs(entry, top, legacy_peer_deps) {
+            if checks_bundle && bundles(entry, name) {
+                continue;
+            }
+            let peer = if legacy_peer_deps {
+                None
+            } else {
+                effective_peer(entry, name, top)
+            };
+            let (detail, link_target) = edge_problem(
+                packages,
+                loc,
+                top,
+                name,
+                spec,
+                peer,
+                overridden,
+                trusts_peer_optional,
+            );
+            if let Some(target) = link_target
+                && visited.insert(target)
+            {
+                queue.push(target);
+            }
+            if let Some(detail) = detail {
+                keep(
+                    &mut found,
+                    ProblemEdge {
+                        from: loc.to_owned(),
+                        name: name.to_owned(),
+                        spec: spec.to_owned(),
+                        detail,
+                    },
+                );
+            }
+        }
+    }
+    if legacy_peer_deps {
+        return found;
+    }
+
+    let mut reached: Option<Vec<bool>> = None;
+    for (i, (loc, entry)) in packages.iter().enumerate() {
+        let loc = loc.as_ref();
+        if entry.link || entry.peer_dependencies.is_empty() || visited.contains(loc) {
+            continue;
+        }
+        if found.as_ref().is_some_and(|f| f.from.as_str() < loc) {
+            break;
+        }
+        let top = is_top_node(loc, workspace_paths);
+        for (name, spec) in &entry.peer_dependencies {
+            let (name, spec) = (name.as_ref(), spec.as_ref());
+            let Some(optional) = effective_peer(entry, name, top) else {
+                continue;
+            };
+            if bundles(entry, name) {
+                continue;
+            }
+            let (Some(detail), _) = edge_problem(
+                packages,
+                loc,
+                top,
+                name,
+                spec,
+                Some(optional),
+                overridden,
+                trusts_peer_optional,
+            ) else {
+                continue;
+            };
+            let reached = reached.get_or_insert_with(|| init_tree_walk(packages, raw_edges));
+            if !reached.get(i).copied().unwrap_or(false) {
+                break;
+            }
+            keep(
+                &mut found,
+                ProblemEdge {
+                    from: loc.to_owned(),
+                    name: name.to_owned(),
+                    spec: spec.to_owned(),
+                    detail,
+                },
+            );
+            return found;
+        }
+    }
+    found
+}
+
+fn keep(found: &mut Option<ProblemEdge>, edge: ProblemEdge) {
+    let earlier = found
+        .as_ref()
+        .is_some_and(|f| (f.from.as_str(), f.name.as_str()) <= (&edge.from, &edge.name));
+    if !earlier {
+        *found = Some(edge);
+    }
+}
+
+fn init_tree_walk(packages: &Packages<'_>, raw_edges: &[Vec<RawEdge<'_>>]) -> Vec<bool> {
+    let mut reached = vec![false; packages.len()];
+    let Some(root) = packages.keys().position(|loc| loc.is_empty()) else {
+        return reached;
+    };
+    reached[root] = true;
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        for edge in raw_edges.get(i).into_iter().flatten() {
+            if let Some(seen) = reached.get_mut(edge.to)
+                && !*seen
+            {
+                *seen = true;
+                stack.push(edge.to);
+            }
+        }
+    }
+    reached
+}
+
+pub(crate) fn shared_link_targets<'a>(packages: &'a Packages<'a>) -> BTreeSet<&'a str> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut shared: BTreeSet<&str> = BTreeSet::new();
+    for entry in packages.values() {
+        if let Some(target) = resolve_link_target(packages, entry)
+            && !seen.insert(target)
+        {
+            shared.insert(target);
+        }
+    }
+    shared
+}
+
+#[cfg(test)]
+mod tests;

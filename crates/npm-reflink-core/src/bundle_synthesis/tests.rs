@@ -1,0 +1,296 @@
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::*;
+use crate::eligibility::{PlannedNode, Platform};
+
+const BUNDLER: &str = "node_modules/host";
+
+fn write_pkg(dir: &Path, rel: &str, manifest: &Value) {
+    let pkg_dir = if rel.is_empty() {
+        dir.to_path_buf()
+    } else {
+        dir.join(rel)
+    };
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("package.json"), manifest.to_string()).unwrap();
+}
+
+fn bundler_entry(tmp: &Path) -> PathBuf {
+    let dir = tmp.join("entry");
+    write_pkg(
+        &dir,
+        "",
+        &json!({
+            "name": "host", "version": "1.0.0",
+            "dependencies": { "inner": "1.0.0", "@s/scoped": "1.0.0" },
+            "bundleDependencies": ["inner", "@s/scoped"],
+        }),
+    );
+    write_pkg(
+        &dir,
+        "node_modules/inner",
+        &json!({
+            "name": "inner", "version": "1.0.0", "license": { "type": "MIT" },
+            "dependencies": { "deep": "^1.0.0" },
+            "bin": "./cli.js",
+            "scripts": { "postinstall": "node x.js" },
+        }),
+    );
+    write_pkg(
+        &dir,
+        "node_modules/inner/node_modules/deep",
+        &json!({ "name": "deep", "version": "1.2.0" }),
+    );
+    write_pkg(
+        &dir,
+        "node_modules/@s/scoped",
+        &json!({ "name": "@s/scoped", "version": "2.0.0", "funding": "https://f.example" }),
+    );
+    dir
+}
+
+fn lockfile(extra: &Value) -> String {
+    let mut lock = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "devDependencies": { "host": "1.0.0" } },
+            BUNDLER: {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/host/-/host-1.0.0.tgz",
+                "integrity": "sha512-x",
+                "dev": true,
+                "dependencies": { "inner": "1.0.0", "@s/scoped": "1.0.0" },
+                "bundleDependencies": ["inner", "@s/scoped"],
+            },
+        },
+    });
+    if let (Some(packages), Some(extra)) = (lock["packages"].as_object_mut(), extra.as_object()) {
+        for (loc, entry) in extra {
+            packages.insert(loc.clone(), entry.clone());
+        }
+    }
+    lock.to_string()
+}
+
+fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
+    let lock: Value = serde_json::from_str(lockfile_raw).unwrap();
+    let nodes = lock["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(loc, _)| !loc.is_empty())
+        .map(|(loc, entry)| PlannedNode {
+            path: loc.clone(),
+            name: name_from_folder(loc).unwrap(),
+            version: entry["version"].as_str().map(str::to_owned),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-x".to_owned(),
+                resolved: None,
+                derived: None,
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: entry.get("bundleDependencies").is_some(),
+            optional: false,
+            dev: entry.get("dev").is_some(),
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        })
+        .collect();
+    Plan {
+        command,
+        lockfile_version: 3,
+        install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+        ignore_scripts: false,
+        rebuild_bundle: true,
+        foreground_scripts: false,
+        strict_allow_scripts: false,
+        dangerously_allow_all_scripts: false,
+        color: true,
+        loglevel: "notice".to_owned(),
+        progress: true,
+        timing: false,
+        script_shell: None,
+        npm_umask: 0,
+        legacy_peer_deps: false,
+        omit: BTreeSet::new(),
+        platform: Platform::new("darwin", "arm64", None::<String>),
+        nodes,
+        linked: None,
+        prefetch: BTreeMap::new(),
+        registry_manifests: BTreeMap::new(),
+        integrity_fetches: BTreeMap::new(),
+        omitted: Default::default(),
+        inert: Default::default(),
+        deprecations: BTreeMap::new(),
+        engine_warnings: Vec::new(),
+        config_warnings: Vec::new(),
+        lockfile_save: None,
+        noop_lockfile_save: None,
+        has_unnormalized_bins: false,
+        node_constructor_normalizes_bin: false,
+        raw_bin_diff_checks: Box::default(),
+        orphaned_extraneous: Vec::new(),
+        materialize_bin_edits: BTreeMap::new(),
+        link_target_bins: BTreeSet::new(),
+        workspace_link_bins: BTreeMap::new(),
+        recomputed_flags: BTreeMap::new(),
+        top_entries: BTreeMap::new(),
+        workspace_entry_text: Default::default(),
+    }
+}
+
+fn run(command: InstallCommand, lockfile_raw: &str, entry: &Path) -> Synthesis {
+    let dirs = BTreeMap::from([(BUNDLER, entry)]);
+    synthesize_omitted_bundles(&plan(command, lockfile_raw), lockfile_raw, &dirs, false)
+}
+
+fn synthesized_packages(out: Synthesis) -> serde_json::Map<String, Value> {
+    let Synthesis::Lockfile(raw) = out else {
+        panic!("expected a synthesized lockfile, got {out:?}");
+    };
+    let lock: Value = serde_json::from_str(&raw).unwrap();
+    lock["packages"].as_object().unwrap().clone()
+}
+
+fn assert_fallback(out: Synthesis, needle: &str) {
+    match out {
+        Synthesis::Fallback(reason) => {
+            assert!(reason.starts_with(BUNDLED_MISMATCH_REASON), "{reason}");
+            assert!(reason.contains(needle), "{reason} lacks {needle}");
+        }
+        other => panic!("expected a fallback mentioning {needle}, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+
+    let mut shared: Value = serde_json::from_str(&lockfile(&json!({
+        "node_modules/inner": { "version": "3.0.0", "dev": true },
+    })))
+    .unwrap();
+    shared["packages"][""]["devDependencies"]["inner"] = json!("3.0.0");
+    let packages = synthesized_packages(run(InstallCommand::Ci, &shared.to_string(), &entry));
+    assert!(packages.contains_key("node_modules/inner"));
+    assert!(packages.contains_key("node_modules/host/node_modules/inner"));
+
+    let mut inert: Value = serde_json::from_str(&lockfile(&json!({
+        "node_modules/inner": { "version": "3.0.0", "dev": true, "optional": true },
+        "node_modules/wasm-only": {
+            "version": "1.0.0", "dev": true, "optional": true, "cpu": ["wasm32"],
+            "dependencies": { "inner": "3.0.0" },
+        },
+    })))
+    .unwrap();
+    inert["packages"][""]["optionalDependencies"] = json!({ "wasm-only": "1.0.0" });
+    let inert_raw = inert.to_string();
+    let mut inert_plan = plan(InstallCommand::Ci, &inert_raw);
+    inert_plan
+        .nodes
+        .retain(|node| node.path != "node_modules/wasm-only");
+    let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
+    let packages = synthesized_packages(synthesize_omitted_bundles(
+        &inert_plan,
+        &inert_raw,
+        &dirs,
+        false,
+    ));
+    assert!(packages.contains_key("node_modules/host/node_modules/inner"));
+
+    let orphaned = lockfile(&json!({
+        "node_modules/inner": { "version": "1.0.0", "dev": true },
+    }));
+    assert_fallback(
+        run(InstallCommand::Ci, &orphaned, &entry),
+        "prune `node_modules/inner`",
+    );
+}
+
+#[test]
+fn bundled_paths_colliding_with_locked_entries_fall_back() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+
+    let same = lockfile(&json!({
+        "node_modules/host/node_modules/inner": { "version": "1.0.0", "dev": true },
+    }));
+    assert_fallback(run(InstallCommand::Ci, &same, &entry), "collides");
+
+    let below = lockfile(&json!({
+        "node_modules/host/node_modules/inner/node_modules/other": {
+            "version": "1.0.0", "dev": true,
+        },
+    }));
+    assert_fallback(run(InstallCommand::Ci, &below, &entry), "collides");
+
+    let mut disjoint: Value = serde_json::from_str(&lockfile(&json!({
+        "node_modules/host/node_modules/other": { "version": "1.0.0", "dev": true },
+    })))
+    .unwrap();
+    disjoint["packages"][BUNDLER]["dependencies"]["other"] = json!("1.0.0");
+    let packages = synthesized_packages(run(InstallCommand::Ci, &disjoint.to_string(), &entry));
+    assert!(packages.contains_key("node_modules/host/node_modules/other"));
+    assert!(packages.contains_key("node_modules/host/node_modules/inner"));
+}
+
+#[test]
+fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+    write_pkg(
+        &entry,
+        "node_modules/@s/scoped",
+        &json!({ "name": "@s/scoped", "version": "2.0.0", "dependencies": { "leaf": "1" } }),
+    );
+    let mut lock: Value = serde_json::from_str(&lockfile(&json!({
+        "node_modules/leaf": { "version": "1.0.0", "dev": true },
+    })))
+    .unwrap();
+    lock["packages"][""] = json!({
+        "name": "app",
+        "dependencies": { "host": "1.0.0" },
+        "devDependencies": { "leaf": "1.0.0" },
+    });
+    lock["packages"][BUNDLER]
+        .as_object_mut()
+        .unwrap()
+        .remove("dev");
+    assert_fallback(
+        run(InstallCommand::Ci, &lock.to_string(), &entry),
+        "changes the dependency flags of `node_modules/leaf`",
+    );
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+    write_pkg(
+        &entry,
+        "node_modules/stray",
+        &json!({ "name": "stray", "version": "1.0.0" }),
+    );
+    assert_fallback(
+        run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
+        "`node_modules/host/node_modules/stray` is extraneous",
+    );
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+    write_pkg(
+        &entry,
+        "node_modules/inner/node_modules/deep",
+        &json!({ "name": "deep", "version": "1.2.0", "_resolved": "https://r/deep.tgz" }),
+    );
+    assert_fallback(
+        run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
+        "npm install fields",
+    );
+}
