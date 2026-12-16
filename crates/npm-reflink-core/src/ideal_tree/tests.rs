@@ -1,0 +1,162 @@
+use super::*;
+use crate::lockfile::Lockfile;
+
+fn parse(raw: &str) -> Lockfile<'_> {
+    Lockfile::parse(raw).expect("lockfile parses")
+}
+
+fn ws(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<ProblemEdge> {
+    let lock = parse(raw);
+    let packages = lock.packages.as_ref().expect("packages");
+    let overridden = overridden
+        .iter()
+        .map(|(from, name)| ((*from).to_owned(), (*name).to_owned()))
+        .collect();
+    let graph = crate::eligibility::build_lockfile_graph(packages, &ws(&["packages/a"]), false);
+    first_problem_edge(
+        packages,
+        &graph.raw_edges,
+        &ws(&["packages/a"]),
+        false,
+        &overridden,
+        &mut || trusts,
+    )
+}
+
+fn workspace_lock(spec: &str, nested_version: &str) -> String {
+    serde_json::json!({
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "workspaces": ["packages/a"], "dependencies": { "x": "^1.0.0" } },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "node_modules/x": { "version": "1.2.0" },
+            "packages/a": { "version": "1.0.0", "devDependencies": { "x": spec } },
+            "packages/a/node_modules/x": { "version": nested_version },
+            "node_modules/deep": { "version": "1.0.0", "dependencies": { "x": "^9.0.0" } }
+        }
+    })
+    .to_string()
+}
+
+fn peer_lock(host_extra: serde_json::Value, lib_loc: Option<&str>, lib: &str) -> String {
+    let mut host = serde_json::json!({
+        "version": "1.0.0",
+        "peerDependencies": { "lib": "^2.0.0" }
+    });
+    for (k, v) in host_extra.as_object().expect("object") {
+        host[k] = v.clone();
+    }
+    let mut packages = serde_json::json!({
+        "": { "workspaces": ["packages/a"], "dependencies": { "mid": "1.0.0" } },
+        "node_modules/a": { "resolved": "packages/a", "link": true },
+        "packages/a": { "version": "1.0.0" },
+        "node_modules/mid": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
+        "node_modules/host": host
+    });
+    if let Some(loc) = lib_loc {
+        packages[loc] = serde_json::json!({ "version": lib });
+    }
+    serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
+}
+
+fn found_at(found: Option<ProblemEdge>) -> Option<(String, String)> {
+    found.map(|f| (f.from, f.name))
+}
+
+#[test]
+fn peers_of_packages_the_root_reaches_are_checked() {
+    let host = Some(("node_modules/host".to_owned(), "lib".to_owned()));
+    let lib = Some("node_modules/lib");
+    let nested = Some("node_modules/host/node_modules/lib");
+    let none = serde_json::json!({});
+    for (lock, why) in [
+        (peer_lock(none.clone(), lib, "1.0.0"), "invalid"),
+        (peer_lock(none.clone(), None, "2.0.0"), "missing"),
+        (peer_lock(none.clone(), nested, "2.0.0"), "PEER LOCAL"),
+    ] {
+        let found = problem(&lock, &[], false);
+        assert_eq!(found_at(found.clone()), host, "{why}");
+        if why == "PEER LOCAL" {
+            assert!(found.expect("found").detail.contains("PEER LOCAL"));
+        }
+    }
+    for (lock, overridden, why) in [
+        (peer_lock(none.clone(), lib, "2.0.0"), &[][..], "valid"),
+        (
+            peer_lock(none.clone(), lib, "1.0.0"),
+            &[("node_modules/host", "lib")][..],
+            "overridden",
+        ),
+        (
+            peer_lock(
+                serde_json::json!({ "dependencies": { "lib": "^1.0.0" } }),
+                lib,
+                "1.0.0",
+            ),
+            &[][..],
+            "a regular dependency replaces the peer",
+        ),
+        (
+            peer_lock(
+                serde_json::json!({ "bundleDependencies": ["lib"] }),
+                lib,
+                "1.0.0",
+            ),
+            &[][..],
+            "bundled",
+        ),
+    ] {
+        assert_eq!(problem(&lock, overridden, false), None, "{why}");
+    }
+}
+
+#[test]
+fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
+    let loose = |lib: &str, meta: bool| {
+        let mut extra = serde_json::json!({ "peerDependencies": { "lib": "^02.0.0" } });
+        if meta {
+            extra["peerDependenciesMeta"] = serde_json::json!({ "lib": { "optional": true } });
+        }
+        peer_lock(extra, Some("node_modules/lib"), lib)
+    };
+    let host = Some(("node_modules/host".to_owned(), "lib".to_owned()));
+    for lib in ["1.0.0", "2.0.0"] {
+        let found = problem(&loose(lib, false), &[], false);
+        assert!(
+            found
+                .as_ref()
+                .is_some_and(|f| f.detail.contains("can't check")),
+            "{lib}: {found:?}"
+        );
+        assert_eq!(found_at(found), host, "{lib}");
+    }
+    assert_eq!(
+        problem(
+            &loose("1.0.0", false),
+            &[("node_modules/host", "lib")],
+            false
+        ),
+        None
+    );
+    assert!(problem(&loose("1.0.0", true), &[], false).is_some());
+    assert_eq!(problem(&loose("1.0.0", true), &[], true), None);
+    let dropped = |lib: &str| {
+        let extra = serde_json::json!({ "peerDependencies": { "lib": "^2.0.0 || insiders" } });
+        problem(&peer_lock(extra, Some("node_modules/lib"), lib), &[], false)
+    };
+    assert_eq!(dropped("2.0.0"), None);
+    let found = dropped("1.0.0").expect("an invalid peer");
+    assert!(
+        found.detail.contains("does not satisfy"),
+        "{}",
+        found.detail
+    );
+    assert_eq!(
+        problem(&workspace_lock("^01.0.0", "2.0.0"), &[], false),
+        None
+    );
+}
