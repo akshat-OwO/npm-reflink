@@ -102,7 +102,9 @@ function createPrefetchPackuments(ctx, arb, options) {
         local.failed += adopted ? 0 : 1;
         packuments.delete(key);
         if (!p.settled && !adopted) {
-          debugLog(`resolution prefetch: packument ${spec.name}: ${err && (err.code || err.message)}`);
+          debugLog(
+            `resolution prefetch: packument ${spec.name}: ${err && (err.code || err.message)}`,
+          );
         }
         p.pump();
         throw err;

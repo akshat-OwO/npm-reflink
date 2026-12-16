@@ -91,7 +91,12 @@ function attachPrefetchWalk(p) {
       }
     }
     if (mani) {
-      visit(mani, name !== mani.name && !p.sameRegistry(name, mani.name) ? flags | DEP_CROSS_REGISTRY : flags);
+      visit(
+        mani,
+        name !== mani.name && !p.sameRegistry(name, mani.name)
+          ? flags | DEP_CROSS_REGISTRY
+          : flags,
+      );
     }
   }
 
@@ -158,7 +163,13 @@ function attachPrefetchWalk(p) {
     const bundled = mani.bundleDependencies || mani.bundledDependencies;
     const bundledNames = isRoot
       ? new Set()
-      : new Set(Array.isArray(bundled) ? bundled : bundled === true ? Object.keys(mani.dependencies || {}) : []);
+      : new Set(
+          Array.isArray(bundled)
+            ? bundled
+            : bundled === true
+              ? Object.keys(mani.dependencies || {})
+              : [],
+        );
     for (const [name, [raw, edgeFlags]] of edges) {
       if (!bundledNames.has(name)) {
         resolveEdge(name, raw, edgeFlags, location).catch(() => {});

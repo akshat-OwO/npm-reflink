@@ -75,7 +75,8 @@ function recoverBuildExtract(fs, path, dest, claim, pid, id) {
       remove(staging);
     }
     displaced.forEach(remove);
-    debugLog(`build restore interrupted; another install replaced ${dest}, so npm runs its scripts`);
+    debugLog(`build restore interrupted; another install replaced ${dest}` +
+      `, so npm runs its scripts`);
   } catch (err) {
     debugLog(`build restore recovery failed for ${dest}: ${err && err.message}`);
   }
@@ -279,7 +280,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     const id = nextId;
     nextId += 1;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => markDead(`request ${id} timed out after ${timeoutMs}ms`), timeoutMs);
+      const timer = setTimeout(
+        () => markDead(`request ${id} timed out after ${timeoutMs}ms`),
+        timeoutMs,
+      );
       if (typeof timer.unref === 'function') {
         timer.unref();
       }

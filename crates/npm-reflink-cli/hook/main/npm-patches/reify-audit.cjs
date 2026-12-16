@@ -42,9 +42,13 @@ function reifyDetachesInert(text) {
     return false;
   }
   const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
-  return /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}\/\/ clean inert\n)? {4}for \(const node of this\.idealTree\.inventory\.values\(\)\) \{\n {6}if \(node\.inert\) \{\n {8}node\.parent = null\n {6}\}\n {4}\}\n/.test(
-    code,
-  );
+  return new RegExp(
+    String.raw`\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}\/\/ ` +
+    String.raw`clean inert\n)? {4}for \(const node of ` +
+    String.raw`this\.idealTree\.inventory\.values\(\)\) \{\n {6}if ` +
+    String.raw`\(node\.inert\) \{\n {8}node\.parent = null\n {6}\}\n ` +
+    String.raw`{4}\}\n`,
+  ).test(code);
 }
 
 function reifyTrashesSkippedOptional(text) {
@@ -53,12 +57,18 @@ function reifyTrashesSkippedOptional(text) {
   }
   const code = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
   return (
-    /\n {6}if \(node\.optional\) \{\n {8}checkEngine\(node\.package, npmVersion, nodeVersion, false\)\n {8}checkPlatform\(node\.package, false, \{ cpu, os, libc \}\)\n {6}\}\n/.test(
-      code,
-    ) &&
-    /\n {4}await this\[_saveIdealTree\]\(options\)\n(?: {4}this\.#linkedActualForDiff = null\n)? {4}\/\/ clean up any trash that is still in the tree\n {4}for \(const path of this\[_trashList\]\) \{\n/.test(
-      code,
-    ) &&
+    new RegExp(
+      String.raw`\n {6}if \(node\.optional\) \{\n ` +
+      String.raw`{8}checkEngine\(node\.package, npmVersion, nodeVersion, ` +
+      String.raw`false\)\n {8}checkPlatform\(node\.package, false, \{ cpu, ` +
+      String.raw`os, libc \}\)\n {6}\}\n`,
+    ).test(code) &&
+    new RegExp(
+      String.raw`\n {4}await this\[_saveIdealTree\]\(options\)\n(?: ` +
+      String.raw`{4}this\.#linkedActualForDiff = null\n)? {4}\/\/ clean up ` +
+      String.raw`any trash that is still in the tree\n {4}for \(const path ` +
+      String.raw`of this\[_trashList\]\) \{\n`,
+    ).test(code) &&
     /\n {6}const set = optionalSet\(node\)\n {6}for \(node of set\) \{\n/.test(code)
   );
 }
@@ -108,7 +118,8 @@ const REIFY_LINKED_DEFINITION = new RegExp(
 
 const REIFY_LINKED_BUILD_CALL = new RegExp(
   String.raw`\n {4}if \(linked\) \{\n\n*` +
-    String.raw`(?: {6}log\.warn\('reify', 'The "linked" install strategy is EXPERIMENTAL and may contain bugs\.'\)\n)?` +
+    String.raw`(?: {6}log\.warn\('reify', 'The "linked" install strategy` +
+      String.raw` is EXPERIMENTAL and may contain bugs\.'\)\n)?` +
     String.raw` {6}this\.idealTree = await this\.createIsolatedTree\(\)\n` +
     String.raw`(?: {6}isolatedTree = this\.idealTree\n)?` +
     String.raw` {6}if \(this\.actualTree\) \{\n` +
@@ -135,7 +146,8 @@ const REIFY_PACKAGES_HEADERS = [
   '\n  async #reifyPackages () {\n',
   '\n  async [_reifyPackages] () {\n',
 ];
-const REIFY_BUNDLES_RELOAD_HEADER = '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n';
+const REIFY_BUNDLES_RELOAD_HEADER =
+  '\n  [_loadBundlesAndUpdateTrees] (depth = 0, bundlesByDepth) {\n';
 const REIFY_SHRINKWRAPS_RELOAD_HEADER = '\n  [_loadShrinkwrapsAndUpdateTrees] () {\n';
 
 function withinSpan(span, at) {
@@ -313,11 +325,20 @@ function diffTreesReadsOnlyRoot(body) {
   }
   const guard = dropAll(
     fallback.rest,
-    /\bif \(!this\.#linkedActualForDiff\) \{\n\s*const actual = this\.actualTree\.children\.get\(ws\)\n/g,
+    new RegExp(
+      String.raw`\bif \(!this\.#linkedActualForDiff\) \{\n\s*const actual = ` +
+      String.raw`this\.actualTree\.children\.get\(ws\)\n`,
+      'g',
+    ),
   );
   const trees = dropAll(
     guard.rest,
-    /\bconst trees = this\.#linkedActualForDiff \? \[this\.idealTree\] : \[this\.idealTree, this\.actualTree\]\n/g,
+    new RegExp(
+      String.raw`\bconst trees = this\.#linkedActualForDiff \? ` +
+      String.raw`\[this\.idealTree\] : \[this\.idealTree, ` +
+      String.raw`this\.actualTree\]\n`,
+      'g',
+    ),
   );
   if (wrapperUses !== fallback.count + guard.count + trees.count) {
     return false;
@@ -326,7 +347,11 @@ function diffTreesReadsOnlyRoot(body) {
   if (body.includes(DIFF_TREES_INCLUDE_ROOT_DEPS)) {
     rest = dropAll(
       rest,
-      /\n {6}if \(includeRootDeps\) \{\n\s*for \(const tree of \[this\.idealTree, this\.actualTree\]\) \{\n/g,
+      new RegExp(
+        String.raw`\n {6}if \(includeRootDeps\) \{\n\s*for \(const tree of ` +
+        String.raw`\[this\.idealTree, this\.actualTree\]\) \{\n`,
+        'g',
+      ),
     ).rest;
   }
   return !/\bactualTree\b/.test(rest) && !/#linkedActualForDiff\b/.test(rest);

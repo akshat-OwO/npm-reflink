@@ -62,8 +62,10 @@ const GETKEY_TEXT_NPM_11 = [
   "    },",
   "  })",
   "  deps.sort()",
-  "  // TODO these replaces were originally to deal with node 14 not supporting base64url and likely don't need to happen anymore",
-  "  // Changing this is a pretty significant breaking change, but removing parts of the hash increases collision possibilities (even if slight).",
+  "  // TODO these replaces were originally to deal with node 14" +
+    " not supporting base64url and likely don't need to happen anymore",
+  "  // Changing this is a pretty significant breaking change, but" +
+    " removing parts of the hash increases collision possibilities (even if slight).",
   "  const hash = crypto.createHash('shake256', { outputLength: 16 })",
   "    .update(deps.join(','))",
   "    .digest('base64')",
@@ -92,15 +94,18 @@ const GETKEY_TEXT_NPM_12 = [
   "    },",
   "  })",
   "  deps.sort()",
-  "  // TODO these replaces were originally to deal with node 14 not supporting base64url and likely don't need to happen anymore",
-  "  // Changing this is a pretty significant breaking change, but removing parts of the hash increases collision possibilities (even if slight).",
+  "  // TODO these replaces were originally to deal with node 14" +
+    " not supporting base64url and likely don't need to happen anymore",
+  "  // Changing this is a pretty significant breaking change, but" +
+    " removing parts of the hash increases collision possibilities (even if slight).",
   "  const hash = crypto.createHash('shake256', { outputLength: 16 })",
   "    .update(deps.join(','))",
   "    .digest('base64')",
   "    .replace(/\\+/g, '-')",
   "    .replace(/\\//g, '_')",
   "    .replace(/=+$/m, '')",
-  "  // a patched entry gets a distinct, identifiable side-store key so unpatched consumers keep sharing the original",
+  "  // a patched entry gets a distinct, identifiable side-store" +
+    " key so unpatched consumers keep sharing the original",
   "  const patchSuffix = startNode.patched ? '+patch' : ''",
   "  return `${startNode.packageName}@${startNode.version}-${hash}${patchSuffix}`",
   "}",

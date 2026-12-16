@@ -84,7 +84,9 @@ function noteTimeline(field) {
 function logPrefetchTimeline(start, count) {
   if (isDebugEnabled()) {
     debugLog(
-      `timeline prefetch start=${start} last_byte=${prefetchTimeline.lastByte} last_stored=${prefetchTimeline.lastStored} settled=${Date.now()} packages=${count}`,
+      `timeline prefetch start=${start} last_byte=${prefetchTimeline.lastByte}` +
+        ` last_stored=${prefetchTimeline.lastStored} settled=${Date.now()}` +
+        ` packages=${count}`,
     );
   }
 }

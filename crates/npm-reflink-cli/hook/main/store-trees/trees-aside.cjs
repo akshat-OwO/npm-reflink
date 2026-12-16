@@ -82,7 +82,9 @@ function putTreesBack(fs, trees) {
       fs.renameSync(aside, target);
     } catch (err) {
       process.stderr.write(
-        `npm-reflink: could not put the previous ${target} back (${err && (err.code || err.message)}); it is at ${aside}\n`,
+        `npm-reflink: could not put the previous ${target} back` +
+          ` (${err && (err.code || err.message)}); it is at ${aside}` +
+          `\n`,
       );
       continue;
     }
@@ -162,7 +164,8 @@ function discardTrees(fs, path, trees, bin) {
         return true;
       } catch (err) {
         process.stderr.write(
-          `npm-reflink: could not delete the previous node_modules at ${dir} (${err && (err.code || err.message)})\n`,
+          `npm-reflink: could not delete the previous node_modules at` +
+            ` ${dir} (${err && (err.code || err.message)})\n`,
         );
         return false;
       }

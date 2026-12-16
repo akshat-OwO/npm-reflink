@@ -147,7 +147,11 @@ function installPacoteExtract(x) {
             : { op: 'ingest', integrity, src: dest, umask },
         );
         debugLog(
-          `ingest ${ingested ? ingested.ingested || `failed: ${ingested.error}` : 'skipped (worker unavailable)'} ${dest}`,
+          `ingest ${
+            ingested
+              ? ingested.ingested || `failed: ${ingested.error}`
+              : 'skipped (worker unavailable)'
+          }` + ` ${dest}`,
         );
       }
       return result;
@@ -157,7 +161,18 @@ function installPacoteExtract(x) {
   pacote.extract = extract;
   process.once('exit', () => {
     debugLog(
-      `extract hook: hits=${stats.hit}${stats.prefetched ? ` (${stats.prefetched} prefetched)` : ''} misses=${stats.miss} bypassed=${stats.bypass}${stats.memo ? ` memos=${stats.memo}` : ''}${stats.bridge ? ` bridged=${stats.bridge}` : ''}${stats.gitHit || stats.gitMiss ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss} git-probes=${stats.gitProbe}` : ''}`,
+      `extract hook: hits=${stats.hit}` +
+        `${stats.prefetched ? ` (` +
+        `${stats.prefetched} prefetched)` : ''}` +
+        ` misses=${stats.miss} bypassed=${stats.bypass}` +
+          `${stats.memo ? ` memos=` +
+          `${stats.memo}` : ''}` +
+        `${stats.bridge ? ` bridged=${stats.bridge}` : ''}${
+          stats.gitHit || stats.gitMiss
+            ? ` git-hits=${stats.gitHit} git-misses=${stats.gitMiss}` +
+              ` git-probes=${stats.gitProbe}`
+            : ''
+        }`,
     );
     if (
       packumentIndex &&
@@ -167,7 +182,9 @@ function installPacoteExtract(x) {
         packumentIndex.stats.ingested)
     ) {
       debugLog(
-        `packument index: hits=${packumentIndex.stats.hit} misses=${packumentIndex.stats.miss} fallbacks=${packumentIndex.stats.fallback}${packumentIndex.stats.ingested ? ` ingested=${packumentIndex.stats.ingested}` : ''}`,
+        `packument index: hits=${packumentIndex.stats.hit}` +
+          ` misses=${packumentIndex.stats.miss} fallbacks=${packumentIndex.stats.fallback}` +
+          `${packumentIndex.stats.ingested ? ` ingested=${packumentIndex.stats.ingested}` : ''}`,
       );
     }
   });

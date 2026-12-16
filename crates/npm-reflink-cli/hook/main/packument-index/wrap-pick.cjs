@@ -16,7 +16,8 @@ function wrapPickManifest(pk, pickPaths) {
       continue;
     }
     const wrappedPick = cachePicks((packument, wanted, opts) => {
-      const idxState = packument && typeof packument === 'object' ? indexedPackuments.get(packument) : null;
+      const idxState =
+        packument && typeof packument === 'object' ? indexedPackuments.get(packument) : null;
       if (!idxState) {
         return origPick(packument, wanted, opts);
       }

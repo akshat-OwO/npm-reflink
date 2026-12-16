@@ -154,7 +154,9 @@ function fallbackNote(fallback) {
 function parseDeprecation(args) {
   const text = args.map(String).join(' ');
   const at = text.indexOf(': ');
-  return at === -1 ? { id: text, message: '' } : { id: text.slice(0, at), message: text.slice(at + 2) };
+  return at === -1
+    ? { id: text, message: '' }
+    : { id: text.slice(0, at), message: text.slice(at + 2) };
 }
 
 function npmPathUiData(arb) {
@@ -246,7 +248,9 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
       holding = false;
       const clean = npmTextCleaner(npmDir);
       writeDeprecations(
-        held.map(parseDeprecation).map(({ id, message }) => ({ id: clean(id), message: clean(message) })),
+        held
+          .map(parseDeprecation)
+          .map(({ id, message }) => ({ id: clean(id), message: clean(message) })),
         process.env.npm_config_color !== 'false',
       );
     }

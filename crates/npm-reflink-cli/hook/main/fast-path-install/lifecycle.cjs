@@ -126,8 +126,11 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
   const count = unreviewedScripts.length;
   const header =
     npmMajor >= 12
-      ? `${count} ${count === 1 ? 'package had' : 'packages had'} install scripts blocked because they are not covered by allowScripts:`
-      : `${count} ${count === 1 ? 'package has' : 'packages have'} install scripts not yet covered by allowScripts:`;
+      ? `${count} ${count === 1 ? 'package had' : 'packages had'}` +
+        ` install scripts blocked because they are not covered by` +
+        ` allowScripts:`
+      : `${count} ${count === 1 ? 'package has' : 'packages have'}` +
+        ` install scripts not yet covered by allowScripts:`;
 
   const lines = unreviewedScripts.map((entry) => {
     const display = entry.name || '<unknown>';
@@ -161,7 +164,8 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
     });
     if (res.error || res.status !== 0) {
       debugLog(
-        `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}): ${res.stderr || ''}`,
+        `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}` +
+          `): ${res.stderr || ''}`,
       );
       return false;
     }
@@ -206,7 +210,9 @@ function linkBinPhase(fs, path, spawnSync, bin, where, links, trashedLocations) 
   });
   if (res.error || res.status !== 0) {
     throw new Error(
-      `npm-reflink relink-bins failed (${(res.error && res.error.message) || `status ${res.status}`}): ${(res.stderr || '').trim()}`,
+      `npm-reflink relink-bins failed (` +
+        `${(res.error && res.error.message) || `status ${res.status}`}` +
+        `): ${(res.stderr || '').trim()}`,
     );
   }
   debugLog(`bin phase: re-pointed ${(res.stdout || '').trim()} of ${pending.length} .bin link(s)`);

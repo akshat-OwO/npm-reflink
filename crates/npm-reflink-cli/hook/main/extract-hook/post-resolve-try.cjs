@@ -141,7 +141,9 @@ async function tryPostResolve(x, r, arb, options) {
   const answer = await runPostResolve(x, r, lockText);
   if (answer.unsettled) {
     const err = new Error(
-      `npm-reflink: the Fast-Path Install stopped while it updated node_modules (${answer.unsettled}). Run the install again.`,
+      `npm-reflink: the Fast-Path Install stopped while it updated` +
+        ` node_modules (${answer.unsettled}). Run the install` +
+        ` again.`,
     );
     err.code = 'ENPMREFLINK';
     throw err;
@@ -155,7 +157,9 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const count = (n) => (typeof n === 'number' && n >= 0 ? n : 0);
   debugLog(
-    `post-resolve fast-path: status=${result.status} added=${count(result.added)} changed=${count(result.changed)} removed=${count(result.removed)}`,
+    `post-resolve fast-path: status=${result.status}` +
+      ` added=${count(result.added)} changed=${count(result.changed)}` +
+      ` removed=${count(result.removed)}`,
   );
   postResolveInstalled = true;
 

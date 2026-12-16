@@ -127,7 +127,9 @@ function createInstallProgress(startedAt) {
     const detail = live.detail ? ` ${dim(`· ${live.detail}`)}` : '';
     if (live.total > 0) {
       const done = Math.min(live.done, live.total);
-      return `${spin} ${live.label.padEnd(PROGRESS_LABEL_WIDTH)}${bar(done, live.total)}  ${bold(`${formatCount(done)}/${formatCount(live.total)}`)}${detail}`;
+      return `${spin} ${live.label.padEnd(PROGRESS_LABEL_WIDTH)}${bar(done, live.total)}` +
+        `  ${bold(`${formatCount(done)}/${formatCount(live.total)}`)}` +
+        `${detail}`;
     }
     const elapsed = Date.now() - live.since;
     const time = elapsed >= 1_000 ? ` ${dim(`· ${stepDuration(elapsed)}`)}` : '';

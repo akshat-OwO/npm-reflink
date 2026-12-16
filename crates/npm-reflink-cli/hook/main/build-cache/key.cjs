@@ -40,7 +40,18 @@ function scriptNodeGyp(config) {
   return require.resolve('node-gyp/bin/node-gyp.js', { paths: [path.dirname(runScript)] });
 }
 
-function createBuildCache({ spawn, fs, path, bin, loadConfig, flat, env, npmVersion, candidates, where }) {
+function createBuildCache({
+  spawn,
+  fs,
+  path,
+  bin,
+  loadConfig,
+  flat,
+  env,
+  npmVersion,
+  candidates,
+  where,
+}) {
   if (process.env.NPM_REFLINK_BUILD_CACHE === '0' || candidates.length === 0) {
     return null;
   }
@@ -56,7 +67,11 @@ function createBuildCache({ spawn, fs, path, bin, loadConfig, flat, env, npmVers
     bin,
     cacheDir: typeof flat.cache === 'string' ? flat.cache : null,
   });
-  const keyOf = (candidate, toolchain, cfg) => ({ ...toolchain, ...candidate.key, config: cfg });
+  const keyOf = (candidate, toolchain, cfg) => ({
+    ...toolchain,
+    ...candidate.key,
+    config: cfg,
+  });
   const toolchain = keyToolchain(npmVersion, env);
   const entries = candidates
     .filter((c) => c && typeof c.location === 'string' && c.key && typeof c.key === 'object')
@@ -106,8 +121,14 @@ function createBuildCache({ spawn, fs, path, bin, loadConfig, flat, env, npmVers
         return;
       }
       const npmToolchain = keyToolchain(npmVersion, npmEnv);
-      if (canonicalJson({ ...npmToolchain, config: npmConfig }) !== canonicalJson({ ...toolchain, config })) {
-        debugLog('build cache: npm loaded another config than the hook served with; saving under npm\'s');
+      if (
+        canonicalJson({ ...npmToolchain, config: npmConfig }) !==
+        canonicalJson({ ...toolchain, config })
+      ) {
+        debugLog(
+          'build cache: npm loaded another config than the hook served' +
+            " with; saving under npm's",
+        );
       }
       for (const entry of entries) {
         entry.key = keyOf(entry.candidate, npmToolchain, npmConfig);
@@ -187,7 +208,8 @@ function buildCacheRequests(fs, worker, umask) {
     },
     report() {
       debugLog(
-        `build cache: hits=${stats.hit} misses=${stats.miss} saved=${stats.saved} skipped=${stats.skipped}`,
+        `build cache: hits=${stats.hit} misses=${stats.miss}` +
+          ` saved=${stats.saved} skipped=${stats.skipped}`,
       );
     },
   };

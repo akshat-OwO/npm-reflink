@@ -106,7 +106,11 @@ async function downloadIntoStore({
     }
   }
   const streamed = streaming ? await streaming : null;
-  if (streamed && streamed.ok && (streamed.ingested === 'streamed' || streamed.ingested === 'present')) {
+  if (
+    streamed &&
+    streamed.ok &&
+    (streamed.ingested === 'streamed' || streamed.ingested === 'present')
+  ) {
     return streamed.ingested;
   }
   const res = await worker.request({ op: 'ingest-cached', integrity });

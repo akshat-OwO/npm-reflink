@@ -46,7 +46,8 @@ function createIndexedPackument({
       } catch {
       }
       const err = new Error(
-        `${sha512} integrity checksum failed when using sha512: wanted ${sha512} but got ${actualSha512}`,
+        `${sha512} integrity checksum failed when using sha512:` +
+          ` wanted ${sha512} but got ${actualSha512}`,
       );
       err.code = 'EINTEGRITY';
       throw err;

@@ -124,11 +124,18 @@ function postResolveTreeFacts(tree, { linked = false } = {}) {
     if (linked && typeof integrity === 'string' && integrity) {
       manifestIntegrity[location] = integrity;
     }
-    const order = linked && !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
+    const order =
+      linked && !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
     if (order) {
       depOrder[location] = order;
     }
-    if (linked && !node.isLink && !node.isWorkspace && node.package && node.package.hasInstallScript) {
+    if (
+      linked &&
+      !node.isLink &&
+      !node.isWorkspace &&
+      node.package &&
+      node.package.hasInstallScript
+    ) {
       flaggedInstallScript.push(location);
     }
   }

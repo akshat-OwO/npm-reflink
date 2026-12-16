@@ -77,7 +77,11 @@ function interruptReifyAtOnce(x) {
         }
       }
       debugLog(
-        `interrupted by ${event}: ${undone === null ? "Arborist's rollback runs" : `reify undone${undone ? '' : ' (incomplete)'}`}`,
+        `interrupted by ${event}: ${
+          undone === null
+            ? "Arborist's rollback runs"
+            : `reify undone${undone ? '' : ' (incomplete)'}`
+        }`,
       );
       const ci = process.env.npm_command === 'ci';
       writeInterrupted(

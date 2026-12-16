@@ -107,7 +107,13 @@ function attachGitExtract(x) {
           )
           .then((ingested) => {
             debugLog(
-              `git ingest ${produced} ${ingested ? (ingested.ok ? `${ingested.ingested} recorded=${ingested.recorded}` : `failed: ${ingested.error}`) : 'skipped (worker unavailable)'} ${dest}`,
+              `git ingest ${produced} ${
+                ingested
+                  ? ingested.ok
+                    ? `${ingested.ingested} recorded=${ingested.recorded}`
+                    : `failed: ${ingested.error}`
+                  : 'skipped (worker unavailable)'
+              }` + ` ${dest}`,
             );
           });
       }

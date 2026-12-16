@@ -35,7 +35,9 @@ function attachExtractClient(x) {
         ) {
           return true;
         }
-        return Boolean(pkg && pkg.gypfile !== false && fs.existsSync(path.join(dir, 'binding.gyp')));
+        return Boolean(
+          pkg && pkg.gypfile !== false && fs.existsSync(path.join(dir, 'binding.gyp')),
+        );
       };
       let rootPkg;
       try {

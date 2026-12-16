@@ -27,7 +27,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
   if (!gate) {
     return null;
   }
-  const trash = arb[Symbol.for('trashList')] instanceof Set ? arb[Symbol.for('trashList')] : new Set();
+  const trash =
+    arb[Symbol.for('trashList')] instanceof Set ? arb[Symbol.for('trashList')] : new Set();
   const omit = new Set(Array.isArray(options.omit) ? options.omit : []);
   const rootMeta = first[0].root && first[0].root.meta;
   const oldMeta = Boolean(
@@ -48,7 +49,9 @@ function planExtractHookBuild(arb, nodes, ctx) {
     const any = (s) => ['preinstall', 'install', 'postinstall', 'prepare'].some((ev) => s[ev]);
     if (!any(scripts) && (node.hasInstallScript || oldMeta)) {
       try {
-        scripts = JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8')).scripts || {};
+        scripts =
+          JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8')).scripts ||
+          {};
       } catch {
         scripts = {};
       }
@@ -87,7 +90,14 @@ function planExtractHookBuild(arb, nodes, ctx) {
   const extracted = ctx.extractedIntegrity instanceof Map ? ctx.extractedIntegrity : new Map();
   const extractedIntegrity = (node) => extracted.get(path.resolve(node.path)) || null;
   const packageIntegrity = (node) => {
-    if (node.isLink || node.patched || node.isProjectRoot || node.isRoot || node.isWorkspace || isGit(node)) {
+    if (
+      node.isLink ||
+      node.patched ||
+      node.isProjectRoot ||
+      node.isRoot ||
+      node.isWorkspace ||
+      isGit(node)
+    ) {
       return null;
     }
     if (node.isInStore) {
@@ -219,7 +229,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
     },
   };
   const isBundler = (node) => {
-    const bd = node.package && (node.package.bundleDependencies || node.package.bundledDependencies);
+    const bd =
+      node.package && (node.package.bundleDependencies || node.package.bundledDependencies);
     if (bd === true || (Array.isArray(bd) && bd.length > 0)) {
       return true;
     }
@@ -237,7 +248,9 @@ function planExtractHookBuild(arb, nodes, ctx) {
     if (typeof bin === 'string') {
       return [bin];
     }
-    return bin && typeof bin === 'object' ? Object.values(bin).filter((t) => typeof t === 'string') : [];
+    return bin && typeof bin === 'object'
+      ? Object.values(bin).filter((t) => typeof t === 'string')
+      : [];
   };
   const hasBins = (node) => binTargets(node.package).length > 0;
 
@@ -278,7 +291,9 @@ function planExtractHookBuild(arb, nodes, ctx) {
     if (
       options.binLinks !== false &&
       !nodeModules.includes('.bin') &&
-      [...node.children.values()].some((child) => installed(child) && !child.isLink && hasBins(child))
+      [...node.children.values()].some(
+        (child) => installed(child) && !child.isLink && hasBins(child),
+      )
     ) {
       nodeModules = [...nodeModules, '.bin'].sort(utf8Compare);
     }
@@ -348,7 +363,9 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
             .filter(
               (entry) =>
                 !hitDirs.has(entry.dir) &&
-                entry.events.every((event) => ran.has(entry.dir) && ran.get(entry.dir).has(event)) &&
+                entry.events.every(
+                  (event) => ran.has(entry.dir) && ran.get(entry.dir).has(event),
+                ) &&
                 !entry.graph.some((p) => trash.has(p)),
             )
             .map((entry) => requests.save(entry)),

@@ -67,7 +67,11 @@ function patchNpmDisplaySource(source) {
   }
   const classStart = source.indexOf('\nclass Progress {\n');
   const classEnd = classStart === -1 ? -1 : source.indexOf('\n}\n', classStart);
-  if (classStart === -1 || classEnd === -1 || source.indexOf('\nclass Progress {\n', classStart + 1) !== -1) {
+  if (
+    classStart === -1 ||
+    classEnd === -1 ||
+    source.indexOf('\nclass Progress {\n', classStart + 1) !== -1
+  ) {
     return null;
   }
   const edits = [];
@@ -85,7 +89,10 @@ function patchNpmDisplaySource(source) {
     edits.push({
       at,
       header,
-      patched: `${header} const npmReflinkProgress = globalThis[Symbol.for('npm-reflink.progress')]; if (npmReflinkProgress) { return npmReflinkProgress.${name}(...arguments) }`,
+      patched: `${header} const npmReflinkProgress =` +
+        ` globalThis[Symbol.for('npm-reflink.progress')]; if` +
+        ` (npmReflinkProgress) { return npmReflinkProgress.${name}` +
+        `(...arguments) }`,
     });
   }
   edits.sort((a, b) => b.at - a.at);
@@ -184,7 +191,8 @@ function followNpmProgress(fs, path, npmDir, note) {
       } else if (resolving && name.startsWith('idealTree:') && !IDEAL_TREE_STEPS.has(name)) {
         resolved += 1;
         ui.update({
-          detail: `${pluralCount(resolved, 'package')} · ${packageName(name.slice('idealTree:'.length))}`,
+          detail: `${pluralCount(resolved, 'package')} · ` +
+            `${packageName(name.slice('idealTree:'.length))}`,
         });
       } else if (name === 'npm-ci:rm') {
         ui.start('Removing node_modules');
@@ -212,7 +220,9 @@ function followNpmProgress(fs, path, npmDir, note) {
     }
     if (name === 'idealTree') {
       resolving = false;
-      ui.done(resolved > 0 ? `Resolved ${pluralCount(resolved, 'package')}` : 'Resolved dependencies');
+      ui.done(
+        resolved > 0 ? `Resolved ${pluralCount(resolved, 'package')}` : 'Resolved dependencies',
+      );
       idle();
     } else if (name === 'npm-ci:rm') {
       ui.done('Removed node_modules');
@@ -243,7 +253,9 @@ function prefetchProgress(total, gitTotal = 0) {
   let fetched = 0;
   let prepared = 0;
   const gitDetail = () =>
-    gitTotal > 0 ? `${prepared}/${gitTotal} Git ${gitTotal === 1 ? 'dependency' : 'dependencies'}` : '';
+    gitTotal > 0
+      ? `${prepared}/${gitTotal} Git ${gitTotal === 1 ? 'dependency' : 'dependencies'}`
+      : '';
   ui.start(total + gitTotal > 0 ? 'Downloading' : 'Checking Git hosts', {
     total: total + gitTotal,
     detail: gitDetail(),
@@ -261,7 +273,8 @@ function prefetchProgress(total, gitTotal = 0) {
       const parts = [];
       if (total > 0) parts.push(`Downloaded ${pluralCount(fetched, 'package')}`);
       if (gitTotal > 0) {
-        parts.push(`${total > 0 ? 'prepared' : 'Prepared'} ${prepared} Git ${prepared === 1 ? 'dependency' : 'dependencies'}`);
+        parts.push(`${total > 0 ? 'prepared' : 'Prepared'} ${prepared} Git` +
+          ` ${prepared === 1 ? 'dependency' : 'dependencies'}`);
       }
       if (parts.length === 0) {
         ui.idle();

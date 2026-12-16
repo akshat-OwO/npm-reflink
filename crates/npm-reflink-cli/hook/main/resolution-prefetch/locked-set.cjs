@@ -45,7 +45,8 @@ function loadResolutionDeps(path, npmDir, arboristLib) {
 
 function rootOverrides(npa, pkg) {
   const out = new Map();
-  const overrides = pkg && typeof pkg.overrides === 'object' && pkg.overrides ? pkg.overrides : null;
+  const overrides =
+    pkg && typeof pkg.overrides === 'object' && pkg.overrides ? pkg.overrides : null;
   if (!overrides) {
     return out;
   }
@@ -90,7 +91,11 @@ function rootOverrides(npa, pkg) {
 }
 
 async function readLockedPackages(fs, path, root) {
-  for (const file of ['npm-shrinkwrap.json', 'package-lock.json', 'node_modules/.package-lock.json']) {
+  for (const file of [
+    'npm-shrinkwrap.json',
+    'package-lock.json',
+    'node_modules/.package-lock.json',
+  ]) {
     const hidden = file.startsWith('node_modules/');
     let text;
     try {
@@ -112,8 +117,7 @@ async function readLockedPackages(fs, path, root) {
         }
         return { packages, hidden };
       }
-    } catch {
-    }
+    } catch {}
     return null;
   }
   return null;

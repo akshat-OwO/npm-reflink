@@ -128,12 +128,24 @@ function startResolutionPrefetch(ctx, arb, options) {
     stats.resolvePackuments += local.fetched;
     stats.resolveVersions += local.versions;
     debugLog(
-      `resolution prefetch: ${local.fetched}/${local.packuments} packuments (${local.failed} failed${local.dropped ? `, ${local.dropped} not kept in memory` : ''}${local.adopted ? `, ${local.adopted} joined from Arborist` : ''}), Arborist read ${local.served} from it, ${local.versions} versions walked, tarballs: ${tally.queued} queued, ${tally.stored} already stored, ${tally.downloaded} downloaded (${tally.streamed} streamed), ${kept} still downloading and ${waiting.length} starting for npm, ${cancelled} cancelled in ${Date.now() - startedAt}ms`,
+      `resolution prefetch: ${local.fetched}/${local.packuments}` +
+        ` packuments (${local.failed} failed` +
+          `${local.dropped ? `, ` +
+          `${local.dropped} not kept in memory` : ''}` +
+        `${local.adopted ? `, ${local.adopted} joined from Arborist` : ''}` +
+        `), Arborist read ${local.served} from it, ${local.versions}` +
+        ` versions walked, tarballs: ${tally.queued} queued, ${tally.stored}` +
+        ` already stored, ${tally.downloaded} downloaded (${tally.streamed}` +
+        ` streamed), ${kept} still downloading and ${waiting.length}` +
+        ` starting for npm, ${cancelled} cancelled in ${Date.now() - startedAt}` +
+        `ms`,
     );
     process.once('exit', () => {
       if (tally.queued) {
         debugLog(
-          `resolution prefetch: tarballs finally ${tally.downloaded} downloaded (${tally.streamed} streamed), ${tally.cancelled} cancelled, ${tally.failed} failed`,
+          `resolution prefetch: tarballs finally ${tally.downloaded}` +
+            ` downloaded (${tally.streamed} streamed), ${tally.cancelled}` +
+            ` cancelled, ${tally.failed} failed`,
         );
       }
     });
