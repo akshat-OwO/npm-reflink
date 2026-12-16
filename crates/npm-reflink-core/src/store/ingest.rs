@@ -1,0 +1,286 @@
+use super::*;
+
+impl Store {
+    pub fn publishes_writable_entries(&self) -> bool {
+        *self.writable_entries.get_or_init(|| {
+            let version_dir = self.root.join(STORE_VERSION_DIR);
+            if matches!(fs::symlink_metadata(&version_dir), Ok(meta) if !meta.is_dir()) {
+                return false;
+            }
+            let writable_dir = self.writable_entries_dir();
+            if matches!(fs::symlink_metadata(&writable_dir), Ok(meta) if !meta.is_dir()) {
+                return false;
+            }
+            self.copier.supports_writable_entries(&writable_dir)
+        })
+    }
+
+    pub fn ingest_dir(&self, integrity: &Integrity, src: &Path) -> Result<StoreEntry, StoreError> {
+        let is_src_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+        if !is_src_dir {
+            return Err(StoreError::SourceNotDirectory {
+                integrity: *integrity,
+                path: src.to_path_buf(),
+            });
+        }
+
+        self.ingest_with_source(integrity, Some(src), |dst| self.copier.copy_tree(src, dst))
+    }
+
+    pub fn ingest_with(
+        &self,
+        integrity: &Integrity,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.ingest_with_source(integrity, None, fill)
+    }
+
+    fn ingest_with_source(
+        &self,
+        integrity: &Integrity,
+        src: Option<&Path>,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        if let Some(existing) = self.lookup(integrity) {
+            return Ok(existing);
+        }
+
+        let kind = if self.publishes_writable_entries() {
+            EntryKind::Writable
+        } else {
+            EntryKind::ReadOnly
+        };
+        self.publish_staged(integrity, kind, Phase::Ingest, |staging_path| {
+            let stage_err = |source: io::Error| match src {
+                Some(src_path) => StoreError::CopyTree {
+                    integrity: *integrity,
+                    src: src_path.to_path_buf(),
+                    dst: staging_path.to_path_buf(),
+                    source,
+                },
+                None => StoreError::Stage {
+                    integrity: *integrity,
+                    dst: staging_path.to_path_buf(),
+                    source,
+                },
+            };
+            fill(staging_path).map_err(stage_err)?;
+            if !is_real_dir(staging_path) {
+                return Err(stage_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staging callback did not create a directory",
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn migrate(&self, entry: &StoreEntry) -> Result<StoreEntry, StoreError> {
+        if entry.kind == EntryKind::Writable || !self.publishes_writable_entries() {
+            return Ok(entry.clone());
+        }
+        if let Some(existing) = self.lookup_kind(&entry.integrity, EntryKind::Writable) {
+            return Ok(existing);
+        }
+        let integrity = entry.integrity;
+        self.publish_staged(&integrity, EntryKind::Writable, Phase::Migrate, |staging| {
+            self.copier
+                .copy_entry(&entry.path, staging)
+                .map_err(|source| StoreError::CopyTree {
+                    integrity,
+                    src: entry.path.clone(),
+                    dst: staging.to_path_buf(),
+                    source,
+                })
+        })
+    }
+
+    fn ensure_shard_dir(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+    ) -> Result<PathBuf, StoreError> {
+        let version_dir = self.root.join(STORE_VERSION_DIR);
+        let entries_dir = self.entries_dir_of(kind);
+        let shard_dir = self.shard_dir(integrity, kind);
+        let ensure_not_symlink = |dir: &Path| -> Result<(), StoreError> {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(_) => Err(StoreError::CreateDir {
+                    integrity: *integrity,
+                    path: dir.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "store layout directory is a symlink or not a directory",
+                    ),
+                }),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(StoreError::CreateDir {
+                    integrity: *integrity,
+                    path: dir.to_path_buf(),
+                    source,
+                }),
+            }
+        };
+        for dir in [&version_dir, &entries_dir, &shard_dir] {
+            ensure_not_symlink(dir)?;
+        }
+        fs::create_dir_all(&shard_dir).map_err(|source| StoreError::CreateDir {
+            integrity: *integrity,
+            path: shard_dir.clone(),
+            source,
+        })?;
+        for dir in [&version_dir, &entries_dir, &shard_dir] {
+            ensure_not_symlink(dir)?;
+        }
+        Ok(shard_dir)
+    }
+
+    pub(super) fn publish_staged(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        phase: Phase,
+        stage: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<StoreEntry, StoreError> {
+        let final_path = self.entry_path_of(integrity, kind);
+        self.ensure_shard_dir(integrity, kind)?;
+
+        let staging_path = self.unique_staging_path(integrity, kind);
+        let mut guard = StagingGuard::new(staging_path.clone());
+        stage(&staging_path)?;
+        fault_point(phase, FaultStep::Staged);
+
+        finalize_staged_tree(&staging_path, *integrity, kind)?;
+        let set_root = match kind {
+            EntryKind::Writable => set_dir_writable_entry_mode(&staging_path),
+            EntryKind::ReadOnly => ensure_dir_owner_writable(&staging_path),
+        };
+        set_root.map_err(|source| StoreError::SetPermissions {
+            integrity: *integrity,
+            path: staging_path.clone(),
+            source,
+        })?;
+        fault_point(phase, FaultStep::Finalized);
+
+        match crate::fs_ops::rename_managed(&staging_path, &final_path) {
+            Ok(()) => {
+                guard.disarm();
+                if kind == EntryKind::ReadOnly {
+                    ensure_dir_read_only(&final_path, *integrity)?;
+                }
+                Ok(StoreEntry {
+                    integrity: *integrity,
+                    path: final_path,
+                    kind,
+                    last_used: None,
+                })
+            }
+            Err(err) if is_rename_race_error(&err) => {
+                if let Some(existing) = self.lookup_kind(integrity, kind) {
+                    guard.remove().map_err(|source| StoreError::Cleanup {
+                        integrity: *integrity,
+                        path: staging_path.clone(),
+                        source,
+                    })?;
+                    Ok(existing)
+                } else {
+                    Err(StoreError::Publish {
+                        integrity: *integrity,
+                        staging: staging_path,
+                        target: final_path,
+                        source: err,
+                    })
+                }
+            }
+            Err(source) => Err(StoreError::Publish {
+                integrity: *integrity,
+                staging: staging_path,
+                target: final_path,
+                source,
+            }),
+        }
+    }
+
+    fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
+        let hex = integrity.hex();
+        let hex16 = &hex[..16];
+        let pid = std::process::id();
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let name = format!("{STAGING_PREFIX}{hex16}-{pid}-{nanos:08x}{seq:08x}");
+        self.shard_dir(integrity, kind).join(name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Ingest,
+    Migrate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultStep {
+    Staged,
+    Finalized,
+}
+
+#[cfg(debug_assertions)]
+fn fault_point(phase: Phase, step: FaultStep) {
+    let Some(raw) = std::env::var_os("NPM_REFLINK_TEST_FAULT") else {
+        return;
+    };
+    let phase = match phase {
+        Phase::Ingest => "ingest",
+        Phase::Migrate => "migrate",
+    };
+    let step = match step {
+        FaultStep::Staged => "staged",
+        FaultStep::Finalized => "finalized",
+    };
+    if raw.to_str() == Some(&format!("{phase}-{step}")) {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn fault_point(_phase: Phase, _step: FaultStep) {}
+fn is_rename_race_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AlreadyExists
+            | io::ErrorKind::DirectoryNotEmpty
+            | io::ErrorKind::PermissionDenied
+    )
+}
+
+struct StagingGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if let Some(path) = self.path.take() {
+            remove_tree_force(&path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = remove_tree_force(&path);
+        }
+    }
+}

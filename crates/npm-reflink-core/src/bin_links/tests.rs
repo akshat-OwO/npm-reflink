@@ -1,0 +1,384 @@
+use std::collections::BTreeSet;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::eligibility::{InstallCommand, InstallStrategy, Platform};
+
+fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
+    Plan {
+        command: InstallCommand::Ci,
+        lockfile_version: 3,
+        install_strategy: InstallStrategy::Hoisted,
+        ignore_scripts: false,
+        rebuild_bundle: true,
+        foreground_scripts: false,
+        strict_allow_scripts: false,
+        dangerously_allow_all_scripts: false,
+        color: true,
+        loglevel: "notice".to_owned(),
+        progress: true,
+        timing: false,
+        script_shell: None,
+        npm_umask: 0,
+        legacy_peer_deps: false,
+        omit: BTreeSet::new(),
+        platform: Platform::new("darwin", "arm64", None::<String>),
+        nodes,
+        linked: None,
+        prefetch: BTreeMap::new(),
+        registry_manifests: BTreeMap::new(),
+        integrity_fetches: BTreeMap::new(),
+        omitted: Default::default(),
+        inert: Default::default(),
+        deprecations: BTreeMap::new(),
+        engine_warnings: Vec::new(),
+        config_warnings: Vec::new(),
+        lockfile_save: None,
+        noop_lockfile_save: None,
+        has_unnormalized_bins: false,
+        node_constructor_normalizes_bin: false,
+        raw_bin_diff_checks: Box::default(),
+        orphaned_extraneous: Vec::new(),
+        materialize_bin_edits: BTreeMap::new(),
+        link_target_bins: BTreeSet::new(),
+        workspace_link_bins: BTreeMap::new(),
+        recomputed_flags: BTreeMap::new(),
+        top_entries: BTreeMap::new(),
+        workspace_entry_text: Default::default(),
+    }
+}
+
+#[test]
+fn dep_nodes_win_bin_conflicts_before_links_and_by_locale_order() {
+    let mut a_bins = BTreeMap::new();
+    a_bins.insert("tool".to_owned(), "bin/a.js".to_owned());
+    let mut b_bins = BTreeMap::new();
+    b_bins.insert("tool".to_owned(), "bin/b.js".to_owned());
+    let mut ws_bins = BTreeMap::new();
+    ws_bins.insert("tool".to_owned(), "bin/ws.js".to_owned());
+    ws_bins.insert("ws-only".to_owned(), "bin/only.js".to_owned());
+
+    let plan = make_plan(vec![
+        PlannedNode {
+            path: "node_modules/@aaa/ws".to_owned(),
+            name: "@aaa/ws".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Link {
+                link_target: "packages/ws".to_owned(),
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: ws_bins,
+        },
+        PlannedNode {
+            path: "node_modules/zeta".to_owned(),
+            name: "zeta".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-x".to_owned(),
+                resolved: Some("https://registry.npmjs.org/zeta/-/zeta-1.0.0.tgz".to_owned()),
+                derived: None,
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: b_bins,
+        },
+        PlannedNode {
+            path: "node_modules/alpha".to_owned(),
+            name: "alpha".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-y".to_owned(),
+                resolved: Some("https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz".to_owned()),
+                derived: None,
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: a_bins,
+        },
+    ]);
+
+    let planned = plan_bin_links(&plan).unwrap();
+    assert_eq!(planned.len(), 2);
+    assert_eq!(planned[0].link_rel_path, "node_modules/.bin/tool");
+    assert_eq!(planned[0].symlink_target, "../alpha/bin/a.js");
+    assert_eq!(planned[1].link_rel_path, "node_modules/.bin/ws-only");
+    assert_eq!(planned[1].symlink_target, "../@aaa/ws/bin/only.js");
+
+    let pkg = |name: &str| PlannedNode {
+        path: format!("node_modules/{name}"),
+        name: name.to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Package {
+            integrity: "sha512-x".to_owned(),
+            resolved: Some(format!(
+                "https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"
+            )),
+            derived: None,
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: BTreeMap::from([("tool".to_owned(), "cli.js".to_owned())]),
+    };
+    let locale_plan = make_plan(vec![pkg("foo-bar"), pkg("foo_bar")]);
+    let locale_planned = plan_bin_links(&locale_plan).unwrap();
+    assert_eq!(locale_planned.len(), 1);
+    assert_eq!(locale_planned[0].symlink_target, "../foo_bar/cli.js");
+}
+
+#[test]
+fn relink_bins_rejects_links_it_would_never_plan() {
+    let tmp = TempDir::new().unwrap();
+    let planned = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/tool".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../ws/cli.js".to_owned(),
+        node_path: "node_modules/ws".to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: Some("packages/ws".to_owned()),
+        store_target: None,
+    };
+    let umask = Umask::new(0o022);
+    assert_eq!(
+        relink_bins(tmp.path(), std::slice::from_ref(&planned), umask).unwrap(),
+        0
+    );
+    for forged in [
+        PlannedBinLink {
+            symlink_target: "../../../etc/passwd".to_owned(),
+            ..planned.clone()
+        },
+        PlannedBinLink {
+            link_rel_path: "node_modules/.bin/../../outside".to_owned(),
+            ..planned.clone()
+        },
+        PlannedBinLink {
+            bin_dir_rel: "../node_modules/.bin".to_owned(),
+            link_rel_path: "../node_modules/.bin/tool".to_owned(),
+            symlink_target: "../../node_modules/ws/cli.js".to_owned(),
+            ..planned.clone()
+        },
+        PlannedBinLink {
+            workspace_target: Some("/tmp".to_owned()),
+            ..planned.clone()
+        },
+        PlannedBinLink {
+            target_rel_in_pkg: "../cli.js".to_owned(),
+            symlink_target: "../cli.js".to_owned(),
+            ..planned.clone()
+        },
+    ] {
+        assert!(
+            matches!(
+                relink_bins(tmp.path(), std::slice::from_ref(&forged), umask),
+                Err(BinLinksError::UnsafeTarget { .. })
+            ),
+            "{forged:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_bins_become_executable_only_without_resolved_and_never_in_the_store() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let store_file = tmp.path().join("store-cli.js");
+    fs::write(&store_file, "#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let staged_nm = tmp.path().join("node_modules.tmp");
+    for name in ["by-manifest", "by-url"] {
+        let dir = staged_nm.join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::hard_link(&store_file, dir.join("cli.js")).unwrap();
+        fs::write(dir.join("bin/own.js"), "#!/usr/bin/env node\n").unwrap();
+        fs::set_permissions(dir.join("bin/own.js"), fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&store_file, dir.join("link.js")).unwrap();
+        for own in ["own-only.js", "lockfile-only.js"] {
+            fs::write(dir.join(own), "#!/usr/bin/env node\n").unwrap();
+            fs::set_permissions(dir.join(own), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let node = |name: &str, resolved: Option<&str>| PlannedNode {
+        path: format!("node_modules/{name}"),
+        name: name.to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Package {
+            integrity: "sha512-x".to_owned(),
+            resolved: resolved.map(str::to_owned),
+            derived: None,
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: BTreeMap::from([
+            ("a".to_owned(), "cli.js".to_owned()),
+            ("b".to_owned(), "bin/own.js".to_owned()),
+            ("c".to_owned(), "link.js".to_owned()),
+            ("d".to_owned(), "lockfile-only.js".to_owned()),
+        ]),
+    };
+    let plan = make_plan(vec![
+        node("by-manifest", None),
+        node(
+            "by-url",
+            Some("https://registry.example/by-url/-/by-url-1.0.0.tgz"),
+        ),
+    ]);
+    let roots = BTreeMap::from([("node_modules".to_owned(), staged_nm.clone())]);
+
+    let manifest_bins: BTreeMap<String, BTreeSet<String>> = ["by-manifest", "by-url"]
+        .into_iter()
+        .map(|name| {
+            let targets = [
+                "cli.js",
+                "bin/own.js",
+                "link.js",
+                "own-only.js",
+                "missing.js",
+            ];
+            (
+                format!("node_modules/{name}"),
+                targets.into_iter().map(str::to_owned).collect(),
+            )
+        })
+        .collect();
+    mark_manifest_bins_executable(tmp.path(), &plan, &roots, &manifest_bins, Umask::new(0o022))
+        .unwrap();
+
+    let meta = |p: PathBuf| fs::symlink_metadata(p).unwrap();
+    let mode = |p: PathBuf| meta(p).permissions().mode() & 0o7777;
+    let manifest = staged_nm.join("by-manifest");
+    assert_eq!(mode(manifest.join("cli.js")), 0o755);
+    assert_eq!(meta(manifest.join("cli.js")).nlink(), 1, "a private copy");
+    assert_eq!(mode(manifest.join("bin/own.js")), 0o755);
+    assert!(meta(manifest.join("link.js")).file_type().is_symlink());
+    assert_eq!(mode(manifest.join("own-only.js")), 0o755);
+    assert_eq!(mode(manifest.join("lockfile-only.js")), 0o644);
+
+    let url = staged_nm.join("by-url");
+    assert_eq!(mode(url.join("cli.js")), 0o444);
+    assert_eq!(meta(url.join("cli.js")).nlink(), 2, "still the Store file");
+    assert_eq!(mode(url.join("bin/own.js")), 0o644);
+    assert_eq!(mode(url.join("own-only.js")), 0o644);
+
+    assert_eq!(mode(store_file), 0o444, "the Store file keeps its mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let outside = tmp.path().join("secret.sh");
+    fs::write(&outside, "#!/bin/sh\necho secret\n").unwrap();
+
+    let staged_nm = tmp.path().join("node_modules.tmp");
+    let pkg_dir = staged_nm.join("evil");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    symlink(&outside, pkg_dir.join("escape.sh")).unwrap();
+
+    let mut evil_bins = BTreeMap::new();
+    evil_bins.insert("evil".to_owned(), "escape.sh".to_owned());
+    let evil_plan = make_plan(vec![PlannedNode {
+        path: "node_modules/evil".to_owned(),
+        name: "evil".to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Package {
+            integrity: "sha512-x".to_owned(),
+            resolved: Some("https://registry.npmjs.org/evil/-/evil-1.0.0.tgz".to_owned()),
+            derived: None,
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: evil_bins,
+    }]);
+    let mut roots = BTreeMap::new();
+    roots.insert("node_modules".to_owned(), staged_nm.clone());
+
+    let umask = Umask::new(0o027);
+    let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, umask).unwrap_err();
+    assert!(matches!(err, BinLinksError::UnsafeTarget { .. }), "{err}");
+
+    let good_dir = staged_nm.join("good");
+    fs::create_dir_all(good_dir.join("bin")).unwrap();
+    let cli_path = good_dir.join("bin/cli.js");
+    fs::write(&cli_path, b"#!/usr/bin/env node\r\nconsole.log('ok')\r\n").unwrap();
+    fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut good_bins = BTreeMap::new();
+    good_bins.insert("good".to_owned(), "bin/cli.js".to_owned());
+    let good_plan = make_plan(vec![PlannedNode {
+        path: "node_modules/good".to_owned(),
+        name: "good".to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Package {
+            integrity: "sha512-y".to_owned(),
+            resolved: Some("https://registry.npmjs.org/good/-/good-1.0.0.tgz".to_owned()),
+            derived: None,
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: good_bins,
+    }]);
+    materialize_bin_links(tmp.path(), &good_plan, &roots, umask).unwrap();
+
+    let content = fs::read(&cli_path).unwrap();
+    assert_eq!(content, b"#!/usr/bin/env node\nconsole.log('ok')\r\n");
+    let mode = fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750);
+    let bin_dir_mode = fs::metadata(staged_nm.join(".bin"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(bin_dir_mode & 0o777, 0o750);
+    assert_eq!(
+        fs::read_link(staged_nm.join(".bin/good")).unwrap(),
+        PathBuf::from("../good/bin/cli.js")
+    );
+}
