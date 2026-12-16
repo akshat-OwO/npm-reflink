@@ -1,8 +1,3 @@
-//! Partial Fast-Path Install: when some registry packages are in neither the Package Store nor
-//! `_cacache`, the hook fetches only those through npm's pacote, the worker ingests each one, and
-//! the Fast-Path finishes the install. Every scenario runs real npm against a local registry and
-//! compares the result with plain `npm ci`.
-
 #[cfg(test)]
 mod common;
 
@@ -23,7 +18,6 @@ use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
 use sha1::{Digest as _, Sha1};
 use tempfile::TempDir;
 
-/// A registry package of a fixture.
 #[cfg(test)]
 struct Pkg {
     name: String,
@@ -34,14 +28,11 @@ struct Pkg {
     lock_integrity: LockIntegrity,
 }
 
-/// The `integrity` a fixture's lockfile records for a package.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockIntegrity {
     Sha512,
-    /// Only `sha1-`, as in lockfiles written by old npm versions.
     Sha1,
-    /// No `integrity`, with `resolved`.
     Absent,
 }
 
@@ -82,7 +73,6 @@ impl Pkg {
     }
 }
 
-/// `alpha-pkg` (depends on `beta-pkg`), `beta-pkg`, and `@demo/tool` with a bin.
 #[cfg(test)]
 fn basic_packages() -> Vec<Pkg> {
     let mut alpha = Pkg::new(
@@ -118,19 +108,15 @@ fn basic_packages() -> Vec<Pkg> {
     vec![alpha, Pkg::plain("beta-pkg"), tool]
 }
 
-/// What the local registry serves for a tarball path.
 #[cfg(test)]
 #[derive(Clone)]
 enum Serve {
     Tarball,
     NotFound,
     Corrupt,
-    /// The tarball, once the flag is set (or after 60 seconds). The registry answers one request
-    /// at a time, so every later request waits too.
     Held(Arc<AtomicBool>),
 }
 
-/// A request's path and its sorted, lowercased `pacote-*` header lines.
 #[cfg(test)]
 type PacoteHeaders = (String, Vec<String>);
 
@@ -140,7 +126,6 @@ struct Fixture {
     packages: Vec<Pkg>,
     registry: LocalTarballRegistry,
     requests: Arc<Mutex<Vec<String>>>,
-    /// The `pacote-*` request headers of each request, in order, lowercased.
     pacote_headers: Arc<Mutex<Vec<PacoteHeaders>>>,
     hook: PathBuf,
 }
@@ -210,7 +195,6 @@ impl Fixture {
         self.packages.iter().find(|p| p.name == name).unwrap()
     }
 
-    /// A project depending on every top-level package (those no other package depends on).
     fn project(&self, label: &str) -> PathBuf {
         let dir = self.scratch.path().join("projects").join(label);
         fs::create_dir_all(&dir).unwrap();
@@ -283,7 +267,6 @@ impl Fixture {
         dir
     }
 
-    /// Puts the named packages' tarballs into `cache`'s `_cacache`.
     fn seed_cache(&self, cache: &Path, names: &[&str]) {
         for name in names {
             let p = self.pkg(name);
@@ -291,7 +274,6 @@ impl Fixture {
         }
     }
 
-    /// Removes and returns the `pacote-*` headers of every request for `tarball_path`, in order.
     fn take_pacote_headers(&self, tarball_path: &str) -> Vec<Vec<String>> {
         let mut all = self.pacote_headers.lock().unwrap();
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *all)
@@ -341,9 +323,6 @@ fn tarball_requests(requests: &[String]) -> Vec<String> {
 
 const CI: &[&str] = &["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 
-/// A partial cache fetches only the missing package, finishes on the Fast-Path, and gives the
-/// tree plain `npm ci` gives. A later install in a fresh project is
-/// a plain Fast-Path Install with no request.
 #[test]
 fn partial_cache_prefetches_only_missing_packages() {
     if !assert_npm_available() {
@@ -401,7 +380,6 @@ fn partial_cache_prefetches_only_missing_packages() {
     assert!(tarball_requests(&f.take_requests()).is_empty());
 }
 
-/// With empty caches every package is prefetched, once each, and the tree matches `npm ci`.
 #[test]
 fn cold_install_prefetches_every_package() {
     if !assert_npm_available() {
@@ -433,7 +411,6 @@ fn cold_install_prefetches_every_package() {
         "{log}"
     );
     assert!(log.contains("fast-path status=done"), "{log}");
-    // Every package was materialized while the downloads ran, and the run after them adopted it.
     assert!(
         log.contains(&format!(
             "prefetch session: adopted {} nodes staged early",
@@ -451,16 +428,11 @@ fn cold_install_prefetches_every_package() {
     assert_eq!(store_entry_dirs(&store).len(), f.packages.len());
 }
 
-/// A fetch that fails (a 404, or a tarball whose integrity doesn't match) sends the install to
-/// npm before `node_modules` changes, and npm fails the way it fails without the hook. The
-/// prefetch doesn't apply npm's `fetch-retries`: it makes one request, and pacote's own second
-/// try after an integrity error.
 #[test]
 fn failed_prefetch_falls_back_to_npm_with_its_error() {
     if !assert_npm_available() {
         return;
     }
-    // Short retry back-off for both npm runs, so npm's own retries don't take minutes.
     let fast_retries: &[(&str, &str)] = &[
         ("npm_config_fetch_retry_mintimeout", "10"),
         ("npm_config_fetch_retry_maxtimeout", "100"),
@@ -501,9 +473,6 @@ fn failed_prefetch_falls_back_to_npm_with_its_error() {
             "{log}"
         );
         assert!(log.contains(code), "{log}");
-        // Only the missing package is requested. After a 404 the prefetch adds exactly one
-        // request. After an integrity error npm's own number of tries varies between runs, so
-        // that case only checks the prefetch ran.
         let hooked_requests = tarball_requests(&f.take_requests());
         let beta = f.pkg("beta-pkg").tarball_path();
         assert!(
@@ -526,8 +495,6 @@ fn failed_prefetch_falls_back_to_npm_with_its_error() {
             project.join("node_modules").exists(),
             vanilla.join("node_modules").exists()
         );
-        // The packages already stored were staged while the download ran, and the run removed
-        // its staging tree before it exited.
         assert!(
             log.contains("prefetch session: discarded 2 nodes staged early"),
             "{log}"
@@ -536,7 +503,6 @@ fn failed_prefetch_falls_back_to_npm_with_its_error() {
     }
 }
 
-/// The Fast-Path's staging trees in `dir`.
 #[cfg(test)]
 fn staging_trees(dir: &Path) -> Vec<String> {
     fs::read_dir(dir)
@@ -546,9 +512,6 @@ fn staging_trees(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Ctrl-C while the prefetch downloads (SIGINT to npm's process group, as a terminal sends it)
-/// ends npm by the signal, with `node_modules` unchanged. The Fast-Path run, in its own process
-/// group, removes the staging tree it was filling once the hook is gone.
 #[cfg(unix)]
 #[test]
 fn an_interrupted_prefetch_removes_its_staging_tree() {
@@ -573,7 +536,6 @@ fn an_interrupted_prefetch_removes_its_staging_tree() {
         .process_group(0)
         .spawn()
         .unwrap();
-    // Wait until the run staged the stored packages and the held download started.
     let beta = f.pkg("beta-pkg").tarball_path();
     let start = Instant::now();
     let staged = loop {
@@ -610,8 +572,6 @@ fn an_interrupted_prefetch_removes_its_staging_tree() {
     }
 }
 
-/// [`basic_packages`] plus `old-pkg`, locked with only a `sha1-` integrity, and `bare-pkg`, locked
-/// without one.
 #[cfg(test)]
 fn packages_without_sha512() -> Vec<Pkg> {
     let mut packages = basic_packages();
@@ -620,10 +580,6 @@ fn packages_without_sha512() -> Vec<Pkg> {
     packages
 }
 
-/// On a cold install, entries without a SHA-512 in the lockfile (only `sha1-`, or none) are
-/// fetched into `_cacache` with the rest of the prefetch, as `npm ci` fetches them, instead of
-/// sending the whole install to npm. The next run finds their SHA-512 there, finishes on the
-/// Fast-Path, and records it, so a later install with an empty npm cache needs no request.
 #[test]
 fn cold_install_fetches_entries_without_a_sha512() {
     if !assert_npm_available() {
@@ -663,7 +619,6 @@ fn cold_install_fetches_entries_without_a_sha512() {
         log.contains("integrity lookup: memo=0 packument=0 tarball=1 sha1=1 miss=0"),
         "{log}"
     );
-    // Each is fetched with the `pacote-*` headers npm sends for it.
     for (path, headers) in &shapes {
         assert_eq!(&f.take_pacote_headers(path), headers, "{path}");
     }
@@ -698,10 +653,6 @@ fn cold_install_fetches_entries_without_a_sha512() {
     assert!(tarball_requests(&f.take_requests()).is_empty());
 }
 
-/// Under `install-strategy=linked`, the first plan leaves out what only an entry without a SHA-512
-/// depends on, since it can't place that entry yet. The hook plans again after fetching it, then
-/// fetches the dependency in a second round, and the install finishes on the Fast-Path with the
-/// tree `npm ci` gives and one request per tarball.
 #[test]
 fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
@@ -740,7 +691,6 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     );
     let expected_requests = tarball_requests(&f.take_requests());
     assert_eq!(expected_requests.len(), f.packages.len());
-    // npm asks for a linked store node by package name, with no integrity.
     let old_path = f.pkg("old-pkg").tarball_path();
     let npm_headers = f.take_pacote_headers(&old_path);
     assert_eq!(npm_headers.len(), 1, "{npm_headers:?}");
@@ -771,7 +721,6 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
-    // The hook's request for it carries the same `pacote-*` headers.
     assert_eq!(f.take_pacote_headers(&old_path), npm_headers);
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),

@@ -1,0 +1,245 @@
+use super::*;
+
+pub(super) struct Harness {
+    pub(super) tmp: TempDir,
+    pub(super) registry: LocalTarballRegistry,
+    pub(super) hook: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Strategy {
+    Hoisted,
+    Linked,
+}
+
+pub(super) type Files = Vec<(String, String)>;
+
+impl Harness {
+    pub(super) fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let registry = start_registry();
+        let hook = write_isolated_hook(&tmp.path().join("home"));
+        Self {
+            tmp,
+            registry,
+            hook,
+        }
+    }
+
+    pub(super) fn dir(&self, name: &str) -> PathBuf {
+        self.dir_for(name, Strategy::Hoisted)
+    }
+
+    pub(super) fn dir_for(&self, name: &str, strategy: Strategy) -> PathBuf {
+        let dir = self.tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let mut npmrc = format!("registry={}/\n", self.registry.url(""));
+        if strategy == Strategy::Linked {
+            npmrc.push_str("install-strategy=linked\n");
+        }
+        fs::write(dir.join(".npmrc"), npmrc).unwrap();
+        dir
+    }
+
+    pub(super) fn npm(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+        let out = self.npm_output(dir, hooked, args);
+        assert!(
+            out.status.success(),
+            "npm {args:?} (hooked={hooked}) failed in `{}`:\nstdout:\n{}\nstderr:\n{}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    pub(super) fn npm_output(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+        self.npm_cmd(dir, hooked).args(args).output().unwrap()
+    }
+
+    pub(super) fn npm_funded(&self, dir: &Path, hooked: bool, args: &[&str]) -> Output {
+        let out = self
+            .npm_cmd(dir, hooked)
+            .env("npm_config_fund", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "npm {args:?} (hooked={hooked}) failed in `{}`:\nstdout:\n{}\nstderr:\n{}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    pub(super) fn npm_cmd(&self, dir: &Path, hooked: bool) -> std::process::Command {
+        let cache = dir.with_extension("cache");
+        if hooked {
+            hooked_npm_cmd(
+                dir,
+                self.tmp.path(),
+                &cache,
+                &self.tmp.path().join("store"),
+                &self.hook,
+                true,
+            )
+        } else {
+            isolated_npm_cmd(dir, self.tmp.path(), &cache)
+        }
+    }
+
+    pub(super) fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
+        let dir = self.dir(name);
+        let manifest = json!({
+            "name": "in-place",
+            "version": "1.0.0",
+            "dependencies": deps_json(deps),
+        });
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+        )
+        .unwrap();
+        self.npm(&dir, false, &["install", "--package-lock-only"]);
+        read_files(&dir, &["package.json", "package-lock.json"])
+    }
+
+    pub(super) fn workspace_files(&self, name: &str, ws_deps: &[(&str, &str)]) -> Files {
+        let dir = self.dir(name);
+        write_workspace(&dir);
+        let ws_manifest = json!({
+            "name": "ws",
+            "version": "1.0.0",
+            "bin": { "ws-tool": "cli.js" },
+            "dependencies": deps_json(ws_deps),
+        });
+        fs::write(
+            dir.join("packages/ws/package.json"),
+            serde_json::to_string_pretty(&ws_manifest).unwrap() + "\n",
+        )
+        .unwrap();
+        let manifest = json!({
+            "name": "in-place",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "keep": "^1.0.0" },
+        });
+        fs::write(
+            dir.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+        )
+        .unwrap();
+        self.npm(&dir, false, &["install", "--package-lock-only"]);
+        read_files(
+            &dir,
+            &[
+                "package.json",
+                "package-lock.json",
+                "packages/ws/package.json",
+                "packages/ws/cli.js",
+            ],
+        )
+    }
+}
+
+fn deps_json(deps: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+    deps.iter()
+        .map(|(name, range)| ((*name).to_owned(), json!(range)))
+        .collect()
+}
+
+fn read_files(dir: &Path, rels: &[&str]) -> Files {
+    rels.iter()
+        .map(|rel| {
+            (
+                (*rel).to_owned(),
+                fs::read_to_string(dir.join(rel)).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn write_workspace(dir: &Path) {
+    let ws = dir.join("packages/ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("package.json"),
+        serde_json::to_string_pretty(
+            &json!({ "name": "ws", "version": "1.0.0", "bin": { "ws-tool": "cli.js" } }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("cli.js"),
+        "#!/usr/bin/env node\nconsole.log('ws');\n",
+    )
+    .unwrap();
+}
+
+pub(super) fn write_project(dir: &Path, files: &Files) {
+    for (rel, contents) in files {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+pub(super) fn add_build_output(dir: &Path) {
+    let build = dir.join("node_modules/keep/build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("out.txt"), "built\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(dir.join("node_modules/.package-lock.json"))
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+}
+
+pub(super) fn assert_build_output_like_npm(label: &str, vanilla: &Path, hooked: &Path, kept: bool) {
+    let read = |dir: &Path| fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).ok();
+    assert_eq!(
+        read(hooked),
+        read(vanilla),
+        "{label}: build output of a kept package"
+    );
+    if kept {
+        assert_eq!(
+            read(hooked).as_deref(),
+            Some("built\n"),
+            "{label}: build output of a kept package"
+        );
+    }
+}
+
+pub(super) fn funding(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("looking for funding"))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
+    for tree in ["node_modules", "packages/ws/node_modules"] {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join(tree)),
+            &snapshot_tree(&hooked.join(tree)),
+            false,
+        );
+    }
+    for file in [
+        "package.json",
+        "package-lock.json",
+        "node_modules/.package-lock.json",
+    ] {
+        assert_eq!(
+            fs::read_to_string(hooked.join(file)).unwrap(),
+            fs::read_to_string(vanilla.join(file)).unwrap(),
+            "{file} differs from vanilla npm"
+        );
+    }
+}
