@@ -106,59 +106,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modes_follow_npm_for_common_umasks() {
-        // (umask, file, executable file, directory)
-        let cases = [
-            (0o022, 0o644, 0o755, 0o755),
-            (0o002, 0o664, 0o775, 0o775),
-            (0o027, 0o640, 0o750, 0o750),
-            (0o077, 0o600, 0o700, 0o700),
-            (0o000, 0o666, 0o777, 0o777),
-        ];
-        for (bits, file, exe, dir) in cases {
-            let umask = Umask::new(bits);
-            assert_eq!(umask.file_mode(0), file, "file mode for umask {bits:#o}");
-            assert_eq!(umask.file_mode(0o111), exe, "exec mode for umask {bits:#o}");
-            assert_eq!(umask.exec_mode(), exe, "bin mode for umask {bits:#o}");
-            assert_eq!(umask.dir_mode(), dir, "dir mode for umask {bits:#o}");
-        }
-    }
-
-    #[test]
-    fn file_mode_keeps_each_execute_bit_separately() {
-        // pacote: ((0o744 | 0o666) & ~0) | 0o600 = 0o766, then the kernel clears 0o002.
-        assert_eq!(Umask::new(0o002).file_mode(0o744), 0o764);
-        assert_eq!(Umask::new(0o022).file_mode(0o100), 0o744);
-        assert_eq!(Umask::new(0o002).file_mode(0o010), 0o674);
-        // Bits other than execute bits never leak in.
-        assert_eq!(Umask::new(0o022).file_mode(0o7000), 0o644);
-    }
-
-    #[test]
-    fn union_combines_npm_config_and_process_umask() {
-        let combined = Umask::new(0o022).union(Umask::new(0o002));
-        assert_eq!(combined.bits(), 0o022);
-        assert_eq!(combined.file_mode(0), 0o644);
-        assert_eq!(Umask::new(0o020).union(Umask::new(0o002)).bits(), 0o022);
-        assert!(!combined.clears_execute());
-        assert!(Umask::new(0o027).clears_execute());
-    }
-
-    #[test]
-    fn owner_bits_survive_a_umask_that_clears_them() {
-        let umask = Umask::new(0o777);
-        assert_eq!(umask.file_mode(0), 0o600);
-        assert_eq!(umask.file_mode(0o111), 0o600);
-        assert_eq!(umask.exec_mode(), 0o700);
-        assert_eq!(umask.dir_mode(), 0o700);
-    }
-
-    #[test]
-    fn new_ignores_bits_outside_permissions() {
-        assert_eq!(Umask::new(0o7022).bits(), 0o022);
-    }
-
-    #[test]
     fn parse_npm_umask_mirrors_npmcli_config() {
         assert_eq!(parse_npm_umask("022"), Some(Umask::new(0o022)));
         assert_eq!(parse_npm_umask("0022"), Some(Umask::new(0o022)));

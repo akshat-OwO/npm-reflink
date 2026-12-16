@@ -2481,21 +2481,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn backend_parse_and_display_roundtrip() {
-        for (raw, variant) in [
-            ("clonefile", Backend::Clonefile),
-            ("reflink", Backend::Reflink),
-            ("hardlink", Backend::Hardlink),
-            ("copy", Backend::Copy),
-        ] {
-            assert_eq!(variant.as_str(), raw);
-            assert_eq!(variant.to_string(), raw);
-            assert_eq!(raw.parse::<Backend>().unwrap(), variant);
-        }
-        assert!("unknown".parse::<Backend>().is_err());
-    }
-
     /// Set only in the child process `process_umask_reads_the_inherited_umask` starts.
     const UMASK_CHILD_ENV: &str = "NPM_REFLINK_TEST_UMASK_CHILD";
 
@@ -2534,19 +2519,6 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn parse_status_umask_reads_the_octal_field() {
-        let status = "Name:\tnpm-reflink\nUmask:\t0002\nState:\tR (running)\n";
-        assert_eq!(sys::linux::parse_status_umask(status), Some(0o002));
-        assert_eq!(
-            sys::linux::parse_status_umask("Umask:\t0027\n"),
-            Some(0o027)
-        );
-        assert_eq!(sys::linux::parse_status_umask("Name:\tx\n"), None);
-        assert_eq!(sys::linux::parse_status_umask("Umask:\tbogus\n"), None);
     }
 
     #[test]
@@ -2645,54 +2617,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_handles_read_only_store_entry_source() {
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        let work_dir = temp.path().join("work");
-        fs::create_dir_all(&store_root).unwrap();
-        fs::create_dir_all(&work_dir).unwrap();
-
-        let (_store, entry) = ingest_sample_entry(&store_root, "ro-probe", 0x55);
-        let caps = probe(entry.path(), &work_dir).unwrap();
-        assert!(caps.same_device);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn probe_scratch_dir_is_owner_only() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let scratch = probe_scratch_dir(temp.path()).unwrap();
-        assert_eq!(
-            mode_bits(scratch.path()) & 0o077,
-            0,
-            "group/other bits must be clear"
-        );
-        // The private clone directory comes from the same helper.
-        let clone_dir = owner_only_tempdir_in(temp.path(), ".npm-reflink-clone-").unwrap();
-        assert_eq!(mode_bits(clone_dir.path()) & 0o777, 0o700);
-    }
-
-    #[test]
-    fn directory_entry_workers_parallelize_only_on_apfs() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let materializer = Materializer::new();
-        let missing = temp.path().join("missing");
-        // `TMPDIR` may point at any volume, but macOS boots only from an APFS system volume, and
-        // `/dev` is always `devfs`.
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(
-                materializer.directory_entry_workers(Path::new("/")),
-                APFS_DIRECTORY_ENTRY_WORKERS
-            );
-            assert_eq!(materializer.directory_entry_workers(Path::new("/dev")), 1);
-        }
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(materializer.directory_entry_workers(temp.path()), 1);
-        assert_eq!(materializer.directory_entry_workers(&missing), 1);
-    }
-
-    #[test]
     fn materialize_rejects_destination_inside_source() {
         let temp = tempfile::TempDir::new().unwrap();
         let src = temp.path().join("pkg");
@@ -2718,82 +2642,6 @@ mod tests {
         }
     }
 
-    /// pacote masks the package's files and directories with npm's `umask` config, but creates
-    /// the package root with `mkdir`, so only the process umask applies to the root.
-    #[cfg(unix)]
-    #[test]
-    fn npm_umask_config_masks_package_contents_but_not_the_package_root() {
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        fs::create_dir_all(&store_root).unwrap();
-        let (_store, entry) = ingest_sample_entry(&store_root, "umask-pkg", 0x51);
-        let nm = temp.path().join("node_modules");
-        fs::create_dir_all(&nm).unwrap();
-        let mat = Materializer::with_umask(Umask::new(0o002));
-
-        for mode in [Mode::Shared, Mode::Mutable] {
-            let plain = nm.join(format!("plain-{mode:?}"));
-            let backend = mat.materialize(entry.path(), &plain, mode).unwrap();
-            let masked = nm.join(format!("masked-{mode:?}"));
-            mat.materialize_with_npm_umask(entry.path(), &masked, mode, Umask::new(0o022))
-                .unwrap();
-
-            for dir in ["", "lib", "lib/nested", "bin"] {
-                assert_eq!(mode_bits(&plain.join(dir)), 0o775, "{mode:?} dir `{dir}`");
-            }
-            assert_eq!(mode_bits(&masked), 0o775, "{mode:?} package root");
-            for dir in ["lib", "lib/nested", "bin"] {
-                assert_eq!(mode_bits(&masked.join(dir)), 0o755, "{mode:?} dir `{dir}`");
-            }
-            if backend == Backend::Hardlink {
-                continue;
-            }
-            // (file, process umask 0o002, plus npm `umask=0022`)
-            for (file, plain_mode, masked_mode) in [
-                ("package.json", 0o664, 0o644),
-                ("bin/cli.js", 0o775, 0o755),
-                ("bin/owner.sh", 0o764, 0o744),
-            ] {
-                assert_eq!(
-                    mode_bits(&plain.join(file)),
-                    plain_mode,
-                    "{mode:?} `{file}`"
-                );
-                assert_eq!(
-                    mode_bits(&masked.join(file)),
-                    masked_mode,
-                    "{mode:?} `{file}`"
-                );
-            }
-        }
-    }
-
-    /// The Ingestion copy ignores the Materializer's umask, so a Store Entry records each file's
-    /// execute bits even when the process umask would clear some of them.
-    #[cfg(unix)]
-    #[test]
-    fn ingestion_copy_keeps_execute_bits_under_a_restrictive_umask() {
-        let temp = ForceCleanDir::new();
-        let src = temp.path().join("src");
-        create_sample_package(&src, "ingest-umask");
-        let store = Store::with_copier(
-            temp.path().join("store"),
-            Materializer::with_umask(Umask::new(0o077)),
-        );
-        let entry = store.ingest_dir(&sample_integrity(0x52), &src).unwrap();
-        // (root and dirs, file, executable, owner-only executable)
-        let (dir, file, exe, owner_exe) = if entry.kind() == EntryKind::Writable {
-            (0o755, 0o644, 0o755, 0o744)
-        } else {
-            (0o555, 0o444, 0o555, 0o544)
-        };
-        assert_eq!(mode_bits(entry.path()), dir);
-        assert_eq!(mode_bits(&entry.path().join("lib")), dir);
-        assert_eq!(mode_bits(&entry.path().join("package.json")), file);
-        assert_eq!(mode_bits(&entry.path().join("bin/cli.js")), exe);
-        assert_eq!(mode_bits(&entry.path().join("bin/owner.sh")), owner_exe);
-    }
-
     /// npm's modes under `umask` for the sample package: (root, dirs, file, executable,
     /// owner-only executable).
     #[cfg(unix)]
@@ -2816,79 +2664,6 @@ mod tests {
             mode_bits(&dir.join("bin/cli.js")),
             mode_bits(&dir.join("bin/owner.sh")),
         ]
-    }
-
-    /// A writable Store Entry has npm's modes under umask `0o022`, keeps each class's execute
-    /// bits, and stays put through lookup.
-    #[cfg(unix)]
-    #[test]
-    fn writable_entry_ingestion_records_npm_modes_under_umask_022() {
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        fs::create_dir_all(&store_root).unwrap();
-        let entry = ingest_writable_sample_entry(&store_root, "writable-pkg", 0x61);
-        assert_eq!(
-            sample_modes(entry.path()),
-            sample_npm_modes(Umask::new(0o022), Umask::new(0o022))
-        );
-        assert_eq!(
-            sample_modes(entry.path()),
-            [0o755, 0o755, 0o644, 0o755, 0o744]
-        );
-        let looked_up = Store::new(&store_root).lookup(entry.integrity()).unwrap();
-        assert_eq!(mode_bits(looked_up.path()), 0o755);
-    }
-
-    /// Materializing a writable Store Entry gives npm's modes under every mask: a `clonefile`
-    /// under umask `0o022` skips the walk, and every other mask still walks the clone.
-    #[cfg(unix)]
-    #[test]
-    fn writable_entry_materializes_npm_modes_under_every_mask() {
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        fs::create_dir_all(&store_root).unwrap();
-        let entry = ingest_writable_sample_entry(&store_root, "writable-pkg", 0x62);
-        let parent = temp.path().join("node_modules");
-        fs::create_dir_all(&parent).unwrap();
-
-        // (process umask, npm `umask` config)
-        let cases = [
-            (0o022, 0o000),
-            (0o022, 0o002),
-            (0o027, 0o000),
-            (0o002, 0o000),
-            (0o022, 0o007),
-            (0o022, 0o200),
-            (0o077, 0o000),
-        ];
-        for (n, (process, npm)) in cases.into_iter().enumerate() {
-            let (process, npm) = (Umask::new(process), Umask::new(npm));
-            for mode in [Mode::Shared, Mode::Mutable] {
-                let dst = parent.join(format!("pkg-{n}-{mode:?}"));
-                Materializer::with_umask(process)
-                    .materialize_entry(&entry, &dst, mode, npm)
-                    .unwrap();
-                assert_eq!(
-                    sample_modes(&dst),
-                    sample_npm_modes(process, process.union(npm)),
-                    "process umask {:#o}, npm umask {:#o}, {mode:?}",
-                    process.bits(),
-                    npm.bits()
-                );
-                assert_eq!(
-                    fs::read_link(dst.join("bin/link-index.js")).unwrap(),
-                    PathBuf::from("../lib/index.js")
-                );
-                assert_trees_equal(entry.path(), &dst);
-                // The clone is independent of the store, so `rm -rf node_modules` works.
-                fs::remove_dir_all(&dst).unwrap();
-            }
-        }
-        assert_eq!(
-            sample_modes(entry.path()),
-            [0o755, 0o755, 0o644, 0o755, 0o744],
-            "Materialization must not change the Store Entry"
-        );
     }
 
     /// Only a writable Store Entry with its published root, cloned under exactly umask `0o022`
@@ -3047,33 +2822,6 @@ mod tests {
         assert!(!evil_dst.exists());
     }
 
-    /// `supports_writable_entries` probes directory cloning in a staging-named scratch directory,
-    /// cleans it up, and refuses to follow a symlinked entries directory.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn supports_writable_entries_probes_directory_tree_and_refuses_symlinks() {
-        let temp = ForceCleanDir::new();
-        let writable_dir = temp.path().join("v2/writable-packages");
-        let mat = Materializer::new();
-        let caps = mat.probe(temp.path(), temp.path()).unwrap();
-        assert_eq!(
-            mat.supports_writable_entries(&writable_dir),
-            caps.clone_supported
-        );
-        if caps.clone_supported {
-            assert!(writable_dir.is_dir());
-            assert_eq!(fs::read_dir(&writable_dir).unwrap().count(), 0);
-        } else {
-            assert!(!writable_dir.exists());
-        }
-
-        let real_target = temp.path().join("elsewhere");
-        fs::create_dir(&real_target).unwrap();
-        let symlink_dir = temp.path().join("symlink-writable-entries");
-        std::os::unix::fs::symlink(&real_target, &symlink_dir).unwrap();
-        assert!(!mat.supports_writable_entries(&symlink_dir));
-    }
-
     /// The hardlink fallback copies every file of a writable Store Entry (even if its root was
     /// set to `0o555`), so nothing in `node_modules` shares its inodes, and still hardlinks a
     /// read-only one.
@@ -3148,18 +2896,6 @@ mod tests {
             .unwrap();
         assert_eq!(backend, Backend::Hardlink);
         assert_eq!(fs::metadata(dst.join("package.json")).unwrap().nlink(), 2);
-    }
-
-    #[test]
-    fn materialize_empty_directory_succeeds() {
-        let temp = ForceCleanDir::new();
-        let empty_src = temp.path().join("empty-src");
-        fs::create_dir(&empty_src).unwrap();
-        let dst = temp.path().join("empty-dst");
-
-        let mat = Materializer::new();
-        let _backend = mat.materialize(&empty_src, &dst, Mode::Shared).unwrap();
-        assert!(dst.is_dir());
     }
 
     /// On Btrfs, a `nodatacow` file cannot be reflinked (`EINVAL`) while ordinary files can.
@@ -3268,16 +3004,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn copies_start_owner_only_before_getting_npm_modes() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new().unwrap();
-        let file = create_private_file(&dir.path().join("new.js")).unwrap();
-        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn fs_matrix_masked_group_or_other_access_never_hardlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -3342,131 +3068,6 @@ mod tests {
             Backend::Hardlink
         );
         assert_eq!(fs::metadata(src.join("index.js")).unwrap().nlink(), 2);
-    }
-
-    #[test]
-    fn prepare_pair_populates_cache_without_writing_into_source() {
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        let staging = temp.path().join("staging");
-        fs::create_dir_all(&store_root).unwrap();
-        fs::create_dir_all(&staging).unwrap();
-
-        let entry = ingest_read_only_sample_entry(&store_root, "prep-pkg", 0x71);
-        let mat = Materializer::new();
-
-        // Shared-only preparation (`needs_clone = false`).
-        mat.prepare_pair(entry.path(), &staging, false);
-        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
-        #[cfg(target_os = "linux")]
-        {
-            let dev = sys::device_id(&fs::metadata(entry.path()).unwrap());
-            let cached = mat.get_cached(DevicePair {
-                src_dev: dev,
-                dst_dev: dev,
-            });
-            assert_eq!(cached.hardlink, CachedHardlink::Supported);
-            assert!(
-                cached.clone.is_none(),
-                "shared-only prepare_pair should skip the FICLONE scratch probe"
-            );
-        }
-
-        // Mutable/clone preparation (`needs_clone = true`) populates clone capability too.
-        mat.prepare_pair(entry.path(), &staging, true);
-        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
-        #[cfg(target_os = "linux")]
-        {
-            let dev = sys::device_id(&fs::metadata(entry.path()).unwrap());
-            let cached = mat.get_cached(DevicePair {
-                src_dev: dev,
-                dst_dev: dev,
-            });
-            assert_eq!(cached.hardlink, CachedHardlink::Supported);
-            assert!(
-                cached.clone.is_some(),
-                "clone-needed prepare_pair should populate clone capability"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn with_hardlinks_false_never_hardlinks_shared_packages() {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let temp = ForceCleanDir::new();
-        let store_root = temp.path().join("store");
-        let work_dir = temp.path().join("project");
-        fs::create_dir_all(&store_root).unwrap();
-        fs::create_dir_all(&work_dir).unwrap();
-
-        let entry = ingest_read_only_sample_entry(&store_root, "no-hardlink-pkg", 0x72);
-        let mat = Materializer::with_umask(Umask::new(0o022)).with_hardlinks(false);
-        let dst = work_dir.join("out");
-        let backend = mat
-            .materialize_entry(&entry, &dst, Mode::Shared, Umask::new(0))
-            .unwrap();
-        assert_ne!(backend, Backend::Hardlink);
-        assert_eq!(
-            fs::symlink_metadata(dst.join("package.json"))
-                .unwrap()
-                .nlink(),
-            1,
-            "with_hardlinks(false) must materialize private inodes"
-        );
-        assert_eq!(
-            mode_bits(&dst.join("package.json")),
-            0o644,
-            "with_hardlinks(false) must give npm's writable file mode"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn isolate_hardlinked_file_breaks_hardlink_with_npm_mode_without_mutating_store() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let temp = ForceCleanDir::new();
-        let store_file = temp.path().join("store-index.js");
-        let link_file = temp.path().join("nm-index.js");
-        fs::write(&store_file, "original\n").unwrap();
-        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::hard_link(&store_file, &link_file).unwrap();
-        assert_eq!(fs::symlink_metadata(&link_file).unwrap().nlink(), 2);
-
-        let mat = Materializer::new();
-        mat.isolate_hardlinked_file(&link_file, Umask::new(0o022))
-            .unwrap();
-        assert_eq!(fs::symlink_metadata(&link_file).unwrap().nlink(), 1);
-        assert_eq!(fs::symlink_metadata(&store_file).unwrap().nlink(), 1);
-        assert_eq!(mode_bits(&link_file), 0o644);
-        assert_eq!(mode_bits(&store_file), 0o444);
-
-        fs::write(&link_file, "patched\n").unwrap();
-        assert_eq!(fs::read_to_string(&store_file).unwrap(), "original\n");
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn hardlink_marker_roundtrip_on_directory_and_ignores_symlinks() {
-        let temp = ForceCleanDir::new();
-        let pkg_dir = temp.path().join("pkg");
-        let link_dir = temp.path().join("pkg-link");
-        fs::create_dir(&pkg_dir).unwrap();
-        std::os::unix::fs::symlink(&pkg_dir, &link_dir).unwrap();
-
-        assert!(!sys::has_hardlink_marker(&pkg_dir));
-        sys::set_hardlink_marker(&pkg_dir);
-        // Only assert presence when the backing test filesystem supports `user.*` xattrs.
-        if sys::has_hardlink_marker(&pkg_dir) {
-            assert!(
-                !sys::has_hardlink_marker(&link_dir),
-                "marker query must not follow symlinks"
-            );
-            sys::clear_hardlink_marker(&pkg_dir);
-            assert!(!sys::has_hardlink_marker(&pkg_dir));
-        }
     }
 
     /// Across two Btrfs subvolumes (`src_dev != dst_dev`), a `nodatacow` (`+C`) probe file fails

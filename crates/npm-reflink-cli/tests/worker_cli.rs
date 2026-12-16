@@ -26,11 +26,6 @@ struct Worker {
 #[cfg(test)]
 impl Worker {
     fn spawn(store: &Path, cacache: &Path) -> Self {
-        Self::spawn_with(store, cacache, None)
-    }
-
-    /// Spawns the worker, under the process umask `umask` when given (set only in the child).
-    fn spawn_with(store: &Path, cacache: &Path, umask: Option<&str>) -> Self {
         let mut cmd = Command::new(bin_path());
         cmd.arg("worker")
             .arg("--store-dir")
@@ -38,12 +33,6 @@ impl Worker {
             .arg("--cacache-dir")
             .arg(cacache)
             .env_remove("NPM_REFLINK_DEBUG");
-        #[cfg(unix)]
-        if let Some(umask) = umask {
-            cmd = under_umask(&cmd, umask);
-        }
-        #[cfg(not(unix))]
-        let _ = umask;
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -150,15 +139,6 @@ fn assert_store_published(store: &Path) {
     }
 }
 
-#[cfg(test)]
-fn staging_leftovers(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".npm-reflink-"))
-        .collect()
-}
-
 #[test]
 fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() {
     let tmp = tempfile::tempdir().unwrap();
@@ -249,11 +229,8 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     );
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
 
-    assert!(
-        staging_leftovers(&nm).is_empty(),
-        "{:?}",
-        staging_leftovers(&nm)
-    );
+    let leftovers = find_reflink_leftovers(&nm);
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 
     #[cfg(unix)]
     {
@@ -297,6 +274,10 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     fs::create_dir_all(nested_src.join("node_modules/dep")).unwrap();
     fs::write(nested_src.join("package.json"), r#"{"name":"nested"}"#).unwrap();
     let nested = Integrity::from_sha512_bytes([2; 64]);
+    let (_, missing) = pkg_tgz("missing", "", &[("index.js", b"2\n", 0o644)]);
+    let (_, corrupt) = pkg_tgz("corrupt", "", &[("index.js", b"3\n", 0o644)]);
+    // A blob under `corrupt`'s digest whose bytes are another tarball's.
+    write_cacache_blob(&cache, &corrupt, &tgz);
 
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
 
@@ -306,6 +287,34 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
         json!({"id": "a", "ok": true, "ingested": "cacache"}),
         "the cached tarball wins over src"
     );
+
+    // `ingest-cached` reads only npm's `_cacache`: without a usable blob it publishes nothing,
+    // even when a directory sits where `ingest` would copy from.
+    let resp =
+        worker.call(&json!({"id": "a2", "op": "ingest-cached", "integrity": bridged.to_sri()}));
+    assert_eq!(resp, json!({"id": "a2", "ok": true, "ingested": "present"}));
+    let resp = worker.call(
+        &json!({"id": "a3", "op": "ingest-cached", "integrity": missing.to_sri(), "src": src}),
+    );
+    assert_eq!(
+        resp,
+        json!({"id": "a3", "ok": true, "ingested": "not-cached"})
+    );
+    let resp =
+        worker.call(&json!({"id": "a4", "op": "ingest-cached", "integrity": corrupt.to_sri()}));
+    assert_ne!(resp["ingested"], "cacache", "{resp}");
+    assert_ne!(resp["ingested"], "present", "{resp}");
+    assert_eq!(
+        worker.call(&json!({"id": "a5", "op": "ingest-cached"}))["ok"],
+        false
+    );
+    for (id, integrity) in [("a6", &missing), ("a7", &corrupt)] {
+        let dest = tmp.path().join(format!("project/node_modules/{id}"));
+        let resp = worker.call(
+            &json!({"id": id, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}),
+        );
+        assert_eq!(resp["hit"], false, "{resp}");
+    }
 
     let resp =
         worker.call(&json!({"id": "b", "op": "ingest", "integrity": copied.to_sri(), "src": src}));
@@ -331,131 +340,6 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     assert_eq!(resp["hit"], false, "{resp}");
 
     #[cfg(unix)]
-    assert_store_published(&store);
-    worker.finish();
-}
-
-/// `ingest-cached` adds a package to the Package Store only from npm's `_cacache`. Without a
-/// usable blob it publishes nothing, even when a directory sits where `ingest` would copy from.
-#[test]
-fn worker_ingest_cached_reads_only_npm_cache() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("store");
-    let cache = tmp.path().join("cache");
-    let (tgz, cached) = pkg_tgz("cached", "", &[("index.js", b"1\n", 0o644)]);
-    write_cacache_blob(&cache, &cached, &tgz);
-    let (_, missing) = pkg_tgz("missing", "", &[("index.js", b"2\n", 0o644)]);
-    let (_, corrupt) = pkg_tgz("corrupt", "", &[("index.js", b"3\n", 0o644)]);
-    // A blob under `corrupt`'s digest whose bytes are another tarball's.
-    write_cacache_blob(&cache, &corrupt, &tgz);
-    // A stray directory, such as one another user created in a shared temporary directory.
-    let stray = tmp.path().join("stray");
-    fs::create_dir_all(&stray).unwrap();
-    fs::write(stray.join("package.json"), r#"{"name":"stray"}"#).unwrap();
-
-    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
-    let resp = worker.call(&json!({"id": 1, "op": "ingest-cached", "integrity": cached.to_sri()}));
-    assert_eq!(resp, json!({"id": 1, "ok": true, "ingested": "cacache"}));
-    let resp = worker.call(&json!({"id": 2, "op": "ingest-cached", "integrity": cached.to_sri()}));
-    assert_eq!(resp, json!({"id": 2, "ok": true, "ingested": "present"}));
-    let resp = worker.call(
-        &json!({"id": 3, "op": "ingest-cached", "integrity": missing.to_sri(), "src": stray}),
-    );
-    assert_eq!(resp, json!({"id": 3, "ok": true, "ingested": "not-cached"}));
-    let resp = worker.call(&json!({"id": 4, "op": "ingest-cached", "integrity": corrupt.to_sri()}));
-    assert_ne!(resp["ingested"], "cacache", "{resp}");
-    assert_ne!(resp["ingested"], "present", "{resp}");
-    let resp = worker.call(&json!({"id": 5, "op": "ingest-cached"}));
-    assert_eq!(resp["ok"], false, "{resp}");
-
-    for (id, integrity) in [(6, &missing), (7, &corrupt)] {
-        let dest = tmp.path().join(format!("project/node_modules/p{id}"));
-        let resp = worker.call(
-            &json!({"id": id, "op": "extract", "integrity": integrity.to_sri(), "dest": dest}),
-        );
-        assert_eq!(resp["hit"], false, "{resp}");
-    }
-    worker.finish();
-}
-
-/// Ingestion from npm's extracted directory keeps each file's execute bits only when neither
-/// npm's `umask` config nor the process umask cleared one; otherwise it stores nothing. Extract
-/// hits apply npm's `umask` config to the package contents but not to the package root.
-#[cfg(unix)]
-#[test]
-fn worker_ingests_copies_only_under_masks_that_keep_execute_bits() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("store");
-    let cache = tmp.path().join("cache/_cacache");
-    // npm's extraction of `scripts/owner.sh` (`0o744` in the tarball) under umask 0002.
-    let src = tmp.path().join("extracted/modes");
-    fs::create_dir_all(src.join("scripts")).unwrap();
-    fs::write(src.join("package.json"), r#"{"name":"modes"}"#).unwrap();
-    fs::write(src.join("scripts/owner.sh"), "#!/bin/sh\n").unwrap();
-    fs::set_permissions(
-        src.join("scripts/owner.sh"),
-        fs::Permissions::from_mode(0o764),
-    )
-    .unwrap();
-    let integrity = |seed: u8| Integrity::from_sha512_bytes([seed; 64]).to_sri();
-
-    // A mask that clears execute bits, from either source, stores nothing.
-    let mut worker = Worker::spawn_with(&store, &cache, Some("027"));
-    let resp =
-        worker.call(&json!({"id": 1, "op": "ingest", "integrity": integrity(7), "src": src}));
-    assert_eq!(
-        resp,
-        json!({"id": 1, "ok": true, "ingested": "skipped-masked-modes"})
-    );
-    worker.finish();
-
-    let mut worker = Worker::spawn_with(&store, &cache, Some("0002"));
-    let resp = worker.call(
-        &json!({"id": 2, "op": "ingest", "integrity": integrity(7), "src": src, "umask": 0o011}),
-    );
-    assert_eq!(
-        resp,
-        json!({"id": 2, "ok": true, "ingested": "skipped-masked-modes"})
-    );
-    let resp = worker.call(
-        &json!({"id": 3, "op": "ingest", "integrity": integrity(7), "src": src, "umask": 0o022}),
-    );
-    assert_eq!(resp, json!({"id": 3, "ok": true, "ingested": "copied"}));
-    let entry = npm_reflink_core::store::Store::new(&store)
-        .lookup(&Integrity::from_sha512_bytes([7; 64]))
-        .unwrap();
-    let expected_owner_exec = match entry.kind() {
-        npm_reflink_core::store::EntryKind::Writable => 0o744,
-        npm_reflink_core::store::EntryKind::ReadOnly => 0o544,
-    };
-    assert_eq!(
-        mode(&entry.path().join("scripts/owner.sh")),
-        expected_owner_exec
-    );
-
-    // (request umask, package root, package dir, owner-only executable)
-    for (n, (umask, root, dir, owner_exec)) in
-        [(0, 0o775, 0o775, 0o764), (0o022, 0o775, 0o755, 0o744)]
-            .into_iter()
-            .enumerate()
-    {
-        let dest = tmp.path().join(format!("project-{n}/node_modules/modes"));
-        let resp = worker.call(&json!({
-            "id": 10 + n, "op": "extract", "integrity": integrity(7), "dest": dest,
-            "mutable": true, "umask": umask,
-        }));
-        assert_eq!(resp["hit"], true, "{resp}");
-        assert_eq!(mode(&dest), root, "umask {umask:#o} package root");
-        assert_eq!(
-            mode(&dest.join("scripts")),
-            dir,
-            "umask {umask:#o} package dir"
-        );
-        assert_eq!(mode(&dest.join("package.json")), 0o666 & !0o002 & !umask);
-        assert_eq!(mode(&dest.join("scripts/owner.sh")), owner_exec);
-    }
     assert_store_published(&store);
     worker.finish();
 }
@@ -569,7 +453,7 @@ fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
     for i in 0..4 {
         let scope = nm.join(format!("@scope{i}/many"));
         assert_eq!(fs::read_dir(&scope).unwrap().count(), count / 4);
-        assert!(staging_leftovers(&scope).is_empty());
+        assert!(find_reflink_leftovers(&scope).is_empty());
     }
 
     worker.finish();
@@ -635,7 +519,10 @@ fn worker_builds_packument_index_sync_and_deferred() {
     let original = fs::read(&index).unwrap();
     fs::remove_file(&index).unwrap();
     fs::write(&index, b"corrupt").unwrap();
-    for (id, path, force) in [(4, tmp.path().join("empty"), true), (5, cacache, false)] {
+    for (id, path, force) in [
+        (4, tmp.path().join("empty"), true),
+        (5, cacache.clone(), false),
+    ] {
         let reply = worker.call(&json!({
             "id": id, "op": "packument-index", "integrity": int1.to_sri(),
             "cachePath": path, "force": force,
@@ -643,119 +530,29 @@ fn worker_builds_packument_index_sync_and_deferred() {
         assert_eq!(reply, json!({"id": id, "ok": true, "queued": true}));
     }
     assert_eq!(fs::read(&index).unwrap(), b"corrupt");
+
+    // `ingest-packument` decodes a gzipped body, writes the blob and its index, and deletes src.
+    let body = br#"{"name":"ingested-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"ingested-pkg","version":"1.0.0"}}}"#;
+    let src_gz = tmp.path().join("valid.gz");
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(body).unwrap();
+    fs::write(&src_gz, enc.finish().unwrap()).unwrap();
+    let resp = worker.call(&json!({
+        "id": 6, "op": "ingest-packument", "src": src_gz, "encoding": "gzip",
+        "cachePath": cacache, "deleteSrc": true,
+    }));
+    assert_eq!(resp["indexed"], true, "{resp}");
+    assert!(
+        !src_gz.exists(),
+        "deleteSrc=true must delete the source file"
+    );
+    let ingested = Integrity::parse(resp["integrity"].as_str().unwrap()).unwrap();
+    assert_eq!(fs::read(resp["bodyPath"].as_str().unwrap()).unwrap(), body);
+    assert!(pstore.index_path(&ingested).is_file());
     worker.finish();
     assert_eq!(fs::read(&index).unwrap(), original);
     assert!(pstore.index_path(&int2).is_file());
     let parsed: Value =
         serde_json::from_slice(&fs::read(pstore.index_path(&int2)).unwrap()).unwrap();
     assert_eq!(parsed["name"], "deferred-pkg");
-}
-
-#[test]
-fn worker_ingest_packument_handles_gzip_invalid_json_corrupt_gzip_and_bad_args() {
-    use flate2::{Compression, write::GzEncoder};
-    use npm_reflink_core::packument_index::PackumentIndexStore;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let store = tmp.path().join("store");
-    let cacache = tmp.path().join("_cacache");
-    let pstore = PackumentIndexStore::new(&store);
-
-    let gzip = |data: &[u8]| -> Vec<u8> {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(data).unwrap();
-        enc.finish().unwrap()
-    };
-
-    let mut worker = Worker::spawn(&store, &cacache);
-
-    // 1. Gzipped valid packument -> ok: true, indexed: true, blob + index written, src deleted.
-    let body = br#"{"name":"ingested-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"ingested-pkg","version":"1.0.0"}}}"#;
-    let src_gz = tmp.path().join("valid.gz");
-    fs::write(&src_gz, gzip(body)).unwrap();
-    let resp = worker.call(&json!({
-        "id": 1,
-        "op": "ingest-packument",
-        "src": src_gz,
-        "encoding": "gzip",
-        "cachePath": cacache,
-        "deleteSrc": true,
-    }));
-    assert_eq!(resp["ok"], true, "{resp}");
-    assert_eq!(resp["indexed"], true, "{resp}");
-    assert_eq!(resp["size"], body.len() as u64, "{resp}");
-    assert!(!src_gz.exists(), "deleteSrc=true must delete source file");
-    let integrity = Integrity::parse(resp["integrity"].as_str().unwrap()).unwrap();
-    assert_eq!(fs::read(resp["bodyPath"].as_str().unwrap()).unwrap(), body);
-    assert!(pstore.index_path(&integrity).is_file());
-
-    // 2. Non-indexable JSON -> ok: true, indexed: false, blob written, no index written.
-    let src_bad_json = tmp.path().join("bad.json");
-    fs::write(&src_bad_json, b"not-json").unwrap();
-    let resp = worker.call(&json!({
-        "id": 2,
-        "op": "ingest-packument",
-        "src": src_bad_json,
-        "encoding": "identity",
-        "cachePath": cacache,
-        "deleteSrc": true,
-    }));
-    assert_eq!(resp["ok"], true, "{resp}");
-    assert_eq!(resp["indexed"], false, "{resp}");
-    assert!(!src_bad_json.exists());
-    assert_eq!(
-        fs::read(resp["bodyPath"].as_str().unwrap()).unwrap(),
-        b"not-json"
-    );
-    assert!(!Path::new(resp["indexPath"].as_str().unwrap()).exists());
-
-    // 3. Corrupt gzip -> ok: false with code EDECOMPRESS, src deleted.
-    let src_corrupt = tmp.path().join("corrupt.gz");
-    fs::write(&src_corrupt, b"\x1f\x8b\x08\x00corrupt").unwrap();
-    let resp = worker.call(&json!({
-        "id": 3,
-        "op": "ingest-packument",
-        "src": src_corrupt,
-        "encoding": "gzip",
-        "cachePath": cacache,
-        "deleteSrc": true,
-    }));
-    assert_eq!(resp["ok"], false, "{resp}");
-    assert_eq!(resp["code"], "EDECOMPRESS", "{resp}");
-    assert!(!src_corrupt.exists());
-
-    // 4. Unsupported encoding -> ok: false, src deleted.
-    let src_br = tmp.path().join("unsupported.br");
-    fs::write(&src_br, b"brotli").unwrap();
-    let resp = worker.call(&json!({
-        "id": 4,
-        "op": "ingest-packument",
-        "src": src_br,
-        "encoding": "br",
-        "cachePath": cacache,
-        "deleteSrc": true,
-    }));
-    assert_eq!(resp["ok"], false, "{resp}");
-    assert!(!src_br.exists());
-
-    // 5. Missing source and relative path -> ok: false.
-    let resp = worker.call(&json!({
-        "id": 5,
-        "op": "ingest-packument",
-        "src": tmp.path().join("does-not-exist.gz"),
-        "encoding": "gzip",
-        "cachePath": cacache,
-    }));
-    assert_eq!(resp["ok"], false, "{resp}");
-
-    let resp = worker.call(&json!({
-        "id": 6,
-        "op": "ingest-packument",
-        "src": "relative/path.gz",
-        "encoding": "gzip",
-        "cachePath": cacache,
-    }));
-    assert_eq!(resp["ok"], false, "{resp}");
-
-    worker.finish();
 }

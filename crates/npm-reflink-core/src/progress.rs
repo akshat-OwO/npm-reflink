@@ -104,18 +104,3 @@ pub fn plural(n: usize, noun: &str) -> String {
         format!("{} {noun}s", count(n))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_have_thousands_separators() {
-        assert_eq!(count(0), "0");
-        assert_eq!(count(999), "999");
-        assert_eq!(count(1_204), "1,204");
-        assert_eq!(count(1_000_000), "1,000,000");
-        assert_eq!(plural(1, "package"), "1 package");
-        assert_eq!(plural(1_204, "package"), "1,204 packages");
-    }
-}

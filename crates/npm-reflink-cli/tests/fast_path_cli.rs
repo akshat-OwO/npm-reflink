@@ -1,15 +1,16 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime},
 };
 
 use npm_reflink_core::{
     eligibility::{NpmRuntime, Platform},
-    fast_path::{FastPathOptions, FastPathStatus, run_fast_path},
+    fast_path::{FastPathOptions, FastPathStatus, PackageMaterializer, SwapHandle, run_fast_path},
     store::{Store, StoreEntry},
+    umask::Umask,
 };
 use npm_reflink_fs::Materializer;
 use tempfile::TempDir;
@@ -18,6 +19,181 @@ use tempfile::TempDir;
 mod common;
 
 use common::*;
+
+/// The test half of a [`Hooked`] [`Materializer`]: every method left at its default delegates to
+/// [`Hooks::inner`], so a test overrides only the step it intercepts.
+#[cfg(test)]
+trait Hooks: Send + Sync {
+    fn inner(&self) -> &Materializer;
+
+    fn materialize_package(
+        &self,
+        entry: &StoreEntry,
+        dst: &Path,
+        mutable: bool,
+        npm_umask: Umask,
+    ) -> io::Result<()> {
+        self.inner()
+            .materialize_package(entry, dst, mutable, npm_umask)
+    }
+
+    fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+        self.inner().create_staging(target)
+    }
+
+    fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+        self.inner().acquire_project_lock(root_target)
+    }
+
+    fn stage_swap(
+        &self,
+        staging: &Path,
+        target: &Path,
+        preserve_dot_entries: bool,
+        touch_after_preserve: Option<&str>,
+    ) -> io::Result<SwapHandle> {
+        self.inner()
+            .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+    }
+
+    fn stage_remove(
+        &self,
+        target: &Path,
+        preserve_dot_entries: bool,
+    ) -> io::Result<Option<SwapHandle>> {
+        self.inner().stage_remove(target, preserve_dot_entries)
+    }
+
+    fn directory_entry_workers(&self, _dir: &Path) -> usize {
+        1
+    }
+}
+
+/// A [`PackageMaterializer`] that runs the real [`Materializer`] through a test's [`Hooks`].
+#[cfg(test)]
+struct Hooked<H>(H);
+
+#[cfg(test)]
+impl<H> std::ops::Deref for Hooked<H> {
+    type Target = H;
+
+    fn deref(&self) -> &H {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl<H: Hooks> PackageMaterializer for Hooked<H> {
+    fn materialize_package(
+        &self,
+        entry: &StoreEntry,
+        dst: &Path,
+        mutable: bool,
+        npm_umask: Umask,
+    ) -> io::Result<()> {
+        self.0.materialize_package(entry, dst, mutable, npm_umask)
+    }
+
+    fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        PackageMaterializer::copy_for_ingestion(self.0.inner(), src, dst)
+    }
+
+    fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+        self.0.create_staging(target)
+    }
+
+    fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+        self.0.acquire_project_lock(root_target)
+    }
+
+    fn stage_swap(
+        &self,
+        staging: &Path,
+        target: &Path,
+        preserve_dot_entries: bool,
+        touch_after_preserve: Option<&str>,
+    ) -> io::Result<SwapHandle> {
+        self.0
+            .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
+    }
+
+    fn stage_remove(
+        &self,
+        target: &Path,
+        preserve_dot_entries: bool,
+    ) -> io::Result<Option<SwapHandle>> {
+        self.0.stage_remove(target, preserve_dot_entries)
+    }
+
+    fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
+        self.0.inner().commit_swap(handle)
+    }
+
+    fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+        self.0.inner().rollback_swap(handle)
+    }
+
+    fn abort_staging(&self, staging: &Path) -> io::Result<()> {
+        self.0.inner().abort_staging(staging)
+    }
+
+    fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
+        self.0.inner().sweep_stale_siblings(target)
+    }
+
+    fn umask(&self) -> Umask {
+        self.0.inner().umask()
+    }
+
+    fn directory_entry_workers(&self, dir: &Path) -> usize {
+        self.0.directory_entry_workers(dir)
+    }
+}
+
+/// Library options for a Fast-Path run of `argv[0]` (`ci` or `install`) with `argv[1..]` against
+/// a fake npm runtime under `install`, with every other field at its default.
+#[cfg(test)]
+fn test_fast_path_opts(
+    cwd: &Path,
+    home: &Path,
+    install: &Path,
+    store: &Path,
+    cache: &Path,
+    argv: &[&str],
+) -> FastPathOptions {
+    FastPathOptions {
+        cwd: cwd.to_path_buf(),
+        npm_major: Some(11),
+        command: Some(argv[0].to_owned()),
+        npm_argv: argv[1..].iter().map(|a| (*a).to_owned()).collect(),
+        platform: Platform::detect_best_effort(),
+        env: BTreeMap::new(),
+        home: Some(home.to_path_buf()),
+        runtime: Some(NpmRuntime {
+            node_exec_path: install.join("bin/node"),
+            npm_dir: install.join("lib/node_modules/npm"),
+            node_version: Some("v22.0.0".to_owned()),
+        }),
+        store_dir: Some(store.to_path_buf()),
+        cacache_dir: Some(cache.join("_cacache")),
+        fallback_on_root_scripts: false,
+        debug: false,
+        git: None,
+        defer_delete: false,
+        prefetch: false,
+        resolved_lockfile: None,
+    }
+}
+
+/// Staging, aside and lock siblings (`node_modules.npm-reflink-*`) left directly in `dir`.
+#[cfg(test)]
+fn staged_siblings(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".npm-reflink-"))
+        .collect()
+}
 
 #[test]
 fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
@@ -360,11 +536,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
         &["--npm-major", "11", "--command", "ci", "--", "--no-audit"],
         true,
     );
-    assert!(
-        out.status.success(),
-        "fast-path failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "fast-path failed");
     let res = parse_single_json_stdout(&out);
     assert_eq!(res["status"], "done");
     assert!(res["reason"].is_null());
@@ -461,6 +633,11 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     fs::create_dir_all(project.path().join("node_modules/.cache")).unwrap();
     fs::write(project.path().join("node_modules/.cache/keep"), "yes").unwrap();
     fs::create_dir_all(project.path().join("packages/pkg-a/node_modules/stale")).unwrap();
+    // Build output an install script wrote must survive the fallback.
+    let generated = project
+        .path()
+        .join("node_modules/native-addon/generated.js");
+    fs::write(&generated, "built").unwrap();
 
     let inst_out = run_fast_path_cli(
         project.path(),
@@ -479,6 +656,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert_eq!(inst_res["scripts"], serde_json::json!([]));
     assert!(project.path().join("node_modules/extra-pkg").exists());
     assert!(project.path().join("node_modules/.cache/keep").exists());
+    assert_eq!(fs::read_to_string(&generated).unwrap(), "built");
 
     // A missing `.bin` link must invalidate `noop`. Which path repairs it depends on the mtimes:
     // npm (`shrinkwrap.js` `assertNoNewer`) trusts the Hidden Lockfile only while no folder is
@@ -610,12 +788,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
             .args(["ls", "--all"])
             .output()
             .unwrap();
-        assert!(
-            ls_out.status.success(),
-            "npm ls --all failed on workspace monorepo:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&ls_out.stdout),
-            String::from_utf8_lossy(&ls_out.stderr)
-        );
+        assert_ok(&ls_out, "npm ls --all failed on workspace monorepo");
 
         let before_root = snapshot_tree(&project.path().join("node_modules"));
         let before_ws = snapshot_tree(&project.path().join("packages/pkg-b/node_modules"));
@@ -624,12 +797,7 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
             .args(["install", "--offline", "--ignore-scripts"])
             .output()
             .unwrap();
-        assert!(
-            up_to_date.status.success(),
-            "npm install failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&up_to_date.stdout),
-            String::from_utf8_lossy(&up_to_date.stderr)
-        );
+        assert_ok(&up_to_date, "npm install failed");
         let stdout = String::from_utf8_lossy(&up_to_date.stdout);
         assert!(
             stdout.contains("up to date"),
@@ -645,1179 +813,11 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     }
 }
 
-/// Real npm `ci` vs `npm-reflink fast-path` parity on the `missing-integrity` fixture, with
-/// `which` also stripped of its `integrity`: entries without `resolved` or `integrity` (one
-/// scoped), `sha1-`-only entries with and without `resolved`, an entry without `resolved`, and one
-/// with `resolved` only. npm leaves `package-lock.json` and the Hidden Lockfile without the
-/// missing fields; the Fast-Path Install finds each SHA-512 in npm's cache (packument, the tarball
-/// cached for `resolved`, or the tarball hashed by SHA-1), writes the same tree, and records the
-/// digests in the integrity memo.
-#[test]
-fn real_npm_ci_vs_fast_path_missing_integrity_parity() {
-    let Some(npm_ver) = npm_version() else {
-        assert!(
-            !require_npm_parity(),
-            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
-        );
-        eprintln!("real_npm_ci_vs_fast_path_missing_integrity_parity: skipping (`npm` not found)");
-        return;
-    };
-    let npm_major = npm_major_version().unwrap_or(11);
-    let copy = || {
-        let tmp = TempDir::new().unwrap();
-        copy_dir_recursive(&fixtures_dir().join("missing-integrity"), tmp.path());
-        let lock_path = tmp.path().join("package-lock.json");
-        let lock = fs::read_to_string(&lock_path).unwrap();
-        let which = lock.find("\"node_modules/which\": {").unwrap();
-        let line = lock[which..].find("      \"integrity\": ").unwrap() + which;
-        let end = lock[line..].find('\n').unwrap() + line + 1;
-        fs::write(&lock_path, format!("{}{}", &lock[..line], &lock[end..])).unwrap();
-        tmp
-    };
-    let dir_a = copy();
-    let dir_b = copy();
-    let scratch = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    let lockfile = fs::read(dir_a.path().join("package-lock.json")).unwrap();
-
-    // 1. Vanilla `npm ci` fills the isolated cache and leaves the lockfile as it was.
-    let npm_ci = isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    if !npm_ci.status.success() {
-        let stderr = String::from_utf8_lossy(&npm_ci.stderr);
-        if !require_npm_parity()
-            && [
-                "ENOTFOUND",
-                "EAI_AGAIN",
-                "ETIMEDOUT",
-                "ECONNREFUSED",
-                "network",
-            ]
-            .iter()
-            .any(|needle| stderr.contains(needle))
-        {
-            eprintln!(
-                "real_npm_ci_vs_fast_path_missing_integrity_parity: skipping (offline on npm {npm_ver}): {stderr}"
-            );
-            return;
-        }
-        panic!("vanilla `npm ci` failed (npm {npm_ver}):\n{stderr}");
-    }
-    assert_eq!(
-        fs::read(dir_a.path().join("package-lock.json")).unwrap(),
-        lockfile,
-        "npm {npm_ver} rewrote package-lock.json"
-    );
-
-    let active_rt = detect_active_npm_runtime();
-    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
-    let major_str = npm_major.to_string();
-    let fast_path = |command: &str| {
-        let out = run_fast_path_cli(
-            dir_b.path(),
-            store_dir.path(),
-            cache_dir.path(),
-            scratch.path(),
-            rt_refs,
-            &[
-                "--npm-major",
-                &major_str,
-                "--command",
-                command,
-                "--",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-            ],
-            true,
-        );
-        assert!(
-            out.status.success(),
-            "fast-path {command} failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (
-            parse_single_json_stdout(&out),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-
-    // 2. An empty Package Store and memo: the packuments, the tarball cached for `resolved`, and
-    //    the SHA-1 tarballs supply every digest.
-    let (json, stderr) = fast_path("ci");
-    assert_eq!(json["status"], "done", "{json}\n{stderr}");
-    assert!(
-        stderr
-            .contains("[npm-reflink] integrity lookup: memo=0 packument=2 tarball=1 sha1=2 miss=0"),
-        "{stderr}"
-    );
-    let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
-    let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_a, &tree_b, false);
-    assert_eq!(
-        fs::read(dir_b.path().join("package-lock.json")).unwrap(),
-        lockfile
-    );
-
-    // 3. `install` on that tree is a no-op, answered from the memo.
-    let (json, stderr) = fast_path("install");
-    assert_eq!(json["status"], "noop", "{json}\n{stderr}");
-    assert!(
-        stderr
-            .contains("[npm-reflink] integrity lookup: memo=5 packument=0 tarball=0 sha1=0 miss=0"),
-        "{stderr}"
-    );
-
-    // 4. Vanilla npm agrees the tree is current and changes nothing.
-    let npm_inst = isolated_npm_cmd(dir_b.path(), scratch.path(), cache_dir.path())
-        .args([
-            "install",
-            "--offline",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        npm_inst.status.success(),
-        "{}",
-        String::from_utf8_lossy(&npm_inst.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&npm_inst.stdout).contains("up to date"),
-        "{}",
-        String::from_utf8_lossy(&npm_inst.stdout)
-    );
-    assert_trees_match_npm(
-        &snapshot_tree(&dir_b.path().join("node_modules")),
-        &tree_b,
-        false,
-    );
-    assert_eq!(
-        fs::read(dir_b.path().join("package-lock.json")).unwrap(),
-        lockfile
-    );
-}
-
-/// Real npm `ci` vs `npm-reflink fast-path` parity test on the pristine TypeScript fixture, root
-/// `overrides` included.
-///
-/// Compares every path, file content, mode, symlink target, `.bin` link, and Hidden Lockfile,
-/// then verifies `npm ls --all` exits 0 and `npm install` reports `up to date` without changing
-/// the tree.
-#[test]
-fn real_npm_ci_vs_fast_path_typescript_parity() {
-    let Some(npm_ver) = npm_version() else {
-        assert!(
-            !require_npm_parity(),
-            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
-        );
-        eprintln!("real_npm_ci_vs_fast_path_typescript_parity: skipping (`npm` not found)");
-        return;
-    };
-    let npm_major = npm_major_version().unwrap_or(11);
-
-    let dir_a = typescript_copy();
-    let dir_b = typescript_copy();
-    let scratch = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-
-    // 1. Warm isolated `_cacache` and produce vanilla `npm ci` reference tree in dir A.
-    let npm_ci = isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    if !npm_ci.status.success() {
-        let stderr = String::from_utf8_lossy(&npm_ci.stderr);
-        if !require_npm_parity()
-            && (stderr.contains("ENOTFOUND")
-                || stderr.contains("EAI_AGAIN")
-                || stderr.contains("ETIMEDOUT")
-                || stderr.contains("ECONNREFUSED")
-                || stderr.contains("network"))
-        {
-            eprintln!(
-                "real_npm_ci_vs_fast_path_typescript_parity: skipping (offline/network error on npm {npm_ver}): {stderr}"
-            );
-            return;
-        }
-        panic!(
-            "vanilla `npm ci` failed on TypeScript (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&npm_ci.stdout),
-            stderr
-        );
-    }
-
-    // Both paths start with the same plain npm tarballs. Keep the hooked install's
-    // cache, store and project private so it cannot seed the direct CLI checks.
-    if active_npm_has_lifecycle_api() {
-        let cache = TempDir::new().unwrap();
-        copy_dir_recursive(
-            &cache_dir.path().join("_cacache"),
-            &cache.path().join("_cacache"),
-        );
-        assert_typescript_hook(cache.path(), npm_major, &npm_ver);
-    }
-
-    let active_rt = detect_active_npm_runtime();
-    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
-
-    // 2. Run `npm-reflink fast-path` into dir B using the warmed isolated `_cacache`.
-    let major_str = npm_major.to_string();
-    let fp_out = run_fast_path_cli(
-        dir_b.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &[
-            "--npm-major",
-            &major_str,
-            "--command",
-            "ci",
-            "--",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-        true,
-    );
-    assert!(
-        fp_out.status.success(),
-        "fast-path failed on TypeScript:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&fp_out.stdout),
-        String::from_utf8_lossy(&fp_out.stderr)
-    );
-    let fp_json = parse_single_json_stdout(&fp_out);
-    assert_eq!(fp_json["status"], "done", "got: {fp_json}");
-    assert!(fp_json["reason"].is_null());
-    assert!(fp_json["added"].as_u64().unwrap() > 300);
-    assert_eq!(fp_json["scripts"], serde_json::json!([]));
-
-    // 3. Full recursive tree comparison: paths, contents, modes, symlinks, `.bin`, Hidden Lockfile.
-    let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
-    let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
-
-    // 4. Fast-Path `install` immediately after `fast-path ci` must return `noop`.
-    let noop_out = run_fast_path_cli(
-        dir_b.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &[
-            "--npm-major",
-            &major_str,
-            "--command",
-            "install",
-            "--",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-        false,
-    );
-    assert!(noop_out.status.success());
-    let noop_json = parse_single_json_stdout(&noop_out);
-    assert_eq!(noop_json["status"], "noop", "got: {noop_json}");
-    assert_eq!(noop_json["added"], 0);
-
-    // 5. `npm ls --all` must exit 0 in dir B.
-    let ls_out = isolated_npm_cmd(dir_b.path(), scratch.path(), cache_dir.path())
-        .args(["ls", "--all"])
-        .output()
-        .unwrap();
-    assert!(
-        ls_out.status.success(),
-        "`npm ls --all` failed in fast-path dir B (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&ls_out.stdout),
-        String::from_utf8_lossy(&ls_out.stderr)
-    );
-
-    // 6. Vanilla `npm install` in dir B must report `up to date` and change nothing.
-    let npm_inst = isolated_npm_cmd(dir_b.path(), scratch.path(), cache_dir.path())
-        .args([
-            "install",
-            "--offline",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        npm_inst.status.success(),
-        "`npm install` failed in fast-path dir B (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&npm_inst.stdout),
-        String::from_utf8_lossy(&npm_inst.stderr)
-    );
-    let inst_stdout = String::from_utf8_lossy(&npm_inst.stdout);
-    assert!(
-        inst_stdout.contains("up to date"),
-        "expected `up to date` from `npm install` in fast-path dir B (npm {npm_ver}), got: {inst_stdout}"
-    );
-
-    // Where npm marks inert optionals, `tree_b_after` must match `tree_b` with zero differences.
-    // npm 10 and npm 11 before 11.6.2 extract and then trash the skipped transitive optional deps,
-    // which leaves 3 empty `@scope` dirs (`@emnapi`, `@napi-rs`, `@tybys`) while still reporting
-    // `up to date` (see `active_npm_marks_inert_optionals`).
-    let tree_b_after = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_b_after, &tree_b, npm_leaves_empty_scope_dirs());
-
-    // On npm 11+, even after vanilla `npm install` re-saves `.package-lock.json`, Fast-Path
-    // `install` must still return `noop`.
-    if npm_major >= 11 {
-        let noop_after = run_fast_path_cli(
-            dir_b.path(),
-            store_dir.path(),
-            cache_dir.path(),
-            scratch.path(),
-            rt_refs,
-            &[
-                "--npm-major",
-                &major_str,
-                "--command",
-                "install",
-                "--",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-            ],
-            false,
-        );
-        assert!(noop_after.status.success());
-        let noop_after_json = parse_single_json_stdout(&noop_after);
-        assert_eq!(noop_after_json["status"], "noop", "got: {noop_after_json}");
-        assert_eq!(noop_after_json["added"], 0);
-    }
-
-    // 7. Fast-Path `ci` without `--ignore-scripts` applies the Script Policy for the active npm
-    //    major: npm < 12 schedules `dprint`, `esbuild`, (and `fsevents` on macOS) to run; npm 12+
-    //    skips them by default and reports them in `unreviewedScripts`.
-    let scripts_out = run_fast_path_cli(
-        dir_b.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &[
-            "--npm-major",
-            &major_str,
-            "--command",
-            "ci",
-            "--",
-            "--no-audit",
-            "--no-fund",
-        ],
-        false,
-    );
-    assert!(scripts_out.status.success());
-    let scripts_json = parse_single_json_stdout(&scripts_out);
-    assert_eq!(scripts_json["status"], "done");
-    let scripts: Vec<&str> = scripts_json["scripts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    if npm_major >= 12 {
-        assert!(
-            scripts.is_empty(),
-            "npm 12+ must skip unapproved dep scripts by default, got: {scripts:?}"
-        );
-        let unreviewed: Vec<&str> = scripts_json["unreviewedScripts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["location"].as_str().unwrap())
-            .collect();
-        assert!(
-            unreviewed.contains(&"node_modules/dprint"),
-            "{unreviewed:?}"
-        );
-        assert!(
-            unreviewed.contains(&"node_modules/esbuild"),
-            "{unreviewed:?}"
-        );
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                unreviewed,
-                vec![
-                    "node_modules/dprint",
-                    "node_modules/esbuild",
-                    "node_modules/fsevents"
-                ]
-            );
-        }
-    } else {
-        // `fsevents@2.3.2` sets `hasInstallScript: true` in lockfile metadata, but its unpacked
-        // tarball ships prebuilt `fsevents.node` with no install script and no `binding.gyp`, so
-        // only `dprint` and `esbuild` have lifecycle scripts to execute.
-        assert_eq!(scripts, vec!["node_modules/dprint", "node_modules/esbuild"]);
-    }
-}
-
-#[cfg(test)]
-fn assert_typescript_hook(cache: &std::path::Path, npm_major: u32, npm_ver: &str) {
-    let scratch = TempDir::new().unwrap();
-    let store = TempDir::new().unwrap();
-    let hook_path = write_isolated_hook(scratch.path());
-
-    // Install offline with scripts enabled, using the warmed npm cache.
-    let ts_dir = typescript_copy();
-    let hook_out = hooked_npm_cmd(
-        ts_dir.path(),
-        scratch.path(),
-        cache,
-        store.path(),
-        &hook_path,
-        true,
-    )
-    .args(["ci", "--offline", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(
-        hook_out.status.success(),
-        "hooked TypeScript npm ci failed on npm {npm_ver}:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&hook_out.stdout),
-        String::from_utf8_lossy(&hook_out.stderr)
-    );
-    let hook_stderr = String::from_utf8_lossy(&hook_out.stderr);
-    assert!(
-        hook_stderr.contains("[npm-reflink] fast-path status=done"),
-        "expected TypeScript to install on Fast-Path (npm {npm_ver}), got: {hook_stderr}"
-    );
-
-    if npm_major >= 12 {
-        // Default npm 12 blocks unapproved dep scripts and reports them on stderr.
-        assert!(
-            hook_stderr
-                .contains("install scripts blocked because they are not covered by allowScripts:"),
-            "expected npm 12 blocked-scripts warning on stderr, got: {hook_stderr}"
-        );
-        assert!(hook_stderr.contains("esbuild@0.27.3"));
-        assert!(hook_stderr.contains("dprint@0.49.1"));
-
-        // Now approve esbuild & dprint in `package.json#allowScripts` and re-install on Fast-Path.
-        let pkg_path = ts_dir.path().join("package.json");
-        let mut pkg_val: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
-        pkg_val["allowScripts"] = serde_json::json!({
-            "esbuild": true,
-            "dprint": true
-        });
-        fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
-
-        let approved_out = hooked_npm_cmd(
-            ts_dir.path(),
-            scratch.path(),
-            cache,
-            store.path(),
-            &hook_path,
-            true,
-        )
-        .args(["ci", "--offline", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-        assert!(
-            approved_out.status.success(),
-            "hooked TypeScript npm ci with allowScripts failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&approved_out.stdout),
-            String::from_utf8_lossy(&approved_out.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&approved_out.stderr)
-                .contains("[npm-reflink] fast-path status=done")
-        );
-    }
-
-    // Verify `npx esbuild --version` and `npx dprint --version` work!
-    let esbuild_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "esbuild", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache)
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        esbuild_out.status.success(),
-        "npx esbuild --version failed: {}",
-        String::from_utf8_lossy(&esbuild_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&esbuild_out.stdout).trim(),
-        "0.27.3"
-    );
-
-    let dprint_out = Command::new("npx")
-        .current_dir(ts_dir.path())
-        .args(["--no-install", "dprint", "--version"])
-        .env("npm_config_userconfig", scratch.path().join("empty.npmrc"))
-        .env("npm_config_cache", cache)
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
-    assert!(
-        dprint_out.status.success(),
-        "npx dprint --version failed: {}",
-        String::from_utf8_lossy(&dprint_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&dprint_out.stdout).contains("0.49.1"),
-        "unexpected dprint version output: {}",
-        String::from_utf8_lossy(&dprint_out.stdout)
-    );
-}
-
-/// Real npm `ci` vs `npm-reflink fast-path` parity test for English locale collation on `.bin`
-/// conflicts: `foo_bar` must win over `foo-bar` when both export `tool`
-/// (`workspaces/arborist/lib/arborist/rebuild.js#L6,L18,L389`).
-#[test]
-fn real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity() {
-    let Some(npm_ver) = npm_version() else {
-        assert!(
-            !require_npm_parity(),
-            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
-        );
-        eprintln!(
-            "real_npm_ci_vs_fast_path_bin_conflict_en_collation_parity: skipping (`npm` not found)"
-        );
-        return;
-    };
-    let npm_major = npm_major_version().unwrap_or(11);
-
-    let (dash_tgz, dash_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"foo-bar","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
-            0o644,
-        ),
-        (
-            "cli.js",
-            b"#!/usr/bin/env node\nconsole.log('foo-bar');\n",
-            0o755,
-        ),
-    ]);
-    let (under_tgz, under_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"foo_bar","version":"1.0.0","bin":{"tool":"cli.js"}}"#,
-            0o644,
-        ),
-        (
-            "cli.js",
-            b"#!/usr/bin/env node\nconsole.log('foo_bar');\n",
-            0o755,
-        ),
-    ]);
-
-    let mut routes = BTreeMap::new();
-    routes.insert("/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(), dash_tgz);
-    routes.insert("/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(), under_tgz);
-    let registry = LocalTarballRegistry::start(routes);
-
-    let write_project = |dir: &std::path::Path| {
-        fs::write(
-            dir.join(".npmrc"),
-            format!("registry={}\n", registry.url("")),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("package.json"),
-            r#"{
-  "name": "bin-conflict-parity",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "foo-bar": "1.0.0",
-    "foo_bar": "1.0.0"
-  }
-}
-"#,
-        )
-        .unwrap();
-        let lock = serde_json::json!({
-            "name": "bin-conflict-parity",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": {
-                    "name": "bin-conflict-parity",
-                    "version": "1.0.0",
-                    "dependencies": {
-                        "foo-bar": "1.0.0",
-                        "foo_bar": "1.0.0"
-                    }
-                },
-                "node_modules/foo_bar": {
-                    "version": "1.0.0",
-                    "resolved": registry.url("/foo_bar/-/foo_bar-1.0.0.tgz"),
-                    "integrity": under_int.to_sri(),
-                    "bin": { "tool": "cli.js" }
-                },
-                "node_modules/foo-bar": {
-                    "version": "1.0.0",
-                    "resolved": registry.url("/foo-bar/-/foo-bar-1.0.0.tgz"),
-                    "integrity": dash_int.to_sri(),
-                    "bin": { "tool": "cli.js" }
-                }
-            }
-        });
-        fs::write(
-            dir.join("package-lock.json"),
-            serde_json::to_string_pretty(&lock).unwrap(),
-        )
-        .unwrap();
-    };
-
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let scratch = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    write_project(dir_a.path());
-    write_project(dir_b.path());
-
-    let npm_ci = isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert!(
-        npm_ci.status.success(),
-        "vanilla `npm ci` failed (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&npm_ci.stdout),
-        String::from_utf8_lossy(&npm_ci.stderr)
-    );
-
-    let active_rt = detect_active_npm_runtime();
-    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
-    let major_str = npm_major.to_string();
-    let fp_out = run_fast_path_cli(
-        dir_b.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &[
-            "--npm-major",
-            &major_str,
-            "--command",
-            "ci",
-            "--",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-        false,
-    );
-    assert!(
-        fp_out.status.success(),
-        "fast-path failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&fp_out.stdout),
-        String::from_utf8_lossy(&fp_out.stderr)
-    );
-    let fp_json = parse_single_json_stdout(&fp_out);
-    assert_eq!(fp_json["status"], "done", "got: {fp_json}");
-
-    assert_eq!(
-        fs::read_link(dir_a.path().join("node_modules/.bin/tool")).unwrap(),
-        PathBuf::from("../foo_bar/cli.js"),
-        "npm {npm_ver} should link foo_bar before foo-bar"
-    );
-    assert_eq!(
-        fs::read_link(dir_b.path().join("node_modules/.bin/tool")).unwrap(),
-        PathBuf::from("../foo_bar/cli.js"),
-        "Fast-Path should link foo_bar before foo-bar"
-    );
-
-    let tree_a = snapshot_tree(&dir_a.path().join("node_modules"));
-    let tree_b = snapshot_tree(&dir_b.path().join("node_modules"));
-    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
-}
-
-/// Runs vanilla `npm ci` and the Fast-Path under the process umask `process_umask`, with
-/// `npmrc_extra` appended to both projects' `.npmrc`, and asserts identical trees, including the
-/// root `node_modules` and the Hidden Lockfile modes. `check_npm` sees the vanilla
-/// `node_modules` first, so a caller can prove npm really applied the masks.
-///
-/// The fixture covers package files and directories, an executable file, a file only its owner
-/// may execute (`0o744`, not a bin), a bin whose tarball mode is not executable, scope and nested
-/// `node_modules` directories, `.bin`, and the Hidden Lockfile.
-#[cfg(unix)]
-#[cfg(test)]
-fn assert_fast_path_matches_npm_ci_under_umask(
-    process_umask: &str,
-    npmrc_extra: &str,
-    check_npm: impl Fn(&std::path::Path, &str),
-) {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Some(npm_ver) = npm_version() else {
-        assert!(
-            !require_npm_parity(),
-            "`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1"
-        );
-        eprintln!("umask {process_umask} parity: skipping (`npm` not found)");
-        return;
-    };
-    let npm_major = npm_major_version().unwrap_or(11);
-
-    let (tool_tgz, tool_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"@scope/tool","version":"1.0.0","bin":{"tool":"cli.js"},"dependencies":{"dep":"2.0.0"}}"#,
-            0o644,
-        ),
-        // Not executable in the tarball: npm makes it executable because it is a bin.
-        ("cli.js", b"#!/usr/bin/env node\nconsole.log('tool');\n", 0o644),
-        ("lib/util.js", b"module.exports = 1;\n", 0o644),
-        ("scripts/run.sh", b"#!/bin/sh\necho run\n", 0o755),
-        // Not a bin, executable only by its owner: npm keeps each class's execute bit.
-        ("scripts/owner.sh", b"#!/bin/sh\necho owner\n", 0o744),
-    ]);
-    let (dep1_tgz, dep1_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"dep","version":"1.0.0"}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = 'dep1';\n", 0o644),
-    ]);
-    let (dep2_tgz, dep2_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"dep","version":"2.0.0"}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = 'dep2';\n", 0o644),
-    ]);
-
-    let mut routes = BTreeMap::new();
-    routes.insert("/scope-tool/-/tool-1.0.0.tgz".to_owned(), tool_tgz);
-    routes.insert("/dep/-/dep-1.0.0.tgz".to_owned(), dep1_tgz);
-    routes.insert("/dep/-/dep-2.0.0.tgz".to_owned(), dep2_tgz);
-    let registry = LocalTarballRegistry::start(routes);
-
-    let write_project = |dir: &std::path::Path| {
-        fs::write(
-            dir.join(".npmrc"),
-            format!("registry={}\n{npmrc_extra}", registry.url("")),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("package.json"),
-            r#"{
-  "name": "umask-parity",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "@scope/tool": "1.0.0",
-    "dep": "1.0.0"
-  }
-}
-"#,
-        )
-        .unwrap();
-        let lock = serde_json::json!({
-            "name": "umask-parity",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": {
-                    "name": "umask-parity",
-                    "version": "1.0.0",
-                    "dependencies": { "@scope/tool": "1.0.0", "dep": "1.0.0" }
-                },
-                "node_modules/@scope/tool": {
-                    "version": "1.0.0",
-                    "resolved": registry.url("/scope-tool/-/tool-1.0.0.tgz"),
-                    "integrity": tool_int.to_sri(),
-                    "dependencies": { "dep": "2.0.0" },
-                    "bin": { "tool": "cli.js" }
-                },
-                "node_modules/@scope/tool/node_modules/dep": {
-                    "version": "2.0.0",
-                    "resolved": registry.url("/dep/-/dep-2.0.0.tgz"),
-                    "integrity": dep2_int.to_sri()
-                },
-                "node_modules/dep": {
-                    "version": "1.0.0",
-                    "resolved": registry.url("/dep/-/dep-1.0.0.tgz"),
-                    "integrity": dep1_int.to_sri()
-                }
-            }
-        });
-        fs::write(
-            dir.join("package-lock.json"),
-            serde_json::to_string_pretty(&lock).unwrap(),
-        )
-        .unwrap();
-    };
-
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let scratch = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    write_project(dir_a.path());
-    write_project(dir_b.path());
-
-    let npm_ci = under_umask(
-        &isolated_npm_cmd(dir_a.path(), scratch.path(), cache_dir.path()),
-        process_umask,
-    )
-    .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(
-        npm_ci.status.success(),
-        "vanilla `npm ci` failed (npm {npm_ver}):\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&npm_ci.stdout),
-        String::from_utf8_lossy(&npm_ci.stderr)
-    );
-
-    let active_rt = detect_active_npm_runtime();
-    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
-    let major_str = npm_major.to_string();
-    let fp_cmd = fast_path_cli_cmd(
-        dir_b.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &[
-            "--npm-major",
-            &major_str,
-            "--command",
-            "ci",
-            "--",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-        false,
-    );
-    let fp_out = under_umask(&fp_cmd, process_umask).output().unwrap();
-    assert!(
-        fp_out.status.success(),
-        "fast-path failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&fp_out.stdout),
-        String::from_utf8_lossy(&fp_out.stderr)
-    );
-    let fp_json = parse_single_json_stdout(&fp_out);
-    assert_eq!(fp_json["status"], "done", "got: {fp_json}");
-
-    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    let (nm_a, nm_b) = (
-        dir_a.path().join("node_modules"),
-        dir_b.path().join("node_modules"),
-    );
-    check_npm(&nm_a, &npm_ver);
-    // Entries the tree snapshot leaves out: the root `node_modules` and the Hidden Lockfile mode.
-    assert_eq!(
-        mode(nm_b.clone()),
-        mode(nm_a.clone()),
-        "root node_modules mode"
-    );
-    assert_eq!(
-        mode(nm_b.join(".package-lock.json")),
-        mode(nm_a.join(".package-lock.json")),
-        "Hidden Lockfile mode"
-    );
-
-    let tree_a = snapshot_tree(&nm_a);
-    let tree_b = snapshot_tree(&nm_b);
-    assert_trees_match_npm(&tree_a, &tree_b, npm_leaves_empty_scope_dirs());
-}
-
-#[cfg(unix)]
-#[cfg(test)]
-fn mode_of(path: &std::path::Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
-/// Vanilla `npm ci` and the Fast-Path both run under umask 027, which no developer machine or CI
-/// runner defaults to, and must produce identical modes: npm applies the umask to every file and
-/// directory it writes (`0o666`/`0o777 & !umask`), so Materialization must too.
-#[cfg(unix)]
-#[test]
-fn real_npm_ci_vs_fast_path_parity_under_umask_027() {
-    assert_fast_path_matches_npm_ci_under_umask("027", "", |nm, npm_ver| {
-        // npm really applied the umask, so the comparison is not trivially about 022.
-        assert_eq!(
-            mode_of(&nm.join("@scope")),
-            0o750,
-            "npm {npm_ver} scope dir"
-        );
-        assert_eq!(
-            mode_of(&nm.join("@scope/tool/cli.js")),
-            0o750,
-            "npm {npm_ver} bin"
-        );
-        assert_eq!(
-            mode_of(&nm.join(".package-lock.json")),
-            0o640,
-            "npm {npm_ver} lockfile"
-        );
-    });
-}
-
-/// Ubuntu's default umask 0002 keeps group write bits, and a `0o744` tarball entry that is not a
-/// bin keeps only its owner's execute bit (`0o764`), not every class's.
-#[cfg(unix)]
-#[test]
-fn real_npm_ci_vs_fast_path_parity_under_umask_0002_keeps_per_class_execute_bits() {
-    assert_fast_path_matches_npm_ci_under_umask("0002", "", |nm, npm_ver| {
-        let tool = nm.join("@scope/tool");
-        assert_eq!(
-            mode_of(&tool.join("scripts/owner.sh")),
-            0o764,
-            "npm {npm_ver}"
-        );
-        assert_eq!(
-            mode_of(&tool.join("scripts/run.sh")),
-            0o775,
-            "npm {npm_ver}"
-        );
-        assert_eq!(mode_of(&tool.join("lib/util.js")), 0o664, "npm {npm_ver}");
-        assert_eq!(mode_of(&tool.join("lib")), 0o775, "npm {npm_ver}");
-    });
-}
-
-/// npm's `umask` config (`umask=0022` in the project `.npmrc`) masks what pacote extracts on top
-/// of the process umask 0002: package files lose group write, while the package root, scope,
-/// `.bin`, nested `node_modules`, bin targets, and the Hidden Lockfile keep the process umask.
-#[cfg(unix)]
-#[test]
-fn real_npm_ci_vs_fast_path_parity_under_umask_0002_with_npmrc_umask_0022() {
-    assert_fast_path_matches_npm_ci_under_umask("0002", "umask=0022\n", |nm, npm_ver| {
-        let tool = nm.join("@scope/tool");
-        assert_eq!(
-            mode_of(&tool.join("lib/util.js")),
-            0o644,
-            "npm {npm_ver} file"
-        );
-        assert_eq!(
-            mode_of(&tool.join("lib")),
-            0o755,
-            "npm {npm_ver} package dir"
-        );
-        assert_eq!(
-            mode_of(&tool.join("scripts/owner.sh")),
-            0o744,
-            "npm {npm_ver}"
-        );
-        assert_eq!(mode_of(&tool), 0o775, "npm {npm_ver} package root");
-        assert_eq!(
-            mode_of(&nm.join("@scope")),
-            0o775,
-            "npm {npm_ver} scope dir"
-        );
-        assert_eq!(mode_of(&tool.join("cli.js")), 0o775, "npm {npm_ver} bin");
-        assert_eq!(
-            mode_of(&nm.join(".package-lock.json")),
-            0o664,
-            "npm {npm_ver} lockfile"
-        );
-    });
-}
-
-#[test]
-fn workspace_named_node_modules_prefix_stages_nested_dependency() {
-    let project = TempDir::new().unwrap();
-    let scratch = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let fake_install = TempDir::new().unwrap();
-    let fake_node = fake_install.path().join("bin/node");
-    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
-    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
-
-    let (lp1_tgz, lp1_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"left-pad","version":"1.3.0","license":"MIT"}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = () => '1.3.0';\n", 0o644),
-    ]);
-    let (lp2_tgz, lp2_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"left-pad","version":"2.0.0","license":"MIT","bin":{"lp":"bin/lp.js"}}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = () => '2.0.0';\n", 0o644),
-        (
-            "bin/lp.js",
-            b"#!/usr/bin/env node\nconsole.log('lp2');\n",
-            0o755,
-        ),
-    ]);
-    write_cacache_blob(cache_dir.path(), &lp1_int, &lp1_tgz);
-    write_cacache_blob(cache_dir.path(), &lp2_int, &lp2_tgz);
-
-    fs::create_dir_all(project.path().join("node_modules-tools/pkg-b")).unwrap();
-    fs::write(
-        project.path().join("package.json"),
-        r#"{
-  "name": "nm-prefix-root",
-  "version": "1.0.0",
-  "private": true,
-  "workspaces": ["node_modules-tools/*"],
-  "dependencies": {
-    "left-pad": "^1.3.0"
-  }
-}
-"#,
-    )
-    .unwrap();
-    fs::write(
-        project.path().join("node_modules-tools/pkg-b/package.json"),
-        r#"{
-  "name": "@demo/pkg-b",
-  "version": "1.0.0",
-  "dependencies": {
-    "left-pad": "^2.0.0"
-  }
-}
-"#,
-    )
-    .unwrap();
-    let lock = serde_json::json!({
-        "name": "nm-prefix-root",
-        "version": "1.0.0",
-        "lockfileVersion": 3,
-        "requires": true,
-        "packages": {
-            "": {
-                "name": "nm-prefix-root",
-                "version": "1.0.0",
-                "workspaces": ["node_modules-tools/*"],
-                "dependencies": { "left-pad": "^1.3.0" }
-            },
-            "node_modules/@demo/pkg-b": {
-                "resolved": "node_modules-tools/pkg-b",
-                "link": true
-            },
-            "node_modules/left-pad": {
-                "version": "1.3.0",
-                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
-                "integrity": lp1_int.to_sri(),
-                "license": "MIT"
-            },
-            "node_modules-tools/pkg-b": {
-                "name": "@demo/pkg-b",
-                "version": "1.0.0",
-                "dependencies": { "left-pad": "^2.0.0" }
-            },
-            "node_modules-tools/pkg-b/node_modules/left-pad": {
-                "version": "2.0.0",
-                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
-                "integrity": lp2_int.to_sri(),
-                "license": "MIT",
-                "bin": { "lp": "bin/lp.js" }
-            }
-        }
-    });
-    fs::write(
-        project.path().join("package-lock.json"),
-        serde_json::to_string_pretty(&lock).unwrap(),
-    )
-    .unwrap();
-
-    let out = run_fast_path_cli(
-        project.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        fake_rt,
-        &["--command", "ci", "--", "--no-audit"],
-        false,
-    );
-    assert!(
-        out.status.success(),
-        "fast-path ci failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["status"], "done", "got: {json}");
-    assert_eq!(json["added"], 3);
-
-    // The nested dependency under `node_modules-tools/pkg-b/node_modules/left-pad` must be intact!
-    assert_eq!(
-        fs::read_to_string(
-            project
-                .path()
-                .join("node_modules-tools/pkg-b/node_modules/left-pad/index.js")
-        )
-        .unwrap(),
-        "module.exports = () => '2.0.0';\n"
-    );
-    assert_eq!(
-        fs::read_link(
-            project
-                .path()
-                .join("node_modules-tools/pkg-b/node_modules/.bin/lp")
-        )
-        .unwrap(),
-        PathBuf::from("../left-pad/bin/lp.js")
-    );
-    assert_eq!(
-        fs::read_link(project.path().join("node_modules/@demo/pkg-b")).unwrap(),
-        PathBuf::from("../../node_modules-tools/pkg-b")
-    );
-
-    // Follow-up `install` must detect the tree as up-to-date (`noop`).
-    let noop_out = run_fast_path_cli(
-        project.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        fake_rt,
-        &["--command", "install", "--", "--no-audit"],
-        false,
-    );
-    assert!(noop_out.status.success());
-    assert_eq!(parse_single_json_stdout(&noop_out)["status"], "noop");
-
-    if npm_version().is_some() {
-        let ls_out = isolated_npm_cmd(project.path(), scratch.path(), cache_dir.path())
-            .args(["ls", "--all"])
-            .output()
-            .unwrap();
-        assert!(
-            ls_out.status.success(),
-            "npm ls --all failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&ls_out.stdout),
-            String::from_utf8_lossy(&ls_out.stderr)
-        );
-    } else if require_npm_parity() {
-        panic!("`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1");
-    }
-}
-
 /// Injects a failure after all workspace swaps have completed (when swapping root `node_modules`)
 /// and verifies every workspace tree and root `node_modules` rolls back to its exact prior state.
 #[test]
 fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
-    use std::{
-        io,
-        path::Path,
-        sync::atomic::{AtomicBool, Ordering},
-    };
-
-    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct FailOnRootSwap {
         inner: Materializer,
@@ -1825,28 +825,9 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         workspace_swapped: AtomicBool,
     }
 
-    impl PackageMaterializer for FailOnRootSwap {
-        fn materialize_package(
-            &self,
-            entry: &StoreEntry,
-            dst: &Path,
-            mutable: bool,
-            npm_umask: npm_reflink_core::umask::Umask,
-        ) -> io::Result<()> {
-            self.inner
-                .materialize_package(entry, dst, mutable, npm_umask)
-        }
-
-        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
-        }
-
-        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
-            self.inner.create_staging(target)
-        }
-
-        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
-            self.inner.acquire_project_lock(root_target)
+    impl Hooks for FailOnRootSwap {
+        fn inner(&self) -> &Materializer {
+            &self.inner
         }
 
         fn stage_swap(
@@ -1871,34 +852,6 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
             )?;
             self.workspace_swapped.store(true, Ordering::SeqCst);
             Ok(handle)
-        }
-
-        fn stage_remove(
-            &self,
-            target: &Path,
-            preserve_dot_entries: bool,
-        ) -> io::Result<Option<SwapHandle>> {
-            self.inner.stage_remove(target, preserve_dot_entries)
-        }
-
-        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.commit_swap(handle)
-        }
-
-        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.rollback_swap(handle)
-        }
-
-        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
-            self.inner.abort_staging(staging)
-        }
-
-        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-            self.inner.sweep_stale_siblings(target)
-        }
-
-        fn umask(&self) -> npm_reflink_core::umask::Umask {
-            self.inner.umask()
         }
     }
 
@@ -2035,27 +988,15 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         .unwrap();
     };
 
-    let make_opts = || FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--ignore-scripts".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
+    let make_opts = || {
+        test_fast_path_opts(
+            project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["ci", "--ignore-scripts"],
+        )
     };
 
     // 1. Install initial consistent state (Plan 1: pkg-a has v2, pkg-b has v2).
@@ -2082,11 +1023,11 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
     .unwrap();
     write_lock(false, "3.0.0", &lp3_int);
 
-    let failing_mat = FailOnRootSwap {
+    let failing_mat = Hooked(FailOnRootSwap {
         inner: Materializer::new(),
         root_nm: project.path().join("node_modules"),
         workspace_swapped: AtomicBool::new(false),
-    };
+    });
     let err = run_fast_path(&make_opts(), &failing_mat)
         .expect_err("injected failure on root swap must return Err");
     assert!(
@@ -2116,22 +1057,8 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
         project.path().join("packages/pkg-a"),
         project.path().join("packages/pkg-b"),
     ] {
-        let leftovers: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| {
-                let n = e.ok()?.file_name().to_string_lossy().into_owned();
-                if n.contains(".npm-reflink-") {
-                    Some(n)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "leftover files in {}: {leftovers:?}",
-            dir.display()
-        );
+        let leftovers = staged_siblings(&dir);
+        assert!(leftovers.is_empty(), "leftovers in {dir:?}: {leftovers:?}");
     }
 }
 
@@ -2140,9 +1067,7 @@ fn publication_failure_after_workspace_swaps_rolls_back_all_trees() {
 /// removes the staged tree after every worker has stopped.
 #[test]
 fn failed_parallel_links_leave_no_staged_tree() {
-    use std::{io, path::Path, sync::Mutex};
-
-    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+    use std::sync::Mutex;
 
     /// The real [`Materializer`], with 4 threads for directory entries on every filesystem and
     /// the paths of the links `@ws/w10` and `@ws/w50` taken in each staging directory it creates.
@@ -2151,20 +1076,9 @@ fn failed_parallel_links_leave_no_staged_tree() {
         staged: Mutex<Vec<PathBuf>>,
     }
 
-    impl PackageMaterializer for TakenLinks {
-        fn materialize_package(
-            &self,
-            entry: &StoreEntry,
-            dst: &Path,
-            mutable: bool,
-            npm_umask: npm_reflink_core::umask::Umask,
-        ) -> io::Result<()> {
-            self.inner
-                .materialize_package(entry, dst, mutable, npm_umask)
-        }
-
-        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
+    impl Hooks for TakenLinks {
+        fn inner(&self) -> &Materializer {
+            &self.inner
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -2174,49 +1088,6 @@ fn failed_parallel_links_leave_no_staged_tree() {
             fs::write(staged.join("@ws/w50"), "")?;
             self.staged.lock().unwrap().push(staged.clone());
             Ok(staged)
-        }
-
-        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
-            self.inner.acquire_project_lock(root_target)
-        }
-
-        fn stage_swap(
-            &self,
-            staging: &Path,
-            target: &Path,
-            preserve_dot_entries: bool,
-            touch_after_preserve: Option<&str>,
-        ) -> io::Result<SwapHandle> {
-            self.inner
-                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
-        }
-
-        fn stage_remove(
-            &self,
-            target: &Path,
-            preserve_dot_entries: bool,
-        ) -> io::Result<Option<SwapHandle>> {
-            self.inner.stage_remove(target, preserve_dot_entries)
-        }
-
-        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.commit_swap(handle)
-        }
-
-        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.rollback_swap(handle)
-        }
-
-        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
-            self.inner.abort_staging(staging)
-        }
-
-        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-            self.inner.sweep_stale_siblings(target)
-        }
-
-        fn umask(&self) -> npm_reflink_core::umask::Umask {
-            self.inner.umask()
         }
 
         fn directory_entry_workers(&self, _dir: &Path) -> usize {
@@ -2271,48 +1142,30 @@ fn failed_parallel_links_leave_no_staged_tree() {
     )
     .unwrap();
 
-    let opts = FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--ignore-scripts".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
-    };
-    let m = TakenLinks {
+    let opts = test_fast_path_opts(
+        project.path(),
+        scratch.path(),
+        fake_install.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        &["ci", "--ignore-scripts"],
+    );
+    let m = Hooked(TakenLinks {
         inner: Materializer::new(),
         staged: Mutex::default(),
-    };
+    });
     let err = run_fast_path(&opts, &m).expect_err("a taken link path must fail the run");
     let message = err.to_string();
     assert!(
         message.contains("`symlink`") && message.contains("@ws/w10`"),
         "unexpected error: {message}"
     );
-    let staged = m.staged.into_inner().unwrap();
+    let staged = m.0.staged.into_inner().unwrap();
     assert_eq!(staged.len(), 1, "{staged:?}");
     assert!(!staged[0].exists(), "{staged:?}");
     let nm = project.path().join("node_modules");
     assert!(fs::symlink_metadata(&nm).is_err(), "{nm:?}");
-    let leftovers: Vec<String> = fs::read_dir(project.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".npm-reflink-"))
-        .collect();
+    let leftovers = staged_siblings(project.path());
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
@@ -2321,13 +1174,9 @@ fn failed_parallel_links_leave_no_staged_tree() {
 #[test]
 fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
     use std::{
-        io,
-        path::Path,
         sync::{Arc, Barrier, mpsc},
         thread,
     };
-
-    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
 
     struct SynchronizedMaterializer {
         inner: Materializer,
@@ -2340,20 +1189,9 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         pause_after_ws_swap: Duration,
     }
 
-    impl PackageMaterializer for SynchronizedMaterializer {
-        fn materialize_package(
-            &self,
-            entry: &StoreEntry,
-            dst: &Path,
-            mutable: bool,
-            npm_umask: npm_reflink_core::umask::Umask,
-        ) -> io::Result<()> {
-            self.inner
-                .materialize_package(entry, dst, mutable, npm_umask)
-        }
-
-        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
+    impl Hooks for SynchronizedMaterializer {
+        fn inner(&self) -> &Materializer {
+            &self.inner
         }
 
         fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
@@ -2400,26 +1238,6 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
                 thread::sleep(self.pause_after_ws_swap);
             }
             Ok(handle)
-        }
-
-        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.commit_swap(handle)
-        }
-
-        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.rollback_swap(handle)
-        }
-
-        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
-            self.inner.abort_staging(staging)
-        }
-
-        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-            self.inner.sweep_stale_siblings(target)
-        }
-
-        fn umask(&self) -> npm_reflink_core::umask::Umask {
-            self.inner.umask()
         }
     }
 
@@ -2564,27 +1382,15 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
         .unwrap();
     };
 
-    let make_opts = || FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--ignore-scripts".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
+    let make_opts = || {
+        test_fast_path_opts(
+            project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["ci", "--ignore-scripts"],
+        )
     };
 
     for _round in 0..4 {
@@ -2593,13 +1399,13 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
 
         write_plan_a();
         let opts_a = make_opts();
-        let mat_a = SynchronizedMaterializer {
+        let mat_a = Hooked(SynchronizedMaterializer {
             inner: Materializer::new(),
             root_nm: project.path().join("node_modules"),
             on_staged: Some(tx),
             before_lock: Arc::clone(&barrier),
             pause_after_ws_swap: Duration::from_millis(15),
-        };
+        });
         let handle_a = thread::spawn(move || run_fast_path(&opts_a, &mat_a).unwrap());
 
         // Wait until Run A has parsed Plan A and begun staging before mutating project files to Plan B.
@@ -2607,13 +1413,13 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
 
         write_plan_b();
         let opts_b = make_opts();
-        let mat_b = SynchronizedMaterializer {
+        let mat_b = Hooked(SynchronizedMaterializer {
             inner: Materializer::new(),
             root_nm: project.path().join("node_modules"),
             on_staged: None,
             before_lock: Arc::clone(&barrier),
             pause_after_ws_swap: Duration::from_millis(15),
-        };
+        });
         let handle_b = thread::spawn(move || run_fast_path(&opts_b, &mat_b).unwrap());
 
         assert_eq!(handle_a.join().unwrap().status, FastPathStatus::Done);
@@ -2664,161 +1470,13 @@ fn overlapping_runs_with_different_plans_end_in_one_consistent_plan() {
     }
 }
 
-/// Regression test for Pullfrog review finding 1: when an existing install has an unchanged
-/// dependency with script-generated build output (`generated.js`) and an extraneous package to
-/// prune, `npm install --ignore-scripts` prunes the extra package while keeping `generated.js`.
-/// Fast-Path `install` must return `fallback` (`existing-tree`) before touching anything.
-#[test]
-fn install_on_existing_tree_with_extraneous_package_falls_back_preserving_build_output() {
-    let project = TempDir::new().unwrap();
-    let scratch = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let fake_install = TempDir::new().unwrap();
-    let fake_node = fake_install.path().join("bin/node");
-    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
-    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
-
-    let (builder_tgz, builder_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"builder-dep","version":"1.0.0","scripts":{"install":"node -e \"require('fs').writeFileSync('generated.js','built')\""}}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = require('./generated.js');\n", 0o644),
-    ]);
-    write_cacache_blob(cache_dir.path(), &builder_int, &builder_tgz);
-
-    fs::write(
-        project.path().join("package.json"),
-        r#"{
-  "name": "preserve-build-output",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "builder-dep": "1.0.0"
-  }
-}
-"#,
-    )
-    .unwrap();
-    let lock = serde_json::json!({
-        "name": "preserve-build-output",
-        "version": "1.0.0",
-        "lockfileVersion": 3,
-        "requires": true,
-        "packages": {
-            "": {
-                "name": "preserve-build-output",
-                "version": "1.0.0",
-                "dependencies": { "builder-dep": "1.0.0" }
-            },
-            "node_modules/builder-dep": {
-                "version": "1.0.0",
-                "resolved": "https://registry.npmjs.org/builder-dep/-/builder-dep-1.0.0.tgz",
-                "integrity": builder_int.to_sri(),
-                "hasInstallScript": true
-            }
-        }
-    });
-    fs::write(
-        project.path().join("package-lock.json"),
-        serde_json::to_string_pretty(&lock).unwrap(),
-    )
-    .unwrap();
-
-    // 1. Fresh `install` succeeds on the empty project.
-    let init_out = run_fast_path_cli(
-        project.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        fake_rt,
-        &["--command", "install", "--", "--no-audit"],
-        false,
-    );
-    assert!(init_out.status.success());
-    let init_json = parse_single_json_stdout(&init_out);
-    assert_eq!(init_json["status"], "done");
-    assert_eq!(
-        init_json["scripts"],
-        serde_json::json!(["node_modules/builder-dep"])
-    );
-
-    // 2. Simulate the dependency's install script creating `generated.js`, then plant an
-    //    extraneous package `node_modules/extra-pkg` that causes the no-op check to fail.
-    let generated = project.path().join("node_modules/builder-dep/generated.js");
-    fs::write(&generated, "module.exports = 'compiled-artifact';\n").unwrap();
-    fs::create_dir_all(project.path().join("node_modules/extra-pkg")).unwrap();
-    fs::write(
-        project.path().join("node_modules/extra-pkg/package.json"),
-        r#"{"name":"extra-pkg","version":"1.0.0"}"#,
-    )
-    .unwrap();
-
-    // 3. Fast-Path `install --ignore-scripts` must return `fallback` (`existing-tree`) without
-    //    touching `generated.js` or mutating the tree.
-    let fp_out = run_fast_path_cli(
-        project.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        fake_rt,
-        &["--command", "install", "--", "--ignore-scripts"],
-        false,
-    );
-    assert!(fp_out.status.success());
-    let fp_json = parse_single_json_stdout(&fp_out);
-    assert_eq!(fp_json["status"], "fallback", "got: {fp_json}");
-    assert_eq!(fp_json["reason"], "existing-tree");
-    assert_eq!(fp_json["added"], 0);
-    assert_eq!(fp_json["scripts"], serde_json::json!([]));
-    assert_eq!(
-        fs::read_to_string(&generated).unwrap(),
-        "module.exports = 'compiled-artifact';\n",
-        "Fast-Path fallback must leave unchanged dependency build output intact"
-    );
-    assert!(
-        project.path().join("node_modules/extra-pkg").exists(),
-        "Fast-Path fallback must not mutate node_modules"
-    );
-
-    // 4. Confirm vanilla `npm install --offline --ignore-scripts` prunes `extra-pkg` while keeping
-    //    `generated.js` intact.
-    if npm_version().is_some() {
-        let npm_out = isolated_npm_cmd(project.path(), scratch.path(), cache_dir.path())
-            .args(["install", "--offline", "--ignore-scripts"])
-            .output()
-            .unwrap();
-        assert!(
-            npm_out.status.success(),
-            "vanilla `npm install` failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&npm_out.stdout),
-            String::from_utf8_lossy(&npm_out.stderr)
-        );
-        assert!(
-            !project.path().join("node_modules/extra-pkg").exists(),
-            "npm install should prune extraneous package"
-        );
-        assert_eq!(
-            fs::read_to_string(&generated).unwrap(),
-            "module.exports = 'compiled-artifact';\n",
-            "npm install --ignore-scripts keeps build output of unchanged dependency"
-        );
-    } else if require_npm_parity() {
-        panic!("`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1");
-    }
-}
-
 /// Regression test: an `install` that sees an empty tree before staging must revalidate under the
 /// project lock. Here a second `install` publishes the tree and the dependency's install script
 /// writes `generated.js` while the first run is between staging and taking the lock. The first run
 /// must then leave the live tree alone (no-op or `existing-tree` fallback) and clean up its staging.
 #[test]
 fn install_revalidates_tree_published_while_staging() {
-    use std::{io, path::Path, sync::Mutex};
-
-    use npm_reflink_core::fast_path::{PackageMaterializer, SwapHandle};
+    use std::sync::Mutex;
 
     type Hook = Box<dyn FnOnce() + Send>;
 
@@ -2828,24 +1486,9 @@ fn install_revalidates_tree_published_while_staging() {
         before_lock: Mutex<Option<Hook>>,
     }
 
-    impl PackageMaterializer for BeforeLockMaterializer {
-        fn materialize_package(
-            &self,
-            entry: &StoreEntry,
-            dst: &Path,
-            mutable: bool,
-            npm_umask: npm_reflink_core::umask::Umask,
-        ) -> io::Result<()> {
-            self.inner
-                .materialize_package(entry, dst, mutable, npm_umask)
-        }
-
-        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
-        }
-
-        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
-            self.inner.create_staging(target)
+    impl Hooks for BeforeLockMaterializer {
+        fn inner(&self) -> &Materializer {
+            &self.inner
         }
 
         fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
@@ -2854,45 +1497,6 @@ fn install_revalidates_tree_published_while_staging() {
                 hook();
             }
             self.inner.acquire_project_lock(root_target)
-        }
-
-        fn stage_swap(
-            &self,
-            staging: &Path,
-            target: &Path,
-            preserve_dot_entries: bool,
-            touch_after_preserve: Option<&str>,
-        ) -> io::Result<SwapHandle> {
-            self.inner
-                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
-        }
-
-        fn stage_remove(
-            &self,
-            target: &Path,
-            preserve_dot_entries: bool,
-        ) -> io::Result<Option<SwapHandle>> {
-            self.inner.stage_remove(target, preserve_dot_entries)
-        }
-
-        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.commit_swap(handle)
-        }
-
-        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.rollback_swap(handle)
-        }
-
-        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
-            self.inner.abort_staging(staging)
-        }
-
-        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-            self.inner.sweep_stale_siblings(target)
-        }
-
-        fn umask(&self) -> npm_reflink_core::umask::Umask {
-            self.inner.umask()
         }
     }
 
@@ -2946,33 +1550,21 @@ fn install_revalidates_tree_published_while_staging() {
     )
     .unwrap();
 
-    let make_opts = || FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("install".to_owned()),
-        npm_argv: vec!["--no-audit".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
+    let make_opts = || {
+        test_fast_path_opts(
+            project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["install", "--no-audit"],
+        )
     };
 
     let generated = project.path().join("node_modules/builder-dep/generated.js");
     let other_opts = make_opts();
     let other_generated = generated.clone();
-    let first = BeforeLockMaterializer {
+    let first = Hooked(BeforeLockMaterializer {
         inner: Materializer::new(),
         before_lock: Mutex::new(Some(Box::new(move || {
             // The overlapping install sees the same empty tree, publishes it, and then its
@@ -2981,7 +1573,7 @@ fn install_revalidates_tree_published_while_staging() {
             assert_eq!(other.status, FastPathStatus::Done);
             fs::write(&other_generated, "module.exports = 'compiled-artifact';\n").unwrap();
         }))),
-    };
+    });
 
     let result = run_fast_path(&make_opts(), &first).unwrap();
     assert!(
@@ -3004,13 +1596,7 @@ fn install_revalidates_tree_published_while_staging() {
         "the first run must keep build output written by the overlapping install"
     );
 
-    let leftovers: Vec<String> = fs::read_dir(project.path())
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().into_owned();
-            n.contains(".npm-reflink-").then_some(n)
-        })
-        .collect();
+    let leftovers = staged_siblings(project.path());
     assert!(
         leftovers.is_empty(),
         "leftover staging or lock files: {leftovers:?}"
@@ -3022,16 +1608,9 @@ fn install_revalidates_tree_published_while_staging() {
 /// `gc` from evicting.
 #[test]
 fn gc_cannot_evict_entries_an_install_is_materializing() {
-    use std::{
-        io,
-        path::Path,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use npm_reflink_core::{
-        fast_path::{PackageMaterializer, SwapHandle},
-        maintenance::{GcOptions, MaintenanceError, collect_garbage},
-    };
+    use npm_reflink_core::maintenance::{GcOptions, MaintenanceError, collect_garbage};
 
     struct GcDuringMaterialize {
         inner: Materializer,
@@ -3052,7 +1631,11 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
         }
     }
 
-    impl PackageMaterializer for GcDuringMaterialize {
+    impl Hooks for GcDuringMaterialize {
+        fn inner(&self) -> &Materializer {
+            &self.inner
+        }
+
         fn materialize_package(
             &self,
             entry: &StoreEntry,
@@ -3069,57 +1652,6 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
             );
             self.inner
                 .materialize_package(entry, dst, mutable, npm_umask)
-        }
-
-        fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            PackageMaterializer::copy_for_ingestion(&self.inner, src, dst)
-        }
-
-        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
-            self.inner.create_staging(target)
-        }
-
-        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
-            self.inner.acquire_project_lock(root_target)
-        }
-
-        fn stage_swap(
-            &self,
-            staging: &Path,
-            target: &Path,
-            preserve_dot_entries: bool,
-            touch_after_preserve: Option<&str>,
-        ) -> io::Result<SwapHandle> {
-            self.inner
-                .stage_swap(staging, target, preserve_dot_entries, touch_after_preserve)
-        }
-
-        fn stage_remove(
-            &self,
-            target: &Path,
-            preserve_dot_entries: bool,
-        ) -> io::Result<Option<SwapHandle>> {
-            self.inner.stage_remove(target, preserve_dot_entries)
-        }
-
-        fn commit_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.commit_swap(handle)
-        }
-
-        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
-            self.inner.rollback_swap(handle)
-        }
-
-        fn abort_staging(&self, staging: &Path) -> io::Result<()> {
-            self.inner.abort_staging(staging)
-        }
-
-        fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-            self.inner.sweep_stale_siblings(target)
-        }
-
-        fn umask(&self) -> npm_reflink_core::umask::Umask {
-            self.inner.umask()
         }
     }
 
@@ -3169,33 +1701,19 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
     )
     .unwrap();
 
-    let opts = FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--no-audit".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_root.clone()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
-    };
-    let materializer = GcDuringMaterialize {
+    let opts = test_fast_path_opts(
+        project.path(),
+        scratch.path(),
+        fake_install.path(),
+        &store_root,
+        cache_dir.path(),
+        &["ci", "--no-audit"],
+    );
+    let materializer = Hooked(GcDuringMaterialize {
         inner: Materializer::new(),
         store: Store::new(&store_root),
         gc_attempts: AtomicUsize::new(0),
-    };
+    });
 
     let result = run_fast_path(&opts, &materializer).unwrap();
     assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
@@ -3211,11 +1729,11 @@ fn gc_cannot_evict_entries_an_install_is_materializing() {
             Store::new(&store_root),
             cache_dir.path().join("_cacache"),
         ),
-        GcDuringMaterialize {
+        Hooked(GcDuringMaterialize {
             inner: Materializer::new(),
             store: Store::new(&store_root),
             gc_attempts: AtomicUsize::new(0),
-        },
+        }),
     );
     let dest = scratch.path().join("extract/node_modules/left-pad");
     let outcome = extract
@@ -3274,28 +1792,14 @@ fn dependency_free_install_needs_no_writable_store() {
         serde_json::to_string_pretty(&lock).unwrap(),
     )
     .unwrap();
-    let opts = FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--no-audit".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
-    };
+    let opts = test_fast_path_opts(
+        project.path(),
+        scratch.path(),
+        fake_install.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        &["ci", "--no-audit"],
+    );
 
     let set_mode = |mode| {
         fs::set_permissions(store_dir.path(), fs::Permissions::from_mode(mode)).unwrap();
@@ -3306,150 +1810,6 @@ fn dependency_free_install_needs_no_writable_store() {
     let result = result.unwrap();
     assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
     assert!(!store_dir.path().join("store.lock").exists());
-}
-
-/// Release-mode benchmark for Fast-Path fresh-worktree install and no-op `install` on TypeScript.
-///
-/// Run with:
-/// `cargo test --release -p npm-reflink-cli --test fast_path_cli bench_typescript_fast_path -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn bench_typescript_fast_path() {
-    let warm_dir = typescript_copy();
-    let scratch = TempDir::new().unwrap();
-    let cache_dir = TempDir::new().unwrap();
-    let store_dir = TempDir::new().unwrap();
-
-    // Warm isolated `_cacache` via vanilla `npm ci`.
-    let npm_ci = isolated_npm_cmd(warm_dir.path(), scratch.path(), cache_dir.path())
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert!(
-        npm_ci.status.success(),
-        "warmup npm ci failed: {}",
-        String::from_utf8_lossy(&npm_ci.stderr)
-    );
-
-    let active_rt = detect_active_npm_runtime();
-    let rt_refs = active_rt.as_ref().map(|(n, d)| (n.as_path(), d.as_path()));
-
-    // Warm the Package Store once via a first Fast-Path run.
-    let warmup_worktree = typescript_copy();
-    let out = run_fast_path_cli(
-        warmup_worktree.path(),
-        store_dir.path(),
-        cache_dir.path(),
-        scratch.path(),
-        rt_refs,
-        &["--command", "ci", "--", "--ignore-scripts", "--no-audit"],
-        true,
-    );
-    assert!(out.status.success());
-    assert_eq!(parse_single_json_stdout(&out)["status"], "done");
-    eprintln!("warmup stderr: {}", String::from_utf8_lossy(&out.stderr));
-
-    // Measure fresh-worktree Fast-Path installs (warm Package Store, fresh directory, full CLI).
-    let mut fresh_ms = Vec::new();
-    for _ in 0..5 {
-        let wt = typescript_copy();
-        let t0 = Instant::now();
-        let out = run_fast_path_cli(
-            wt.path(),
-            store_dir.path(),
-            cache_dir.path(),
-            scratch.path(),
-            rt_refs,
-            &["--command", "ci", "--", "--ignore-scripts", "--no-audit"],
-            false,
-        );
-        let dt = t0.elapsed();
-        assert!(out.status.success());
-        let json = parse_single_json_stdout(&out);
-        assert_eq!(json["status"], "done");
-        fresh_ms.push(dt.as_secs_f64() * 1000.0);
-    }
-    fresh_ms.sort_by(f64::total_cmp);
-
-    // Measure no-op `install` (full CLI subprocess AND in-process library call).
-    let mut noop_cli_ms = Vec::new();
-    for _ in 0..10 {
-        let t0 = Instant::now();
-        let out = run_fast_path_cli(
-            warmup_worktree.path(),
-            store_dir.path(),
-            cache_dir.path(),
-            scratch.path(),
-            rt_refs,
-            &[
-                "--command",
-                "install",
-                "--",
-                "--ignore-scripts",
-                "--no-audit",
-            ],
-            false,
-        );
-        let dt = t0.elapsed();
-        assert!(out.status.success());
-        let json = parse_single_json_stdout(&out);
-        assert_eq!(json["status"], "noop");
-        noop_cli_ms.push(dt.as_secs_f64() * 1000.0);
-    }
-    noop_cli_ms.sort_by(f64::total_cmp);
-
-    let fake_install = TempDir::new().unwrap();
-    let opts = FastPathOptions {
-        cwd: warmup_worktree.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("install".to_owned()),
-        npm_argv: vec!["--ignore-scripts".to_owned(), "--no-audit".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_install.path().join("bin/node"),
-            npm_dir: fake_install.path().join("lib/node_modules/npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
-        defer_delete: false,
-        prefetch: false,
-        resolved_lockfile: None,
-    };
-    let materializer = Materializer::new();
-    let mut noop_lib_ms = Vec::new();
-    for _ in 0..10 {
-        let t0 = Instant::now();
-        let res = run_fast_path(&opts, &materializer).unwrap();
-        let dt = t0.elapsed();
-        assert_eq!(res.status, FastPathStatus::Noop);
-        noop_lib_ms.push(dt.as_secs_f64() * 1000.0);
-    }
-    noop_lib_ms.sort_by(f64::total_cmp);
-
-    eprintln!(
-        "TypeScript fresh-worktree fast-path (CLI, n=5): min={:.2}ms median={:.2}ms max={:.2}ms",
-        fresh_ms[0],
-        fresh_ms[fresh_ms.len() / 2],
-        fresh_ms[fresh_ms.len() - 1]
-    );
-    eprintln!(
-        "TypeScript noop install (CLI, n=10): min={:.2}ms median={:.2}ms max={:.2}ms",
-        noop_cli_ms[0],
-        noop_cli_ms[noop_cli_ms.len() / 2],
-        noop_cli_ms[noop_cli_ms.len() - 1]
-    );
-    eprintln!(
-        "TypeScript noop install (lib, n=10): min={:.2}ms median={:.2}ms max={:.2}ms",
-        noop_lib_ms[0],
-        noop_lib_ms[noop_lib_ms.len() / 2],
-        noop_lib_ms[noop_lib_ms.len() - 1]
-    );
 }
 
 #[test]
@@ -3473,11 +1833,7 @@ fn reap_trash_cli_removes_parked_dir_and_rejects_escape_paths() {
         .arg(&name)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "reap-trash failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "reap-trash failed");
     assert!(!parked.exists());
 
     // Escape attempt must fail non-zero and leave outside files intact.
@@ -3576,11 +1932,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
         &["--command", "ci", "--", "--no-audit"],
         false,
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "fast-path run");
     let json = parse_single_json_stdout(&out);
     assert_eq!(json["status"], "done");
     assert_eq!(json["added"], count);
@@ -3588,26 +1940,15 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
     // 2. Library call with `defer_delete: true` parks the displaced tree deterministically.
     let store = Store::new(store_dir.path());
     let opts = FastPathOptions {
-        cwd: project.path().to_path_buf(),
-        npm_major: Some(11),
-        command: Some("ci".to_owned()),
-        npm_argv: vec!["--no-audit".to_owned()],
-        platform: Platform::detect_best_effort(),
-        env: BTreeMap::new(),
-        home: Some(scratch.path().to_path_buf()),
-        runtime: Some(NpmRuntime {
-            node_exec_path: fake_node.clone(),
-            npm_dir: fake_npm_dir.clone(),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        store_dir: Some(store_dir.path().to_path_buf()),
-        cacache_dir: Some(cache_dir.path().join("_cacache")),
-        fallback_on_root_scripts: false,
-        debug: false,
-        git: None,
         defer_delete: true,
-        prefetch: false,
-        resolved_lockfile: None,
+        ..test_fast_path_opts(
+            project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["ci", "--no-audit"],
+        )
     };
     let lib_res = run_fast_path(&opts, &Materializer::new()).unwrap();
     assert_eq!(lib_res.status, FastPathStatus::Done);
@@ -3617,11 +1958,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
     assert_eq!(trash.entries.len(), 1);
     assert!(store.trash_dir().join(&trash.entries[0]).is_dir());
     // Project directory has zero leftover `.npm-reflink-*` siblings immediately.
-    let siblings: Vec<_> = fs::read_dir(project.path())
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".npm-reflink-"))
-        .collect();
+    let siblings = find_reflink_leftovers(project.path());
     assert!(siblings.is_empty(), "unexpected siblings: {siblings:?}");
     // Clean up the parked entry from the library call.
     store.remove_trash_entry(&trash.entries[0]).unwrap();
@@ -3638,18 +1975,10 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
         &["--command", "ci", "--", "--no-audit"],
         false,
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "fast-path run");
     let json = parse_single_json_stdout(&out);
     assert_eq!(json["status"], "done");
-    let siblings: Vec<_> = fs::read_dir(project.path())
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".npm-reflink-"))
-        .collect();
+    let siblings = find_reflink_leftovers(project.path());
     assert!(siblings.is_empty(), "unexpected siblings: {siblings:?}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while store.trash_dir().exists() && fs::read_dir(store.trash_dir()).unwrap().next().is_some() {
@@ -3674,11 +2003,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
     .env("NPM_REFLINK_SYNC_DELETE", "1")
     .output()
     .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "fast-path run");
     let json = parse_single_json_stdout(&out);
     assert_eq!(json["status"], "done");
     assert!(
@@ -3710,11 +2035,7 @@ fn detached_delete_parks_and_reaps_large_tree_and_honors_sync_env() {
     .current_dir(project.path())
     .output()
     .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "fast-path run");
     let json = parse_single_json_stdout(&out);
     assert_eq!(json["status"], "done");
     let rel_trash = Store::new(&rel_store_abs).trash_dir();

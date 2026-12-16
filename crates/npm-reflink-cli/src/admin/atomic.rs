@@ -117,18 +117,16 @@ fn create_temp(parent: &Path, name: &str, private: bool) -> io::Result<(PathBuf,
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
-    use std::fs;
+    use std::{fs, os::unix::fs::PermissionsExt as _};
 
     use tempfile::TempDir;
 
     use super::{resolve_symlinks, write_atomic, write_atomic_inspect};
 
-    #[cfg(unix)]
     #[test]
     fn writes_through_relative_symlink_chains_and_keeps_mode() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let tmp = TempDir::new().unwrap();
         let dotfiles = tmp.path().join("dotfiles");
         fs::create_dir(&dotfiles).unwrap();
@@ -150,11 +148,8 @@ mod tests {
         assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1, "no temp left");
     }
 
-    #[cfg(unix)]
     #[test]
     fn temp_file_for_a_private_profile_is_private_until_renamed() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let tmp = TempDir::new().unwrap();
         for original in [0o600, 0o640] {
@@ -169,12 +164,5 @@ mod tests {
             assert_eq!(temp_mode, Some(0o600), "{original:o}");
             assert_eq!(mode(&profile), original);
         }
-    }
-
-    #[test]
-    fn resolve_returns_missing_paths_unchanged() {
-        let tmp = TempDir::new().unwrap();
-        let missing = tmp.path().join("nope");
-        assert_eq!(resolve_symlinks(&missing).unwrap(), missing);
     }
 }

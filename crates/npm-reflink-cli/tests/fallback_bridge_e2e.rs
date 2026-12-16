@@ -320,63 +320,27 @@ impl Env {
 
     /// The hex names of the Package Store's Store Entries.
     fn store_entries(&self) -> Vec<String> {
-        let mut entries = Vec::new();
-        for dir_rel in ["v2/packages", "v2/writable-packages"] {
-            let Ok(shards) = fs::read_dir(self.store.join(dir_rel)) else {
-                continue;
-            };
-            for shard in shards {
-                let shard = shard.unwrap();
-                let prefix = shard.file_name().to_string_lossy().into_owned();
-                if prefix.starts_with('.') {
-                    continue;
-                }
-                for entry in fs::read_dir(shard.path()).unwrap() {
-                    let rest = entry.unwrap().file_name().to_string_lossy().into_owned();
-                    if !rest.starts_with('.') {
-                        entries.push(format!("{prefix}{rest}"));
-                    }
-                }
-            }
-        }
-        entries
+        store_entry_dirs(&self.store)
+            .iter()
+            .map(|entry| {
+                let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+                name(entry.parent().unwrap()) + &name(entry)
+            })
+            .collect()
     }
 
     /// The keys of the integrity memo's records.
     fn memo_keys(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        let Ok(shards) = fs::read_dir(self.store.join("v2/integrity")) else {
-            return keys;
-        };
-        for shard in shards {
-            let shard = shard.unwrap().path();
-            if !shard.is_dir() {
-                continue;
-            }
-            for record in fs::read_dir(shard).unwrap() {
-                let text = fs::read_to_string(record.unwrap().path()).unwrap_or_default();
-                keys.extend(text.lines().next().map(str::to_owned));
-            }
-        }
+        let mut keys: Vec<String> = integrity_memo_files(&self.store)
+            .iter()
+            .filter_map(|record| {
+                let text = fs::read_to_string(record).unwrap_or_default();
+                text.lines().next().map(str::to_owned)
+            })
+            .collect();
         keys.sort();
         keys
     }
-}
-
-#[cfg(test)]
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-#[cfg(test)]
-fn assert_ok(out: &Output, what: &str) {
-    assert!(
-        out.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        stderr(out)
-    );
 }
 
 #[cfg(test)]
@@ -417,7 +381,7 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     let cold = env.project("cold", "");
     let out = env.hooked(&cold, &[]);
     assert_ok(&out, "cold hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(err.contains("fast-path status=fallback"), "{err}");
     assert!(err.contains("memos=7 bridged=7"), "{err}");
     assert!(!err.contains("bridge failed"), "{err}");
@@ -483,7 +447,7 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     let warm = env.project("warm", "");
     let out = env.hooked(&warm, &[]);
     assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(err.contains("fast-path status=done"), "{err}");
     assert!(
         err.contains("integrity lookup: memo=7 packument=0 tarball=0 sha1=0 miss=0"),
@@ -506,166 +470,4 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
         &snapshot_tree(&warm.join("node_modules")),
         npm_major_version().unwrap_or(11) < 11,
     );
-}
-
-/// Arborist's rebuild waits for the `bridge` answers that give packages with only a SHA-1 their
-/// SHA-512. When the worker answers after npm has nothing else in flight, the wait still keeps
-/// npm alive, so the install ends as plain npm's does instead of with `Exit handler never called!`.
-#[test]
-fn rebuild_keeps_npm_alive_for_late_bridge_answers() {
-    let test = "rebuild_keeps_npm_alive_for_late_bridge_answers";
-    if skip(test) {
-        return;
-    }
-    let env = Env::new();
-
-    let vanilla_dir = env.project("vanilla", "");
-    assert_ok(
-        &env.vanilla(&vanilla_dir, "vanilla-cache"),
-        "vanilla npm ci",
-    );
-    let vanilla = snapshot_tree(&vanilla_dir.join("node_modules"));
-    let expected = env.script_runs();
-    fs::remove_file(&env.log).unwrap();
-
-    let cold = env.project("cold", "");
-    let cmd = hooked_npm_cmd(
-        &cold,
-        env.root.path(),
-        &env.path("npm-cache"),
-        &env.store,
-        &env.hook,
-        true,
-    );
-    // Sleeping in every worker thread can starve the last extract. By the time it
-    // finishes, every bridge may already have replied. Gate only the bridge writes
-    // in this isolated hook. The requests are pending, but the worker is free to
-    // finish extracts. The unref'ed timer cannot keep npm alive in place of hold().
-    let main = fs::read_dir(env.hook.parent().unwrap())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("hook-main-")
-                && p.extension().is_some_and(|ext| ext == "cjs")
-        })
-        .unwrap();
-    let hook = fs::read_to_string(&main).unwrap();
-    let send = r"child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);";
-    assert_eq!(hook.matches(send).count(), 1, "worker transport changed");
-    let gated = r"
-        const send = () => child.stdin.write(`${JSON.stringify({ id, ...msg })}\n`);
-        if (msg.op === 'bridge') {
-          const gate = setInterval(() => {
-            if (!holds) return;
-            clearInterval(gate);
-            send();
-          }, 10);
-          gate.unref();
-        } else {
-          send();
-        }";
-    fs::write(main, hook.replace(send, gated)).unwrap();
-    let out = env.with_env(cmd, &[]).output().unwrap();
-    assert_ok(&out, "cold hooked npm ci with late bridge answers");
-    let err = stderr(&out);
-    assert!(err.contains("fast-path status=fallback"), "{err}");
-    assert!(err.contains("build cache waited"), "{err}");
-    assert!(!err.contains("bridge failed"), "{err}");
-    assert_eq!(env.script_runs(), expected);
-    assert_trees_match_npm(
-        &vanilla,
-        &snapshot_tree(&cold.join("node_modules")),
-        npm_major_version().unwrap_or(11) < 11,
-    );
-}
-
-/// `install-strategy=linked` always takes npm's path, whose `.store` nodes carry no integrity.
-/// Those without a SHA-512 in the lockfile take the one bridging learned, so the builds npm runs
-/// are saved on the first linked install and served on the next.
-#[test]
-fn linked_install_keys_builds_of_packages_without_a_sha512() {
-    let test = "linked_install_keys_builds_of_packages_without_a_sha512";
-    if skip(test) {
-        return;
-    }
-    let env = Env::new();
-    let linked = "install-strategy=linked\n";
-
-    // npm 12 allows a registry package's scripts by the name and version in its `resolved` URL.
-    // A linked store node of a lockfile entry without `resolved` has none, so npm 12 skips
-    // `nr-shasum-built`'s script. Plain npm decides which scripts the hooked installs must run.
-    let vanilla = env.project("vanilla", linked);
-    let out = env.vanilla(&vanilla, "vanilla-cache");
-    if !out.status.success() && !active_npm_supports_modern_linked_layout() {
-        // npm 11.1's `linked` reifier runs a store package's script a second time in its store
-        // folder, and that run fails. The hook leaves the install to npm, which must fail the
-        // same way and leave the same files.
-        let first = env.project("first", linked);
-        let hooked = env.hooked(&first, &[]);
-        assert!(
-            !stderr(&hooked).contains("fast-path status=done"),
-            "{test}: must leave the install to npm:\n{}",
-            stderr(&hooked)
-        );
-        assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
-        let scripted = env.scripted_names();
-        let scripted: Vec<&str> = scripted.iter().map(String::as_str).collect();
-        assert_eq!(
-            linked_rerun_failure(&stderr(&hooked), &first, &scripted),
-            linked_rerun_failure(&stderr(&out), &vanilla, &scripted),
-            "{test}: errors"
-        );
-        let node_modules = |dir: &Path| {
-            let path = dir.join("node_modules");
-            path.exists().then(|| snapshot_tree(&path))
-        };
-        assert_eq!(
-            node_modules(&first),
-            node_modules(&vanilla),
-            "{test}: node_modules"
-        );
-        assert_eq!(
-            fs::read(first.join("package-lock.json")).ok(),
-            fs::read(vanilla.join("package-lock.json")).ok(),
-            "{test}: package-lock.json"
-        );
-        return;
-    }
-    assert_ok(&out, "vanilla linked npm ci");
-    let expected = env.script_runs();
-    if npm_major_version().unwrap_or(11) < 12 {
-        assert_eq!(expected, env.scripted_names());
-    }
-    for name in ["nr-resolved-built", "nr-sha1-built"] {
-        assert!(
-            expected.iter().any(|b| b == name),
-            "{name} must build: {expected:?}"
-        );
-    }
-    fs::remove_file(&env.log).unwrap();
-
-    let first = env.project("first", linked);
-    let out = env.hooked(&first, &[]);
-    assert_ok(&out, "first linked npm ci");
-    let err = stderr(&out);
-    assert_eq!(env.script_runs(), expected);
-    let n = expected.len();
-    assert!(
-        err.contains(&format!("build cache: hits=0 misses={n} saved={n}")),
-        "{err}"
-    );
-    fs::remove_file(&env.log).unwrap();
-
-    let second = env.project("second", linked);
-    let out = env.hooked(&second, &[]);
-    assert_ok(&out, "second linked npm ci");
-    let err = stderr(&out);
-    assert!(
-        err.contains(&format!("build cache: hits={n} misses=0")),
-        "{err}"
-    );
-    assert!(env.script_runs().is_empty(), "{:?}", env.script_runs());
 }

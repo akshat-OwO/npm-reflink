@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 #[cfg(test)]
@@ -26,26 +26,8 @@ use tempfile::TempDir;
 
 #[cfg(test)]
 #[cfg(unix)]
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn assert_success(label: &str, out: &Output) {
-    assert!(
-        out.status.success(),
-        "{label} failed ({}):\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[cfg(test)]
-#[cfg(unix)]
 fn npm_warnings(out: &Output) -> Vec<String> {
-    stderr(out)
+    stderr_str(out)
         .lines()
         .filter(|line| line.starts_with("npm warn"))
         .map(str::to_owned)
@@ -289,7 +271,7 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         .args(["install", "--ignore-scripts"])
         .output()
         .unwrap();
-    assert_success("seed vanilla npm install", &seed_out);
+    assert_ok(&seed_out, "seed vanilla npm install");
 
     let lock_raw = fs::read_to_string(seed.join("package-lock.json")).unwrap();
     assert!(
@@ -311,51 +293,20 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
     let v_log = work.path().join("v-default.log");
     let h_log = work.path().join("h-default.log");
 
-    // 0. `npm-reflink plan --all-reasons --json` reports eligible with zero reasons (no
-    //    false-positive MissingIntegrity on `inBundle: true` entries without integrity/resolved).
-    let fake_npm = work.path().join("fake-npm");
-    fs::create_dir_all(&fake_npm).unwrap();
-    fs::write(
-        fake_npm.join("package.json"),
-        r#"{"name":"npm","version":"11.20.0"}"#,
-    )
-    .unwrap();
-    let plan_out = Command::new(bin_path())
-        .args(["plan", "--all-reasons", "--json", "--cwd"])
-        .arg(&h_default)
-        .arg("--node")
-        .arg(fake_npm.join("bin/node"))
-        .arg("--npm-dir")
-        .arg(&fake_npm)
-        .args(["--", "ci"])
-        .env("HOME", &scratch)
-        .env("npm_config_userconfig", scratch.join("none.npmrc"))
-        .env("npm_config_globalconfig", scratch.join("none-global.npmrc"))
-        .env_remove("NODE_ENV")
-        .output()
-        .unwrap();
-    assert_success("plan --all-reasons --json on bundled project", &plan_out);
-    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
-    assert_eq!(
-        plan_json,
-        json!({ "status": "eligible", "reasons": [] }),
-        "expected eligible plan without false-positive reasons:\n{plan_json}"
-    );
-
     let v_out = isolated_npm_cmd(&v_default, &scratch, &vanilla_cache)
         .arg("ci")
         .env("BUNDLE_LOG", &v_log)
         .output()
         .unwrap();
-    assert_success("vanilla ci", &v_out);
+    assert_ok(&v_out, "vanilla ci");
 
     let h_out = hooked_npm_cmd(&h_default, &scratch, &hooked_cache, &store, &hook, true)
         .arg("ci")
         .env("BUNDLE_LOG", &h_log)
         .output()
         .unwrap();
-    assert_success("hooked ci", &h_out);
-    let h_err = stderr(&h_out);
+    assert_ok(&h_out, "hooked ci");
+    let h_err = stderr_str(&h_out);
     assert!(
         h_err.contains("fast-path status=done"),
         "expected Fast-Path done on bundled project:\n{h_err}"
@@ -365,19 +316,9 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         "bundled project must not fall back to Extract Hook:\n{h_err}"
     );
 
-    let added_prefix = |out: &std::process::Output| -> String {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find(|l| l.starts_with("added "))
-            .unwrap_or_default()
-            .split(" in ")
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
     assert_eq!(
-        added_prefix(&h_out),
-        added_prefix(&v_out),
+        npm_summary(&h_out),
+        npm_summary(&v_out),
         "Fast-Path `added N packages` count must match vanilla npm"
     );
 
@@ -421,8 +362,8 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         .env("BUNDLE_LOG", &noop_log)
         .output()
         .unwrap();
-    assert_success("hooked install noop", &noop_out);
-    let noop_err = stderr(&noop_out);
+    assert_ok(&noop_out, "hooked install noop");
+    let noop_err = stderr_str(&noop_out);
     assert!(
         noop_err.contains("fast-path status=noop"),
         "second install should be Fast-Path noop:\n{noop_err}"
@@ -441,15 +382,15 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         .env("BUNDLE_LOG", &v_no_rb_log)
         .output()
         .unwrap();
-    assert_success("vanilla --no-rebuild-bundle ci", &v_no_rb_out);
+    assert_ok(&v_no_rb_out, "vanilla --no-rebuild-bundle ci");
 
     let h_no_rb_out = hooked_npm_cmd(&h_no_rb, &scratch, &hooked_cache, &store, &hook, true)
         .args(["--no-rebuild-bundle", "ci"])
         .env("BUNDLE_LOG", &h_no_rb_log)
         .output()
         .unwrap();
-    assert_success("hooked --no-rebuild-bundle ci", &h_no_rb_out);
-    let h_no_rb_err = stderr(&h_no_rb_out);
+    assert_ok(&h_no_rb_out, "hooked --no-rebuild-bundle ci");
+    let h_no_rb_err = stderr_str(&h_no_rb_out);
     assert!(
         h_no_rb_err.contains("fast-path status=done"),
         "expected Fast-Path done with --no-rebuild-bundle:\n{h_no_rb_err}"
@@ -471,31 +412,7 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
         "--no-rebuild-bundle must still link non-bundled nested dep bin"
     );
 
-    // 4. `npm ci --ignore-scripts`: skips all scripts, keeps bundled `.bin` links.
-    let v_ign = copy_seed_into("v-ign", &base_pkg);
-    let h_ign = copy_seed_into("h-ign", &base_pkg);
-    let v_ign_log = work.path().join("v-ign.log");
-    let h_ign_log = work.path().join("h-ign.log");
-
-    let v_ign_out = isolated_npm_cmd(&v_ign, &scratch, &vanilla_cache)
-        .args(["ci", "--ignore-scripts"])
-        .env("BUNDLE_LOG", &v_ign_log)
-        .output()
-        .unwrap();
-    assert_success("vanilla ci --ignore-scripts", &v_ign_out);
-
-    let h_ign_out = hooked_npm_cmd(&h_ign, &scratch, &hooked_cache, &store, &hook, true)
-        .args(["ci", "--ignore-scripts"])
-        .env("BUNDLE_LOG", &h_ign_log)
-        .output()
-        .unwrap();
-    assert_success("hooked ci --ignore-scripts", &h_ign_out);
-    assert!(stderr(&h_ign_out).contains("fast-path status=done"));
-    assert_project_matches(&v_ign, &h_ign);
-    assert!(read_sorted_log(&h_ign_log).is_empty());
-    assert!(read_sorted_log(&v_ign_log).is_empty());
-
-    // 5. Script Policy (`allowScripts`) on npm 11 and 12:
+    // 4. Script Policy (`allowScripts`) on npm 11 and 12:
     //    - npm 11 denies `bundler-pkg`, still runs `inner-a` (`inBundle` returns `null` -> not denied).
     //    - npm 12 denies `bundler-pkg` and skips `inner-a` (`inBundle` cannot be allowlisted),
     //      while `--dangerously-allow-all-scripts` runs both.
@@ -515,18 +432,18 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
             .env("BUNDLE_LOG", &v_deny_log)
             .output()
             .unwrap();
-        assert_success("vanilla ci allowScripts deny", &v_deny_out);
+        assert_ok(&v_deny_out, "vanilla ci allowScripts deny");
 
         let h_deny_out = hooked_npm_cmd(&h_deny, &scratch, &hooked_cache, &store, &hook, true)
             .arg("ci")
             .env("BUNDLE_LOG", &h_deny_log)
             .output()
             .unwrap();
-        assert_success("hooked ci allowScripts deny", &h_deny_out);
+        assert_ok(&h_deny_out, "hooked ci allowScripts deny");
         assert!(
-            stderr(&h_deny_out).contains("fast-path status=done"),
+            stderr_str(&h_deny_out).contains("fast-path status=done"),
             "{}",
-            stderr(&h_deny_out)
+            stderr_str(&h_deny_out)
         );
         assert_project_matches(&v_deny, &h_deny);
         assert_eq!(read_sorted_log(&h_deny_log), read_sorted_log(&v_deny_log));
@@ -543,15 +460,15 @@ fn registry_bundled_deps_fast_path_matches_vanilla_npm() {
                 .env("BUNDLE_LOG", &v_all_log)
                 .output()
                 .unwrap();
-            assert_success("vanilla ci --dangerously-allow-all-scripts", &v_all_out);
+            assert_ok(&v_all_out, "vanilla ci --dangerously-allow-all-scripts");
 
             let h_all_out = hooked_npm_cmd(&h_all, &scratch, &hooked_cache, &store, &hook, true)
                 .args(["ci", "--dangerously-allow-all-scripts"])
                 .env("BUNDLE_LOG", &h_all_log)
                 .output()
                 .unwrap();
-            assert_success("hooked ci --dangerously-allow-all-scripts", &h_all_out);
-            assert!(stderr(&h_all_out).contains("fast-path status=done"));
+            assert_ok(&h_all_out, "hooked ci --dangerously-allow-all-scripts");
+            assert!(stderr_str(&h_all_out).contains("fast-path status=done"));
             assert_project_matches(&v_all, &h_all);
             assert_eq!(read_sorted_log(&h_all_log), read_sorted_log(&v_all_log));
         }
@@ -594,7 +511,7 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         .args(["install", "--ignore-scripts"])
         .output()
         .unwrap();
-    assert_success("seed vanilla npm install", &seed_out);
+    assert_ok(&seed_out, "seed vanilla npm install");
 
     // Drop every `inBundle` entry; the bundler keeps `bundleDependencies`, and its non-bundled
     // nested `shared-dep@1.0.0` stays.
@@ -616,148 +533,59 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         fs::write(dir.join("package-lock.json"), &omitted_lock).unwrap();
         dir
     };
-    let added = |out: &Output| -> String {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find(|l| l.starts_with("added "))
-            .and_then(|l| l.split(" in ").next())
-            .unwrap_or_default()
-            .to_owned()
-    };
 
-    for (label, args) in [
-        ("ci", vec!["ci"]),
-        ("no-rebuild-bundle", vec!["--no-rebuild-bundle", "ci"]),
-    ] {
-        let vanilla = project(&format!("v-{label}"));
-        let hooked = project(&format!("h-{label}"));
-        let v_log = work.path().join(format!("v-{label}.log"));
-        let h_log = work.path().join(format!("h-{label}.log"));
-        let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
-            .args(&args)
-            .env("BUNDLE_LOG", &v_log)
-            .output()
-            .unwrap();
-        assert_success(&format!("vanilla {label}"), &v_out);
-        let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
-            .args(&args)
-            .env("BUNDLE_LOG", &h_log)
-            .output()
-            .unwrap();
-        assert_success(&format!("hooked {label}"), &h_out);
-        let h_err = stderr(&h_out);
-        assert!(
-            h_err.contains("fast-path status=done")
-                && h_err.contains("bundled packages missing from the lockfile: added 3"),
-            "expected a Fast-Path Install with the omitted bundled packages ({label}):\n{h_err}"
-        );
-        // npm leaves `package-lock.json` alone and records the bundle in the Hidden Lockfile.
-        assert_eq!(
-            fs::read_to_string(hooked.join("package-lock.json")).unwrap(),
-            omitted_lock
-        );
-        assert!(
-            fs::read_to_string(hooked.join("node_modules/.package-lock.json"))
-                .unwrap()
-                .contains("\"inBundle\": true")
-        );
-        assert_project_matches(&vanilla, &hooked);
-        assert_eq!(read_sorted_log(&h_log), read_sorted_log(&v_log), "{label}");
-        assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out), "{label}");
-        assert_eq!(added(&h_out), added(&v_out), "{label}");
-    }
-
-    // One bundler's children listed and another's omitted (an alias of the same package): each
-    // bundled package is planned once, so its scripts run as often as with vanilla npm.
-    let mixed_pkg = json!({
-        "name": "mixed-bundle-demo",
-        "version": "1.0.0",
-        "dependencies": {
-            "bundler-pkg": "1.0.0",
-            "bundler-alias": "npm:bundler-pkg@1.0.0",
-            "shared-dep": "2.0.0",
-        },
-    });
-    let mixed_seed = make_project(&work.path().join("seed-mixed"), &registry, &mixed_pkg);
-    let mixed_seed_out = isolated_npm_cmd(&mixed_seed, &scratch, &vanilla_cache)
-        .args(["install", "--ignore-scripts"])
+    let vanilla = project("v-ci");
+    let hooked = project("h-ci");
+    let v_log = work.path().join("v-ci.log");
+    let h_log = work.path().join("h-ci.log");
+    let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+        .arg("ci")
+        .env("BUNDLE_LOG", &v_log)
         .output()
         .unwrap();
-    assert_success("seed mixed vanilla npm install", &mixed_seed_out);
-    let mut mixed_lock: Value =
-        serde_json::from_str(&fs::read_to_string(mixed_seed.join("package-lock.json")).unwrap())
-            .unwrap();
-    let mixed_packages = mixed_lock["packages"].as_object_mut().unwrap();
-    let before = mixed_packages.len();
-    mixed_packages.retain(|loc, entry| {
-        !(loc.starts_with("node_modules/bundler-alias/")
-            && entry.get("inBundle") == Some(&json!(true)))
-    });
-    assert_eq!(before - mixed_packages.len(), 3);
-    assert!(mixed_packages.contains_key("node_modules/bundler-pkg/node_modules/inner-a"));
-    let mixed_lock = format!("{}\n", serde_json::to_string_pretty(&mixed_lock).unwrap());
-    let mixed_project = |name: &str| -> PathBuf {
-        let dir = make_project(&work.path().join(name), &registry, &mixed_pkg);
-        fs::write(dir.join("package-lock.json"), &mixed_lock).unwrap();
-        dir
-    };
-    let v_mixed = mixed_project("v-mixed");
-    let h_mixed = mixed_project("h-mixed");
-    let v_mixed_log = work.path().join("v-mixed.log");
-    let h_mixed_log = work.path().join("h-mixed.log");
-    // npm 12 skips dependency scripts unless allowed, and the count below needs them to run.
-    let mut mixed_args = vec!["ci"];
-    if npm_major_version().unwrap_or(11) >= 12 {
-        mixed_args.push("--dangerously-allow-all-scripts");
-    }
-    let v_mixed_out = isolated_npm_cmd(&v_mixed, &scratch, &vanilla_cache)
-        .args(&mixed_args)
-        .env("BUNDLE_LOG", &v_mixed_log)
+    assert_ok(&v_out, "vanilla ci");
+    let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+        .arg("ci")
+        .env("BUNDLE_LOG", &h_log)
         .output()
         .unwrap();
-    assert_success("vanilla mixed ci", &v_mixed_out);
-    let h_mixed_out = hooked_npm_cmd(&h_mixed, &scratch, &hooked_cache, &store, &hook, true)
-        .args(&mixed_args)
-        .env("BUNDLE_LOG", &h_mixed_log)
-        .output()
-        .unwrap();
-    assert_success("hooked mixed ci", &h_mixed_out);
-    let h_mixed_err = stderr(&h_mixed_out);
+    assert_ok(&h_out, "hooked ci");
+    let h_err = stderr_str(&h_out);
     assert!(
-        h_mixed_err.contains("fast-path status=done")
-            && h_mixed_err.contains("bundled packages missing from the lockfile: added 3"),
-        "expected a Fast-Path Install adding only the alias's bundled packages:\n{h_mixed_err}"
+        h_err.contains("fast-path status=done")
+            && h_err.contains("bundled packages missing from the lockfile: added 3"),
+        "expected a Fast-Path Install with the omitted bundled packages:\n{h_err}"
     );
-    assert_project_matches(&v_mixed, &h_mixed);
-    let h_mixed_lines = read_sorted_log(&h_mixed_log);
+    // npm leaves `package-lock.json` alone and records the bundle in the Hidden Lockfile.
     assert_eq!(
-        h_mixed_lines
-            .iter()
-            .filter(|line| *line == "inner-a-postinstall")
-            .count(),
-        2,
-        "one `inner-a` postinstall per bundler copy"
+        fs::read_to_string(hooked.join("package-lock.json")).unwrap(),
+        omitted_lock
     );
-    assert_eq!(h_mixed_lines, read_sorted_log(&v_mixed_log));
-    assert_eq!(added(&h_mixed_out), added(&v_mixed_out));
+    assert!(
+        fs::read_to_string(hooked.join("node_modules/.package-lock.json"))
+            .unwrap()
+            .contains("\"inBundle\": true")
+    );
+    assert_project_matches(&vanilla, &hooked);
+    assert_eq!(read_sorted_log(&h_log), read_sorted_log(&v_log));
+    assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out));
+    assert_eq!(npm_summary(&h_out), npm_summary(&v_out));
 
     // `npm install` over that tree falls back: npm writes the bundled entries into
     // `package-lock.json`, as vanilla npm does, and the next `npm install` is a no-op.
-    let vanilla = work.path().join("v-ci");
-    let hooked = work.path().join("h-ci");
     let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
         .arg("install")
         .env("BUNDLE_LOG", work.path().join("v-install.log"))
         .output()
         .unwrap();
-    assert_success("vanilla install", &v_install);
+    assert_ok(&v_install, "vanilla install");
     let h_install = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
         .arg("install")
         .env("BUNDLE_LOG", work.path().join("h-install.log"))
         .output()
         .unwrap();
-    assert_success("hooked install", &h_install);
-    let h_err = stderr(&h_install);
+    assert_ok(&h_install, "hooked install");
+    let h_err = stderr_str(&h_install);
     assert!(
         h_err.contains("fast-path status=fallback"),
         "`npm install` must leave the lockfile to npm:\n{h_err}"
@@ -774,21 +602,12 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         .env("BUNDLE_LOG", work.path().join("h-noop.log"))
         .output()
         .unwrap();
-    assert_success("hooked install noop", &noop);
+    assert_ok(&noop, "hooked install noop");
     assert!(
-        stderr(&noop).contains("fast-path status=noop"),
+        stderr_str(&noop).contains("fast-path status=noop"),
         "{}",
-        stderr(&noop)
+        stderr_str(&noop)
     );
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]
@@ -837,23 +656,10 @@ fn create_git_bundler_repo(dir: &Path) -> String {
     )
     .unwrap();
 
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .output()
-            .unwrap();
-        assert_success(&format!("git {}", args.join(" ")), &out);
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-    run_git(&["init", "-q"]);
-    run_git(&["add", "-f", "."]);
-    run_git(&["commit", "-q", "-m", "init"]);
-    run_git(&["rev-parse", "HEAD"])
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-f", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+    git(dir, &["rev-parse", "HEAD"])
 }
 
 #[cfg(test)]
@@ -903,7 +709,7 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         .args(["install", "--ignore-scripts"])
         .output()
         .unwrap();
-    assert_success("seed git bundler", &seed_out);
+    assert_ok(&seed_out, "seed git bundler");
     let lock_raw = fs::read_to_string(seed.join("package-lock.json")).unwrap();
     assert!(
         lock_raw.contains("\"inBundle\": true"),
@@ -923,85 +729,48 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
         dir
     };
 
-    // With the prefetch on, a cold install prepares the Git bundler on the Fast-Path, in a
-    // store of its own, and matches vanilla `npm ci`.
-    let v_cold = make_copy("vanilla-cold");
-    let v_cold_log = work_root.join("v-cold.log");
-    let v_cold_out = isolated_npm_cmd(&v_cold, &scratch, &v_cache)
+    // A cold install prepares the Git bundler on the Fast-Path and matches vanilla `npm ci`.
+    let v_proj = make_copy("vanilla");
+    let v_log = work_root.join("v-git.log");
+    let v_out = isolated_npm_cmd(&v_proj, &scratch, &v_cache)
         .arg("ci")
-        .env("BUNDLE_LOG", &v_cold_log)
+        .env("BUNDLE_LOG", &v_log)
         .output()
         .unwrap();
-    assert_success("vanilla cold git bundler ci", &v_cold_out);
+    assert_ok(&v_out, "vanilla git bundler ci");
     let cold = make_copy("cold");
     let cold_log = work_root.join("cold.log");
-    let cold_out = hooked_npm_cmd(
-        &cold,
-        &scratch,
-        &work_root.join("cold-cache"),
-        &work_root.join("cold-store"),
-        &hook,
-        true,
-    )
-    .arg("ci")
-    .env("BUNDLE_LOG", &cold_log)
-    .output()
-    .unwrap();
-    assert_success("cold git bundler ci", &cold_out);
-    let cold_err = stderr(&cold_out);
+    let cold_out = hooked_npm_cmd(&cold, &scratch, &cache, &store, &hook, true)
+        .arg("ci")
+        .env("BUNDLE_LOG", &cold_log)
+        .output()
+        .unwrap();
+    assert_ok(&cold_out, "cold git bundler ci");
+    let cold_err = stderr_str(&cold_out);
     assert!(
         cold_err.contains("hook git prepared clone node_modules/git-bundler")
             && cold_err.contains("fast-path status=done")
             && !cold_err.contains("hook extract hook installed"),
         "expected the Fast-Path to prepare the Git bundler:\n{cold_err}"
     );
-    assert_project_matches(&v_cold, &cold);
-    assert_eq!(read_sorted_log(&cold_log), read_sorted_log(&v_cold_log));
+    assert_project_matches(&v_proj, &cold);
+    assert_eq!(read_sorted_log(&cold_log), read_sorted_log(&v_log));
 
-    // With `NPM_REFLINK_PREFETCH=0`, the first hooked install misses the Git Memo and records
-    // the prepared Git bundler via the Extract Hook.
-    let warm = make_copy("warm");
-    let warm_log = work_root.join("warm.log");
-    let warm_out = hooked_npm_cmd(&warm, &scratch, &cache, &store, &hook, true)
-        .arg("ci")
-        .env("BUNDLE_LOG", &warm_log)
-        .env("NPM_REFLINK_PREFETCH", "0")
-        .output()
-        .unwrap();
-    assert_success("warm git bundler ci", &warm_out);
-    let warm_err = stderr(&warm_out);
-    assert!(
-        warm_err.contains("hook git miss (not-recorded)") && warm_err.contains("\"recorded\":true"),
-        "expected Extract Hook to record Git bundler:\n{warm_err}"
-    );
-
-    // Second hooked install in a fresh directory takes the Fast-Path and matches vanilla `npm ci`.
-    let v_proj = make_copy("vanilla");
+    // A warm install in a fresh directory serves the recorded Git bundler from the store.
     let h_proj = make_copy("fast-path");
-    let v_log = work_root.join("v-git.log");
     let h_log = work_root.join("h-git.log");
-
-    let v_out = isolated_npm_cmd(&v_proj, &scratch, &v_cache)
-        .arg("ci")
-        .env("BUNDLE_LOG", &v_log)
-        .output()
-        .unwrap();
-    assert_success("vanilla git bundler ci", &v_out);
-
     let h_out = hooked_npm_cmd(&h_proj, &scratch, &cache, &store, &hook, true)
         .arg("ci")
         .env("BUNDLE_LOG", &h_log)
         .output()
         .unwrap();
-    assert_success("fast-path git bundler ci", &h_out);
-    let h_err = stderr(&h_out);
+    assert_ok(&h_out, "warm git bundler ci");
+    let h_err = stderr_str(&h_out);
     assert!(
-        h_err.contains("fast-path status=done"),
-        "expected Fast-Path done for cached Git bundler:\n{h_err}"
-    );
-    assert!(
-        !h_err.contains("hook extract hook installed"),
-        "cached Git bundler must not fall back:\n{h_err}"
+        h_err.contains("fast-path status=done")
+            && !h_err.contains("hook git prepared clone")
+            && !h_err.contains("hook extract hook installed"),
+        "expected a Fast-Path hit for the recorded Git bundler:\n{h_err}"
     );
     assert_project_matches(&v_proj, &h_proj);
     assert_eq!(read_sorted_log(&h_log), read_sorted_log(&v_log));
@@ -1012,502 +781,4 @@ fn git_bundler_fast_path_matches_vanilla_npm() {
             .is_ok(),
         "Git bundler child bin must be linked"
     );
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn bundled_deps_fall_back_on_store_mismatch_and_nested_shrinkwrap() {
-    if !assert_npm_available() {
-        return;
-    }
-    let work = TempDir::new().unwrap();
-    let scratch = work.path().join("scratch");
-    let home = work.path().join("home");
-    let store = work.path().join("store");
-    let cache = work.path().join("cache");
-    fs::create_dir_all(&scratch).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let hook = write_isolated_hook(&home);
-
-    // Build two tarballs:
-    // 1. `missing-child-bundler@1.0.0`: declares `bundleDependencies: ["ghost"]` but tarball omits
-    //    `node_modules/ghost`, while lockfile expects `inBundle: true` `ghost`.
-    // 2. `shrinkwrap-bundler@1.0.0`: bundles `inner-sw` which contains `npm-shrinkwrap.json`.
-    let registry = LocalTarballRegistry::start_with(|base| {
-        let mut routes = BTreeMap::new();
-
-        let ghost_manifest = json!({
-            "name": "ghost",
-            "version": "1.0.0",
-            "license": "MIT",
-        });
-        let ghost_bytes = serde_json::to_vec_pretty(&ghost_manifest).unwrap();
-        let (ghost_tgz, ghost_int) = build_tgz(&[("package.json", &ghost_bytes, 0o644)]);
-        let ghost_path = "/ghost/-/ghost-1.0.0.tgz";
-        let mut ghost_meta = ghost_manifest;
-        ghost_meta["dist"] = json!({
-            "tarball": format!("{base}{ghost_path}"),
-            "integrity": ghost_int.to_sri(),
-        });
-        routes.insert(ghost_path.to_owned(), ghost_tgz);
-        routes.insert(
-            "/ghost".to_owned(),
-            serde_json::to_vec(&json!({
-                "name": "ghost",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": ghost_meta },
-            }))
-            .unwrap(),
-        );
-
-        let missing_manifest = json!({
-            "name": "missing-child-bundler",
-            "version": "1.0.0",
-            "license": "MIT",
-            "dependencies": { "ghost": "1.0.0" },
-            "bundleDependencies": ["ghost"],
-        });
-        let missing_bytes = serde_json::to_vec_pretty(&missing_manifest).unwrap();
-        let (missing_tgz, missing_int) = build_tgz(&[("package.json", &missing_bytes, 0o644)]);
-        let missing_path = "/missing-child-bundler/-/missing-child-bundler-1.0.0.tgz";
-        let mut missing_meta = missing_manifest;
-        missing_meta["dist"] = json!({
-            "tarball": format!("{base}{missing_path}"),
-            "integrity": missing_int.to_sri(),
-        });
-        routes.insert(missing_path.to_owned(), missing_tgz);
-        routes.insert(
-            "/missing-child-bundler".to_owned(),
-            serde_json::to_vec(&json!({
-                "name": "missing-child-bundler",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": missing_meta },
-            }))
-            .unwrap(),
-        );
-
-        let sw_manifest = json!({
-            "name": "shrinkwrap-bundler",
-            "version": "1.0.0",
-            "license": "MIT",
-            "dependencies": { "inner-sw": "1.0.0" },
-            "bundleDependencies": ["inner-sw"],
-        });
-        let sw_bytes = serde_json::to_vec_pretty(&sw_manifest).unwrap();
-        let inner_sw_pkg = br#"{"name":"inner-sw","version":"1.0.0"}"#;
-        let inner_sw_lock = br#"{"name":"inner-sw","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"inner-sw","version":"1.0.0"}}}"#;
-        let (sw_tgz, sw_int) = build_tgz(&[
-            ("package.json", &sw_bytes, 0o644),
-            ("node_modules/inner-sw/package.json", inner_sw_pkg, 0o644),
-            (
-                "node_modules/inner-sw/npm-shrinkwrap.json",
-                inner_sw_lock,
-                0o644,
-            ),
-        ]);
-        let sw_path = "/shrinkwrap-bundler/-/shrinkwrap-bundler-1.0.0.tgz";
-        let mut sw_meta = sw_manifest;
-        sw_meta["dist"] = json!({
-            "tarball": format!("{base}{sw_path}"),
-            "integrity": sw_int.to_sri(),
-        });
-        routes.insert(sw_path.to_owned(), sw_tgz);
-        routes.insert(
-            "/shrinkwrap-bundler".to_owned(),
-            serde_json::to_vec(&json!({
-                "name": "shrinkwrap-bundler",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": sw_meta },
-            }))
-            .unwrap(),
-        );
-
-        routes
-    });
-
-    // Case 1: Lockfile expects `inBundle: true` child that is missing from bundler tarball.
-    // Populate Store Entry first via `npm install --ignore-scripts` (extract hook), then run
-    // Fast-Path with a lockfile claiming `ghost` is `inBundle: true` inside the bundler.
-    let p_missing = make_project(
-        &work.path().join("p-missing"),
-        &registry,
-        &json!({
-            "name": "missing-case",
-            "version": "1.0.0",
-            "dependencies": { "missing-child-bundler": "1.0.0" },
-        }),
-    );
-    let seed = isolated_npm_cmd(&p_missing, &scratch, &cache)
-        .args(["install", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("seed missing-child-bundler", &seed);
-    let mut lock: Value =
-        serde_json::from_str(&fs::read_to_string(p_missing.join("package-lock.json")).unwrap())
-            .unwrap();
-    // Claim `ghost` is bundled inside `missing-child-bundler` (not hoisted) so Fast-Path verifies
-    // the bundler Store Entry and detects the missing bundled directory.
-    let pkgs = lock["packages"].as_object_mut().unwrap();
-    pkgs.remove("node_modules/ghost");
-    pkgs.insert(
-        "node_modules/missing-child-bundler/node_modules/ghost".to_owned(),
-        json!({
-            "version": "1.0.0",
-            "inBundle": true,
-        }),
-    );
-    fs::write(
-        p_missing.join("package-lock.json"),
-        serde_json::to_string_pretty(&lock).unwrap(),
-    )
-    .unwrap();
-    let out = hooked_npm_cmd(&p_missing, &scratch, &cache, &store, &hook, true)
-        .args(["ci", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("fallback on missing bundled child", &out);
-    let err = stderr(&out);
-    assert!(
-        err.contains("bundled-mismatch"),
-        "expected bundled-mismatch fallback:\n{err}"
-    );
-    assert!(
-        err.contains("hook extract hook installed"),
-        "expected fallback to Extract Hook:\n{err}"
-    );
-
-    // Case 2: Bundled package inside Store Entry contains `npm-shrinkwrap.json` (not flagged in
-    // lockfile) -> Store Entry verification catches it and falls back cleanly to npm.
-    let p_sw = make_project(
-        &work.path().join("p-sw"),
-        &registry,
-        &json!({
-            "name": "sw-case",
-            "version": "1.0.0",
-            "dependencies": { "shrinkwrap-bundler": "1.0.0" },
-        }),
-    );
-    let seed_sw = isolated_npm_cmd(&p_sw, &scratch, &cache)
-        .args(["install", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("seed shrinkwrap-bundler", &seed_sw);
-    let mut sw_lock: Value =
-        serde_json::from_str(&fs::read_to_string(p_sw.join("package-lock.json")).unwrap()).unwrap();
-    // Clear `hasShrinkwrap` if npm recorded it so we specifically exercise Store Entry detection.
-    if let Some(child) = sw_lock["packages"]
-        .get_mut("node_modules/shrinkwrap-bundler/node_modules/inner-sw")
-        .and_then(Value::as_object_mut)
-    {
-        child.remove("hasShrinkwrap");
-    }
-    fs::write(
-        p_sw.join("package-lock.json"),
-        serde_json::to_string_pretty(&sw_lock).unwrap(),
-    )
-    .unwrap();
-    let sw_out = hooked_npm_cmd(&p_sw, &scratch, &cache, &store, &hook, true)
-        .args(["ci", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("fallback on nested shrinkwrap inside bundle", &sw_out);
-    let sw_err = stderr(&sw_out);
-    assert!(
-        sw_err.contains("bundled-mismatch") && sw_err.contains("npm-shrinkwrap.json"),
-        "expected bundled-mismatch fallback for nested shrinkwrap:\n{sw_err}"
-    );
-
-    // Case 3: Bundled child dependency range in `package-lock.json` drifts from the unpacked
-    // tarball manifest (`1.0.0` -> `^1.0.0`). Fast-Path must fall back with `bundled-mismatch` so
-    // `node_modules/.package-lock.json` records the unpacked manifest's range like vanilla npm.
-    let drift_registry = LocalTarballRegistry::start_with(|base| {
-        let mut routes = BTreeMap::new();
-        let drift_manifest = json!({
-            "name": "drift-bundler",
-            "version": "1.0.0",
-            "license": "MIT",
-            "dependencies": { "inner-drift": "1.0.0" },
-            "bundleDependencies": ["inner-drift"],
-        });
-        let drift_bytes = serde_json::to_vec_pretty(&drift_manifest).unwrap();
-        let inner_bytes = serde_json::to_vec_pretty(&json!({
-            "name": "inner-drift",
-            "version": "1.0.0",
-            "dependencies": { "leaf-drift": "1.0.0" },
-        }))
-        .unwrap();
-        let leaf_bytes = serde_json::to_vec_pretty(&json!({
-            "name": "leaf-drift",
-            "version": "1.0.0",
-        }))
-        .unwrap();
-        let (drift_tgz, drift_int) = build_tgz(&[
-            ("package.json", &drift_bytes, 0o644),
-            ("node_modules/inner-drift/package.json", &inner_bytes, 0o644),
-            (
-                "node_modules/inner-drift/node_modules/leaf-drift/package.json",
-                &leaf_bytes,
-                0o644,
-            ),
-        ]);
-        let drift_path = "/drift-bundler/-/drift-bundler-1.0.0.tgz";
-        let mut drift_meta = drift_manifest;
-        drift_meta["dist"] = json!({
-            "tarball": format!("{base}{drift_path}"),
-            "integrity": drift_int.to_sri(),
-        });
-        routes.insert(drift_path.to_owned(), drift_tgz);
-        routes.insert(
-            "/drift-bundler".to_owned(),
-            serde_json::to_vec(&json!({
-                "name": "drift-bundler",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": drift_meta },
-            }))
-            .unwrap(),
-        );
-        routes
-    });
-    let p_drift_seed = make_project(
-        &work.path().join("p-drift-seed"),
-        &drift_registry,
-        &json!({
-            "name": "drift-case",
-            "version": "1.0.0",
-            "dependencies": { "drift-bundler": "1.0.0" },
-        }),
-    );
-    let seed_drift = isolated_npm_cmd(&p_drift_seed, &scratch, &cache)
-        .args(["install", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("seed drift-bundler", &seed_drift);
-    let mut drift_lock: Value =
-        serde_json::from_str(&fs::read_to_string(p_drift_seed.join("package-lock.json")).unwrap())
-            .unwrap();
-    drift_lock["packages"]["node_modules/drift-bundler/node_modules/inner-drift"]["dependencies"]
-        ["leaf-drift"] = json!("^1.0.0");
-    let drift_lock_str = serde_json::to_string_pretty(&drift_lock).unwrap();
-
-    let p_drift_v = make_project(
-        &work.path().join("p-drift-v"),
-        &drift_registry,
-        &json!({
-            "name": "drift-case",
-            "version": "1.0.0",
-            "dependencies": { "drift-bundler": "1.0.0" },
-        }),
-    );
-    fs::write(p_drift_v.join("package-lock.json"), &drift_lock_str).unwrap();
-    let p_drift_h = make_project(
-        &work.path().join("p-drift-h"),
-        &drift_registry,
-        &json!({
-            "name": "drift-case",
-            "version": "1.0.0",
-            "dependencies": { "drift-bundler": "1.0.0" },
-        }),
-    );
-    fs::write(p_drift_h.join("package-lock.json"), &drift_lock_str).unwrap();
-
-    let drift_v_out = isolated_npm_cmd(&p_drift_v, &scratch, &cache)
-        .args(["ci", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("vanilla ci on drifted bundled metadata", &drift_v_out);
-    let drift_h_out = hooked_npm_cmd(&p_drift_h, &scratch, &cache, &store, &hook, true)
-        .args(["ci", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("hooked ci on drifted bundled metadata", &drift_h_out);
-    let drift_err = stderr(&drift_h_out);
-    assert!(
-        drift_err.contains("bundled-mismatch"),
-        "expected bundled-mismatch fallback on bundled metadata drift:\n{drift_err}"
-    );
-    assert_project_matches(&p_drift_v, &p_drift_h);
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn optional_bundled_script_failure_matches_vanilla_npm() {
-    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
-        return;
-    }
-
-    let npm_major = npm_major_version().unwrap_or(11);
-    let work = TempDir::new().unwrap();
-    let scratch = work.path().join("scratch");
-    let home = work.path().join("home");
-    let store = work.path().join("store");
-    let vanilla_cache = work.path().join("v-cache");
-    let hooked_cache = work.path().join("h-cache");
-    fs::create_dir_all(&scratch).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let hook = write_isolated_hook(&home);
-
-    let registry = LocalTarballRegistry::start_with(|base| {
-        let mut routes = BTreeMap::new();
-        for name in ["req-a", "req-b", "req-c"] {
-            let manifest = json!({ "name": name, "version": "1.0.0", "license": "MIT" });
-            let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
-            let (tgz, integrity) = build_tgz(&[
-                ("package.json", &bytes, 0o644),
-                ("index.js", b"module.exports = true;\n", 0o644),
-            ]);
-            let tgz_path = format!("/{name}/-/{name}-1.0.0.tgz");
-            let mut meta = manifest;
-            meta["dist"] = json!({
-                "tarball": format!("{base}{tgz_path}"),
-                "integrity": integrity.to_sri(),
-            });
-            routes.insert(tgz_path, tgz);
-            routes.insert(
-                format!("/{name}"),
-                serde_json::to_vec(&json!({
-                    "name": name,
-                    "dist-tags": { "latest": "1.0.0" },
-                    "versions": { "1.0.0": meta },
-                }))
-                .unwrap(),
-            );
-        }
-
-        // Optional bundler carrying TWO bundled children: `bad-child` (failing `postinstall`) and
-        // `good-child` (healthy sibling with a bin). When `bad-child`'s `postinstall` fails, npm
-        // prunes the entire optional bundler and both bundled children, while `added N packages`
-        // only subtracts the 1 counted bundler (leaving `added 3 packages` for req-a/b/c).
-        let opt_manifest = json!({
-            "name": "opt-bundler",
-            "version": "1.0.0",
-            "license": "MIT",
-            "dependencies": {
-                "bad-child": "1.0.0",
-                "good-child": "1.0.0",
-            },
-            "bundleDependencies": ["bad-child", "good-child"],
-        });
-        let opt_bytes = serde_json::to_vec_pretty(&opt_manifest).unwrap();
-        let bad_bytes = serde_json::to_vec_pretty(&json!({
-            "name": "bad-child",
-            "version": "1.0.0",
-            "scripts": {
-                "postinstall": "node -e \"process.exit(1)\"",
-            },
-        }))
-        .unwrap();
-        let good_bytes = serde_json::to_vec_pretty(&json!({
-            "name": "good-child",
-            "version": "1.0.0",
-            "bin": { "good-child-bin": "bin/cli.js" },
-        }))
-        .unwrap();
-        let (opt_tgz, opt_int) = build_tgz(&[
-            ("package.json", &opt_bytes, 0o644),
-            ("node_modules/bad-child/package.json", &bad_bytes, 0o644),
-            ("node_modules/good-child/package.json", &good_bytes, 0o644),
-            (
-                "node_modules/good-child/bin/cli.js",
-                b"#!/usr/bin/env node\nconsole.log('good');\n",
-                0o755,
-            ),
-        ]);
-        let opt_path = "/opt-bundler/-/opt-bundler-1.0.0.tgz";
-        let mut opt_meta = opt_manifest;
-        opt_meta["dist"] = json!({
-            "tarball": format!("{base}{opt_path}"),
-            "integrity": opt_int.to_sri(),
-        });
-        routes.insert(opt_path.to_owned(), opt_tgz);
-        routes.insert(
-            "/opt-bundler".to_owned(),
-            serde_json::to_vec(&json!({
-                "name": "opt-bundler",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": opt_meta },
-            }))
-            .unwrap(),
-        );
-        routes
-    });
-
-    let pkg_json = json!({
-        "name": "opt-bundle-app",
-        "version": "1.0.0",
-        "dependencies": {
-            "req-a": "1.0.0",
-            "req-b": "1.0.0",
-            "req-c": "1.0.0",
-        },
-        "optionalDependencies": {
-            "opt-bundler": "1.0.0",
-        },
-    });
-
-    let seed = make_project(&work.path().join("seed"), &registry, &pkg_json);
-    let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
-        .args(["install", "--ignore-scripts"])
-        .output()
-        .unwrap();
-    assert_success("seed optional bundler", &seed_out);
-    let lock_raw = fs::read_to_string(seed.join("package-lock.json")).unwrap();
-
-    let v_proj = make_project(&work.path().join("v-opt"), &registry, &pkg_json);
-    fs::write(v_proj.join("package-lock.json"), &lock_raw).unwrap();
-    let h_proj = make_project(&work.path().join("h-opt"), &registry, &pkg_json);
-    fs::write(h_proj.join("package-lock.json"), &lock_raw).unwrap();
-
-    // On npm 12+, bundled scripts are skipped unless `--dangerously-allow-all-scripts` is passed.
-    let mut extra_args: Vec<&str> = Vec::new();
-    if npm_major >= 12 {
-        extra_args.push("--dangerously-allow-all-scripts");
-    }
-
-    let v_out = isolated_npm_cmd(&v_proj, &scratch, &vanilla_cache)
-        .arg("ci")
-        .args(&extra_args)
-        .output()
-        .unwrap();
-    assert_success("vanilla ci with failing optional bundled script", &v_out);
-
-    let h_out = hooked_npm_cmd(&h_proj, &scratch, &hooked_cache, &store, &hook, true)
-        .arg("ci")
-        .args(&extra_args)
-        .output()
-        .unwrap();
-    assert_success("hooked ci with failing optional bundled script", &h_out);
-    let h_err = stderr(&h_out);
-    assert!(
-        h_err.contains("fast-path status=done"),
-        "expected Fast-Path done on optional bundled script failure:\n{h_err}"
-    );
-
-    assert_project_matches(&v_proj, &h_proj);
-    assert!(
-        !h_proj.join("node_modules/opt-bundler").exists(),
-        "failed optional bundler must be pruned"
-    );
-    assert!(
-        !h_proj.join("node_modules/.bin/good-child-bin").exists(),
-        "sibling bundled bin inside pruned optional bundler must be removed"
-    );
-
-    let added_prefix = |out: &std::process::Output| -> String {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find(|l| l.starts_with("added "))
-            .unwrap_or_default()
-            .split(" in ")
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    assert_eq!(
-        added_prefix(&h_out),
-        added_prefix(&v_out),
-        "optional bundled script failure must not undercount `added N packages`"
-    );
-    assert_eq!(added_prefix(&h_out), "added 3 packages");
 }

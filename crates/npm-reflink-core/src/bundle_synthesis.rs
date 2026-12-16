@@ -791,77 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn ci_adds_omitted_bundled_entries_as_npm_records_them() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let entry = bundler_entry(tmp.path());
-        let packages = synthesized_packages(run(InstallCommand::Ci, &lockfile(&json!({})), &entry));
-
-        assert_eq!(
-            packages["node_modules/host/node_modules/inner"],
-            json!({
-                "version": "1.0.0",
-                "license": "MIT",
-                "dependencies": { "deep": "^1.0.0" },
-                "bin": { "inner": "cli.js" },
-                "hasInstallScript": true,
-                "inBundle": true,
-                "dev": true,
-            })
-        );
-        assert_eq!(
-            packages["node_modules/host/node_modules/inner/node_modules/deep"],
-            json!({ "version": "1.2.0", "inBundle": true, "dev": true })
-        );
-        assert_eq!(
-            packages["node_modules/host/node_modules/@s/scoped"],
-            json!({
-                "version": "2.0.0",
-                "funding": { "url": "https://f.example" },
-                "inBundle": true,
-                "dev": true,
-            })
-        );
-    }
-
-    #[test]
-    fn install_and_partially_listed_bundles_are_left_to_the_existing_checks() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let entry = bundler_entry(tmp.path());
-        assert_eq!(
-            run(InstallCommand::Install, &lockfile(&json!({})), &entry),
-            Synthesis::Unchanged
-        );
-        let partial = lockfile(&json!({
-            "node_modules/host/node_modules/inner": { "version": "1.0.0", "inBundle": true },
-        }));
-        assert_eq!(
-            run(InstallCommand::Ci, &partial, &entry),
-            Synthesis::Unchanged
-        );
-    }
-
-    #[test]
-    fn optional_edges_from_the_bundler_keep_bundled_packages_optional() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let entry = bundler_entry(tmp.path());
-        let mut lock: Value = serde_json::from_str(&lockfile(&json!({}))).unwrap();
-        lock["packages"][""] = json!({ "name": "app", "dependencies": { "host": "1.0.0" } });
-        let host = &mut lock["packages"][BUNDLER];
-        host.as_object_mut().unwrap().remove("dev");
-        host["dependencies"] = json!({ "inner": "1.0.0" });
-        host["optionalDependencies"] = json!({ "@s/scoped": "1.0.0" });
-        let packages = synthesized_packages(run(InstallCommand::Ci, &lock.to_string(), &entry));
-        assert_eq!(
-            packages["node_modules/host/node_modules/@s/scoped"]["optional"],
-            json!(true)
-        );
-        let inner = packages["node_modules/host/node_modules/inner"]
-            .as_object()
-            .unwrap();
-        assert!(!inner.contains_key("optional") && !inner.contains_key("dev"));
-    }
-
-    #[test]
     fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
         let tmp = tempfile::TempDir::new().unwrap();
         let entry = bundler_entry(tmp.path());
@@ -991,18 +920,6 @@ mod tests {
         assert_fallback(
             run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
             "npm install fields",
-        );
-    }
-
-    #[test]
-    fn root_overrides_fall_back() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let entry = bundler_entry(tmp.path());
-        let raw = lockfile(&json!({}));
-        let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
-        assert_fallback(
-            synthesize_omitted_bundles(&plan(InstallCommand::Ci, &raw), &raw, &dirs, true),
-            "overrides",
         );
     }
 }

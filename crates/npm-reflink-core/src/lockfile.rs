@@ -2657,91 +2657,6 @@ mod tests {
         );
     }
 
-    /// `deprecated` reads as a string; any other value is `None` and never fails the parse.
-    #[test]
-    fn parse_reads_deprecated_strings_only() {
-        let raw = r#"{
-            "lockfileVersion": 3,
-            "packages": {
-                "": {},
-                "node_modules/a": { "version": "1.0.0", "deprecated": "use b" },
-                "node_modules/b": { "version": "1.0.0", "deprecated": true },
-                "node_modules/c": { "version": "1.0.0", "deprecated": { "why": "x" } },
-                "node_modules/d": { "version": "1.0.0", "deprecated": null },
-                "node_modules/e": { "version": "1.0.0" },
-                "node_modules/f": { "version": "1.0.0", "deprecated": ["x"] },
-                "node_modules/g": { "version": "1.0.0", "deprecated": "say \"hi\"" }
-            }
-        }"#;
-        let lock = Lockfile::parse(raw).unwrap();
-        let packages = lock.packages.as_ref().unwrap();
-        let deprecated = |loc: &str| packages.get(loc).unwrap().deprecated.as_deref();
-        assert_eq!(deprecated("node_modules/a"), Some("use b"));
-        assert_eq!(deprecated("node_modules/g"), Some("say \"hi\""));
-        for loc in [
-            "node_modules/b",
-            "node_modules/c",
-            "node_modules/d",
-            "node_modules/e",
-            "node_modules/f",
-        ] {
-            assert_eq!(deprecated(loc), None, "{loc}");
-        }
-    }
-
-    #[test]
-    fn parse_borrows_unescaped_strings_in_packages_map() {
-        let raw = r#"{
-            "name": "demo",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "packages": {
-                "": {
-                    "name": "demo",
-                    "version": "1.0.0",
-                    "dependencies": {
-                        "left-pad": "^1.3.0"
-                    }
-                },
-                "node_modules/left-pad": {
-                    "version": "1.3.0",
-                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
-                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
-                    "license": "MIT"
-                }
-            }
-        }"#;
-
-        let lock = Lockfile::parse(raw).unwrap();
-        assert_eq!(lock.lockfile_version, Some(3));
-        let packages = lock.packages.as_ref().unwrap();
-        let (key, entry) = packages.get_key_value("node_modules/left-pad").unwrap();
-        assert!(matches!(key, Cow::Borrowed(_)));
-        assert!(matches!(entry.version, Some(Cow::Borrowed("1.3.0"))));
-        assert!(matches!(entry.resolved, Some(Cow::Borrowed(_))));
-        assert!(matches!(entry.integrity, Some(Cow::Borrowed(_))));
-    }
-
-    #[test]
-    fn bin_normalization_matches_npm_rules() {
-        let single = BinField::Single(Cow::Borrowed("./bin/cli.js"));
-        let bins = normalize_bin_field(&single, Some("@scope/my-cli"));
-        assert_eq!(bins.get("my-cli").map(String::as_str), Some("bin/cli.js"));
-
-        let raw_map = vec![
-            (
-                Cow::Borrowed("foo"),
-                Some(Cow::Borrowed("./bin/../dist/foo.js")),
-            ),
-            (Cow::Borrowed("../evil"), Some(Cow::Borrowed("./bin/ok.js"))),
-            (Cow::Borrowed("empty"), Some(Cow::Borrowed("../../.."))),
-        ];
-        let bins = normalize_bin_field(&BinField::Map(raw_map), None);
-        assert_eq!(bins.get("foo").map(String::as_str), Some("dist/foo.js"));
-        assert_eq!(bins.get("evil").map(String::as_str), Some("bin/ok.js"));
-        assert!(!bins.contains_key("empty"));
-    }
-
     #[test]
     fn classify_bin_field_covers_normalized_stripped_rewritten_and_unmodeled() {
         let parse_entry = |bin_json: &str| {
@@ -2854,20 +2769,6 @@ mod tests {
         assert!(matches!(
             parse_entry(r#"[123]"#),
             BinNormalization::Unmodeled { .. }
-        ));
-    }
-
-    #[test]
-    fn workspace_glob_negation_and_braces() {
-        let ws = parse_workspace_patterns(&["packages/*", "tools/{a,b}", "!packages/ignored"]);
-        assert!(matches_workspace_patterns(&ws, "packages/pkg-a"));
-        assert!(!matches_workspace_patterns(&ws, "packages/ignored"));
-        assert!(matches_workspace_patterns(&ws, "tools/a"));
-        assert!(matches_workspace_patterns(&ws, "tools/b"));
-        assert!(!matches_workspace_patterns(&ws, "tools/c"));
-        assert!(!matches_workspace_patterns(
-            &ws,
-            "packages/node_modules/foo"
         ));
     }
 

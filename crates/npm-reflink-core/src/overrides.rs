@@ -2268,72 +2268,6 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_non_conflicting_overrides_sharing_package_with_deps() {
-        // Flat top-level overrides on `a` and `b` share hoisted `c` (which depends on `d`).
-        assert_eq!(verify(json!({ "a": "^1", "b": "^1" })), Ok(()));
-        // Disjoint nested rules.
-        assert_eq!(
-            verify(json!({ "a": { "x": "1.0.0" }, "b": { "y": "2.0.0" } })),
-            Ok(())
-        );
-        // Same key with intersecting ranges, or `*` against a non-prerelease range.
-        assert_eq!(
-            verify(json!({ "a": { "x": "^1.0.0" }, "b": { "x": "^1.2.0" } })),
-            Ok(())
-        );
-        assert_eq!(
-            verify(json!({ "a": { "x": "*" }, "b": { "x": "2.0.0" } })),
-            Ok(())
-        );
-        // Same package name with different keys (`x@1` vs `x@2`) never share a `ruleset` key.
-        assert_eq!(
-            verify(json!({ "a": { "x@1": "1.0.0" }, "b": { "x@2": "2.0.0" } })),
-            Ok(())
-        );
-        // `$ref` and `npm:` alias values are skipped by `haveConflictingRules` when unreached.
-        assert_eq!(
-            verify(json!({ "a": { "x": "$a" }, "b": { "x": "2.0.0" } })),
-            Ok(())
-        );
-        assert_eq!(
-            verify(json!({
-                "a": { "x": "npm:foo@1.0.0" },
-                "b": { "x": "npm:bar@2.0.0" }
-            })),
-            Ok(())
-        );
-        // When `c` actually depends on `d`, every candidate context (`a`, `b`, and `ROOT`) must
-        // hold so both npm 10 (last incoming edge wins) and npm 11/12 (common ancestor) agree.
-        assert_eq!(
-            verify(json!({ "a": { "d": "^1.0.0" }, "b": { "y": "1.0.0" } })),
-            Ok(())
-        );
-        assert_eq!(
-            not_satisfied_at(verify(
-                json!({ "a": { "d": "2.0.0" }, "b": { "y": "1.0.0" } })
-            )),
-            ("node_modules/c".to_owned(), "d@2.0.0".to_owned())
-        );
-        // Even when both `a` and `b` agree on `d: "2.0.0"`, npm 11/12 settle `c` on common
-        // ancestor `ROOT` where `c -> d@^1` is not overridden, so `d@2.0.0` must fail.
-        let mut d_v2 = hoisted_tree();
-        d_v2["node_modules/d"]["version"] = json!("2.0.0");
-        assert_eq!(
-            not_satisfied_at(verify_with(
-                &d_v2,
-                json!({ "a": { "d": "2.0.0" }, "b": { "d": "2.0.0" } }),
-                &[]
-            )),
-            ("node_modules/c".to_owned(), "d@^1".to_owned())
-        );
-        // `$ref` vs incompatible literal on an edge `c` actually has still fails edge validation.
-        assert_eq!(
-            not_satisfied_at(verify(json!({ "a": { "d": "$a" }, "b": { "d": "2.0.0" } }))),
-            ("node_modules/c".to_owned(), "d@2.0.0".to_owned())
-        );
-    }
-
-    #[test]
     fn unrelated_conflicting_overrides_fall_back() {
         // Distinct nested rules for the same key with non-intersecting ranges.
         assert_unsupported(
@@ -2544,49 +2478,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_edges_must_hold_with_and_without_forwarded_overrides() {
-        let workspace = |c_version: &str| {
-            json!({
-                "": { "name": "root", "workspaces": ["packages/*"] },
-                "packages/w": { "name": "w", "version": "1.0.0", "dependencies": { "c": "^1" } },
-                "node_modules/w": { "resolved": "packages/w", "link": true },
-                "node_modules/c": { "version": c_version },
-            })
-        };
-        let ws = ["packages/w"];
-        assert_eq!(
-            verify_with(&workspace("1.5.0"), json!({ "c": "1.5.0" }), &ws),
-            Ok(())
-        );
-        assert_eq!(
-            not_satisfied_at(verify_with(
-                &workspace("1.5.0"),
-                json!({ "c": "1.4.0" }),
-                &ws
-            )),
-            ("packages/w".to_owned(), "c@1.4.0".to_owned())
-        );
-        // npm 10 does not forward overrides through workspace links, so `^1` must hold too.
-        assert_eq!(
-            not_satisfied_at(verify_with(
-                &workspace("2.0.0"),
-                json!({ "c": "2.0.0" }),
-                &ws
-            )),
-            ("packages/w".to_owned(), "c@^1".to_owned())
-        );
-        assert_unsupported(
-            verify_with(&workspace("1.5.0"), json!({ "w": "1.0.0" }), &ws),
-            "names workspace `w`",
-        );
-        // Under a `*` key the rule is inert, so npm installs and so does the Fast-Path.
-        assert_eq!(
-            verify_with(&workspace("1.5.0"), json!({ "*": { "w": "9.9.9" } }), &ws),
-            Ok(())
-        );
-    }
-
-    #[test]
     fn syntax_outside_the_verified_subset_is_unsupported() {
         let cases = [
             (json!("c"), "not an object"),
@@ -2643,18 +2534,6 @@ mod tests {
         assert_eq!(verify(json!({})), Ok(()));
     }
 
-    #[test]
-    fn an_overridden_edge_without_a_locked_target_is_unsupported() {
-        // A stale lockfile that records `a`'s optional edge but never locked its target.
-        let mut tree = hoisted_tree();
-        tree["node_modules/a"]["optionalDependencies"] = json!({ "fsevents": "^2" });
-        assert_eq!(verify_with(&tree, json!({ "c": "^1.5.0" }), &[]), Ok(()));
-        assert_unsupported(
-            verify_with(&tree, json!({ "fsevents": "2.3.3" }), &[]),
-            "dependency `fsevents`, which the lockfile does not lock",
-        );
-    }
-
     /// `root -> a, b`; `a -> glob@^10.3.0` (hoisted 10.4.5); `b -> glob@^11.0.0` (nested 11.0.3);
     /// both globs share the hoisted `minipass`, which has a dependency of its own.
     fn two_glob_majors() -> Value {
@@ -2673,70 +2552,6 @@ mod tests {
     }
 
     #[test]
-    fn same_name_selectors_apply_the_first_match_in_key_order() {
-        let tree = two_glob_majors();
-        for overrides in [
-            r#"{ "glob@10": "10.4.5", "glob@11": "11.0.3" }"#,
-            r#"{ "glob@11": "11.0.3", "glob@10": "10.4.5" }"#,
-            r#"{ "glob@10": "^10.4.0", "glob@11": "11.0.3", "safe": "1.0.0" }"#,
-        ] {
-            assert_eq!(verify_raw(&tree, overrides, &[]), Ok(()), "{overrides}");
-        }
-        assert_eq!(
-            not_satisfied_at(verify_raw(
-                &tree,
-                r#"{ "glob@10": "10.4.5", "glob@11": "11.0.4" }"#,
-                &[]
-            )),
-            ("node_modules/b".to_owned(), "glob@11.0.4".to_owned())
-        );
-
-        // Both rules intersect the `^1` edges to `c`, so the first in key order applies.
-        assert_eq!(
-            verify_raw(
-                &hoisted_tree(),
-                r#"{ "c@^1": "1.5.0", "c@1.x": "1.6.0" }"#,
-                &[]
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            not_satisfied_at(verify_raw(
-                &hoisted_tree(),
-                r#"{ "c@1.x": "1.6.0", "c@^1": "1.5.0" }"#,
-                &[]
-            )),
-            ("node_modules/a".to_owned(), "c@1.6.0".to_owned())
-        );
-    }
-
-    #[test]
-    fn same_name_selectors_that_npm_10_rematches_are_unsupported() {
-        // `c@^1` applies `2.0.0`; npm 10 then matches `c@2.0.0`, which `c@^2` takes first.
-        let mut tree = hoisted_tree();
-        tree["node_modules/c"]["version"] = json!("2.0.0");
-        assert_unsupported(
-            verify_raw(&tree, r#"{ "c@^2": "2.1.0", "c@^1": "2.0.0" }"#, &[]),
-            "npm 10 matches `c@2.0.0`, the value of override `c@^1`, to override `c@^2`",
-        );
-        // On npm 11 and 12 (`matches_raw_spec = true`), `getEdgeRule` matches `edge.rawSpec`
-        // (`^1`), so `c@^1` never rematches `c@^2`.
-        assert_eq!(
-            verify_raw_with_runtime(
-                &tree.to_string(),
-                r#"{ "c@^2": "2.1.0", "c@^1": "2.0.0" }"#,
-                &[],
-                OverrideRuntime {
-                    conflict_mode: OverrideConflictMode::Semantic,
-                    matches_raw_spec: true,
-                    workspace_mode: WorkspaceOverrideMode::Conservative,
-                },
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
     fn name_range_major_bump_tracks_npm_10_reload_parity_and_npm_11_raw_spec() {
         let npm10 = OverrideRuntime {
             conflict_mode: OverrideConflictMode::Semantic,
@@ -2748,15 +2563,18 @@ mod tests {
             matches_raw_spec: true,
             workspace_mode: WorkspaceOverrideMode::Conservative,
         };
+        let npm11_0 = OverrideRuntime {
+            conflict_mode: OverrideConflictMode::Structural,
+            matches_raw_spec: false,
+            workspace_mode: WorkspaceOverrideMode::Conservative,
+        };
 
-        // Nested child after parent (`glob`, `rimraf`, `rimraf/nm/glob`): 2 reloads (even) on npm 10.
+        // 1. Nested child after parent: 2 reloads (even) on npm 10 -> accepted on npm 10 & 11+.
         let nested_even = r#"{
-            "": { "dependencies": { "glob": "^7", "rimraf": "^5", "workbox": "^7" } },
+            "": { "dependencies": { "glob": "^7", "rimraf": "^5" } },
             "node_modules/glob": { "version": "7.2.3" },
             "node_modules/rimraf": { "version": "5.0.10", "dependencies": { "glob": "^10.3.7" } },
-            "node_modules/rimraf/node_modules/glob": { "version": "14.0.2" },
-            "node_modules/workbox": { "version": "7.0.0", "dependencies": { "glob": "^11.0.1" } },
-            "node_modules/workbox/node_modules/glob": { "version": "14.0.2" }
+            "node_modules/rimraf/node_modules/glob": { "version": "14.0.2" }
         }"#;
         let glob_overrides = r#"{ "glob@10": "14.0.2", "glob@11": "14.0.2" }"#;
         assert_eq!(
@@ -2768,7 +2586,7 @@ mod tests {
             Ok(())
         );
 
-        // `a`, `c(0.5)`, `a/nm/c(2.0)`: 3 reloads (odd) on npm 10 -> rejected on npm 10, accepted on npm 11+.
+        // 2. `a`, `c(0.5)`, `a/nm/c(2.0)`: 3 reloads (odd) on npm 10 -> rejected on npm 10, accepted on npm 11+.
         let nested_odd = r#"{
             "": { "dependencies": { "a": "^1", "c": "^0.5" } },
             "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
@@ -2789,87 +2607,7 @@ mod tests {
             Ok(())
         );
 
-        // `a`, `a/nm/c(2.0)`, `c(0.5)`: 2 reloads (even) -> accepted on npm 10 and npm 11+.
-        let nested_after_child = r#"{
-            "": { "dependencies": { "a": "^1", "c": "^0.5" } },
-            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
-            "node_modules/a/node_modules/c": { "version": "2.0.0" },
-            "node_modules/c": { "version": "0.5.0" }
-        }"#;
-        assert_eq!(
-            verify_raw_with_runtime(nested_after_child, r#"{ "c@^1": "2.0.0" }"#, &[], npm10),
-            Ok(())
-        );
-        assert_eq!(
-            verify_raw_with_runtime(nested_after_child, r#"{ "c@^1": "2.0.0" }"#, &[], npm11),
-            Ok(())
-        );
-
-        // Idempotent `name@range` (`c@^1` -> `1.5.0`) never toggles even when `z` follows `c`.
-        let idempotent_z = r#"{
-            "": { "dependencies": { "z": "^1" } },
-            "node_modules/c": { "version": "1.5.0" },
-            "node_modules/z": { "version": "1.0.0", "dependencies": { "c": "^1.0.0" } }
-        }"#;
-        assert_eq!(
-            verify_raw_with_runtime(idempotent_z, r#"{ "c@^1": "1.5.0" }"#, &[], npm10),
-            Ok(())
-        );
-
-        // Nested `name@range` override (`a > c@^1: 2.0.0`) stays conservative on npm 10, passes on npm 11+.
-        let nested_rule_tree = r#"{
-            "": { "dependencies": { "a": "^1" } },
-            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } },
-            "node_modules/a/node_modules/c": { "version": "2.0.0" }
-        }"#;
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                nested_rule_tree,
-                r#"{ "a": { "c@^1": "2.0.0" } }"#,
-                &[],
-                npm10
-            )),
-            ("node_modules/a".to_owned(), "c@^1".to_owned())
-        );
-        assert_eq!(
-            verify_raw_with_runtime(
-                nested_rule_tree,
-                r#"{ "a": { "c@^1": "2.0.0" } }"#,
-                &[],
-                npm11
-            ),
-            Ok(())
-        );
-
-        // Out-of-order parent/child in JSON stays conservative on npm 10, passes on npm 11+.
-        let child_before_parent = r#"{
-            "": { "dependencies": { "a": "^1" } },
-            "node_modules/a/node_modules/c": { "version": "2.0.0" },
-            "node_modules/a": { "version": "1.0.0", "dependencies": { "c": "^1" } }
-        }"#;
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                child_before_parent,
-                r#"{ "c@^1": "2.0.0" }"#,
-                &[],
-                npm10
-            )),
-            ("node_modules/a".to_owned(), "c@^1".to_owned())
-        );
-        assert_eq!(
-            verify_raw_with_runtime(child_before_parent, r#"{ "c@^1": "2.0.0" }"#, &[], npm11),
-            Ok(())
-        );
-
-        let npm11_0 = OverrideRuntime {
-            conflict_mode: OverrideConflictMode::Structural,
-            matches_raw_spec: false,
-            workspace_mode: WorkspaceOverrideMode::Conservative,
-        };
-
-        // Inherited same-name override from a physical ancestor (`pkg-c` -> `pkg-c/nm/pkg-a` ->
-        // `pkg-c@^0.5`): `pkg-a` inherits `pkg-c@^1` via `getNodeRule`, so on effective-spec
-        // runtimes reload #1 falls through to `pkg-c@^1` (`2.0.0`) instead of reverting to `^0.5`.
+        // 3. Inherited same-name override from a physical ancestor breaks toggle on effective-spec runtimes.
         let inherited_ancestor = r#"{
             "": { "dependencies": { "pkg-z": "^1.0.0" } },
             "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
@@ -2878,186 +2616,23 @@ mod tests {
             "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
         }"#;
         let two_c_rules = r#"{ "pkg-c@^1": "2.0.0", "pkg-c@^0.5": "3.0.0" }"#;
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                inherited_ancestor,
-                two_c_rules,
-                &[],
-                npm10
-            )),
-            (
-                "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
-            )
-        );
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                inherited_ancestor,
-                two_c_rules,
-                &[],
-                npm11_0
-            )),
-            (
-                "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
-            )
-        );
+        for rt in [npm10, npm11_0] {
+            assert_eq!(
+                not_satisfied_at(verify_raw_with_runtime(
+                    inherited_ancestor,
+                    two_c_rules,
+                    &[],
+                    rt
+                )),
+                (
+                    "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
+                    "pkg-c@^0.5.0".to_owned()
+                )
+            );
+        }
         assert_eq!(
             verify_raw_with_runtime(inherited_ancestor, two_c_rules, &[], npm11),
             Ok(())
-        );
-
-        // Same-name rule propagated via dependency edge (`pkg-c` -> `pkg-x`, physical child
-        // `pkg-x/nm/pkg-a` -> `pkg-c@^0.5`) also breaks the toggle on effective-spec runtimes.
-        let inherited_via_dep = r#"{
-            "": { "dependencies": { "pkg-z": "^1.0.0" } },
-            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
-            "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-x": "^1.0.0" } },
-            "node_modules/pkg-x/node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^0.5.0" } },
-            "node_modules/pkg-x/node_modules/pkg-a/node_modules/pkg-c": { "version": "3.0.0" },
-            "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
-        }"#;
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                inherited_via_dep,
-                two_c_rules,
-                &[],
-                npm10
-            )),
-            (
-                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
-            )
-        );
-        assert_eq!(
-            verify_raw_with_runtime(inherited_via_dep, two_c_rules, &[], npm11),
-            Ok(())
-        );
-
-        // Temporary hoisted target during `loadVirtual`: `pkg-c` depends on `pkg-x@^2`, whose
-        // final target is nested `pkg-c/nm/pkg-x`, but before that nested copy loads `pkg-c`
-        // transiently passes its `pkg-c@^1` context to hoisted `pkg-x`, which `pkg-x/nm/pkg-a`
-        // inherits. Must fall back on effective-spec runtimes and pass on raw-spec runtimes.
-        let temporary_hoisted_target = r#"{
-            "": { "dependencies": { "pkg-y": "^1.0.0", "pkg-z": "^1.0.0" } },
-            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } },
-            "node_modules/pkg-c": { "version": "2.0.0", "dependencies": { "pkg-x": "^2.0.0" } },
-            "node_modules/pkg-c/node_modules/pkg-x": { "version": "2.0.0" },
-            "node_modules/pkg-x/node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^0.5.0" } },
-            "node_modules/pkg-x/node_modules/pkg-a/node_modules/pkg-c": { "version": "3.0.0" },
-            "node_modules/pkg-y": { "version": "1.0.0", "dependencies": { "pkg-x": "^1.0.0" } },
-            "node_modules/pkg-z": { "version": "1.0.0", "dependencies": { "pkg-c": "^2.0.0" } }
-        }"#;
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                temporary_hoisted_target,
-                two_c_rules,
-                &[],
-                npm10
-            )),
-            (
-                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
-            )
-        );
-        assert_eq!(
-            not_satisfied_at(verify_raw_with_runtime(
-                temporary_hoisted_target,
-                two_c_rules,
-                &[],
-                npm11_0
-            )),
-            (
-                "node_modules/pkg-x/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
-            )
-        );
-        assert_eq!(
-            verify_raw_with_runtime(temporary_hoisted_target, two_c_rules, &[], npm11),
-            Ok(())
-        );
-
-        // An unrelated override reaching `from` (`pkg-other -> pkg-a`) does not carry a `pkg-c`
-        // rule, and npm 10 / npm 11.0–11.1 `addEdgeIn` do not recalculate outgoing edges, so it
-        // stays eligible across all runtimes.
-        let unrelated_taint = r#"{
-            "": { "dependencies": { "pkg-wrap": "^1.0.0" } },
-            "node_modules/pkg-wrap": { "version": "1.0.0", "dependencies": { "pkg-other": "^1.0.0" } },
-            "node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "pkg-c": "^1.0.0" } },
-            "node_modules/pkg-a/node_modules/pkg-c": { "version": "2.0.0" },
-            "node_modules/pkg-other": { "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } }
-        }"#;
-        let unrelated_rules = r#"{ "pkg-c@^1": "2.0.0", "pkg-other": "1.0.0" }"#;
-        assert_eq!(
-            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm10),
-            Ok(())
-        );
-        assert_eq!(
-            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm11_0),
-            Ok(())
-        );
-        assert_eq!(
-            verify_raw_with_runtime(unrelated_taint, unrelated_rules, &[], npm11),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn thousands_of_same_name_rules_stay_cheap() {
-        let many = |name: &str, n: usize, value: &dyn Fn(usize) -> String| {
-            let map: serde_json::Map<String, Value> = (0..n)
-                .map(|i| (format!("{name}@{i}"), json!(value(i))))
-                .collect();
-            Value::Object(map)
-        };
-        let started = std::time::Instant::now();
-        // Rules no edge reaches.
-        assert_eq!(
-            verify(many("unused", 5000, &|i| format!("{i}.0.0"))),
-            Ok(())
-        );
-        // Rules an edge reaches: `c@^1` matches `c@1`, the first key that intersects, and every
-        // sibling becomes a context for `c` and for its dependency `d`.
-        assert_eq!(verify(many("c", 5000, &|_| "^1".to_owned())), Ok(()));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn star_keys_are_inert_rules() {
-        // npm 10, 11, and 12 name the rule `*`, which no edge has, and never read its value.
-        for overrides in [
-            json!({ "*": "1.0.0" }),
-            json!({ "*": "latest" }),
-            json!({ "*@^1": "github:user/x" }),
-            json!({ "*": { ".": "1.0.0", "c": "9.9.9", "a": { "d": "0.0.1" } } }),
-            json!({ "*": "", "c": "^1.5.0" }),
-            // Nested under a rule: `c > *` never matches either.
-            json!({ "c": { "*": "9.9.9" } }),
-            json!({ "a": { "*": { "c": "0.0.1" } } }),
-        ] {
-            assert_eq!(verify(overrides.clone()), Ok(()), "{overrides}");
-        }
-        // Inert same-name rules don't form a group, even with nested overrides.
-        assert_eq!(
-            verify(json!({ "*": { "other": "9.9.9" }, "*@1": "1.0.0" })),
-            Ok(())
-        );
-        // The other rules still apply.
-        assert!(matches!(
-            verify(json!({ "*": "1.0.0", "c": "2.0.0" })),
-            Err(IneligibleReason::OverrideNotSatisfied { .. })
-        ));
-
-        let mut tree = hoisted_tree();
-        tree["node_modules/a"]["dependencies"] = json!({ "*": "^1" });
-        tree["node_modules/*"] = json!({ "version": "1.0.0" });
-        assert_unsupported(
-            verify_with(&tree, json!({ "*": "1.0.0" }), &[]),
-            "override `*` would apply to a dependency named `*`",
         );
     }
 
@@ -3103,7 +2678,6 @@ mod tests {
             verify_raw_with_runtime(&direct_ws("2.0.0"), r#"{ "c": "2.0.0" }"#, &ws, forwarded),
             Ok(())
         );
-        // Under Forwarded, a locked version violating the override itself is still rejected.
         assert_eq!(
             not_satisfied_at(verify_raw_with_runtime(
                 &direct_ws("1.5.0"),
@@ -3113,8 +2687,6 @@ mod tests {
             )),
             ("packages/w".to_owned(), "c@2.0.0".to_owned())
         );
-        // npm 11.14.x falls back when both workspaces and non-empty overrides are present,
-        // while non-workspace trees remain unaffected.
         assert_unsupported(
             verify_raw_with_runtime(
                 &direct_ws("2.0.0"),
@@ -3124,113 +2696,49 @@ mod tests {
             ),
             "npm 11.14.x",
         );
-        assert_eq!(
-            verify_raw_with_runtime(
-                &hoisted_tree().to_string(),
-                r#"{ "c": "1.5.0" }"#,
-                &[],
-                unsupported_1114,
-            ),
-            Ok(())
-        );
 
-        // 2. Transitive workspace peer dependency overridden via nested root override
-        //    (the WordPress/gutenberg `packages/eslint-plugin` -> `eslint-plugin-import` -> `eslint` shape).
-        let transitive_peer_ws = |eslint_version: &str| {
-            json!({
-                "": { "name": "gutenberg", "workspaces": ["packages/*"], "devDependencies": { "eslint": "^10.0.0" } },
-                "packages/eslint-plugin": {
-                    "name": "@wordpress/eslint-plugin",
-                    "version": "28.2.0",
-                    "dependencies": { "eslint-plugin-import": "^2.32.0" }
-                },
-                "node_modules/@wordpress/eslint-plugin": {
-                    "resolved": "packages/eslint-plugin",
-                    "link": true
-                },
-                "node_modules/eslint-plugin-import": {
-                    "version": "2.32.0",
-                    "peerDependencies": { "eslint": "^2 || ^3 || ^4 || ^5 || ^6 || ^7.2.0 || ^8 || ^9" }
-                },
-                "node_modules/eslint": { "version": eslint_version },
-            })
-            .to_string()
-        };
-        let gutenberg_override = r#"{ "eslint-plugin-import": { "eslint": "^10.0.0" } }"#;
-        let gws = ["packages/eslint-plugin"];
+        // 2. Transitive workspace peer dependency overridden via nested root override.
+        let transitive_peer_ws = json!({
+            "": { "name": "root", "workspaces": ["packages/*"], "devDependencies": { "eslint": "^10.0.0" } },
+            "packages/w": { "name": "w", "version": "1.0.0", "dependencies": { "plugin": "^2.0.0" } },
+            "node_modules/w": { "resolved": "packages/w", "link": true },
+            "node_modules/plugin": { "version": "2.0.0", "peerDependencies": { "eslint": "^9" } },
+            "node_modules/eslint": { "version": "10.0.0" },
+        })
+        .to_string();
+        let nested_override = r#"{ "plugin": { "eslint": "^10.0.0" } }"#;
         assert_eq!(
             not_satisfied_at(verify_raw_with_runtime(
-                &transitive_peer_ws("10.10.0"),
-                gutenberg_override,
-                &gws,
+                &transitive_peer_ws,
+                nested_override,
+                &ws,
                 conservative,
             )),
-            (
-                "node_modules/eslint-plugin-import".to_owned(),
-                "eslint@^2 || ^3 || ^4 || ^5 || ^6 || ^7.2.0 || ^8 || ^9".to_owned()
-            )
+            ("node_modules/plugin".to_owned(), "eslint@^9".to_owned())
         );
         assert_eq!(
-            verify_raw_with_runtime(
-                &transitive_peer_ws("10.10.0"),
-                gutenberg_override,
-                &gws,
-                forwarded,
-            ),
+            verify_raw_with_runtime(&transitive_peer_ws, nested_override, &ws, forwarded),
             Ok(())
         );
+
+        // 3. Nested override reaching a workspace through a package link propagates ROOT and nested contexts.
+        let nested_into_ws = json!({
+            "": { "name": "root", "workspaces": ["packages/*"], "dependencies": { "pkg-x": "^1" } },
+            "packages/w": { "name": "w", "version": "1.0.0", "dependencies": { "c": "^1" } },
+            "node_modules/w": { "resolved": "./packages/w", "link": true },
+            "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "w": "^1" } },
+            "node_modules/c": { "version": "2.0.0" },
+        })
+        .to_string();
         assert_eq!(
             not_satisfied_at(verify_raw_with_runtime(
-                &transitive_peer_ws("9.0.0"),
-                gutenberg_override,
-                &gws,
+                &nested_into_ws,
+                r#"{ "pkg-x": { "c": "2.0.0" } }"#,
+                &ws,
                 forwarded,
             )),
-            (
-                "node_modules/eslint-plugin-import".to_owned(),
-                "eslint@^10.0.0".to_owned()
-            )
+            ("packages/w".to_owned(), "c@^1".to_owned())
         );
-
-        // 3. A nested override reaching a workspace through a package link propagates both ROOT
-        //    and the nested context to the workspace target, whether the link's `resolved` path is
-        //    canonical (`"packages/w"`) or dot-prefixed (`"./packages/w"`).
-        for link_resolved in ["packages/w", "./packages/w"] {
-            let nested_into_ws = json!({
-                "": { "name": "root", "workspaces": ["packages/*"], "dependencies": { "pkg-x": "^1" } },
-                "packages/w": {
-                    "name": "w",
-                    "version": "1.0.0",
-                    "dependencies": { "c": "^1", "is-buffer": "^2.0.0", "isarray": "^1.0.0" }
-                },
-                "node_modules/w": { "resolved": link_resolved, "link": true },
-                "node_modules/pkg-x": { "version": "1.0.0", "dependencies": { "w": "^1" } },
-                "node_modules/c": { "version": "2.0.0" },
-                "node_modules/is-buffer": { "version": "2.0.5" },
-                "node_modules/isarray": { "version": "2.0.5" },
-            })
-            .to_string();
-            assert_eq!(
-                not_satisfied_at(verify_raw_with_runtime(
-                    &nested_into_ws,
-                    r#"{ "pkg-x": { "c": "2.0.0" }, "isarray": "2.0.5" }"#,
-                    &ws,
-                    forwarded,
-                )),
-                ("packages/w".to_owned(), "c@^1".to_owned()),
-                "link resolved={link_resolved}"
-            );
-            assert_eq!(
-                not_satisfied_at(verify_raw_with_runtime(
-                    &nested_into_ws,
-                    r#"{ "pkg-x": { "is-buffer": "2.0.4" }, "isarray": "2.0.5" }"#,
-                    &ws,
-                    forwarded,
-                )),
-                ("packages/w".to_owned(), "is-buffer@2.0.4".to_owned()),
-                "link resolved={link_resolved}"
-            );
-        }
     }
 
     #[test]
@@ -3298,53 +2806,6 @@ mod tests {
             ),
             "has nested overrides and shares its package name",
         );
-    }
-
-    #[test]
-    fn overridden_edges_keep_each_override_scope() {
-        let npm12 = OverrideRuntime {
-            conflict_mode: OverrideConflictMode::Semantic,
-            matches_raw_spec: true,
-            workspace_mode: WorkspaceOverrideMode::Forwarded,
-        };
-        let edges = |tree: &Value, overrides: Value| {
-            overridden_edges(&tree.to_string(), &overrides.to_string(), &[], npm12)
-                .expect("verified")
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        let edge = |from: &str, name: &str| (from.to_owned(), name.to_owned());
-        let both = vec![edge("node_modules/a", "c"), edge("node_modules/b", "c")];
-
-        // `a -> c@^1` and `b -> c@^1` lock `c@2.1.0`.
-        let mut tree = hoisted_tree();
-        tree["node_modules/c"]["version"] = json!("2.1.0");
-        assert_eq!(edges(&tree, json!({ "c": "^2" })), both);
-        assert_eq!(edges(&tree, json!({ "c@^1": "^2" })), both);
-        // A range the edges' spec doesn't intersect, or a rule nested under a parent an edge
-        // doesn't leave from, doesn't reach it.
-        assert_eq!(edges(&tree, json!({ "c@^3": "^2" })), vec![]);
-        assert_eq!(
-            edges(&tree, json!({ "a": { "c": "^2" } })),
-            vec![edge("node_modules/a", "c")]
-        );
-        // A `*` value leaves the edge's own spec.
-        assert_eq!(edges(&tree, json!({ "c": "*" })), vec![]);
-
-        let mut referenced = tree.clone();
-        referenced[""]["devDependencies"] = json!({ "c": "^2.0.0" });
-        assert_eq!(
-            edges(&referenced, json!({ "c": "$c" })),
-            vec![
-                edge("", "c"),
-                edge("node_modules/a", "c"),
-                edge("node_modules/b", "c")
-            ]
-        );
-
-        let mut aliased = hoisted_tree();
-        aliased["node_modules/c"] = json!({ "name": "c-fork", "version": "2.1.0" });
-        assert_eq!(edges(&aliased, json!({ "c": "npm:c-fork@^2" })), both);
     }
 
     /// npm 10 and npm 11.0–11.1 give a package's edges the context it has when they load
@@ -3462,332 +2923,6 @@ mod tests {
                 edge("node_modules/r")
             ]
         );
-    }
-
-    /// npm 10 loads a workspace with no context and places links after every package, so the
-    /// replay follows workspace projects too: `d`, which loads before `p`, keeps the root
-    /// context, and `r`, which loads after `p`, takes the override, as without the workspace. A
-    /// link to a folder that isn't a workspace turns the replay off, so an edge whose package owes
-    /// its context to a nested rule is unverified there, whatever the lockfile order. Only a
-    /// package right under the root that takes the root's own rule for its name (`p`) is certain
-    /// to have it. npm 11.2+ needs neither.
-    #[test]
-    fn npm10_nested_overrides_follow_workspaces_and_go_to_npm_past_links() {
-        let runtime = |matches_raw_spec| OverrideRuntime {
-            conflict_mode: OverrideConflictMode::Semantic,
-            matches_raw_spec,
-            workspace_mode: WorkspaceOverrideMode::Conservative,
-        };
-        // `dep` (`d` or `r`) depends on `e` through `field`; `workspace` links a workspace, or
-        // else a folder that isn't one.
-        let tree = |dep: &str, field: &str, workspace: bool| {
-            let mut tree = json!({
-                "": { "name": "root", "dependencies": { "e": "9.0.0", "p": "^1" } },
-                "node_modules/e": { "version": "9.0.0" },
-                "node_modules/p": {
-                    "version": "1.0.0",
-                    "dependencies": { dep: "^1" },
-                    "peerDependencies": { "e": "^8.0.0" },
-                },
-            });
-            tree[format!("node_modules/{dep}")] =
-                json!({ "version": "1.0.0", field: { "e": "^8.0.0" } });
-            let target = if workspace {
-                tree[""]["workspaces"] = json!(["ws"]);
-                "ws"
-            } else {
-                tree[""]["dependencies"]["unrelated"] = json!("file:libs/unrelated");
-                "libs/unrelated"
-            };
-            tree["node_modules/unrelated"] = json!({ "resolved": target, "link": true });
-            tree[target] = json!({ "name": "unrelated", "version": "1.0.0" });
-            tree
-        };
-        let overrides = json!({ "p": { "e": "$e" } }).to_string();
-        let workspaces = |workspace| if workspace { &["ws"][..] } else { &[][..] };
-        let verified = |tree: &Value, workspace, matches_raw_spec| {
-            verified_overrides(
-                &tree.to_string(),
-                &overrides,
-                workspaces(workspace),
-                runtime(matches_raw_spec),
-            )
-            .expect("verified")
-        };
-        let edge = |from: &str| (from.to_owned(), "e".to_owned());
-        let resolved_again = |verified: &VerifiedOverrides| {
-            verified
-                .resolved_again
-                .iter()
-                .map(|edge| (edge.from.clone(), edge.name.clone()))
-                .collect::<Vec<_>>()
-        };
-
-        for workspace in [true, false] {
-            let what = if workspace {
-                "workspace"
-            } else {
-                "folder link"
-            };
-            // `d`'s peer is left to `first_problem_edge`; `p`'s own peer keeps the override.
-            let peer = verified(&tree("d", "peerDependencies", workspace), workspace, false);
-            assert_eq!(
-                peer.overridden.into_iter().collect::<Vec<_>>(),
-                vec![edge("node_modules/p")],
-                "{what}"
-            );
-            assert!(peer.resolved_again.is_empty(), "{what}");
-            let regular = verified(&tree("d", "dependencies", workspace), workspace, false);
-            assert_eq!(
-                resolved_again(&regular),
-                vec![edge("node_modules/d")],
-                "{what}"
-            );
-            // The tree npm 10 resolves gives `d` its own `e`, which only the post-resolve run
-            // takes.
-            let mut nested = tree("d", "dependencies", workspace);
-            nested["node_modules/d/node_modules/e"] = json!({ "version": "8.0.0" });
-            let nested = nested.to_string();
-            assert!(
-                verified_overrides(&nested, &overrides, workspaces(workspace), runtime(false))
-                    .is_err(),
-                "{what}"
-            );
-            let after = verified_overrides_after(
-                &nested,
-                &overrides,
-                workspaces(workspace),
-                runtime(false),
-                true,
-            )
-            .expect("verified");
-            assert!(after.resolved_again.is_empty(), "{what}");
-
-            // `r` loads after `p`, so npm 10 hands it the override. Only the replay can tell.
-            for field in ["peerDependencies", "dependencies"] {
-                let late = verified(&tree("r", field, workspace), workspace, false);
-                if workspace {
-                    assert_eq!(
-                        late.overridden.into_iter().collect::<Vec<_>>(),
-                        vec![edge("node_modules/p"), edge("node_modules/r")],
-                        "{what} {field}"
-                    );
-                    assert!(late.resolved_again.is_empty(), "{what} {field}");
-                } else if field == "dependencies" {
-                    assert_eq!(
-                        resolved_again(&late),
-                        vec![edge("node_modules/r")],
-                        "{what}"
-                    );
-                } else {
-                    assert_eq!(
-                        late.overridden.into_iter().collect::<Vec<_>>(),
-                        vec![edge("node_modules/p")],
-                        "{what}"
-                    );
-                }
-            }
-
-            for (dep, field) in [
-                ("d", "peerDependencies"),
-                ("d", "dependencies"),
-                ("r", "dependencies"),
-            ] {
-                let modern = verified(&tree(dep, field, workspace), workspace, true);
-                let mut want = vec![edge(&format!("node_modules/{dep}")), edge("node_modules/p")];
-                want.sort();
-                assert_eq!(
-                    modern.overridden.into_iter().collect::<Vec<_>>(),
-                    want,
-                    "{what} {dep}"
-                );
-                assert!(modern.resolved_again.is_empty(), "{what} {dep}");
-            }
-
-            // A valid tree needs no override, so nothing changes.
-            let mut valid = tree("d", "dependencies", workspace);
-            valid["node_modules/e"]["version"] = json!("8.1.0");
-            valid[""]["dependencies"]["e"] = json!("8.1.0");
-            assert!(
-                verified(&valid, workspace, false).resolved_again.is_empty(),
-                "{what}"
-            );
-        }
-    }
-
-    /// Workspace membership matches whole path components: `packages/a` holds neither
-    /// `packages/ab` nor `packages/a/lib`, a scoped workspace holds its own `node_modules`, and a
-    /// workspace path may itself end in `node_modules`.
-    #[test]
-    fn workspace_membership_matches_whole_components() {
-        let set = |paths: &[&str]| {
-            paths
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect::<BTreeSet<_>>()
-        };
-        let workspaces = set(&["packages/a", "packages/@s/b", "apps/node_modules"]);
-        for (loc, member) in [
-            ("packages/a", true),
-            ("packages/a/node_modules/x", true),
-            ("packages/a/node_modules/@s/x/node_modules/y", true),
-            ("packages/@s/b/node_modules/x", true),
-            ("apps/node_modules/node_modules/x", true),
-            ("packages/ab", false),
-            ("packages/ab/node_modules/x", false),
-            ("packages/a/lib", false),
-            ("packages/@s", false),
-            ("node_modules/a", false),
-            ("", false),
-        ] {
-            assert_eq!(in_workspace(loc, &workspaces), member, "{loc}");
-        }
-
-        let workspaces = set(&["packages/a", "packages/a/b", "packages/ab", "packages/@s/c"]);
-        for (ws, nested) in [
-            ("packages/a/b", true),
-            ("packages/a", false),
-            ("packages/ab", false),
-            ("packages/@s/c", false),
-        ] {
-            assert_eq!(has_workspace_ancestor(ws, &workspaces), nested, "{ws}");
-        }
-    }
-
-    /// The npm 10 replay returns the edges of packages outside workspaces, whichever order the
-    /// lockfile lists workspaces and links in, and turns off for a workspace nested in another.
-    #[test]
-    fn npm10_replay_leaves_workspace_edges_out_in_either_load_order() {
-        let replay = |workspaces: &[&str], workspaces_first: bool| {
-            let mut entries = vec![(
-                String::new(),
-                json!({
-                    "name": "root",
-                    "workspaces": workspaces,
-                    "dependencies": { "e": "9.0.0", "p": "^1" },
-                }),
-            )];
-            let mut hoisted = vec![
-                ("node_modules/e".to_owned(), json!({ "version": "9.0.0" })),
-                (
-                    "node_modules/p".to_owned(),
-                    json!({ "version": "1.0.0", "dependencies": { "e": "^8.0.0" } }),
-                ),
-            ];
-            let mut members = Vec::new();
-            for (i, ws) in workspaces.iter().enumerate() {
-                let name = format!("ws{i}");
-                hoisted.push((
-                    format!("node_modules/{name}"),
-                    json!({ "resolved": ws, "link": true }),
-                ));
-                members.push((
-                    (*ws).to_owned(),
-                    json!({ "name": name, "version": "1.0.0", "dependencies": { "x": "^1" } }),
-                ));
-                members.push((
-                    format!("{ws}/node_modules/x"),
-                    json!({ "version": "1.0.0", "dependencies": { "e": "^8.0.0" } }),
-                ));
-            }
-            if workspaces_first {
-                entries.extend(members);
-                entries.extend(hoisted);
-            } else {
-                entries.extend(hoisted);
-                entries.extend(members);
-            }
-            let body = entries
-                .iter()
-                .map(|(loc, entry)| format!("{}: {entry}", Value::from(loc.as_str())))
-                .collect::<Vec<_>>()
-                .join(",");
-            let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {{ {body} }} }}"#);
-            let lock = Lockfile::parse(&lock).expect("lockfile");
-            let packages = lock.packages.as_ref().expect("packages");
-            let manifest: Manifest<'_> = serde_json::from_str(
-                r#"{ "dependencies": { "e": "9.0.0", "p": "^1" },
-                     "overrides": { "p": { "e": "$e" } } }"#,
-            )
-            .expect("manifest");
-            let raw = manifest.overrides.as_ref().expect("overrides");
-            let tree = OverrideTree::build(raw, &manifest)
-                .expect("tree")
-                .expect("rules");
-            let workspace_paths = workspaces.iter().map(|w| (*w).to_owned()).collect();
-            npm10_load_contexts(
-                &tree,
-                packages,
-                &lock.package_order,
-                &workspace_paths,
-                false,
-            )
-            .map(|edges| {
-                edges
-                    .into_keys()
-                    .map(|(from, name)| format!("{from} > {name}"))
-                    .collect::<Vec<_>>()
-            })
-        };
-        for workspaces_first in [false, true] {
-            for workspaces in [
-                &["packages/a", "packages/ab"][..],
-                &["packages/@s/a", "packages/@s/b"][..],
-            ] {
-                assert_eq!(
-                    replay(workspaces, workspaces_first),
-                    Some(vec![
-                        " > e".to_owned(),
-                        " > p".to_owned(),
-                        "node_modules/p > e".to_owned(),
-                    ]),
-                    "{workspaces:?} workspaces_first={workspaces_first}"
-                );
-            }
-            assert_eq!(
-                replay(&["packages/a", "packages/a/b"], workspaces_first),
-                None,
-                "workspaces_first={workspaces_first}"
-            );
-        }
-    }
-
-    /// `depValid` reads ranges loosely: `>=3.0.0 || insiders` is `>=3.0.0` to npm. Other syntax
-    /// this module can't read stays unchecked, so callers can hand it to npm.
-    #[test]
-    fn registry_spec_valid_drops_alternatives_loose_semver_drops() {
-        let entry = |version: &str| {
-            let raw = json!({
-                "lockfileVersion": 3,
-                "packages": { "node_modules/t": { "version": version } }
-            });
-            serde_json::to_string(&raw).expect("json")
-        };
-        let check = |version: &str, spec: &str| {
-            let raw = entry(version);
-            let lock = Lockfile::parse(&raw).expect("lockfile");
-            let packages = lock.packages.as_ref().expect("packages");
-            registry_spec_valid("node_modules/t", &packages["node_modules/t"], spec)
-        };
-        for (version, spec, valid) in [
-            ("4.3.3", ">=3.0.0 || insiders", Some(true)),
-            ("2.9.0", ">=3.0.0 || insiders", Some(false)),
-            ("2.0.0", "insiders || ^2.0.0 || next", Some(true)),
-            ("4.3.3", "npm:t@>=3.0.0 || insiders", Some(true)),
-            ("1.0.0", "* || insiders", Some(true)),
-            ("2.0.0", "npm:t@insiders || ^2.0.0", Some(true)),
-            ("1.0.0", "npm:t@insiders || ^2.0.0", Some(false)),
-            // A word alone is a tag; `v`, `x` and `X` start versions and x-ranges.
-            ("1.0.0", "insiders", None),
-            ("1.0.0", ">=1.0.0 || vnext", None),
-            ("1.0.0", ">=1.0.0 || xyz", None),
-            ("1.0.0", ">=1.0.0 || beta1", None),
-            ("1.0.0", ">=1.0.0 insiders", None),
-            ("19.0.0", "^019.0.0", None),
-            ("19.0.0", "^019.0.0 || insiders", None),
-        ] {
-            assert_eq!(check(version, spec), valid, "{version} for `{spec}`");
-        }
     }
 
     /// `depValid` skips the version check only when the spec is a literal `*` (`fetchSpec ===

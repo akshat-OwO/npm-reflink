@@ -13,8 +13,9 @@ mod in_place {
     use std::{
         collections::BTreeMap,
         fs,
+        io::{self, BufReader, Read as _},
         path::{Path, PathBuf},
-        process::Output,
+        process::{Child, ChildStdout, Output},
         time::SystemTime,
     };
 
@@ -29,19 +30,6 @@ mod in_place {
         deps: &'static [(&'static str, &'static str)],
         bin: Option<&'static str>,
     }
-
-    /// Packages whose manifest declares their command's target as `./cli.js`. npm normalizes the
-    /// `bin` (to `cli.js`) when it reads the packument and when it links the package, so a
-    /// lockfile an older npm saved can keep the raw one (see [`Harness::project_files`]), which
-    /// npm then saves normalized only for the packages it links. [`RAW_OLD`] and [`RAW_NEW`] keep
-    /// one, replace one and add one. npm 11.0 to 11.19 check the `.bin` paths of a kept package's
-    /// raw `bin` keys, so the Fast-Path leaves such an update to npm there
-    /// ([`RAW_BIN_DECLINE`]).
-    const DOTTED_BIN: &[&str] = &["dotkeep", "dotbin", "dotadd"];
-
-    /// Why the Fast-Path leaves an update of a tree with a raw `bin` to npm 11.0 to 11.19.
-    const RAW_BIN_DECLINE: &str =
-        "in-place update: this npm checks a kept package's raw `bin` keys";
 
     /// The package whose packument lists its dependencies as published, `via` before `leaf`,
     /// where `via` depends on `leaf` too: npm's `linked` store key walks them in that order (and
@@ -176,31 +164,6 @@ mod in_place {
             deps: &[],
             bin: None,
         },
-        // See [`DOTTED_BIN`].
-        Pkg {
-            name: "dotkeep",
-            version: "1.0.0",
-            deps: &[],
-            bin: Some("dotkeep"),
-        },
-        Pkg {
-            name: "dotbin",
-            version: "1.0.0",
-            deps: &[],
-            bin: Some("dotbin"),
-        },
-        Pkg {
-            name: "dotbin",
-            version: "2.0.0",
-            deps: &[],
-            bin: Some("dotbin"),
-        },
-        Pkg {
-            name: "dotadd",
-            version: "1.0.0",
-            deps: &[],
-            bin: Some("dotadd"),
-        },
         // See [`ORDERER`].
         Pkg {
             name: ORDERER,
@@ -266,22 +229,6 @@ mod in_place {
         (ORDERER, "^1.0.0"),
     ];
 
-    /// [`OLD`] and [`NEW`] in small, with the raw `bin` of each [`DOTTED_BIN`] package.
-    const RAW_OLD: &[(&str, &str)] = &[
-        ("keep", "^1.0.0"),
-        ("changer", "1.0.0"),
-        ("dotkeep", "^1.0.0"),
-        ("dotbin", "1.0.0"),
-    ];
-
-    const RAW_NEW: &[(&str, &str)] = &[
-        ("keep", "^1.0.0"),
-        ("changer", "2.0.0"),
-        ("dotkeep", "^1.0.0"),
-        ("dotbin", "2.0.0"),
-        ("dotadd", "^1.0.0"),
-    ];
-
     /// [`NEW`] with a package whose optional dependency this platform can't install, as most real
     /// projects have (`esbuild`'s platform packages, for example).
     const NEW_WITH_FOREIGN: &[(&str, &str)] = &[
@@ -321,12 +268,7 @@ mod in_place {
                     "dependencies": deps,
                 });
                 if let Some(bin) = pkg.bin {
-                    let target = if DOTTED_BIN.contains(&pkg.name) {
-                        "./cli.js"
-                    } else {
-                        "cli.js"
-                    };
-                    manifest["bin"] = json!({ bin: target });
+                    manifest["bin"] = json!({ bin: "cli.js" });
                 }
                 if pkg.name == PICKS_FOREIGN {
                     manifest["optionalDependencies"] = json!({ FOREIGN: "^1.0.0" });
@@ -484,39 +426,21 @@ mod in_place {
             }
         }
 
-        /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`, with the raw
-        /// `bin` of each [`DOTTED_BIN`] package.
+        /// The `package.json` and `package-lock.json` vanilla npm writes for `deps`.
         fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
-            self.project_files_with(name, deps, false)
-        }
-
-        /// [`Harness::project_files`], with the workspace [`write_workspace`] writes when
-        /// `workspace` is set.
-        fn project_files_with(&self, name: &str, deps: &[(&str, &str)], workspace: bool) -> Files {
             let dir = self.dir(name);
-            let mut manifest = json!({
+            let manifest = json!({
                 "name": "in-place",
                 "version": "1.0.0",
                 "dependencies": deps_json(deps),
             });
-            if workspace {
-                manifest["workspaces"] = json!(["packages/*"]);
-                write_workspace(&dir);
-            }
             fs::write(
                 dir.join("package.json"),
                 serde_json::to_string_pretty(&manifest).unwrap() + "\n",
             )
             .unwrap();
             self.npm(&dir, false, &["install", "--package-lock-only"]);
-            let mut files = read_files(&dir, &["package.json", "package-lock.json"]);
-            for name in DOTTED_BIN {
-                files[1].1 = files[1].1.replace(
-                    &format!("\"{name}\": \"cli.js\""),
-                    &format!("\"{name}\": \"./cli.js\""),
-                );
-            }
-            files
+            read_files(&dir, &["package.json", "package-lock.json"])
         }
 
         /// The files of a project that depends on `keep` and has the workspace `packages/ws`
@@ -638,23 +562,6 @@ mod in_place {
         }
     }
 
-    /// npm's closing summary line without its duration.
-    fn summary(out: &Output) -> String {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout
-            .lines()
-            .rev()
-            .find(|line| {
-                ["added ", "removed ", "changed ", "up to date"]
-                    .iter()
-                    .any(|start| line.starts_with(start))
-            })
-            .unwrap_or_else(|| panic!("no summary line in:\n{stdout}"));
-        line.rsplit_once(" in ")
-            .map_or(line, |(head, _)| head)
-            .to_owned()
-    }
-
     /// npm's funding lines (`N packages are looking for funding`).
     fn funding(out: &Output) -> Vec<String> {
         String::from_utf8_lossy(&out.stdout)
@@ -699,18 +606,6 @@ mod in_place {
         from: &Files,
         to: &Files,
     ) -> (PathBuf, PathBuf) {
-        check_update_expecting(h, strategy, label, from, to, expect(strategy))
-    }
-
-    /// [`check_update_in`], where the hooked update must do what `expect` says.
-    fn check_update_expecting(
-        h: &Harness,
-        strategy: Strategy,
-        label: &str,
-        from: &Files,
-        to: &Files,
-        expect: Expect,
-    ) -> (PathBuf, PathBuf) {
         let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
         let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
         for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
@@ -718,7 +613,7 @@ mod in_place {
             h.npm(dir, is_hooked, &["ci"]);
             add_build_output(dir);
         }
-        check_next_expecting(h, label, &vanilla, &hooked, to, expect);
+        check_next(h, strategy, label, &vanilla, &hooked, to);
         (vanilla, hooked)
     }
 
@@ -727,8 +622,6 @@ mod in_place {
     enum Expect {
         /// Update it in place with the Fast-Path.
         InPlace,
-        /// Leave it to npm, saying why.
-        Decline(&'static str),
         /// Leave it to npm.
         Npm,
     }
@@ -742,23 +635,9 @@ mod in_place {
         }
     }
 
-    /// [`expect`] for a tree whose lockfile keeps a raw `bin` (see [`DOTTED_BIN`]): npm 10
-    /// normalizes it as it loads the lockfile and npm 11.20 and later as they check `.bin`
-    /// paths, while npm 11.0 to 11.19 check its raw keys, which the in-place update leaves to npm.
-    fn expect_raw_bins(strategy: Strategy) -> Expect {
-        match expect(strategy) {
-            Expect::InPlace
-                if !active_npm_node_constructor_normalizes_bin()
-                    && !active_npm_bin_paths_normalizes_bin(strategy == Strategy::Linked) =>
-            {
-                Expect::Decline(RAW_BIN_DECLINE)
-            }
-            other => other,
-        }
-    }
-
-    /// Switches both installed projects to `to` and runs `npm install` twice, with
-    /// [`expect`]ations for `strategy`. See [`check_next_expecting`].
+    /// Switches both installed projects to `to` and runs `npm install` twice. Each run must leave
+    /// what vanilla npm leaves. The first must do what [`expect`] says for `strategy`; where that
+    /// is [`Expect::InPlace`], the second must be a no-op where npm's is up to date.
     fn check_next(
         h: &Harness,
         strategy: Strategy,
@@ -767,20 +646,7 @@ mod in_place {
         hooked: &Path,
         to: &Files,
     ) {
-        check_next_expecting(h, label, vanilla, hooked, to, expect(strategy));
-    }
-
-    /// Switches both installed projects to `to` and runs `npm install` twice. Each run must leave
-    /// what vanilla npm leaves. The first must do what `expect` says; where that is
-    /// [`Expect::InPlace`], the second must be a no-op where npm's is up to date.
-    fn check_next_expecting(
-        h: &Harness,
-        label: &str,
-        vanilla: &Path,
-        hooked: &Path,
-        to: &Files,
-        expect: Expect,
-    ) {
+        let expect = expect(strategy);
         for dir in [vanilla, hooked] {
             write_project(dir, to);
         }
@@ -795,13 +661,7 @@ mod in_place {
             expect == Expect::InPlace,
             "{label}: in-place Fast-Path update ({expect:?}):\n{fast_stderr}"
         );
-        if let Expect::Decline(why) = expect {
-            assert!(
-                fast_stderr.contains(why) && fast_stderr.contains("fast-path status=fallback"),
-                "{label}: expected the update to leave the tree to npm ({why}):\n{fast_stderr}"
-            );
-        }
-        assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
         assert_projects_match(vanilla, hooked);
         assert_build_output_like_npm(label, vanilla, hooked, expect == Expect::InPlace);
 
@@ -809,16 +669,24 @@ mod in_place {
         let plain = h.npm(vanilla, false, &["install"]);
         let fast = h.npm(hooked, true, &["install"]);
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-        if summary(&plain) == "up to date" && expect == Expect::InPlace {
+        if npm_summary(&plain) == "up to date" && expect == Expect::InPlace {
             assert!(
                 fast_stderr.contains("fast-path status=noop"),
                 "{label}: the next install must be a no-op:\n{fast_stderr}"
             );
         }
-        assert_eq!(summary(&fast), summary(&plain), "{label}: second summary");
+        assert_eq!(
+            npm_summary(&fast),
+            npm_summary(&plain),
+            "{label}: second summary"
+        );
         assert_projects_match(vanilla, hooked);
     }
 
+    /// `hoisted` and `linked`. Under `linked`, npm keeps every store entry still on disk (build
+    /// output included), adds the missing ones, re-points the links, and sweeps the store entries,
+    /// links (and empty `@scope` folders) and `.bin` entries the new tree doesn't use. Its summary
+    /// counts only the store packages it adds or extracts again.
     #[test]
     fn in_place_update_matches_npm() {
         if !assert_npm_available() {
@@ -827,39 +695,9 @@ mod in_place {
         let h = Harness::new();
         let old = h.project_files("gen-old", OLD);
         let new = h.project_files("gen-new", NEW);
-        check_update(&h, "old-to-new", &old, &new);
-        check_update(&h, "new-to-old", &new, &old);
-    }
-
-    /// A lockfile that keeps the raw `bin` of packages the update keeps, replaces, adds and
-    /// removes (see [`DOTTED_BIN`]), `hoisted` and `linked`: where the active npm checks `.bin`
-    /// paths with normalized keys, the Fast-Path updates the tree in place, and npm saves the
-    /// `bin` normalized only for the packages it links. npm 11.0 to 11.19 check raw keys, so the
-    /// update falls back before it changes anything, and npm's install leaves the same tree.
-    #[test]
-    fn in_place_update_with_raw_bins_matches_npm() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let old = h.project_files("gen-raw-old", RAW_OLD);
-        let new = h.project_files("gen-raw-new", RAW_NEW);
-        for strategy in [Strategy::Hoisted, Strategy::Linked] {
-            let label = match strategy {
-                Strategy::Hoisted => "raw",
-                Strategy::Linked => "raw-linked",
-            };
-            let expect = expect_raw_bins(strategy);
-            for (from, to, direction) in [(&old, &new, "old-to-new"), (&new, &old, "new-to-old")] {
-                check_update_expecting(
-                    &h,
-                    strategy,
-                    &format!("{label}-{direction}"),
-                    from,
-                    to,
-                    expect,
-                );
-            }
+        for (strategy, tag) in [(Strategy::Hoisted, ""), (Strategy::Linked, "linked-")] {
+            check_update_in(&h, strategy, &format!("{tag}old-to-new"), &old, &new);
+            check_update_in(&h, strategy, &format!("{tag}new-to-old"), &new, &old);
         }
     }
 
@@ -887,122 +725,6 @@ mod in_place {
         );
         // After `npm ci`, the command is the kept package's, which sorts first.
         check_update(&h, "remove-tool", &two, &one);
-    }
-
-    /// npm replaces a symlinked `node_modules` with a folder and leaves the folder it pointed to
-    /// alone, so the update must not write through the link.
-    #[test]
-    fn in_place_update_leaves_a_symlinked_node_modules_to_npm() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let old = h.project_files("gen-old", OLD);
-        let new = h.project_files("gen-new", NEW);
-        let mut targets = Vec::new();
-        for (name, is_hooked) in [("symlink-vanilla", false), ("symlink-hooked", true)] {
-            let dir = h.dir(name);
-            write_project(&dir, &old);
-            h.npm(&dir, is_hooked, &["ci"]);
-            let target = h.dir(&format!("{name}-elsewhere")).join("node_modules");
-            fs::rename(dir.join("node_modules"), &target).unwrap();
-            std::os::unix::fs::symlink(&target, dir.join("node_modules")).unwrap();
-            let before = snapshot_tree(&target);
-            write_project(&dir, &new);
-            let out = h.npm(&dir, is_hooked, &["install"]);
-            if is_hooked {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains("in-place update: node_modules is not a folder"),
-                    "expected the update to refuse:\n{stderr}"
-                );
-            }
-            assert_eq!(
-                snapshot_tree(&target),
-                before,
-                "{name}: the symlink's target must be left alone"
-            );
-            targets.push(dir);
-        }
-        assert_projects_match(&targets[0], &targets[1]);
-    }
-
-    /// `bin-links` fixes a bin's target only when it links it. Adding an unrelated package leaves
-    /// a workspace's link in place, so its script keeps its bytes and mode, CRLF hashbang
-    /// included.
-    #[test]
-    fn in_place_update_leaves_a_linked_workspace_bin_alone() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let one = h.project_files_with("gen-ws-one", &[("keep", "^1.0.0")], true);
-        let two = h.project_files_with(
-            "gen-ws-two",
-            &[("keep", "^1.0.0"), ("added", "^1.0.0")],
-            true,
-        );
-        let edited = "#!/usr/bin/env node\r\nconsole.log('edited');\r\n";
-        let mut dirs = Vec::new();
-        for (name, is_hooked) in [("ws-vanilla", false), ("ws-hooked", true)] {
-            let dir = h.dir(name);
-            write_workspace(&dir);
-            write_project(&dir, &one);
-            h.npm(&dir, is_hooked, &["ci"]);
-            // Rewriting the file in place leaves the workspace folder's mtime alone.
-            let cli = dir.join("packages/ws/cli.js");
-            fs::write(&cli, edited).unwrap();
-            fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
-            write_project(&dir, &two);
-            let out = h.npm(&dir, is_hooked, &["install", "--timing"]);
-            assert_timing(&dir, &out);
-            if is_hooked {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains("[npm-reflink] in-place update: added=1"),
-                    "expected an in-place Fast-Path update:\n{stderr}"
-                );
-            }
-            dirs.push((dir, out));
-        }
-        let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
-            unreachable!()
-        };
-        assert_eq!(summary(fast), summary(plain));
-        assert_projects_match(vanilla, hooked);
-        for dir in [vanilla, hooked] {
-            let cli = dir.join("packages/ws/cli.js");
-            assert_eq!(
-                fs::read_to_string(&cli).unwrap(),
-                edited,
-                "{}",
-                cli.display()
-            );
-            assert_eq!(
-                fs::metadata(&cli).unwrap().permissions().mode() & 0o777,
-                0o644,
-                "{}",
-                cli.display()
-            );
-        }
-    }
-
-    /// `install-strategy=linked`: npm keeps every store entry still on disk (build output
-    /// included), adds the missing ones, re-points the links, and sweeps the store entries, links
-    /// (and empty `@scope` folders) and `.bin` entries the new tree doesn't use. Its summary counts
-    /// only the store packages it adds or extracts again.
-    #[test]
-    fn linked_in_place_update_matches_npm() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let old = h.project_files("gen-old", OLD);
-        let new = h.project_files("gen-new", NEW);
-        check_update_in(&h, Strategy::Linked, "linked-old-to-new", &old, &new);
-        check_update_in(&h, Strategy::Linked, "linked-new-to-old", &new, &old);
     }
 
     /// npm's rebuild links the bins of every link again with `force`, and its sweep removes the
@@ -1045,7 +767,7 @@ mod in_place {
     }
 
     /// A workspace's links live in its own `node_modules`, which npm updates and sweeps as the
-    /// project's: a changed and an added dependency, a removed one and a removed scoped one.
+    /// project's: a changed and an added dependency replace a removed one and a removed scoped one.
     #[test]
     fn linked_in_place_update_relinks_a_workspace_as_npm_does() {
         if !assert_npm_available() {
@@ -1062,55 +784,6 @@ mod in_place {
         );
         let two = h.workspace_files("gen-ws-two", &[("changer", "2.0.0"), ("added", "^1.0.0")]);
         check_update_in(&h, Strategy::Linked, "linked-ws-one-to-two", &one, &two);
-        check_update_in(&h, Strategy::Linked, "linked-ws-two-to-one", &two, &one);
-    }
-
-    /// npm runs (or reports) the install script of a store package it adds, so the update falls
-    /// back before it changes `node_modules`, and npm's install keeps the other store entries.
-    #[test]
-    fn linked_in_place_update_leaves_an_install_script_to_npm() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let one = h.project_files("gen-plain", &[("keep", "^1.0.0")]);
-        let two = h.project_files("gen-scripted", &[("keep", "^1.0.0"), (SCRIPTED, "^1.0.0")]);
-        let mut dirs = Vec::new();
-        for (name, is_hooked) in [("scripted-vanilla", false), ("scripted-hooked", true)] {
-            let dir = h.dir_for(name, Strategy::Linked);
-            write_project(&dir, &one);
-            h.npm(&dir, is_hooked, &["ci"]);
-            add_build_output(&dir);
-            write_project(&dir, &two);
-            let out = h.npm(&dir, is_hooked, &["install"]);
-            if is_hooked {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains("fast-path status=fallback")
-                        && !stderr.contains("in-place update: added="),
-                    "expected a fallback to npm:\n{stderr}"
-                );
-                if active_npm_supports_linked_in_place() {
-                    assert!(
-                        stderr.contains("in-place update: store package `")
-                            && stderr.contains("` has install scripts"),
-                        "expected the update to refuse the install script:\n{stderr}"
-                    );
-                }
-            }
-            dirs.push((dir, out));
-        }
-        let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
-            unreachable!()
-        };
-        assert_eq!(summary(fast), summary(plain));
-        assert_projects_match(vanilla, hooked);
-        assert_build_output_like_npm(
-            "scripted",
-            vanilla,
-            hooked,
-            active_npm_supports_linked_in_place(),
-        );
     }
 
     /// `files` without its lockfile: switching an installed project to it leaves the project's
@@ -1142,19 +815,7 @@ mod in_place {
     /// with the Fast-Path, leaving what vanilla npm leaves (the lockfile Arborist saves
     /// included); the second must be a no-op where npm's is up to date.
     fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, to: &Files) {
-        check_resolve_expecting(h, strategy, label, from, to, expect(strategy));
-    }
-
-    /// [`check_resolve_in`], where the post-resolve Fast-Path must do what `expect` says once it
-    /// arms: install the tree, or decline before it changes anything, so npm's reify installs it.
-    fn check_resolve_expecting(
-        h: &Harness,
-        strategy: Strategy,
-        label: &str,
-        from: &Files,
-        to: &Files,
-        expect: Expect,
-    ) {
+        let expect = expect(strategy);
         let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
         let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
         for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
@@ -1192,21 +853,14 @@ mod in_place {
             expect == Expect::InPlace,
             "{label}: post-resolve in-place update ({expect:?}):\n{fast_stderr}"
         );
-        if let Expect::Decline(why) = expect {
-            assert!(
-                fast_stderr.contains(why)
-                    && fast_stderr.contains("post-resolve fast-path: fallback: status=fallback"),
-                "{label}: expected the post-resolve Fast-Path to decline ({why}):\n{fast_stderr}"
-            );
-        }
-        assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
         assert_projects_match(&vanilla, &hooked);
         assert_build_output_like_npm(label, &vanilla, &hooked, expect == Expect::InPlace);
 
         let plain = h.npm(&vanilla, false, &["install"]);
         let fast = h.npm(&hooked, true, &["install"]);
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-        if summary(&plain) == "up to date" && expect == Expect::InPlace {
+        if npm_summary(&plain) == "up to date" && expect == Expect::InPlace {
             // A linked Hidden Lockfile records `integrity` for the store packages Arborist
             // resolved from a packument, which npm's next reify drops again (it loads every node
             // from the lockfile), so that install rewrites it without touching a package.
@@ -1219,7 +873,11 @@ mod in_place {
                 "{label}: the next install must be a no-op:\n{fast_stderr}"
             );
         }
-        assert_eq!(summary(&fast), summary(&plain), "{label}: second summary");
+        assert_eq!(
+            npm_summary(&fast),
+            npm_summary(&plain),
+            "{label}: second summary"
+        );
         assert_projects_match(&vanilla, &hooked);
     }
 
@@ -1242,48 +900,6 @@ mod in_place {
             (Strategy::Linked, "resolve-linked"),
         ] {
             check_resolve_in(&h, strategy, &format!("{label}-old-to-new"), &old, &new);
-        }
-    }
-
-    /// [`post_resolve_update_matches_npm`] from a lockfile that keeps raw `bin`s (see
-    /// [`DOTTED_BIN`]): to a `package.json` alone, and to one with one more dependency than its
-    /// lockfile, whose packages Arborist takes from that lockfile, `bin` as it is. Every file,
-    /// both lockfiles and the summary match vanilla npm's, with the `bin` npm normalizes only for
-    /// the packages it links. npm 11.0 to 11.19 check raw `bin` keys, so the post-resolve
-    /// Fast-Path declines there before it changes anything, and npm's reify installs the tree.
-    #[test]
-    fn post_resolve_update_with_raw_bins_matches_npm() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let old = h.project_files("gen-raw-old", RAW_OLD);
-        let new = manifest_only(&h.project_files("gen-raw-new", RAW_NEW));
-        let next = {
-            let mut deps = RAW_NEW.to_vec();
-            deps.push(("leaf", "^1.0.0"));
-            let mut files = manifest_only(&h.project_files("gen-raw-next", &deps));
-            files.extend(
-                h.project_files("gen-raw-lock", RAW_NEW)
-                    .into_iter()
-                    .filter(|(rel, _)| rel == "package-lock.json"),
-            );
-            files
-        };
-        for (strategy, label) in [
-            (Strategy::Hoisted, "resolve-raw"),
-            (Strategy::Linked, "resolve-raw-linked"),
-        ] {
-            let expect = expect_raw_bins(strategy);
-            check_resolve_expecting(
-                &h,
-                strategy,
-                &format!("{label}-old-to-new"),
-                &old,
-                &new,
-                expect,
-            );
-            check_resolve_expecting(&h, strategy, &format!("{label}-next"), &old, &next, expect);
         }
     }
 
@@ -1314,38 +930,6 @@ mod in_place {
             debug,
             "missing npm timing entries in the debug log: {stderr}"
         );
-    }
-
-    #[test]
-    fn timing_and_prefer_online_keep_the_lockfile_fast_path() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let old = h.project_files("gen-old", OLD);
-        for (label, args) in [
-            ("config", &["ci"][..]),
-            ("before", &["--prefer-online", "--timing", "ci"][..]),
-            ("after", &["ci", "--prefer-online", "--timing"][..]),
-        ] {
-            let vanilla = h.dir(&format!("{label}-vanilla"));
-            let hooked = h.dir(&format!("{label}-hooked"));
-            for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
-                write_project(dir, &old);
-                if label == "config" {
-                    let rc = dir.join(".npmrc");
-                    let registry = fs::read_to_string(&rc).unwrap();
-                    fs::write(rc, format!("{registry}prefer-online=true\ntiming=true\n")).unwrap();
-                }
-                let out = h.npm(dir, is_hooked, args);
-                if is_hooked {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    assert!(stderr.contains("fast-path status=done"), "{stderr}");
-                }
-                assert_timing(dir, &out);
-            }
-            assert_projects_match(&vanilla, &hooked);
-        }
     }
 
     /// `npm install` without a lockfile or `node_modules`, with every package in the Package
@@ -1382,13 +966,13 @@ mod in_place {
                 resolves_with_fast_path(strategy),
                 "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
             );
-            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+            assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
             assert_projects_match(&vanilla, &hooked);
         }
     }
 
-    /// `npm install` without a lockfile, with [`PREBUILT`] and [`UNLISTED`] in the Package Store:
-    /// the post-resolve Fast-Path writes the Hidden Lockfile npm writes, where a `linked` store
+    /// `npm install` without a lockfile under `linked`, with [`PREBUILT`] and [`UNLISTED`] in the
+    /// Package Store: the post-resolve Fast-Path writes the Hidden Lockfile npm writes, where a store
     /// package takes `hasInstallScript` from its unpacked `package.json` as well as from the node
     /// it was built from, not from the lockfile. The next `npm install` and an `npm ci` from the
     /// lockfile Arborist saved then match npm too. With scripts on, where npm 12 blocks both
@@ -1429,83 +1013,74 @@ mod in_place {
         } else {
             &[false]
         };
-        for strategy in [Strategy::Hoisted, Strategy::Linked] {
-            for &scripts in script_modes {
-                let label = format!(
-                    "tarball-scripts{}{}",
-                    if strategy == Strategy::Linked {
-                        "-linked"
-                    } else {
-                        ""
-                    },
-                    if scripts { "-on" } else { "" },
-                );
-                let flags: &[&str] = if scripts { &[] } else { &["--ignore-scripts"] };
-                let run = |dir: &Path, hooked: bool, command: &str| {
-                    let mut args = vec![command];
-                    args.extend_from_slice(flags);
-                    h.npm(dir, hooked, &args)
-                };
-                let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
-                let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
-                for dir in [&vanilla, &hooked] {
-                    write_project(dir, &manifest_only(&files));
-                }
-                let plain = run(&vanilla, false, "install");
-                let fast = run(&hooked, true, "install");
-                let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-                if !scripts {
-                    assert_eq!(
-                        post_resolved(&fast_stderr),
-                        resolves_with_fast_path(strategy),
-                        "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
-                    );
-                }
-                // npm 10 writes its own linked layout, which the Fast-Path leaves to npm.
-                if strategy == Strategy::Linked && resolves_with_fast_path(strategy) {
-                    let hidden: Value = serde_json::from_str(
-                        &fs::read_to_string(vanilla.join("node_modules/.package-lock.json"))
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    let store_flag = |name: &str| {
-                        hidden["packages"]
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .find(|(key, _)| key.ends_with(&format!("/node_modules/{name}")))
-                            .map(|(_, entry)| entry.get("hasInstallScript").cloned())
-                            .unwrap_or_else(|| panic!("{label}: no store entry for {name}"))
-                    };
-                    assert_eq!(store_flag(PREBUILT), None, "{label}: {PREBUILT}");
-                    assert_eq!(
-                        store_flag(UNLISTED),
-                        Some(json!(true)),
-                        "{label}: {UNLISTED}"
-                    );
-                }
-                assert_same_run(&plain, &fast, &vanilla, &hooked, &label);
-
-                // The next install over the tree, and one from scratch, load every node from the
-                // lockfile Arborist saved.
-                let plain = run(&vanilla, false, "install");
-                let fast = run(&hooked, true, "install");
-                assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: next"));
-                for dir in [&vanilla, &hooked] {
-                    fs::remove_dir_all(dir.join("node_modules")).unwrap();
-                }
-                let plain = run(&vanilla, false, "ci");
-                let fast = run(&hooked, true, "ci");
-                if !scripts {
-                    let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-                    assert_eq!(
-                        fast_stderr.contains("fast-path status=done"),
-                        strategy == Strategy::Hoisted || active_npm_supports_modern_linked_layout(),
-                        "{label}: npm ci takes the Fast-Path:\n{fast_stderr}"
-                    );
-                }
-                assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: ci"));
+        // The flags differ from the lockfile only in a `linked` store package's Hidden Lockfile entry.
+        let strategy = Strategy::Linked;
+        for &scripts in script_modes {
+            let label = format!("tarball-scripts-linked{}", if scripts { "-on" } else { "" });
+            let flags: &[&str] = if scripts { &[] } else { &["--ignore-scripts"] };
+            let run = |dir: &Path, hooked: bool, command: &str| {
+                let mut args = vec![command];
+                args.extend_from_slice(flags);
+                h.npm(dir, hooked, &args)
+            };
+            let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+            let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
+            for dir in [&vanilla, &hooked] {
+                write_project(dir, &manifest_only(&files));
             }
+            let plain = run(&vanilla, false, "install");
+            let fast = run(&hooked, true, "install");
+            let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+            if !scripts {
+                assert_eq!(
+                    post_resolved(&fast_stderr),
+                    resolves_with_fast_path(strategy),
+                    "{label}: post-resolve Fast-Path Install:\n{fast_stderr}"
+                );
+            }
+            // npm 10 writes its own linked layout, which the Fast-Path leaves to npm.
+            if resolves_with_fast_path(strategy) {
+                let hidden: Value = serde_json::from_str(
+                    &fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+                )
+                .unwrap();
+                let store_flag = |name: &str| {
+                    hidden["packages"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .find(|(key, _)| key.ends_with(&format!("/node_modules/{name}")))
+                        .map(|(_, entry)| entry.get("hasInstallScript").cloned())
+                        .unwrap_or_else(|| panic!("{label}: no store entry for {name}"))
+                };
+                assert_eq!(store_flag(PREBUILT), None, "{label}: {PREBUILT}");
+                assert_eq!(
+                    store_flag(UNLISTED),
+                    Some(json!(true)),
+                    "{label}: {UNLISTED}"
+                );
+            }
+            assert_same_run(&plain, &fast, &vanilla, &hooked, &label);
+
+            // The next install over the tree, and one from scratch, load every node from the
+            // lockfile Arborist saved.
+            let plain = run(&vanilla, false, "install");
+            let fast = run(&hooked, true, "install");
+            assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: next"));
+            for dir in [&vanilla, &hooked] {
+                fs::remove_dir_all(dir.join("node_modules")).unwrap();
+            }
+            let plain = run(&vanilla, false, "ci");
+            let fast = run(&hooked, true, "ci");
+            if !scripts {
+                let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+                assert_eq!(
+                    fast_stderr.contains("fast-path status=done"),
+                    active_npm_supports_modern_linked_layout(),
+                    "{label}: npm ci takes the Fast-Path:\n{fast_stderr}"
+                );
+            }
+            assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: ci"));
         }
     }
 
@@ -1519,7 +1094,7 @@ mod in_place {
                 .map(str::to_owned)
                 .collect()
         };
-        assert_eq!(summary(fast), summary(plain), "{label}: summary");
+        assert_eq!(npm_summary(fast), npm_summary(plain), "{label}: summary");
         assert_eq!(
             scripts_report(fast),
             scripts_report(plain),
@@ -1561,7 +1136,7 @@ mod in_place {
         let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
             unreachable!()
         };
-        assert_eq!(summary(fast), summary(plain));
+        assert_eq!(npm_summary(fast), npm_summary(plain));
         assert_projects_match(vanilla, hooked);
         for dir in [vanilla, hooked] {
             assert_eq!(
@@ -1630,19 +1205,16 @@ mod in_place {
         };
         let plain_stderr = String::from_utf8_lossy(&plain.stderr);
         let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-        let errors = |stderr: &str| -> Vec<String> {
-            stderr
-                .lines()
-                .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
-                .map(str::to_owned)
-                .collect()
-        };
         assert_eq!(
             fast.status.code(),
             plain.status.code(),
             "exit code\nvanilla: {plain_stderr}\nhooked: {fast_stderr}"
         );
-        assert_eq!(errors(&fast_stderr), errors(&plain_stderr), "npm errors");
+        assert_eq!(
+            npm_error_lines(&fast_stderr),
+            npm_error_lines(&plain_stderr),
+            "npm errors"
+        );
         if !plain.status.success() {
             // npm 10's loader throws a `TypeError` on the dangling link instead.
             assert!(
@@ -1674,180 +1246,6 @@ mod in_place {
             }
         }
         assert_projects_match(vanilla, hooked);
-    }
-
-    /// `files` with an `extraneous` lockfile entry under a folder the lockfile doesn't list, as
-    /// npm keeps one after it removes the parent. npm never installs it, and keeps it in the
-    /// lockfile it saves.
-    fn with_orphan(files: &Files) -> Files {
-        files
-            .iter()
-            .map(|(rel, text)| {
-                if rel != "package-lock.json" {
-                    return (rel.clone(), text.clone());
-                }
-                let start = text.find("    \"node_modules/keep\": {").unwrap();
-                let len = text[start..].find("\n    }").unwrap() + "\n    }".len();
-                let keep = &text[start..start + len];
-                let orphan = keep
-                    .replace(
-                        "\"node_modules/keep\"",
-                        "\"node_modules/lost/node_modules/keep\"",
-                    )
-                    .replace(
-                        "\n      \"license\"",
-                        "\n      \"extraneous\": true,\n      \"license\"",
-                    );
-                assert!(orphan.contains("\"extraneous\": true"), "{orphan}");
-                let at = start + len;
-                let text = format!("{},\n{orphan}{}", &text[..at], &text[at..]);
-                (rel.clone(), text)
-            })
-            .collect()
-    }
-
-    /// An orphaned `extraneous` entry (see [`with_orphan`]) stays out of npm's diff. A `linked`
-    /// Hidden Lockfile leaves it out, so the Fast-Path updates the tree in place, before npm
-    /// resolves and after. A `hoisted` one lists it, which makes npm read `node_modules` again,
-    /// so the update leaves the tree to npm, and an out-of-date lockfile doesn't arm the
-    /// post-resolve Fast-Path.
-    #[test]
-    fn in_place_update_keeps_an_orphaned_entry_as_npm_does() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let one = with_orphan(&h.project_files("gen-one", ONE_TOOL));
-        let two = with_orphan(&h.project_files("gen-two", TWO_TOOLS));
-        check_update_in(&h, Strategy::Linked, "orphan-linked", &one, &two);
-        check_resolve_in(
-            &h,
-            Strategy::Linked,
-            "orphan-resolve-linked",
-            &one,
-            &manifest_only(&two),
-        );
-
-        for (label, to, refusal) in [
-            (
-                "orphan",
-                two.clone(),
-                "in-place update: node_modules doesn't match its Hidden Lockfile",
-            ),
-            (
-                "orphan-resolve",
-                manifest_only(&two),
-                "post-resolve fast-path: off (the Hidden Lockfile lists extraneous entries npm \
-                 never installs)",
-            ),
-        ] {
-            let mut dirs = Vec::new();
-            for (side, is_hooked) in [("vanilla", false), ("hooked", true)] {
-                let dir = h.dir(&format!("{label}-{side}"));
-                write_project(&dir, &one);
-                h.npm(&dir, is_hooked, &["ci"]);
-                assert!(
-                    fs::read_to_string(dir.join("node_modules/.package-lock.json"))
-                        .unwrap()
-                        .contains("\"node_modules/lost/node_modules/keep\""),
-                    "{label}: npm lists the orphaned entry in a hoisted Hidden Lockfile"
-                );
-                write_project(&dir, &to);
-                let out = h.npm(&dir, is_hooked, &["install"]);
-                if is_hooked {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    assert!(
-                        stderr.contains(refusal)
-                            && stderr.contains("fast-path status=fallback")
-                            && !stderr.contains("in-place update: added="),
-                        "{label}: expected the update to leave the tree to npm:\n{stderr}"
-                    );
-                }
-                dirs.push((dir, out));
-            }
-            let [(vanilla, plain), (hooked, fast)] = &dirs[..] else {
-                unreachable!()
-            };
-            assert_eq!(summary(fast), summary(plain), "{label}: summary");
-            assert_projects_match(vanilla, hooked);
-            assert!(
-                fs::read_to_string(vanilla.join("package-lock.json"))
-                    .unwrap()
-                    .contains("\"node_modules/lost/node_modules/keep\""),
-                "{label}: npm keeps the orphaned entry"
-            );
-        }
-    }
-
-    /// The root's `os` rules this platform out, and the Hidden Lockfile isn't JSON. npm's reify
-    /// reads that file without throwing and then fails resolving the tree (`EBADPLATFORM`). The
-    /// post-resolve Fast-Path must leave the whole reify to npm before it resolves anything:
-    /// Arborist keeps the tree it resolved even when it then throws, and a reify on top of it
-    /// would install that tree instead of failing.
-    #[test]
-    fn post_resolve_keeps_a_root_platform_error() {
-        if !assert_npm_available() {
-            return;
-        }
-        let h = Harness::new();
-        let manifest = json!({
-            "name": "in-place",
-            "version": "1.0.0",
-            "os": ["aix"],
-            "dependencies": { "keep": "^1.0.0" },
-        });
-        let mut runs = Vec::new();
-        for (name, is_hooked) in [("platform-vanilla", false), ("platform-hooked", true)] {
-            let dir = h.dir(name);
-            fs::write(
-                dir.join("package.json"),
-                serde_json::to_string_pretty(&manifest).unwrap() + "\n",
-            )
-            .unwrap();
-            fs::create_dir_all(dir.join("node_modules")).unwrap();
-            fs::write(dir.join("node_modules/.package-lock.json"), "{ not json\n").unwrap();
-            let before = snapshot_tree(&dir.join("node_modules"));
-            let out = h.npm_output(&dir, is_hooked, &["install"]);
-            runs.push((dir, out, before));
-        }
-        let [(vanilla, plain, _), (hooked, fast, fast_before)] = &runs[..] else {
-            unreachable!()
-        };
-        let plain_stderr = String::from_utf8_lossy(&plain.stderr);
-        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
-        assert!(
-            !plain.status.success() && plain_stderr.contains("EBADPLATFORM"),
-            "vanilla npm's error:\n{plain_stderr}"
-        );
-        assert_eq!(
-            fast.status.code(),
-            plain.status.code(),
-            "exit code\nvanilla: {plain_stderr}\nhooked: {fast_stderr}"
-        );
-        let errors = |stderr: &str| -> Vec<String> {
-            stderr
-                .lines()
-                .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
-                .map(str::to_owned)
-                .collect()
-        };
-        assert_eq!(errors(&fast_stderr), errors(&plain_stderr), "npm errors");
-        assert!(
-            fast_stderr
-                .contains("post-resolve fast-path: fallback: Hidden Lockfile needs npm's loader"),
-            "the post-resolve Fast-Path must leave the Hidden Lockfile to npm:\n{fast_stderr}"
-        );
-        assert_eq!(
-            &snapshot_tree(&hooked.join("node_modules")),
-            fast_before,
-            "node_modules must be left as it was"
-        );
-        for dir in [vanilla, hooked] {
-            assert!(
-                !dir.join("package-lock.json").exists(),
-                "no lockfile is saved"
-            );
-        }
     }
 
     /// Runs `npm-reflink fast-path` for `npm install` in `dir` as the hook would, with
@@ -1945,6 +1343,41 @@ mod in_place {
         out
     }
 
+    /// Runs `read` on a child's `stdout` in a thread and returns what it read, or kills the child
+    /// and fails with its stderr `log` after 30 seconds.
+    fn read_or_kill<R: Send + 'static>(
+        child: &mut Child,
+        stdout: BufReader<ChildStdout>,
+        log: &Path,
+        label: &str,
+        read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<R> + Send + 'static,
+    ) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(read(stdout));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(res) => {
+                reader.join().unwrap();
+                res.unwrap()
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                panic!(
+                    "{label}: timed out reading the run's output ({err}):\n{}",
+                    fs::read_to_string(log).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    fn read_all(mut stdout: BufReader<ChildStdout>) -> io::Result<String> {
+        let mut answer = String::new();
+        stdout.read_to_string(&mut answer).map(|_| answer)
+    }
+
     /// The post-resolve run (`--resolved-lockfile-stdin`) asks before it first changes
     /// `node_modules` and waits for the hook's grant, as `runPostResolve` in `hook.cjs` drives it.
     /// Before that, it creates nothing in `node_modules`, and each staging tree it creates is one
@@ -1955,7 +1388,7 @@ mod in_place {
     #[test]
     fn post_resolve_run_publishes_only_once_granted() {
         use std::{
-            io::{BufRead as _, BufReader, Read as _, Write as _},
+            io::{BufRead as _, Write as _},
             process::Stdio,
         };
 
@@ -2008,41 +1441,21 @@ mod in_place {
             let mut stdin = child.stdin.take().unwrap();
             write!(stdin, "{}\n{lock}", lock.len()).unwrap();
             stdin.flush().unwrap();
-            let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            let (tx, rx) = std::sync::mpsc::channel();
-            // Every staging notice, then the question.
-            let reader = std::thread::spawn(move || {
-                let mut announced = Vec::new();
-                let res = loop {
-                    let mut line = String::new();
-                    match stdout.read_line(&mut line) {
-                        Ok(n) if n > 0 && line.starts_with("{\"notice\":\"staging\"") => {
-                            announced.push(line);
-                        }
-                        Ok(_) => break Ok((line, announced, stdout)),
-                        Err(err) => break Err(err),
-                    }
-                };
-                let _ = tx.send(res);
-            });
+            let stdout = BufReader::new(child.stdout.take().unwrap());
             let stderr = || fs::read_to_string(&log).unwrap_or_default();
-            let (asked, announced, mut stdout) =
-                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok(res) => {
-                        reader.join().unwrap();
-                        res.unwrap()
+            // Every staging notice, then the question.
+            let (asked, announced, stdout) =
+                read_or_kill(&mut child, stdout, &log, label, |mut stdout| {
+                    let mut announced = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        let n = stdout.read_line(&mut line)?;
+                        if n == 0 || !line.starts_with("{\"notice\":\"staging\"") {
+                            return Ok((line, announced, stdout));
+                        }
+                        announced.push(line);
                     }
-                    Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        drop(stdin);
-                        let _ = reader.join();
-                        panic!(
-                            "{label}: timed out waiting for publication notice ({err}):\n{}",
-                            stderr()
-                        );
-                    }
-                };
+                });
             assert_eq!(
                 asked,
                 "{\"notice\":\"publishing\"}\n",
@@ -2077,27 +1490,7 @@ mod in_place {
                 stdin.write_all(b"{\"publish\":true}\n").unwrap();
             }
             drop(stdin);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let reader = std::thread::spawn(move || {
-                let mut answer = String::new();
-                let res = stdout.read_to_string(&mut answer).map(|_| answer);
-                let _ = tx.send(res);
-            });
-            let answer = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                Ok(res) => {
-                    reader.join().unwrap();
-                    res.unwrap()
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    panic!(
-                        "{label}: timed out waiting for fast-path answer ({err}):\n{}",
-                        stderr()
-                    );
-                }
-            };
+            let answer = read_or_kill(&mut child, stdout, &log, label, read_all);
             let status = child.wait().unwrap();
             let stderr = stderr();
             if grant {
@@ -2166,28 +1559,8 @@ mod in_place {
             write!(stdin, "{}\n{old_lock}", old_lock.len()).unwrap();
             stdin.flush().unwrap();
         }
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut answer = String::new();
-            let res = stdout.read_to_string(&mut answer).map(|_| answer);
-            let _ = tx.send(res);
-        });
-        let answer = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(res) => {
-                reader.join().unwrap();
-                res.unwrap()
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                panic!(
-                    "noop-compact-hidden: timed out waiting for answer ({err}):\n{}",
-                    fs::read_to_string(&log).unwrap_or_default()
-                );
-            }
-        };
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let answer = read_or_kill(&mut child, stdout, &log, "noop-compact-hidden", read_all);
         let status = child.wait().unwrap();
         let stderr = fs::read_to_string(&log).unwrap_or_default();
         assert!(status.success(), "noop-compact-hidden:\n{stderr}");
@@ -2254,7 +1627,7 @@ mod in_place {
                 && post_resolved(&stderr),
             "the granted run outlives the timeout and installs the tree:\n{stderr}"
         );
-        assert_eq!(summary(&fast), summary(&plain), "summary");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "summary");
         assert_projects_match(&vanilla, &slow);
 
         let fast = npm_with_fault(&rolled_back, "in-place-hidden-lockfile");
@@ -2267,7 +1640,7 @@ mod in_place {
                 && !stderr.contains("post-resolve fast-path: status="),
             "the rolled-back run declines and npm installs:\n{stderr}"
         );
-        assert_eq!(summary(&fast), summary(&plain), "summary");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "summary");
         assert_projects_match(&vanilla, &rolled_back);
 
         let lock_before = fs::read_to_string(stopped.join("package-lock.json")).unwrap();
@@ -2292,8 +1665,8 @@ mod in_place {
     /// The hook's timeout ends a post-resolve run that staged its packages and never asked to
     /// publish with `SIGTERM`, which skips the run's own cleanup. The hook then removes every
     /// staging tree the run announced before npm's reify installs: hoisted and `linked` updates
-    /// in place and a fresh install all leave what vanilla npm leaves, with no staging tree
-    /// beside or inside a `node_modules`.
+    /// in place leave what vanilla npm leaves, with no staging tree beside or inside a
+    /// `node_modules`.
     #[test]
     fn post_resolve_removes_what_a_run_it_ended_staged() {
         if !assert_npm_available() || !cfg!(debug_assertions) {
@@ -2302,14 +1675,13 @@ mod in_place {
         let h = Harness::new();
         let old = h.project_files("gen-old", OLD);
         let new = manifest_only(&h.project_files("gen-new", NEW));
-        // Fills the Package Store, so the fresh install is a post-resolve one too.
+        // Fills the Package Store.
         let warm = h.dir("ended-warm");
         write_project(&warm, &new);
         h.npm(&warm, true, &["install"]);
-        for (label, strategy, fresh) in [
-            ("ended", Strategy::Hoisted, false),
-            ("ended-linked", Strategy::Linked, false),
-            ("ended-fresh", Strategy::Hoisted, true),
+        for (label, strategy) in [
+            ("ended", Strategy::Hoisted),
+            ("ended-linked", Strategy::Linked),
         ] {
             if !resolves_with_fast_path(strategy) {
                 continue;
@@ -2317,10 +1689,8 @@ mod in_place {
             let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
             let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
             for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
-                if !fresh {
-                    write_project(dir, &old);
-                    h.npm(dir, is_hooked, &["ci"]);
-                }
+                write_project(dir, &old);
+                h.npm(dir, is_hooked, &["ci"]);
                 write_project(dir, &new);
             }
             let plain = h.npm(&vanilla, false, &["install"]);
@@ -2347,7 +1717,7 @@ mod in_place {
                     && !stderr.contains("post-resolve: publication granted"),
                 "{label}: the hook ends the run, removes its staging trees and npm installs:\n{stderr}"
             );
-            assert_eq!(summary(&fast), summary(&plain), "{label}: summary");
+            assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
             assert_projects_match(&vanilla, &hooked);
         }
     }

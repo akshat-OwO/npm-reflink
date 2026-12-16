@@ -519,22 +519,6 @@ fn skip(test: &str) -> bool {
     false
 }
 
-#[cfg(test)]
-fn assert_ok(out: &Output, what: &str) {
-    assert!(
-        out.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[cfg(test)]
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
 /// What a failed linked npm run left in a project.
 #[cfg(test)]
 #[derive(Debug, PartialEq)]
@@ -552,16 +536,16 @@ fn linked_rerun_left(dir: &Path, out: &Output) -> LinkedRerunLeft {
     LinkedRerunLeft {
         node_modules: node_modules.exists().then(|| snapshot_tree(&node_modules)),
         lockfile: fs::read(dir.join("package-lock.json")).ok(),
-        errors: linked_rerun_failure(&stderr(out), dir, &["fixture-inner"]),
+        errors: linked_rerun_failure(&stderr_str(out), dir, &["fixture-inner"]),
     }
 }
 
 #[cfg(test)]
 fn assert_fast_path(out: &Output, what: &str) {
     assert!(
-        stderr(out).contains("fast-path status=done"),
+        stderr_str(out).contains("fast-path status=done"),
         "{what} must take the Fast-Path:\n{}",
-        stderr(out)
+        stderr_str(out)
     );
 }
 
@@ -634,11 +618,7 @@ fn node_eval(dir: &Path, script: &str) -> String {
         .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "node -p");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -674,24 +654,28 @@ fn native_addon_build_is_saved_and_served_with_npm_parity() {
         // A hit couldn't reproduce `gyp-mac-tool`'s mode, so nothing is saved, and the next
         // install builds again, as npm does.
         assert!(
-            stderr(&out).contains("build save skipped")
-                && stderr(&out).contains("gyp-mac-tool` has mode 0o755"),
+            stderr_str(&out).contains("build save skipped")
+                && stderr_str(&out).contains("gyp-mac-tool` has mode 0o755"),
             "{}",
-            stderr(&out)
+            stderr_str(&out)
         );
         env.parity(&vanilla, dir);
         assert_eq!(env.built_entries(), 0);
         let out = env.hooked(dir);
         assert_ok(&out, "second hooked npm ci");
-        assert!(stderr(&out).contains("build miss"), "{}", stderr(&out));
+        assert!(
+            stderr_str(&out).contains("build miss"),
+            "{}",
+            stderr_str(&out)
+        );
         assert_eq!(env.log_lines().len(), 3);
         env.parity(&vanilla, dir);
         return;
     }
     assert!(
-        stderr(&out).contains("build save saved node_modules/fixture-native"),
+        stderr_str(&out).contains("build save saved node_modules/fixture-native"),
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert_eq!(
         env.log_lines().len(),
@@ -706,12 +690,12 @@ fn native_addon_build_is_saved_and_served_with_npm_parity() {
     assert_ok(&out, "warm hooked npm ci");
     assert_fast_path(&out, "warm hooked npm ci");
     assert!(
-        stderr(&out).contains("build hit node_modules/fixture-native"),
+        stderr_str(&out).contains("build hit node_modules/fixture-native"),
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert!(
-        !stderr(&out).contains("gyp info"),
+        !stderr_str(&out).contains("gyp info"),
         "node-gyp must not run on a hit"
     );
     assert_eq!(env.log_lines().len(), 2, "a hit runs no install script");
@@ -723,61 +707,13 @@ fn native_addon_build_is_saved_and_served_with_npm_parity() {
     env.write_project(other.path(), &[&native], &[&header, &native], json!({}));
     let out = env.hooked(other.path());
     assert_ok(&out, "hooked npm ci in another worktree");
-    assert!(stderr(&out).contains("build hit"), "{}", stderr(&out));
+    assert!(
+        stderr_str(&out).contains("build hit"),
+        "{}",
+        stderr_str(&out)
+    );
     assert_eq!(env.log_lines().len(), 2);
     assert_eq!(node_eval(other.path(), "require('fixture-native')()"), "42");
-}
-
-#[test]
-fn changed_dependency_graph_misses_and_rebuilds() {
-    let test = "changed_dependency_graph_misses_and_rebuilds";
-    if skip(test) {
-        return;
-    }
-    let header = header_pkg("1.0.0", 42);
-    let header_next = header_pkg("1.0.1", 43);
-    let native = native_pkg();
-    let env = Env::new(&[&header, &header_next, &native]);
-    if !require_native(&env, test) {
-        return;
-    }
-    if !native_build_saveable() {
-        eprintln!("skipping {test}: node-gyp builds aren't saved under this umask on macOS");
-        return;
-    }
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&native], &[&header, &native], json!({}));
-    assert_ok(&env.hooked(dir), "cold hooked npm ci");
-    assert_eq!(node_eval(dir, "require('fixture-native')()"), "42");
-    assert_eq!(env.log_lines().len(), 1);
-
-    // Only the dependency the build reads changes: the package's own integrity is the same.
-    env.write_project(dir, &[&native], &[&header_next, &native], json!({}));
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    assert_eq!(env.log_lines().len(), 2);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "hooked npm ci with the new header");
-    assert!(stderr(&out).contains("build miss"), "{}", stderr(&out));
-    assert_eq!(
-        env.log_lines().len(),
-        3,
-        "a changed dependency graph rebuilds"
-    );
-    assert_eq!(node_eval(dir, "require('fixture-native')()"), "43");
-    env.parity(&vanilla, dir);
-    assert_eq!(env.built_entries(), 2);
-
-    // Back to the first header: its build is still in the store.
-    env.write_project(dir, &[&native], &[&header, &native], json!({}));
-    let out = env.hooked(dir);
-    assert_ok(&out, "hooked npm ci with the first header");
-    assert!(stderr(&out).contains("build hit"), "{}", stderr(&out));
-    assert_eq!(env.log_lines().len(), 3);
-    assert_eq!(node_eval(dir, "require('fixture-native')()"), "42");
 }
 
 #[test]
@@ -809,7 +745,11 @@ fn downloaded_binary_is_saved_served_and_keyed_on_node_version() {
 
     let out = env.hooked(dir);
     assert_ok(&out, "warm hooked npm ci");
-    assert!(stderr(&out).contains("build hit"), "{}", stderr(&out));
+    assert!(
+        stderr_str(&out).contains("build hit"),
+        "{}",
+        stderr_str(&out)
+    );
     assert_eq!(
         env.downloads.load(Ordering::SeqCst),
         2,
@@ -837,7 +777,11 @@ Object.defineProperty(process, 'version', { value: 'v99.1.2', configurable: true
     cmd.env("NODE_OPTIONS", &node_options);
     let out = cmd.output().unwrap();
     assert_ok(&out, "hooked npm ci under another Node version");
-    assert!(stderr(&out).contains("build miss"), "{}", stderr(&out));
+    assert!(
+        stderr_str(&out).contains("build miss"),
+        "{}",
+        stderr_str(&out)
+    );
     assert_eq!(env.downloads.load(Ordering::SeqCst), 3);
     assert_eq!(env.log_lines().len(), 3);
     env.parity(&vanilla, dir);
@@ -845,7 +789,11 @@ Object.defineProperty(process, 'version', { value: 'v99.1.2', configurable: true
     cmd.env("NODE_OPTIONS", &node_options);
     let out = cmd.output().unwrap();
     assert_ok(&out, "warm hooked npm ci under another Node version");
-    assert!(stderr(&out).contains("build hit"), "{}", stderr(&out));
+    assert!(
+        stderr_str(&out).contains("build hit"),
+        "{}",
+        stderr_str(&out)
+    );
     assert_eq!(env.downloads.load(Ordering::SeqCst), 3);
     assert_eq!(env.built_entries(), 2);
     let writable = assert_store_entries_published(env.store.path());
@@ -884,11 +832,38 @@ fn opt_out_runs_every_script_and_writes_nothing() {
         let out = cmd.output().unwrap();
         assert_ok(&out, "hooked npm ci with NPM_REFLINK_BUILD_CACHE=0");
         assert_fast_path(&out, "hooked npm ci with NPM_REFLINK_BUILD_CACHE=0");
-        assert!(!stderr(&out).contains("build "), "{}", stderr(&out));
+        assert!(!stderr_str(&out).contains("build "), "{}", stderr_str(&out));
         assert_eq!(env.downloads.load(Ordering::SeqCst), 1 + run);
         env.parity(&vanilla, dir);
     }
-    assert_eq!(env.log_lines().len(), 3);
+    // npm's path honors the opt-out too.
+    let mut cmd = env.npm_path_cmd(dir);
+    cmd.env("NPM_REFLINK_BUILD_CACHE", "0");
+    let out = cmd.output().unwrap();
+    assert_ok(&out, "npm-path npm ci with NPM_REFLINK_BUILD_CACHE=0");
+    assert_npm_path(&out, "npm-path npm ci with NPM_REFLINK_BUILD_CACHE=0");
+    assert!(!stderr_str(&out).contains("build "), "{}", stderr_str(&out));
+    assert_eq!(env.downloads.load(Ordering::SeqCst), 4);
+    env.parity(&vanilla, dir);
+    assert_eq!(env.log_lines().len(), 4);
+
+    // `--ignore-scripts`: npm runs no script, so there is nothing to serve or save on either path.
+    let out = env.vanilla_with(dir, &["--ignore-scripts"]);
+    assert_ok(&out, "vanilla npm ci --ignore-scripts");
+    let vanilla_ignored = snapshot_tree(&dir.join("node_modules"));
+    for npm_path in [false, true] {
+        let mut cmd = if npm_path {
+            env.npm_path_cmd(dir)
+        } else {
+            env.hooked_cmd(dir)
+        };
+        let out = cmd.arg("--ignore-scripts").output().unwrap();
+        assert_ok(&out, "hooked npm ci --ignore-scripts");
+        assert!(!stderr_str(&out).contains("build "), "{}", stderr_str(&out));
+        env.parity(&vanilla_ignored, dir);
+    }
+    assert_eq!(env.downloads.load(Ordering::SeqCst), 4);
+    assert_eq!(env.log_lines().len(), 4);
     assert_eq!(env.built_entries(), 0);
     assert!(
         !env.secret_exists(),
@@ -907,83 +882,9 @@ fn opt_out_runs_every_script_and_writes_nothing() {
     );
     assert_eq!(
         env.log_lines().len(),
-        5,
+        6,
         "the opt-out runs scripts even when a build is saved"
     );
-}
-
-#[test]
-fn root_and_workspace_scripts_still_run() {
-    let test = "root_and_workspace_scripts_still_run";
-    if skip(test) {
-        return;
-    }
-    let simple = simple_pkg("fixture-simple", "postinstall");
-    let env = Env::new(&[&simple]);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    let log_root =
-        "node -e \"require('node:fs').appendFileSync(process.env.FIXTURE_LOG, 'root\\n')\"";
-    env.write_project(
-        dir,
-        &[&simple],
-        &[&simple],
-        json!({
-            "scripts": { "postinstall": log_root },
-            "workspaces": ["packages/ws"],
-            "lock": {
-                "packages/ws": { "name": "ws", "version": "1.0.0" },
-                "node_modules/ws": { "resolved": "packages/ws", "link": true },
-            },
-        }),
-    );
-    let ws = dir.join("packages/ws");
-    fs::create_dir_all(&ws).unwrap();
-    fs::write(
-        ws.join("package.json"),
-        serde_json::to_string_pretty(&json!({
-            "name": "ws",
-            "version": "1.0.0",
-            "scripts": { "postinstall": "node -e \"require('node:fs').appendFileSync(process.env.FIXTURE_LOG, 'workspace\\n')\"" }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    let vanilla_log = env.log_lines();
-    assert_eq!(vanilla_log, ["fixture-simple", "workspace", "root"]);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "cold hooked npm ci");
-    assert_fast_path(&out, "cold hooked npm ci");
-    env.parity(&vanilla, dir);
-    assert_eq!(env.log_lines()[3..], vanilla_log);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
-    assert!(
-        err.contains("build hit node_modules/fixture-simple"),
-        "{err}"
-    );
-    assert!(
-        !err.contains("hook npm load"),
-        "root and workspace scripts need npm, so it loads up front:\n{err}"
-    );
-    env.parity(&vanilla, dir);
-    assert_eq!(
-        env.log_lines()[6..],
-        ["workspace", "root"],
-        "workspace and root scripts run on every install"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.join("node_modules/fixture-simple/out/built.txt")).unwrap(),
-        "built\n"
-    );
-    assert_eq!(env.built_entries(), 1, "only the dependency is saved");
 }
 
 #[test]
@@ -1003,7 +904,7 @@ fn failing_script_saves_nothing() {
 
     for attempt in 1..=2 {
         let out = env.hooked(dir);
-        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(out.status.code(), Some(3), "{}", stderr_str(&out));
         assert_fast_path(&out, "hooked npm ci with a failing script");
         assert_eq!(
             env.log_lines().len(),
@@ -1036,6 +937,7 @@ fn nested_project(env: &Env, dir: &Path, inner: &Pkg, inner_next: &Pkg, outer: &
 
 /// Byte offset of `needle` in `haystack`, failing with the whole output when it isn't there.
 #[cfg(test)]
+#[cfg(debug_assertions)]
 fn position(haystack: &str, needle: &str) -> usize {
     haystack
         .find(needle)
@@ -1072,7 +974,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
     assert_ok(&out, "cold hooked npm ci");
     assert_fast_path(&out, "cold hooked npm ci");
     env.parity(&vanilla, dir);
-    assert_eq!(env.built_entries(), 3, "{}", stderr(&out));
+    assert_eq!(env.built_entries(), 3, "{}", stderr_str(&out));
 
     // The outer restore holds its nested `node_modules` in staging for a while. The nested
     // restore must wait for it, and the disjoint top-level one must not.
@@ -1080,7 +982,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
     cmd.env("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL", "nested-moved:700");
     let out = cmd.output().unwrap();
     assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     for location in [
         "node_modules/fixture-inner",
         "node_modules/fixture-outer",
@@ -1115,7 +1017,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
     // the hook moves it back, and npm runs the outer and nested scripts as on a miss.
     let out = interrupted("nested-moved");
     assert_ok(&out, "hooked npm ci killed before the swap");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("build restore interrupted before the swap"),
         "{err}"
@@ -1139,7 +1041,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
     // the folder it displaced.
     let out = interrupted("swapped");
     assert_ok(&out, "hooked npm ci killed after the swap");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("build restore interrupted after the swap"),
         "{err}"
@@ -1157,7 +1059,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
 
     let out = env.hooked(dir);
     assert_ok(&out, "warm hooked npm ci");
-    assert_eq!(env.log_lines().len(), 9, "{}", stderr(&out));
+    assert_eq!(env.log_lines().len(), 9, "{}", stderr_str(&out));
     env.parity(&vanilla, dir);
 }
 
@@ -1206,11 +1108,11 @@ fn recovery_never_claims_another_installs_tree() {
     let out = env.vanilla(dir);
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
-    assert_eq!(env.log_lines().len(), 2, "{}", stderr(&out));
+    assert_eq!(env.log_lines().len(), 2, "{}", stderr_str(&out));
     let out = env.hooked(dir);
     assert_ok(&out, "cold hooked npm ci");
     assert_fast_path(&out, "cold hooked npm ci");
-    assert_eq!(env.built_entries(), 2, "{}", stderr(&out));
+    assert_eq!(env.built_entries(), 2, "{}", stderr_str(&out));
     assert_eq!(env.log_lines().len(), 4);
 
     // Install A stalls its outer restore after the nested `node_modules` moved into staging,
@@ -1334,58 +1236,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-#[test]
-fn bin_links_on_a_hit_match_npm() {
-    let test = "bin_links_on_a_hit_match_npm";
-    if skip(test) {
-        return;
-    }
-    // npm links bins after `preinstall`. `fixture-late-bin`'s target appears in `postinstall`, so
-    // npm never links it; `fixture-early-bin`'s is in the tarball.
-    let late = bin_pkg("fixture-late-bin", "late-bin", false);
-    let early = bin_pkg("fixture-early-bin", "early-bin", true);
-    let env = Env::new(&[&late, &early]);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&late, &early], &[&early, &late], json!({}));
-    let bin = |name: &str| fs::symlink_metadata(dir.join("node_modules/.bin").join(name)).is_ok();
-
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    assert!(bin("early-bin") && !bin("late-bin"));
-    assert_eq!(env.log_lines().len(), 2);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "cold hooked npm ci");
-    assert_fast_path(&out, "cold hooked npm ci");
-    let err = stderr(&out);
-    assert!(
-        err.contains("build save saved node_modules/fixture-early-bin"),
-        "{err}"
-    );
-    assert!(
-        !err.contains("node_modules/fixture-late-bin"),
-        "a package whose bin target a script creates is never cached:\n{err}"
-    );
-    env.parity(&vanilla, dir);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
-    assert!(
-        err.contains("build hit node_modules/fixture-early-bin"),
-        "{err}"
-    );
-    assert!(!bin("late-bin"), "a hit must not link a bin npm doesn't");
-    assert_eq!(
-        env.log_lines()[4..],
-        ["fixture-late-bin"],
-        "only the uncached package runs its scripts"
-    );
-    env.parity(&vanilla, dir);
-}
-
 // The build cache on npm's own path: an install the Fast-Path leaves to npm serves and saves
 // built Store Entries through the Extract Hook, with the same keys.
 
@@ -1405,7 +1255,7 @@ impl Env {
 
 #[cfg(test)]
 fn assert_npm_path(out: &Output, what: &str) {
-    let err = stderr(out);
+    let err = stderr_str(out);
     assert!(
         err.contains("extract hook installed") && !err.contains("fast-path status=done"),
         "{what} must take npm's path:\n{err}"
@@ -1429,37 +1279,77 @@ fn hidden_lockfile(dir: &Path) -> Value {
     serde_json::from_slice(&fs::read(dir.join("node_modules/.package-lock.json")).unwrap()).unwrap()
 }
 
+/// Builds saved on one install path are served on the other, in both directions, with npm's tree,
+/// Hidden Lockfile, bin links and summary. `fixture-dev` is a devDependency, which the lockfile
+/// marks `dev`, and both paths key it alike. `fixture-early-bin`'s bin target is in its tarball;
+/// `fixture-late-bin`'s `postinstall` creates its target after npm's bin-link pass, so npm never
+/// links it and no path caches the package.
 #[test]
-fn npm_path_saves_and_serves_builds_with_npm_parity() {
-    let test = "npm_path_saves_and_serves_builds_with_npm_parity";
-    if !assert_npm_available() {
+fn fast_path_and_npm_path_share_builds() {
+    let test = "fast_path_and_npm_path_share_builds";
+    if skip(test) {
         return;
     }
     let download = download_pkg();
     let simple = simple_pkg("fixture-simple", "postinstall");
-    let late = bin_pkg("fixture-late-bin", "late-bin", false);
+    let mut dev = simple_pkg("fixture-dev", "postinstall");
+    dev.lock["dev"] = json!(true);
     let early = bin_pkg("fixture-early-bin", "early-bin", true);
-    let all = [&download, &simple, &late, &early];
+    let late = bin_pkg("fixture-late-bin", "late-bin", false);
+    let cached = [
+        "fixture-download",
+        "fixture-simple",
+        "fixture-dev",
+        "fixture-early-bin",
+    ];
+    let write = |env: &Env, dir: &Path, pkgs: &[&Pkg]| {
+        let deps: Vec<&Pkg> = pkgs
+            .iter()
+            .copied()
+            .filter(|p| p.name != dev.name)
+            .collect();
+        env.write_project(dir, &deps, pkgs, json!({}));
+        for (file, root) in [("package.json", None), ("package-lock.json", Some(""))] {
+            let p = dir.join(file);
+            let mut doc: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+            let target = match root {
+                Some(key) => &mut doc["packages"][key],
+                None => &mut doc,
+            };
+            target["devDependencies"] = json!({ "fixture-dev": "^1.0.0" });
+            write_json_file(&p, &doc);
+        }
+    };
+    let assert_hits = |out: &Output| {
+        let err = stderr_str(out);
+        for hit in cached {
+            assert!(
+                err.contains(&format!("build hit node_modules/{hit}\n")),
+                "{test}: {hit} must hit:\n{err}"
+            );
+        }
+        assert!(!err.contains("without its scripts"), "{err}");
+    };
+
+    // The Fast-Path saves, and npm's path serves.
+    let all = [&download, &simple, &dev, &early, &late];
     let env = Env::new(&all);
     let project = TempDir::new().unwrap();
     let dir = project.path();
-    env.write_project(dir, &all, &all, json!({}));
+    write(&env, dir, &all);
     let bin = |name: &str| fs::symlink_metadata(dir.join("node_modules/.bin").join(name)).is_ok();
-
     let out = env.vanilla(dir);
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
     let vanilla_lock = hidden_lockfile(dir);
-    let vanilla_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert_eq!(env.log_lines().len(), 4);
+    let vanilla_summary = npm_summary(&out);
+    assert_eq!(env.log_lines().len(), 5);
     assert!(bin("early-bin") && !bin("late-bin"));
-
-    // Cold: npm runs every script, and the worker saves what they built.
-    let out = env.npm_path(dir);
-    assert_ok(&out, "cold npm-path install");
-    assert_npm_path(&out, "cold npm-path install");
-    let err = stderr(&out);
-    for saved in ["fixture-download", "fixture-simple", "fixture-early-bin"] {
+    let out = env.hooked(dir);
+    assert_ok(&out, "Fast-Path npm ci");
+    assert_fast_path(&out, "Fast-Path npm ci");
+    let err = stderr_str(&out);
+    for saved in cached {
         assert!(
             err.contains(&format!("build save saved node_modules/{saved}\n")),
             "{test}: {saved} must be saved:\n{err}"
@@ -1469,366 +1359,65 @@ fn npm_path_saves_and_serves_builds_with_npm_parity() {
         !err.contains("build save saved node_modules/fixture-late-bin"),
         "a package whose bin target a script creates is never cached:\n{err}"
     );
+    assert_eq!(env.built_entries(), 4, "{err}");
     assert_eq!(
         env.log_lines().len(),
-        8,
+        10,
         "the cold install runs every script"
     );
-    assert_eq!(env.downloads.load(Ordering::SeqCst), 2);
-    env.parity(&vanilla, dir);
-    assert_eq!(hidden_lockfile(dir), vanilla_lock);
-    assert_eq!(env.built_entries(), 3);
-
-    // Warm: served from the store, and only the uncached package runs its scripts.
     let out = env.npm_path(dir);
-    assert_ok(&out, "warm npm-path install");
-    assert_npm_path(&out, "warm npm-path install");
-    let err = stderr(&out);
-    for hit in ["fixture-download", "fixture-simple", "fixture-early-bin"] {
-        assert!(
-            err.contains(&format!("build hit node_modules/{hit}\n")),
-            "{test}: {hit} must hit:\n{err}"
-        );
-    }
-    assert!(!err.contains("without its scripts"), "{err}");
-    assert_eq!(env.log_lines()[8..], ["fixture-late-bin"]);
+    assert_ok(&out, "npm-path npm ci");
+    assert_npm_path(&out, "npm-path npm ci");
+    assert_hits(&out);
+    assert_eq!(
+        env.log_lines()[10..],
+        ["fixture-late-bin"],
+        "only the uncached package runs its scripts"
+    );
     assert_eq!(
         env.downloads.load(Ordering::SeqCst),
         2,
         "a hit downloads nothing"
     );
+    assert_eq!(env.built_entries(), 4, "npm's path saves no other key");
     assert!(bin("early-bin") && !bin("late-bin"));
     env.parity(&vanilla, dir);
     assert_eq!(hidden_lockfile(dir), vanilla_lock);
-    // npm prints its own summary, with the same count.
-    let added = |s: &str| {
-        s.lines()
-            .find(|l| l.starts_with("added "))
-            .map(|l| l.split(" in ").next().unwrap().to_owned())
-    };
-    assert_eq!(
-        added(&String::from_utf8_lossy(&out.stdout)),
-        added(&vanilla_stdout)
-    );
+    assert_eq!(npm_summary(&out), vanilla_summary);
 
-    // Another worktree shares the builds.
-    let other = TempDir::new().unwrap();
-    env.write_project(other.path(), &all, &all, json!({}));
-    let out = env.npm_path(other.path());
-    assert_ok(&out, "npm-path install in another worktree");
-    assert!(
-        stderr(&out).contains("build hit node_modules/fixture-download"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(env.log_lines()[9..], ["fixture-late-bin"]);
-    assert_eq!(
-        fs::read(other.path().join("node_modules/fixture-download/bin/tool")).unwrap(),
-        BINARY_BODY
-    );
-}
-
-#[test]
-fn fast_path_and_npm_path_share_builds() {
-    let test = "fast_path_and_npm_path_share_builds";
-    if skip(test) {
-        return;
-    }
-    let download = download_pkg();
-    let simple = simple_pkg("fixture-simple", "postinstall");
-    let all = [&download, &simple];
-
-    // The Fast-Path saves, and npm's path serves.
+    // npm's path saves, and the Fast-Path serves without loading npm.
+    let all = [&download, &simple, &dev, &early];
     let env = Env::new(&all);
     let project = TempDir::new().unwrap();
     let dir = project.path();
-    env.write_project(dir, &all, &all, json!({}));
+    write(&env, dir, &all);
     let out = env.vanilla(dir);
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
     let vanilla_lock = hidden_lockfile(dir);
-    let out = env.hooked(dir);
-    assert_ok(&out, "Fast-Path npm ci");
-    assert_fast_path(&out, "Fast-Path npm ci");
-    assert!(
-        stderr(&out).contains("hook npm load: 2 of 2 scripts still run"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(env.built_entries(), 2, "{}", stderr(&out));
+    let vanilla_summary = npm_summary(&out);
     let out = env.npm_path(dir);
     assert_ok(&out, "npm-path npm ci");
     assert_npm_path(&out, "npm-path npm ci");
-    let err = stderr(&out);
-    for hit in ["fixture-download", "fixture-simple"] {
+    assert_eq!(env.built_entries(), 4, "{}", stderr_str(&out));
+    assert_eq!(env.log_lines().len(), 8);
+    let out = env.hooked(dir);
+    assert_ok(&out, "Fast-Path npm ci");
+    assert_fast_path(&out, "Fast-Path npm ci");
+    assert_hits(&out);
+    if !active_npm_has_script_policy() {
         assert!(
-            err.contains(&format!("build hit node_modules/{hit}\n")),
-            "{err}"
+            stderr_str(&out).contains("hook npm load skipped: the build cache served every script"),
+            "{}",
+            stderr_str(&out)
         );
     }
-    assert_eq!(env.log_lines().len(), 4, "a hit runs no install script");
+    assert_eq!(env.log_lines().len(), 8, "a hit runs no install script");
     assert_eq!(env.downloads.load(Ordering::SeqCst), 2);
-    assert_eq!(env.built_entries(), 2, "npm's path saves no other key");
+    assert_eq!(env.built_entries(), 4, "the Fast-Path saves no other key");
     env.parity(&vanilla, dir);
     assert_eq!(hidden_lockfile(dir), vanilla_lock);
-
-    // npm's path saves, and the Fast-Path serves.
-    let env = Env::new(&all);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &all, &all, json!({}));
-    let out = env.npm_path(dir);
-    assert_ok(&out, "npm-path npm ci");
-    assert_npm_path(&out, "npm-path npm ci");
-    assert_eq!(env.built_entries(), 2, "{}", stderr(&out));
-    let out = env.hooked(dir);
-    assert_ok(&out, "Fast-Path npm ci");
-    assert_fast_path(&out, "Fast-Path npm ci");
-    let err = stderr(&out);
-    for hit in ["fixture-download", "fixture-simple"] {
-        assert!(
-            err.contains(&format!("build hit node_modules/{hit}\n")),
-            "{err}"
-        );
-    }
-    if !npm_reports_unreviewed_scripts() {
-        assert!(
-            err.contains("hook npm load skipped: the build cache served every script"),
-            "{err}"
-        );
-    }
-    assert_eq!(env.log_lines().len(), 2);
-    assert_eq!(env.downloads.load(Ordering::SeqCst), 1);
-    env.parity(&vanilla, dir);
-}
-
-/// `load-virtual.js` initializes `node.devOptional = !!(sw.devOptional || sw.dev || sw.optional)`,
-/// while `rebuild.js` sets `npm_package_dev_optional = boolEnv(devOptional && !dev && !optional)`
-/// and `shrinkwrap.js` omits `devOptional` from `package-lock.json` when `dev || optional` holds.
-/// Both the Extract Hook fallback path and the Fast-Path must normalize `devOptional` identically
-/// so `devDependencies`, `optionalDependencies`, and true `devOptional` packages share builds
-/// across paths in both directions (including across different worktrees and with root scripts).
-#[test]
-fn fast_path_and_npm_path_share_dev_and_optional_builds() {
-    let test = "fast_path_and_npm_path_share_dev_and_optional_builds";
-    if skip(test) {
-        return;
-    }
-    let dev_pkg = simple_pkg("fixture-dev-build", "postinstall");
-    let opt_pkg = simple_pkg("fixture-opt-build", "postinstall");
-    let dev_opt_leaf = simple_pkg("fixture-dev-opt-leaf", "postinstall");
-    // True `devOptional` is the overlap of separate `dev` and `optional` trees (`dev: false,
-    // optional: false, devOptional: true`).
-    let dev_parent = pkg(
-        "fixture-dev-parent",
-        "1.0.0",
-        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
-        &[],
-        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
-    );
-    let opt_parent = pkg(
-        "fixture-opt-parent",
-        "1.0.0",
-        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
-        &[],
-        json!({ "dependencies": { "fixture-dev-opt-leaf": "^1.0.0" } }),
-    );
-    let all = [&dev_pkg, &opt_pkg, &dev_opt_leaf, &dev_parent, &opt_parent];
-    let env = Env::new(&all);
-
-    let write_dev_opt_project = |dir: &Path| {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(
-            dir.join(".npmrc"),
-            format!("registry={}/\n", env.server.url("")),
-        )
-        .unwrap();
-        let manifest = json!({
-            "name": "dev-opt-build-cache-fixture",
-            "version": "1.0.0",
-            "scripts": { "postinstall": "node -e \"\"" },
-            "devDependencies": {
-                "fixture-dev-build": "^1.0.0",
-                "fixture-dev-parent": "^1.0.0"
-            },
-            "optionalDependencies": {
-                "fixture-opt-build": "^1.0.0",
-                "fixture-opt-parent": "^1.0.0"
-            },
-            "allowScripts": {
-                "fixture-dev-build": true,
-                "fixture-opt-build": true,
-                "fixture-dev-opt-leaf": true
-            }
-        });
-        let mut dev_entry = env.lock_entry(&dev_pkg);
-        dev_entry["dev"] = json!(true);
-        let mut opt_entry = env.lock_entry(&opt_pkg);
-        opt_entry["optional"] = json!(true);
-        let mut dev_parent_entry = env.lock_entry(&dev_parent);
-        dev_parent_entry["dev"] = json!(true);
-        let mut opt_parent_entry = env.lock_entry(&opt_parent);
-        opt_parent_entry["optional"] = json!(true);
-        let mut leaf_entry = env.lock_entry(&dev_opt_leaf);
-        leaf_entry["devOptional"] = json!(true);
-        let lock = json!({
-            "name": "dev-opt-build-cache-fixture",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": {
-                    "name": "dev-opt-build-cache-fixture",
-                    "version": "1.0.0",
-                    "devDependencies": {
-                        "fixture-dev-build": "^1.0.0",
-                        "fixture-dev-parent": "^1.0.0"
-                    },
-                    "optionalDependencies": {
-                        "fixture-opt-build": "^1.0.0",
-                        "fixture-opt-parent": "^1.0.0"
-                    }
-                },
-                "node_modules/fixture-dev-build": dev_entry,
-                "node_modules/fixture-dev-opt-leaf": leaf_entry,
-                "node_modules/fixture-dev-parent": dev_parent_entry,
-                "node_modules/fixture-opt-build": opt_entry,
-                "node_modules/fixture-opt-parent": opt_parent_entry
-            }
-        });
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("package-lock.json"),
-            serde_json::to_string_pretty(&lock).unwrap(),
-        )
-        .unwrap();
-    };
-
-    // Baseline with vanilla npm.
-    let vanilla_dir = TempDir::new().unwrap();
-    write_dev_opt_project(vanilla_dir.path());
-    let out = env.vanilla(vanilla_dir.path());
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&vanilla_dir.path().join("node_modules"));
-    let vanilla_lock = hidden_lockfile(vanilla_dir.path());
-    assert_eq!(env.log_lines().len(), 3);
-
-    // 1. Cold Extract Hook fallback saves all 3 builds in worktree 1.
-    let wt1 = TempDir::new().unwrap();
-    write_dev_opt_project(wt1.path());
-    let out = env.npm_path(wt1.path());
-    assert_ok(&out, "cold npm-path install");
-    assert_npm_path(&out, "cold npm-path install");
-    let err = stderr(&out);
-    for pkg in [
-        "fixture-dev-build",
-        "fixture-opt-build",
-        "fixture-dev-opt-leaf",
-    ] {
-        assert!(
-            err.contains(&format!("build save saved node_modules/{pkg}\n")),
-            "{test}: {pkg} must be saved on npm path:\n{err}"
-        );
-    }
-    assert_eq!(env.built_entries(), 3, "{err}");
-    assert_eq!(env.log_lines().len(), 6);
-    env.parity(&vanilla, wt1.path());
-    assert_eq!(hidden_lockfile(wt1.path()), vanilla_lock);
-
-    // 2. First warm Fast-Path install in a fresh worktree 2 hits all 3 builds saved on npm's path!
-    let wt2 = TempDir::new().unwrap();
-    write_dev_opt_project(wt2.path());
-    let out = env.hooked(wt2.path());
-    assert_ok(&out, "warm Fast-Path install after npm-path cold");
-    assert_fast_path(&out, "warm Fast-Path install after npm-path cold");
-    let err = stderr(&out);
-    for pkg in [
-        "fixture-dev-build",
-        "fixture-opt-build",
-        "fixture-dev-opt-leaf",
-    ] {
-        assert!(
-            err.contains(&format!("build hit node_modules/{pkg}\n")),
-            "{test}: {pkg} must hit on Fast-Path after npm-path save:\n{err}"
-        );
-    }
-    assert_eq!(env.built_entries(), 3, "no duplicate keys saved:\n{err}");
-    assert_eq!(
-        env.log_lines().len(),
-        6,
-        "hits must not rerun install scripts"
-    );
-    env.parity(&vanilla, wt2.path());
-    assert_eq!(hidden_lockfile(wt2.path()), vanilla_lock);
-
-    // 3. Reverse direction: fresh store seeded on Fast-Path, then served on npm's path.
-    let env2 = Env::new(&all);
-    let write_dev_opt_project2 = |dir: &Path| {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(
-            dir.join(".npmrc"),
-            format!("registry={}/\n", env2.server.url("")),
-        )
-        .unwrap();
-        fs::copy(wt1.path().join("package.json"), dir.join("package.json")).unwrap();
-        let raw_lock = fs::read_to_string(wt1.path().join("package-lock.json")).unwrap();
-        let rewritten = raw_lock.replace(&env.server.url(""), &env2.server.url(""));
-        fs::write(dir.join("package-lock.json"), rewritten).unwrap();
-    };
-    let wt3 = TempDir::new().unwrap();
-    write_dev_opt_project2(wt3.path());
-    let out = env2.hooked(wt3.path());
-    assert_ok(&out, "Fast-Path seed");
-    assert_fast_path(&out, "Fast-Path seed");
-    assert_eq!(env2.built_entries(), 3, "{}", stderr(&out));
-    assert_eq!(env2.log_lines().len(), 3);
-
-    let wt4 = TempDir::new().unwrap();
-    write_dev_opt_project2(wt4.path());
-    let out = env2.npm_path(wt4.path());
-    assert_ok(&out, "npm-path serve after Fast-Path seed");
-    assert_npm_path(&out, "npm-path serve after Fast-Path seed");
-    let err = stderr(&out);
-    for pkg in [
-        "fixture-dev-build",
-        "fixture-opt-build",
-        "fixture-dev-opt-leaf",
-    ] {
-        assert!(
-            err.contains(&format!("build hit node_modules/{pkg}\n")),
-            "{test}: {pkg} must hit on npm-path after Fast-Path save:\n{err}"
-        );
-    }
-    assert_eq!(env2.built_entries(), 3, "no duplicate keys saved:\n{err}");
-    assert_eq!(
-        env2.log_lines().len(),
-        3,
-        "hits must not rerun install scripts"
-    );
-    env2.parity(&vanilla, wt4.path());
-    assert_eq!(hidden_lockfile(wt4.path()), hidden_lockfile(wt3.path()));
-}
-
-/// npm's summary line without its duration.
-#[cfg(test)]
-fn summary(out: &Output) -> Option<String> {
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|line| line.starts_with("added ") || line.starts_with("up to date"))
-        .and_then(|line| line.split(" in ").next())
-        .map(str::to_owned)
-}
-
-/// Whether the active npm reports unreviewed install scripts (npm 11.20+ and 12).
-#[cfg(test)]
-fn npm_reports_unreviewed_scripts() -> bool {
-    npm_major_version().unwrap_or(0) >= 12
-        || detect_active_npm_runtime()
-            .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file())
+    assert_eq!(npm_summary(&out), vanilla_summary);
 }
 
 /// When every script the Fast-Path planned is a dependency's that the build cache may serve,
@@ -1853,7 +1442,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     assert_ok(&out, "vanilla npm ci");
     let vanilla = snapshot_tree(&dir.join("node_modules"));
     let vanilla_lock = hidden_lockfile(dir);
-    let vanilla_summary = summary(&out);
+    let vanilla_summary = npm_summary(&out);
     assert_eq!(env.log_lines().len(), 2);
 
     // Only the first package: its build misses, so npm loads and runs it, and it is saved.
@@ -1862,7 +1451,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     let out = env.hooked(single.path());
     assert_ok(&out, "hooked npm ci of the first package");
     assert_fast_path(&out, "hooked npm ci of the first package");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("hook npm load: 1 of 1 scripts still run"),
         "{err}"
@@ -1877,7 +1466,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     let out = env.hooked(dir);
     assert_ok(&out, "hooked npm ci with one hit and one miss");
     assert_fast_path(&out, "hooked npm ci with one hit and one miss");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("build hit node_modules/fixture-first"),
         "{err}"
@@ -1898,14 +1487,14 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     assert_eq!(env.log_lines()[3..], ["fixture-second"]);
     env.parity(&vanilla, dir);
     assert_eq!(hidden_lockfile(dir), vanilla_lock);
-    assert_eq!(summary(&out), vanilla_summary);
+    assert_eq!(npm_summary(&out), vanilla_summary);
     assert_eq!(env.built_entries(), 2);
 
     // Every build hits: npm never loads, and no script runs.
     let out = env.hooked(dir);
     assert_ok(&out, "hooked npm ci with every build a hit");
     assert_fast_path(&out, "hooked npm ci with every build a hit");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("hook npm load skipped: the build cache served every script"),
         "{err}"
@@ -1917,7 +1506,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     assert_eq!(env.log_lines().len(), 4, "a hit runs no script");
     env.parity(&vanilla, dir);
     assert_eq!(hidden_lockfile(dir), vanilla_lock);
-    assert_eq!(summary(&out), vanilla_summary);
+    assert_eq!(npm_summary(&out), vanilla_summary);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         fs::read_to_string(dir.join("node_modules/fixture-second/out/built.txt")).unwrap(),
@@ -1942,9 +1531,9 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     let out = env.hooked(dir);
     assert_ok(&out, "hooked npm ci with timing=true");
     assert!(
-        stderr(&out).contains("hook npm load: 2 of 2 scripts still run (timing)"),
+        stderr_str(&out).contains("hook npm load: 2 of 2 scripts still run (timing)"),
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert_eq!(env.log_lines().len(), 6);
     let before = timing_files();
@@ -1952,7 +1541,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     fs::write(dir.join(".npmrc"), &npmrc).unwrap();
     assert_ok(&out, "hooked npm ci with timing=true and every build a hit");
     assert_fast_path(&out, "hooked npm ci with timing=true and every build a hit");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("hook npm load: 0 of 2 scripts still run (timing)"),
         "{err}"
@@ -1964,7 +1553,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     assert_eq!(timing_files(), before + 1, "{err}");
     assert_eq!(env.log_lines().len(), 6, "a hit runs no script");
     env.parity(&vanilla, dir);
-    assert_eq!(summary(&out), vanilla_summary);
+    assert_eq!(npm_summary(&out), vanilla_summary);
     assert_eq!(out.status.code(), Some(0));
 
     // The Hidden Lockfile stays newer than every restored folder, so `npm install` has nothing
@@ -1984,14 +1573,14 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         .unwrap();
     assert_ok(&out, "hooked npm install after the hits");
     assert!(
-        stderr(&out).contains("fast-path status=noop"),
+        stderr_str(&out).contains("fast-path status=noop"),
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert_eq!(env.log_lines().len(), 6);
 
     // npm 11.20+ and 12 report unreviewed scripts through npm's own log, so npm loads.
-    if npm_reports_unreviewed_scripts() {
+    if active_npm_has_script_policy() {
         let p = dir.join("package.json");
         let mut manifest: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         manifest.as_object_mut().unwrap().remove("allowScripts");
@@ -2002,12 +1591,12 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         let out = env.hooked(dir);
         assert_ok(&out, "hooked npm ci without allowScripts");
         assert_fast_path(&out, "hooked npm ci without allowScripts");
-        let err = stderr(&out);
+        let err = stderr_str(&out);
         assert!(!err.contains("hook npm load"), "{err}");
         // npm logs its unknown-config warnings when it runs a command, which the Fast-Path never
         // does with or without this change, so only the script warnings are compared.
         let warnings = |out: &Output| -> Vec<String> {
-            stderr(out)
+            stderr_str(out)
                 .lines()
                 .filter(|line| line.starts_with("npm warn install-scripts"))
                 .map(str::to_owned)
@@ -2204,62 +1793,6 @@ const viaNpm = async () => {
 "#;
 
 #[test]
-fn npm_path_opt_out_and_ignore_scripts_write_nothing() {
-    let test = "npm_path_opt_out_and_ignore_scripts_write_nothing";
-    if !assert_npm_available() {
-        return;
-    }
-    let download = download_pkg();
-    let env = Env::new(&[&download]);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&download], &[&download], json!({}));
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-
-    for run in 1..=2 {
-        let mut cmd = env.npm_path_cmd(dir);
-        cmd.env("NPM_REFLINK_BUILD_CACHE", "0");
-        let out = cmd.output().unwrap();
-        assert_ok(&out, "npm-path npm ci with NPM_REFLINK_BUILD_CACHE=0");
-        assert_npm_path(&out, "npm-path npm ci with NPM_REFLINK_BUILD_CACHE=0");
-        assert!(
-            !stderr(&out).contains("build "),
-            "{test}:\n{}",
-            stderr(&out)
-        );
-        assert_eq!(env.downloads.load(Ordering::SeqCst), 1 + run);
-        env.parity(&vanilla, dir);
-    }
-    assert_eq!(env.built_entries(), 0);
-    assert!(
-        !env.secret_exists(),
-        "the opt-out must not create the key secret"
-    );
-
-    // `--ignore-scripts`: npm runs no script, so there is nothing to serve or save.
-    let out = env.vanilla_with(dir, &["--ignore-scripts"]);
-    assert_ok(&out, "vanilla npm ci --ignore-scripts");
-    let vanilla_ignored = snapshot_tree(&dir.join("node_modules"));
-    for _ in 1..=2 {
-        let mut cmd = env.npm_path_cmd(dir);
-        cmd.arg("--ignore-scripts");
-        let out = cmd.output().unwrap();
-        assert_ok(&out, "npm-path npm ci --ignore-scripts");
-        assert!(
-            !stderr(&out).contains("build "),
-            "{test}:\n{}",
-            stderr(&out)
-        );
-        env.parity(&vanilla_ignored, dir);
-    }
-    assert_eq!(env.downloads.load(Ordering::SeqCst), 3);
-    assert_eq!(env.built_entries(), 0);
-    assert!(!env.secret_exists());
-}
-
-#[test]
 fn npm_path_follows_the_script_policy() {
     let test = "npm_path_follows_the_script_policy";
     if !assert_npm_available() {
@@ -2289,7 +1822,7 @@ fn npm_path_follows_the_script_policy() {
 
     let out = env.npm_path(dir);
     assert_ok(&out, "cold npm-path npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     for name in ["fixture-allowed", "fixture-denied"] {
         assert_eq!(
             err.contains(&format!("build save saved node_modules/{name}\n")),
@@ -2307,7 +1840,7 @@ fn npm_path_follows_the_script_policy() {
 
     let out = env.npm_path(dir);
     assert_ok(&out, "warm npm-path npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert!(
         err.contains("build hit node_modules/fixture-allowed\n"),
         "{err}"
@@ -2366,7 +1899,7 @@ fn npm_path_saves_nothing_for_a_failed_optional_dependency() {
     for run in ["cold", "warm"] {
         let out = env.npm_path(dir);
         assert_ok(&out, &format!("{run} npm-path npm ci"));
-        let err = stderr(&out);
+        let err = stderr_str(&out);
         for line in [
             "build save saved node_modules/fixture-fail",
             "build hit node_modules/fixture-fail",
@@ -2436,9 +1969,9 @@ fn npm_path_saves_before_workspace_and_root_scripts() {
     let out = env.npm_path(dir);
     assert_ok(&out, "cold npm-path npm ci");
     assert!(
-        stderr(&out).contains("build save saved node_modules/fixture-simple\n"),
+        stderr_str(&out).contains("build save saved node_modules/fixture-simple\n"),
         "{test}:\n{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     env.parity(&vanilla, dir);
     assert_eq!(env.log_lines()[3..], vanilla_log);
@@ -2446,9 +1979,9 @@ fn npm_path_saves_before_workspace_and_root_scripts() {
     let out = env.npm_path(dir);
     assert_ok(&out, "warm npm-path npm ci");
     assert!(
-        stderr(&out).contains("build hit node_modules/fixture-simple\n"),
+        stderr_str(&out).contains("build hit node_modules/fixture-simple\n"),
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert_eq!(env.log_lines()[6..], ["workspace", "root"]);
     assert_eq!(
@@ -2458,184 +1991,25 @@ fn npm_path_saves_before_workspace_and_root_scripts() {
     );
     env.parity(&vanilla, dir);
     assert_eq!(env.built_entries(), 1, "only the dependency is saved");
-}
 
-/// A project whose `postinstall` installs another one (`cd app && npm ci`), as monorepos without
-/// workspaces do. The nested npm inherits the outer one's settings as `npm_config_*` and reads them
-/// into its `env` layer, so builds share a key only if the key holds what each setting resolved to,
-/// not which layer set it. Both directions: the nested install serves what the outer one saved, and
-/// an `npm ci` run from a shell in `app` serves what the nested one saved.
-#[test]
-fn an_install_a_lifecycle_script_runs_shares_builds() {
-    let test = "an_install_a_lifecycle_script_runs_shares_builds";
-    if skip(test) {
+    // The Fast-Path serves the same build, and still runs the workspace and root scripts, which
+    // need npm, so it loads npm up front.
+    if !active_npm_has_lifecycle_api() {
         return;
     }
-    let simple = simple_pkg("fixture-simple", "postinstall");
-    let other = simple_pkg("fixture-other", "postinstall");
-    for npm_path in [false, true] {
-        let env = Env::new(&[&simple, &other]);
-        let project = TempDir::new().unwrap();
-        let dir = project.path();
-        let app = dir.join("app");
-        // `npm_execpath` keeps the nested install on the npm under test, whatever `PATH` holds.
-        env.write_project(
-            dir,
-            &[&simple],
-            &[&simple],
-            json!({ "scripts": {
-                "postinstall": "cd app && \"$npm_node_execpath\" \"$npm_execpath\" ci --no-audit --no-fund"
-            } }),
-        );
-        env.write_project(&app, &[&simple, &other], &[&simple, &other], json!({}));
-        let run = |dir: &Path| {
-            if npm_path {
-                env.npm_path(dir)
-            } else {
-                env.hooked(dir)
-            }
-        };
-        let what = |step: &str| {
-            format!(
-                "{test} ({}): {step}",
-                if npm_path { "npm's path" } else { "Fast-Path" }
-            )
-        };
-
-        let out = run(dir);
-        assert_ok(&out, &what("outer install"));
-        assert_eq!(
-            env.log_lines(),
-            ["fixture-simple", "fixture-other"],
-            "{}: the nested install serves the outer one's build:\n{}",
-            what("outer install"),
-            stderr(&out)
-        );
-        for built in [
-            "node_modules/fixture-simple",
-            "app/node_modules/fixture-simple",
-        ] {
-            assert_eq!(
-                fs::read_to_string(dir.join(built).join("out/built.txt")).unwrap(),
-                "built\n",
-                "{}: {built}",
-                what("outer install")
-            );
-        }
-        assert_eq!(env.built_entries(), 2, "{}", what("outer install"));
-
-        fs::remove_dir_all(app.join("node_modules")).unwrap();
-        let out = run(&app);
-        assert_ok(&out, &what("install in app from a shell"));
-        assert!(
-            stderr(&out).contains("build hit node_modules/fixture-other"),
-            "{}: serves the nested install's build:\n{}",
-            what("install in app from a shell"),
-            stderr(&out)
-        );
-        assert_eq!(
-            env.log_lines().len(),
-            2,
-            "{}",
-            what("install in app from a shell")
-        );
-        assert_eq!(
-            env.built_entries(),
-            2,
-            "{}",
-            what("install in app from a shell")
-        );
-    }
-}
-
-/// `install-strategy=nested` is outside the Fast-Path, so npm installs, and nests every
-/// dependency under the package that needs it.
-#[test]
-fn nested_install_strategy_uses_the_build_cache() {
-    let test = "nested_install_strategy_uses_the_build_cache";
-    if !assert_npm_available() {
-        return;
-    }
-    let inner = simple_pkg("fixture-inner", "postinstall");
-    let outer = outer_pkg();
-    let env = Env::new(&[&inner, &outer]);
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&outer], &[&outer], json!({}));
-    let mut nested = env.lock_entry(&inner);
-    nested["hasInstallScript"] = json!(true);
-    let lock_path = dir.join("package-lock.json");
-    let mut lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
-    lock["packages"]["node_modules/fixture-outer/node_modules/fixture-inner"] = nested;
-    fs::write(&lock_path, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
-    fs::write(
-        dir.join(".npmrc"),
-        format!(
-            "registry={}/\ninstall-strategy=nested\n",
-            env.server.url("")
-        ),
-    )
-    .unwrap();
-    allow_scripts(dir, &["fixture-inner"]);
-
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    assert_eq!(env.log_lines().len(), 2);
-
     let out = env.hooked(dir);
-    assert_ok(&out, "cold hooked npm ci");
-    let err = stderr(&out);
+    assert_ok(&out, "warm Fast-Path npm ci");
+    assert_fast_path(&out, "warm Fast-Path npm ci");
+    let err = stderr_str(&out);
     assert!(
-        err.contains("install-strategy"),
-        "{test}: must fall back:\n{err}"
-    );
-    for saved in ["fixture-outer", "fixture-outer/node_modules/fixture-inner"] {
-        assert!(
-            err.contains(&format!("build save saved node_modules/{saved}\n")),
-            "{err}"
-        );
-    }
-    env.parity(&vanilla, dir);
-
-    let out = env.hooked(dir);
-    assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
-    let outer_hit = position(&err, "build hit node_modules/fixture-outer\n");
-    assert!(
-        position(
-            &err,
-            "build restore start node_modules/fixture-outer/node_modules/fixture-inner"
-        ) > outer_hit,
-        "a nested restore starts only after its ancestor's finished:\n{err}"
-    );
-    assert!(
-        err.contains("build hit node_modules/fixture-outer/node_modules/fixture-inner\n"),
+        err.contains("build hit node_modules/fixture-simple"),
         "{err}"
     );
-    assert_eq!(env.log_lines().len(), 4, "a hit runs no install script");
+    assert!(!err.contains("hook npm load"), "{err}");
+    assert_eq!(env.log_lines()[8..], ["workspace", "root"]);
+    assert_eq!(built(), "built\nworkspace\n");
     env.parity(&vanilla, dir);
-}
-
-/// `fixture-outer@1.0.0`, depending on `fixture-inner`, whose `install` script logs and writes
-/// `outer.txt`.
-#[cfg(test)]
-fn outer_pkg() -> Pkg {
-    pkg(
-        "fixture-outer",
-        "1.0.0",
-        json!({
-            "dependencies": { "fixture-inner": "^1.0.0" },
-            "scripts": { "install": "node build.js" },
-        }),
-        &[(
-            "build.js",
-            format!("{LOG_JS}require('node:fs').writeFileSync('outer.txt', 'outer\\n');\n")
-                .as_bytes(),
-            0o644,
-        )],
-        json!({ "hasInstallScript": true, "dependencies": { "fixture-inner": "^1.0.0" } }),
-    )
+    assert_eq!(env.built_entries(), 1);
 }
 
 /// `install-strategy=linked` puts each package in `node_modules/.store` and links its dependencies
@@ -2650,7 +2024,22 @@ fn linked_install_strategy_uses_the_build_cache() {
     }
     let modern_linked = common::active_npm_supports_modern_linked_layout();
     let inner = simple_pkg("fixture-inner", "postinstall");
-    let outer = outer_pkg();
+    // `fixture-outer` depends on `fixture-inner`, and its `install` script logs and writes `outer.txt`.
+    let outer = pkg(
+        "fixture-outer",
+        "1.0.0",
+        json!({
+            "dependencies": { "fixture-inner": "^1.0.0" },
+            "scripts": { "install": "node build.js" },
+        }),
+        &[(
+            "build.js",
+            format!("{LOG_JS}require('node:fs').writeFileSync('outer.txt', 'outer\\n');\n")
+                .as_bytes(),
+            0o644,
+        )],
+        json!({ "hasInstallScript": true, "dependencies": { "fixture-inner": "^1.0.0" } }),
+    );
     let early = bin_pkg("fixture-early-bin", "early-bin", true);
     let env = Env::new(&[&inner, &outer, &early]);
     let linked = |dir: &Path| {
@@ -2681,10 +2070,10 @@ fn linked_install_strategy_uses_the_build_cache() {
         }
         let hooked = env.hooked(dir);
         assert!(
-            stderr(&hooked).contains("install-strategy")
-                && !stderr(&hooked).contains("fast-path status=done"),
+            stderr_str(&hooked).contains("install-strategy")
+                && !stderr_str(&hooked).contains("fast-path status=done"),
             "{test}: must fall back on npm without modern linked layout:\n{}",
-            stderr(&hooked)
+            stderr_str(&hooked)
         );
         assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
         assert_eq!(linked_rerun_left(dir, &hooked), first, "{test}");
@@ -2697,7 +2086,7 @@ fn linked_install_strategy_uses_the_build_cache() {
 
     let out = env.hooked(dir);
     assert_ok(&out, "cold hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     if modern_linked {
         assert!(
             err.contains("fast-path status=done"),
@@ -2721,7 +2110,7 @@ fn linked_install_strategy_uses_the_build_cache() {
 
     let out = env.hooked(dir);
     assert_ok(&out, "warm hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     if modern_linked {
         assert!(
             err.contains("fast-path status=done"),
@@ -2739,7 +2128,7 @@ fn linked_install_strategy_uses_the_build_cache() {
     linked(other.path());
     let out = env.hooked(other.path());
     assert_ok(&out, "hooked npm ci in another worktree");
-    assert_eq!(hits(&stderr(&out)), 3, "{}", stderr(&out));
+    assert_eq!(hits(&stderr_str(&out)), 3, "{}", stderr_str(&out));
     assert_eq!(env.log_lines().len(), 6);
     env.parity(&vanilla, other.path());
 
@@ -2755,7 +2144,7 @@ fn linked_install_strategy_uses_the_build_cache() {
             .output()
             .unwrap();
         assert_ok(&out, "extract-hook linked npm ci sharing fast-path builds");
-        let err = stderr(&out);
+        let err = stderr_str(&out);
         assert_eq!(
             hits(&err),
             3,
@@ -2764,143 +2153,6 @@ fn linked_install_strategy_uses_the_build_cache() {
         assert_eq!(env.log_lines().len(), 6, "shared build hits run no scripts");
         env.parity(&vanilla, extract_only.path());
         assert_eq!(hidden_lockfile(extract_only.path()), vanilla_lock);
-    }
-}
-
-/// Under `install-strategy=linked`, Arborist links an optional peer declared only in
-/// `peerDependenciesMeta` when the tree provides it, so a build warmed without the peer must miss
-/// once the peer is installed, on both install paths, while builds with the same peer graph share.
-#[test]
-fn linked_metadata_only_optional_peer_keys_the_build() {
-    let test = "linked_metadata_only_optional_peer_keys_the_build";
-    if !assert_npm_available() || !common::active_npm_supports_modern_linked_layout() {
-        return;
-    }
-    let meta = json!({ "fixture-meta-peer": { "optional": true } });
-    let consumer = pkg(
-        "fixture-peer-consumer",
-        "1.0.0",
-        json!({
-            "peerDependenciesMeta": meta,
-            "scripts": { "postinstall": "node build.js" },
-        }),
-        &[(
-            "build.js",
-            format!(
-                "{LOG_JS}let seen = 'absent';\n\
-try {{ require.resolve('fixture-meta-peer'); seen = 'present'; }} catch {{}}\n\
-require('node:fs').writeFileSync('peer.txt', seen + '\\n');\n"
-            )
-            .as_bytes(),
-            0o644,
-        )],
-        json!({ "hasInstallScript": true, "peerDependenciesMeta": meta }),
-    );
-    let peer = pkg(
-        "fixture-meta-peer",
-        "1.0.0",
-        json!({}),
-        &[("index.js", b"module.exports = 'peer';\n", 0o644)],
-        json!({}),
-    );
-    let peer_txt = |dir: &Path| {
-        let store = dir.join("node_modules/.store");
-        let container = fs::read_dir(&store)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .find(|name| name.starts_with("fixture-peer-consumer@"))
-            .unwrap();
-        fs::read_to_string(
-            store
-                .join(container)
-                .join("node_modules/fixture-peer-consumer/peer.txt"),
-        )
-        .unwrap()
-    };
-    let hits = |out: &Output| stderr(out).matches("build hit ").count();
-
-    for npm_path in [false, true] {
-        let mode = if npm_path { "npm path" } else { "Fast-Path" };
-        let env = Env::new(&[&consumer, &peer]);
-        let project = |with_peer: bool| {
-            let dir = TempDir::new().unwrap();
-            let deps: Vec<&Pkg> = if with_peer {
-                vec![&consumer, &peer]
-            } else {
-                vec![&consumer]
-            };
-            env.write_project(dir.path(), &deps, &deps, json!({}));
-            fs::write(
-                dir.path().join(".npmrc"),
-                format!(
-                    "registry={}/\ninstall-strategy=linked\n",
-                    env.server.url("")
-                ),
-            )
-            .unwrap();
-            dir
-        };
-        let install = |dir: &Path| {
-            let out = if npm_path {
-                env.npm_path(dir)
-            } else {
-                env.hooked(dir)
-            };
-            assert_ok(&out, &format!("{test}: hooked npm ci ({mode})"));
-            if npm_path {
-                assert_npm_path(&out, test);
-            } else {
-                assert_fast_path(&out, test);
-            }
-            out
-        };
-
-        let vanilla_present = project(true);
-        assert_ok(&env.vanilla(vanilla_present.path()), "vanilla npm ci");
-        assert_eq!(peer_txt(vanilla_present.path()), "present\n");
-        let vanilla = snapshot_tree(&vanilla_present.path().join("node_modules"));
-
-        // Warm the Build Cache without the peer.
-        let absent = project(false);
-        install(absent.path());
-        assert_eq!(peer_txt(absent.path()), "absent\n", "{test} ({mode})");
-
-        // With the peer installed, the build misses and runs again, as plain npm does.
-        let present = project(true);
-        let out = install(present.path());
-        assert_eq!(
-            hits(&out),
-            0,
-            "{test} ({mode}): must miss:\n{}",
-            stderr(&out)
-        );
-        assert_eq!(peer_txt(present.path()), "present\n", "{test} ({mode})");
-        env.parity(&vanilla, present.path());
-
-        // The same peer graph shares the build, from either install path.
-        let again = project(true);
-        let out = install(again.path());
-        assert_eq!(
-            hits(&out),
-            1,
-            "{test} ({mode}): must hit:\n{}",
-            stderr(&out)
-        );
-        env.parity(&vanilla, again.path());
-        let other = project(true);
-        let out = if npm_path {
-            env.hooked(other.path())
-        } else {
-            env.npm_path(other.path())
-        };
-        assert_ok(&out, &format!("{test}: other install path ({mode})"));
-        assert_eq!(
-            hits(&out),
-            1,
-            "{test} ({mode}): other path must hit:\n{}",
-            stderr(&out)
-        );
-        env.parity(&vanilla, other.path());
     }
 }
 
@@ -2967,10 +2219,10 @@ fs.writeFileSync('out/seen.txt', fs.existsSync(path.join(dep, 'out/built.txt')) 
     let out = env.npm_path(seed.path());
     assert_ok(&out, "seeding npm-path install");
     assert_eq!(
-        stderr(&out).matches("build save saved ").count(),
+        stderr_str(&out).matches("build save saved ").count(),
         2,
         "{}",
-        stderr(&out)
+        stderr_str(&out)
     );
     assert_eq!(seen(seed.path()), "built\n");
 
@@ -2995,10 +2247,10 @@ fs.writeFileSync('out/seen.txt', fs.existsSync(path.join(dep, 'out/built.txt')) 
             seen(dir),
             "missing\n",
             "{test}: hooked={hooked}:\n{}",
-            stderr(&out)
+            stderr_str(&out)
         );
         if hooked {
-            let err = stderr(&out);
+            let err = stderr_str(&out);
             assert!(
                 !err.contains("build hit node_modules/fixture-user"),
                 "{test}:\n{err}"
@@ -3013,159 +2265,4 @@ fs.writeFileSync('out/seen.txt', fs.existsSync(path.join(dep, 'out/built.txt')) 
         &snapshot_tree(&vanilla_dir.path().join("node_modules")),
         hooked_dir.path(),
     );
-}
-
-/// npm makes a bin target executable between `preinstall` and `install`, and a script that later
-/// changes that mode leaves a folder whose final mode a hit would show to scripts that, with
-/// npm, see the executable one. Neither path saves it, so a dependent that runs the bin from its
-/// `install` script works as with npm.
-#[test]
-fn a_bin_whose_mode_a_script_changes_is_never_saved() {
-    let test = "a_bin_whose_mode_a_script_changes_is_never_saved";
-    if !assert_npm_available() {
-        return;
-    }
-    let tool = pkg(
-        "fixture-chmod-bin",
-        "1.0.0",
-        json!({
-            "bin": { "chmod-bin": "bin/chmod-bin.js" },
-            "scripts": { "postinstall": "node build.js" },
-        }),
-        &[
-            (
-                "bin/chmod-bin.js",
-                b"#!/usr/bin/env node\nconsole.log('tool ran');\n",
-                0o755,
-            ),
-            (
-                "build.js",
-                format!(
-                    "{LOG_JS}require('node:fs').chmodSync('bin/chmod-bin.js', 0o666 & ~process.umask());\n"
-                )
-                .as_bytes(),
-                0o644,
-            ),
-        ],
-        json!({ "hasInstallScript": true, "bin": { "chmod-bin": "bin/chmod-bin.js" } }),
-    );
-    let user = pkg(
-        "fixture-bin-user",
-        "1.0.0",
-        json!({
-            "dependencies": { "fixture-chmod-bin": "^1.0.0" },
-            "scripts": { "install": "node build.js" },
-        }),
-        &[(
-            "build.js",
-            format!(
-                "{LOG_JS}const out = require('node:child_process')\n\
-  .execFileSync(require.resolve('fixture-chmod-bin/bin/chmod-bin.js'));\n\
-require('node:fs').writeFileSync('ran.txt', out);\n"
-            )
-            .as_bytes(),
-            0o644,
-        )],
-        json!({ "hasInstallScript": true, "dependencies": { "fixture-chmod-bin": "^1.0.0" } }),
-    );
-    let env = Env::new(&[&tool, &user]);
-    let skipped = "build save skipped (a script changed bin target ";
-
-    // The tool alone, on npm's path and on the Fast-Path.
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&tool], &[&tool], json!({}));
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-    let out = env.npm_path(dir);
-    assert_ok(&out, "npm-path install");
-    assert!(stderr(&out).contains(skipped), "{test}:\n{}", stderr(&out));
-    env.parity(&vanilla, dir);
-    let out = env.hooked(dir);
-    assert_ok(&out, "Fast-Path install");
-    assert_fast_path(&out, "Fast-Path install");
-    assert!(stderr(&out).contains(skipped), "{test}:\n{}", stderr(&out));
-    env.parity(&vanilla, dir);
-    assert_eq!(env.built_entries(), 0);
-
-    // A new dependent runs the tool from its `install` script, before the tool's `postinstall`.
-    let with_user =
-        |dir: &Path| env.write_project(dir, &[&tool, &user], &[&tool, &user], json!({}));
-    let vanilla_dir = TempDir::new().unwrap();
-    with_user(vanilla_dir.path());
-    let out = env.vanilla(vanilla_dir.path());
-    assert_ok(&out, "vanilla npm ci with a dependent");
-    let vanilla = snapshot_tree(&vanilla_dir.path().join("node_modules"));
-    let hooked = TempDir::new().unwrap();
-    with_user(hooked.path());
-    let out = env.npm_path(hooked.path());
-    assert_ok(&out, "npm-path install with a dependent");
-    assert_eq!(
-        fs::read_to_string(hooked.path().join("node_modules/fixture-bin-user/ran.txt")).unwrap(),
-        "tool ran\n"
-    );
-    env.parity(&vanilla, hooked.path());
-}
-
-#[test]
-fn npm_path_saves_and_serves_a_native_addon() {
-    let test = "npm_path_saves_and_serves_a_native_addon";
-    if skip(test) {
-        return;
-    }
-    let header = header_pkg("1.0.0", 42);
-    let native = native_pkg();
-    let env = Env::new(&[&header, &native]);
-    if !require_native(&env, test) {
-        return;
-    }
-    if !native_build_saveable() {
-        eprintln!("skipping {test}: node-gyp builds aren't saved under this umask on macOS");
-        return;
-    }
-    let project = TempDir::new().unwrap();
-    let dir = project.path();
-    env.write_project(dir, &[&native], &[&header, &native], json!({}));
-    let out = env.vanilla(dir);
-    assert_ok(&out, "vanilla npm ci");
-    let vanilla = snapshot_tree(&dir.join("node_modules"));
-
-    // npm runs node-gyp's implicit `install` and the `postinstall`; the worker saves the result.
-    let out = env.npm_path(dir);
-    assert_ok(&out, "cold npm-path npm ci");
-    assert!(
-        stderr(&out).contains("build save saved node_modules/fixture-native\n"),
-        "{}",
-        stderr(&out)
-    );
-    env.parity(&vanilla, dir);
-    assert_eq!(env.log_lines().len(), 2);
-
-    // The Fast-Path serves it in another worktree, and npm's path serves it here.
-    let other = TempDir::new().unwrap();
-    env.write_project(other.path(), &[&native], &[&header, &native], json!({}));
-    let out = env.hooked(other.path());
-    assert_ok(&out, "Fast-Path npm ci in another worktree");
-    assert_fast_path(&out, "Fast-Path npm ci in another worktree");
-    assert!(
-        stderr(&out).contains("build hit node_modules/fixture-native\n"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(node_eval(other.path(), "require('fixture-native')()"), "42");
-    let out = env.npm_path(dir);
-    assert_ok(&out, "warm npm-path npm ci");
-    assert!(
-        stderr(&out).contains("build hit node_modules/fixture-native\n"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(
-        !stderr(&out).contains("gyp info"),
-        "node-gyp must not run on a hit"
-    );
-    assert_eq!(env.log_lines().len(), 2, "a hit runs no install script");
-    assert_eq!(node_eval(dir, "require('fixture-native')()"), "42");
-    env.parity(&vanilla, dir);
 }

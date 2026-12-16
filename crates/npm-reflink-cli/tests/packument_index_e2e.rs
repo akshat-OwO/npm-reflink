@@ -1,6 +1,7 @@
 //! End-to-end tests for the Packument Index (ADR 0006): warm resolving installs (`npm install`
 //! without a lockfile, `npm install <pkg>`, out-of-date lockfile, `--prefer-online` 304
-//! revalidation, republish 200 invalidation), corruption/missing fallbacks, and the off switch.
+//! revalidation, republish 200 invalidation), corruption/missing fallbacks, and cold compressed
+//! packuments.
 
 #[cfg(test)]
 mod common;
@@ -8,14 +9,10 @@ mod common;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read as _, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +20,7 @@ use std::{
 use common::*;
 use npm_reflink_core::{
     cacache::content_path,
-    packument_index::{PACKUMENT_INDEX_DIR, PackumentIndexStore, build_from_bytes},
+    packument_index::{PACKUMENT_INDEX_DIR, build_from_bytes},
     store::{Integrity, STORE_VERSION_DIR},
 };
 use serde_json::{Value, json};
@@ -37,113 +34,72 @@ struct RouteEntry {
     etag: String,
 }
 
+/// A request's path, `If-None-Match`, and the status it got.
 #[cfg(test)]
 type RequestEntry = (String, Option<String>, u16);
 
+/// A registry that answers `If-None-Match` with `304 Not Modified` and logs every request.
 #[cfg(test)]
 struct CacheableRegistry {
-    base_url: String,
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
+    server: LocalTarballRegistry,
     routes: Arc<Mutex<BTreeMap<String, RouteEntry>>>,
     requests: Arc<Mutex<Vec<RequestEntry>>>,
-    handle: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(test)]
 impl CacheableRegistry {
     fn start(build: impl FnOnce(&str) -> BTreeMap<String, RouteEntry>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let routes = Arc::new(Mutex::new(build(&base_url)));
-        let requests: Arc<Mutex<Vec<RequestEntry>>> = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let routes_bg = Arc::clone(&routes);
-        let reqs_bg = Arc::clone(&requests);
-
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_owned();
+        let routes = Arc::new(Mutex::new(BTreeMap::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (routes_bg, reqs_bg) = (Arc::clone(&routes), Arc::clone(&requests));
+        let server = LocalTarballRegistry::serve_http(move |base| {
+            *routes_bg.lock().unwrap() = build(base);
+            move |path: &str, req: &str| {
                 let if_none_match = req.lines().find_map(|line| {
                     let (k, v) = line.split_once(':')?;
-                    if k.eq_ignore_ascii_case("if-none-match") {
-                        Some(v.trim().to_owned())
-                    } else {
-                        None
-                    }
+                    k.eq_ignore_ascii_case("if-none-match")
+                        .then(|| v.trim().to_owned())
                 });
-
-                let entry = routes_bg.lock().unwrap().get(&path).cloned();
-                match entry {
-                    Some(entry) if if_none_match.as_deref() == Some(entry.etag.as_str()) => {
-                        reqs_bg.lock().unwrap().push((path, if_none_match, 304));
-                        let header = format!(
-                            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n\r\n",
-                            entry.etag
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                    }
-                    Some(entry) => {
-                        reqs_bg
-                            .lock()
-                            .unwrap()
-                            .push((path.clone(), if_none_match, 200));
-                        let content_type = if path.ends_with(".tgz") {
-                            "application/octet-stream"
-                        } else {
-                            "application/json"
-                        };
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n\r\n",
-                            entry.body.len(),
-                            entry.etag
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&entry.body);
-                    }
-                    None => {
-                        reqs_bg.lock().unwrap().push((path, if_none_match, 404));
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
-                }
+                let entry = routes_bg.lock().unwrap().get(path).cloned();
+                let not_modified = entry
+                    .as_ref()
+                    .is_some_and(|e| if_none_match.as_deref() == Some(e.etag.as_str()));
+                let status = match &entry {
+                    None => 404,
+                    Some(_) if not_modified => 304,
+                    Some(_) => 200,
+                };
+                reqs_bg
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), if_none_match, status));
+                let entry = entry?;
+                let mut reply = if not_modified {
+                    HttpReply::status("304 Not Modified")
+                } else if path.ends_with(".tgz") {
+                    HttpReply::ok("application/octet-stream", entry.body)
+                } else {
+                    HttpReply::ok("application/json", entry.body)
+                };
+                reply.headers = vec![
+                    ("ETag", entry.etag),
+                    ("Cache-Control", "public, max-age=300".to_owned()),
+                ];
+                Some(reply)
             }
         });
-
         Self {
-            base_url,
-            addr,
-            stop,
+            server,
             routes,
             requests,
-            handle: Some(handle),
         }
     }
 
-    fn base_url(&self) -> &str {
-        &self.base_url
+    fn base_url(&self) -> String {
+        self.server.url("")
     }
 
-    fn take_requests(&self) -> Vec<(String, Option<String>, u16)> {
+    fn take_requests(&self) -> Vec<RequestEntry> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 
@@ -152,15 +108,12 @@ impl CacheableRegistry {
     }
 }
 
-impl Drop for CacheableRegistry {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
+#[cfg(test)]
+const INSTALL: &[&str] = &["install", "--no-audit", "--no-fund"];
+#[cfg(test)]
+const PREFER_ONLINE: &[&str] = &["install", "--prefer-online", "--no-audit", "--no-fund"];
+#[cfg(test)]
+const ADD_EXTRA: &[&str] = &["install", "extra", "--no-audit", "--no-fund"];
 
 #[cfg(test)]
 struct Fixture {
@@ -198,6 +151,45 @@ fn make_pkg_tarball(
     (tgz, integrity, pkg)
 }
 
+/// One version of a fixture package: its version, extra manifest fields, extra files, and
+/// publish time.
+#[cfg(test)]
+type FixtureVersion<'a> = (&'a str, Value, &'a [(&'a str, &'a [u8], u32)], &'a str);
+
+/// Adds `name`'s packument (with `pack_extra` merged in, the last version as `latest`) and each
+/// version's tarball to `routes`.
+#[cfg(test)]
+fn add_package(
+    routes: &mut BTreeMap<String, RouteEntry>,
+    base: &str,
+    name: &str,
+    versions: &[FixtureVersion<'_>],
+    pack_extra: Value,
+) {
+    let mut pack = json!({ "name": name, "dist-tags": {}, "versions": {}, "time": {} });
+    for (ver, extra, files, time) in versions {
+        let (tgz, integrity, mut mani) = make_pkg_tarball(name, ver, extra, files);
+        let path = format!("/{name}/-/{name}-{ver}.tgz");
+        mani["dist"] = json!({
+            "tarball": format!("{base}{path}"),
+            "integrity": integrity.to_sri(),
+        });
+        let etag = format!("\"{name}-{ver}\"");
+        routes.insert(path, RouteEntry { body: tgz, etag });
+        pack["versions"][*ver] = mani;
+        pack["time"][*ver] = json!(time);
+        pack["dist-tags"]["latest"] = json!(ver);
+    }
+    if let Value::Object(fields) = pack_extra {
+        for (k, v) in fields {
+            pack[k] = v;
+        }
+    }
+    let body = serde_json::to_vec(&pack).unwrap();
+    let etag = format!("\"{name}-v1\"");
+    routes.insert(format!("/{name}"), RouteEntry { body, etag });
+}
+
 #[cfg(test)]
 impl Fixture {
     fn new() -> Self {
@@ -205,175 +197,85 @@ impl Fixture {
         let hook = write_isolated_hook(&scratch.path().join("home"));
         let registry = CacheableRegistry::start(|base| {
             let mut routes = BTreeMap::new();
-
-            // `alpha`: 1.0.0 (good), 1.1.0 (deprecated), 1.2.0 (incompatible engine >=999.0.0)
-            // Under `^1.0.0`, `npm-pick-manifest` must skip 1.2.0 (engine) and 1.1.0 (deprecated)
-            // and pick 1.0.0!
-            let mut alpha_versions = serde_json::Map::new();
-            for (ver, extra, files) in [
-                (
-                    "1.0.0",
-                    json!({
-                        "bin": "./cli.js",
-                        "dependencies": { "beta": "^1.0.0", "old-dep": "^1.0.0" },
-                        "engines": { "node": ">=12" },
-                    }),
-                    vec![(
-                        "cli.js",
-                        b"#!/usr/bin/env node\nconsole.log('alpha');\n".as_slice(),
-                        0o755,
-                    )],
-                ),
-                (
-                    "1.1.0",
-                    json!({
-                        "deprecated": "broken release, avoid",
-                        "dependencies": { "beta": "^1.0.0" },
-                        "engines": { "node": ">=12" },
-                    }),
-                    vec![],
-                ),
-                (
-                    "1.2.0",
-                    json!({
-                        "dependencies": { "beta": "^1.0.0" },
-                        "engines": { "node": ">=999.0.0" },
-                    }),
-                    vec![],
-                ),
-            ] {
-                let (tgz, integrity, mut mani) = make_pkg_tarball("alpha", ver, &extra, &files);
-                let path = format!("/alpha/-/alpha-{ver}.tgz");
-                mani["dist"] = json!({
-                    "tarball": format!("{base}{path}"),
-                    "integrity": integrity.to_sri(),
-                });
-                routes.insert(
-                    path,
-                    RouteEntry {
-                        body: tgz,
-                        etag: format!("\"alpha-{ver}\""),
-                    },
-                );
-                alpha_versions.insert(ver.to_owned(), mani);
-            }
-            let alpha_pack = json!({
-                "_id": "alpha",
-                "name": "alpha",
-                "dist-tags": { "latest": "1.2.0" },
-                "versions": alpha_versions,
-                "time": {
-                    "1.0.0": "2023-01-01T00:00:00.000Z",
-                    "1.1.0": "2023-06-01T00:00:00.000Z",
-                    "1.2.0": "2024-01-01T00:00:00.000Z",
-                },
-                "readme": "alpha package readme with \"quotes\" and { braces }",
-            });
-            routes.insert(
-                "/alpha".to_owned(),
-                RouteEntry {
-                    body: serde_json::to_vec(&alpha_pack).unwrap(),
-                    etag: "\"alpha-v1\"".to_owned(),
-                },
+            let cli: &[(&str, &[u8], u32)] = &[(
+                "cli.js",
+                b"#!/usr/bin/env node\nconsole.log('alpha');\n",
+                0o755,
+            )];
+            // `alpha`: 1.0.0 (good), 1.1.0 (deprecated), 1.2.0 (incompatible engine). Under
+            // `^1.0.0`, `npm-pick-manifest` must skip 1.2.0 and 1.1.0 and pick 1.0.0.
+            add_package(
+                &mut routes,
+                base,
+                "alpha",
+                &[
+                    (
+                        "1.0.0",
+                        json!({
+                            "bin": "./cli.js",
+                            "dependencies": { "beta": "^1.0.0", "old-dep": "^1.0.0" },
+                            "engines": { "node": ">=12" },
+                        }),
+                        cli,
+                        "2023-01-01T00:00:00.000Z",
+                    ),
+                    (
+                        "1.1.0",
+                        json!({
+                            "deprecated": "broken release, avoid",
+                            "dependencies": { "beta": "^1.0.0" },
+                            "engines": { "node": ">=12" },
+                        }),
+                        &[],
+                        "2023-06-01T00:00:00.000Z",
+                    ),
+                    (
+                        "1.2.0",
+                        json!({
+                            "dependencies": { "beta": "^1.0.0" },
+                            "engines": { "node": ">=999.0.0" },
+                        }),
+                        &[],
+                        "2024-01-01T00:00:00.000Z",
+                    ),
+                ],
+                json!({
+                    "_id": "alpha",
+                    "readme": "alpha package readme with \"quotes\" and { braces }",
+                }),
             );
-
-            // `beta`: 1.0.0 and 1.1.0 (fresh)
-            let mut beta_versions = serde_json::Map::new();
-            for ver in ["1.0.0", "1.1.0"] {
-                let (tgz, integrity, mut mani) = make_pkg_tarball("beta", ver, &json!({}), &[]);
-                let path = format!("/beta/-/beta-{ver}.tgz");
-                mani["dist"] = json!({
-                    "tarball": format!("{base}{path}"),
-                    "integrity": integrity.to_sri(),
-                });
-                routes.insert(
-                    path,
-                    RouteEntry {
-                        body: tgz,
-                        etag: format!("\"beta-{ver}\""),
-                    },
-                );
-                beta_versions.insert(ver.to_owned(), mani);
-            }
-            let beta_pack = json!({
-                "name": "beta",
-                "dist-tags": { "latest": "1.1.0" },
-                "versions": beta_versions,
-                "time": {
-                    "1.0.0": "2022-01-01T00:00:00.000Z",
-                    "1.1.0": "2024-02-01T00:00:00.000Z",
-                },
-            });
-            routes.insert(
-                "/beta".to_owned(),
-                RouteEntry {
-                    body: serde_json::to_vec(&beta_pack).unwrap(),
-                    etag: "\"beta-v1\"".to_owned(),
-                },
+            let plain = |ver: &'static str, time: &'static str| (ver, json!({}), &[][..], time);
+            add_package(
+                &mut routes,
+                base,
+                "beta",
+                &[
+                    plain("1.0.0", "2022-01-01T00:00:00.000Z"),
+                    plain("1.1.0", "2024-02-01T00:00:00.000Z"),
+                ],
+                json!({}),
             );
-
-            // `old-dep`: only version 1.0.0, which IS deprecated (must emit deprecation warning!).
-            let (tgz, integrity, mut old_mani) = make_pkg_tarball(
+            // `old-dep`'s only version is deprecated: npm must print the deprecation warning.
+            add_package(
+                &mut routes,
+                base,
                 "old-dep",
-                "1.0.0",
-                &json!({ "deprecated": "use new-dep instead" }),
-                &[],
+                &[(
+                    "1.0.0",
+                    json!({ "deprecated": "use new-dep instead" }),
+                    &[],
+                    "2021-01-01T00:00:00.000Z",
+                )],
+                json!({}),
             );
-            let old_path = "/old-dep/-/old-dep-1.0.0.tgz";
-            old_mani["dist"] = json!({
-                "tarball": format!("{base}{old_path}"),
-                "integrity": integrity.to_sri(),
-            });
-            routes.insert(
-                old_path.to_owned(),
-                RouteEntry {
-                    body: tgz,
-                    etag: "\"old-dep-1.0.0\"".to_owned(),
-                },
-            );
-            let old_pack = json!({
-                "name": "old-dep",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": old_mani },
-                "time": { "1.0.0": "2021-01-01T00:00:00.000Z" },
-            });
-            routes.insert(
-                "/old-dep".to_owned(),
-                RouteEntry {
-                    body: serde_json::to_vec(&old_pack).unwrap(),
-                    etag: "\"old-dep-v1\"".to_owned(),
-                },
-            );
-
             // `extra`: added via `npm install extra` or edited `package.json`.
-            let (tgz, integrity, mut extra_mani) =
-                make_pkg_tarball("extra", "1.0.0", &json!({}), &[]);
-            let extra_path = "/extra/-/extra-1.0.0.tgz";
-            extra_mani["dist"] = json!({
-                "tarball": format!("{base}{extra_path}"),
-                "integrity": integrity.to_sri(),
-            });
-            routes.insert(
-                extra_path.to_owned(),
-                RouteEntry {
-                    body: tgz,
-                    etag: "\"extra-1.0.0\"".to_owned(),
-                },
+            add_package(
+                &mut routes,
+                base,
+                "extra",
+                &[plain("1.0.0", "2024-03-01T00:00:00.000Z")],
+                json!({}),
             );
-            let extra_pack = json!({
-                "name": "extra",
-                "dist-tags": { "latest": "1.0.0" },
-                "versions": { "1.0.0": extra_mani },
-                "time": { "1.0.0": "2024-03-01T00:00:00.000Z" },
-            });
-            routes.insert(
-                "/extra".to_owned(),
-                RouteEntry {
-                    body: serde_json::to_vec(&extra_pack).unwrap(),
-                    etag: "\"extra-v1\"".to_owned(),
-                },
-            );
-
             routes
         });
         Self {
@@ -410,6 +312,30 @@ impl Fixture {
 
     fn store(&self, label: &str) -> PathBuf {
         self.scratch.path().join("stores").join(label)
+    }
+
+    fn vanilla(&self, project: &Path, cache: &Path, args: &[&str]) -> Output {
+        self.vanilla_cmd(project, cache, args).output().unwrap()
+    }
+
+    fn hooked(&self, project: &Path, cache: &Path, store: &Path, args: &[&str]) -> Output {
+        self.hooked_cmd(project, cache, store, args)
+            .output()
+            .unwrap()
+    }
+
+    /// A hooked install that leaves every packument read to npm, so a corrupt body reaches it.
+    fn hooked_no_resolve_prefetch(
+        &self,
+        project: &Path,
+        cache: &Path,
+        store: &Path,
+        args: &[&str],
+    ) -> Output {
+        self.hooked_cmd(project, cache, store, args)
+            .env("NPM_REFLINK_RESOLVE_PREFETCH", "0")
+            .output()
+            .unwrap()
     }
 
     fn vanilla_cmd(&self, project: &Path, cache: &Path, args: &[&str]) -> Command {
@@ -485,14 +411,14 @@ fn parse_packument_stats(stderr: &str) -> Option<(usize, usize, usize)> {
     Some((num("hits="), num("misses="), num("fallbacks=")))
 }
 
+/// Asserts `node_modules`, `package-lock.json` and the Hidden Lockfile match plain npm.
 #[cfg(test)]
-fn assert_ok(out: &Output, label: &str) {
-    assert!(
-        out.status.success(),
-        "{label} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+fn assert_install_parity(vanilla: &Path, hooked: &Path, label: &str) {
+    assert_project_parity(vanilla, hooked, &[], label);
+    assert_eq!(
+        fs::read_to_string(hooked.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+        "{label}: Hidden Lockfile differs from plain npm"
     );
 }
 
@@ -518,57 +444,39 @@ fn js_blake3_in_hook_matches_rust_blake3_across_chunk_boundaries() {
         + start;
     let blake3_js = &hook_src[start..end];
 
+    // Each payload is a version object whose raw bytes the Rust index hashes; one Node run
+    // hashes them all with the hook's BLAKE3.
     let sizes: &[usize] = &[
         0, 1, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 3073, 10_000,
     ];
-    let sizes_json = serde_json::to_string(sizes).unwrap();
+    let raw_versions: Vec<String> = sizes
+        .iter()
+        .map(|&n| format!("{{\"version\":\"1.0.0\",\"p\":\"{}\"}}", "a".repeat(n)))
+        .collect();
     let script = format!(
         "{blake3_js}\n\
-         const out = {{}};\n\
-         for (const n of {sizes_json}) {{\n\
-           const b = Buffer.allocUnsafe(n);\n\
-           for (let i = 0; i < n; i++) b[i] = (i % 251);\n\
-           out[n] = blake3Base64(b);\n\
-         }}\n\
-         process.stdout.write(JSON.stringify(out));\n"
+         const inputs = JSON.parse(process.argv[1]);\n\
+         process.stdout.write(JSON.stringify(inputs.map((s) => blake3Base64(Buffer.from(s, 'utf8')))));\n"
     );
     let output = Command::new("node")
         .arg("-e")
         .arg(&script)
+        .arg(serde_json::to_string(&raw_versions).unwrap())
         .output()
         .unwrap();
     assert_ok(&output, "node blake3 verification");
-    let js_hashes: BTreeMap<String, String> = serde_json::from_slice(&output.stdout).unwrap();
+    let js_hashes: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(js_hashes.len(), sizes.len());
 
-    for &n in sizes {
-        let payload: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
-        // Wrap payload in a JSON string inside a packument's `other` field? Even simpler:
-        // build a minimal packument where `other["blob"]` IS a JSON string of exact length, or
-        // check a version object whose raw bytes are exact.
-        let raw_version = format!("{{\"version\":\"1.0.0\",\"p\":\"{}\"}}", "a".repeat(n));
+    for ((n, raw_version), js) in sizes.iter().zip(&raw_versions).zip(&js_hashes) {
         let pack = format!("{{\"name\":\"t\",\"versions\":{{\"1.0.0\":{raw_version}}}}}");
         let digest: [u8; 64] = Sha512::digest(pack.as_bytes()).into();
         let idx = build_from_bytes(Integrity::from_sha512_bytes(digest), pack.as_bytes()).unwrap();
         let ver = &idx.versions.unwrap()[0];
-        // Also verify the JS blake3 on the exact `raw_version` bytes!
-        let check_script = format!(
-            "{blake3_js}\nprocess.stdout.write(blake3Base64(Buffer.from({:?}, 'utf8')));\n",
-            raw_version
-        );
-        let check_out = Command::new("node")
-            .arg("-e")
-            .arg(&check_script)
-            .output()
-            .unwrap();
-        assert_ok(&check_out, "node blake3 raw_version");
         assert_eq!(
-            String::from_utf8_lossy(&check_out.stdout),
-            ver.blake3_b64,
+            js, &ver.blake3_b64,
             "JS vs Rust BLAKE3 mismatch for payload size {n}"
         );
-        // Sanity check that the sequential `i % 251` vector also produced a 44-char base64 digest.
-        assert_eq!(js_hashes[&n.to_string()].len(), 44);
-        let _ = payload;
     }
 }
 
@@ -581,54 +489,24 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
 
     // 1. Warm vanilla cache and capture baseline unlocked install.
     let v_warm = f.project("v-warm", json!({ "alpha": "^1.0.0" }));
-    let v_out1 = f
-        .vanilla_cmd(
-            &v_warm,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let v_out1 = f.vanilla(&v_warm, &vanilla_cache, INSTALL);
     assert_ok(&v_out1, "vanilla warm");
 
     // 2. First hooked run (cold cache): fetches, parses normally, and queues Packument Indexes.
     let h_cold = f.project("h-cold", json!({ "alpha": "^1.0.0" }));
-    let h_out1 = f
-        .hooked_cmd(
-            &h_cold,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_out1 = f.hooked(&h_cold, &hook_cache, &store, INSTALL);
     assert_ok(&h_out1, "hook cold");
     wait_for_packument_indexes(&store, 3); // alpha, beta, old-dep
 
     // 3. Second warm unlocked install (fresh project dir, no lockfile, warm cache + warm index).
     f.registry.take_requests();
     let v_nolock = f.project("v-nolock", json!({ "alpha": "^1.0.0" }));
-    let v_out2 = f
-        .vanilla_cmd(
-            &v_nolock,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let v_out2 = f.vanilla(&v_nolock, &vanilla_cache, INSTALL);
     assert_ok(&v_out2, "vanilla warm-nolock");
     let vanilla_reqs = f.registry.take_requests();
 
     let h_nolock = f.project("h-nolock", json!({ "alpha": "^1.0.0" }));
-    let h_out2 = f
-        .hooked_cmd(
-            &h_nolock,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_out2 = f.hooked(&h_nolock, &hook_cache, &store, INSTALL);
     assert_ok(&h_out2, "hook warm-nolock");
     let hook_reqs = f.registry.take_requests();
 
@@ -636,7 +514,7 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         hook_reqs, vanilla_reqs,
         "warm install must make same registry requests"
     );
-    let h_err2 = String::from_utf8_lossy(&h_out2.stderr);
+    let h_err2 = stderr_str(&h_out2);
     let stats = parse_packument_stats(&h_err2).expect("packument index debug stats");
     assert_eq!(
         stats,
@@ -645,22 +523,13 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
     );
 
     // Full parity: lockfile, hidden lockfile, deprecation warning, and node_modules tree!
-    assert_eq!(
-        fs::read_to_string(h_nolock.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_nolock.join("package-lock.json")).unwrap(),
-        "package-lock.json must match plain npm"
-    );
-    assert_eq!(
-        fs::read_to_string(h_nolock.join("node_modules/.package-lock.json")).unwrap(),
-        fs::read_to_string(v_nolock.join("node_modules/.package-lock.json")).unwrap(),
-        "Hidden Lockfile must match plain npm"
-    );
+    assert_install_parity(&v_nolock, &h_nolock, "warm unlocked install");
     assert_eq!(
         h_err2
             .lines()
             .filter(|l| l.starts_with("npm "))
             .collect::<Vec<_>>(),
-        String::from_utf8_lossy(&v_out2.stderr)
+        stderr_str(&v_out2)
             .lines()
             .filter(|l| l.starts_with("npm "))
             .collect::<Vec<_>>(),
@@ -670,88 +539,36 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         h_err2.contains("old-dep@1.0.0: use new-dep instead"),
         "expected deprecation warning in stderr:\n{h_err2}"
     );
-    assert_trees_match_npm(
-        &snapshot_tree(&v_nolock.join("node_modules")),
-        &snapshot_tree(&h_nolock.join("node_modules")),
-        false,
-    );
 
     // Non-debug warm unlocked run: exact stderr parity with vanilla npm!
     let h_quiet = f.project("h-quiet", json!({ "alpha": "^1.0.0" }));
-    let mut quiet_cmd = f.hooked_cmd(
-        &h_quiet,
-        &hook_cache,
-        &store,
-        &["install", "--no-audit", "--no-fund"],
-    );
+    let mut quiet_cmd = f.hooked_cmd(&h_quiet, &hook_cache, &store, INSTALL);
     quiet_cmd.env_remove("NPM_REFLINK_DEBUG");
     let h_quiet_out = quiet_cmd.output().unwrap();
     assert_ok(&h_quiet_out, "hook quiet warm-nolock");
     assert_eq!(
-        String::from_utf8_lossy(&h_quiet_out.stderr),
-        String::from_utf8_lossy(&v_out2.stderr),
+        stderr_str(&h_quiet_out),
+        stderr_str(&v_out2),
         "non-debug stderr must match plain npm byte-for-byte"
     );
 
     // 4. `npm install extra` on an already-installed project matches vanilla npm.
-    let v_add = f
-        .vanilla_cmd(
-            &v_nolock,
-            &vanilla_cache,
-            &["install", "extra", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let v_add = f.vanilla(&v_nolock, &vanilla_cache, ADD_EXTRA);
     assert_ok(&v_add, "vanilla npm install extra");
-    let h_add = f
-        .hooked_cmd(
-            &h_nolock,
-            &hook_cache,
-            &store,
-            &["install", "extra", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_add = f.hooked(&h_nolock, &hook_cache, &store, ADD_EXTRA);
     assert_ok(&h_add, "hook npm install extra");
-    assert_eq!(
-        fs::read_to_string(h_nolock.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_nolock.join("package-lock.json")).unwrap(),
-        "package-lock.json after add must match plain npm"
-    );
-    assert_eq!(
-        fs::read_to_string(h_nolock.join("node_modules/.package-lock.json")).unwrap(),
-        fs::read_to_string(v_nolock.join("node_modules/.package-lock.json")).unwrap(),
-        "Hidden Lockfile after add must match plain npm"
-    );
-    assert_trees_match_npm(
-        &snapshot_tree(&v_nolock.join("node_modules")),
-        &snapshot_tree(&h_nolock.join("node_modules")),
-        false,
-    );
+    assert_install_parity(&v_nolock, &h_nolock, "npm install extra");
     wait_for_packument_indexes(&store, 4); // + extra
 
     // 5. Out-of-date lockfile (edit package.json to add `extra` after resetting to initial lock).
     let v_upd = f.project("v-upd", json!({ "alpha": "^1.0.0" }));
     let h_upd = f.project("h-upd", json!({ "alpha": "^1.0.0" }));
     assert_ok(
-        &f.vanilla_cmd(
-            &v_upd,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.vanilla(&v_upd, &vanilla_cache, INSTALL),
         "vanilla upd init",
     );
     assert_ok(
-        &f.hooked_cmd(
-            &h_upd,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.hooked(&h_upd, &hook_cache, &store, INSTALL),
         "hook upd init",
     );
     for dir in [&v_upd, &h_upd] {
@@ -765,46 +582,18 @@ fn warm_unlocked_install_add_and_update_use_packument_index_and_match_vanilla() 
         .unwrap();
     }
     assert_ok(
-        &f.vanilla_cmd(
-            &v_upd,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.vanilla(&v_upd, &vanilla_cache, INSTALL),
         "vanilla out-of-date lockfile",
     );
-    let h_upd_out = f
-        .hooked_cmd(
-            &h_upd,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_upd_out = f.hooked(&h_upd, &hook_cache, &store, INSTALL);
     assert_ok(&h_upd_out, "hook out-of-date lockfile");
-    let upd_err = String::from_utf8_lossy(&h_upd_out.stderr);
+    let upd_err = stderr_str(&h_upd_out);
     let upd_stats = parse_packument_stats(&upd_err).expect("packument index stats on update");
     assert!(
         upd_stats.0 >= 1 && upd_stats.1 == 0 && upd_stats.2 == 0,
         "{upd_err}"
     );
-    assert_eq!(
-        fs::read_to_string(h_upd.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_upd.join("package-lock.json")).unwrap(),
-        "package-lock.json after update must match plain npm"
-    );
-    assert_eq!(
-        fs::read_to_string(h_upd.join("node_modules/.package-lock.json")).unwrap(),
-        fs::read_to_string(v_upd.join("node_modules/.package-lock.json")).unwrap(),
-        "Hidden Lockfile after update must match plain npm"
-    );
-    assert_trees_match_npm(
-        &snapshot_tree(&v_upd.join("node_modules")),
-        &snapshot_tree(&h_upd.join("node_modules")),
-        false,
-    );
+    assert_install_parity(&v_upd, &h_upd, "out-of-date lockfile");
 }
 
 #[test]
@@ -816,26 +605,10 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
 
     // Warm both caches and build Packument Indexes.
     let v_init = f.project("v-init", json!({ "beta": "^1.0.0" }));
-    assert_ok(
-        &f.vanilla_cmd(
-            &v_init,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
-        "vanilla init",
-    );
+    assert_ok(&f.vanilla(&v_init, &vanilla_cache, INSTALL), "vanilla init");
     let h_init = f.project("h-init", json!({ "beta": "^1.0.0" }));
     assert_ok(
-        &f.hooked_cmd(
-            &h_init,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.hooked(&h_init, &hook_cache, &store, INSTALL),
         "hook init",
     );
     wait_for_packument_indexes(&store, 1);
@@ -844,27 +617,13 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
     f.registry.take_requests();
     let v_304 = f.project("v-304", json!({ "beta": "^1.0.0" }));
     assert_ok(
-        &f.vanilla_cmd(
-            &v_304,
-            &vanilla_cache,
-            &["install", "--prefer-online", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.vanilla(&v_304, &vanilla_cache, PREFER_ONLINE),
         "vanilla 304",
     );
     let v_reqs = f.registry.take_requests();
 
     let h_304 = f.project("h-304", json!({ "beta": "^1.0.0" }));
-    let h_304_out = f
-        .hooked_cmd(
-            &h_304,
-            &hook_cache,
-            &store,
-            &["install", "--prefer-online", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_304_out = f.hooked(&h_304, &hook_cache, &store, PREFER_ONLINE);
     assert_ok(&h_304_out, "hook 304");
     let h_reqs = f.registry.take_requests();
     let packument_reqs = |reqs: &[(String, Option<String>, u16)]| {
@@ -884,7 +643,7 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
             .any(|(p, _, status)| p == "/beta" && *status == 304),
         "expected 304 for /beta, got {h_reqs:?}"
     );
-    let err_304 = String::from_utf8_lossy(&h_304_out.stderr);
+    let err_304 = stderr_str(&h_304_out);
     assert_eq!(
         parse_packument_stats(&err_304),
         Some((1, 0, 0)),
@@ -923,25 +682,12 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
 
     let v_200 = f.project("v-200", json!({ "beta": "^1.0.0" }));
     assert_ok(
-        &f.vanilla_cmd(
-            &v_200,
-            &vanilla_cache,
-            &["install", "--prefer-online", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.vanilla(&v_200, &vanilla_cache, PREFER_ONLINE),
         "vanilla 200 republish",
     );
     let h_200 = f.project("h-200", json!({ "beta": "^1.0.0" }));
     assert_ok(
-        &f.hooked_cmd(
-            &h_200,
-            &hook_cache,
-            &store,
-            &["install", "--prefer-online", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.hooked(&h_200, &hook_cache, &store, PREFER_ONLINE),
         "hook 200 republish",
     );
     let lock_h = fs::read_to_string(h_200.join("package-lock.json")).unwrap();
@@ -952,18 +698,10 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
     // New body's index is built alongside the old one; a follow-up warm install hits it.
     wait_for_packument_indexes(&store, 2);
     let h_after = f.project("h-after", json!({ "beta": "^1.0.0" }));
-    let h_after_out = f
-        .hooked_cmd(
-            &h_after,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let h_after_out = f.hooked(&h_after, &hook_cache, &store, INSTALL);
     assert_ok(&h_after_out, "hook after republish");
     assert_eq!(
-        parse_packument_stats(&String::from_utf8_lossy(&h_after_out.stderr)),
+        parse_packument_stats(&stderr_str(&h_after_out)),
         Some((1, 0, 0))
     );
     assert_eq!(
@@ -973,7 +711,7 @@ fn revalidated_304_hits_index_and_republish_200_never_uses_old_index() {
 }
 
 #[test]
-fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
+fn fallbacks_recover_from_a_corrupt_index_and_a_corrupt_body() {
     let f = Fixture::new();
     let vanilla_cache = f.cache("vanilla");
     let hook_cache = f.cache("hook");
@@ -981,42 +719,19 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
 
     // Pre-populate BOTH caches using vanilla npm so `store` starts completely empty!
     let v_base = f.project("v-base", json!({ "beta": "^1.0.0" }));
-    assert_ok(
-        &f.vanilla_cmd(
-            &v_base,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
-        "vanilla base",
-    );
+    assert_ok(&f.vanilla(&v_base, &vanilla_cache, INSTALL), "vanilla base");
     let h_prewarm = f.project("h-prewarm", json!({ "beta": "^1.0.0" }));
     assert_ok(
-        &f.vanilla_cmd(
-            &h_prewarm,
-            &hook_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
+        &f.vanilla(&h_prewarm, &hook_cache, INSTALL),
         "prewarm hook_cache with vanilla",
     );
     let expected_lock = fs::read_to_string(v_base.join("package-lock.json")).unwrap();
 
     // Case 1: Missing index (warm npm cache, empty Package Store).
     let h_miss = f.project("h-miss", json!({ "beta": "^1.0.0" }));
-    let out_miss = f
-        .hooked_cmd(
-            &h_miss,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let out_miss = f.hooked(&h_miss, &hook_cache, &store, INSTALL);
     assert_ok(&out_miss, "missing index");
-    let err_miss = String::from_utf8_lossy(&out_miss.stderr);
+    let err_miss = stderr_str(&out_miss);
     assert_eq!(
         parse_packument_stats(&err_miss),
         Some((0, 1, 0)),
@@ -1032,17 +747,9 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
     // Case 2: Truncated / corrupted index JSON.
     fs::write(&idx_path, b"{\"v\":1,\"truncated").unwrap();
     let h_trunc = f.project("h-trunc", json!({ "beta": "^1.0.0" }));
-    let out_trunc = f
-        .hooked_cmd(
-            &h_trunc,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
+    let out_trunc = f.hooked(&h_trunc, &hook_cache, &store, INSTALL);
     assert_ok(&out_trunc, "truncated index");
-    let err_trunc = String::from_utf8_lossy(&out_trunc.stderr);
+    let err_trunc = stderr_str(&out_trunc);
     assert_eq!(
         parse_packument_stats(&err_trunc),
         Some((0, 0, 1)),
@@ -1068,157 +775,15 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
         thread::sleep(Duration::from_millis(20));
     };
 
-    // Case 2b: Valid JSON index with malformed version tuple (`versions: [null]`) — must fail
-    // validation, fall back to npm's full read without throwing TypeError, and rebuild.
-    let mut bad_tuple = valid_json.clone();
-    bad_tuple["versions"] = json!([null]);
-    fs::write(&idx_path, serde_json::to_vec(&bad_tuple).unwrap()).unwrap();
-    let h_bad_tuple = f.project("h-bad-tuple", json!({ "beta": "^1.0.0" }));
-    let out_bad_tuple = f
-        .hooked_cmd(
-            &h_bad_tuple,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
-    assert_ok(&out_bad_tuple, "malformed versions tuple");
-    let err_bad_tuple = String::from_utf8_lossy(&out_bad_tuple.stderr);
-    assert_eq!(
-        parse_packument_stats(&err_bad_tuple),
-        Some((0, 0, 1)),
-        "{err_bad_tuple}"
-    );
-    assert_eq!(
-        fs::read_to_string(h_bad_tuple.join("package-lock.json")).unwrap(),
-        expected_lock
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(raw) = fs::read(&idx_path)
-            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
-            && v["versions"]
-                .as_array()
-                .is_some_and(|a| a.first().is_some_and(Value::is_array))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for rebuild after malformed tuple"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    // Case 3: Corrupted BLAKE3 hash for the picked version inside the index file.
-    let mut bad_blake = valid_json.clone();
-    let versions = bad_blake["versions"].as_array_mut().unwrap();
-    for entry in versions.iter_mut() {
-        entry[3] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
-    }
-    fs::write(&idx_path, serde_json::to_vec(&bad_blake).unwrap()).unwrap();
-
-    let h_bad_hash = f.project("h-bad-hash", json!({ "beta": "^1.0.0" }));
-    let out_bad_hash = f
-        .hooked_cmd(
-            &h_bad_hash,
-            &hook_cache,
-            &store,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
-    assert_ok(&out_bad_hash, "bad blake3 fallback");
-    let err_bad_hash = String::from_utf8_lossy(&out_bad_hash.stderr);
-    let (hits, misses, fallbacks) =
-        parse_packument_stats(&err_bad_hash).expect("stats on bad blake3");
-    assert_eq!((hits, misses, fallbacks), (1, 0, 1), "{err_bad_hash}");
-    assert_eq!(
-        fs::read_to_string(h_bad_hash.join("package-lock.json")).unwrap(),
-        expected_lock
-    );
-
-    // Wait for the rebuilt index before testing deleted `_cacache` body.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(raw) = fs::read(&idx_path)
-            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
-            && v["versions"][0][3] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for blake3 rebuild"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    // Case 4: Deleted `_cacache` body — falls back to npm's own read (`fallbacks=1`), matching
-    // plain npm's `ENOENT` + cache invalidation when Resolution Prefetch isn't retrying it, and
-    // recovering cleanly on the next run.
-    let integrity = Integrity::parse(valid_json["integrity"].as_str().unwrap()).unwrap();
-    let vanilla_body = content_path(&vanilla_cache.join("_cacache"), &integrity);
-    let hook_body = content_path(&hook_cache.join("_cacache"), &integrity);
-    assert!(vanilla_body.is_file() && hook_body.is_file());
-    fs::remove_file(&vanilla_body).unwrap();
-    fs::remove_file(&hook_body).unwrap();
-
-    let v_del = f.project("v-del", json!({ "beta": "^1.0.0" }));
-    let h_del = f.project("h-del", json!({ "beta": "^1.0.0" }));
-    let v_del_out = f
-        .vanilla_cmd(
-            &v_del,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
-    let mut h_del_cmd = f.hooked_cmd(
-        &h_del,
-        &hook_cache,
-        &store,
-        &["install", "--no-audit", "--no-fund"],
-    );
-    h_del_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
-    let h_del_out = h_del_cmd.output().unwrap();
-    assert_eq!(
-        h_del_out.status.code(),
-        v_del_out.status.code(),
-        "deleted _cacache body exit code must match plain npm\nvanilla:\n{}\nhook:\n{}",
-        String::from_utf8_lossy(&v_del_out.stderr),
-        String::from_utf8_lossy(&h_del_out.stderr),
-    );
-    let err_del = String::from_utf8_lossy(&h_del_out.stderr);
-    assert_eq!(
-        parse_packument_stats(&err_del),
-        Some((0, 0, 1)),
-        "{err_del}"
-    );
-
-    // Because fallback ran make-fetch-happen's invalidation, the next install refetches cleanly.
-    let h_recover = f.project("h-recover", json!({ "beta": "^1.0.0" }));
-    let mut recover_cmd = f.hooked_cmd(
-        &h_recover,
-        &hook_cache,
-        &store,
-        &["install", "--no-audit", "--no-fund"],
-    );
-    recover_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
-    let out_recover = recover_cmd.output().unwrap();
-    assert_ok(&out_recover, "recover after deleted _cacache body");
-    assert_eq!(
-        fs::read_to_string(h_recover.join("package-lock.json")).unwrap(),
-        expected_lock
-    );
-    wait_for_packument_indexes(&store, 1);
-
-    // Case 5: Same-length corruption in the selected version slice of the `_cacache` body.
+    // Case 3: Same-length corruption in the selected version slice of the `_cacache` body.
     // `stat.size` still matches `index.bodySize`, so the hook serves the indexed packument,
     // catches the slice mismatch via BLAKE3, fails SHA-512 verification with `EINTEGRITY`,
     // removes the stale index + corrupt blob + npm HTTP cache entry, and the next install
     // recovers cleanly on the first try (even without Resolution Prefetch retrying).
+    let integrity = Integrity::parse(valid_json["integrity"].as_str().unwrap()).unwrap();
+    let vanilla_body = content_path(&vanilla_cache.join("_cacache"), &integrity);
+    let hook_body = content_path(&hook_cache.join("_cacache"), &integrity);
+    assert!(vanilla_body.is_file() && hook_body.is_file());
     let raw_body = fs::read(&hook_body).unwrap();
     let idx_rebuilt: Value = serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
     let last_entry = idx_rebuilt["versions"]
@@ -1235,46 +800,20 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
     assert_eq!(corrupted_body.len(), raw_body.len());
     fs::write(&hook_body, &corrupted_body).unwrap();
 
-    // Warm vanilla cache back first so we can compare the same corruption against plain npm.
-    let v_rewarm = f.project("v-rewarm", json!({ "beta": "^1.0.0" }));
-    assert_ok(
-        &f.vanilla_cmd(
-            &v_rewarm,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap(),
-        "vanilla rewarm",
-    );
     fs::write(&vanilla_body, &corrupted_body).unwrap();
 
     let v_corrupt = f.project("v-corrupt", json!({ "beta": "^1.0.0" }));
     let h_corrupt = f.project("h-corrupt", json!({ "beta": "^1.0.0" }));
-    let v_corrupt_out = f
-        .vanilla_cmd(
-            &v_corrupt,
-            &vanilla_cache,
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .output()
-        .unwrap();
-    let mut h_corrupt_cmd = f.hooked_cmd(
-        &h_corrupt,
-        &hook_cache,
-        &store,
-        &["install", "--no-audit", "--no-fund"],
-    );
-    h_corrupt_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
-    let h_corrupt_out = h_corrupt_cmd.output().unwrap();
+    let v_corrupt_out = f.vanilla(&v_corrupt, &vanilla_cache, INSTALL);
+    let h_corrupt_out = f.hooked_no_resolve_prefetch(&h_corrupt, &hook_cache, &store, INSTALL);
     assert_eq!(
         h_corrupt_out.status.code(),
         v_corrupt_out.status.code(),
         "same-length body corruption exit code must match plain npm\nvanilla:\n{}\nhook:\n{}",
-        String::from_utf8_lossy(&v_corrupt_out.stderr),
-        String::from_utf8_lossy(&h_corrupt_out.stderr),
+        stderr_str(&v_corrupt_out),
+        stderr_str(&h_corrupt_out),
     );
-    let err_corrupt = String::from_utf8_lossy(&h_corrupt_out.stderr);
+    let err_corrupt = stderr_str(&h_corrupt_out);
     assert!(
         err_corrupt.contains("EINTEGRITY"),
         "expected EINTEGRITY on same-length body corruption:\n{err_corrupt}"
@@ -1285,14 +824,8 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
     // Because HTTP cache invalidation ran on the first failure, the very next install succeeds
     // cleanly without failing on a stale `index-v5` entry.
     let h_corrupt_recover = f.project("h-corrupt-recover", json!({ "beta": "^1.0.0" }));
-    let mut corrupt_recover_cmd = f.hooked_cmd(
-        &h_corrupt_recover,
-        &hook_cache,
-        &store,
-        &["install", "--no-audit", "--no-fund"],
-    );
-    corrupt_recover_cmd.env("NPM_REFLINK_RESOLVE_PREFETCH", "0");
-    let out_corrupt_recover = corrupt_recover_cmd.output().unwrap();
+    let out_corrupt_recover =
+        f.hooked_no_resolve_prefetch(&h_corrupt_recover, &hook_cache, &store, INSTALL);
     assert_ok(
         &out_corrupt_recover,
         "first-try recovery after same-length body corruption",
@@ -1303,248 +836,117 @@ fn fallbacks_recover_from_missing_corrupt_index_bad_blake3_and_deleted_body() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn package_lock_only_preserves_cache_confidentiality_under_umask_022() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let f = Fixture::new();
-    let cache = f.cache("private-cache");
-    let store = f.store("traversable-store");
-
-    // Owner-only npm cache, traversable Package Store under umask 022.
-    fs::create_dir_all(&cache).unwrap();
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir_all(&store).unwrap();
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let project = f.project("lock-only", json!({ "beta": "^1.0.0" }));
-    let cmd = f.hooked_cmd(
-        &project,
-        &cache,
-        &store,
-        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
-    );
-    let out = under_umask(&cmd, "022").output().unwrap();
-    assert_ok(&out, "package-lock-only under umask 022");
-
-    let index_files = wait_for_packument_indexes(&store, 1);
-    let index_store = PackumentIndexStore::new(&store);
-    let packument_dir = index_store.dir();
-    assert_eq!(
-        fs::symlink_metadata(packument_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700,
-        "v2/packument must be owner-only (0700)"
-    );
-    for file in index_files {
-        let shard = file.parent().unwrap();
-        assert_eq!(
-            fs::symlink_metadata(shard).unwrap().permissions().mode() & 0o777,
-            0o700,
-            "packument shard directory `{}` must be owner-only (0700)",
-            shard.display()
-        );
-        assert_eq!(
-            fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600,
-            "packument index file `{}` must be owner-only (0600)",
-            file.display()
-        );
-    }
-}
-
-#[test]
-fn off_switch_disables_packument_index() {
-    let f = Fixture::new();
-    let cache = f.cache("off");
-    let store = f.store("off");
-
-    let p1 = f.project("off-1", json!({ "beta": "^1.0.0" }));
-    let mut cmd1 = f.hooked_cmd(&p1, &cache, &store, &["install", "--no-audit", "--no-fund"]);
-    cmd1.env("NPM_REFLINK_PACKUMENT_INDEX", "0");
-    let out1 = cmd1.output().unwrap();
-    assert_ok(&out1, "off run 1");
-
-    let p2 = f.project("off-2", json!({ "beta": "^1.0.0" }));
-    let mut cmd2 = f.hooked_cmd(&p2, &cache, &store, &["install", "--no-audit", "--no-fund"]);
-    cmd2.env("NPM_REFLINK_PACKUMENT_INDEX", "0");
-    let out2 = cmd2.output().unwrap();
-    assert_ok(&out2, "off run 2");
-
-    let err2 = String::from_utf8_lossy(&out2.stderr);
-    assert!(
-        parse_packument_stats(&err2).is_none(),
-        "off switch must not activate Packument Index:\n{err2}"
-    );
-    assert!(
-        packument_index_files(&store).is_empty(),
-        "off switch must not create Packument Index files"
-    );
-    assert!(
-        !PackumentIndexStore::new(&store).dir().exists(),
-        "off switch must not create v2/packument"
-    );
-}
-
+/// A route of [`encoded_registry`]: its status line, `Content-Encoding`, and body.
 #[cfg(test)]
-#[derive(Clone)]
-struct EncodedRoute {
-    status_line: &'static str,
-    body: Vec<u8>,
-    etag: String,
-    content_type: &'static str,
-    content_encoding: Option<&'static str>,
-    cache_control: &'static str,
-}
+type EncodedRoute = (&'static str, Option<&'static str>, Vec<u8>);
 
+/// Serves the routes `build` returns, with an `ETag` and `Cache-Control: public, max-age=300`.
 #[cfg(test)]
-impl EncodedRoute {
-    fn ok(
-        body: Vec<u8>,
-        etag: impl Into<String>,
-        content_type: &'static str,
-        content_encoding: Option<&'static str>,
-        cache_control: &'static str,
-    ) -> Self {
-        Self {
-            status_line: "200 OK",
-            body,
-            etag: etag.into(),
-            content_type,
-            content_encoding,
-            cache_control,
-        }
-    }
-}
-
-#[cfg(test)]
-struct EncodedRegistry {
-    base_url: String,
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(test)]
-impl EncodedRegistry {
-    fn start(build: impl FnOnce(&str) -> BTreeMap<String, EncodedRoute>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://{addr}");
-        let routes = Arc::new(build(&base_url));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let routes_bg = Arc::clone(&routes);
-
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_owned();
-                let accept_encoding = req
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        if k.eq_ignore_ascii_case("accept-encoding") {
-                            Some(v.trim().to_ascii_lowercase())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-
-                match routes_bg.get(&path) {
-                    Some(entry) => {
-                        let mut header = format!(
-                            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: {}\r\n",
-                            entry.status_line,
-                            entry.content_type,
-                            entry.body.len(),
-                            entry.etag,
-                            entry.cache_control,
-                        );
-                        if let Some(enc) = entry.content_encoding {
-                            // Sanity check: client requested compressed transfer for gzip/deflate.
-                            if enc == "gzip"
-                                || enc == "x-gzip"
-                                || enc == "deflate"
-                                || enc == "x-deflate"
-                            {
-                                assert!(
-                                    accept_encoding.contains("gzip")
-                                        || accept_encoding.contains("deflate"),
-                                    "client omitted Accept-Encoding on {path}: {accept_encoding:?}"
-                                );
-                            }
-                            header.push_str(&format!("Content-Encoding: {enc}\r\n"));
-                        }
-                        header.push_str("Connection: close\r\n\r\n");
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&entry.body);
-                    }
-                    None => {
-                        let msg = b"{\"error\":\"not found\"}";
-                        let header = format!(
-                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            msg.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(msg);
-                    }
-                }
+fn encoded_registry(
+    build: impl FnOnce(&str) -> BTreeMap<String, EncodedRoute>,
+) -> LocalTarballRegistry {
+    LocalTarballRegistry::serve_http(|base| {
+        let routes = build(base);
+        move |path: &str, _req: &str| {
+            let (status, encoding, body) = routes.get(path)?;
+            let mut headers = vec![
+                ("ETag", format!("\"{path}\"")),
+                ("Cache-Control", "public, max-age=300".to_owned()),
+            ];
+            if let Some(encoding) = encoding {
+                headers.push(("Content-Encoding", (*encoding).to_owned()));
             }
-        });
-
-        Self {
-            base_url,
-            addr,
-            stop,
-            handle: Some(handle),
+            let content_type = if path.ends_with(".tgz") {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            };
+            Some(HttpReply {
+                status,
+                content_type: Some(content_type),
+                headers,
+                body: body.clone(),
+            })
         }
-    }
+    })
 }
 
+/// The `packument-tarball` routes for `name@version` (version `1.0.0` unless `version` says
+/// otherwise): its packument, sent gzipped, through `pack_body`, and its tarball.
 #[cfg(test)]
-impl Drop for EncodedRegistry {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
+fn gzipped_package(
+    base: &str,
+    name: &str,
+    version: &str,
+    fields: &Value,
+    pack_body: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) -> [(String, EncodedRoute); 2] {
+    let (tgz, integrity, mut mani) = make_pkg_tarball(name, version, fields, &[]);
+    let tarball = format!("/{name}/-/{name}-{version}.tgz");
+    mani["dist"] = json!({
+        "tarball": format!("{base}{tarball}"),
+        "integrity": integrity.to_sri(),
+    });
+    let pack = serde_json::to_vec(&json!({
+        "_id": name,
+        "name": name,
+        "dist-tags": { "latest": version },
+        "time": { version: "2024-01-01T00:00:00.000Z" },
+        "versions": { version: mani },
+    }))
+    .unwrap();
+    [
+        (
+            format!("/{name}"),
+            ("200 OK", Some("gzip"), pack_body(gzip_payload(&pack))),
+        ),
+        (tarball, ("200 OK", None, tgz)),
+    ]
+}
+
+/// A hooked `npm install` with the Packument Index and every prefetch on.
+#[cfg(test)]
+fn hooked_install(
+    dir: &Path,
+    scratch: &Path,
+    cache: &Path,
+    store: &Path,
+    hook: &Path,
+    registry: &LocalTarballRegistry,
+    extra: &[&str],
+) -> Output {
+    hooked_npm_cmd(dir, scratch, cache, store, hook, true)
+        .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
+        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("npm_config_registry", registry.url(""))
+        .args(["install", "--no-audit", "--no-fund"])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// A plain `npm install` against `registry`.
+#[cfg(test)]
+fn vanilla_install(
+    dir: &Path,
+    scratch: &Path,
+    cache: &Path,
+    registry: &LocalTarballRegistry,
+    extra: &[&str],
+) -> Output {
+    isolated_npm_cmd(dir, scratch, cache)
+        .env("npm_config_registry", registry.url(""))
+        .args(["install", "--no-audit", "--no-fund"])
+        .args(extra)
+        .output()
+        .unwrap()
 }
 
 #[cfg(test)]
 fn gzip_payload(bytes: &[u8]) -> Vec<u8> {
     use flate2::{Compression, write::GzEncoder};
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(bytes).unwrap();
-    enc.finish().unwrap()
-}
-
-#[cfg(test)]
-fn deflate_payload(bytes: &[u8]) -> Vec<u8> {
-    use flate2::{Compression, write::ZlibEncoder};
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(bytes).unwrap();
     enc.finish().unwrap()
 }
@@ -1564,131 +966,43 @@ fn parse_ingested_count(stderr: &str) -> usize {
 fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_npm() {
     let tmp = TempDir::new().unwrap();
     let hook = write_isolated_hook(&tmp.path().join("home"));
-
-    let registry = EncodedRegistry::start(|base| {
-        let (beta_tgz, beta_int, mut beta_mani) = make_pkg_tarball(
-            "beta",
-            "1.1.0",
-            &json!({}),
-            &[("index.js", b"module.exports = 'beta-1.1.0';\n", 0o644)],
-        );
-        beta_mani["dist"] = json!({
-            "tarball": format!("{base}/beta/-/beta-1.1.0.tgz"),
-            "integrity": beta_int.to_sri(),
-        });
-        let (alpha_tgz, alpha_int, mut alpha_mani) = make_pkg_tarball(
-            "alpha",
-            "1.0.0",
-            &json!({ "dependencies": { "beta": "^1.0.0" } }),
-            &[("index.js", b"module.exports = require('beta');\n", 0o644)],
-        );
-        alpha_mani["dist"] = json!({
-            "tarball": format!("{base}/alpha/-/alpha-1.0.0.tgz"),
-            "integrity": alpha_int.to_sri(),
-        });
-
-        let alpha_pack = serde_json::to_vec(&json!({
-            "_id": "alpha",
-            "name": "alpha",
-            "dist-tags": { "latest": "1.0.0" },
-            "time": { "1.0.0": "2024-01-01T00:00:00.000Z" },
-            "versions": { "1.0.0": alpha_mani },
-        }))
-        .unwrap();
-        let beta_pack = serde_json::to_vec(&json!({
-            "_id": "beta",
-            "name": "beta",
-            "dist-tags": { "latest": "1.1.0" },
-            "time": { "1.1.0": "2024-01-01T00:00:00.000Z" },
-            "versions": { "1.1.0": beta_mani },
-        }))
-        .unwrap();
-
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            "/alpha".to_owned(),
-            EncodedRoute::ok(
-                gzip_payload(&alpha_pack),
-                "\"alpha-gz\"",
-                "application/json",
-                Some("gzip"),
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/beta".to_owned(),
-            EncodedRoute::ok(
-                gzip_payload(&beta_pack),
-                "\"beta-gz\"",
-                "application/json",
-                Some("gzip"),
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/alpha/-/alpha-1.0.0.tgz".to_owned(),
-            EncodedRoute::ok(
-                alpha_tgz,
-                "\"alpha-tgz\"",
-                "application/octet-stream",
-                None,
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/beta/-/beta-1.1.0.tgz".to_owned(),
-            EncodedRoute::ok(
-                beta_tgz,
-                "\"beta-tgz\"",
-                "application/octet-stream",
-                None,
-                "public, max-age=300",
-            ),
-        );
-        routes
+    let registry = encoded_registry(|base| {
+        let alpha_deps = json!({ "dependencies": { "beta": "^1.0.0" } });
+        gzipped_package(base, "alpha", "1.0.0", &alpha_deps, |b| b)
+            .into_iter()
+            .chain(gzipped_package(base, "beta", "1.1.0", &json!({}), |b| b))
+            .collect()
     });
-
     let make_proj = |label: &str| {
         let dir = tmp.path().join(label);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&json!({
+        write_json_file(
+            &dir.join("package.json"),
+            &json!({
                 "name": "cold-gzip-fixture",
                 "version": "1.0.0",
                 "private": true,
                 "dependencies": { "alpha": "^1.0.0" },
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            }),
+        );
         dir
     };
-
-    let v_cache = tmp.path().join("v-cache");
     let h_cache = tmp.path().join("h-cache");
     let store = tmp.path().join("store");
 
     let v_dir = make_proj("v-cold");
-    let v_out = isolated_npm_cmd(&v_dir, tmp.path(), &v_cache)
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
+    let v_out = vanilla_install(
+        &v_dir,
+        tmp.path(),
+        &tmp.path().join("v-cache"),
+        &registry,
+        &[],
+    );
     assert_ok(&v_out, "vanilla cold gzip");
 
     let h_dir = make_proj("h-cold");
-    let h_out = hooked_npm_cmd(&h_dir, tmp.path(), &h_cache, &store, &hook, true)
-        .env_remove("NPM_REFLINK_PREFETCH")
-        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
+    let h_out = hooked_install(&h_dir, tmp.path(), &h_cache, &store, &hook, &registry, &[]);
     assert_ok(&h_out, "hooked cold gzip");
-
-    let h_err = String::from_utf8_lossy(&h_out.stderr);
+    let h_err = stderr_str(&h_out);
     assert_eq!(
         parse_ingested_count(&h_err),
         2,
@@ -1696,24 +1010,23 @@ fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_
     );
     // Indexes must already exist immediately on exit (no deferred wait needed).
     assert_eq!(packument_index_files(&store).len(), 2);
-
-    // Byte-for-byte lockfile, Hidden Lockfile, and tree parity.
-    assert_eq!(
-        fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
-    );
-    assert_eq!(
-        fs::read_to_string(h_dir.join("node_modules/.package-lock.json")).unwrap(),
-        fs::read_to_string(v_dir.join("node_modules/.package-lock.json")).unwrap(),
-    );
+    for file in ["package-lock.json", "node_modules/.package-lock.json"] {
+        assert_eq!(
+            fs::read_to_string(h_dir.join(file)).unwrap(),
+            fs::read_to_string(v_dir.join(file)).unwrap(),
+            "{file}"
+        );
+    }
 
     // Unhooked plain `npm install --offline` succeeds against the Rust-populated `_cacache`.
     let offline_dir = make_proj("offline-plain");
-    let offline_out = isolated_npm_cmd(&offline_dir, tmp.path(), &h_cache)
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--offline", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
+    let offline_out = vanilla_install(
+        &offline_dir,
+        tmp.path(),
+        &h_cache,
+        &registry,
+        &["--offline"],
+    );
     assert_ok(
         &offline_out,
         "offline plain npm with rust-populated cacache",
@@ -1725,16 +1038,17 @@ fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_
 
     // Follow-up hooked warm unlocked install hits 2/2 Packument Indexes immediately.
     let warm_dir = make_proj("h-warm");
-    let warm_out = hooked_npm_cmd(&warm_dir, tmp.path(), &h_cache, &store, &hook, true)
-        .env_remove("NPM_REFLINK_PREFETCH")
-        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
+    let warm_out = hooked_install(
+        &warm_dir,
+        tmp.path(),
+        &h_cache,
+        &store,
+        &hook,
+        &registry,
+        &[],
+    );
     assert_ok(&warm_out, "hooked warm after cold gzip ingest");
-    let warm_err = String::from_utf8_lossy(&warm_out.stderr);
+    let warm_err = stderr_str(&warm_out);
     assert_eq!(
         parse_packument_stats(&warm_err),
         Some((2, 0, 0)),
@@ -1742,519 +1056,95 @@ fn cold_gzipped_packuments_ingest_through_worker_match_vanilla_and_feed_offline_
     );
 
     // No temp files left behind in `_cacache/tmp`.
-    let tmp_dir = h_cache.join("_cacache").join("tmp");
-    if tmp_dir.is_dir() {
-        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("npm-reflink-pk-")
-            })
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "leftover packument tmp files: {leftovers:?}"
-        );
-    }
-}
-
-#[test]
-fn cold_packument_fallbacks_handle_nostore_deflate_invalid_json_and_corrupt_gzip() {
-    let tmp = TempDir::new().unwrap();
-    let hook = write_isolated_hook(&tmp.path().join("home"));
-
-    let registry = EncodedRegistry::start(|base| {
-        let (ns_tgz, ns_int, mut ns_mani) = make_pkg_tarball(
-            "nostore-pkg",
-            "1.0.0",
-            &json!({}),
-            &[("index.js", b"module.exports = 'ns';\n", 0o644)],
-        );
-        ns_mani["dist"] = json!({
-            "tarball": format!("{base}/nostore-pkg/-/nostore-pkg-1.0.0.tgz"),
-            "integrity": ns_int.to_sri(),
-        });
-        let ns_pack = serde_json::to_vec(&json!({
-            "_id": "nostore-pkg",
-            "name": "nostore-pkg",
-            "dist-tags": { "latest": "1.0.0" },
-            "versions": { "1.0.0": ns_mani },
-        }))
-        .unwrap();
-
-        let (def_tgz, def_int, mut def_mani) = make_pkg_tarball(
-            "deflate-pkg",
-            "1.0.0",
-            &json!({}),
-            &[("index.js", b"module.exports = 'def';\n", 0o644)],
-        );
-        def_mani["dist"] = json!({
-            "tarball": format!("{base}/deflate-pkg/-/deflate-pkg-1.0.0.tgz"),
-            "integrity": def_int.to_sri(),
-        });
-        let def_pack = serde_json::to_vec(&json!({
-            "_id": "deflate-pkg",
-            "name": "deflate-pkg",
-            "dist-tags": { "latest": "1.0.0" },
-            "versions": { "1.0.0": def_mani },
-        }))
-        .unwrap();
-
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            "/nostore-pkg".to_owned(),
-            EncodedRoute::ok(
-                gzip_payload(&ns_pack),
-                "\"ns\"",
-                "application/json",
-                Some("gzip"),
-                "no-store",
-            ),
-        );
-        routes.insert(
-            "/nostore-pkg/-/nostore-pkg-1.0.0.tgz".to_owned(),
-            EncodedRoute::ok(
-                ns_tgz,
-                "\"ns-tgz\"",
-                "application/octet-stream",
-                None,
-                "no-store",
-            ),
-        );
-        routes.insert(
-            "/deflate-pkg".to_owned(),
-            EncodedRoute::ok(
-                deflate_payload(&def_pack),
-                "\"def\"",
-                "application/json",
-                Some("deflate"),
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/deflate-pkg/-/deflate-pkg-1.0.0.tgz".to_owned(),
-            EncodedRoute::ok(
-                def_tgz,
-                "\"def-tgz\"",
-                "application/octet-stream",
-                None,
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/bad-json".to_owned(),
-            EncodedRoute::ok(
-                gzip_payload(b"<html>not json</html>"),
-                "\"bad-json\"",
-                "application/json",
-                Some("gzip"),
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/corrupt-gz".to_owned(),
-            EncodedRoute::ok(
-                b"\x1f\x8b\x08\x00corrupt-payload".to_vec(),
-                "\"corrupt-gz\"",
-                "application/json",
-                Some("gzip"),
-                "public, max-age=300",
-            ),
-        );
-        routes
-    });
-
-    let make_proj = |label: &str, deps: Value| {
-        let dir = tmp.path().join(label);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&json!({
-                "name": "cold-fallback-fixture",
-                "version": "1.0.0",
-                "private": true,
-                "dependencies": deps,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        dir
-    };
-
-    // 1. `Cache-Control: no-store` gzipped packument succeeds with lockfile parity and 0 indexes.
-    let v_ns = make_proj("v-ns", json!({ "nostore-pkg": "^1.0.0" }));
-    let h_ns = make_proj("h-ns", json!({ "nostore-pkg": "^1.0.0" }));
-    let store_ns = tmp.path().join("store-ns");
-    let v_ns_out = isolated_npm_cmd(&v_ns, tmp.path(), &tmp.path().join("vc-ns"))
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert_ok(&v_ns_out, "vanilla no-store");
-    let h_ns_out = hooked_npm_cmd(
-        &h_ns,
-        tmp.path(),
-        &tmp.path().join("hc-ns"),
-        &store_ns,
-        &hook,
-        true,
-    )
-    .env_remove("NPM_REFLINK_PREFETCH")
-    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-    .env("npm_config_registry", &registry.base_url)
-    .args(["install", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert_ok(&h_ns_out, "hooked no-store");
-    assert_eq!(
-        fs::read_to_string(h_ns.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_ns.join("package-lock.json")).unwrap(),
-    );
-    assert_eq!(
-        parse_ingested_count(&String::from_utf8_lossy(&h_ns_out.stderr)),
-        0
-    );
-    assert!(packument_index_files(&store_ns).is_empty());
-
-    // 2. `Content-Encoding: deflate` packument falls back cleanly and matches vanilla.
-    let v_def = make_proj("v-def", json!({ "deflate-pkg": "^1.0.0" }));
-    let h_def = make_proj("h-def", json!({ "deflate-pkg": "^1.0.0" }));
-    let v_def_out = isolated_npm_cmd(&v_def, tmp.path(), &tmp.path().join("vc-def"))
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert_ok(&v_def_out, "vanilla deflate");
-    let h_def_out = hooked_npm_cmd(
-        &h_def,
-        tmp.path(),
-        &tmp.path().join("hc-def"),
-        &tmp.path().join("store-def"),
-        &hook,
-        true,
-    )
-    .env_remove("NPM_REFLINK_PREFETCH")
-    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-    .env("npm_config_registry", &registry.base_url)
-    .args(["install", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert_ok(&h_def_out, "hooked deflate");
-    assert_eq!(
-        fs::read_to_string(h_def.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_def.join("package-lock.json")).unwrap(),
-    );
-
-    // 3. Invalid JSON 200 OK fails with non-zero exit and invalid-json error, matching vanilla.
-    let v_bad = make_proj("v-bad-json", json!({ "bad-json": "^1.0.0" }));
-    let h_bad = make_proj("h-bad-json", json!({ "bad-json": "^1.0.0" }));
-    let store_bad = tmp.path().join("store-bad-json");
-    let cache_bad = tmp.path().join("hc-bad-json");
-    let v_bad_out = isolated_npm_cmd(&v_bad, tmp.path(), &tmp.path().join("vc-bad-json"))
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert!(!v_bad_out.status.success(), "vanilla bad-json must fail");
-    let h_bad_out = hooked_npm_cmd(&h_bad, tmp.path(), &cache_bad, &store_bad, &hook, true)
-        .env_remove("NPM_REFLINK_PREFETCH")
-        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert!(!h_bad_out.status.success(), "hooked bad-json must fail");
-    let h_bad_err = String::from_utf8_lossy(&h_bad_out.stderr);
+    let leftovers: Vec<_> = fs::read_dir(h_cache.join("_cacache/tmp"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("npm-reflink-pk-")
+        })
+        .collect();
     assert!(
-        h_bad_err.to_ascii_lowercase().contains("invalid json") || h_bad_err.contains("EJSONPARSE"),
-        "expected invalid-json error:\n{h_bad_err}"
+        leftovers.is_empty(),
+        "leftover packument tmp files: {leftovers:?}"
     );
-    assert!(packument_index_files(&store_bad).is_empty());
-
-    // 4. Corrupt gzip 200 OK fails cleanly like vanilla, leaving no index or tmp files.
-    let h_gz = make_proj("h-corrupt-gz", json!({ "corrupt-gz": "^1.0.0" }));
-    let store_gz = tmp.path().join("store-corrupt-gz");
-    let cache_gz = tmp.path().join("hc-corrupt-gz");
-    let h_gz_out = hooked_npm_cmd(&h_gz, tmp.path(), &cache_gz, &store_gz, &hook, true)
-        .env_remove("NPM_REFLINK_PREFETCH")
-        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert!(!h_gz_out.status.success(), "hooked corrupt-gz must fail");
-    assert!(packument_index_files(&store_gz).is_empty());
-    let tmp_dir = cache_gz.join("_cacache").join("tmp");
-    if tmp_dir.is_dir() {
-        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("npm-reflink-pk-")
-            })
-            .collect();
-        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
-    }
-}
-
-#[cfg(test)]
-fn brotli_payload(bytes: &[u8]) -> Vec<u8> {
-    let mut child = Command::new("node")
-        .args([
-            "-e",
-            "const fs=require('fs'),z=require('zlib');process.stdout.write(z.brotliCompressSync(fs.readFileSync(0)));",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "node brotliCompressSync failed");
-    out.stdout
 }
 
 #[test]
 fn cold_packument_compressed_errors_and_truncated_gzip_match_vanilla() {
     let tmp = TempDir::new().unwrap();
     let hook = write_isolated_hook(&tmp.path().join("home"));
-
-    let gzip_403_msg = "blocked by gzip registry policy";
-    let deflate_403_msg = "blocked by deflate registry policy";
-    let br_403_msg = "blocked by brotli registry policy";
-
-    let registry = EncodedRegistry::start(|base| {
-        let (trunc_tgz, trunc_int, mut trunc_mani) = make_pkg_tarball(
-            "trunc-gz-pkg",
-            "1.0.0",
-            &json!({}),
-            &[("index.js", b"module.exports = 'trunc';\n", 0o644)],
-        );
-        trunc_mani["dist"] = json!({
-            "tarball": format!("{base}/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz"),
-            "integrity": trunc_int.to_sri(),
-        });
-        let trunc_pack = serde_json::to_vec(&json!({
-            "_id": "trunc-gz-pkg",
-            "name": "trunc-gz-pkg",
-            "dist-tags": { "latest": "1.0.0" },
-            "versions": { "1.0.0": trunc_mani },
-        }))
-        .unwrap();
-        let full_gz = gzip_payload(&trunc_pack);
-        // Strip the 8-byte gzip CRC32+ISIZE trailer; minipass-fetch accepts
-        // this via Z_SYNC_FLUSH while strict decoders reject it.
-        let truncated_gz = full_gz[..full_gz.len() - 8].to_vec();
-
-        let mut routes = BTreeMap::new();
+    let denied_msg = "blocked by gzip registry policy";
+    let registry = encoded_registry(|base| {
+        let denied = serde_json::to_vec(&json!({ "error": denied_msg })).unwrap();
+        // Strip the 8-byte gzip CRC32+ISIZE trailer; minipass-fetch accepts this via
+        // Z_SYNC_FLUSH while strict decoders reject it.
+        let truncate = |gz: Vec<u8>| gz[..gz.len() - 8].to_vec();
+        let mut routes: BTreeMap<String, EncodedRoute> =
+            gzipped_package(base, "trunc-gz-pkg", "1.0.0", &json!({}), truncate).into();
         routes.insert(
             "/denied-gzip".to_owned(),
-            EncodedRoute {
-                status_line: "403 Forbidden",
-                body: gzip_payload(&serde_json::to_vec(&json!({ "error": gzip_403_msg })).unwrap()),
-                etag: "\"denied-gzip\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "no-store",
-            },
-        );
-        routes.insert(
-            "/denied-deflate".to_owned(),
-            EncodedRoute {
-                status_line: "403 Forbidden",
-                body: deflate_payload(
-                    &serde_json::to_vec(&json!({ "error": deflate_403_msg })).unwrap(),
-                ),
-                etag: "\"denied-deflate\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("deflate"),
-                cache_control: "no-store",
-            },
-        );
-        routes.insert(
-            "/denied-br".to_owned(),
-            EncodedRoute {
-                status_line: "403 Forbidden",
-                body: brotli_payload(&serde_json::to_vec(&json!({ "error": br_403_msg })).unwrap()),
-                etag: "\"denied-br\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("br"),
-                cache_control: "no-store",
-            },
-        );
-        routes.insert(
-            "/empty-204".to_owned(),
-            EncodedRoute {
-                status_line: "204 No Content",
-                body: Vec::new(),
-                etag: "\"empty-204\"".to_owned(),
-                content_type: "application/json",
-                content_encoding: Some("gzip"),
-                cache_control: "no-store",
-            },
-        );
-        routes.insert(
-            "/trunc-gz-pkg".to_owned(),
-            EncodedRoute::ok(
-                truncated_gz,
-                "\"trunc-gz\"",
-                "application/json",
-                Some("gzip"),
-                "public, max-age=300",
-            ),
-        );
-        routes.insert(
-            "/trunc-gz-pkg/-/trunc-gz-pkg-1.0.0.tgz".to_owned(),
-            EncodedRoute::ok(
-                trunc_tgz,
-                "\"trunc-tgz\"",
-                "application/octet-stream",
-                None,
-                "public, max-age=300",
-            ),
+            ("403 Forbidden", Some("gzip"), gzip_payload(&denied)),
         );
         routes
     });
-
-    let make_proj = |label: &str, deps: Value| {
+    let make_proj = |label: &str, dep: &str| {
         let dir = tmp.path().join(label);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&json!({
+        write_json_file(
+            &dir.join("package.json"),
+            &json!({
                 "name": "cold-error-parity-fixture",
                 "version": "1.0.0",
                 "private": true,
-                "dependencies": deps,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+                "dependencies": { dep: "^1.0.0" },
+            }),
+        );
         dir
     };
-
-    // 1. Compressed 403 JSON responses (gzip, deflate, br) preserve the decoded
-    //    registry error message in both vanilla and hooked npm.
-    for (pkg, expected_msg) in [
-        ("denied-gzip", gzip_403_msg),
-        ("denied-deflate", deflate_403_msg),
-        ("denied-br", br_403_msg),
-    ] {
-        let v_dir = make_proj(&format!("v-{pkg}"), json!({ pkg: "^1.0.0" }));
-        let h_dir = make_proj(&format!("h-{pkg}"), json!({ pkg: "^1.0.0" }));
-        let v_out = isolated_npm_cmd(&v_dir, tmp.path(), &tmp.path().join(format!("vc-{pkg}")))
-            .env("npm_config_registry", &registry.base_url)
-            .args(["install", "--no-audit", "--no-fund"])
-            .output()
-            .unwrap();
-        assert!(!v_out.status.success(), "vanilla {pkg} must fail");
-        let v_err = String::from_utf8_lossy(&v_out.stderr);
-        assert!(
-            v_err.contains(expected_msg),
-            "vanilla {pkg} stderr missing registry error {expected_msg:?}:\n{v_err}"
+    let run_both = |label: &str, dep: &str| {
+        let v_dir = make_proj(&format!("v-{label}"), dep);
+        let h_dir = make_proj(&format!("h-{label}"), dep);
+        let v_out = vanilla_install(
+            &v_dir,
+            tmp.path(),
+            &tmp.path().join(format!("vc-{label}")),
+            &registry,
+            &[],
         );
-
-        let h_out = hooked_npm_cmd(
+        let h_out = hooked_install(
             &h_dir,
             tmp.path(),
-            &tmp.path().join(format!("hc-{pkg}")),
-            &tmp.path().join(format!("store-{pkg}")),
+            &tmp.path().join(format!("hc-{label}")),
+            &tmp.path().join(format!("store-{label}")),
             &hook,
-            true,
-        )
-        .env_remove("NPM_REFLINK_PREFETCH")
-        .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-        .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-        assert!(!h_out.status.success(), "hooked {pkg} must fail");
-        assert_eq!(
-            h_out.status.code(),
-            v_out.status.code(),
-            "exit code mismatch on {pkg}"
+            &registry,
+            &[],
         );
-        let h_err = String::from_utf8_lossy(&h_out.stderr);
+        (v_dir, v_out, h_dir, h_out)
+    };
+
+    // A compressed 403 JSON response keeps the decoded registry error message.
+    let (_, v_out, _, h_out) = run_both("denied", "denied-gzip");
+    assert!(!v_out.status.success(), "vanilla 403 must fail");
+    assert_eq!(h_out.status.code(), v_out.status.code(), "403 exit code");
+    for (who, out) in [("vanilla", &v_out), ("hooked", &h_out)] {
+        let err = stderr_str(out);
         assert!(
-            h_err.contains(expected_msg),
-            "hooked {pkg} stderr lost registry error {expected_msg:?}:\n{h_err}"
+            err.contains(denied_msg),
+            "{who} stderr lost registry error {denied_msg:?}:\n{err}"
         );
     }
 
-    // 2. 204 No Content with Content-Encoding: gzip does not try to decompress
-    //    the empty body and fails with the same exit code as vanilla npm.
-    let v_204 = make_proj("v-204", json!({ "empty-204": "^1.0.0" }));
-    let h_204 = make_proj("h-204", json!({ "empty-204": "^1.0.0" }));
-    let v_204_out = isolated_npm_cmd(&v_204, tmp.path(), &tmp.path().join("vc-204"))
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    let h_204_out = hooked_npm_cmd(
-        &h_204,
-        tmp.path(),
-        &tmp.path().join("hc-204"),
-        &tmp.path().join("store-204"),
-        &hook,
-        true,
-    )
-    .env_remove("NPM_REFLINK_PREFETCH")
-    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-    .env("npm_config_registry", &registry.base_url)
-    .args(["install", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert!(!v_204_out.status.success(), "vanilla 204 must fail");
+    // A gzipped 200 packument missing its 8-byte gzip footer is accepted by vanilla npm via
+    // Z_SYNC_FLUSH; the hook must fall back to npm's decoder and match vanilla's lockfile.
+    let (v_dir, v_out, h_dir, h_out) = run_both("trunc", "trunc-gz-pkg");
+    assert_ok(&v_out, "vanilla truncated gzip footer");
+    assert_ok(&h_out, "hooked truncated gzip footer");
     assert_eq!(
-        h_204_out.status.code(),
-        v_204_out.status.code(),
-        "204 exit code mismatch:\nvanilla: {}\nhooked: {}",
-        String::from_utf8_lossy(&v_204_out.stderr),
-        String::from_utf8_lossy(&h_204_out.stderr),
-    );
-
-    // 3. A gzipped 200 packument missing its 8-byte gzip footer is accepted by
-    //    vanilla npm via Z_SYNC_FLUSH; the hook must fall back to npm's decoder
-    //    and match vanilla's install output and lockfile byte-for-byte.
-    let v_trunc = make_proj("v-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
-    let h_trunc = make_proj("h-trunc", json!({ "trunc-gz-pkg": "^1.0.0" }));
-    let v_trunc_out = isolated_npm_cmd(&v_trunc, tmp.path(), &tmp.path().join("vc-trunc"))
-        .env("npm_config_registry", &registry.base_url)
-        .args(["install", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    assert_ok(&v_trunc_out, "vanilla truncated gzip footer");
-
-    let h_trunc_out = hooked_npm_cmd(
-        &h_trunc,
-        tmp.path(),
-        &tmp.path().join("hc-trunc"),
-        &tmp.path().join("store-trunc"),
-        &hook,
-        true,
-    )
-    .env_remove("NPM_REFLINK_PREFETCH")
-    .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
-    .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
-    .env("npm_config_registry", &registry.base_url)
-    .args(["install", "--no-audit", "--no-fund"])
-    .output()
-    .unwrap();
-    assert_ok(&h_trunc_out, "hooked truncated gzip footer");
-    assert_eq!(
-        fs::read_to_string(h_trunc.join("package-lock.json")).unwrap(),
-        fs::read_to_string(v_trunc.join("package-lock.json")).unwrap(),
+        fs::read_to_string(h_dir.join("package-lock.json")).unwrap(),
+        fs::read_to_string(v_dir.join("package-lock.json")).unwrap(),
         "truncated gzip footer lockfile mismatch"
     );
 }

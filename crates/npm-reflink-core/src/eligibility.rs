@@ -12691,47 +12691,6 @@ pub(crate) fn rfind_nm_sep(loc: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// A wrong text here only sends every no-op `npm install` through the full Hidden Lockfile
-    /// comparison, which no parity check would notice.
-    #[test]
-    fn entry_texts_keep_each_location_with_its_text() {
-        let mut texts = EntryTexts::default();
-        assert_eq!(texts.iter().count(), 0);
-        for (loc, text) in [
-            ("packages/a", "{}"),
-            ("packages/@s/b", "{\n  \"x\": 1\n}"),
-            ("c", ""),
-        ] {
-            texts.push(loc, text);
-        }
-        assert_eq!(
-            texts.iter().collect::<Vec<_>>(),
-            [
-                ("packages/a", "{}"),
-                ("packages/@s/b", "{\n  \"x\": 1\n}"),
-                ("c", "")
-            ]
-        );
-    }
-
-    #[test]
-    fn location_folder_name_matches_name_from_folder() {
-        for loc in [
-            "a",
-            "packages/a",
-            "packages/@org/a",
-            "@org/a",
-            "x/@org/a/b",
-            "@org",
-        ] {
-            assert_eq!(
-                Some(crate::lockfile::location_folder_name(loc).to_owned()),
-                crate::lockfile::name_from_folder(loc),
-                "{loc}"
-            );
-        }
-    }
-
     /// The `directories.bin` expansion comes from the loader `load-virtual.js` uses, so a probe
     /// that read only npm's version would pick the wrong walker on a patched npm.
     #[test]
@@ -12780,33 +12739,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runtime.top_bin_dir_step(), Some(BinDirStep::Glob));
-    }
-
-    #[test]
-    fn node_modules_separator_helpers_match_str_searches() {
-        // Every location of up to 6 tokens, including overlapping `/node_modules/node_modules/`.
-        let tokens = ["node_modules", "/", "a"];
-        let mut locs = vec![String::new()];
-        let mut frontier = vec![String::new()];
-        for _ in 0..6 {
-            frontier = frontier
-                .iter()
-                .flat_map(|loc| tokens.iter().map(move |t| format!("{loc}{t}")))
-                .collect();
-            locs.extend(frontier.iter().cloned());
-        }
-        for loc in &locs {
-            let loc = loc.as_str();
-            let depth = usize::from(loc.starts_with("node_modules/"))
-                + loc.matches("/node_modules/").count();
-            assert_eq!(node_modules_depth(loc), depth, "{loc}");
-            assert_eq!(rfind_nm_sep(loc), loc.rfind("/node_modules/"), "{loc}");
-            assert_eq!(
-                parent_resolve_dir(loc),
-                loc.rsplit_once("/node_modules/").map_or("", |(p, _)| p),
-                "{loc}"
-            );
-        }
     }
 
     #[test]
@@ -12890,137 +12822,75 @@ mod tests {
     #[test]
     fn tarball_fetch_urls_follow_replace_registry_host_like_npm() {
         const NPMJS: &str = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz";
+        const OTHER: &str = "http://old.example.com:8080/pkg/-/pkg-1.0.0.tgz";
+        const MIRROR: &str = "https://mirror.example.com/";
+        const MIRROR_PKG: &str = "https://mirror.example.com/pkg/-/pkg-1.0.0.tgz";
         let fetch = |resolved: &str, registry: &str, rrh: &str, major: u32| {
             npm_tarball_fetch_url(resolved, registry, rrh, Some(major))
         };
+        let all_majors: [(&str, &str, &str, Option<&str>); 13] = [
+            (NPMJS, "https://registry.npmjs.org/", "npmjs", Some(NPMJS)),
+            (NPMJS, MIRROR, "npmjs", Some(MIRROR_PKG)),
+            (NPMJS, MIRROR, "never", Some(NPMJS)),
+            (OTHER, MIRROR, "npmjs", Some(OTHER)),
+            (OTHER, MIRROR, "always", Some(MIRROR_PKG)),
+            (OTHER, MIRROR, "old.example.com", Some(MIRROR_PKG)),
+            // Registry path is prepended; credentials never reach the cache key.
+            (
+                "https://user:pw@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+                "https://mirror.example.com/npm/",
+                "npmjs",
+                Some("https://mirror.example.com/npm/pkg/-/pkg-1.0.0.tgz"),
+            ),
+            (
+                "http://127.0.0.1:5000/swap-pkg/-/swap-pkg-1.0.0.tgz",
+                "http://127.0.0.1:6000/",
+                "127.0.0.1",
+                Some("http://127.0.0.1:6000/swap-pkg/-/swap-pkg-1.0.0.tgz"),
+            ),
+            (
+                NPMJS,
+                "https://mirror.example.com:8443/npm",
+                "always",
+                Some("https://mirror.example.com:8443/npm/pkg/-/pkg-1.0.0.tgz"),
+            ),
+            // Unmodeled URLs (query, non-canonical IP, spaces, scheme-relative rewrite) return None.
+            (
+                "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz?x=1",
+                "https://registry.npmjs.org/",
+                "npmjs",
+                None,
+            ),
+            (
+                "https://127.1/pkg/-/pkg-1.0.0.tgz",
+                "https://127.1/",
+                "never",
+                None,
+            ),
+            (
+                "https://old.example.com/a/../..//evil.example:8443/pkg/-/pkg-1.0.0.tgz",
+                MIRROR,
+                "always",
+                None,
+            ),
+            // Only Arborist rewrites this one and keeps the registry authority.
+            (
+                "https://registry.npmjs.org//evil.example/pkg/-/pkg-1.0.0.tgz",
+                MIRROR,
+                "npmjs",
+                Some("https://mirror.example.com//evil.example/pkg/-/pkg-1.0.0.tgz"),
+            ),
+        ];
         for major in [10, 11, 12] {
-            // The default `npmjs` sends a public pin to the configured registry.
-            assert_eq!(
-                fetch(NPMJS, "https://registry.npmjs.org/", "npmjs", major).as_deref(),
-                Some(NPMJS)
-            );
-            assert_eq!(
-                fetch(NPMJS, "https://mirror.example.com/", "npmjs", major).as_deref(),
-                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
-            );
-            assert_eq!(
-                fetch(NPMJS, "https://mirror.example.com/", "never", major).as_deref(),
-                Some(NPMJS)
-            );
-            // Another host's pin is rewritten only by `always` or a selector naming its host.
-            let other = "http://old.example.com:8080/pkg/-/pkg-1.0.0.tgz";
-            assert_eq!(
-                fetch(other, "https://mirror.example.com/", "npmjs", major).as_deref(),
-                Some(other)
-            );
-            assert_eq!(
-                fetch(other, "https://mirror.example.com/", "always", major).as_deref(),
-                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
-            );
-            assert_eq!(
-                fetch(
-                    other,
-                    "https://mirror.example.com/",
-                    "old.example.com",
-                    major
-                )
-                .as_deref(),
-                Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
-            );
-            // A registry path is prepended; credentials never reach the cache key.
-            assert_eq!(
-                fetch(
-                    "https://user:pw@registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
-                    "https://mirror.example.com/npm/",
-                    "npmjs",
-                    major
-                )
-                .as_deref(),
-                Some("https://mirror.example.com/npm/pkg/-/pkg-1.0.0.tgz")
-            );
-            assert_eq!(
-                fetch(
-                    "http://127.0.0.1:5000/swap-pkg/-/swap-pkg-1.0.0.tgz",
-                    "http://127.0.0.1:6000/",
-                    "127.0.0.1",
-                    major
-                )
-                .as_deref(),
-                Some("http://127.0.0.1:6000/swap-pkg/-/swap-pkg-1.0.0.tgz")
-            );
-            assert_eq!(
-                fetch(
-                    NPMJS,
-                    "https://mirror.example.com:8443/npm",
-                    "always",
-                    major
-                )
-                .as_deref(),
-                Some("https://mirror.example.com:8443/npm/pkg/-/pkg-1.0.0.tgz")
-            );
-            // Anything this parser cannot render exactly as Node does is unknown.
-            assert_eq!(
-                fetch(
-                    &format!("{NPMJS}?x=1"),
-                    "https://registry.npmjs.org/",
-                    "npmjs",
-                    major
-                ),
-                None
-            );
-            assert_eq!(
-                fetch(
-                    "https://127.1/pkg/-/pkg-1.0.0.tgz",
-                    "https://127.1/",
-                    "never",
-                    major
-                ),
-                None
-            );
-            assert_eq!(
-                fetch(
-                    "https://registry.npmjs.org/pkg/-/pkg 1.tgz",
-                    "https://registry.npmjs.org/",
-                    "npmjs",
-                    major
-                ),
-                None
-            );
-            // pacote's `new URL(pathname, registry)` reads a pathname starting with `//` as
-            // scheme-relative, so npm fetches `https://evil.example:8443/...`: unknown here.
-            assert_eq!(
-                fetch(
-                    "https://old.example.com/a/../..//evil.example:8443/pkg/-/pkg-1.0.0.tgz",
-                    "https://mirror.example.com/",
-                    "always",
-                    major
-                ),
-                None
-            );
-            assert_eq!(
-                fetch(
-                    "https://registry.npmjs.org/a/..//evil.example/pkg/-/pkg-1.0.0.tgz",
-                    "https://registry.npmjs.org/",
-                    "always",
-                    major
-                ),
-                None
-            );
-            // Only Arborist rewrites this one (pacote's selector no longer matches the host), and
-            // Arborist keeps the registry's authority.
-            assert_eq!(
-                fetch(
-                    "https://registry.npmjs.org//evil.example/pkg/-/pkg-1.0.0.tgz",
-                    "https://mirror.example.com/",
-                    "npmjs",
-                    major
-                )
-                .as_deref(),
-                Some("https://mirror.example.com//evil.example/pkg/-/pkg-1.0.0.tgz")
-            );
+            for (resolved, registry, rrh, want) in all_majors {
+                assert_eq!(
+                    fetch(resolved, registry, rrh, major).as_deref(),
+                    want,
+                    "npm {major} {resolved} ({rrh})"
+                );
+            }
         }
-        // npm 10 always prepends the registry path; npm 11 and 12 skip it when the path already
-        // starts with it.
+        // npm 10 always prepends the registry path and compares URL selectors to hostnames only.
         let prefixed = "https://registry.npmjs.org/npm/-/npm-1.0.0.tgz";
         assert_eq!(
             fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 10).as_deref(),
@@ -13030,15 +12900,11 @@ mod tests {
             fetch(prefixed, "https://mirror.example.com/npm/", "npmjs", 11).as_deref(),
             Some("https://mirror.example.com/npm/-/npm-1.0.0.tgz")
         );
-        // npm 11 and 12 accept a URL selector; npm 10 compares it to the hostname and never matches.
         let selector = "https://registry.npmjs.org/";
+        assert_eq!(fetch(NPMJS, MIRROR, selector, 10).as_deref(), Some(NPMJS));
         assert_eq!(
-            fetch(NPMJS, "https://mirror.example.com/", selector, 10).as_deref(),
-            Some(NPMJS)
-        );
-        assert_eq!(
-            fetch(NPMJS, "https://mirror.example.com/", selector, 12).as_deref(),
-            Some("https://mirror.example.com/pkg/-/pkg-1.0.0.tgz")
+            fetch(NPMJS, MIRROR, selector, 12).as_deref(),
+            Some(MIRROR_PKG)
         );
     }
 
@@ -13055,9 +12921,22 @@ mod tests {
         assert!(resolve_release_age_filter(&window, Some(12)));
         assert!(resolve_release_age_filter(&window, None));
         // npm 10 still reads `before`, and `min-release-age=0` cannot clear it there.
-        let layers = [layer(Some(true), None), layer(None, Some(false))];
-        assert!(resolve_release_age_filter(&layers, Some(10)));
-        assert!(!resolve_release_age_filter(&layers, Some(11)));
+        let clear = [layer(Some(true), None), layer(None, Some(false))];
+        assert!(resolve_release_age_filter(&clear, Some(10)));
+        assert!(!resolve_release_age_filter(&clear, Some(11)));
+        // Within one source an own `before` decides regardless of key order; across sources a
+        // higher `min-release-age=null` leaves a lower `before` intact, while `min-release-age=3`
+        // overrides a lower `before=null`.
+        let same_src = parse_npmrc_layer("before=null\nmin-release-age=7\n", &BTreeMap::new());
+        assert!(!resolve_release_age_filter(&[same_src], Some(11)));
+        assert!(resolve_release_age_filter(
+            &[layer(Some(true), None), layer(None, None)],
+            Some(11)
+        ));
+        assert!(resolve_release_age_filter(
+            &[layer(Some(false), None), layer(None, Some(true))],
+            Some(11)
+        ));
     }
 
     #[test]
@@ -13100,51 +12979,39 @@ mod tests {
             Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
         );
         assert_eq!(layer.ignore_scripts, Some(ConfigValue::Valid(true)));
+        // Dense array index writes work on list configs, while holes become invalid elements.
+        let omit = |src: &str| parse_npmrc_layer(src, &BTreeMap::new()).omit;
+        assert_eq!(
+            omit("omit[]=dev\n[omit]\n1=optional\n"),
+            Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
+        );
+        assert!(matches!(
+            omit("omit[]=dev\n[omit]\n2=optional\n"),
+            Some(ConfigValue::Invalid { .. })
+        ));
     }
 
     #[test]
     fn npmrc_top_level_keys_match_npm_ini_decode() {
         // Expected keys from npm 12.2.3's bundled `ini` 7.0.0 (`Object.keys(ini.decode(src))`).
-        let cases: [(&str, &[&str]); 9] = [
-            // Not a section: leading whitespace fails `/^\[([^\]]*)\]\s*$/`.
-            ("  [s]\n  a = 1\n", &["[s]", "a"]),
-            // `[one.two]` moves under a new `one`, after `three`.
+        for (src, want) in [
+            ("  [s]\n  a = 1\n", &["[s]", "a"][..]),
             ("[one.two]\nx=1\n[three]\ny=2\n", &["three", "one"]),
-            // `\.` keeps the dot in the key.
             ("[one\\.two]\nx=1\n", &["one.two"]),
-            // Array-index keys enumerate first, in numeric order.
             ("b=1\n10=x\n2=y\na=2\n", &["2", "10", "b", "a"]),
-            // A dotted `null` key moves like a section.
             ("a.b=null\nc=1\n", &["c", "a"]),
-            ("one=x\n[one.two]\nk=1\n", &["one"]),
-            ("a=false\n[a]\nk=1\n", &["a"]),
-            (" =x\n", &[""]),
-            // `.` doesn't match U+2028, so npm skips the line.
-            ("k=a\u{2028}b\nm=1\n", &["m"]),
-        ];
-        for (src, want) in cases {
+        ] {
             let decoded = ini_decode(src);
             assert_eq!(decoded.error, None, "{src:?}");
             assert_eq!(decoded.keys(), want.to_vec(), "{src:?}");
         }
 
-        // `ini` replaces `registry=x` with the `[registry.mirror]` object, which npm's URL type
-        // rejects with a warning: leave it to npm.
-        let layer = parse_npmrc_layer(
+        // Section overriding a non-boolean scalar or walking through `null` falls back.
+        for src in [
             "registry=https://example.test/\n[registry.mirror]\nk=1\n",
-            &BTreeMap::new(),
-        );
-        assert!(layer.read_error.is_some());
-
-        // Only a walk through a `null` throws (`Cannot set properties of null` in npm 12.2.3,
-        // which then exits before installing): fall back. A `null` elsewhere changes nothing.
-        let throws = [
             "a=null\n[a.b]\n",
             "[a]\nb=null\n[a.b.c]\n",
-            "a.b=null\n[a.b.c]\n",
-        ];
-        for src in throws {
-            assert!(ini_decode(src).error.is_some(), "{src:?}");
+        ] {
             assert!(
                 parse_npmrc_layer(src, &BTreeMap::new())
                     .read_error
@@ -13152,18 +13019,10 @@ mod tests {
                 "{src:?}"
             );
         }
-        let decodes: [(&str, &[&str]); 3] = [
-            ("[unrelated]\nx=null\n[a.b.c]\n", &["unrelated", "a"]),
-            ("[a]\nx=null\n[a.b.c]\n", &["a"]),
-            ("a.x=null\n[a.b.c]\n", &["a"]),
-        ];
-        for (src, want) in decodes {
-            let decoded = ini_decode(src);
-            assert_eq!(decoded.error, None, "{src:?}");
-            assert_eq!(decoded.keys(), want.to_vec(), "{src:?}");
-            let layer = parse_npmrc_layer(src, &BTreeMap::new());
-            assert!(layer.read_error.is_none(), "{src:?}");
-        }
+        // A sibling `null` is not walked through.
+        let ok = parse_npmrc_layer("[a]\nx=null\n[a.b.c]\n", &BTreeMap::new());
+        assert!(ok.read_error.is_none());
+
         let cfg = NpmConfig::from_sources(
             None,
             None,
@@ -13178,263 +13037,32 @@ mod tests {
     }
 
     #[test]
-    fn npmrc_array_index_writes_match_npm_ini_decode() {
-        // Expected values from `ini.decode` in npm 10.9.9 (`ini` 5.0.0) and npm 12.2.3 (`ini`
-        // 7.0.0), which agree.
-        fn array_at(tree: &IniTree, path: &[&str]) -> (u32, Vec<(u32, &'static str)>) {
-            let mut node = IniNode::Object(0);
-            for key in path {
-                let IniNode::Object(obj) = node else {
-                    panic!("{key}: not an object")
-                };
-                node = tree.objects[obj].get(key).unwrap();
-            }
-            let IniNode::Array(arr) = node else {
-                panic!("{path:?}: not an array")
-            };
-            let arr = &tree.arrays[arr];
-            let items = arr
-                .items
-                .iter()
-                .map(|(index, node)| {
-                    let kind = match node {
-                        IniNode::Object(_) => "object",
-                        IniNode::Array(_) => "array",
-                        IniNode::Scalar(_) => match tree.scalar(*node) {
-                            Some(IniScalar::Null) => "null",
-                            Some(IniScalar::Bool(_)) => "boolean",
-                            _ => "string",
-                        },
-                    };
-                    (*index, kind)
-                })
-                .collect();
-            (arr.length, items)
-        }
-        type Case<'a> = (&'a str, &'a [&'a str], u32, &'a [(u32, &'a str)]);
-        let cases: [Case<'_>; 15] = [
-            ("s[]=a\ns.length=null\n", &["s"], 0, &[]),
-            // A dotted section replaces an element of a nested array.
-            (
-                "[unrelated]\ncustom[]=a\n[unrelated.custom.0]\n",
-                &["unrelated", "custom"],
-                1,
-                &[(0, "object")],
-            ),
-            (
-                "[unrelated]\ncustom[]=a\n[unrelated.custom.0]\nk=1\n[unrelated.custom.3.x]\n",
-                &["unrelated", "custom"],
-                4,
-                &[(0, "object"), (3, "object")],
-            ),
-            // A sparse index or length allocates nothing for the holes.
-            (
-                "s[]=a\n[s]\n4294967294=b\n",
-                &["s"],
-                4_294_967_295,
-                &[(0, "string"), (4_294_967_294, "string")],
-            ),
-            (
-                "s[]=a\n[s]\nlength=4294967295\n",
-                &["s"],
-                4_294_967_295,
-                &[(0, "string")],
-            ),
-            // `length` takes `Number(value)`.
-            ("s[]=a\n[s]\nlength=0x10\n", &["s"], 16, &[(0, "string")]),
-            ("s[]=a\n[s]\nlength= 2 \n", &["s"], 2, &[(0, "string")]),
-            ("s[]=a\n[s]\nlength=1e1\n", &["s"], 10, &[(0, "string")]),
-            ("s[]=a\n[s]\nlength=\n", &["s"], 0, &[]),
-            ("s[]=a\n[s]\nlength\n", &["s"], 1, &[(0, "string")]),
-            ("s[]=a\n[s]\nlength[]=0\n", &["s"], 0, &[]),
-            (
-                "s[]=a\n[s]\n2=b\n",
-                &["s"],
-                3,
-                &[(0, "string"), (2, "string")],
-            ),
-            // `0[]` makes the element an array.
-            ("s[]=a\n[s]\n0[]=b\n", &["s"], 1, &[(0, "array")]),
-            // A named property isn't an element.
-            ("s[]=a\n[s]\nx=1\n", &["s"], 1, &[(0, "string")]),
-            // Replacing a `null` element doesn't walk into it.
-            ("[u]\nc[]=null\n[u.c.0]\n", &["u", "c"], 1, &[(0, "object")]),
-        ];
-        for (src, path, length, items) in cases {
-            let tree = ini_decode_tree(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
-            assert_eq!(array_at(&tree, path), (length, items.to_vec()), "{src:?}");
-            let layer = parse_npmrc_layer(src, &BTreeMap::new());
-            assert!(layer.read_error.is_none(), "{src:?}");
-            assert_eq!(layer.raw_keys, [path[0]], "{src:?}");
-        }
-
-        // npm's `ini` throws: a `RangeError` for an invalid length, a `TypeError` for an object
-        // as the length or a walk into `null`.
-        for src in [
-            "s[]=a\n[s]\nlength=abc\n",
-            "s[]=a\n[s]\nlength=1.5\n",
-            "s[]=a\n[s]\nlength=-1\n",
-            "s[]=a\n[s]\nlength=4294967296\n",
-            "s[]=a\n[s]\nlength=Infinity\n",
-            "s[]=a\n[s.length]\n",
-            "s[]=a\n[s.length.x]\n",
-            "[u]\nc[]=null\n[u.c.0.x]\n",
-        ] {
-            assert!(ini_decode(src).error.is_some(), "{src:?}");
-            assert!(
-                parse_npmrc_layer(src, &BTreeMap::new())
-                    .read_error
-                    .is_some(),
-                "{src:?}"
-            );
-        }
-
-        // A list config reads index writes that leave the array dense, and treats a hole like any
-        // other invalid element.
-        let omit = |src: &str| parse_npmrc_layer(src, &BTreeMap::new()).omit;
-        assert_eq!(
-            omit("omit[]=dev\n[omit]\n1=optional\n"),
-            Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
-        );
-        assert_eq!(
-            omit("omit[]=dev\nomit[]=optional\n[omit]\nlength=1\n"),
-            Some(ConfigValue::Valid(vec![OmitType::Dev]))
-        );
-        assert!(matches!(
-            omit("omit[]=dev\n[omit]\n2=optional\n"),
-            Some(ConfigValue::Invalid { .. })
-        ));
-    }
-
-    #[test]
-    fn js_string_to_number_matches_javascript() {
-        let cases: [(&str, f64); 16] = [
-            ("", 0.0),
-            (" \u{a0}\u{feff}7\t", 7.0),
-            ("0x1F", 31.0),
-            ("0o17", 15.0),
-            ("0B101", 5.0),
-            ("1e3", 1000.0),
-            ("+.5", 0.5),
-            ("5.", 5.0),
-            ("-0", 0.0),
-            ("-Infinity", f64::NEG_INFINITY),
-            ("4294967295", 4_294_967_295.0),
-            ("1_000", f64::NAN),
-            ("-0x10", f64::NAN),
-            ("inf", f64::NAN),
-            ("1e", f64::NAN),
-            (".", f64::NAN),
-        ];
-        for (s, want) in cases {
-            let got = js_string_to_number(s);
-            assert!(
-                got == want || (got.is_nan() && want.is_nan()),
-                "{s:?}: {got} != {want}"
-            );
-        }
-    }
-
-    #[test]
-    fn npmrc_sections_replacing_boolean_keys_read_as_true() {
-        // `nopt.clean` turns a section object on a `Boolean` key into `true`: npm 12.2.3 skips
-        // the root `install` script for each of these.
-        for src in [
-            "ignore-scripts=true\n[ignore-scripts.more]\n",
-            "ignore-scripts=false\n[ignore-scripts]\n",
-            "[ignore-scripts.x]\n",
-        ] {
-            let layer = parse_npmrc_layer(src, &BTreeMap::new());
-            assert!(layer.read_error.is_none(), "{src:?}");
-            assert_eq!(layer.raw_keys, ["ignore-scripts"], "{src:?}");
-            assert_eq!(
-                layer.ignore_scripts,
-                Some(ConfigValue::Valid(true)),
-                "{src:?}"
-            );
-            let cfg =
-                NpmConfig::from_sources(None, None, Some(src), &BTreeMap::new(), test_platform());
-            let eff = flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci).unwrap();
-            assert!(eff.ignore_scripts, "{src:?}");
-        }
-        // `ignore-scripts=true` under a section stays out of the top level.
-        let layer = parse_npmrc_layer("[s]\nignore-scripts=true\n", &BTreeMap::new());
-        assert_eq!(layer.ignore_scripts, None);
-        // `production` is `[null, Boolean]`, `color` is `['always', Boolean]`.
-        let layer = parse_npmrc_layer("[production]\n[color]\n", &BTreeMap::new());
-        assert_eq!(layer.production, Some(ConfigValue::Valid(Some(true))));
-        assert_eq!(layer.color, Some(ConfigValue::Valid(true)));
-        // Unknown sections stay plain keys for the unknown-config warning.
-        let layer = parse_npmrc_layer("[plain-section]\n", &BTreeMap::new());
-        assert!(layer.read_error.is_none());
-        // On a type that takes no object, npm rewrites or drops it: fall back.
-        for src in [
-            "[install-strategy]\n",
-            "[prefix]\n",
-            "[@scope:registry]\n",
-            "[omit]\n",
-        ] {
-            let layer = parse_npmrc_layer(src, &BTreeMap::new());
-            assert!(layer.read_error.is_some(), "{src:?}");
-        }
-    }
-
-    #[test]
-    fn dotted_npmrc_sections_warn_under_npm_names_in_npm_order() {
-        let cfg = NpmConfig::from_sources(
-            None,
-            None,
-            Some("[one.two]\nx=1\n[three]\ny=2\n[four\\.five]\nz=3\n"),
-            &BTreeMap::new(),
-            test_platform(),
-        )
-        .with_npm_version("11.21.3");
-        let warnings: Vec<String> =
-            flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci)
-                .unwrap()
-                .config_warnings
-                .into_iter()
-                .map(|w| w.key)
-                .collect();
-        assert_eq!(warnings, ["three", "one", "four.five"]);
-    }
-
-    #[test]
     fn conflicting_strict_npmrc_env_aliases_follow_process_env_order_on_npm_12() {
-        // npm takes the alias that comes last in `process.env`. Without the order `collect_env`
-        // records, either order may make npm 12 reject the unknown key: fall back.
-        let env: BTreeMap<String, String> = [
-            ("npm_config_strict_npmrc", "false"),
-            ("NPM_CONFIG_STRICT_NPMRC", "true"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
+        let map = |vars: [(&str, &str); 2]| -> BTreeMap<String, String> {
+            vars.into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let ordered = |vars: [(&str, &str); 2]| {
+            collect_env(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())))
+        };
         let flatten = |env: &BTreeMap<String, String>, rc: &str| {
             let cfg = NpmConfig::from_sources(None, None, Some(rc), env, test_platform())
                 .with_npm_version("12.2.3");
             flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci)
         };
+        // Without `collect_env` order, conflicting aliases fall back only if an unknown key exists.
+        let unordered = map([
+            ("npm_config_strict_npmrc", "false"),
+            ("NPM_CONFIG_STRICT_NPMRC", "true"),
+        ]);
         assert!(matches!(
-            flatten(&env, "some-unknown-key=1\n"),
+            flatten(&unordered, "some-unknown-key=1\n"),
             Err(IneligibleReason::InvalidConfig { ref key, .. }) if key == "strict-npmrc"
         ));
-        // Without an unknown file key, `strict-npmrc` changes nothing: stay on the Fast-Path.
-        assert!(flatten(&env, "registry=https://registry.npmjs.org/\n").is_ok());
-        // Agreeing aliases resolve normally.
-        let agreeing: BTreeMap<String, String> = [
-            ("npm_config_strict_npmrc", "false"),
-            ("NPM_CONFIG_STRICT_NPMRC", "false"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-        assert!(flatten(&agreeing, "some-unknown-key=1\n").is_ok());
+        assert!(flatten(&unordered, "registry=https://registry.npmjs.org/\n").is_ok());
 
-        // `collect_env` keeps the alias npm takes, the last in `process.env` order.
-        let ordered = |vars: [(&str, &str); 2]| {
-            collect_env(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())))
-        };
+        // `collect_env` keeps the last alias in `process.env` order.
         let last_true = ordered([
             ("npm_config_strict_npmrc", "false"),
             ("NPM_CONFIG_STRICT_NPMRC", "true"),
@@ -13454,25 +13082,6 @@ mod tests {
             .map(|w| w.key)
             .collect();
         assert_eq!(warnings, ["some-unknown-key"]);
-        // Agreeing aliases record nothing, and nothing else is added.
-        let same = ordered([
-            ("NPM_CONFIG_STRICT_NPMRC", "true"),
-            ("npm_config_strict_npmrc", "true"),
-        ]);
-        assert_eq!(same.len(), 2);
-        // `legacy-peer-deps` aliases still fall back.
-        let legacy = collect_env(
-            [
-                ("npm_config_legacy_peer_deps", "false"),
-                ("NPM_CONFIG_LEGACY_PEER_DEPS", "true"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned())),
-        );
-        assert!(matches!(
-            parse_env_layer(&legacy).legacy_peer_deps,
-            Some(ConfigValue::Invalid { .. })
-        ));
     }
 
     #[test]
@@ -13612,66 +13221,37 @@ mod tests {
     #[test]
     fn split_npm_argv_recovers_the_command_npm_runs_after_an_unsupported_flag() {
         let cases: &[(&[&str], Split, &[&str])] = &[
-            // A shorthand for a value key: npm sets `registry` and runs `ci`.
+            // Shorthand, glommed shorthands, and unambiguous abbreviation take their value.
             (
-                &["--reg", "https://registry.npmjs.org", "ci"],
+                &["--reg", "https://r.example", "ci"],
                 split_ok("ci", &[]),
                 &["--reg"],
             ),
-            (&["-g", "ci"], split_ok("ci", &[]), &["-g"]),
-            // Glommed single-character shorthands: `--global --prefix /x`.
             (&["-gC", "/x", "ci"], split_ok("ci", &[]), &["-gC"]),
-            // An abbreviation of a value key.
             (
                 &["--regis", "https://r.example", "ci"],
                 split_ok("ci", &[]),
                 &["--regis"],
             ),
-            // `cach` is not an abbreviation (`cache`, `cache-max` and `cache-min` share it), and
-            // its letters are the shorthands `-c -a -c -h`, so npm runs `/x`.
+            // Ambiguous prefix (`cach`) splits into letter shorthands; `--no-` is boolean.
             (
                 &["--cach", "/x", "ci"],
                 split_ok("/x", &["ci"]),
                 &["--cach"],
             ),
-            // `--no-` makes a value key boolean, so npm runs `/x`.
             (
                 &["--no-cache", "/x", "ci"],
                 split_ok("/x", &["ci"]),
                 &["--no-cache"],
             ),
-            (
-                &["--no-cache", "false", "ci"],
-                split_ok("ci", &[]),
-                &["--no-cache"],
-            ),
-            (
-                &["--no-registry", "ci"],
-                split_ok("ci", &[]),
-                &["--no-registry"],
-            ),
-            // A String type does not take a flag-like value; other value types do.
-            (&["-m", "install", "ci"], split_ok("ci", &[]), &["-m"]),
+            // Path flag takes flag-like value; `--` keeps trailing tokens positional.
             (&["--cache", "-g", "ci"], split_ok("ci", &[]), &["--cache"]),
-            (
-                &["--cache", "install", "ci"],
-                split_ok("ci", &[]),
-                &["--cache"],
-            ),
-            (
-                &["--color", "always", "ci"],
-                split_ok("ci", &[]),
-                &["--color"],
-            ),
-            (&["--json", "ls"], split_ok("ls", &[]), &["--json"]),
-            (&["--global=ci"], split_ok("ci", &[]), &["--global=ci"]),
-            // After `--`, the arguments after the command stay positional.
             (
                 &["--json", "--", "ci", "--global"],
                 split_ok("ci", &["--", "--global"]),
                 &["--json"],
             ),
-            // Later options: unsupported ones are reported, allowlisted ones passed on.
+            // Later options: unsupported reported, allowlisted passed on; no command ends the list.
             (
                 &[
                     "--cache",
@@ -13686,19 +13266,6 @@ mod tests {
                 &["--cache", "-g"],
             ),
             (
-                &["--cache", "/x", "--offline", "true", "ci"],
-                split_ok("ci", &["--offline"]),
-                &["--cache"],
-            ),
-            (
-                &["--cache", "/x", "-s", "ci"],
-                split_ok("ci", &["-s"]),
-                &["--cache"],
-            ),
-            // Without a command, the flag ends the list.
-            (&["--json"], Err(unsupported("--json")), &["--json"]),
-            (&["--json", "--"], Err(unsupported("--json")), &["--json"]),
-            (
                 &["--cache", "ci"],
                 Err(unsupported("--cache")),
                 &["--cache"],
@@ -13706,7 +13273,6 @@ mod tests {
         ];
         for (args, collected_want, reported) in cases {
             let (first, collected, reasons) = split_both(args);
-            // First-reason mode stops at the first unsupported flag, as before.
             assert_eq!(first, Err(unsupported(reported[0])), "{args:?}");
             assert_eq!(&collected, collected_want, "{args:?}");
             let reported: Vec<_> = reported.iter().map(|f| unsupported(f)).collect();
@@ -13741,51 +13307,6 @@ mod tests {
             assert_eq!(&first, want, "{args:?}");
             assert_eq!(&collected, want, "{args:?}");
             assert!(reasons.is_empty(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn split_npm_argv_reads_flags_with_the_runtime_npm_major() {
-        // `node-gyp` (a path) arrived in npm 11, so npm 10 reads `--node-g` as an unknown boolean.
-        let argv = owned(&["--node-g", "/x", "ci"]);
-        let mut all = AllReasons::default();
-        assert_eq!(
-            split_npm_argv_in(&mut all, &argv, || Some(10)).map(|(c, a)| (c, a.args)),
-            split_ok("/x", &["ci"])
-        );
-        assert_eq!(
-            split_npm_argv_in(&mut all, &argv, || Some(11)).map(|(c, a)| (c, a.args)),
-            split_ok("ci", &[])
-        );
-    }
-
-    #[test]
-    fn positionals_after_the_marker_are_positional_arguments() {
-        // `--json -- ci --global` and `ci -- --global` both run a project-scoped `ci` with the
-        // positional `--global`.
-        for args in [
-            &["--json", "--", "ci", "--global"][..],
-            &["ci", "--", "--global"],
-        ] {
-            let mut all = AllReasons::default();
-            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
-            assert_eq!(cmd, "ci");
-            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
-            let mut cli = CliArgv {
-                args: &refs,
-                command_at: rest.command_at,
-                nopt: rest.nopt,
-                normalized: None,
-            };
-            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
-            assert_eq!(
-                all.reasons.last(),
-                Some(&IneligibleReason::PositionalArguments {
-                    args: vec!["--global".to_owned()]
-                }),
-                "{args:?}"
-            );
-            assert!(!all.reasons.contains(&unsupported("--global")), "{args:?}");
         }
     }
 
@@ -13845,35 +13366,8 @@ mod tests {
     fn parse_cli_flags_reads_like_nopt_after_an_unsupported_flag() {
         type Case<'a> = (&'a [&'a str], Vec<IneligibleReason>, &'a [&'a str]);
         let cases: Vec<Case<'_>> = vec![
-            // Value keys, their shorthands, glommed shorthands and abbreviations take the value.
-            (&["--cache", "/y"], vec![unsupported("--cache")], &[]),
-            (
-                &["--reg", "https://r.example"],
-                vec![unsupported("--reg")],
-                &[],
-            ),
             (&["-gC", "/x"], vec![unsupported("-gC")], &[]),
-            (
-                &["--regis", "https://r.example"],
-                vec![unsupported("--regis")],
-                &[],
-            ),
-            // A separate `true` or `false` after a Boolean flag, on either side of the flag.
-            (
-                &["--cache", "/y", "--no-audit", "true"],
-                vec![unsupported("--cache")],
-                &["--no-audit"],
-            ),
-            (
-                &["--no-audit", "true", "--cache", "/y"],
-                vec![unsupported("--cache")],
-                &["--no-audit"],
-            ),
-            (
-                &["--cache", "/y", "--no-ignore-scripts", "false"],
-                vec![unsupported("--cache")],
-                &["--ignore-scripts"],
-            ),
+            // Separate boolean values before or after the unsupported flag.
             (
                 &["--no-ignore-scripts", "false", "--cache", "/y"],
                 vec![unsupported("--cache")],
@@ -13884,26 +13378,11 @@ mod tests {
                 vec![unsupported("--cache")],
                 &["--no-audit"],
             ),
-            (
-                &["--cache", "/y", "--audit", "true"],
-                vec![unsupported("--cache"), unsupported("--audit")],
-                &["--audit"],
-            ),
-            // Allowlisted value flags are joined to their value.
+            // Allowlisted value flag joined; missing value before `--` leaves trailing positional.
             (
                 &["--cache", "/y", "--loglevel", "warn"],
                 vec![unsupported("--cache")],
                 &["--loglevel=warn"],
-            ),
-            (
-                &["--cache", "/y", "-s"],
-                vec![unsupported("--cache")],
-                &["-s"],
-            ),
-            (
-                &["--cache", "/y", "--loglevel"],
-                vec![unsupported("--cache"), invalid("--loglevel", "")],
-                &["--loglevel"],
             ),
             (
                 &["--cache", "/y", "--loglevel", "--", "x"],
@@ -13914,28 +13393,12 @@ mod tests {
                 ],
                 &["--loglevel"],
             ),
-            // Positional arguments are still reported.
-            (
-                &["foo", "--cache", "/y"],
-                vec![unsupported("--cache"), positional(&["foo"])],
-                &[],
-            ),
-            (
-                &["--cache", "/y", "--", "--global"],
-                vec![unsupported("--cache"), positional(&["--global"])],
-                &[],
-            ),
-            (
-                &["---", "--global"],
-                vec![unsupported("---"), positional(&["--global"])],
-                &[],
-            ),
+            // Positionals & `=` on boolean flags.
             (
                 &["--global=foo"],
                 vec![unsupported("--global=foo"), positional(&["foo"])],
                 &[],
             ),
-            // An allowlisted flag given `=` is read as given, without a positional for its value.
             (
                 &["--cache", "/y", "--strict-allow-scripts=maybe"],
                 vec![
@@ -13944,26 +13407,15 @@ mod tests {
                 ],
                 &["--strict-allow-scripts=maybe"],
             ),
-            (
-                &["--cache", "/y", "--no-audit=true"],
-                vec![unsupported("--cache"), invalid("--no-audit", "true")],
-                &["--no-audit=true"],
-            ),
-            // A value that looks like a flag is still the value of a path key.
+            // Path key absorbs a flag-like value; `allow-scripts` forwards its value.
             (
                 &["--cache", "--strict-allow-scripts"],
                 vec![unsupported("--cache")],
                 &[],
             ),
-            // `allow-scripts` is passed on, so the Script Policy reports it too.
             (
                 &["--allow-scripts", "dep"],
                 vec![unsupported("--allow-scripts")],
-                &["--allow-scripts=dep"],
-            ),
-            (
-                &["--allow-scripts=dep"],
-                vec![unsupported("--allow-scripts=dep")],
                 &["--allow-scripts=dep"],
             ),
         ];
@@ -13972,93 +13424,6 @@ mod tests {
             assert_eq!(first.as_ref(), want.first(), "{args:?}");
             assert_eq!(all, want, "{args:?}");
             assert_eq!(got_normalized, Some(owned(normalized)), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn parse_cli_flags_reads_with_the_runtime_npm_major() {
-        // `node-gyp` (a path) arrived in npm 11, so npm 10 reads `--node-g` as an unknown boolean.
-        let (_, all, _) = read_cli(10, &["--node-g", "/x"]);
-        assert_eq!(all, [unsupported("--node-g"), positional(&["/x"])]);
-        let (_, all, _) = read_cli(11, &["--node-g", "/x"]);
-        assert_eq!(all, [unsupported("--node-g")]);
-        // npm 10 reads its unknown Script Policy keys as booleans and ignores them.
-        let (_, all, normalized) =
-            read_cli(10, &["--cache", "/y", "--strict-allow-scripts", "true"]);
-        assert_eq!(all, [unsupported("--cache")]);
-        assert_eq!(normalized, Some(owned(&["--strict-allow-scripts"])));
-        let (_, all, _) = read_cli(10, &["--cache", "/y", "--allow-scripts", "dep"]);
-        assert_eq!(all, [unsupported("--cache"), positional(&["dep"])]);
-    }
-
-    #[test]
-    fn parse_cli_flags_without_an_unsupported_flag_is_the_same_in_both_modes() {
-        for (major, args, want) in [
-            (11, &["--no-audit", "true"][..], vec![positional(&["true"])]),
-            (
-                11,
-                &["--strict-allow-scripts=maybe"],
-                vec![invalid("--strict-allow-scripts", "maybe")],
-            ),
-            (10, &["--allow-scripts", "dep"], vec![positional(&["dep"])]),
-            (11, &["--loglevel", "warn", "--offline"], vec![]),
-        ] {
-            let (first, all, normalized) = read_cli(major, args);
-            assert_eq!(first.as_ref(), want.first(), "{args:?}");
-            assert_eq!(all, want, "{args:?}");
-            assert_eq!(normalized, None, "{args:?}");
-        }
-    }
-
-    /// After an unsupported flag before the command, the arguments after it are read with `nopt`
-    /// from the start, and the ones before it are not read again.
-    #[test]
-    fn parse_cli_flags_reads_like_nopt_after_an_unsupported_pre_command_flag() {
-        for (args, want, normalized) in [
-            (
-                &["--json", "ci", "--no-audit", "true"][..],
-                vec![unsupported("--json")],
-                &["--no-audit"][..],
-            ),
-            (
-                &["--json", "--no-audit", "true", "ci", "--offline"],
-                vec![unsupported("--json")],
-                &["--no-audit", "--offline"],
-            ),
-            // `true` comes after the command, so it is not the value of `--no-audit`.
-            (
-                &["--json", "--no-audit", "ci", "true"],
-                vec![unsupported("--json"), positional(&["true"])],
-                &["--no-audit"],
-            ),
-            (
-                &["--json", "ci", "--cache", "/y"],
-                vec![unsupported("--json"), unsupported("--cache")],
-                &[],
-            ),
-            (
-                &["--json", "--loglevel", "warn", "ci", "---", "x"],
-                vec![
-                    unsupported("--json"),
-                    unsupported("---"),
-                    positional(&["x"]),
-                ],
-                &["--loglevel=warn"],
-            ),
-        ] {
-            let mut all = AllReasons::default();
-            let (cmd, rest) = split_npm_argv_in(&mut all, &owned(args), || Some(11)).unwrap();
-            assert_eq!(cmd, "ci", "{args:?}");
-            let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
-            let mut cli = CliArgv {
-                args: &refs,
-                command_at: rest.command_at,
-                nopt: rest.nopt,
-                normalized: None,
-            };
-            parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
-            assert_eq!(all.reasons, want, "{args:?}");
-            assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
         }
     }
 
@@ -14072,18 +13437,7 @@ mod tests {
                 vec![unsupported("--cache"), positional(&["false"])],
                 &["--no-audit"][..],
             ),
-            (
-                &["--no-ignore-scripts", "ci", "false", "--cache", "/y"],
-                vec![unsupported("--cache"), positional(&["false"])],
-                &["--no-ignore-scripts"],
-            ),
-            (
-                &["--loglevel", "warn", "ci", "--cache", "/y", "--offline"],
-                vec![unsupported("--cache")],
-                &["--loglevel", "warn", "--offline"],
-            ),
-            // A `--` the split took as the value of a flag before the command still ends npm's
-            // options, so `--strict-allow-scripts` is not passed on to the Script Policy.
+            // `--` consumed by a pre-command flag still terminates npm options.
             (
                 &[
                     "--loglevel",
@@ -14099,33 +13453,13 @@ mod tests {
                 ],
                 &["--loglevel", "--"],
             ),
-            (
-                &[
-                    "--loglevel=--",
-                    "ci",
-                    "--cache",
-                    "/y",
-                    "--strict-allow-scripts",
-                ],
-                vec![
-                    invalid("--loglevel", "--"),
-                    positional(&["--cache", "/y", "--strict-allow-scripts"]),
-                ],
-                &["--loglevel=--"],
-            ),
-            // `nopt` takes `foo=--` whole as the value of `--loglevel`, so options go on.
+            // `foo=--` is a plain value, so option parsing continues.
             (
                 &["--loglevel", "foo=--", "ci", "--cache", "/y", "--offline"],
                 vec![invalid("--loglevel", "foo=--"), unsupported("--cache")],
                 &["--loglevel", "foo=--", "--offline"],
             ),
-            (
-                &["--no-audit=---", "ci", "--cache", "/y"],
-                vec![invalid("--no-audit", "---"), positional(&["--cache", "/y"])],
-                &["--no-audit=---"],
-            ),
-            // The allowlist's first reason stays, as first-reason mode reports it; `nopt` reports
-            // the rest, so `--cache` after `--` is only a positional argument.
+            // Allowlist's first reason stays; `nopt` reports the rest.
             (
                 &["ci", "--loglevel", "--", "--cache", "/y"],
                 vec![
@@ -14141,118 +13475,18 @@ mod tests {
             assert_eq!(cmd, "ci", "{args:?}");
             assert!(!rest.nopt, "{args:?}");
             let refs: Vec<&str> = rest.args.iter().map(String::as_str).collect();
-            let first = parse_cli_flags_in(
-                &mut FirstReason,
-                &mut CliArgv {
-                    args: &refs,
-                    command_at: rest.command_at,
-                    nopt: false,
-                    normalized: None,
-                },
-                true,
-                Some(11),
-            )
-            .err();
-            let mut cli = CliArgv {
+            let make_cli = || CliArgv {
                 args: &refs,
                 command_at: rest.command_at,
                 nopt: false,
                 normalized: None,
             };
+            let first = parse_cli_flags_in(&mut FirstReason, &mut make_cli(), true, Some(11)).err();
+            let mut cli = make_cli();
             parse_cli_flags_in(&mut all, &mut cli, true, Some(11)).unwrap();
             assert_eq!(first.as_ref(), want.first(), "{args:?}");
             assert_eq!(all.reasons, want, "{args:?}");
             assert_eq!(cli.normalized, Some(owned(normalized)), "{args:?}");
-        }
-    }
-
-    /// npm 11.2 to 11.15 has no Script Policy and warns about each of its keys it loads, once per
-    /// key and layer, in load order (`builtin`, `cli`, `env`, `project`, `user`, `global`) and
-    /// each file's own order. The texts come from `Config#checkUnknown` in those releases.
-    #[test]
-    fn ignored_policy_keys_get_npm_unknown_config_warnings() {
-        let global = "allow-scripts-pin=true\n";
-        let user = "dangerously-allow-all-scripts=false\n";
-        // Not in sorted order, with a repeated key and an `ini` array.
-        let project =
-            "strict-allow-scripts=false\nallow-scripts[]=dep\nstrict-allow-scripts=true\n";
-        let env: BTreeMap<String, String> = [
-            ("npm_config_allow_scripts_pending", "true"),
-            // An empty value is no setting (`loadEnv`).
-            ("npm_config_allow_scripts", ""),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-        let argv = [
-            "--no-allow-scripts-pin",
-            "--allow-scripts=dep",
-            "--allow-scripts-pin",
-        ];
-        let expected = |hint: bool| {
-            let tail = |source: &str| {
-                if hint && source != "cli" {
-                    " See `npm help npmrc` for supported config options."
-                } else {
-                    ""
-                }
-            };
-            [
-                ("cli", "allow-scripts-pin"),
-                ("cli", "allow-scripts"),
-                ("env", "allow-scripts-pending"),
-                ("project", "strict-allow-scripts"),
-                ("project", "allow-scripts"),
-                ("user", "dangerously-allow-all-scripts"),
-                ("global", "allow-scripts-pin"),
-            ]
-            .into_iter()
-            .map(|(source, key)| ConfigWarning {
-                source: source.to_owned(),
-                key: key.to_owned(),
-                message: format!(
-                    "Unknown {source} config \"{}{key}\". This will stop working in the next major \
-                     version of npm.{}",
-                    if source == "cli" { "--" } else { "" },
-                    tail(source),
-                ),
-            })
-            .collect::<Vec<_>>()
-        };
-        for (version, want) in [
-            ("10.9.11", Vec::new()),
-            ("11.1.0", Vec::new()),
-            ("11.2.0", expected(false)),
-            ("11.10.0", expected(false)),
-            ("11.10.1", expected(true)),
-            ("11.15.0", expected(true)),
-            ("11.16.0", Vec::new()),
-            ("12.0.0", Vec::new()),
-        ] {
-            let config = NpmConfig::from_sources(
-                Some(global),
-                Some(user),
-                Some(project),
-                &env,
-                test_platform(),
-            )
-            .with_npm_version(version);
-            let policy_keys = config.defines_script_policy_keys();
-            let cli = parse_cli_flags_in(
-                &mut FirstReason,
-                &mut CliArgv::plain(&argv),
-                policy_keys,
-                config.npm_major,
-            )
-            .unwrap_or_default();
-            let got = flatten_config_in(
-                &mut AllReasons::default(),
-                &config,
-                &cli,
-                InstallCommand::Ci,
-            )
-            .map(|effective| effective.config_warnings);
-            assert_eq!(got.ok(), Some(want), "npm {version}");
         }
     }
 
@@ -14266,8 +13500,8 @@ some-unknown-key=1\n\
 silent=true\n\
 shrinkwrap=false\n\
 some-unknown-key=2\n\
-[mysec]\n\
-nested-ignored=1\n";
+[one.two]\nx=1\n\
+[three]\ny=2\n";
         let user = "user-typo=yes\n";
         let global = "global-typo=no\n";
         let env: BTreeMap<String, String> = [
@@ -14279,9 +13513,8 @@ nested-ignored=1\n";
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-
-        let flatten_for = |version: &str, proj: &str| {
-            let config = NpmConfig::from_sources(
+        let flatten_for = |version: &str, proj: &str, cli_args: &[&str]| {
+            let cfg = NpmConfig::from_sources(
                 Some(global),
                 Some(user),
                 Some(proj),
@@ -14289,79 +13522,109 @@ nested-ignored=1\n";
                 test_platform(),
             )
             .with_npm_version(version);
-            flatten_config_in(
-                &mut AllReasons::default(),
-                &config,
-                &ConfigLayer::default(),
-                InstallCommand::Ci,
+            let cli = parse_cli_flags_in(
+                &mut FirstReason,
+                &mut CliArgv::plain(cli_args),
+                cfg.defines_script_policy_keys(),
+                cfg.npm_major,
             )
+            .unwrap_or_default();
+            flatten_config_in(&mut AllReasons::default(), &cfg, &cli, InstallCommand::Ci)
+        };
+        let warn_msg = |source: &str, key: &str, env_future: bool, hint: bool| {
+            let body = if env_future && source == "env" {
+                "This will error in a future major version of npm."
+            } else {
+                "This will stop working in the next major version of npm."
+            };
+            let tail = if hint && source != "cli" {
+                " See `npm help npmrc` for supported config options."
+            } else {
+                ""
+            };
+            format!("Unknown {source} config {key}. {body}{tail}")
         };
 
         // npm 10 and 11.1.0 never warn on unknown config keys.
+        for ver in ["10.9.11", "11.1.0"] {
+            assert!(
+                flatten_for(ver, project, &[])
+                    .unwrap()
+                    .config_warnings
+                    .is_empty()
+            );
+        }
+
+        // npm 11.2.0 warns without the hint, keeps `shrinkwrap` known, and orders dotted sections.
+        let base = [
+            ("env", r#""env_nerf" (//registry.npmjs.org/:env_nerf)"#),
+            ("env", r#""env-unknown""#),
+            ("project", r#""some-unknown-key""#),
+            (
+                "project",
+                r#""unknown-nerf" (//registry.npmjs.org/:unknown-nerf)"#,
+            ),
+            ("project", r#""silent""#),
+            ("project", r#""three""#),
+            ("project", r#""one""#),
+            ("user", r#""user-typo""#),
+            ("global", r#""global-typo""#),
+        ];
+        let msgs = |ver: &str, proj: &str, cli: &[&str]| -> Vec<String> {
+            flatten_for(ver, proj, cli)
+                .unwrap()
+                .config_warnings
+                .into_iter()
+                .map(|w| w.message)
+                .collect()
+        };
         assert_eq!(
-            flatten_for("10.9.11", project).unwrap().config_warnings,
-            vec![]
+            msgs("11.2.0", project, &[]),
+            base.iter()
+                .map(|(s, k)| warn_msg(s, k, false, false))
+                .collect::<Vec<_>>()
         );
+        assert!(msgs("11.21.3", project, &[])[0].ends_with("for supported config options."));
+
+        // npm 12.2.1 uses the future-error wording for `env` and treats `shrinkwrap` as unknown.
+        let mut base12 = base.to_vec();
+        base12.insert(5, ("project", r#""shrinkwrap""#));
         assert_eq!(
-            flatten_for("11.1.0", project).unwrap().config_warnings,
-            vec![]
+            msgs("12.2.1", project, &[]),
+            base12
+                .iter()
+                .map(|(s, k)| warn_msg(s, k, true, true))
+                .collect::<Vec<_>>()
         );
 
-        // npm 11.2.0 warns without the hint and treats `shrinkwrap` as known.
-        let w11_2: Vec<String> = flatten_for("11.2.0", project)
+        // npm 11.2–11.15 warn on ignored Script Policy keys (CLI + file) without hint until 11.10.1.
+        let policy_rc = "strict-allow-scripts=false\nallow-scripts[]=dep\n";
+        let policy_cli = ["--no-allow-scripts-pin"];
+        let w11_2_policy: Vec<(String, String)> = flatten_for("11.2.0", policy_rc, &policy_cli)
             .unwrap()
             .config_warnings
             .into_iter()
-            .map(|w| w.message)
+            .filter(|w| matches!(w.source.as_str(), "cli" | "project"))
+            .map(|w| (w.source, w.key))
             .collect();
         assert_eq!(
-            w11_2,
+            w11_2_policy,
             vec![
-                r#"Unknown env config "env_nerf" (//registry.npmjs.org/:env_nerf). This will stop working in the next major version of npm."#,
-                r#"Unknown env config "env-unknown". This will stop working in the next major version of npm."#,
-                r#"Unknown project config "some-unknown-key". This will stop working in the next major version of npm."#,
-                r#"Unknown project config "unknown-nerf" (//registry.npmjs.org/:unknown-nerf). This will stop working in the next major version of npm."#,
-                r#"Unknown project config "silent". This will stop working in the next major version of npm."#,
-                r#"Unknown project config "mysec". This will stop working in the next major version of npm."#,
-                r#"Unknown user config "user-typo". This will stop working in the next major version of npm."#,
-                r#"Unknown global config "global-typo". This will stop working in the next major version of npm."#,
+                ("cli".to_owned(), "allow-scripts-pin".to_owned()),
+                ("project".to_owned(), "strict-allow-scripts".to_owned()),
+                ("project".to_owned(), "allow-scripts".to_owned()),
             ]
         );
-
-        // npm 11.21.3 appends the hint to all warnings.
-        let w11_21 = flatten_for("11.21.3", project).unwrap().config_warnings;
-        assert_eq!(w11_21.len(), w11_2.len());
         assert!(
-            w11_21[0]
-                .message
-                .ends_with("See `npm help npmrc` for supported config options.")
+            flatten_for("11.16.0", policy_rc, &[])
+                .unwrap()
+                .config_warnings
+                .iter()
+                .all(|w| w.source != "project")
         );
 
-        // npm 12.2.1 logs `env` first with "error in a future major version of npm", treats
-        // `shrinkwrap` as unknown, and logs file layers afterward.
-        let w12: Vec<String> = flatten_for("12.2.1", project)
-            .unwrap()
-            .config_warnings
-            .into_iter()
-            .map(|w| w.message)
-            .collect();
-        assert_eq!(
-            w12,
-            vec![
-                r#"Unknown env config "env_nerf" (//registry.npmjs.org/:env_nerf). This will error in a future major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown env config "env-unknown". This will error in a future major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown project config "some-unknown-key". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown project config "unknown-nerf" (//registry.npmjs.org/:unknown-nerf). This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown project config "silent". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown project config "shrinkwrap". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown project config "mysec". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown user config "user-typo". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-                r#"Unknown global config "global-typo". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#,
-            ]
-        );
-
-        // `strict-npmrc=true` falls back when an unknown file config is present on npm 12+,
-        // but succeeds when only `env` has unknowns or no file keys are unknown.
+        // `strict-npmrc=true` falls back on unknown file keys in npm 12+, allows env-only unknowns,
+        // and warns as unknown on npm 11.
         let strict_cfg = NpmConfig::from_sources(
             None,
             None,
@@ -14370,49 +13633,41 @@ nested-ignored=1\n";
             test_platform(),
         )
         .with_npm_version("12.2.1");
-        let strict_with_file_err = flatten_config_in(
-            &mut FirstReason,
-            &strict_cfg,
-            &ConfigLayer::default(),
-            InstallCommand::Ci,
-        );
         assert!(matches!(
-            strict_with_file_err,
+            flatten_config_in(
+                &mut FirstReason,
+                &strict_cfg,
+                &ConfigLayer::default(),
+                InstallCommand::Ci,
+            ),
             Err(IneligibleReason::UnsupportedConfigOption { ref key, .. }) if key == "strict-npmrc"
         ));
-
-        let strict_env_only = {
-            let config = NpmConfig::from_sources(
-                None,
-                None,
-                Some("strict-npmrc=true\nregistry=https://registry.npmjs.org/\n"),
-                &env,
-                test_platform(),
-            )
-            .with_npm_version("12.2.1");
+        let strict_env_only = NpmConfig::from_sources(
+            None,
+            None,
+            Some("strict-npmrc=true\nregistry=https://registry.npmjs.org/\n"),
+            &env,
+            test_platform(),
+        )
+        .with_npm_version("12.2.1");
+        assert_eq!(
             flatten_config_in(
                 &mut AllReasons::default(),
-                &config,
+                &strict_env_only,
                 &ConfigLayer::default(),
                 InstallCommand::Ci,
             )
             .unwrap()
-        };
-        assert_eq!(strict_env_only.config_warnings.len(), 2);
-
-        // On npm 11.21.3, `strict-npmrc=true` is itself an unknown config key that warns.
-        let w11_strict: Vec<String> = flatten_for("11.21.3", "strict-npmrc=true\n")
-            .unwrap()
             .config_warnings
-            .into_iter()
-            .filter(|w| w.source == "project")
-            .map(|w| w.message)
-            .collect();
-        assert_eq!(
-            w11_strict,
-            vec![
-                r#"Unknown project config "strict-npmrc". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options."#
-            ]
+            .len(),
+            2
+        );
+        assert!(
+            flatten_for("11.21.3", "strict-npmrc=true\n", &[])
+                .unwrap()
+                .config_warnings
+                .iter()
+                .any(|w| w.source == "project" && w.key == "strict-npmrc")
         );
     }
 

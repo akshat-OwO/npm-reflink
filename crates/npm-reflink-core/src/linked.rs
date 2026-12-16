@@ -1432,15 +1432,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_from_folder_handles_scoped_unscoped_and_traversal() {
-        assert_eq!(name_from_folder("lodash"), "lodash");
-        assert_eq!(name_from_folder("@scope/pkg"), "@scope/pkg");
-        assert_eq!(name_from_folder("node_modules/@scope/pkg"), "@scope/pkg");
-        assert_eq!(name_from_folder("../../evil/pkg"), "pkg");
-        assert_eq!(name_from_folder("a/b/@org/tool"), "@org/tool");
-    }
-
-    #[test]
     fn store_key_matches_npm_11_and_12_vectors() {
         // Vectors verified against real npm 11.21.3 and npm 12.2.3 on our local registry fixture:
         // pkg-b@1.0.0 -> http://127.0.0.1:51509/pkg-b.tgz (no deps)

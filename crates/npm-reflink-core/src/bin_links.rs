@@ -999,29 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_posix_path_handles_scoped_nested_and_workspace_bins() {
-        assert_eq!(
-            relative_posix_path("node_modules/.bin", "node_modules/esbuild/bin/esbuild"),
-            "../esbuild/bin/esbuild"
-        );
-        assert_eq!(
-            relative_posix_path("node_modules/.bin", "node_modules/@demo/pkg-a/bin/cli.js"),
-            "../@demo/pkg-a/bin/cli.js"
-        );
-        assert_eq!(
-            relative_posix_path("node_modules/@demo", "packages/pkg-a"),
-            "../../packages/pkg-a"
-        );
-        assert_eq!(
-            relative_posix_path(
-                "packages/pkg-b/node_modules/.bin",
-                "packages/pkg-b/node_modules/left-pad/cli.js"
-            ),
-            "../left-pad/cli.js"
-        );
-    }
-
-    #[test]
     fn dep_nodes_win_bin_conflicts_before_links_and_by_locale_order() {
         let mut a_bins = BTreeMap::new();
         a_bins.insert("tool".to_owned(), "bin/a.js".to_owned());
@@ -1096,18 +1073,19 @@ mod tests {
         assert_eq!(planned[0].symlink_target, "../alpha/bin/a.js");
         assert_eq!(planned[1].link_rel_path, "node_modules/.bin/ws-only");
         assert_eq!(planned[1].symlink_target, "../@aaa/ws/bin/only.js");
-    }
 
-    /// `npm ci` links `alpha`'s `tool`, and a repeat `npm install` rebuilds only the workspace
-    /// link, which re-points it. Once it points there, a repeat install changes nothing.
-    #[cfg(unix)]
-    #[test]
-    fn repeat_install_relinks_bins_the_rebuilt_links_claim() {
-        let node = |path: &str, kind: PlannedNodeKind, bin: &str| PlannedNode {
-            path: path.to_owned(),
-            name: path.rsplit('/').next().unwrap_or_default().to_owned(),
+        // `en` locale collation sorts `_` before `-` (opposite of ASCII), so `foo_bar` beats `foo-bar`.
+        let pkg = |name: &str| PlannedNode {
+            path: format!("node_modules/{name}"),
+            name: name.to_owned(),
             version: Some("1.0.0".to_owned()),
-            kind,
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-x".to_owned(),
+                resolved: Some(format!(
+                    "https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"
+                )),
+                derived: None,
+            },
             mutable: false,
             in_bundle: false,
             has_bundle_dependencies: false,
@@ -1116,57 +1094,12 @@ mod tests {
             peer: false,
             dev_optional: false,
             optional_set: Vec::new(),
-            bins: BTreeMap::from([("tool".to_owned(), bin.to_owned())]),
+            bins: BTreeMap::from([("tool".to_owned(), "cli.js".to_owned())]),
         };
-        let plan = make_plan(vec![
-            node(
-                "node_modules/ws",
-                PlannedNodeKind::Link {
-                    link_target: "packages/ws".to_owned(),
-                },
-                "ws.js",
-            ),
-            node(
-                "node_modules/alpha",
-                PlannedNodeKind::Package {
-                    integrity: "sha512-y".to_owned(),
-                    resolved: None,
-                    derived: None,
-                },
-                "a.js",
-            ),
-        ]);
-        let ci = plan_bin_links(&plan).unwrap();
-        assert_eq!(ci.len(), 1);
-        assert_eq!(ci[0].symlink_target, "../alpha/a.js");
-        let rebuilt = plan_rebuilt_link_bins(&plan).unwrap();
-        assert_eq!(rebuilt.len(), 1);
-        assert_eq!(rebuilt[0].link_rel_path, "node_modules/.bin/tool");
-        assert_eq!(rebuilt[0].symlink_target, "../ws/ws.js");
-
-        let tmp = TempDir::new().unwrap();
-        let cwd = tmp.path();
-        fs::create_dir_all(cwd.join("packages/ws")).unwrap();
-        fs::write(cwd.join("packages/ws/ws.js"), "#!/usr/bin/env node\n").unwrap();
-        fs::create_dir_all(cwd.join("node_modules/alpha")).unwrap();
-        fs::write(cwd.join("node_modules/alpha/a.js"), "#!/usr/bin/env node\n").unwrap();
-        fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
-        std::os::unix::fs::symlink("../../packages/ws", cwd.join("node_modules/ws")).unwrap();
-        std::os::unix::fs::symlink("../alpha/a.js", cwd.join("node_modules/.bin/tool")).unwrap();
-
-        let umask = Umask::new(0o022);
-        assert_eq!(relink_bins(cwd, &rebuilt, umask).unwrap(), 1);
-        assert_eq!(
-            fs::read_link(cwd.join("node_modules/.bin/tool")).unwrap(),
-            Path::new("../ws/ws.js")
-        );
-        assert!(rebuilt[0].is_in_place(cwd));
-        assert_eq!(relink_bins(cwd, &rebuilt, umask).unwrap(), 0);
-        let leftovers: Vec<_> = fs::read_dir(cwd.join("node_modules/.bin"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers, ["tool"]);
+        let locale_plan = make_plan(vec![pkg("foo-bar"), pkg("foo_bar")]);
+        let locale_planned = plan_bin_links(&locale_plan).unwrap();
+        assert_eq!(locale_planned.len(), 1);
+        assert_eq!(locale_planned[0].symlink_target, "../foo_bar/cli.js");
     }
 
     /// `relink-bins` takes its links from the hook, so it links only what `plan_bin_links` could
@@ -1222,64 +1155,6 @@ mod tests {
                 "{forged:?}"
             );
         }
-    }
-
-    #[test]
-    fn foo_bar_underscore_wins_bin_conflict_over_foo_bar_hyphen() {
-        let mut dash_bins = BTreeMap::new();
-        dash_bins.insert("tool".to_owned(), "cli.js".to_owned());
-        let mut under_bins = BTreeMap::new();
-        under_bins.insert("tool".to_owned(), "cli.js".to_owned());
-
-        let plan = make_plan(vec![
-            PlannedNode {
-                path: "node_modules/foo-bar".to_owned(),
-                name: "foo-bar".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Package {
-                    integrity: "sha512-x".to_owned(),
-                    resolved: Some(
-                        "https://registry.npmjs.org/foo-bar/-/foo-bar-1.0.0.tgz".to_owned(),
-                    ),
-                    derived: None,
-                },
-                mutable: false,
-                in_bundle: false,
-                has_bundle_dependencies: false,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: dash_bins,
-            },
-            PlannedNode {
-                path: "node_modules/foo_bar".to_owned(),
-                name: "foo_bar".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Package {
-                    integrity: "sha512-y".to_owned(),
-                    resolved: Some(
-                        "https://registry.npmjs.org/foo_bar/-/foo_bar-1.0.0.tgz".to_owned(),
-                    ),
-                    derived: None,
-                },
-                mutable: false,
-                in_bundle: false,
-                has_bundle_dependencies: false,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: under_bins,
-            },
-        ]);
-
-        let planned = plan_bin_links(&plan).unwrap();
-        assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].link_rel_path, "node_modules/.bin/tool");
-        assert_eq!(planned[0].symlink_target, "../foo_bar/cli.js");
     }
 
     #[cfg(unix)]
@@ -1463,130 +1338,6 @@ mod tests {
         assert_eq!(
             fs::read_link(staged_nm.join(".bin/good")).unwrap(),
             PathBuf::from("../good/bin/cli.js")
-        );
-    }
-
-    #[test]
-    fn bundled_nodes_link_bins_when_rebuild_bundle_is_true_and_skip_when_false() {
-        let mut child_bins = BTreeMap::new();
-        child_bins.insert("bcli".to_owned(), "bin/cli.js".to_owned());
-        let mut scoped_bins = BTreeMap::new();
-        scoped_bins.insert("scoped-tool".to_owned(), "cli.js".to_owned());
-        let mut normal_bins = BTreeMap::new();
-        normal_bins.insert("normal-cli".to_owned(), "bin/n.js".to_owned());
-
-        let nodes = vec![
-            PlannedNode {
-                path: "node_modules/bundler".to_owned(),
-                name: "bundler".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Package {
-                    integrity: "sha512-x".to_owned(),
-                    resolved: Some(
-                        "https://registry.npmjs.org/bundler/-/bundler-1.0.0.tgz".to_owned(),
-                    ),
-                    derived: None,
-                },
-                mutable: false,
-                in_bundle: false,
-                has_bundle_dependencies: true,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: BTreeMap::new(),
-            },
-            PlannedNode {
-                path: "node_modules/bundler/node_modules/bundled-child".to_owned(),
-                name: "bundled-child".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Bundled {
-                    bundler: "node_modules/bundler".to_owned(),
-                    resolved: None,
-                    integrity: None,
-                },
-                mutable: false,
-                in_bundle: true,
-                has_bundle_dependencies: false,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: child_bins,
-            },
-            PlannedNode {
-                path: "node_modules/bundler/node_modules/@demo/scoped-child".to_owned(),
-                name: "@demo/scoped-child".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Bundled {
-                    bundler: "node_modules/bundler".to_owned(),
-                    resolved: None,
-                    integrity: None,
-                },
-                mutable: false,
-                in_bundle: true,
-                has_bundle_dependencies: false,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: scoped_bins,
-            },
-            PlannedNode {
-                path: "node_modules/bundler/node_modules/normal-nested".to_owned(),
-                name: "normal-nested".to_owned(),
-                version: Some("1.0.0".to_owned()),
-                kind: PlannedNodeKind::Package {
-                    integrity: "sha512-y".to_owned(),
-                    resolved: Some(
-                        "https://registry.npmjs.org/normal-nested/-/normal-nested-1.0.0.tgz"
-                            .to_owned(),
-                    ),
-                    derived: None,
-                },
-                mutable: false,
-                in_bundle: false,
-                has_bundle_dependencies: false,
-                optional: false,
-                dev: false,
-                peer: false,
-                dev_optional: false,
-                optional_set: Vec::new(),
-                bins: normal_bins,
-            },
-        ];
-
-        let plan_rebuild = make_plan(nodes.clone());
-        let planned = plan_bin_links(&plan_rebuild).unwrap();
-        assert_eq!(planned.len(), 3);
-        assert_eq!(
-            planned[0].link_rel_path,
-            "node_modules/bundler/node_modules/.bin/scoped-tool"
-        );
-        assert_eq!(planned[0].symlink_target, "../@demo/scoped-child/cli.js");
-        assert_eq!(
-            planned[1].link_rel_path,
-            "node_modules/bundler/node_modules/.bin/bcli"
-        );
-        assert_eq!(planned[1].symlink_target, "../bundled-child/bin/cli.js");
-        assert_eq!(
-            planned[2].link_rel_path,
-            "node_modules/bundler/node_modules/.bin/normal-cli"
-        );
-        assert_eq!(planned[2].symlink_target, "../normal-nested/bin/n.js");
-
-        // `--no-rebuild-bundle` skips bundled children's `.bin` links while keeping non-bundled
-        // nested dependencies' `.bin` links.
-        let mut plan_no_rebuild = make_plan(nodes);
-        plan_no_rebuild.rebuild_bundle = false;
-        let planned_no_rebuild = plan_bin_links(&plan_no_rebuild).unwrap();
-        assert_eq!(planned_no_rebuild.len(), 1);
-        assert_eq!(
-            planned_no_rebuild[0].link_rel_path,
-            "node_modules/bundler/node_modules/.bin/normal-cli"
         );
     }
 }

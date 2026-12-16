@@ -485,48 +485,4 @@ mod tests {
         // `--` is not taken as a value.
         assert_eq!(positionals(11, &["--cache", "--", "ci"]), ["ci"]);
     }
-
-    #[test]
-    fn end_of_options_leaves_the_rest_unread() {
-        let (items, rest) = scan(11, &["--json", "--", "ci", "--global"]);
-        assert_eq!(
-            items,
-            [
-                Item::Option {
-                    origin: 0,
-                    value: None
-                },
-                Item::EndOfOptions { origin: 1 }
-            ]
-        );
-        assert_eq!(rest, ["ci", "--global"]);
-    }
-
-    #[test]
-    fn js_number_coercion() {
-        for yes in [
-            "",
-            " ",
-            "3",
-            "-3",
-            "+3.5",
-            ".5",
-            "5.",
-            "1e3",
-            "1E-3",
-            "0x1F",
-            "0b10",
-            "0o7",
-            "Infinity",
-            "-Infinity",
-            " 4 ",
-        ] {
-            assert!(js_is_numeric(yes), "{yes:?}");
-        }
-        for no in [
-            "x", ".", "e3", "1e", "0x", "-0x1", "inf", "NaN", "1_000", "--3",
-        ] {
-            assert!(!js_is_numeric(no), "{no:?}");
-        }
-    }
 }

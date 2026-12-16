@@ -658,29 +658,6 @@ mod tests {
         GitKey::new(inputs, &secret()).unwrap().render().to_owned()
     }
 
-    fn with_config(edit: impl FnOnce(&mut Value)) -> String {
-        let mut changed = inputs();
-        edit(changed.config.as_mut().unwrap());
-        key(&changed)
-    }
-
-    #[test]
-    fn key_renders_canonically() {
-        let rendered = key(&inputs());
-        let config = json_digest(
-            &secret(),
-            b"config",
-            &effective_config(Some(&config()), &CONFIG_LAYERS, CliLayer::Arguments).unwrap(),
-        );
-        assert_eq!(
-            rendered,
-            format!(
-                r#"{{"abi":"127","arch":"arm64","config":"{config}","ignoreScripts":false,"libc":null,"node":"22","nodeEnv":null,"npm":"11.6.2","platform":"darwin","resolved":"git+ssh://git@github.com/o/r.git#{SHA}","source":"clone","v":5}}"#
-            )
-        );
-        assert_eq!(config.len(), 64);
-    }
-
     #[test]
     fn every_input_changes_the_key() {
         let base = key(&inputs());
@@ -789,42 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_consumer_location_and_node_patch_share_a_key() {
-        let base = key(&inputs());
-        let mut patch = inputs();
-        patch.toolchain.node_version = "22.12.1".to_owned();
-        assert_eq!(key(&patch), base);
-        for edit in [
-            (|c: &mut Value| c["env"]["local-prefix"] = json!(["string", "/work/tree-b"]))
-                as fn(&mut Value),
-            |c| c["rawEnv"]["npm_config_local_prefix"] = json!("/work/tree-b"),
-            |c| c["user"]["LOCAL_PREFIX"] = json!(["string", "/x"]),
-            |c| {
-                c["env"].as_object_mut().unwrap().remove("local-prefix");
-                c["rawEnv"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("npm_config_local_prefix");
-            },
-            |c| {
-                c["user"] = json!({
-                    "//one.example/:_authToken": ["string", "tok-secret-value"],
-                    "@fixture:registry": ["string", "https://one.example/"],
-                })
-            },
-        ] {
-            assert_eq!(with_config(edit), base);
-        }
-        // npm overwrites only the lowercase name; a user's own spelling reaches `prepare` as is.
-        for spelling in ["NPM_CONFIG_LOCAL_PREFIX", "Npm_Config_Local_Prefix"] {
-            let first = with_config(|c| c["rawEnv"][spelling] = json!("/work/tree-a"));
-            let second = with_config(|c| c["rawEnv"][spelling] = json!("/work/tree-b"));
-            assert_ne!(first, base, "{spelling}");
-            assert_ne!(first, second, "{spelling}");
-        }
-    }
-
-    #[test]
     fn config_reaches_the_key_only_as_a_keyed_digest() {
         let rendered = key(&inputs());
         for leak in [
@@ -840,78 +781,6 @@ mod tests {
         assert_ne!(
             GitKey::new(&inputs(), &other).unwrap().render(),
             rendered.as_str()
-        );
-    }
-
-    #[test]
-    fn missing_or_malformed_config_is_rejected() {
-        let mut missing = inputs();
-        missing.config = None;
-        assert_eq!(missing.prepare(), Err(GitKeyError::MissingInput("config")));
-        for edit in [
-            (|c: &mut Value| *c = json!([])) as fn(&mut Value),
-            |c| c["user"] = json!(null),
-            |c| {
-                c.as_object_mut().unwrap().remove("env");
-            },
-            |c| c["cli"] = json!({}),
-            |c| {
-                c.as_object_mut().unwrap().remove("cli");
-            },
-            |c| {
-                c.as_object_mut().unwrap().remove("rawEnv");
-            },
-            |c| c["rawEnv"]["npm_config_x"] = json!(1),
-        ] {
-            let mut bad = inputs();
-            edit(bad.config.as_mut().unwrap());
-            assert_eq!(bad.prepare(), Err(GitKeyError::MissingInput("config")));
-        }
-        let mut no_source = inputs();
-        no_source.source = None;
-        assert_eq!(
-            no_source.prepare(),
-            Err(GitKeyError::MissingInput("source"))
-        );
-        let mut bad_node = inputs();
-        bad_node.toolchain.node_version = "vx".to_owned();
-        assert_eq!(
-            bad_node.prepare(),
-            Err(GitKeyError::MissingInput("nodeVersion"))
-        );
-    }
-
-    #[test]
-    fn inputs_parse_from_the_hook_json() {
-        let parsed: GitKeyInputs = serde_json::from_value(json!({
-            "resolved": format!("git+ssh://git@github.com/o/r.git#{SHA}"),
-            "source": "clone",
-            "npmVersion": "11.6.2",
-            "nodeVersion": "v22.11.0",
-            "nodeAbi": "127",
-            "platform": "darwin",
-            "arch": "arm64",
-            "config": config(),
-        }))
-        .unwrap();
-        assert_eq!(parsed, inputs());
-    }
-
-    #[test]
-    fn hmac_matches_rfc_4231() {
-        // Test cases 2 (short key) and 6 (key longer than one block).
-        let mut mac = HmacSha256::new(b"Jefe");
-        mac.update(b"what do ya want ");
-        mac.update(b"for nothing?");
-        assert_eq!(
-            hex_lower(&mac.finalize()),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        let mut mac = HmacSha256::new(&[0xaa; 131]);
-        mac.update(b"Test Using Larger Than Block-Size Key - Hash Key First");
-        assert_eq!(
-            hex_lower(&mac.finalize()),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 

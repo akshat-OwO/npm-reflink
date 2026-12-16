@@ -168,25 +168,6 @@ pub fn active_npm_has_script_policy() -> bool {
         .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file())
 }
 
-/// Whether the active npm warns about each config key it has no definition for
-/// (`Config#checkUnknown` in `@npmcli/config`), which npm 11.2.0 introduced.
-pub fn active_npm_warns_unknown_config() -> bool {
-    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
-        fs::read_to_string(npm_dir.join("node_modules/@npmcli/config/lib/index.js"))
-            .is_ok_and(|source| source.contains("checkUnknown"))
-    })
-}
-
-/// Whether the active npm validates unknown CLI and file configs in `BaseCommand.validateCli`
-/// (npm 12+): logs `env` unknowns first, logs file unknowns second, and fails with
-/// `EUNKNOWNCONFIG` on file unknowns when `strict-npmrc` is enabled.
-pub fn active_npm_has_validate_cli() -> bool {
-    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
-        fs::read_to_string(npm_dir.join("lib/base-cmd.js"))
-            .is_ok_and(|source| source.contains("validateCli"))
-    })
-}
-
 /// Whether the active npm defines the `allow-remote` setting, which npm 11.1 and earlier lack.
 /// Older npm ignores `--allow-remote=none` and fetches remote tarballs.
 pub fn active_npm_defines_allow_remote() -> bool {
@@ -279,41 +260,30 @@ pub fn linked_rerun_failure(stderr: &str, project: &Path, scripted: &[&str]) -> 
         .collect()
 }
 
+fn with_npm_runtime<T>(
+    f: impl FnOnce(&npm_reflink_core::eligibility::NpmRuntime) -> T,
+) -> Option<T> {
+    let (node_exec_path, npm_dir) = detect_active_npm_runtime()?;
+    let runtime = npm_reflink_core::eligibility::NpmRuntime {
+        node_exec_path,
+        npm_dir,
+        node_version: None,
+    };
+    Some(f(&runtime))
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).
 pub fn active_npm_supports_modern_linked_layout() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .supports_modern_linked_layout()
-    })
+    with_npm_runtime(|r| r.supports_modern_linked_layout()).unwrap_or(false)
 }
 
 /// Whether the Fast-Path updates an existing `install-strategy=linked` tree in place with the
 /// active npm, which sweeps orphaned store entries, links and bins after its own update.
 pub fn active_npm_supports_linked_in_place() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        let runtime = npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        };
-        runtime.supports_modern_linked_layout() && runtime.supports_linked_in_place()
-    })
-}
-
-/// Whether the active npm's Hidden Lockfile freshness check walks `node_modules/.store` (npm
-/// 11.x+), so a fresh linked Hidden Lockfile reaches `loadVirtual`. Older npm finds the `.store`
-/// entries missing from `node_modules` and ignores the file.
-pub fn active_npm_reads_linked_hidden_lockfile() -> bool {
-    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
-        fs::read_to_string(npm_dir.join("node_modules/@npmcli/arborist/lib/shrinkwrap.js"))
-            .is_ok_and(|text| text.contains(r"\/\.store\/"))
-    })
+    with_npm_runtime(|r| r.supports_modern_linked_layout() && r.supports_linked_in_place())
+        .unwrap_or(false)
 }
 
 /// SHA-256, with CRLF normalized to LF, of each Arborist `reify.js` whose `actualTree` uses and
@@ -388,84 +358,9 @@ pub fn hook_accepts_linked_reify(path: &Path) -> bool {
     }
 }
 
-/// Whether the active npm's Arborist forwards root `overrides` across workspace links
-/// (npm 11.18.0+ and npm 12.0.0+).
-pub fn active_npm_forwards_workspace_overrides() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .forwards_workspace_overrides()
-    })
-}
-
-/// Whether the active npm's `npm ci` prunes lockfile entries marked `extraneous` (npm 11.11.1+
-/// and 12+); older ones install them.
-pub fn active_npm_ci_prunes_extraneous() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .ci_prunes_extraneous()
-            == Some(true)
-    })
-}
-
-/// Whether the active npm's Arborist `Node` constructor normalizes `bin` on load (npm 10, via
-/// `read-package-json-fast`) rather than leaving `bin` raw until `bin-links` runs (npm 11 and 12).
-pub fn active_npm_node_constructor_normalizes_bin() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .node_constructor_normalizes_bin()
-            == Some(true)
-    })
-}
-
-/// Whether the active npm's `bin-links/lib/get-paths.js` (and `isolated-reifier.js` when `linked`
-/// is `true`) normalizes `pkg.bin` before checking `.bin` paths during Arborist diffing.
-pub fn active_npm_bin_paths_normalizes_bin(linked: bool) -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .bin_paths_normalizes_bin(linked)
-            == Some(true)
-    })
-}
-
 /// Whether the active npm enforces root `devEngines` (npm 10.9.0+ / 11+ / 12+).
 pub fn active_npm_supports_dev_engines() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .supports_dev_engines()
-    })
-}
-
-/// Whether the active npm's Arborist skips omitted dependencies during `#checkEngineAndPlatform`
-/// (npm 11+ / 12+; npm 10 checks engines on omitted non-optional dependencies too).
-pub fn active_npm_skips_omitted_engine_checks() -> bool {
-    detect_active_npm_runtime().is_some_and(|(node_exec_path, npm_dir)| {
-        npm_reflink_core::eligibility::NpmRuntime {
-            node_exec_path,
-            npm_dir,
-            node_version: None,
-        }
-        .skips_omitted_engine_checks()
-    })
+    with_npm_runtime(|r| r.supports_dev_engines()).unwrap_or(false)
 }
 
 /// Copies the pristine TypeScript fixture, root `overrides` included, without toolchain pins
@@ -518,6 +413,34 @@ pub struct RegistryReply {
     pub body: Vec<u8>,
 }
 
+/// Full HTTP response for [`LocalTarballRegistry::serve_http`] (custom status line & headers).
+pub struct HttpReply {
+    pub status: &'static str,
+    pub content_type: Option<&'static str>,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn ok(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: "200 OK",
+            content_type: Some(content_type),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    pub fn status(status: &'static str) -> Self {
+        Self {
+            status,
+            content_type: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+}
+
 /// Minimal local HTTP registry serving static tarball paths for offline real-npm parity tests.
 pub struct LocalTarballRegistry {
     base_url: String,
@@ -550,6 +473,29 @@ impl LocalTarballRegistry {
     pub fn serve<F>(build: impl FnOnce(&str) -> F) -> Self
     where
         F: Fn(&str, &str) -> Option<RegistryReply> + Send + 'static,
+    {
+        Self::serve_http(|base_url| {
+            let respond = build(base_url);
+            move |path: &str, req: &str| {
+                respond(path, req).map(|reply| HttpReply {
+                    status: "200 OK",
+                    content_type: Some(if path.ends_with(".tgz") {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    }),
+                    headers: reply.headers,
+                    body: reply.body,
+                })
+            }
+        })
+    }
+
+    /// Like [`Self::serve`], but lets the responder choose the HTTP status line and headers
+    /// (for 304/403/204/Content-Encoding tests).
+    pub fn serve_http<F>(build: impl FnOnce(&str) -> F) -> Self
+    where
+        F: Fn(&str, &str) -> Option<HttpReply> + Send + 'static,
     {
         use std::{
             io::{Read as _, Write as _},
@@ -587,18 +533,18 @@ impl LocalTarballRegistry {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("");
                 if let Some(reply) = respond(path, &req) {
-                    let content_type = if path.ends_with(".tgz") {
-                        "application/octet-stream"
-                    } else {
-                        "application/json"
-                    };
+                    let ct = reply
+                        .content_type
+                        .map(|c| format!("Content-Type: {c}\r\n"))
+                        .unwrap_or_default();
                     let extra: String = reply
                         .headers
                         .iter()
                         .map(|(name, value)| format!("{name}: {value}\r\n"))
                         .collect();
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                        "HTTP/1.1 {}\r\n{ct}Content-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                        reply.status,
                         reply.body.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
@@ -783,29 +729,6 @@ pub fn inherited_umask() -> npm_reflink_core::umask::Umask {
     assert!(out.status.success(), "`umask` failed in /bin/sh");
     let text = String::from_utf8_lossy(&out.stdout);
     npm_reflink_core::umask::Umask::new(u32::from_str_radix(text.trim(), 8).unwrap())
-}
-
-/// Rebuilds `cmd` to run through `/bin/sh` under `umask`, keeping its program, arguments,
-/// environment, and working directory. Only the child gets the umask; the test process (shared
-/// by every test thread) keeps its own.
-#[cfg(unix)]
-pub fn under_umask(cmd: &Command, umask: &str) -> Command {
-    let mut wrapped = Command::new("/bin/sh");
-    wrapped
-        .arg("-c")
-        .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
-        .arg(cmd.get_program())
-        .args(cmd.get_args());
-    for (key, value) in cmd.get_envs() {
-        match value {
-            Some(value) => wrapped.env(key, value),
-            None => wrapped.env_remove(key),
-        };
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        wrapped.current_dir(dir);
-    }
-    wrapped
 }
 
 /// Parses stdout and asserts it contains exactly one JSON object (no stray text).
@@ -1333,4 +1256,164 @@ pub fn assert_store_entries_published(store: &Path) -> usize {
         }
     }
     writable_entries
+}
+
+pub fn stderr_str(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+pub fn assert_ok(out: &std::process::Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// Strips the trailing ` in <duration>` from npm's install summary line so vanilla and hooked
+/// summaries can be compared verbatim.
+pub fn strip_npm_summary_duration(line: &str) -> &str {
+    line.rsplit_once(" in ")
+        .filter(|(_, tail)| {
+            let t = tail.trim();
+            t.ends_with("ms") || t.ends_with('s') || t.ends_with('m')
+        })
+        .map_or(line, |(head, _)| head)
+}
+
+pub fn npm_summary(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with("added ")
+                || line.starts_with("removed ")
+                || line.starts_with("changed ")
+                || line.starts_with("up to date")
+        })
+        .map(|line| strip_npm_summary_duration(line).to_owned())
+        .unwrap_or_default()
+}
+
+pub fn npm_error_lines(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn write_json_file(path: &Path, value: &serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
+    )
+    .unwrap();
+}
+
+/// Returns any `.npm-reflink*` staging/backup entries left directly inside `dir`.
+pub fn find_reflink_leftovers(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".npm-reflink"))
+        })
+        .collect()
+}
+
+/// Lists published Store Entry directories across `v2/packages` and `v2/writable-packages`.
+pub fn store_entry_dirs(store: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for rel in ["v2/packages", "v2/writable-packages"] {
+        let Ok(shards) = fs::read_dir(store.join(rel)) else {
+            continue;
+        };
+        for shard in shards.filter_map(Result::ok) {
+            let sp = shard.path();
+            if sp
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                || !sp.is_dir()
+            {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&sp) {
+                for entry in entries.filter_map(Result::ok) {
+                    let ep = entry.path();
+                    if !ep
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    {
+                        out.push(ep);
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Lists integrity memo files under `<store>/v2/integrity/<hh>/`.
+pub fn integrity_memo_files(store: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(shards) = fs::read_dir(store.join("v2/integrity")) else {
+        return out;
+    };
+    for shard in shards.filter_map(Result::ok) {
+        let sp = shard.path();
+        if !sp.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&sp) {
+            for entry in entries.filter_map(Result::ok) {
+                let ep = entry.path();
+                if !ep
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                {
+                    out.push(ep);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Compares `node_modules` (plus any extra workspace subtrees) and `package-lock.json` between a
+/// vanilla project directory and a hooked project directory.
+pub fn assert_project_parity(vanilla: &Path, hooked: &Path, extra_subtrees: &[&str], label: &str) {
+    let ignore_empty = npm_leaves_empty_scope_dirs();
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&hooked.join("node_modules")),
+        ignore_empty,
+    );
+    for sub in extra_subtrees {
+        assert_trees_match_npm(
+            &snapshot_tree(&vanilla.join(sub)),
+            &snapshot_tree(&hooked.join(sub)),
+            ignore_empty,
+        );
+    }
+    let v_lock = vanilla.join("package-lock.json");
+    let h_lock = hooked.join("package-lock.json");
+    if v_lock.is_file() || h_lock.is_file() {
+        assert_eq!(
+            fs::read_to_string(&h_lock).ok(),
+            fs::read_to_string(&v_lock).ok(),
+            "{label}: package-lock.json differs from vanilla npm"
+        );
+    }
 }

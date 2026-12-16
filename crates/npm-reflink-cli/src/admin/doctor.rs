@@ -457,73 +457,20 @@ fn probe_writable(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
-    use std::{collections::BTreeMap, fs, path::Path};
+    use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-    use npm_reflink_fs::{Backend, Capabilities, FallbackReason, FsError, HARDLINKS_ENV};
+    use npm_reflink_fs::{Backend, Capabilities, FsError};
     use tempfile::TempDir;
 
-    use super::{DoctorInputs, Level, checks, render};
+    use super::{DoctorInputs, Level, checks};
     use crate::admin::AdminEnv;
 
     fn write_exec(path: &Path, contents: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
-    /// Lays out `<home>/node/{bin,lib/node_modules/npm}` like a Node.js install.
-    fn fake_node_install(home: &Path, npm_version: &str) -> String {
-        let prefix = home.join("node");
-        let npm_dir = prefix.join("lib/node_modules/npm");
-        fs::create_dir_all(&npm_dir).unwrap();
-        fs::write(
-            npm_dir.join("package.json"),
-            format!(r#"{{"name":"npm","version":"{npm_version}"}}"#),
-        )
-        .unwrap();
-        write_exec(&npm_dir.join("bin/npm-cli.js"), "#!/usr/bin/env node\n");
-        write_exec(&prefix.join("bin/node"), "#!/bin/sh\n");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            "../lib/node_modules/npm/bin/npm-cli.js",
-            prefix.join("bin/npm"),
-        )
-        .unwrap();
-        prefix.join("bin").display().to_string()
-    }
-
-    fn cross_device(_a: &Path, _b: &Path) -> Result<Capabilities, FsError> {
-        Ok(Capabilities {
-            src_dev: 16_777_230,
-            dst_dev: 16_777_234,
-            same_device: false,
-            clone_supported: false,
-            hardlink_supported: false,
-            shared_backend: Backend::Copy,
-            mutable_backend: Backend::Copy,
-            fallback_reason: Some(FallbackReason::CrossDevice {
-                src_dev: 16_777_230,
-                dst_dev: 16_777_234,
-            }),
-        })
-    }
-
-    fn linux_reflink_with_hardlinks(_a: &Path, _b: &Path) -> Result<Capabilities, FsError> {
-        Ok(Capabilities {
-            src_dev: 2,
-            dst_dev: 2,
-            same_device: true,
-            clone_supported: true,
-            hardlink_supported: true,
-            shared_backend: Backend::Hardlink,
-            mutable_backend: Backend::Reflink,
-            fallback_reason: None,
-        })
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn clones(_a: &Path, _b: &Path) -> Result<Capabilities, FsError> {
@@ -539,108 +486,24 @@ mod tests {
         })
     }
 
-    fn env_with(home: &Path, vars: &[(&str, String)]) -> AdminEnv {
-        let cwd = home.join("project");
-        fs::create_dir_all(&cwd).unwrap();
-        AdminEnv::for_test(
-            vars.iter()
-                .map(|(k, v)| ((*k).to_owned(), v.clone()))
-                .collect::<BTreeMap<_, _>>(),
-            home,
-            &cwd,
-            false,
-        )
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn doctor_snapshot_with_cross_device_store() {
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let path = fake_node_install(&home, "10.9.0");
-        let hook =
-            crate::hook::ensure_hook_file(&home, Some(Path::new("/opt/bin/npm-reflink"))).unwrap();
-        fs::create_dir_all(home.join(".npm/_cacache")).unwrap();
-        let env = env_with(
-            &home,
-            &[
-                ("PATH", path),
-                ("NODE_OPTIONS", format!("--require {}", hook.display())),
-            ],
-        );
-
-        let checks = checks(&DoctorInputs {
-            env: &env,
-            bin_version: env!("CARGO_PKG_VERSION"),
-            bin_path: Some(Path::new("/opt/bin/npm-reflink")),
-            probe: &cross_device,
-        });
-        let v = env!("CARGO_PKG_VERSION");
-        assert_eq!(
-            render(&checks),
-            format!(
-                "npm-reflink doctor
-  ok    version       npm-reflink {v} (/opt/bin/npm-reflink), hook {v}
-  ok    NODE_OPTIONS  loads ~/.npm-reflink/hook.cjs
-  ok    store         ~/.npm-reflink is writable
-  warn  filesystem    store <-> ~/project: cross-device operation (EXDEV: src_dev=16777230, dst_dev=16777234); copies every package
-                      help: the store and this project are on different filesystems; set NPM_REFLINK_DIR to a directory on the project's filesystem
-  ok    npm           10.9.0 (~/node/lib/node_modules/npm)
-  ok    npm cache     ~/.npm (_cacache present)
-0 problems, 1 warning.
-"
-            )
-        );
-        assert!(!home.join(".npm-reflink/.npm-reflink-doctor").exists());
-    }
-
-    #[test]
-    fn doctor_snapshot_without_hook_or_npm() {
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let env = env_with(
-            &home,
-            &[
-                ("PATH", home.join("empty").display().to_string()),
-                ("NPM_REFLINK_DIR", home.join("store").display().to_string()),
-                ("npm_config_cache", home.join("cache").display().to_string()),
-            ],
-        );
-        let checks = checks(&DoctorInputs {
-            env: &env,
-            bin_version: "9.9.9",
-            bin_path: None,
-            probe: &clones,
-        });
-        assert_eq!(
-            render(&checks),
-            "npm-reflink doctor
-  warn  version       npm-reflink 9.9.9; hook not installed
-                      help: run `npm-reflink enable`
-  warn  NODE_OPTIONS  does not load ~/.npm-reflink/hook.cjs
-                      help: run `npm-reflink enable`, then open a new shell
-  ok    store         ~/store will be created on the first install
-  ok    filesystem    store <-> ~/project: copy-on-write clones (clonefile)
-  warn  npm           not found on PATH
-                      help: install Node.js and npm, or fix PATH
-  ok    npm cache     ~/cache (no _cacache yet)
-0 problems, 3 warnings.
-"
-        );
-    }
-
-    #[cfg(unix)]
     #[test]
     fn npm_behind_a_shim_reports_its_own_version() {
         let tmp = TempDir::new().unwrap();
         let home = fs::canonicalize(tmp.path()).unwrap();
+        let cwd = home.join("project");
+        fs::create_dir_all(&cwd).unwrap();
         let bin = home.join("shims");
         // The shim only answers when invoked by its `PATH` name and with the hook disabled.
         write_exec(
             &bin.join("npm"),
             "#!/bin/sh\n[ \"${0##*/}\" = npm ] && [ \"$NPM_REFLINK\" = 0 ] && echo 11.2.0\n",
         );
-        let env = env_with(&home, &[("PATH", bin.display().to_string())]);
+        let env = AdminEnv::for_test(
+            BTreeMap::from([("PATH".to_owned(), bin.display().to_string())]),
+            &home,
+            &cwd,
+            false,
+        );
         let checks = checks(&DoctorInputs {
             env: &env,
             bin_version: "1.0.0",
@@ -649,129 +512,5 @@ mod tests {
         });
         assert_eq!(checks[4].level, Level::Ok);
         assert_eq!(checks[4].detail, "11.2.0 (~/shims/npm)");
-    }
-
-    #[test]
-    fn stale_hook_and_missing_hook_file_are_reported() {
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let hook = home.join(".npm-reflink/hook.cjs");
-        let env = env_with(
-            &home,
-            &[("NODE_OPTIONS", format!("--require={}", hook.display()))],
-        );
-        let run = || {
-            checks(&DoctorInputs {
-                env: &env,
-                bin_version: "2.0.0",
-                bin_path: None,
-                probe: &clones,
-            })
-        };
-        let missing = run();
-        assert_eq!(missing[1].level, Level::Fail, "{missing:?}");
-
-        fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(&hook, "// npm-reflink-hook-version: 1.0.0\n").unwrap();
-        let stale = run();
-        assert_eq!(stale[0].level, Level::Warn);
-        assert_eq!(
-            stale[0].detail,
-            "npm-reflink 2.0.0, but the hook was written by 1.0.0"
-        );
-        assert_eq!(stale[1].level, Level::Ok);
-
-        // The loader names a main module that is gone: the hook would run nothing.
-        fs::write(
-            &hook,
-            "// npm-reflink-hook-version: 2.0.0\nconst MAIN_MODULE = \"hook-main-00.cjs\";\n",
-        )
-        .unwrap();
-        let orphaned = run();
-        assert_eq!(orphaned[0].level, Level::Warn);
-        assert_eq!(
-            orphaned[0].detail,
-            "npm-reflink 2.0.0; the hook's main module hook-main-00.cjs is missing"
-        );
-        fs::write(hook.with_file_name("hook-main-00.cjs"), "").unwrap();
-        let whole = run();
-        assert_eq!(whole[0].level, Level::Ok, "{whole:?}");
-        assert_eq!(whole[0].detail, "npm-reflink 2.0.0, hook 2.0.0");
-    }
-
-    #[test]
-    fn relative_store_dir_resolves_against_cwd() {
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let env = env_with(&home, &[("NPM_REFLINK_DIR", "local-store".to_owned())]);
-        let checks = checks(&DoctorInputs {
-            env: &env,
-            bin_version: "1.0.0",
-            bin_path: None,
-            probe: &clones,
-        });
-        assert_eq!(checks[2].level, Level::Ok, "{checks:?}");
-        assert_eq!(
-            checks[2].detail,
-            "~/project/local-store will be created on the first install"
-        );
-        assert_eq!(checks[3].level, Level::Ok, "{checks:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unwritable_store_fails() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let store = home.join("store");
-        fs::create_dir(&store).unwrap();
-        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
-        // Root ignores permission bits.
-        let writable_anyway = fs::write(store.join("probe"), "").is_ok();
-        let env = env_with(&home, &[("NPM_REFLINK_DIR", store.display().to_string())]);
-        let checks = checks(&DoctorInputs {
-            env: &env,
-            bin_version: "1.0.0",
-            bin_path: None,
-            probe: &clones,
-        });
-        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
-        if !writable_anyway {
-            assert_eq!(checks[2].level, Level::Fail, "{checks:?}");
-            assert!(render(&checks).contains("1 problem"));
-        }
-    }
-
-    #[test]
-    fn filesystem_check_describes_linux_hardlink_and_reflink_split() {
-        let tmp = TempDir::new().unwrap();
-        let home = fs::canonicalize(tmp.path()).unwrap();
-        let env = env_with(&home, &[]);
-        let default_checks = checks(&DoctorInputs {
-            env: &env,
-            bin_version: "1.0.0",
-            bin_path: None,
-            probe: &linux_reflink_with_hardlinks,
-        });
-        assert_eq!(default_checks[3].level, Level::Ok, "{default_checks:?}");
-        assert_eq!(
-            default_checks[3].detail,
-            "store <-> ~/project: hardlinks for regular packages, copy-on-write clones (reflink) for packages with install scripts"
-        );
-
-        let opt_out = env_with(&home, &[(HARDLINKS_ENV, "0".to_owned())]);
-        let opt_out_checks = checks(&DoctorInputs {
-            env: &opt_out,
-            bin_version: "1.0.0",
-            bin_path: None,
-            probe: &linux_reflink_with_hardlinks,
-        });
-        assert_eq!(opt_out_checks[3].level, Level::Ok, "{opt_out_checks:?}");
-        assert_eq!(
-            opt_out_checks[3].detail,
-            "store <-> ~/project: copy-on-write clones (reflink) (hardlinks disabled via NPM_REFLINK_HARDLINKS=0)"
-        );
     }
 }

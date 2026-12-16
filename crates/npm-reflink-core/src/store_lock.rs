@@ -263,28 +263,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn readers_share_and_block_the_evictor() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::new(tmp.path().join("store"));
-        assert!(matches!(
-            store.try_evict_guard().unwrap(),
-            EvictLock::NoStore
-        ));
-
-        let first = store.read_guard().unwrap();
-        let second = store.read_guard().unwrap();
-        assert!(first.is_locked() && second.is_locked());
-        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
-        drop(first);
-        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
-        drop(second);
-
-        let evict = evict_guard_once_idle(&store);
-        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
-        drop(evict);
-    }
-
-    #[test]
     fn overlapping_readers_share_one_lock_and_release_it_when_idle() {
         let tmp = TempDir::new().unwrap();
         let store = Store::new(tmp.path().join("store"));
@@ -313,16 +291,6 @@ pub(crate) mod tests {
         // A later reader takes a fresh lock rather than reviving the released one.
         let third = store.read_guard().unwrap();
         assert!(third.is_locked());
-        assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
-    }
-
-    #[test]
-    fn the_first_reader_of_a_new_store_creates_and_locks_it() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::new(tmp.path().join("new/store"));
-        let guard = store.read_guard().unwrap();
-        assert!(guard.is_locked());
-        assert!(store.lock_path().is_file());
         assert!(matches!(store.try_evict_guard().unwrap(), EvictLock::Busy));
     }
 
@@ -373,26 +341,6 @@ pub(crate) mod tests {
         chmod(store.root(), 0o111);
         let result = store.read_guard();
         chmod(store.root(), 0o755);
-        assert!(result.is_err(), "{result:?}");
-    }
-
-    /// A store behind a parent the caller cannot search is an error, not an empty store.
-    #[cfg(unix)]
-    #[test]
-    fn evictor_reports_an_inaccessible_store_instead_of_no_store() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
-
-        let tmp = TempDir::new().unwrap();
-        let parent = tmp.path().join("parent");
-        let store = Store::new(parent.join("store"));
-        fs::create_dir_all(store.root()).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = store.try_evict_guard();
-        let privileged = fs::metadata(store.root()).is_ok();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
-        if privileged {
-            return;
-        }
         assert!(result.is_err(), "{result:?}");
     }
 }

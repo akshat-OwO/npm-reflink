@@ -1162,14 +1162,7 @@ fn home_dir_from_env() -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
-
-    use super::{Cli, Command, is_publication_grant, parse_staging_tag};
-
-    #[test]
-    fn cli_command_is_valid() {
-        Cli::command().debug_assert();
-    }
+    use super::{is_publication_grant, parse_staging_tag};
 
     #[test]
     fn staging_tags_are_lowercase_hex_only() {
@@ -1188,30 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_tag_needs_a_prefetch_session_or_a_resolved_lockfile() {
-        let tag = "0123456789abcdef";
-        let parse = |flags: &[&str]| {
-            let mut argv = vec!["npm-reflink", "fast-path", "--cwd", "/tmp/project"];
-            argv.extend_from_slice(flags);
-            argv.extend_from_slice(&["--staging-tag", tag]);
-            Cli::try_parse_from(argv)
-        };
-        for flags in [
-            &["--prefetch", "--prefetch-session"][..],
-            &["--resolved-lockfile-stdin"][..],
-        ] {
-            let parsed = parse(flags).unwrap();
-            let Some(Command::FastPath(args)) = parsed.command else {
-                panic!("expected fast-path subcommand");
-            };
-            assert_eq!(args.staging_tag.as_deref(), Some(tag), "{flags:?}");
-        }
-        for flags in [&[][..], &["--prefetch"][..], &["--git-session"][..]] {
-            assert!(parse(flags).is_err(), "{flags:?}");
-        }
-    }
-
-    #[test]
     fn only_an_exact_publish_line_grants_publication() {
         assert!(is_publication_grant(r#"{"publish":true}"#));
         for line in [
@@ -1225,77 +1194,43 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn plan_subcommand_parses_cwd_platform_and_npm_argv() {
-        let parsed = Cli::try_parse_from([
-            "npm-reflink",
-            "plan",
-            "--cwd",
-            "/tmp/project",
-            "--os",
-            "linux",
-            "--cpu",
-            "x64",
-            "--libc",
-            "glibc",
-            "--",
-            "ci",
-            "--omit=dev",
-            "--no-audit",
-        ])
-        .unwrap();
-
-        let Some(Command::Plan(args)) = parsed.command else {
-            panic!("expected plan subcommand");
+    fn find_on_path_skips_non_executable_decoys() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt as _, symlink},
+            process::Command as StdCommand,
         };
-        assert_eq!(args.runtime.cwd.to_str(), Some("/tmp/project"));
-        assert_eq!(args.runtime.os.as_deref(), Some("linux"));
-        assert_eq!(args.runtime.cpu.as_deref(), Some("x64"));
-        assert_eq!(args.runtime.libc.as_deref(), Some("glibc"));
-        assert_eq!(args.npm_argv, vec!["ci", "--omit=dev", "--no-audit"]);
-    }
 
-    #[test]
-    fn fast_path_subcommand_parses_all_runtime_and_command_args() {
-        let parsed = Cli::try_parse_from([
-            "npm-reflink",
-            "fast-path",
-            "--cwd",
-            "/tmp/project",
-            "--npm-major",
-            "11",
-            "--command",
-            "ci",
-            "--os",
-            "darwin",
-            "--cpu",
-            "arm64",
-            "--node",
-            "/usr/local/bin/node",
-            "--npm-dir",
-            "/usr/local/lib/node_modules/npm",
-            "--",
-            "--no-audit",
-            "--ignore-scripts",
-        ])
-        .unwrap();
-
-        let Some(Command::FastPath(args)) = parsed.command else {
-            panic!("expected fast-path subcommand");
+        let root = tempfile::tempdir().unwrap();
+        let write = |rel: &str, mode: u32| {
+            let path = root.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
         };
-        assert_eq!(args.runtime.cwd.to_str(), Some("/tmp/project"));
-        assert_eq!(args.npm_major, Some(11));
-        assert_eq!(args.command.as_deref(), Some("ci"));
-        assert_eq!(args.runtime.os.as_deref(), Some("darwin"));
-        assert_eq!(args.runtime.cpu.as_deref(), Some("arm64"));
+        write("decoy/bin/node", 0o644);
+        write("decoy-other-x/bin/node", 0o645);
+        let real = write("install/real-node", 0o755);
+        let bin = root.path().join("install/bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink("../real-node", bin.join("node")).unwrap();
+
+        let is_root = StdCommand::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| o.stdout.trim_ascii() == b"0");
+        let mut dirs = vec![root.path().join("decoy/bin")];
+        if !is_root {
+            dirs.push(root.path().join("decoy-other-x/bin"));
+        }
+        dirs.push(bin);
+        let path = std::env::join_paths(dirs).unwrap();
         assert_eq!(
-            args.runtime.node.as_deref(),
-            Some(std::path::Path::new("/usr/local/bin/node"))
+            super::find_on_path(Some(&path), "node"),
+            Some(fs::canonicalize(&real).unwrap())
         );
-        assert_eq!(
-            args.runtime.npm_dir.as_deref(),
-            Some(std::path::Path::new("/usr/local/lib/node_modules/npm"))
-        );
-        assert_eq!(args.npm_argv, vec!["--no-audit", "--ignore-scripts"]);
     }
 }

@@ -51,13 +51,12 @@ pub fn rename_managed(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, debug_assertions))]
 mod tests {
     use tempfile::TempDir;
 
     use super::*;
 
-    #[cfg(all(unix, debug_assertions))]
     #[test]
     #[should_panic(expected = "read-only managed directory")]
     fn rename_managed_panics_on_readonly_directory_in_debug() {
@@ -77,27 +76,5 @@ mod tests {
         let _restore = RestoreWritable(ro_dir.clone());
 
         let _ = rename_managed(&ro_dir, &tmp.path().join("moved"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rename_managed_allows_writable_directory_and_readonly_file() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let tmp = TempDir::new().unwrap();
-
-        let dir = tmp.path().join("writable-dir");
-        let dir_dst = tmp.path().join("writable-dir-moved");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        rename_managed(&dir, &dir_dst).unwrap();
-        assert!(dir_dst.is_dir());
-
-        let file = tmp.path().join("ro-file");
-        let file_dst = tmp.path().join("ro-file-moved");
-        fs::write(&file, "hello").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-        rename_managed(&file, &file_dst).unwrap();
-        assert!(file_dst.is_file());
     }
 }

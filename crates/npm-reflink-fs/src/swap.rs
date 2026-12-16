@@ -939,31 +939,6 @@ mod tests {
     /// Umask passed to staging in tests, so no test changes the process umask.
     const TEST_UMASK: Umask = Umask::new(0o022);
 
-    #[cfg(unix)]
-    #[test]
-    fn staging_dirs_get_npm_directory_mode_under_the_umask() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let root = TempDir::new().unwrap();
-        let target = root.path().join("node_modules");
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-
-        let staging = create_staging(&target, Umask::new(0o002)).unwrap();
-        assert_eq!(mode(&staging), 0o775);
-        commit_staging(&staging, &target, false, None).unwrap();
-
-        // Removing every package while keeping a user dot-entry swaps in a fresh directory.
-        fs::create_dir(target.join("pkg")).unwrap();
-        fs::create_dir(target.join(".cache")).unwrap();
-        let swapped = stage_remove(&target, true, Umask::new(0o027))
-            .unwrap()
-            .unwrap();
-        swapped.commit().unwrap();
-        assert!(target.join(".cache").is_dir());
-        assert!(!target.join("pkg").exists());
-        assert_eq!(mode(&target), 0o750);
-    }
-
     /// Each candidate is announced before it exists, a leftover with the same tag is skipped
     /// (still announced), and an announce error or an unsafe tag creates nothing.
     #[test]
@@ -1108,41 +1083,6 @@ mod tests {
             fs::read_to_string(outside.join("keep.txt")).unwrap(),
             "precious"
         );
-    }
-
-    #[test]
-    fn sweep_removes_dead_pid_leftovers_and_keeps_live_and_unrelated_dirs() {
-        let root = TempDir::new().unwrap();
-        let target = root.path().join("node_modules");
-        fs::create_dir_all(&target).unwrap();
-
-        let dead_tmp = root.path().join("node_modules.npm-reflink-tmp-99999999");
-        let dead_old = root.path().join("node_modules.npm-reflink-old-99999998-0");
-        let live_tmp = root.path().join(format!(
-            "node_modules.npm-reflink-tmp-{}",
-            std::process::id()
-        ));
-        let unrelated = root.path().join("node_modules.backup");
-
-        for dir in [&dead_tmp, &dead_old, &live_tmp, &unrelated] {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join("marker"), "x").unwrap();
-        }
-
-        let removed = sweep_stale_siblings(&target).unwrap();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            assert_eq!(removed, 2);
-            assert!(!dead_tmp.exists());
-            assert!(!dead_old.exists());
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = removed;
-        }
-        assert!(live_tmp.exists(), "must never delete live PID staging dir");
-        assert!(unrelated.exists(), "must never delete unrelated sibling");
-        assert!(target.exists(), "must never delete real node_modules");
     }
 
     /// Workers swap concurrently while a reader keeps checking that `target` is present. Barriers

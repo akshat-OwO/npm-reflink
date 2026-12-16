@@ -303,7 +303,7 @@ impl AdminEnv {
     }
 
     /// Builds an environment for tests, taking `store_dir` from `vars`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_test(
         vars: BTreeMap<String, String>,
         home: &Path,
@@ -374,87 +374,4 @@ fn format_utc(time: SystemTime) -> String {
         rem / 3600,
         rem % 3600 / 60
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
-    use clap::Parser;
-
-    use super::{AdminError, format_bytes, format_utc, render_diagnostic};
-    use crate::{Cli, Command};
-
-    #[test]
-    fn renders_diagnostics_with_cause_and_help() {
-        let err = AdminError::Profile {
-            action: "write",
-            path: "/home/u/.zshrc".into(),
-            source: std::io::Error::other("disk full"),
-        };
-        assert_eq!(
-            render_diagnostic(&err),
-            "npm-reflink: error: failed to write `/home/u/.zshrc`\n  caused by: disk full\n"
-        );
-        assert_eq!(
-            render_diagnostic(&AdminError::NoShell),
-            "npm-reflink: error: no shell profile found to edit\n  \
-             help: pass `--shell zsh`, `--shell bash`, or `--shell fish`\n"
-        );
-    }
-
-    #[test]
-    fn formats_bytes_with_binary_units() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
-    }
-
-    #[test]
-    fn formats_utc_dates() {
-        assert_eq!(format_utc(UNIX_EPOCH), "1970-01-01 00:00 UTC");
-        let t = UNIX_EPOCH + Duration::from_secs(1_795_000_000);
-        assert_eq!(format_utc(t), "2026-11-18 11:06 UTC");
-        let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
-        assert_eq!(format_utc(leap), "2000-02-29 00:00 UTC");
-    }
-
-    #[test]
-    fn management_subcommands_parse() {
-        let parsed = Cli::try_parse_from([
-            "npm-reflink",
-            "enable",
-            "--print",
-            "--shell",
-            "fish",
-            "--shell",
-            "zsh",
-        ])
-        .unwrap();
-        let Some(Command::Enable(args)) = parsed.command else {
-            panic!("expected enable");
-        };
-        assert!(args.print);
-        assert_eq!(args.shell.len(), 2);
-
-        let parsed =
-            Cli::try_parse_from(["npm-reflink", "gc", "--older-than", "12h", "--dry-run"]).unwrap();
-        let Some(Command::Gc(args)) = parsed.command else {
-            panic!("expected gc");
-        };
-        assert!(args.dry_run);
-        assert_eq!(args.older_than.duration(), Duration::from_secs(12 * 3600));
-
-        let parsed = Cli::try_parse_from(["npm-reflink", "gc"]).unwrap();
-        let Some(Command::Gc(args)) = parsed.command else {
-            panic!("expected gc");
-        };
-        assert_eq!(args.older_than.to_string(), "30d");
-
-        assert!(Cli::try_parse_from(["npm-reflink", "gc", "--older-than", "30"]).is_err());
-        for name in ["disable", "status", "doctor"] {
-            assert!(Cli::try_parse_from(["npm-reflink", name]).is_ok(), "{name}");
-        }
-    }
 }

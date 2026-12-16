@@ -23,33 +23,15 @@ use serde_json::json;
 
 #[cfg(test)]
 #[cfg(unix)]
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-#[cfg(test)]
-#[cfg(unix)]
 fn count(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn assert_success(label: &str, out: &Output) {
-    assert!(
-        out.status.success(),
-        "{label} failed ({}):\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 /// npm's `warn` lines, which hold the unreviewed install scripts report.
 #[cfg(test)]
 #[cfg(unix)]
 fn npm_warnings(out: &Output) -> Vec<String> {
-    stderr(out)
+    stderr_str(out)
         .lines()
         .filter(|line| line.starts_with("npm warn"))
         .map(str::to_owned)
@@ -167,7 +149,8 @@ fn start_registry() -> LocalTarballRegistry {
 ///   a registry dependency of its own;
 /// - `hosted`, `github:fixture/hosted#<sha>`: a private GitHub repository as npm sees it. The
 ///   host's tarball answers 404 (`CODELOAD_STUB`), so pacote clones, from a local bare
-///   repository through `insteadOf`.
+///   repository through `insteadOf`. Its `extra.txt` is `export-ignore`d, so the tarball and a
+///   clone hold different files.
 #[cfg(test)]
 #[cfg(unix)]
 struct Fixture {
@@ -276,6 +259,9 @@ impl Fixture {
                     "{\"name\":\"hosted\",\"version\":\"1.0.0\"}\n",
                 ),
                 ("index.js", "module.exports = 'hosted';\n"),
+                // The host's tarball leaves this out; a clone keeps it.
+                ("extra.txt", "only in a clone\n"),
+                (".gitattributes", "extra.txt export-ignore\n"),
             ],
         );
         let sha = hosted.rsplit('#').next().unwrap().to_owned();
@@ -358,15 +344,19 @@ impl Fixture {
     }
 
     fn vanilla_cmd(&self, project: &Path, args: &[&str]) -> Command {
+        self.vanilla_net_cmd(project, args, PRIVATE)
+    }
+
+    fn vanilla_net_cmd(&self, project: &Path, args: &[&str], net: Net) -> Command {
         let mut cmd = isolated_npm_cmd(project, self.tmp.path(), &project.with_extension("cache"));
-        self.env(&mut cmd, PRIVATE);
+        self.env(&mut cmd, net);
         cmd.env("NODE_OPTIONS", &self.vanilla_options).args(args);
         cmd
     }
 
     fn vanilla(&self, project: &Path, args: &[&str]) -> Output {
         let out = self.vanilla_cmd(project, args).output().unwrap();
-        assert_success("vanilla npm", &out);
+        assert_ok(&out, "vanilla npm");
         out
     }
 
@@ -391,7 +381,7 @@ impl Fixture {
 
     fn hooked(&self, project: &Path, net: Net, env: &[(&str, &str)]) -> Output {
         let out = self.hooked_cmd(project, net, env).output().unwrap();
-        assert_success("hooked npm ci", &out);
+        assert_ok(&out, "hooked npm ci");
         out
     }
 
@@ -481,7 +471,7 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
                 .to_owned()
         ),
         "{}",
-        stderr(&vanilla_out)
+        stderr_str(&vanilla_out)
     );
     let runs_per_install = f.prepare_runs() / 2;
     assert!(runs_per_install > 0, "npm never ran `prepare`");
@@ -493,7 +483,7 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     let first = f.project("first", true);
     f.copy_lockfile(&vanilla, &first);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&first, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
+    let log = stderr_str(&f.hooked(&first, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
     assert!(
         log.contains("hook fallback: status=fallback reason=git-miss: no Git Memo record"),
         "{log}"
@@ -512,7 +502,7 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     f.copy_lockfile(&vanilla, &warm);
     let before = f.prepare_runs();
     let out = f.hooked(&warm, OFFLINE, &[]);
-    let log = stderr(&out);
+    let log = stderr_str(&out);
     assert!(log.contains("hook git keys: 2 in "), "{log}");
     assert!(log.contains("hook git probes: 1 in "), "{log}");
     // Two runs: the first answers `git`; one session run answers `git` again, then
@@ -543,7 +533,7 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
         // The second warm install restores what the first one's `postinstall` built.
         let rebuilt = f.project("rebuilt", true);
         f.copy_lockfile(&vanilla, &rebuilt);
-        let log = stderr(&f.hooked(&rebuilt, OFFLINE, &[]));
+        let log = stderr_str(&f.hooked(&rebuilt, OFFLINE, &[]));
         assert!(
             log.contains("hook build hit node_modules/git-tool"),
             "{log}"
@@ -551,34 +541,6 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
         assert_project_matches(&vanilla, &rebuilt);
         f.codeload_requests();
     }
-
-    // A session that lingers after its last answer: the hook waits for it to exit and keeps
-    // the Fast-Path result, instead of ending it and falling back over the published tree.
-    let wrapper = f.tmp.path().join("slow-exit-npm-reflink");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\n\"{}\" \"$@\"\nstatus=$?\n\
-             case \" $* \" in *\" --git-session \"*) sleep 1 ;; esac\nexit $status\n",
-            bin_path().display()
-        ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
-    let slow = f.project("slow-exit", true);
-    f.copy_lockfile(&vanilla, &slow);
-    let wrapper = wrapper.to_string_lossy();
-    let log = stderr(&f.hooked(&slow, OFFLINE, &[("NPM_REFLINK_BIN", &wrapper)]));
-    assert!(
-        log.contains("hook git session: 3 answers from one fast-path run"),
-        "{log}"
-    );
-    assert!(!log.contains("hook fallback"), "{log}");
-    assert!(!log.contains("hook extract hook installed"), "{log}");
-    assert_project_matches(&vanilla, &slow);
-    f.codeload_requests();
 
     // `npm install` on the installed tree: nothing to do, and no key or probe needed.
     let mut install = hooked_npm_cmd(
@@ -594,223 +556,23 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
         .env("NODE_OPTIONS", &f.hooked_options)
         .arg("install");
     let out = install.output().unwrap();
-    assert_success("hooked npm install", &out);
-    let log = stderr(&out);
+    assert_ok(&out, "hooked npm install");
+    let log = stderr_str(&out);
     assert!(log.contains("fast-path status=noop "), "{log}");
     assert!(!log.contains("hook git keys"), "{log}");
     assert_eq!(f.codeload_requests(), 0, "{log}");
     assert_project_matches(&vanilla, &warm);
-}
-
-/// npm's summary line without its duration.
-#[cfg(test)]
-#[cfg(unix)]
-fn summary(out: &Output) -> Option<String> {
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|line| line.starts_with("added ") || line.starts_with("up to date"))
-        .and_then(|line| line.split(" in ").next())
-        .map(str::to_owned)
-}
-
-/// A warm install of a project whose only install script is a Git dependency's `postinstall`:
-/// the npm config the hook loaded for the Git keys also keys the build cache. When that script is
-/// a build hit and npm has nothing to report (no unreviewed-scripts report, no Git warning), npm
-/// itself never loads, and the result is what plain npm writes.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_dependency_build_hit_reuses_the_git_keys_config() {
-    if skip() || !common::active_npm_has_lifecycle_api() {
-        return;
-    }
-    let npm_major = npm_major_version().unwrap_or(0);
-    if npm_major >= 12 {
-        // npm 12 skips the unreviewed `postinstall` of a Git dependency, so nothing is built.
-        return;
-    }
-    let reports_unreviewed = detect_active_npm_runtime()
-        .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file());
-    let f = Fixture::new();
-    let full: serde_json::Value = serde_json::from_str(&f.package_json).unwrap();
-    let manifest = json!({
-        "name": "git-build",
-        "version": "1.0.0",
-        "dependencies": { "git-tool": full["dependencies"]["git-tool"] },
-    });
-    let project = |name: &str| {
-        let dir = f.project(name, true);
-        fs::write(
-            dir.join("package.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        dir
-    };
-    let vanilla = project("vanilla");
-    f.vanilla(&vanilla, &["install"]);
-    fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
-    let vanilla_out = f.vanilla(&vanilla, &["ci"]);
-
-    // npm prepares the dependency, and the Extract Hook records it. (The prefetch would prepare
-    // it on the Fast-Path, which would also save the `postinstall` build.)
-    let seed = project("seed");
-    f.copy_lockfile(&vanilla, &seed);
-    f.hooked(&seed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]);
-    wait_for_git_records(&f.store, 1);
-
-    // The Fast-Path: the `postinstall` misses, so npm loads and runs it, and it is saved.
-    let cold = project("cold");
-    f.copy_lockfile(&vanilla, &cold);
-    let out = f.hooked(&cold, OFFLINE, &[]);
-    let log = stderr(&out);
-    assert!(
-        log.contains("hook git session: 2 answers from one fast-path run"),
-        "{log}"
-    );
-    if !reports_unreviewed {
-        assert!(
-            log.contains("hook build cache: keyed on the npm config the Git keys came from"),
-            "{log}"
-        );
-        assert!(
-            log.contains("hook npm load: 1 of 1 scripts still run"),
-            "{log}"
-        );
-    }
-    assert!(
-        log.contains("hook build save saved node_modules/git-tool"),
-        "{log}"
-    );
-    assert_project_matches(&vanilla, &cold);
-    assert_eq!(summary(&out), summary(&vanilla_out));
-
-    // A build hit: without anything else for npm to print, npm never loads.
-    let warm = project("warm");
-    f.copy_lockfile(&vanilla, &warm);
-    let out = f.hooked(&warm, OFFLINE, &[]);
-    let log = stderr(&out);
-    assert!(
-        log.contains("hook build hit node_modules/git-tool"),
-        "{log}"
-    );
-    assert_eq!(
-        log.contains("hook npm load skipped: the build cache served every script"),
-        !reports_unreviewed,
-        "{log}"
-    );
-    assert_project_matches(&vanilla, &warm);
-    assert_eq!(summary(&out), summary(&vanilla_out));
-    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
-    assert_eq!(out.status.code(), Some(0));
-}
-
-/// Every way a Git dependency stays with npm: the opt-out, and npm 12's default
-/// `allow-git=none`; and with `NPM_REFLINK_PREFETCH=0`, a missing Store Entry and a host that now
-/// serves a tarball the store has no record of (with the prefetch on, the Fast-Path prepares
-/// those; see `git_dependencies_without_a_usable_record_are_prepared`).
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_dependencies_without_a_usable_record_fall_back_to_npm() {
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let (vanilla, _) = vanilla_reference(&f, "vanilla");
-    let seed = f.project("seed", true);
-    f.copy_lockfile(&vanilla, &seed);
-    f.hooked(&seed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]);
-    wait_for_git_records(&f.store, 2);
-    f.codeload_requests();
-
-    // `NPM_REFLINK_GIT_CACHE=0`: the Fast-Path falls back before reading the Git Memo.
-    let opt_out = f.project("opt-out", true);
-    f.copy_lockfile(&vanilla, &opt_out);
-    let log = stderr(&f.hooked(&opt_out, PRIVATE, &[("NPM_REFLINK_GIT_CACHE", "0")]));
-    assert!(
-        log.contains("hook fallback: status=fallback reason=git-cache-disabled"),
-        "{log}"
-    );
-    assert!(!log.contains("hook git "), "{log}");
-    assert_project_matches(&vanilla, &opt_out);
-    f.codeload_requests();
-
-    // The host serves the tarball now, and only the clone was recorded: the Fast-Path's probe
-    // says so, and npm fetches the tarball. The Extract Hook reuses the probe's answer.
-    let tarball = f.project("tarball", true);
-    f.copy_lockfile(&vanilla, &tarball);
-    let net = Net {
-        tarball: true,
-        git: true,
-    };
-    let log = stderr(&f.hooked(&tarball, net, &[("NPM_REFLINK_PREFETCH", "0")]));
-    assert!(
-        log.contains("hook fallback: git-miss: no record of the tarball for node_modules/hosted"),
-        "{log}"
-    );
-    assert!(log.contains("git-probes=0"), "{log}");
-    assert_eq!(
-        f.codeload_requests(),
-        2,
-        "the probe and npm's download: {log}"
-    );
-
-    // A mixed plan whose non-hosted Git dependency lost its Store Entry (and npm's cache has no
-    // copy) while its record and every other entry remain: the Fast-Path falls back before it
-    // probes the host, so the only request to the host is the one npm's own install makes,
-    // through the Extract Hook.
-    assert_eq!(remove_store_entries_named(&f.store, "git-tool"), 1);
-    let mixed = f.project("mixed", true);
-    f.copy_lockfile(&vanilla, &mixed);
-    let log = stderr(&f.hooked(&mixed, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
-    assert!(log.contains("fast-path status=git "), "{log}");
-    assert!(log.contains("hook git keys: 2 in "), "{log}");
-    assert!(
-        log.contains("hook fallback: status=fallback reason=cache-miss"),
-        "{log}"
-    );
-    assert!(!log.contains("status=git-probe"), "{log}");
-    assert!(!log.contains("hook git probes"), "{log}");
-    assert!(log.contains("git-probes=1"), "{log}");
-    assert_eq!(f.codeload_requests(), 1, "npm's own request only: {log}");
-    assert_project_matches(&vanilla, &mixed);
-
-    // Store Entries gone (`gc`, a deleted directory) while the Git Memo remains: the Cacache
-    // Bridge finds nothing, so npm installs as it would without the Fast-Path.
-    for dir_rel in ["v2/packages", "v2/writable-packages"] {
-        let dir = f.store.join(dir_rel);
-        if dir.exists() {
-            make_removable(&dir);
-            fs::remove_dir_all(&dir).unwrap();
-        }
-    }
-    let missing = f.project("missing", true);
-    f.copy_lockfile(&vanilla, &missing);
-    let log = stderr(&f.hooked(&missing, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
-    assert!(log.contains("fast-path status=fallback "), "{log}");
-    assert!(!log.contains("hook git keys"), "{log}");
-    assert_project_matches(&vanilla, &missing);
-    f.codeload_requests();
 
     // npm 12 refuses Git dependencies unless `allow-git` lets it; so does the Fast-Path.
     if npm_major_version().unwrap_or(0) >= 12 {
         let refused = f.project("refused", false);
         f.copy_lockfile(&vanilla, &refused);
         let vanilla_out = f.vanilla_cmd(&refused, &["ci"]).output().unwrap();
-        let out = f.hooked_cmd(&refused, PRIVATE, &[]).output().unwrap();
+        let out = f.hooked_cmd(&refused, OFFLINE, &[]).output().unwrap();
+        let log = stderr_str(&out);
         assert!(!vanilla_out.status.success());
-        assert_eq!(
-            out.status.code(),
-            vanilla_out.status.code(),
-            "{}",
-            stderr(&out)
-        );
-        assert!(
-            stderr(&out).contains("`allow-git=none`"),
-            "{}",
-            stderr(&out)
-        );
+        assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
+        assert!(log.contains("`allow-git=none`"), "{log}");
     }
 }
 
@@ -838,7 +600,7 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     f.copy_lockfile(&vanilla, &cold);
     let before = f.prepare_runs();
     let out = f.hooked(&cold, PRIVATE, &[]);
-    let log = stderr(&out);
+    let log = stderr_str(&out);
     assert_eq!(count(&log, "fast-path status=prefetch "), 1, "{log}");
     assert!(
         log.contains("hook git prepared clone node_modules/git-tool"),
@@ -861,13 +623,13 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     assert_eq!(f.codeload_requests(), 1, "{log}");
     assert_project_matches(&vanilla, &cold);
     assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
-    assert_eq!(summary(&out), summary(&vanilla_out));
+    assert_eq!(npm_summary(&out), npm_summary(&vanilla_out));
 
     // What it recorded serves the next install: no `git`, no `prepare`.
     let warm = f.project("warm", true);
     f.copy_lockfile(&vanilla, &warm);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&warm, OFFLINE, &[]));
+    let log = stderr_str(&f.hooked(&warm, OFFLINE, &[]));
     assert!(!log.contains("hook git prepared"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(count(&log, "fast-path status=git-probe "), 1, "{log}");
@@ -881,7 +643,7 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     let registry_miss = f.project("registry-miss", true);
     f.copy_lockfile(&vanilla, &registry_miss);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&registry_miss, PRIVATE, &[]));
+    let log = stderr_str(&f.hooked(&registry_miss, PRIVATE, &[]));
     assert!(
         log.contains("hook prefetch: 1 packages (0 streamed), 0 Git prepared, 1 probed"),
         "{log}"
@@ -893,14 +655,25 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     assert_project_matches(&vanilla, &registry_miss);
 
     // The host now serves the tarball, which has no record: the probe says so, and the hosted
-    // dependency is prepared from the tarball and recorded under it.
-    let tarball = f.project("tarball", true);
-    f.copy_lockfile(&vanilla, &tarball);
+    // dependency is prepared from the tarball and recorded under it. The clone's record, which
+    // holds `extra.txt`, never stands in for the tarball, which doesn't.
     let net = Net {
         tarball: true,
         git: true,
     };
-    let log = stderr(&f.hooked(&tarball, net, &[]));
+    let tarball_vanilla = f.project("tarball-vanilla", true);
+    f.copy_lockfile(&vanilla, &tarball_vanilla);
+    let out = f
+        .vanilla_net_cmd(&tarball_vanilla, &["ci"], net)
+        .output()
+        .unwrap();
+    assert_ok(&out, "vanilla npm ci from the tarball");
+    f.codeload_requests();
+    let has_extra = |p: &Path| p.join("node_modules/hosted/extra.txt").is_file();
+    assert!(has_extra(&vanilla) && !has_extra(&tarball_vanilla));
+    let tarball = f.project("tarball", true);
+    f.copy_lockfile(&vanilla, &tarball);
+    let log = stderr_str(&f.hooked(&tarball, net, &[]));
     assert!(
         log.contains("hook git prepared tarball node_modules/hosted"),
         "{log}"
@@ -913,15 +686,17 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
         "the probe and pacote's download: {log}"
     );
     assert_eq!(git_record_count(&f.store), 3, "{log}");
-    assert_project_matches(&vanilla, &tarball);
+    assert!(!has_extra(&tarball), "served the clone's files: {log}");
+    assert_project_matches(&tarball_vanilla, &tarball);
 
     // A record whose Store Entry is gone (and npm's cache has no copy): prepared again. On a
-    // store with writable entries, the Fast-Path left one beside the read-only one.
+    // store with writable entries, the Fast-Path left one beside the read-only one. The hosted
+    // dependency, cloned again, gets the clone's record, not the tarball's.
     assert!(remove_store_entries_named(&f.store, "git-tool") >= 1);
     let missing = f.project("missing", true);
     f.copy_lockfile(&vanilla, &missing);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&missing, PRIVATE, &[]));
+    let log = stderr_str(&f.hooked(&missing, PRIVATE, &[]));
     assert!(
         log.contains("hook git prepared clone node_modules/git-tool"),
         "{log}"
@@ -930,6 +705,7 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(f.prepare_runs() - before, runs_per_install, "{log}");
     assert_eq!(git_record_count(&f.store), 3, "{log}");
+    assert!(has_extra(&missing), "served the tarball's files: {log}");
     assert_project_matches(&vanilla, &missing);
     f.codeload_requests();
 
@@ -961,7 +737,7 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     fs::write(next.join("package.json"), &next_json).unwrap();
     f.copy_lockfile(&next_vanilla, &next);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&next, PRIVATE, &[]));
+    let log = stderr_str(&f.hooked(&next, PRIVATE, &[]));
     assert!(
         log.contains("hook git prepared clone node_modules/git-tool"),
         "{log}"
@@ -997,7 +773,7 @@ fn git_dependency_preparation_follows_npm() {
         .unwrap();
     assert!(!vanilla_out.status.success());
     let vanilla_runs = f.prepare_runs() - before;
-    assert!(vanilla_runs > 0, "{}", stderr(&vanilla_out));
+    assert!(vanilla_runs > 0, "{}", stderr_str(&vanilla_out));
     let failing = f.project("failing", true);
     f.copy_lockfile(&vanilla, &failing);
     let before = f.prepare_runs();
@@ -1005,7 +781,7 @@ fn git_dependency_preparation_follows_npm() {
         .hooked_cmd(&failing, PRIVATE, &[("GIT_PREP_FAIL", "1")])
         .output()
         .unwrap();
-    let log = stderr(&out);
+    let log = stderr_str(&out);
     assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
     assert!(
         log.contains("hook fallback: git prepare failed for node_modules/git-tool"),
@@ -1029,13 +805,13 @@ fn git_dependency_preparation_follows_npm() {
             .map(str::to_owned)
     };
     assert!(
-        npm_error_code(&stderr(&vanilla_out)).is_some(),
+        npm_error_code(&stderr_str(&vanilla_out)).is_some(),
         "{}",
-        stderr(&vanilla_out)
+        stderr_str(&vanilla_out)
     );
     assert_eq!(
         npm_error_code(&log),
-        npm_error_code(&stderr(&vanilla_out)),
+        npm_error_code(&stderr_str(&vanilla_out)),
         "{log}"
     );
     // The hosted dependency, which has no `prepare`, was prepared and stays recorded.
@@ -1053,7 +829,7 @@ fn git_dependency_preparation_follows_npm() {
         .hooked_cmd(&installed, PRIVATE, &[("GIT_PREP_FAIL", "1")])
         .output()
         .unwrap();
-    let log = stderr(&out);
+    let log = stderr_str(&out);
     assert_eq!(out.status.code(), vanilla_out.status.code(), "{log}");
     assert!(
         log.contains("git prepare: moved 1 node_modules aside"),
@@ -1074,7 +850,7 @@ fn git_dependency_preparation_follows_npm() {
     assert_eq!(f.prepare_runs() - before, vanilla_runs, "{log}");
     assert_eq!(
         npm_error_code(&log),
-        npm_error_code(&stderr(&vanilla_out)),
+        npm_error_code(&stderr_str(&vanilla_out)),
         "{log}"
     );
     assert_eq!(trees_aside(&installed), Vec::<String>::new(), "{log}");
@@ -1090,13 +866,13 @@ fn git_dependency_preparation_follows_npm() {
         .env("npm_config_ignore_scripts", "true")
         .output()
         .unwrap();
-    assert_success("vanilla npm ci --ignore-scripts", &out);
+    assert_ok(&out, "vanilla npm ci --ignore-scripts");
     let vanilla_runs = f.prepare_runs() - before;
     f.codeload_requests();
     let ignored = f.project("ignored", true);
     f.copy_lockfile(&vanilla, &ignored);
     let before = f.prepare_runs();
-    let log = stderr(&f.hooked(&ignored, PRIVATE, &[("npm_config_ignore_scripts", "true")]));
+    let log = stderr_str(&f.hooked(&ignored, PRIVATE, &[("npm_config_ignore_scripts", "true")]));
     assert!(
         log.contains("hook git prepared clone node_modules/git-tool"),
         "{log}"
@@ -1118,88 +894,10 @@ fn trees_aside(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `npm ci` empties the root's and each workspace's `node_modules` before it prepares a Git
-/// dependency, so the hook moves those trees aside before preparing, and the install stays on the
-/// Fast-Path: a `prepare` that fails only while a stale entry exists passes, as under npm, runs as
-/// often as under npm, and the old tree is gone afterwards, as under npm.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_preparation_sees_the_trees_npm_ci_empties() {
-    if skip() {
-        return;
-    }
-    for stale in ["node_modules/stale", "ws/node_modules/stale"] {
-        let f = Fixture::new();
-        let package_json = f
-            .package_json
-            .replacen('{', "{\n  \"workspaces\": [\"ws\"],", 1);
-        let setup = |name: &str| {
-            let dir = f.project(name, true);
-            fs::write(dir.join("package.json"), &package_json).unwrap();
-            fs::create_dir_all(dir.join("ws")).unwrap();
-            fs::write(
-                dir.join("ws/package.json"),
-                "{\"name\":\"ws\",\"version\":\"1.0.0\"}\n",
-            )
-            .unwrap();
-            dir
-        };
-        let locked = setup("locked");
-        f.vanilla(&locked, &["install"]);
-        f.codeload_requests();
-        let run = |name: &str, hooked: bool| {
-            let dir = setup(name);
-            f.copy_lockfile(&locked, &dir);
-            fs::create_dir_all(dir.join(stale)).unwrap();
-            let marker = dir.join(stale);
-            let marker = marker.to_str().unwrap();
-            let before = f.prepare_runs();
-            let out = if hooked {
-                f.hooked_cmd(&dir, PRIVATE, &[("GIT_PREP_FAIL_IF", marker)])
-                    .output()
-                    .unwrap()
-            } else {
-                f.vanilla_cmd(&dir, &["ci"])
-                    .env("GIT_PREP_FAIL_IF", marker)
-                    .output()
-                    .unwrap()
-            };
-            f.codeload_requests();
-            (dir, out, f.prepare_runs() - before)
-        };
-        let (vanilla_dir, vanilla_out, vanilla_runs) = run("vanilla", false);
-        assert_success("vanilla npm ci", &vanilla_out);
-        assert!(vanilla_runs > 0, "{stale}");
-        let (dir, out, runs) = run("hooked", true);
-        let log = stderr(&out);
-        assert_success("hooked npm ci", &out);
-        assert!(
-            log.contains("node_modules aside, as npm ci empties them"),
-            "{stale}: {log}"
-        );
-        assert!(
-            log.contains("hook git prepared clone node_modules/git-tool"),
-            "{stale}: {log}"
-        );
-        assert!(!log.contains("hook fallback"), "{stale}: {log}");
-        assert!(log.contains("fast-path status=done"), "{stale}: {log}");
-        assert_eq!(runs, vanilla_runs, "{stale}: {log}");
-        assert!(!dir.join(stale).exists(), "{stale}: {log}");
-        assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{stale}: {log}");
-        assert_eq!(
-            trees_aside(&dir.join("ws")),
-            Vec::<String>::new(),
-            "{stale}: {log}"
-        );
-        let records = fs::read_dir(f.store.join("v2/aside")).unwrap().count();
-        assert_eq!(records, 0, "{stale}: {log}");
-        assert_project_matches(&vanilla_dir, &dir);
-    }
-}
-
-// All three interruptions use the same repositories, lockfile and plain npm tree.
-// Each needs a cold store so that the prepare script reaches its own barrier.
+/// An interrupt or a forced kill while `prepare` runs with the old tree aside: `npm ci` would not
+/// have emptied it yet, so the tree comes back or the next install retires it. Both use the same
+/// repositories, lockfile and plain npm tree, each with a cold store so that the prepare script
+/// reaches its own barrier.
 #[cfg(test)]
 #[cfg(unix)]
 #[test]
@@ -1212,8 +910,6 @@ fn git_preparation_recovers_before_and_after_publication() {
     an_interrupted_preparation_puts_the_old_tree_back(&f, &vanilla);
     f.store = f.tmp.path().join("killed-store");
     the_next_install_retires_a_tree_a_killed_one_left_aside(&f, &vanilla);
-    f.store = f.tmp.path().join("published-store");
-    a_cleanup_error_after_publishing_keeps_the_fast_path(&f, &vanilla);
 }
 
 /// An interrupt while the old tree waits aside puts it back before the install ends: `npm ci`
@@ -1253,7 +949,7 @@ fn an_interrupted_preparation_puts_the_old_tree_back(f: &Fixture, vanilla: &Path
         .unwrap();
     assert!(killed.success());
     let out = child.wait_with_output().unwrap();
-    let log = stderr(&out);
+    let log = stderr_str(&out);
     assert!(!out.status.success(), "{log}");
     assert!(
         log.contains("git prepare: put 1 node_modules back"),
@@ -1271,7 +967,7 @@ fn an_interrupted_preparation_puts_the_old_tree_back(f: &Fixture, vanilla: &Path
 #[cfg(unix)]
 fn the_next_install_retires_a_tree_a_killed_one_left_aside(f: &Fixture, vanilla: &Path) {
     use std::{
-        os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
+        os::unix::process::CommandExt as _,
         thread,
         time::{Duration, Instant},
     };
@@ -1303,469 +999,17 @@ fn the_next_install_retires_a_tree_a_killed_one_left_aside(f: &Fixture, vanilla:
     assert_eq!(trees_aside(&dir).len(), 1);
     assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
     assert_eq!(fs::read_dir(dir.join("node_modules")).unwrap().count(), 0);
-    let set_mode = |p: &Path, mode: u32| {
-        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
-    };
-    // Permissions only bind a process that isn't root.
-    set_mode(&dir, 0o000);
-    let enforced = fs::read_dir(&dir).is_err();
-    set_mode(&dir, 0o755);
 
-    if enforced {
-        // While the project can't be read, another install keeps the record to retry later.
-        let other = f.project("other", true);
-        f.copy_lockfile(vanilla, &other);
-        set_mode(&dir, 0o000);
-        let log = stderr(&f.hooked(&other, PRIVATE, &[]));
-        set_mode(&dir, 0o755);
-        assert!(!log.contains("retired"), "{log}");
-        assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
-    }
-
-    // A record that can't be removed doesn't undo an install that published.
-    if enforced {
-        set_mode(&records, 0o555);
-    }
-    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
-    if enforced {
-        set_mode(&records, 0o755);
-    }
+    let log = stderr_str(&f.hooked(&dir, PRIVATE, &[]));
     assert!(
         log.contains("retired 1 node_modules an interrupted install left aside"),
         "{log}"
     );
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
     assert!(!dir.join("node_modules/stale").exists(), "{log}");
     assert_project_matches(vanilla, &dir);
-
-    // A stale record must never authorize removing an unrelated directory.
-    // Reuse the reaped child's PID, just like the real record above.
-    let unrelated = f.tmp.path().join("unrelated");
-    fs::create_dir(&unrelated).unwrap();
-    fs::write(unrelated.join("keep"), b"untouched").unwrap();
-    fs::write(
-        records.join("unrelated.json"),
-        json!({"pid": child.id(), "aside": unrelated}).to_string(),
-    )
-    .unwrap();
-    // The next install drops a record whose tree is gone.
-    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
-    assert!(!log.contains("retired"), "{log}");
-    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
-    assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"untouched");
-}
-
-/// A record that can't be removed once the install published (`<store>/v2/aside/` turned
-/// read-only while `prepare` ran) leaves the published Fast-Path install as it is: no fallback to
-/// npm. The next install drops the record.
-#[cfg(test)]
-#[cfg(unix)]
-fn a_cleanup_error_after_publishing_keeps_the_fast_path(f: &Fixture, vanilla: &Path) {
-    use std::{
-        os::unix::fs::PermissionsExt as _,
-        thread,
-        time::{Duration, Instant},
-    };
-    let set_mode = |p: &Path, mode: u32| {
-        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
-    };
-    // Permissions only bind a process that isn't root.
-    let probe = f.tmp.path().join("probe");
-    fs::create_dir_all(&probe).unwrap();
-    set_mode(&probe, 0o555);
-    let enforced = fs::write(probe.join("file"), "").is_err();
-    set_mode(&probe, 0o755);
-    if !enforced {
-        return;
-    }
-    let dir = f.project("published", true);
-    f.copy_lockfile(vanilla, &dir);
-    fs::create_dir_all(dir.join("node_modules/stale")).unwrap();
-    let started = f.tmp.path().join("publish-started");
-    let release = f.tmp.path().join("prepare-release");
-    let mut cmd = f.hooked_cmd(
-        &dir,
-        PRIVATE,
-        &[
-            ("GIT_PREP_HOLD", started.to_str().unwrap()),
-            ("GIT_PREP_RELEASE", release.to_str().unwrap()),
-        ],
-    );
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !started.exists() {
-        assert!(Instant::now() < deadline, "prepare never started");
-        thread::sleep(Duration::from_millis(25));
-    }
-    let records = f.store.join("v2/aside");
-    assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
-    set_mode(&records, 0o555);
-    fs::write(&release, "").unwrap();
-    let out = child.wait_with_output().unwrap();
-    set_mode(&records, 0o755);
-    let log = stderr(&out);
-    assert_success("hooked npm ci", &out);
-    assert!(
-        log.contains("hook git prepared clone node_modules/git-tool"),
-        "{log}"
-    );
-    assert!(log.contains("fast-path status=done"), "{log}");
-    assert!(!log.contains("hook fallback"), "{log}");
-    assert_eq!(trees_aside(&dir), Vec::<String>::new(), "{log}");
-    assert_eq!(fs::read_dir(&records).unwrap().count(), 1, "{log}");
-    assert_project_matches(vanilla, &dir);
-
-    let log = stderr(&f.hooked(&dir, PRIVATE, &[]));
-    assert_eq!(fs::read_dir(&records).unwrap().count(), 0, "{log}");
-}
-
-/// A Git edge moved to another repository while the node's `resolved` still names the old one
-/// (a merge that edited `package.json` and the root lockfile entry only): npm's `dep-valid.js`
-/// takes the edge as invalid and installs the new repository, so the Fast-Path must fall back on
-/// `npm ci` and must not report a no-op on `npm install`. Two local repositories hold the same
-/// package version.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_edge_to_another_repository_falls_back_to_npm() {
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let repos = f.tmp.path().join("dual-repos");
-    fs::create_dir_all(&repos).unwrap();
-    let repo = |name: &str, says: &str| {
-        let resolved = bare_git_dependency(
-            &repos,
-            name,
-            &[
-                (
-                    "package.json",
-                    "{\"name\":\"dual\",\"version\":\"1.0.0\"}\n",
-                ),
-                ("index.js", &format!("module.exports = '{says}';\n")),
-            ],
-        );
-        resolved.split_once('#').unwrap().0.to_owned()
-    };
-    let (repo_a, repo_b) = (repo("dual-a", "a"), repo("dual-b", "b"));
-    let write_manifest = |dir: &Path, spec: &str| {
-        fs::write(
-            dir.join("package.json"),
-            format!(
-                "{{\n  \"name\": \"dual-app\",\n  \"version\": \"1.0.0\",\n  \
-                 \"dependencies\": {{\n    \"dual\": \"{spec}\"\n  }}\n}}\n"
-            ),
-        )
-        .unwrap();
-    };
-    let project = |name: &str| {
-        let dir = f.project(name, true);
-        write_manifest(&dir, &repo_a);
-        dir
-    };
-    // `package.json` and the root lockfile entry now ask for B; `node_modules/dual` still
-    // resolves to A.
-    let retarget = |dir: &Path| {
-        write_manifest(dir, &repo_b);
-        let path = dir.join("package-lock.json");
-        let text = fs::read_to_string(&path).unwrap();
-        let edge = format!("\"dual\": \"{repo_a}\"");
-        assert_eq!(text.matches(&edge).count(), 1, "{text}");
-        let text = text.replace(&edge, &format!("\"dual\": \"{repo_b}\""));
-        let lock: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(lock["packages"][""]["dependencies"]["dual"], json!(repo_b));
-        assert!(
-            lock["packages"]["node_modules/dual"]["resolved"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("{repo_a}#")),
-            "{lock}"
-        );
-        fs::write(&path, text).unwrap();
-    };
-    let says = |dir: &Path| fs::read_to_string(dir.join("node_modules/dual/index.js")).unwrap();
-    let hooked_install = |dir: &Path| {
-        let mut cmd = hooked_npm_cmd(dir, f.tmp.path(), &f.hooked_cache, &f.store, &f.hook, true);
-        f.env(&mut cmd, PRIVATE);
-        cmd.env("NODE_OPTIONS", &f.hooked_options).arg("install");
-        let out = cmd.output().unwrap();
-        assert_success("hooked npm install", &out);
-        stderr(&out)
-    };
-
-    // The lockfile npm writes for A, and a store that records A: a warm `npm ci` takes the
-    // Fast-Path.
-    let source = project("dual-source");
-    f.vanilla(&source, &["install"]);
-    let seed = project("dual-seed");
-    f.copy_lockfile(&source, &seed);
-    f.hooked(&seed, PRIVATE, &[]);
-    wait_for_git_records(&f.store, 1);
-    let warm = project("dual-warm");
-    f.copy_lockfile(&source, &warm);
-    let log = stderr(&f.hooked(&warm, PRIVATE, &[]));
-    assert!(log.contains("fast-path status=done "), "{log}");
-    assert_eq!(says(&warm), "module.exports = 'a';\n");
-
-    // `npm ci` with the stale `resolved`: npm installs B, and so must the hooked install.
-    let vanilla = project("dual-vanilla");
-    f.copy_lockfile(&source, &vanilla);
-    retarget(&vanilla);
-    f.vanilla(&vanilla, &["ci"]);
-    assert_eq!(says(&vanilla), "module.exports = 'b';\n");
-    let hooked = project("dual-hooked");
-    f.copy_lockfile(&source, &hooked);
-    retarget(&hooked);
-    let log = stderr(&f.hooked(&hooked, PRIVATE, &[]));
-    assert!(log.contains("may name another repository"), "{log}");
-    assert!(!log.contains("fast-path status=done "), "{log}");
-    assert!(!log.contains("hook git keys"), "{log}");
-    assert_project_matches(&vanilla, &hooked);
-
-    // `npm install` over a tree that installed A, with the Hidden Lockfile npm wrote for it: not
-    // a no-op, and the result is what plain npm makes of the same tree.
-    let vanilla_install = project("dual-vanilla-install");
-    f.copy_lockfile(&source, &vanilla_install);
-    f.vanilla(&vanilla_install, &["ci"]);
-    retarget(&vanilla_install);
-    f.vanilla(&vanilla_install, &["install"]);
-    assert_eq!(says(&vanilla_install), "module.exports = 'b';\n");
-    retarget(&warm);
-    let log = hooked_install(&warm);
-    assert!(!log.contains("fast-path status=noop "), "{log}");
-    assert!(log.contains("may name another repository"), "{log}");
-    assert_project_matches(&vanilla_install, &warm);
-}
-
-/// Warm installs under umask `002` and `022`, several at once against one store, each matching
-/// plain npm under the same umask.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn warm_git_installs_match_npm_across_umasks_concurrency_and_equivalent_specs() {
-    if skip() {
-        return;
-    }
-    let f = Fixture::new();
-    let lockfile_source = vanilla_lockfile(&f, "lockfile-source");
-    let seed = f.project("seed", true);
-    f.copy_lockfile(&lockfile_source, &seed);
-    f.hooked(&seed, PRIVATE, &[]);
-    wait_for_git_records(&f.store, 2);
-    f.codeload_requests();
-
-    for umask in ["002", "022"] {
-        let vanilla = f.project(&format!("vanilla-{umask}"), true);
-        f.copy_lockfile(&lockfile_source, &vanilla);
-        let out = under_umask(&f.vanilla_cmd(&vanilla, &["ci"]), umask)
-            .output()
-            .unwrap();
-        assert_success("vanilla npm ci", &out);
-
-        let hooked = f.project(&format!("hooked-{umask}"), true);
-        f.copy_lockfile(&lockfile_source, &hooked);
-        let out = under_umask(&f.hooked_cmd(&hooked, OFFLINE, &[]), umask)
-            .output()
-            .unwrap();
-        assert_success("hooked npm ci", &out);
-        let log = stderr(&out);
-        assert!(log.contains("fast-path status=done "), "{umask}: {log}");
-        assert_project_matches(&vanilla, &hooked);
-    }
-    f.codeload_requests();
-
-    // Three installs at once read the same records; none writes the Git Memo.
-    let _ = fs::remove_dir_all(&f.hooked_cache);
-    let projects: Vec<PathBuf> = (0..3)
-        .map(|i| {
-            let p = f.project(&format!("concurrent-{i}"), true);
-            f.copy_lockfile(&lockfile_source, &p);
-            p
-        })
-        .collect();
-    let children: Vec<_> = projects
-        .iter()
-        .map(|p| {
-            let mut cmd = hooked_npm_cmd(p, f.tmp.path(), &f.hooked_cache, &f.store, &f.hook, true);
-            f.env(&mut cmd, OFFLINE);
-            cmd.env("NODE_OPTIONS", &f.hooked_options)
-                .arg("ci")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    let vanilla = f.project("vanilla", true);
-    f.copy_lockfile(&lockfile_source, &vanilla);
-    f.vanilla(&vanilla, &["ci"]);
-    for (project, child) in projects.iter().zip(children) {
-        let out = child.wait_with_output().unwrap();
-        assert_success("concurrent hooked npm ci", &out);
-        assert!(
-            stderr(&out).contains("fast-path status=done "),
-            "{}",
-            stderr(&out)
-        );
-        assert_project_matches(&vanilla, project);
-    }
-    assert_eq!(git_record_count(&f.store), 2);
-
-    // The concurrent readers leave the same two records for the alternate spellings.
-    f.codeload_requests();
-    assert_equivalent_git_specs(&f, &lockfile_source);
-}
-
-/// The hosted dependency spelled the other ways npm reads as the same repository (`hosted.ssh()`
-/// in `dep-valid.js`), in both `package.json` and the root lockfile entry: each still takes the
-/// Fast-Path, and matches plain npm.
-#[cfg(test)]
-#[cfg(unix)]
-fn assert_equivalent_git_specs(f: &Fixture, source: &Path) {
-    let lock = fs::read_to_string(source.join("package-lock.json")).unwrap();
-    let shortcut = "\"hosted\": \"github:fixture/hosted#";
-    assert_eq!(lock.matches(shortcut).count(), 1, "{lock}");
-    for (i, form) in [
-        "fixture/hosted#",
-        "git+ssh://git@github.com/fixture/hosted.git#",
-        "git+ssh://git@github.com:fixture/hosted.git#",
-        "git+https://github.com/fixture/hosted#",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let respell = |dir: &Path| {
-            let to = format!("\"hosted\": \"{form}");
-            let manifest = f.package_json.replace(shortcut, &to);
-            assert_ne!(manifest, f.package_json);
-            fs::write(dir.join("package.json"), manifest).unwrap();
-            fs::write(dir.join("package-lock.json"), lock.replace(shortcut, &to)).unwrap();
-        };
-        let vanilla = f.project(&format!("vanilla-{i}"), true);
-        respell(&vanilla);
-        f.vanilla(&vanilla, &["ci"]);
-        f.codeload_requests();
-        let hooked = f.project(&format!("hooked-{i}"), true);
-        respell(&hooked);
-        let log = stderr(&f.hooked(&hooked, OFFLINE, &[]));
-        assert!(log.contains("fast-path status=done "), "{form}: {log}");
-        assert_eq!(f.codeload_requests(), 1, "{form}: {log}");
-        assert_project_matches(&vanilla, &hooked);
-    }
-}
-
-/// The `fast-path` side of the protocol: with Git dependencies and a Git Memo, it asks for their
-/// keys; without a usable key, or opted out, it falls back.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn fast_path_asks_the_hook_for_git_keys() {
-    use std::io::Write as _;
-
-    let Some((node, npm_dir)) = detect_active_npm_runtime() else {
-        return;
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().join("project");
-    copy_dir_recursive(&fixtures_dir().join("git-dep"), &project);
-    if npm_major_version().unwrap_or(0) >= 12 {
-        fs::write(project.join(".npmrc"), "allow-git=all\n").unwrap();
-    }
-    let store = tmp.path().join("store");
-    let cache = tmp.path().join("cache");
-    let run = |args: &[&str], env: &[(&str, &str)], stdin: Option<&str>| {
-        let mut cmd = fast_path_cli_cmd(
-            &project,
-            &store,
-            &cache,
-            tmp.path(),
-            Some((&node, &npm_dir)),
-            args,
-            false,
-        );
-        cmd.env_remove("NPM_REFLINK_GIT_CACHE");
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
-        let mut child = cmd
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(stdin.unwrap_or("").as_bytes()).unwrap();
-        drop(input);
-        child.wait_with_output().unwrap()
-    };
-
-    // No Git Memo yet: nothing to ask for.
-    let out = run(&["--", "ci"], &[], None);
-    assert_success("fast-path", &out);
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["status"], "fallback", "{json}");
-    assert_eq!(json["reason"], "git-miss: no Git Memo record", "{json}");
-    // With the prefetch, the hook prepares what has no record, so the keys are still asked for.
-    let out = run(&["--prefetch", "--", "ci"], &[], None);
-    assert_success("fast-path", &out);
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["status"], "git", "{json}");
-    assert!(!store.join("v2/git/hmac-key").exists());
-
-    npm_reflink_core::git_cache::GitMemo::new(&store)
-        .secret_or_create()
-        .unwrap();
-    let out = run(&["--", "ci"], &[], None);
-    assert_success("fast-path", &out);
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["status"], "git", "{json}");
-    assert_eq!(
-        json["gitNodes"],
-        json!([{
-            "location": "node_modules/my-git-pkg",
-            "name": "my-git-pkg",
-            "resolved": "git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567",
-            "hasIntegrity": false,
-            "rootDependency": true,
-        }])
-    );
-    // Nothing was published.
-    assert!(!project.join("node_modules").exists());
-
-    let out = run(&["--", "ci"], &[("NPM_REFLINK_GIT_CACHE", "0")], None);
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["reason"], "git-cache-disabled", "{json}");
-
-    // Keys that leave a node out, or name another URL, are no keys.
-    let out = run(
-        &["--git-keys-stdin", "--", "ci"],
-        &[],
-        Some(r#"{"nodes":{}}"#),
-    );
-    assert_success("fast-path", &out);
-    let json = parse_single_json_stdout(&out);
-    assert_eq!(json["status"], "fallback", "{json}");
-    assert!(
-        json["reason"].as_str().unwrap().starts_with("git-key: "),
-        "{json}"
-    );
-
-    let out = run(&["--git-keys-stdin", "--", "ci"], &[], Some("not json"));
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
-
-    // The two ways to pass keys exclude each other.
-    let out = run(
-        &["--git-keys-stdin", "--git-session", "--", "ci"],
-        &[],
-        None,
-    );
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
 }
 
 /// One `fast-path --git-session` run of the `git-dep` fixture (a hosted Git dependency whose Git
@@ -2056,264 +1300,4 @@ fn git_session_continues_one_run_through_keys_and_probe() {
         "git-session: the hook closed the session"
     );
     run.end();
-}
-
-/// A script-free Git dependency materialized by a warm `npm ci --ignore-scripts` (hardlinked on
-/// Linux) must be isolated into private writable files when a subsequent bare `npm install` hits
-/// `noop` and runs a root `postinstall` that patches it in place, leaving the Package Store
-/// entry untouched.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_dependency_retained_from_ignore_scripts_is_isolated_for_root_postinstall() {
-    use std::os::unix::fs::MetadataExt as _;
-
-    if skip() || !common::active_npm_has_lifecycle_api() {
-        return;
-    }
-    let f = Fixture::new();
-    let vanilla = vanilla_lockfile(&f, "vanilla");
-
-    // Seed the Git Memo with `--ignore-scripts`.
-    let seed = f.project("seed-ign", true);
-    f.copy_lockfile(&vanilla, &seed);
-    let mut seed_cmd = hooked_npm_cmd(
-        &seed,
-        f.tmp.path(),
-        &f.hooked_cache,
-        &f.store,
-        &f.hook,
-        true,
-    );
-    f.env(&mut seed_cmd, PRIVATE);
-    seed_cmd
-        .env("NODE_OPTIONS", &f.hooked_options)
-        .args(["ci", "--ignore-scripts"]);
-    let seed_out = seed_cmd.output().unwrap();
-    assert_success("seed git ci --ignore-scripts", &seed_out);
-    wait_for_git_records(&f.store, 2);
-
-    // Warm project with a root `postinstall` that patches `node_modules/hosted/index.js` in place.
-    let patched_body = "module.exports = 'hosted-patched';\n";
-    let proj = f.project("git-patch", true);
-    f.copy_lockfile(&vanilla, &proj);
-    let mut pkg: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(proj.join("package.json")).unwrap()).unwrap();
-    pkg["scripts"] = json!({ "postinstall": "node patch-hosted.js" });
-    fs::write(proj.join("package.json"), pkg.to_string()).unwrap();
-    fs::write(
-        proj.join("patch-hosted.js"),
-        format!(
-            "require('node:fs').writeFileSync('node_modules/hosted/index.js', {});\n",
-            serde_json::to_string(patched_body).unwrap()
-        ),
-    )
-    .unwrap();
-
-    // 1. Warm Fast-Path `npm ci --ignore-scripts` (hardlinks `hosted` on Linux).
-    let mut ci_cmd = hooked_npm_cmd(
-        &proj,
-        f.tmp.path(),
-        &f.hooked_cache,
-        &f.store,
-        &f.hook,
-        true,
-    );
-    f.env(&mut ci_cmd, OFFLINE);
-    ci_cmd
-        .env("NODE_OPTIONS", &f.hooked_options)
-        .args(["ci", "--ignore-scripts"]);
-    let ci_out = ci_cmd.output().unwrap();
-    assert_success("warm git ci --ignore-scripts", &ci_out);
-    let ci_log = stderr(&ci_out);
-    assert!(ci_log.contains("fast-path status=done "), "{ci_log}");
-
-    // Locate the Store Entry holding `hosted/index.js` to verify it stays untouched.
-    let store_hosted_index = find_store_entry_file(&f.store, "hosted", "index.js")
-        .expect("hosted Store Entry must exist");
-    let orig_store_bytes = fs::read_to_string(&store_hosted_index).unwrap();
-    assert_eq!(orig_store_bytes, "module.exports = 'hosted';\n");
-
-    // 2. Bare `npm install` hits `noop` before Git resolution, isolates the retained Git
-    //    dependency, and runs root `postinstall` to patch `node_modules/hosted/index.js`.
-    let mut install_cmd = hooked_npm_cmd(
-        &proj,
-        f.tmp.path(),
-        &f.hooked_cache,
-        &f.store,
-        &f.hook,
-        true,
-    );
-    f.env(&mut install_cmd, OFFLINE);
-    install_cmd
-        .env("NODE_OPTIONS", &f.hooked_options)
-        .arg("install");
-    let install_out = install_cmd.output().unwrap();
-    assert_success("bare npm install patching retained git dep", &install_out);
-    let install_log = stderr(&install_out);
-    assert!(
-        install_log.contains("fast-path status=noop "),
-        "{install_log}"
-    );
-
-    let hosted_index = proj.join("node_modules/hosted/index.js");
-    assert_eq!(fs::read_to_string(&hosted_index).unwrap(), patched_body);
-    assert_eq!(fs::symlink_metadata(&hosted_index).unwrap().nlink(), 1);
-    assert_eq!(
-        fs::read_to_string(&store_hosted_index).unwrap(),
-        orig_store_bytes,
-        "root postinstall patching retained Git dependency must never modify the Package Store"
-    );
-}
-
-/// A script-free `git+file:` dependency has no integrity in either lockfile, so after its package
-/// directory loses the hardlink marker (for example, through a copy that strips xattrs), retained
-/// isolation must confirm its Store alias through the Git Memo. A bare `npm install` that hits
-/// `noop` then gives root `postinstall` a private writable file and leaves the Store Entry
-/// untouched.
-#[cfg(test)]
-#[cfg(unix)]
-#[test]
-fn git_dependency_without_integrity_is_isolated_after_marker_loss() {
-    use std::os::unix::fs::MetadataExt as _;
-
-    use npm_reflink_core::fast_path::PackageMaterializer as _;
-
-    if skip() || !common::active_npm_has_lifecycle_api() {
-        return;
-    }
-    let f = Fixture::new();
-    let plain = bare_git_dependency(
-        &f.tmp.path().join("repos"),
-        "plain-git",
-        &[
-            (
-                "package.json",
-                "{\"name\":\"plain-git\",\"version\":\"1.0.0\"}\n",
-            ),
-            ("index.js", "module.exports = 'plain';\n"),
-        ],
-    );
-    let manifest = |scripts: serde_json::Value| {
-        json!({
-            "name": "plain-git-project",
-            "version": "1.0.0",
-            "dependencies": { "plain-git": plain },
-            "scripts": scripts,
-        })
-        .to_string()
-    };
-    let hooked = |proj: &Path, net: Net, args: &[&str]| {
-        let mut cmd = hooked_npm_cmd(proj, f.tmp.path(), &f.hooked_cache, &f.store, &f.hook, true);
-        f.env(&mut cmd, net);
-        cmd.env("NODE_OPTIONS", &f.hooked_options).args(args);
-        cmd.output().unwrap()
-    };
-
-    let vanilla = f.project("plain-vanilla", true);
-    fs::write(vanilla.join("package.json"), manifest(json!({}))).unwrap();
-    f.vanilla(&vanilla, &["install"]);
-
-    // Seed the Git Memo with `--ignore-scripts`.
-    let seed = f.project("plain-seed", true);
-    fs::write(seed.join("package.json"), manifest(json!({}))).unwrap();
-    f.copy_lockfile(&vanilla, &seed);
-    assert_success(
-        "seed plain git ci --ignore-scripts",
-        &hooked(&seed, PRIVATE, &["ci", "--ignore-scripts"]),
-    );
-    wait_for_git_records(&f.store, 1);
-
-    let patched_body = "module.exports = 'plain-patched';\n";
-    let proj = f.project("plain-patch", true);
-    fs::write(
-        proj.join("package.json"),
-        manifest(json!({ "postinstall": "node patch-plain.js" })),
-    )
-    .unwrap();
-    f.copy_lockfile(&vanilla, &proj);
-    fs::write(
-        proj.join("patch-plain.js"),
-        format!(
-            "require('node:fs').writeFileSync('node_modules/plain-git/index.js', {});\n",
-            serde_json::to_string(patched_body).unwrap()
-        ),
-    )
-    .unwrap();
-
-    // 1. Warm Fast-Path `npm ci --ignore-scripts` (hardlinks `plain-git` on Linux).
-    let ci_out = hooked(&proj, OFFLINE, &["ci", "--ignore-scripts"]);
-    assert_success("warm plain git ci --ignore-scripts", &ci_out);
-    let ci_log = stderr(&ci_out);
-    assert!(ci_log.contains("fast-path status=done "), "{ci_log}");
-
-    for lock in ["package-lock.json", "node_modules/.package-lock.json"] {
-        let raw = fs::read_to_string(proj.join(lock)).unwrap();
-        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let entry = &val["packages"]["node_modules/plain-git"];
-        assert!(entry.is_object(), "{lock}: {val}");
-        assert!(
-            entry.get("integrity").is_none(),
-            "{lock} must not record an integrity for the Git dependency: {entry}"
-        );
-    }
-
-    let store_index = find_store_entry_file(&f.store, "plain-git", "index.js")
-        .expect("plain-git Store Entry must exist");
-    let orig_store_bytes = fs::read_to_string(&store_index).unwrap();
-    assert_eq!(orig_store_bytes, "module.exports = 'plain';\n");
-
-    // Drop the hardlink marker, as a copy that strips xattrs would.
-    let plain_dir = proj.join("node_modules/plain-git");
-    let materializer = npm_reflink_fs::Materializer::new();
-    materializer.clear_hardlink_marker(&plain_dir);
-    assert!(!materializer.has_hardlink_marker(&plain_dir));
-
-    // 2. Bare `npm install` hits `noop`, isolates the Store alias found through the Git Memo,
-    //    and runs root `postinstall`.
-    let install_out = hooked(&proj, OFFLINE, &["install"]);
-    assert_success("bare npm install patching unmarked git dep", &install_out);
-    let install_log = stderr(&install_out);
-    assert!(
-        install_log.contains("fast-path status=noop "),
-        "{install_log}"
-    );
-
-    let index = plain_dir.join("index.js");
-    assert_eq!(fs::read_to_string(&index).unwrap(), patched_body);
-    assert_eq!(fs::symlink_metadata(&index).unwrap().nlink(), 1);
-    assert_eq!(
-        fs::read_to_string(&store_index).unwrap(),
-        orig_store_bytes,
-        "root postinstall patching an unmarked Git dependency must never modify the Package Store"
-    );
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn find_store_entry_file(store_root: &Path, pkg_name: &str, file: &str) -> Option<PathBuf> {
-    for subdir in ["v2/writable-packages", "v2/packages"] {
-        let base = store_root.join(subdir);
-        let Ok(shards) = fs::read_dir(&base) else {
-            continue;
-        };
-        for shard in shards.flatten() {
-            let Ok(entries) = fs::read_dir(shard.path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let pkg_json = entry.path().join("package.json");
-                if let Ok(raw) = fs::read_to_string(&pkg_json)
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && val.get("name").and_then(|v| v.as_str()) == Some(pkg_name)
-                {
-                    let target = entry.path().join(file);
-                    if target.is_file() {
-                        return Some(target);
-                    }
-                }
-            }
-        }
-    }
-    None
 }

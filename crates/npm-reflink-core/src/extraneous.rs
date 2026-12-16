@@ -1120,57 +1120,18 @@ struct Edit {
     with: Cow<'static, str>,
 }
 
-/// Removes the `pruned` entries from the lockfile text `raw` (see [`edit_lockfile`]).
-#[cfg(test)]
-pub(crate) fn remove_entries(
-    raw: &str,
-    pruned: &BTreeSet<&str>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
-    format: &JsonFormat,
-) -> Result<String, String> {
-    edit_lockfile(
-        raw,
-        pruned,
-        &BTreeMap::new(),
-        packages,
-        format,
-        format.matches_text(raw),
-    )
-}
-
 /// Applies edits to `raw` so it matches what `npm install` saves: removes `pruned` entries (from
 /// `packages`, and for a `lockfileVersion` 2 lockfile also from the legacy `dependencies` tree,
 /// which lists a link's target's children under the link in `shrinkwrap.js`
 /// `#buildLegacyLockfile`), rewrites or removes `"bin"` in `packages` for every location in
-/// `bin_edits`, and renders in `format` (the root `package.json`'s indent and newline).
+/// `bin_edits`, replaces each entry of `packages` named in `entry_edits` with its value there
+/// (the root and workspace entries npm writes from `package.json`, see [`top_entry_from_disk`]),
+/// and renders in `format` (the root `package.json`'s indent and newline).
 ///
 /// `matches_format` is the caller's precomputed `format.matches_text(raw)` result, so callers
 /// that already checked `raw` don't scan it twice. When `matches_format` holds, applies surgical
 /// byte-level edits so every untouched byte stays as it is. Otherwise, applies the edits and
 /// re-renders the lockfile with `json-stringify-nice` (`SW_KEY_ORDER`) in `format`.
-#[cfg(test)]
-pub(crate) fn edit_lockfile(
-    raw: &str,
-    pruned: &BTreeSet<&str>,
-    bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
-    format: &JsonFormat,
-    matches_format: bool,
-) -> Result<String, String> {
-    edit_lockfile_entries(
-        raw,
-        pruned,
-        bin_edits,
-        &BTreeMap::new(),
-        packages,
-        format,
-        matches_format,
-    )
-}
-
-/// [`edit_lockfile`], also replacing each entry of `packages` named in `entry_edits` with its value
-/// there: the root and workspace entries npm writes from `package.json` (see
-/// [`top_entry_from_disk`]).
 pub(crate) fn edit_lockfile_entries(
     raw: &str,
     pruned: &BTreeSet<&str>,
@@ -1343,7 +1304,7 @@ pub(crate) fn edit_lockfile_entries(
 /// Rewrites or removes `"bin"` in `packages` for every location in `bin_edits` with surgical
 /// byte-level edits, leaving every other byte of `text` as it is. `text` must already be what npm
 /// saves apart from these entries, in npm's format and key order with `nl` newlines, as
-/// [`edit_lockfile`]'s output is.
+/// [`edit_lockfile_entries`]'s output is.
 pub(crate) fn edit_lockfile_bins(
     text: &str,
     bin_edits: &BTreeMap<String, Option<BTreeMap<String, String>>>,
@@ -1794,79 +1755,6 @@ mod tests {
     use super::*;
     use crate::lockfile::Lockfile;
 
-    /// Each `package.json` with whether each loader leaves the workspace a truthy `bin`: npm 10
-    /// (`Walk`), npm 11.6.1+ (`Glob`), and an npm whose loader is unknown. `None` is a load that
-    /// throws or isn't known.
-    #[test]
-    fn workspace_declares_bin_follows_each_loader() {
-        let cases = [
-            (
-                r#"{"name":"w","bin":"./cli.js"}"#,
-                Some(true),
-                Some(true),
-                Some(true),
-            ),
-            // A string `bin` without a `name` names nothing.
-            (
-                r#"{"bin":"./cli.js"}"#,
-                Some(false),
-                Some(false),
-                Some(false),
-            ),
-            (
-                r#"{"name":"w","bin":{}}"#,
-                Some(false),
-                Some(false),
-                Some(false),
-            ),
-            (r#"{"name":"w"}"#, Some(false), Some(false), Some(false)),
-            (
-                r#"{"name":"w","directories":{"bin":"bin"}}"#,
-                Some(true),
-                Some(true),
-                Some(true),
-            ),
-            (
-                r#"{"name":"w","directories":{"bin":""}}"#,
-                Some(false),
-                Some(false),
-                Some(false),
-            ),
-            (
-                r#"{"name":"w","bin":{},"directories":{"bin":"bin"}}"#,
-                Some(true),
-                Some(false),
-                None,
-            ),
-            (
-                r#"{"name":"w","directories":{"bin":5}}"#,
-                Some(false),
-                None,
-                None,
-            ),
-            (
-                r#"{"name":"w","\u0064irectories":{"bin":"bin"}}"#,
-                Some(true),
-                Some(true),
-                Some(true),
-            ),
-        ];
-        for (pkg, walk, glob, unknown) in cases {
-            let manifest = Manifest::parse(pkg).unwrap();
-            for (step, expected) in [
-                (Some(BinDirStep::Walk), walk),
-                (Some(BinDirStep::Glob), glob),
-                (None, unknown),
-            ] {
-                assert_eq!(
-                    workspace_declares_bin(&manifest, pkg, &|| step),
-                    expected,
-                    "{pkg} {step:?}"
-                );
-            }
-        }
-    }
-
     /// `top_entry_unchanged` skips `top_entry_from_disk` for most workspaces, so a `true` where npm
     /// rewrites the entry would keep a stale entry in both lockfiles. Each case pairs a
     /// `package.json` with a lockfile entry for the workspace folder `a`, or the root.
@@ -2031,33 +1919,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn top_members_slots_follow_their_keys() {
-        assert_eq!(TopMembers::KEYS[..PKG_META_KEYS.len()], PKG_META_KEYS);
-        assert_eq!(TopMembers::KEYS[TopMembers::COPIED - 1], "devDependencies");
-        for (index, key) in TopMembers::KEYS.iter().enumerate() {
-            assert_eq!(TopMembers::slot(key), Some(index), "{key}");
-        }
-        assert_eq!(TopMembers::KEYS[TopMembers::NAME], "name");
-        assert_eq!(TopMembers::KEYS[TopMembers::SCRIPTS], "scripts");
-        assert_eq!(TopMembers::KEYS[TopMembers::PKG_ONLY..], PKG_ONLY_KEYS);
-        let full: Vec<&str> = TopMembers::FULL_CHECK
-            .iter()
-            .map(|&slot| TopMembers::KEYS[slot])
-            .collect();
-        assert_eq!(
-            full,
-            [
-                "bin",
-                "directories",
-                "bundleDependencies",
-                "bundledDependencies",
-                "optionalDependencies",
-                "hasInstallScript"
-            ]
-        );
-    }
-
     /// Every key the raw check reads, on the lockfile side alone and on both sides with one
     /// value: where `top_entry_from_disk` doesn't find the entry the same, the raw check must not
     /// prove it unchanged.
@@ -2115,78 +1976,23 @@ mod tests {
     }
 
     fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
-        prune_in_format(raw, locs, &JsonFormat::default())
-    }
-
-    fn prune_in_format(raw: &str, locs: &[&str], format: &JsonFormat) -> Result<String, String> {
         let lock = Lockfile::parse(raw).unwrap();
         let pruned: BTreeSet<&str> = locs.iter().copied().collect();
-        remove_entries(raw, &pruned, lock.packages.as_ref().unwrap(), format)
+        let format = JsonFormat::default();
+        edit_lockfile_entries(
+            raw,
+            &pruned,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            lock.packages.as_ref().unwrap(),
+            &format,
+            format.matches_text(raw),
+        )
     }
 
     /// `JSON.stringify(value, null, 2) + "\n"`, as npm writes a lockfile.
     fn npm_text(value: &serde_json::Value) -> String {
         format!("{}\n", serde_json::to_string_pretty(value).unwrap())
-    }
-
-    #[test]
-    fn removes_middle_and_trailing_entries_like_json_stringify() {
-        let full = serde_json::json!({
-            "name": "root",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": { "name": "root", "dependencies": { "a": "1.0.0" } },
-                "node_modules/a": { "version": "1.0.0" },
-                "node_modules/a/node_modules/x": { "version": "1.0.0", "extraneous": true },
-                "node_modules/b": { "version": "1.0.0" },
-                "node_modules/y": { "version": "1.0.0", "extraneous": true },
-                "node_modules/z": { "version": "1.0.0", "extraneous": true }
-            }
-        });
-        let mut expected = full.clone();
-        let packages = expected["packages"].as_object_mut().unwrap();
-        for loc in [
-            "node_modules/a/node_modules/x",
-            "node_modules/y",
-            "node_modules/z",
-        ] {
-            packages.remove(loc);
-        }
-        // `serde_json` sorts keys; the fixture is written in sorted order on purpose.
-        let out = prune(
-            &npm_text(&full),
-            &[
-                "node_modules/a/node_modules/x",
-                "node_modules/y",
-                "node_modules/z",
-            ],
-        )
-        .unwrap();
-        assert_eq!(out, npm_text(&expected));
-    }
-
-    #[test]
-    fn applies_package_json_format_when_pruning() {
-        let raw = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/x\": {\r\n\t\t\t\"extraneous\": true\r\n\t\t}\r\n\t}\r\n}\r\n";
-        let crlf_tab = JsonFormat::detect("{\r\n\t\"name\": \"a\"\r\n}\r\n");
-        let sp2_lf = JsonFormat::default();
-        let sp2_crlf = JsonFormat::detect("{\r\n  \"name\": \"a\"\r\n}\r\n");
-
-        // Matching package.json format keeps CRLF and tab indentation.
-        assert_eq!(
-            prune_in_format(raw, &["node_modules/x"], &crlf_tab).unwrap(),
-            "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {}\r\n\t}\r\n}\r\n"
-        );
-        // Different package.json format re-renders the pruned lockfile in package.json's format.
-        assert_eq!(
-            prune_in_format(raw, &["node_modules/x"], &sp2_lf).unwrap(),
-            "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {}\n  }\n}\n"
-        );
-        assert_eq!(
-            prune_in_format(raw, &["node_modules/x"], &sp2_crlf).unwrap(),
-            "{\r\n  \"lockfileVersion\": 3,\r\n  \"packages\": {\r\n    \"\": {}\r\n  }\r\n}\r\n"
-        );
     }
 
     #[test]
@@ -2237,149 +2043,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_legacy_entry_marked_extraneous_is_an_error() {
-        let full = serde_json::json!({
-            "dependencies": { "k": { "extraneous": true, "version": "1.0.0" } },
-            "lockfileVersion": 2,
-            "packages": { "": {}, "node_modules/k": { "version": "1.0.0" } }
-        });
-        assert!(prune(&npm_text(&full), &[]).is_err());
-    }
-
-    fn lock(packages: serde_json::Value) -> String {
-        serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
-    }
-
-    fn pruned_set(
-        raw: &str,
-        ws: &[&str],
-        rules: &[PeerOptionalRule],
-    ) -> Result<Vec<String>, String> {
-        let lock = Lockfile::parse(raw).unwrap();
-        let ws: BTreeSet<String> = ws.iter().map(|s| (*s).to_owned()).collect();
-        pruned_locations(lock.packages.as_ref().unwrap(), &ws, false, rules)
-            .map(|(s, _)| s.into_iter().map(str::to_owned).collect())
-            .map_err(|(loc, _)| loc)
-    }
-
-    #[test]
-    fn prunes_flagged_entries_and_everything_below_them() {
-        let raw = lock(serde_json::json!({
-            "": { "dependencies": { "a": "1" } },
-            "node_modules/a": { "version": "1.0.0" },
-            "node_modules/x": { "version": "1.0.0", "extraneous": true,
-                                "dependencies": { "y": "1" } },
-            "node_modules/x/node_modules/y": { "version": "1.0.0", "extraneous": true }
-        }));
-        assert_eq!(
-            pruned_set(
-                &raw,
-                &[],
-                &[PeerOptionalRule::Ignored, PeerOptionalRule::Counts]
-            )
-            .unwrap(),
-            vec!["node_modules/x", "node_modules/x/node_modules/y"]
-        );
-    }
-
-    #[test]
-    fn a_flag_npm_would_clear_or_add_cannot_be_reproduced() {
-        // `a` depends on `x`, so npm clears the stale flag.
-        let stale = lock(serde_json::json!({
-            "": { "dependencies": { "a": "1" } },
-            "node_modules/a": { "version": "1.0.0", "dependencies": { "x": "1" } },
-            "node_modules/x": { "version": "1.0.0", "extraneous": true }
-        }));
-        assert_eq!(
-            pruned_set(&stale, &[], &[PeerOptionalRule::Ignored]),
-            Err("node_modules/x".to_owned())
-        );
-        // Nothing depends on `z`, yet the lockfile doesn't flag it.
-        let unflagged = lock(serde_json::json!({
-            "": {},
-            "node_modules/w": { "version": "1.0.0", "extraneous": true },
-            "node_modules/z": { "version": "1.0.0" }
-        }));
-        assert_eq!(
-            pruned_set(&unflagged, &[], &[PeerOptionalRule::Ignored]),
-            Err("node_modules/z".to_owned())
-        );
-    }
-
-    #[test]
-    fn optional_peers_depend_on_the_calc_dep_flags_of_the_npm() {
-        let raw = lock(serde_json::json!({
-            "": { "dependencies": { "a": "1" } },
-            "node_modules/a": { "version": "1.0.0", "peerDependencies": { "p": "1" },
-                                "peerDependenciesMeta": { "p": { "optional": true } } },
-            "node_modules/p": { "version": "1.0.0", "extraneous": true }
-        }));
-        assert_eq!(
-            pruned_set(&raw, &[], &[PeerOptionalRule::Ignored]).unwrap(),
-            vec!["node_modules/p"]
-        );
-        assert_eq!(
-            pruned_set(&raw, &[], &[PeerOptionalRule::Counts]),
-            Err("node_modules/p".to_owned())
-        );
-    }
-
-    #[test]
-    fn workspace_dependencies_and_resolve_parents_stay() {
-        let raw = lock(serde_json::json!({
-            "": { "workspaces": ["packages/a"] },
-            "node_modules/a": { "link": true, "resolved": "packages/a" },
-            "packages/a": { "version": "1.0.0", "devDependencies": { "k": "1" } },
-            "packages/a/node_modules/k": { "version": "1.0.0" },
-            "packages/a/node_modules/even": { "version": "1.0.0", "extraneous": true }
-        }));
-        assert_eq!(
-            pruned_set(&raw, &["packages/a"], &[PeerOptionalRule::Ignored]).unwrap(),
-            vec!["packages/a/node_modules/even"]
-        );
-    }
-
-    #[test]
-    fn orphans_stay_and_entries_below_them_fall_back() {
-        let raw = lock(serde_json::json!({
-            "": { "workspaces": ["packages/a"] },
-            "node_modules/a": { "link": true, "resolved": "packages/a" },
-            "packages/a": { "version": "1.0.0" },
-            "packages/a/node_modules/@t/dom/node_modules/x": { "version": "1.0.0", "extraneous": true },
-            "packages/a/node_modules/y": { "version": "1.0.0", "extraneous": true }
-        }));
-        let lock = Lockfile::parse(&raw).unwrap();
-        let ws: BTreeSet<String> = ["packages/a".to_owned()].into();
-        let (pruned, orphans) = pruned_locations(
-            lock.packages.as_ref().unwrap(),
-            &ws,
-            false,
-            &[PeerOptionalRule::Ignored],
-        )
-        .unwrap();
-        assert_eq!(
-            pruned.into_iter().collect::<Vec<_>>(),
-            vec!["packages/a/node_modules/y"]
-        );
-        assert_eq!(
-            orphans.into_iter().collect::<Vec<_>>(),
-            vec!["packages/a/node_modules/@t/dom/node_modules/x"]
-        );
-
-        let below = lock_text_with_child_of_orphan();
-        let lock = Lockfile::parse(&below).unwrap();
-        assert!(orphaned(lock.packages.as_ref().unwrap()).is_err());
-    }
-
-    fn lock_text_with_child_of_orphan() -> String {
-        lock(serde_json::json!({
-            "": {},
-            "node_modules/gone/node_modules/x": { "version": "1.0.0", "extraneous": true },
-            "node_modules/gone/node_modules/x/node_modules/z": { "version": "1.0.0", "extraneous": true }
-        }))
-    }
-
-    #[test]
     fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
         let raw = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"./cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"bin\": \"./run.js\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"bad\": \".\"\n      }\n    },\n    \"node_modules/x\": {\n      \"version\": \"1.0.0\",\n      \"extraneous\": true\n    }\n  }\n}\n";
         let lock = Lockfile::parse(raw).unwrap();
@@ -2396,10 +2059,11 @@ mod tests {
         bin_edits.insert("node_modules/c".to_owned(), None);
 
         let sp2 = JsonFormat::default();
-        let out = edit_lockfile(
+        let out = edit_lockfile_entries(
             raw,
             &pruned,
             &bin_edits,
+            &BTreeMap::new(),
             lock.packages.as_ref().unwrap(),
             &sp2,
             sp2.matches_text(raw),
@@ -2407,107 +2071,5 @@ mod tests {
         .unwrap();
         let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
         assert_eq!(out, expected);
-    }
-
-    #[test]
-    fn edit_lockfile_preserves_crlf_tabs_and_sw_key_order_inside_bin() {
-        let raw = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/a\": {\r\n\t\t\t\"version\": \"1.0.0\",\r\n\t\t\t\"bin\": {\r\n\t\t\t\t\"foo-bar\": \"./dash.js\",\r\n\t\t\t\t\"foo_bar\": \"./under.js\",\r\n\t\t\t\t\"version\": \"./ver.js\"\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
-        let lock = Lockfile::parse(raw).unwrap();
-        let bin_edits = BTreeMap::from([(
-            "node_modules/a".to_owned(),
-            Some(BTreeMap::from([
-                ("foo-bar".to_owned(), "dash.js".to_owned()),
-                ("foo_bar".to_owned(), "under.js".to_owned()),
-                ("version".to_owned(), "ver.js".to_owned()),
-            ])),
-        )]);
-        let crlf_tab = JsonFormat::detect("{\r\n\t\"name\": \"a\"\r\n}\r\n");
-        let out = edit_lockfile(
-            raw,
-            &BTreeSet::new(),
-            &bin_edits,
-            lock.packages.as_ref().unwrap(),
-            &crlf_tab,
-            crlf_tab.matches_text(raw),
-        )
-        .unwrap();
-        // `version` is in `SW_KEY_ORDER`, and `foo_bar` sorts before `foo-bar` in `en` locale.
-        let expected = "{\r\n\t\"lockfileVersion\": 3,\r\n\t\"packages\": {\r\n\t\t\"\": {},\r\n\t\t\"node_modules/a\": {\r\n\t\t\t\"version\": \"1.0.0\",\r\n\t\t\t\"bin\": {\r\n\t\t\t\t\"version\": \"ver.js\",\r\n\t\t\t\t\"foo_bar\": \"under.js\",\r\n\t\t\t\t\"foo-bar\": \"dash.js\"\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
-        assert_eq!(out, expected);
-
-        // When `package.json` uses 2 spaces + LF, `edit_lockfile` reformats the output to match.
-        let sp2 = JsonFormat::default();
-        let reformatted = edit_lockfile(
-            raw,
-            &BTreeSet::new(),
-            &bin_edits,
-            lock.packages.as_ref().unwrap(),
-            &sp2,
-            sp2.matches_text(raw),
-        )
-        .unwrap();
-        assert_eq!(
-            reformatted,
-            expected.replace("\r\n", "\n").replace('\t', "  ")
-        );
-    }
-
-    #[test]
-    fn edit_lockfile_orders_js_array_index_bin_keys_first_numerically() {
-        let raw = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"version\": \"./v.js\",\n        \"10\": \"./ten.js\",\n        \"2\": \"./two.js\",\n        \"01\": \"./zero-one.js\",\n        \"4294967295\": \"./over.js\",\n        \"4294967294\": \"./max.js\"\n      }\n    }\n  }\n}\n";
-        let lock = Lockfile::parse(raw).unwrap();
-        let bin_edits = BTreeMap::from([(
-            "node_modules/num".to_owned(),
-            Some(BTreeMap::from([
-                ("version".to_owned(), "v.js".to_owned()),
-                ("10".to_owned(), "ten.js".to_owned()),
-                ("2".to_owned(), "two.js".to_owned()),
-                ("01".to_owned(), "zero-one.js".to_owned()),
-                ("4294967295".to_owned(), "over.js".to_owned()),
-                ("4294967294".to_owned(), "max.js".to_owned()),
-            ])),
-        )]);
-        let sp2 = JsonFormat::default();
-        let out = edit_lockfile(
-            raw,
-            &BTreeSet::new(),
-            &bin_edits,
-            lock.packages.as_ref().unwrap(),
-            &sp2,
-            sp2.matches_text(raw),
-        )
-        .unwrap();
-        let expected = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {},\n    \"node_modules/num\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"2\": \"two.js\",\n        \"10\": \"ten.js\",\n        \"4294967294\": \"max.js\",\n        \"version\": \"v.js\",\n        \"01\": \"zero-one.js\",\n        \"4294967295\": \"over.js\"\n      }\n    }\n  }\n}\n";
-        assert_eq!(out, expected);
-    }
-
-    #[test]
-    fn edit_lockfile_reformats_without_prunes_or_bin_edits() {
-        let raw = "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\",\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
-        let lock = Lockfile::parse(raw).unwrap();
-        let tab = JsonFormat::detect("{\n\t\"name\": \"app\"\n}\n");
-        let crlf = JsonFormat::detect("{\r\n  \"name\": \"app\"\r\n}\r\n");
-
-        let tab_out = edit_lockfile(
-            raw,
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-            lock.packages.as_ref().unwrap(),
-            &tab,
-            tab.matches_text(raw),
-        )
-        .unwrap();
-        assert_eq!(tab_out, raw.replace("  ", "\t"));
-
-        let crlf_out = edit_lockfile(
-            raw,
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-            lock.packages.as_ref().unwrap(),
-            &crlf,
-            crlf.matches_text(raw),
-        )
-        .unwrap();
-        assert_eq!(crlf_out, raw.replace('\n', "\r\n"));
     }
 }

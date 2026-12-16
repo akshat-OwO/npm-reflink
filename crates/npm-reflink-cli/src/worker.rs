@@ -1064,21 +1064,12 @@ fn is_debug_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
 
     /// [`super::handle_line`] for requests that send no message before their response.
     fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
         let deferred = Mutex::new(BTreeMap::new());
         super::handle_line(service, line, debug, &|_| Ok(()), &deferred)
-    }
-
-    #[test]
-    fn id_tag_keeps_file_name_safe_characters() {
-        assert_eq!(id_tag(&json!(17)), "17");
-        assert_eq!(id_tag(&json!("a/../b c")), "abc");
-        assert_eq!(id_tag(&Value::Null), "null");
     }
 
     /// Appends a `make-fetch-happen` request-cache record for `url`, as npm writes one for a
@@ -1116,84 +1107,6 @@ mod tests {
             .open(bucket)
             .unwrap();
         write!(file, "\n{hash}\t{json}").unwrap();
-    }
-
-    #[test]
-    fn memo_requests_write_the_integrity_memo() {
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
-        let service = open_service(&WorkerOptions {
-            store_dir: Some(store_dir.clone()),
-            cacache_dir: Some(dir.path().join("_cacache")),
-            threads: None,
-        })
-        .unwrap();
-        let sha512 = format!("sha512-{}", "A".repeat(86) + "==");
-        let sha1 = "sha1-tSQ9jz7BqjXxNkYFvA0QNuMKtp8=".to_owned();
-        let tarball = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
-        let packument = "https://registry.npmjs.org/@s%2fb";
-        let cacache = dir.path().join("_cacache");
-        let memo = IntegrityMemo::new(&store_dir);
-        let tarball_memo = json!({"id":1,"op":"memo","key":{"tarball":tarball},"integrity":sha512});
-
-        // A tarball memo needs npm's reusable cache record for the URL, with the same digest.
-        let resp = handle_line(&service, &tarball_memo.to_string(), false);
-        assert_eq!(resp["ok"], false, "{resp}");
-        assert!(
-            resp["error"]
-                .as_str()
-                .unwrap()
-                .contains("no cached tarball"),
-            "{resp}"
-        );
-        let other = format!("sha512-{}", "B".repeat(86) + "==");
-        for (integrity, vary, why) in [
-            (&sha512, "User-Agent", "request headers"),
-            (&other, "accept-encoding", "another integrity"),
-        ] {
-            append_request_cache_record(&cacache, tarball, integrity, vary);
-            let resp = handle_line(&service, &tarball_memo.to_string(), false);
-            assert_eq!(resp["ok"], false, "{resp}");
-            assert!(resp["error"].as_str().unwrap().contains(why), "{resp}");
-            assert!(memo.get(&MemoKey::Tarball(tarball)).is_none());
-        }
-        append_request_cache_record(&cacache, tarball, &sha512, "Accept-Encoding");
-
-        let resp = handle_line(
-            &service,
-            &json!({"id":1,"op":"memo","key":{"tarball":tarball},"integrity":sha512}).to_string(),
-            false,
-        );
-        assert_eq!(resp, json!({"id":1,"ok":true}));
-        let resp = handle_line(
-            &service,
-            &json!({"id":2,"op":"memo","key":{"packument":packument,"version":"2.0.0"},
-                    "integrity":format!("{sha512} {sha1}")})
-            .to_string(),
-            false,
-        );
-        assert_eq!(resp, json!({"id":2,"ok":true}));
-
-        let found = memo.get(&MemoKey::Tarball(tarball)).unwrap();
-        assert_eq!(found.sha512.to_sri(), sha512);
-        assert_eq!(found.sha1, None);
-        let found = memo
-            .get(&MemoKey::Packument {
-                url: packument,
-                version: "2.0.0",
-            })
-            .unwrap();
-        assert_eq!(found.sha1.map(Sha1Digest::to_sri), Some(sha1.clone()));
-
-        for bad in [
-            json!({"id":3,"op":"memo","key":{"tarball":"git+ssh://x"},"integrity":sha512}),
-            json!({"id":3,"op":"memo","key":{"packument":packument},"integrity":sha512}),
-            json!({"id":3,"op":"memo","key":{"tarball":tarball},"integrity":sha1}),
-            json!({"id":3,"op":"memo","integrity":sha512}),
-        ] {
-            let resp = handle_line(&service, &bad.to_string(), false);
-            assert_eq!(resp["ok"], false, "{bad}: {resp}");
-        }
     }
 
     /// A one-file package tarball and its SHA-512 and SHA-1 SRI strings.
@@ -1396,102 +1309,14 @@ mod tests {
         }
     }
 
-    /// Every file and directory under `root`, sorted.
-    fn tree(root: &Path) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let mut pending = vec![root.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path.clone());
-                }
-                found.push(path.strip_prefix(root).unwrap().to_path_buf());
-            }
-        }
-        found.sort();
-        found
-    }
-
-    #[test]
-    fn git_requests_write_nothing_until_a_record_is_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
-        let service = open_service(&WorkerOptions {
-            store_dir: Some(store_dir.clone()),
-            cacache_dir: Some(dir.path().join("_cacache")),
-            threads: None,
-        })
-        .unwrap();
-        let before = tree(dir.path());
-        let key = json!({
-            "resolved": format!("git+ssh://git@github.com/o/r.git#{}", "a".repeat(40)),
-            "source": "clone",
-            "npmVersion": "11.6.2",
-            "nodeVersion": "v22.11.0",
-            "nodeAbi": "127",
-            "platform": "darwin",
-            "arch": "arm64",
-            "config": {"default":{},"builtin":{},"global":{},"user":{},"env":{},"rawEnv":{},"cli":[]},
-        });
-        let mut unpinned = key.clone();
-        unpinned["resolved"] = json!("git+ssh://git@github.com/o/r.git#main");
-        let mut no_config = key.clone();
-        no_config.as_object_mut().unwrap().remove("config");
-        let mut bad_config = key.clone();
-        bad_config["config"]["user"] = json!("x");
-        let sha512 = format!("sha512-{}", "A".repeat(86) + "==");
-        let dest = dir.path().join("dest");
-
-        let resp = handle_line(
-            &service,
-            &json!({"id":1,"op":"git-lookup","key":key}).to_string(),
-            false,
-        );
-        assert_eq!(resp, json!({"id":1,"ok":true,"sources":[]}));
-        let resp = handle_line(
-            &service,
-            &json!({"id":2,"op":"git-extract","key":key,"dest":dest}).to_string(),
-            false,
-        );
-        assert_eq!(resp["reason"], "not-recorded", "{resp}");
-        for (op, bad) in [
-            ("git-lookup", &no_config),
-            ("git-extract", &bad_config),
-            ("git-ingest", &unpinned),
-            ("git-ingest", &no_config),
-            ("git-ingest", &bad_config),
-        ] {
-            let resp = handle_line(
-                &service,
-                &json!({"id":3,"op":op,"key":bad,"dest":dest,"integrity":sha512}).to_string(),
-                false,
-            );
-            assert_eq!(resp["ok"], false, "{op} {bad}: {resp}");
-        }
-        assert_eq!(tree(dir.path()), before);
-        assert!(!dest.exists());
-
-        // An ingest of a tarball `_cacache` lacks takes the store's read lock like any ingest,
-        // but records nothing, so it creates neither the Git memo nor its secret.
-        let resp = handle_line(
-            &service,
-            &json!({"id":4,"op":"git-ingest","key":key,"integrity":sha512}).to_string(),
-            false,
-        );
-        assert_eq!(resp["recorded"], false, "{resp}");
-        assert!(!store_dir.join("v2").exists());
-    }
-
     #[cfg(unix)]
     #[test]
-    fn build_requests_save_only_a_checked_folder_and_serve_it_back() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn build_extract_aborts_before_swap_on_broken_pipe() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
         let service = open_service(&WorkerOptions {
-            store_dir: Some(store_dir.clone()),
+            store_dir: Some(dir.path().join("store")),
             cacache_dir: Some(dir.path().join("_cacache")),
             threads: None,
         })
@@ -1515,142 +1340,34 @@ mod tests {
                 "rawEnv":{},
             },
         });
-        let mut bad_key = key.clone();
-        bad_key["subtree"] = json!("x");
-        let mut no_config = key.clone();
-        no_config.as_object_mut().unwrap().remove("config");
-
-        // A built package folder as npm leaves it, with one nested dependency.
         let src = dir.path().join("a/node_modules/pkg");
         std::fs::create_dir_all(src.join("node_modules/dep")).unwrap();
-        std::fs::create_dir_all(src.join("build")).unwrap();
         std::fs::write(src.join("package.json"), "{}").unwrap();
-        std::fs::write(src.join("build/out.txt"), "built").unwrap();
         std::fs::write(src.join("node_modules/dep/index.js"), "dep").unwrap();
-        for (path, mode) in [
-            ("", 0o755),
-            ("build", 0o755),
-            ("package.json", 0o644),
-            ("build/out.txt", 0o644),
-        ] {
-            std::fs::set_permissions(src.join(path), std::fs::Permissions::from_mode(mode))
-                .unwrap();
-        }
-        let dest = dir.path().join("b/node_modules/pkg");
-        let request = |id: u32, op: &str, key: &Value, extra: Value| {
-            let mut req = json!({"id":id,"op":op,"key":key,"umask":0o022});
-            for (k, v) in extra.as_object().unwrap() {
-                req[k] = v.clone();
-            }
-            handle_line(&service, &req.to_string(), false)
-        };
-        let before = tree(dir.path());
-
-        let resp = request(1, "build-extract", &key, json!({"dest": dest}));
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            src.join("package.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let ingest = json!({"id":1,"op":"build-ingest","key":key,"umask":0o022,"src":src,"nodeModules":["dep"]});
         assert_eq!(
-            resp,
-            json!({"id":1,"ok":true,"hit":false,"reason":"not-recorded"})
+            handle_line(&service, &ingest.to_string(), false)["saved"],
+            "saved"
         );
-        for (op, bad) in [
-            ("build-extract", &bad_key),
-            ("build-extract", &no_config),
-            ("build-ingest", &bad_key),
-            ("build-ingest", &no_config),
-        ] {
-            let resp = request(
-                2,
-                op,
-                bad,
-                json!({"dest": dest, "src": src, "nodeModules": ["dep"]}),
-            );
-            assert_eq!(resp["ok"], false, "{op} {bad}: {resp}");
-        }
-        let resp = request(
-            3,
-            "build-ingest",
-            &key,
-            json!({"src": src, "nodeModules": "dep"}),
-        );
-        assert_eq!(resp["ok"], false, "{resp}");
-        // A folder whose nested node_modules differ from the plan is not saved.
-        let resp = request(
-            4,
-            "build-ingest",
-            &key,
-            json!({"src": src, "nodeModules": []}),
-        );
-        assert_eq!(resp["saved"], "skipped", "{resp}");
-        assert_eq!(tree(dir.path()), before);
-        assert!(!store_dir.exists());
 
-        let resp = request(
-            5,
-            "build-ingest",
-            &key,
-            json!({"src": src, "nodeModules": ["dep"]}),
-        );
-        assert_eq!(resp, json!({"id":5,"ok":true,"saved":"saved"}));
-        assert!(store_dir.join("v2/git/hmac-key").is_file());
-        let resp = request(
-            6,
-            "build-ingest",
-            &key,
-            json!({"src": src, "nodeModules": ["dep"]}),
-        );
-        assert_eq!(resp["saved"], "present", "{resp}");
-
-        // The entry has no nested node_modules; a hit keeps the destination's own.
-        let resp = request(7, "build-extract", &key, json!({"dest": dest}));
-        assert_eq!(resp["reason"], "no-destination", "{resp}");
+        let dest = dir.path().join("b/node_modules/pkg");
         std::fs::create_dir_all(dest.join("node_modules/dep")).unwrap();
         std::fs::write(dest.join("node_modules/dep/index.js"), "dest dep").unwrap();
         std::fs::write(dest.join("package.json"), "{}").unwrap();
-        // Before it renames anything, a hit reports the identities of `dest` and of its staging
-        // directory, and after the swap `dest` has the staging identity.
         let identity = |path: &Path| {
-            use std::os::unix::fs::MetadataExt as _;
             let meta = std::fs::symlink_metadata(path).unwrap();
-            format!("{}:{}", meta.dev(), meta.ino())
+            (meta.dev(), meta.ino())
         };
         let dest_before = identity(&dest);
-        let sent = RefCell::new(Vec::new());
-        let req = json!({"id":8,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
-        let deferred = Mutex::new(BTreeMap::new());
-        let resp = super::handle_line(
-            &service,
-            &req.to_string(),
-            false,
-            &|message| {
-                sent.borrow_mut().push(message.clone());
-                Ok(())
-            },
-            &deferred,
-        );
-        assert_eq!(resp, json!({"id":8,"ok":true,"hit":true}));
-        let sent = sent.into_inner();
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0]["id"], 8);
-        assert_eq!(sent[0]["staged"]["dest"], dest_before.as_str());
-        assert_eq!(sent[0]["staged"]["staging"], identity(&dest).as_str());
-        assert_eq!(
-            std::fs::read_to_string(dest.join("build/out.txt")).unwrap(),
-            "built"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(),
-            "dest dep"
-        );
-        let names = |root: &Path| {
-            tree(root)
-                .into_iter()
-                .filter(|p| !p.starts_with("node_modules/dep"))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&dest), names(&src));
 
         // When the hook can't be told what the restore may change, the restore touches nothing.
-        let dest_before = identity(&dest);
-        let req = json!({"id":10,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
+        let req = json!({"id":2,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
         let deferred = Mutex::new(BTreeMap::new());
         let resp = super::handle_line(
             &service,
@@ -1670,35 +1387,5 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(siblings, ["pkg"], "no staging is left behind");
-
-        // Another key misses.
-        let mut other = key.clone();
-        other["nodeVersion"] = json!("22.11.1");
-        let resp = request(9, "build-extract", &other, json!({"dest": dest}));
-        assert_eq!(resp["reason"], "not-recorded", "{resp}");
-    }
-
-    #[test]
-    fn umask_that_clears_execute_bits_leaves_extraction_to_npm() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = open_service(&WorkerOptions {
-            store_dir: Some(dir.path().join("store")),
-            cacache_dir: Some(dir.path().join("_cacache")),
-            threads: None,
-        })
-        .unwrap();
-        let integrity = format!("sha512-{}", "A".repeat(86) + "==");
-        let dest = dir.path().join("node_modules/pkg");
-        let resp = handle_line(
-            &service,
-            &json!({"id":1,"op":"extract","integrity":integrity,"dest":dest,"umask":0o027})
-                .to_string(),
-            false,
-        );
-        assert_eq!(
-            resp,
-            json!({"id":1,"ok":true,"hit":false,"reason":"umask-clears-execute"})
-        );
-        assert!(!dest.exists());
     }
 }

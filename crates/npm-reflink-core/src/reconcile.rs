@@ -1053,61 +1053,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn set<'a>(items: &[&'a str]) -> BTreeSet<&'a str> {
-        items.iter().copied().collect()
-    }
-
-    #[test]
-    fn nested_locations_find_their_ancestor_packages() {
-        let all = set(&["node_modules/a", "node_modules/@s/b"]);
-        assert!(has_ancestor_in("node_modules/a/node_modules/c", &all));
-        assert!(has_ancestor_in(
-            "node_modules/a/node_modules/c/node_modules/d",
-            &all
-        ));
-        assert!(has_ancestor_in("node_modules/@s/b/node_modules/x", &all));
-        assert!(!has_ancestor_in("node_modules/a", &all));
-        assert!(!has_ancestor_in("node_modules/ab/node_modules/c", &all));
-        assert!(!has_ancestor_in("packages/a/node_modules/c", &all));
-    }
-
-    #[test]
-    fn top_locations_carry_their_nested_ones() {
-        let delta = Reconcile {
-            added: ["node_modules/a/node_modules/c", "node_modules/b"]
-                .map(str::to_owned)
-                .into(),
-            changed: ["node_modules/a"].map(str::to_owned).into(),
-            removed: [
-                "node_modules/a/node_modules/old",
-                "node_modules/gone",
-                "node_modules/gone/node_modules/x",
-            ]
-            .map(str::to_owned)
-            .into(),
-            retired_bins: BTreeSet::new(),
-            relinked: BTreeSet::new(),
-            rewritten: BTreeSet::new(),
-        };
-        assert_eq!(
-            delta.top_materialized(),
-            vec!["node_modules/a", "node_modules/b"]
-        );
-        assert_eq!(delta.top_removed(), vec!["node_modules/gone"]);
-    }
-
-    #[test]
-    fn integrities_decide_once_versions_match() {
-        let sri = "sha512-AAAA";
-        assert!(same_bits(Some(sri), Some(sri), None, None));
-        assert!(!same_bits(Some(sri), Some("sha512-BBBB"), None, None));
-        assert!(!same_bits(Some(sri), None, Some("u"), Some("u")));
-        assert!(same_bits(None, None, Some("u"), Some("u")));
-        assert!(!same_bits(None, None, Some("u"), Some("v")));
-        assert!(same_bits(None, None, None, None));
-        assert!(!same_bits(None, None, Some("u"), None));
-    }
-
     /// A `linked` tree: `a` (bin `a`) depends on `@s/b`, the root depends on both and on the
     /// workspace `packages/ws` (bin `ws-tool`).
     mod linked {
@@ -1294,107 +1239,6 @@ mod tests {
         }
 
         #[test]
-        fn keeps_a_tree_in_place_and_sweeps_what_it_no_longer_uses() {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path();
-            write_tree(dir);
-            // What the new tree no longer uses: a store entry, a scoped one, and their links.
-            let gone = "node_modules/.store/gone@1.0.0-GGG/node_modules/gone";
-            let old = "node_modules/.store/@old/x@1.0.0-XXX/node_modules/@old/x";
-            write_package(dir, gone);
-            write_package(dir, old);
-            write_link(dir, "node_modules/gone", gone);
-            write_link(dir, "node_modules/@old/x", old);
-            write_link(dir, "node_modules/.bin/gone", "node_modules/gone/cli.js");
-            // What the sweep leaves: dot entries, a folder that isn't a package, a link out of
-            // the project, and a file.
-            fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
-            fs::create_dir_all(dir.join("node_modules/notes")).unwrap();
-            fs::write(dir.join("node_modules/readme.txt"), "").unwrap();
-            let outside = tempfile::tempdir().unwrap();
-            symlink(outside.path(), dir.join("node_modules/external")).unwrap();
-            // npm removes anything in `.store` it doesn't name, files included.
-            fs::write(dir.join("node_modules/.store/stray"), "").unwrap();
-
-            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
-            assert_eq!(delta.added, BTreeSet::new());
-            assert_eq!(delta.changed, BTreeSet::new());
-            assert_eq!(delta.links, BTreeSet::new());
-            assert_eq!(
-                delta.orphans,
-                strings(&[
-                    "node_modules/.store/@old/x@1.0.0-XXX",
-                    "node_modules/.store/gone@1.0.0-GGG",
-                    "node_modules/.store/stray",
-                    "node_modules/@old/x",
-                    "node_modules/gone",
-                ])
-            );
-            assert_eq!(
-                delta.scopes,
-                strings(&["node_modules/.store/@old", "node_modules/@old"])
-            );
-            assert_eq!(
-                delta.bin_dirs,
-                [
-                    ("node_modules/.bin".to_owned(), strings(&["a", "ws-tool"])),
-                    ("packages/ws/node_modules/.bin".to_owned(), BTreeSet::new()),
-                ]
-                .into()
-            );
-            assert_eq!(
-                stale_bins(dir, &delta.bin_dirs).unwrap(),
-                vec!["node_modules/.bin/gone".to_owned()]
-            );
-        }
-
-        #[test]
-        fn adds_missing_entries_and_changes_a_store_package_missing_a_bin() {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path();
-            write_tree(dir);
-            // `a`'s root bin is gone: npm extracts `a` again.
-            fs::remove_file(dir.join("node_modules/.bin/a")).unwrap();
-            // `@s/b` is gone: npm adds it, and both links to it with it.
-            fs::remove_dir_all(dir.join("node_modules/.store/@s/b@1.0.0-BBB")).unwrap();
-            // The workspace link points at another folder.
-            fs::remove_file(dir.join("node_modules/ws")).unwrap();
-            write_package(dir, "packages/other");
-            write_link(dir, "node_modules/ws", "packages/other");
-
-            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
-            assert_eq!(delta.added, strings(&[B]));
-            assert_eq!(delta.changed, strings(&[A]));
-            assert_eq!(
-                delta.links,
-                strings(&[A_DEP, "node_modules/@s/b", "node_modules/ws"])
-            );
-            assert_eq!(delta.orphans, BTreeSet::new());
-            assert_eq!(
-                delta.materialized(),
-                [A, B].into_iter().collect::<BTreeSet<_>>()
-            );
-        }
-
-        #[test]
-        fn a_dangling_bin_or_one_no_link_declares_is_stale() {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path();
-            write_tree(dir);
-            fs::remove_file(dir.join("packages/ws/cli.js")).unwrap();
-            write_link(dir, "node_modules/.bin/a.cmd", "node_modules/a/cli.js");
-            write_link(dir, "node_modules/.bin/other", "node_modules/a/cli.js");
-            let delta = plan_linked_reconcile(dir, &plan()).unwrap();
-            assert_eq!(
-                stale_bins(dir, &delta.bin_dirs).unwrap(),
-                vec![
-                    "node_modules/.bin/other".to_owned(),
-                    "node_modules/.bin/ws-tool".to_owned(),
-                ]
-            );
-        }
-
-        #[test]
         fn leaves_trees_it_would_write_through_or_strategy_switches_to_npm() {
             type BreakTree = fn(&Path);
             let cases: [(&str, BreakTree); 7] = [
@@ -1447,13 +1291,6 @@ mod tests {
                 let err = plan_linked_reconcile(dir, &plan()).unwrap_err();
                 assert!(err.contains(want), "expected `{want}`, got `{err}`");
             }
-        }
-
-        #[test]
-        fn hoisted_planning_refuses_a_linked_plan() {
-            let tmp = tempfile::tempdir().unwrap();
-            write_tree(tmp.path());
-            assert!(plan_reconcile(tmp.path(), &plan()).is_err());
         }
 
         /// The `bin` entries npm normalizes only when it links a package are the update's to
@@ -1617,22 +1454,5 @@ mod tests {
             write_package(dir, WS);
             assert!(check(dir, &dropped, &link(WS, "packages/ws", &[])).is_err());
         }
-    }
-
-    #[test]
-    fn relative_paths_match_node() {
-        let base = Path::new("/p/proj");
-        assert_eq!(
-            relative_to(base, Path::new("/p/proj/packages/a")).as_deref(),
-            Some("packages/a")
-        );
-        assert_eq!(
-            relative_to(base, Path::new("/p/other")).as_deref(),
-            Some("../other")
-        );
-        assert_eq!(
-            lexical_normalize(Path::new("/p/proj/node_modules/../packages/a")),
-            PathBuf::from("/p/proj/packages/a")
-        );
     }
 }

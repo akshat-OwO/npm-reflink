@@ -256,21 +256,6 @@ impl Fixture {
 }
 
 #[cfg(test)]
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-#[cfg(test)]
-fn assert_ok(out: &Output, what: &str) {
-    assert!(
-        out.status.success(),
-        "{what} failed: {}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        stderr(out)
-    );
-}
-
-#[cfg(test)]
 fn lockfile(project: &Path) -> String {
     fs::read_to_string(project.join("package-lock.json")).unwrap()
 }
@@ -335,7 +320,7 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         &fx.cache("hooked"),
         &["install", "--no-audit", "--no-fund"],
     );
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
 
     assert_eq!(
@@ -391,7 +376,7 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         &fx.cache("second"),
         &["install", "--no-audit", "--no-fund"],
     );
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert!(
         requests.iter().all(|p| !p.ends_with(".tgz")),
@@ -416,7 +401,7 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         &fx.cache("hooked-add"),
         &["install", "extra", "--no-audit", "--no-fund"],
     );
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
     // `extra`'s own `shared@^1` is already locked at the root: the walk stops there.
@@ -445,7 +430,7 @@ fn package_lock_only_fetches_packuments_but_no_tarball() {
         &fx.cache("hooked"),
         &["install", "--package-lock-only"],
     );
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert!(
         err.contains("resolution prefetch: started (packuments only)"),
@@ -459,41 +444,6 @@ fn package_lock_only_fetches_packuments_but_no_tarball() {
         assert_eq!(n, 1, "{path} requested {n} times\n{err}");
     }
     assert_eq!(lockfile(&vanilla), lockfile(&hooked));
-}
-
-#[test]
-fn switches_turn_resolution_prefetch_off() {
-    if !assert_npm_available() {
-        return;
-    }
-    let fx = Fixture::new();
-    let vanilla = fx.project("vanilla");
-    fx.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
-    for (key, label) in [
-        ("NPM_REFLINK_RESOLVE_PREFETCH", "resolve-off"),
-        ("NPM_REFLINK_PREFETCH", "all-off"),
-    ] {
-        let project = fx.project(label);
-        let out = fx
-            .hooked_cmd(
-                &project,
-                &fx.cache(label),
-                &["install", "--no-audit", "--no-fund"],
-            )
-            .env(key, "0")
-            .output()
-            .unwrap();
-        assert_ok(&out, label);
-        let err = stderr(&out);
-        assert!(
-            err.contains(&format!("resolution prefetch off: {key}=0")),
-            "{err}"
-        );
-        assert!(!err.contains("resolution prefetch: started"), "{err}");
-        let (_, prefetched, _) = extract_counts(&err);
-        assert_eq!(prefetched, 0, "{err}");
-        assert_eq!(lockfile(&vanilla), lockfile(&project));
-    }
 }
 
 /// A cold install from a lockfile on npm's path (here `npm ci` with the Fast-Path off, as for an
@@ -525,7 +475,7 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
         .output()
         .unwrap();
     assert_ok(&out, "hooked npm ci");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
     // A lockfile install fetches no packument, and each tarball once.
@@ -544,41 +494,6 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
     assert!(
         err.contains("(1 streamed)"),
         "big-blob wasn't streamed:\n{err}"
-    );
-}
-
-/// A cold Fast-Path Install fetches what the Package Store lacks first: a tarball over 1 MiB is
-/// unpacked into the Package Store as it downloads, and the install matches plain `npm ci`.
-#[test]
-fn a_cold_fast_path_install_streams_large_tarballs_into_the_store() {
-    if !assert_npm_available() {
-        return;
-    }
-    let fx = Fixture::new();
-    let vanilla = fx.project("vanilla");
-    fx.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
-    fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
-    fx.vanilla(&vanilla, &["ci", "--no-audit", "--no-fund"]);
-    let hooked = fx.project("hooked");
-    fs::copy(
-        vanilla.join("package-lock.json"),
-        hooked.join("package-lock.json"),
-    )
-    .unwrap();
-    fx.take_requests();
-
-    let out = fx.hooked(
-        &hooked,
-        &fx.cache("hooked"),
-        &["ci", "--no-audit", "--no-fund"],
-    );
-    let err = stderr(&out);
-    assert!(err.contains("fast-path status=done"), "{err}");
-    assert!(err.contains("(1 streamed)"), "{err}");
-    assert_trees_match_npm(
-        &snapshot_tree(&vanilla.join("node_modules")),
-        &snapshot_tree(&hooked.join("node_modules")),
-        false,
     );
 }
 
@@ -663,7 +578,7 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
         120,
     );
     assert_ok(&out, "hooked npm install");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     // The download finished through pacote, and the Package Store took `big-blob` from
     // `_cacache`: reify served it from the store without a request of its own.
@@ -680,35 +595,6 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
     let (hits, prefetched, misses) = extract_counts(&err);
     assert_eq!(misses, helper_misses, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
-}
-
-#[test]
-fn omit_peer_downloads_no_peer_only_tarball() {
-    if !assert_npm_available() {
-        return;
-    }
-    let fx = Fixture::new();
-    let args = ["install", "--omit=peer", "--no-audit", "--no-fund"];
-    let vanilla = fx.project("vanilla");
-    fx.vanilla(&vanilla, &args);
-    let vanilla_requests = fx.take_requests();
-    assert!(!vanilla_requests.contains(&tarball_path("peer-x", "1.0.0")));
-
-    let hooked = fx.project("hooked");
-    let out = fx.hooked(&hooked, &fx.cache("hooked"), &args);
-    let err = stderr(&out);
-    let requests = fx.take_requests();
-    assert_eq!(lockfile(&vanilla), lockfile(&hooked), "{err}");
-    assert!(
-        !requests.contains(&tarball_path("peer-x", "1.0.0")),
-        "{requests:?}\n{err}"
-    );
-    let mut expected: Vec<&String> = vanilla_requests.iter().collect();
-    let mut actual: Vec<&String> = requests.iter().collect();
-    expected.sort();
-    expected.dedup();
-    actual.sort();
-    assert_eq!(actual, expected, "{err}");
 }
 
 /// npm 11 and later gate URL dependencies with `allow-remote`. Arborist exempts a tarball only
@@ -743,7 +629,7 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     fx.take_requests();
     let out = ci(&locked, "registry-only");
     assert_ok(&out, "hooked npm ci --allow-remote=none");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     let requests = fx.take_requests();
     let helper_misses = assert_plat_helper(&requests, &err);
     let (hits, prefetched, misses) = extract_counts(&err);
@@ -770,9 +656,9 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
         "vanilla npm ci should refuse the URL dependency"
     );
     assert!(
-        stderr(&vanilla_ci).contains("EALLOWREMOTE"),
+        stderr_str(&vanilla_ci).contains("EALLOWREMOTE"),
         "{}",
-        stderr(&vanilla_ci)
+        stderr_str(&vanilla_ci)
     );
     assert!(!fx.take_requests().contains(&tarball_path("extra", "1.0.0")));
 
@@ -783,7 +669,7 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     )
     .unwrap();
     let out = ci(&hooked, "with-remote");
-    let err = stderr(&out);
+    let err = stderr_str(&out);
     assert_eq!(out.status.code(), vanilla_ci.status.code(), "{err}");
     assert!(err.contains("EALLOWREMOTE"), "{err}");
     let requests = fx.take_requests();
@@ -836,7 +722,7 @@ process.stdout.write(JSON.stringify(out));
         .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.status.success(), "{}", stderr_str(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         report,

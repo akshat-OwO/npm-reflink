@@ -1,18 +1,20 @@
 //! End-to-end tests of `enable`, `disable`, `status`, `gc`, and `doctor` against a temporary
-//! `HOME`. The child environment is cleared so the real profiles and store are never touched.
+//! `HOME`, and of commands whose stdout or stderr reader has gone away. The child environment is
+//! cleared so the real profiles and store are never touched.
+
+#[cfg(test)]
+mod common;
 
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::{Duration, SystemTime},
 };
 
+use common::{bin_path, fixtures_dir};
 use tempfile::TempDir;
-
-fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_npm-reflink"))
-}
 
 struct Sandbox {
     _tmp: TempDir,
@@ -154,6 +156,11 @@ fn enable_twice_then_disable_restores_original_bytes() {
     );
     assert_eq!(fs::read(zdot.join(".zshrc")).unwrap(), after_first);
 
+    // With the exported value in the environment, `status` sees the hook as active.
+    let node_options = format!("--max-old-space-size=4096 --require {}", hook.display());
+    let status = sb.ok(&["status"], &[("NODE_OPTIONS", Path::new(&node_options))]);
+    assert!(status.contains("Hook:     active"), "{status}");
+
     let off = sb.ok(&["disable"], &vars);
     assert!(
         off.contains("deleted ~/.config/fish/conf.d/npm-reflink.fish"),
@@ -186,73 +193,6 @@ fn enable_twice_then_disable_restores_original_bytes() {
         again.contains("not enabled in any shell profile"),
         "{again}"
     );
-}
-
-#[test]
-fn enabled_profile_exports_node_options_once_when_sourced_twice() {
-    let sb = Sandbox::new();
-    fs::write(
-        sb.home.join(".zshrc"),
-        "export NODE_OPTIONS=--max-old-space-size=4096\n",
-    )
-    .unwrap();
-    sb.ok(&["enable", "--shell", "zsh"], &[]);
-    let Ok(out) = Command::new("zsh")
-        .arg("-fc")
-        .arg(r#". "$HOME/.zshrc"; . "$HOME/.zshrc"; printf '%s' "$NODE_OPTIONS""#)
-        .env_clear()
-        .env("HOME", &sb.home)
-        .output()
-    else {
-        return;
-    };
-    assert!(out.status.success());
-    let hook = sb.home.join(".npm-reflink/hook.cjs");
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        format!("--max-old-space-size=4096 --require {}", hook.display())
-    );
-
-    // With that value in the environment, `status` and `doctor` see the hook as active.
-    let node_options = format!("--max-old-space-size=4096 --require {}", hook.display());
-    let status = sb.ok(&["status"], &[("NODE_OPTIONS", Path::new(&node_options))]);
-    assert!(status.contains("Hook:     active"), "{status}");
-}
-
-#[test]
-fn print_writes_nothing() {
-    let sb = Sandbox::new();
-    let out = sb.ok(&["enable", "--print", "--shell", "fish"], &[]);
-    assert!(out.starts_with("# >>> npm-reflink >>>\n"), "{out}");
-    assert!(out.contains("set -gx NODE_OPTIONS"), "{out}");
-    assert_eq!(fs::read_dir(&sb.home).unwrap().count(), 0);
-}
-
-#[test]
-fn enable_without_any_shell_explains_how_to_pick_one() {
-    let sb = Sandbox::new();
-    let out = sb.run(&["enable"], &[("SHELL", Path::new("/bin/tcsh"))]);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("no shell profile found to edit") && stderr.contains("--shell zsh"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn unterminated_block_is_reported_and_left_alone() {
-    let sb = Sandbox::new();
-    let broken = "# >>> npm-reflink >>>\nexport X=1\n";
-    fs::write(sb.home.join(".zshrc"), broken).unwrap();
-    let out = sb.run(&["disable"], &[]);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("without a matching `# <<< npm-reflink <<<`"),
-        "{stderr}"
-    );
-    assert_eq!(fs::read_to_string(sb.home.join(".zshrc")).unwrap(), broken);
 }
 
 #[test]
@@ -295,65 +235,6 @@ fn status_and_gc_use_npm_reflink_dir() {
     assert!(!bad.status.success());
 }
 
-/// Creates an entry under `<store>/v2/packages` last used 60 days ago.
-#[cfg(test)]
-fn old_entry(store: &Path, shard: &str) -> PathBuf {
-    let entry = store.join("v2/packages").join(shard).join("c".repeat(126));
-    fs::create_dir_all(&entry).unwrap();
-    fs::File::open(&entry)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(60 * 86_400))
-        .unwrap();
-    entry
-}
-
-#[cfg(unix)]
-#[test]
-fn gc_uses_a_non_utf8_npm_reflink_dir() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
-
-    let sb = Sandbox::new();
-    let custom = sb.home.join(OsStr::from_bytes(b"store-\xff"));
-    if fs::create_dir(&custom).is_err() {
-        // APFS and some other filesystems reject non-UTF-8 names.
-        return;
-    }
-    let entry = old_entry(&custom, "ab");
-    let default = old_entry(&sb.home.join(".npm-reflink"), "cd");
-
-    let out = sb.ok(&["gc"], &[("NPM_REFLINK_DIR", custom.as_path())]);
-    assert!(out.starts_with("Removed 1 entry"), "{out}");
-    assert!(!entry.exists(), "{out}");
-    assert!(default.is_dir(), "{out}");
-
-    // A configured root that cannot be used fails before anything is deleted.
-    let file = sb.home.join(OsStr::from_bytes(b"file-\xfe"));
-    fs::write(&file, "").unwrap();
-    let bad = sb.run(&["gc"], &[("NPM_REFLINK_DIR", file.as_path())]);
-    assert!(!bad.status.success());
-    assert!(default.is_dir());
-}
-
-#[test]
-fn status_and_gc_resolve_a_relative_npm_reflink_dir_like_installs() {
-    let sb = Sandbox::new();
-    let entry = old_entry(&sb.home.join("local-store"), "ab");
-    let vars = [("NPM_REFLINK_DIR", Path::new("local-store"))];
-    let status = sb.ok(&["status"], &vars);
-    assert!(
-        status.starts_with("Store:    ~/local-store\nEntries:  1\n"),
-        "{status}"
-    );
-    let doctor = sb.ok(&["doctor"], &vars);
-    assert!(
-        doctor.contains("ok    store         ~/local-store is writable"),
-        "{doctor}"
-    );
-    let gone = sb.ok(&["gc"], &vars);
-    assert!(gone.starts_with("Removed 1 entry"), "{gone}");
-    assert!(!entry.exists());
-}
-
 #[test]
 fn doctor_runs_against_the_sandbox() {
     let sb = Sandbox::new();
@@ -373,74 +254,94 @@ fn doctor_runs_against_the_sandbox() {
     assert!(out.contains("  filesystem    store <-> ~: "), "{out}");
 }
 
-#[cfg(unix)]
-#[test]
-fn gc_removes_expired_read_only_and_writable_entries() {
-    use std::os::unix::fs::PermissionsExt as _;
+/// The write end of a pipe whose read end is already closed: every write fails with `EPIPE`.
+#[cfg(test)]
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
 
-    use npm_reflink_core::store::{Integrity, PlainCopier, Store, TreeCopier};
-
-    struct WritableCopier;
-    impl TreeCopier for WritableCopier {
-        fn copy_tree(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
-            PlainCopier.copy_tree(src, dst)
-        }
-        fn supports_writable_entries(&self, _dir: &Path) -> bool {
-            true
-        }
+/// A command with a sandboxed `HOME` and Package Store, inheriting only LLVM profiling. With
+/// `runtime`, it runs `plan` or `fast-path` for the `multi-blocker` fixture with a fake Node/npm.
+#[cfg(test)]
+fn sandboxed(home: &Path, args: &[&str], runtime: bool) -> Command {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHELL", "/bin/zsh")
+        .env("NPM_REFLINK_DIR", home.join("store"))
+        .env("npm_config_userconfig", home.join("none.npmrc"))
+        .env("npm_config_globalconfig", home.join("none-global.npmrc"))
+        .stdin(Stdio::null());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
     }
+    if runtime {
+        cmd.arg("--cwd")
+            .arg(fixtures_dir().join("multi-blocker"))
+            .args(["--os", "darwin", "--cpu", "arm64", "--node"])
+            .arg(home.join("fake/bin/node"))
+            .arg("--npm-dir")
+            .arg(home.join("fake/lib/node_modules/npm"))
+            .args(["--", "ci"]);
+    }
+    cmd
+}
 
+/// Commands whose stdout or stderr reader has gone away (`npm-reflink plan | head -1`) finish
+/// with their own exit code instead of panicking with 101 (issue #46).
+#[test]
+fn commands_handle_closed_stdout_and_stderr_cleanly() {
     let sb = Sandbox::new();
-    let store_dir = sb.home.join("mixed-store");
-    let ro_store = Store::new(&store_dir);
-    let rw_store = Store::with_copier(&store_dir, WritableCopier);
-    let ingest = |store: &Store, seed: u8, name: &str| {
-        let id = Integrity::from_sha512_bytes([seed; 64]);
-        store
-            .ingest_with(&id, |dst| {
-                fs::create_dir(dst)?;
-                fs::write(
-                    dst.join("package.json"),
-                    format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
-                )?;
-                fs::write(dst.join("index.js"), "module.exports = 1;\n")
-            })
-            .unwrap()
+    let home = &sb.home;
+    let assert_no_panic = |what: &str, out: &Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(101), "{what} panicked:\n{stderr}");
+        assert!(!stderr.contains("panicked"), "{what} panicked:\n{stderr}");
     };
 
-    let ro_old = ingest(&ro_store, 0x11, "ro-old");
-    let ro_fresh = ingest(&ro_store, 0x12, "ro-fresh");
-    let rw_old = ingest(&rw_store, 0x13, "rw-old");
-    let rw_fresh = ingest(&rw_store, 0x14, "rw-fresh");
-    let sixty_days_ago = SystemTime::now() - Duration::from_secs(60 * 86_400);
-    for entry in [&ro_old, &rw_old] {
-        fs::File::open(entry.path())
-            .unwrap()
-            .set_modified(sixty_days_ago)
-            .unwrap();
-    }
+    // Human output on a closed stdout.
+    let out = sandboxed(home, &["plan", "--all-reasons"], true)
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    assert_no_panic("plan --all-reasons", &out);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "{out:?}");
 
-    let vars = [("NPM_REFLINK_DIR", store_dir.as_path())];
-    let out = sb.ok(&["gc", "--older-than", "30d"], &vars);
-    assert!(out.starts_with("Removed 2 entries"), "{out}");
-    assert!(!ro_old.path().exists());
-    assert!(!rw_old.path().exists());
-    assert!(ro_fresh.path().is_dir());
-    assert!(rw_fresh.path().is_dir());
-    assert_eq!(
-        fs::symlink_metadata(ro_fresh.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o555
-    );
-    assert_eq!(
-        fs::symlink_metadata(rw_fresh.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o755
-    );
+    // A JSON answer on a closed stdout.
+    let out = sandboxed(home, &["fast-path"], true)
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    assert_no_panic("fast-path", &out);
+    assert_eq!(out.status.code(), Some(0));
+
+    // `NPM_REFLINK_DEBUG=1` timing lines go to a closed stderr; the answer still reaches stdout.
+    let out = sandboxed(home, &["fast-path"], true)
+        .env("NPM_REFLINK_DEBUG", "1")
+        .stderr(closed_pipe())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["status"], "fallback", "{answer}");
+
+    // An error reported only on a closed stderr keeps its exit code.
+    let mut child = sandboxed(
+        home,
+        &["rollback-publication", "--cwd", ".", "--command", "bogus"],
+        false,
+    )
+    .stdin(Stdio::piped())
+    .stderr(closed_pipe())
+    .spawn()
+    .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"[]");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }

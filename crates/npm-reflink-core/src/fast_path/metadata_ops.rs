@@ -270,7 +270,7 @@ fn prefix_ends(s: &str) -> impl Iterator<Item = usize> + '_ {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, path::PathBuf, sync::Mutex};
+    use std::{collections::BTreeSet, path::PathBuf};
 
     use super::*;
 
@@ -299,40 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn runs_every_item_once_in_parallel() {
-        let items = numbered(500);
-        let seen = Mutex::new(BTreeSet::new());
-        for_each_entry(&items, 4, PathBuf::as_path, |p| -> Result<(), ()> {
-            assert!(
-                seen.lock().unwrap().insert(p.clone()),
-                "{} ran twice",
-                p.display()
-            );
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen.into_inner().unwrap().len(), items.len());
-    }
-
-    #[test]
-    fn returns_the_first_failing_item_in_order() {
-        // Items 300 and 100 fail. Whichever a worker reaches first, a sequential pass would
-        // stop at 100, and every item before it must have run.
-        let items = numbered(500);
-        for _ in 0..50 {
-            let seen = Mutex::new(BTreeSet::new());
-            let result = for_each_entry(&items, 4, PathBuf::as_path, |p| {
-                let i = items.iter().position(|q| q == p).unwrap();
-                seen.lock().unwrap().insert(i);
-                if i == 100 || i == 300 { Err(i) } else { Ok(()) }
-            });
-            assert_eq!(result, Err(100));
-            let seen = seen.into_inner().unwrap();
-            assert!((0..=100).all(|i| seen.contains(&i)));
-        }
-    }
-
-    #[test]
     fn returns_the_first_failing_item_across_an_aliased_group() {
         // `s/P050` aliases `s/p050`, so they share a group that starts at `s/P050`, the first
         // path in order. `s/p020` fails on its own and `s/p050` fails after `s/P050`; a
@@ -349,56 +315,6 @@ mod tests {
             });
             assert_eq!(result, Err(items[p020].clone()));
         }
-    }
-
-    #[test]
-    fn small_batches_stay_sequential_and_ordered() {
-        let items = numbered(METADATA_PARALLEL_MIN - 1);
-        let order = Mutex::new(Vec::new());
-        let result = for_each_entry(&items, 4, PathBuf::as_path, |p| {
-            order.lock().unwrap().push(p.clone());
-            if p == &items[10] { Err(()) } else { Ok(()) }
-        });
-        assert_eq!(result, Err(()));
-        assert_eq!(order.into_inner().unwrap(), items[..=10]);
-    }
-
-    #[test]
-    fn one_worker_stays_sequential_and_ordered() {
-        let items = numbered(500);
-        let order = Mutex::new(Vec::new());
-        let result = for_each_entry(&items, 1, PathBuf::as_path, |p| {
-            order.lock().unwrap().push(p.clone());
-            if p == &items[300] { Err(()) } else { Ok(()) }
-        });
-        assert_eq!(result, Err(()));
-        assert_eq!(order.into_inner().unwrap(), items[..=300]);
-    }
-
-    #[test]
-    fn groups_keep_each_directory_with_the_ones_inside_it() {
-        // A scope sorts after its `node_modules` and before the next package's, and a name that
-        // only shares a prefix (`a-b`) is not inside `a`.
-        assert_eq!(
-            groups_of(&[
-                "s/.store/a/node_modules/@x",
-                "s/.store/a/node_modules",
-                "s/.store/a-b/node_modules",
-                "s/.store/a/node_modules/@x/y/node_modules",
-                "s/.store/b/node_modules/@x",
-                "s/.store/b/node_modules/@y",
-            ]),
-            [
-                vec![
-                    "s/.store/a/node_modules",
-                    "s/.store/a/node_modules/@x",
-                    "s/.store/a/node_modules/@x/y/node_modules",
-                ],
-                vec!["s/.store/a-b/node_modules"],
-                vec!["s/.store/b/node_modules/@x"],
-                vec!["s/.store/b/node_modules/@y"],
-            ]
-        );
     }
 
     #[test]

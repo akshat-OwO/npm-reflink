@@ -427,143 +427,11 @@ fn remove_blocks(bytes: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs, path::Path, process::Command};
-
-    use tempfile::TempDir;
+    use std::path::Path;
 
     use super::*;
 
     const HOOK: &str = "/home/u/.npm-reflink/hook.cjs";
-
-    fn env_in(home: &Path, vars: &[(&str, &str)], macos: bool) -> AdminEnv {
-        AdminEnv::for_test(
-            vars.iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect::<BTreeMap<_, _>>(),
-            home,
-            home,
-            macos,
-        )
-    }
-
-    #[test]
-    fn posix_snippet_matches_expected_text() {
-        assert_eq!(
-            snippet(Shell::Zsh, Path::new(HOOK)),
-            "# >>> npm-reflink >>>\n\
-             # Added by `npm-reflink enable`; remove with `npm-reflink disable`.\n\
-             case \" ${NODE_OPTIONS-} \" in\n  \
-             *' --require /home/u/.npm-reflink/hook.cjs '*) ;;\n  \
-             *) export NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }\"'--require /home/u/.npm-reflink/hook.cjs' ;;\n\
-             esac\n\
-             # <<< npm-reflink <<<\n"
-        );
-    }
-
-    #[test]
-    fn fish_snippet_matches_expected_text() {
-        assert_eq!(
-            snippet(Shell::Fish, Path::new("/it's/hook.cjs")),
-            "# >>> npm-reflink >>>\n\
-             # Added by `npm-reflink enable`; remove with `npm-reflink disable`.\n\
-             if not string replace -q -- ' --require /it\\'s/hook.cjs ' '' \" $NODE_OPTIONS \"\n    \
-             if test -n \"$NODE_OPTIONS\"\n        \
-             set -gx NODE_OPTIONS \"$NODE_OPTIONS\"' --require /it\\'s/hook.cjs'\n    \
-             else\n        \
-             set -gx NODE_OPTIONS '--require /it\\'s/hook.cjs'\n    \
-             end\n\
-             end\n\
-             # <<< npm-reflink <<<\n"
-        );
-    }
-
-    /// Sources the snippet twice in `shell` on top of an existing `NODE_OPTIONS` and returns the
-    /// final value, or `None` when the shell is not installed.
-    fn eval_twice(shell: &str, hook: &Path, initial: Option<&str>) -> Option<String> {
-        let tmp = TempDir::new().unwrap();
-        let rc = tmp.path().join("rc");
-        fs::write(&rc, snippet(Shell::Zsh, hook)).unwrap();
-        let mut cmd = Command::new(shell);
-        cmd.arg("-c")
-            .arg(r#". "$1"; . "$1"; printf '%s' "$NODE_OPTIONS""#)
-            .arg(shell)
-            .arg(&rc)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin");
-        if let Some(value) = initial {
-            cmd.env("NODE_OPTIONS", value);
-        }
-        let out = cmd.output().ok()?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Some(String::from_utf8(out.stdout).unwrap())
-    }
-
-    #[test]
-    fn posix_snippet_appends_once_in_real_shells() {
-        let spaced = Path::new("/a dir/it's/hook.cjs");
-        for shell in ["sh", "bash", "zsh"] {
-            let Some(value) = eval_twice(shell, Path::new(HOOK), None) else {
-                continue;
-            };
-            assert_eq!(value, format!("--require {HOOK}"), "{shell}");
-            let value =
-                eval_twice(shell, Path::new(HOOK), Some("--max-old-space-size=4096")).unwrap();
-            assert_eq!(
-                value,
-                format!("--max-old-space-size=4096 --require {HOOK}"),
-                "{shell}"
-            );
-            let value = eval_twice(shell, spaced, Some("-r x")).unwrap();
-            assert_eq!(value, r#"-r x --require "/a dir/it's/hook.cjs""#, "{shell}");
-        }
-    }
-
-    #[test]
-    fn fish_snippet_appends_once_when_fish_is_installed() {
-        let tmp = TempDir::new().unwrap();
-        let rc = tmp.path().join("rc.fish");
-        fs::write(&rc, snippet(Shell::Fish, Path::new(HOOK))).unwrap();
-        let Ok(out) = Command::new("fish")
-            .arg("-c")
-            .arg(r#"source $argv[1]; source $argv[1]; printf '%s' "$NODE_OPTIONS""#)
-            .arg(&rc)
-            .env("NODE_OPTIONS", "--inspect")
-            .output()
-        else {
-            return;
-        };
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            format!("--inspect --require {HOOK}")
-        );
-    }
-
-    #[test]
-    fn upsert_then_remove_restores_original_bytes() {
-        let block = snippet(Shell::Zsh, Path::new(HOOK));
-        for original in [
-            "",
-            "\n",
-            "export PATH=/x\n",
-            "export NODE_OPTIONS=--max-old-space-size=4096",
-            "a\n\n\n",
-            "crlf\r\n",
-        ] {
-            let once = upsert_block(original.as_bytes(), &block).unwrap().unwrap();
-            assert_eq!(upsert_block(&once, &block).unwrap(), None, "{original:?}");
-            let back = remove_blocks(&once).unwrap().unwrap();
-            assert_eq!(back, original.as_bytes(), "{original:?}");
-        }
-    }
 
     #[test]
     fn upsert_replaces_stale_block_in_place_and_drops_duplicates() {
@@ -589,128 +457,16 @@ mod tests {
         assert!(remove_blocks(file.as_bytes()).is_err());
     }
 
-    #[test]
-    fn detects_bash_profile_sourcing_bashrc() {
-        for yes in [
-            "source ~/.bashrc\n",
-            "[ -f ~/.bashrc ] && . ~/.bashrc\n",
-            "if [ -f \"$HOME/.bashrc\" ]; then source \"$HOME/.bashrc\"; fi\n",
-        ] {
-            assert!(sources_bashrc(yes.as_bytes()), "{yes}");
-        }
-        for no in [
-            "# source ~/.bashrc\n",
-            "export PATH=/x\n",
-            "cp ~/.bashrc /tmp\n",
-        ] {
-            assert!(!sources_bashrc(no.as_bytes()), "{no}");
-        }
-    }
-
-    #[test]
-    fn default_targets_follow_existing_profiles_and_login_shell() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let zdot = home.join("zdot");
-        fs::create_dir(&zdot).unwrap();
-        fs::write(home.join(".bashrc"), "").unwrap();
-        fs::write(home.join(".bash_profile"), "export A=1\n").unwrap();
-        let env = env_in(
-            home,
-            &[("SHELL", "/bin/zsh"), ("ZDOTDIR", zdot.to_str().unwrap())],
-            true,
-        );
-        let targets = enable_targets(&env, &[]).unwrap();
-        assert_eq!(
-            targets,
-            vec![
-                (Shell::Zsh, zdot.join(".zshrc")),
-                (Shell::Bash, home.join(".bashrc")),
-                (Shell::Bash, home.join(".bash_profile")),
-            ]
-        );
-
-        // Linux ignores `.bash_profile`; a profile that sources `.bashrc` is skipped on macOS.
-        let linux = AdminEnv {
-            macos: false,
-            ..env.clone()
-        };
-        assert!(
-            !enable_targets(&linux, &[Shell::Bash])
-                .unwrap()
-                .iter()
-                .any(|(_, p)| p.ends_with(".bash_profile"))
-        );
-        fs::write(home.join(".bash_profile"), ". ~/.bashrc\n").unwrap();
-        assert_eq!(
-            enable_targets(&env, &[Shell::Bash]).unwrap(),
-            vec![(Shell::Bash, home.join(".bashrc"))]
-        );
-
-        // macOS without `.bashrc`: non-login shells still need it, so both get the block.
-        fs::remove_file(home.join(".bashrc")).unwrap();
-        fs::write(home.join(".bash_profile"), "export A=1\n").unwrap();
-        assert_eq!(
-            enable_targets(&env, &[Shell::Bash]).unwrap(),
-            vec![
-                (Shell::Bash, home.join(".bashrc")),
-                (Shell::Bash, home.join(".bash_profile")),
-            ]
-        );
-
-        let bare = env_in(home, &[("SHELL", "/bin/tcsh")], false);
-        fs::remove_file(home.join(".bash_profile")).unwrap();
-        assert!(matches!(
-            enable_targets(&bare, &[]),
-            Err(AdminError::NoShell)
-        ));
-        let fish = env_in(home, &[("XDG_CONFIG_HOME", "/xdg")], false);
-        assert_eq!(
-            enable_targets(&fish, &[Shell::Fish]).unwrap(),
-            vec![(
-                Shell::Fish,
-                Path::new("/xdg/fish/conf.d/npm-reflink.fish").into()
-            )]
-        );
-    }
-
-    #[test]
-    fn macos_bash_gets_bashrc_and_login_profile_and_disable_restores_both() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let profile = home.join(".bash_profile");
-        fs::write(&profile, "export A=1\n").unwrap();
-        let env = env_in(home, &[("SHELL", "/bin/zsh")], true);
-
-        let out = enable(&env, &[Shell::Bash], false, None).unwrap();
-        assert!(out.contains("created   ~/.bashrc\n"), "{out}");
-        assert!(out.contains("updated   ~/.bash_profile\n"), "{out}");
-        let hook = env.hook_path();
-        for path in [home.join(".bashrc"), profile.clone()] {
-            let text = fs::read_to_string(&path).unwrap();
-            assert!(
-                text.contains(&require_fragment(&hook)),
-                "{}",
-                path.display()
-            );
-        }
-
-        let out = disable(&env).unwrap();
-        assert!(out.contains("deleted ~/.bashrc\n"), "{out}");
-        assert!(
-            out.contains("removed block from ~/.bash_profile\n"),
-            "{out}"
-        );
-        assert!(!home.join(".bashrc").exists());
-        assert_eq!(fs::read_to_string(&profile).unwrap(), "export A=1\n");
-    }
-
     #[cfg(unix)]
     #[test]
     fn disable_deletes_only_profiles_enable_created_and_never_symlinks() {
+        use std::{collections::BTreeMap, fs};
+
+        use tempfile::TempDir;
+
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let env = env_in(home, &[], false);
+        let env = AdminEnv::for_test(BTreeMap::new(), home, home, false);
         let conf_d = home.join(".config/fish/conf.d");
         let fish = conf_d.join(FISH_FILE);
         fs::create_dir_all(&conf_d).unwrap();

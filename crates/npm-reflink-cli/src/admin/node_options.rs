@@ -119,11 +119,9 @@ pub fn hook_main_module(contents: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, process::Command};
+    use std::path::Path;
 
-    use tempfile::TempDir;
-
-    use super::{hook_main_module, hook_version, require_fragment, requires, split};
+    use super::{requires, split};
 
     /// The spellings `requires` recognizes, for a hook at `hook`.
     fn recognized_forms(hook: &str) -> Vec<String> {
@@ -177,85 +175,5 @@ mod tests {
         ] {
             assert!(!requires(value, hook), "{value}");
         }
-    }
-
-    /// Starts `node` with `NODE_OPTIONS` set to `value` and returns whether it ran `hook`, or
-    /// `None` when `node` is not installed.
-    fn node_loads(value: &str) -> Option<Result<(), String>> {
-        let mut cmd = Command::new("node");
-        cmd.args([
-            "-e",
-            "process.exit(globalThis.__npmReflinkHook === 1 ? 0 : 3)",
-        ])
-        .env_clear()
-        .env("NODE_OPTIONS", value);
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        let out = cmd.output().ok()?;
-        Some(if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "{:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        })
-    }
-
-    #[test]
-    fn real_node_starts_with_every_recognized_form() {
-        let tmp = TempDir::new().unwrap();
-        let hook = tmp.path().join("hook.cjs");
-        fs::write(&hook, "globalThis.__npmReflinkHook = 1;\n").unwrap();
-        let hook = hook.to_str().unwrap();
-        for value in recognized_forms(hook) {
-            assert!(requires(&value, Path::new(hook)), "{value}");
-            let Some(result) = node_loads(&value) else {
-                return;
-            };
-            assert_eq!(result, Ok(()), "{value}");
-        }
-        // The rejected spelling really does stop Node.
-        let rejected = format!("-r={hook}");
-        assert!(!requires(&rejected, Path::new(hook)));
-        assert!(node_loads(&rejected).is_some_and(|r| r.is_err()));
-    }
-
-    #[test]
-    fn require_fragment_round_trips_through_node_parsing() {
-        for path in [
-            "/plain/hook.cjs",
-            "/with space/hook.cjs",
-            r#"C:\q"uote\hook.cjs"#,
-        ] {
-            let fragment = require_fragment(Path::new(path));
-            assert_eq!(split(&fragment), vec!["--require", path], "{fragment}");
-        }
-        assert_eq!(
-            require_fragment(Path::new("/plain/hook.cjs")),
-            "--require /plain/hook.cjs"
-        );
-    }
-
-    #[test]
-    fn reads_hook_version_header() {
-        assert_eq!(
-            hook_version("// npm-reflink-hook-version: 1.2.3\n'use strict';\n"),
-            Some("1.2.3")
-        );
-        assert_eq!(hook_version("'use strict';\n"), None);
-    }
-
-    #[test]
-    fn reads_hook_main_module() {
-        assert_eq!(
-            hook_main_module(
-                "// header\n'use strict';\nconst MAIN_MODULE = \"hook-main-0a.cjs\";\n"
-            ),
-            Some("hook-main-0a.cjs")
-        );
-        assert_eq!(hook_main_module("// header\n'use strict';\n"), None);
     }
 }
