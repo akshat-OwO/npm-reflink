@@ -1,5 +1,3 @@
-//! Symlink containment validation, permission adjustment, and RAII cleanup helpers.
-
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -9,8 +7,6 @@ use npm_reflink_core::umask::Umask;
 
 use crate::FsError;
 
-/// Lexically checks that `target`, read from a symlink in `rel_dir` (relative to the package
-/// root), never climbs above the package root and is not absolute.
 pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
         .components()
@@ -38,8 +34,6 @@ pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Resul
     Ok(())
 }
 
-/// Validates a collected list of `(symlink_path, raw_target)` pairs inside `root` by resolving
-/// every symlink chain via `fs::canonicalize` and confirming it stays within `root`.
 pub(crate) fn validate_symlink_list(
     root: &Path,
     links: &[(PathBuf, PathBuf)],
@@ -61,21 +55,12 @@ pub(crate) fn validate_symlink_list(
     Ok(())
 }
 
-/// Validates all symlinks and file types inside a tree produced by macOS `clonefile`, and gives
-/// the root directory npm's mode under `root_umask` and every file and directory inside it npm's
-/// mode under `umask`. `clonefile` copies the Store Entry's modes (read-only, or npm's under
-/// umask `0o022` for a writable entry), but a CoW clone is independent of the store, so it gets
-/// npm's normal writable modes under the masks in both [`Mode`]s (read-only directories would
-/// make `rm -rf node_modules` fail). Materialization skips this walk when the clone of a writable
-/// entry already has npm's modes, so every check here must also run at Ingestion.
 #[cfg(target_os = "macos")]
 pub(crate) fn finalize_cloned_tree(
     root: &Path,
     root_umask: Umask,
     umask: Umask,
 ) -> Result<(), FsError> {
-    // The clone's entries still carry the Store Entry's world-readable modes, so keep its root
-    // owner-only (`0o700`) until every entry inside has npm's mode under `umask`.
     set_npm_mode(root, true, Umask::new(0o077))?;
     let mut canonical_root: Option<PathBuf> = None;
     finalize_cloned_dir(root, Path::new(""), &mut canonical_root, umask)?;
@@ -183,8 +168,6 @@ fn validate_resolved_symlink(
     Ok(())
 }
 
-/// Gives an existing non-symlink directory, or file, npm's mode under `umask`. A file keeps the
-/// execute bits its clone has, as the Store Entry records them.
 #[cfg(target_os = "macos")]
 fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -211,10 +194,6 @@ fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> 
     Ok(())
 }
 
-/// Gives an independent (copied or reflinked) destination file npm's mode under `umask`:
-/// `((0o666 | execute bits of src_meta) & !umask) | 0o600`. The file shares no inode with the
-/// Store Entry, so it is writable like an npm install. Only hardlinks keep the store's read-only
-/// modes.
 #[cfg(unix)]
 pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
@@ -234,7 +213,6 @@ pub(crate) fn apply_file_permissions(
         })
 }
 
-/// Applies file permissions derived from `src_meta` on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
@@ -253,10 +231,6 @@ pub(crate) fn apply_file_permissions(
         })
 }
 
-/// Gives a newly created directory npm's mode under `umask` (`0o777 & !umask`).
-///
-/// The owner bits always stay set, so children can be populated and `node_modules` can be
-/// cleanly updated or removed.
 #[cfg(unix)]
 pub(crate) fn apply_dir_permissions(dst_dir: &Path, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -276,7 +250,6 @@ pub(crate) fn apply_dir_permissions(_dst_dir: &Path, _umask: Umask) -> Result<()
     Ok(())
 }
 
-/// Creates a symlink pointing to `target` at `dst`.
 #[cfg(unix)]
 pub(crate) fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
@@ -293,7 +266,6 @@ pub(crate) fn create_symlink(_target: &Path, dst: &Path) -> io::Result<()> {
     ))
 }
 
-/// RAII drop guard that removes a newly created destination tree on error.
 pub(crate) struct CleanupGuard {
     path: Option<PathBuf>,
 }
@@ -316,7 +288,6 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Removes a directory tree even when directories or files inside it are marked read-only.
 pub(crate) fn remove_tree_force(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,

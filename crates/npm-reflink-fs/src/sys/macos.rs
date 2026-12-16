@@ -1,8 +1,5 @@
-//! macOS APFS `clonefile(2)` and `statfs(2)` FFI wrappers.
-
 use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::Path};
 
-/// Clones `src` (file or directory tree) to non-existent `dst` using `clonefile(src, dst, 0)`.
 pub(crate) fn clone_path(src: &Path, dst: &Path) -> io::Result<()> {
     let src_c = path_to_cstring(src)?;
     let dst_c = path_to_cstring(dst)?;
@@ -17,7 +14,6 @@ pub(crate) fn clone_path(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Returns `true` when `path` lies on an APFS volume. Any error reads as "not APFS".
 pub(crate) fn is_apfs(path: &Path) -> bool {
     let Ok(path_c) = path_to_cstring(path) else {
         return false;
@@ -38,8 +34,6 @@ pub(crate) fn is_apfs(path: &Path) -> bool {
         .eq(*b"apfs")
 }
 
-/// Atomically exchanges two existing directory entries `a` and `b` in a single kernel operation
-/// using `renameatx_np(AT_FDCWD, a, AT_FDCWD, b, RENAME_SWAP)`.
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     let a_c = path_to_cstring(a)?;
     let b_c = path_to_cstring(b)?;
@@ -63,9 +57,6 @@ pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
-/// Renames `from` to `to` only when `to` does not exist, using
-/// `renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL)`. Unlike plain `rename(2)`, an
-/// existing empty directory at `to` fails with `EEXIST` instead of being replaced.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let from_c = path_to_cstring(from)?;
     let to_c = path_to_cstring(to)?;
@@ -89,8 +80,6 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Returns `true` only when the kernel reports `ESRCH` for `pid`, confirming no process with that
-/// PID exists.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -109,12 +98,6 @@ pub(crate) fn is_pid_dead(pid: u32) -> bool {
     }
 }
 
-/// Reads the process umask with `umask(2)`, which can only read it by setting it: sets a
-/// temporary mask and immediately restores the previous one.
-///
-/// A file another thread creates between the two calls gets the temporary mask. It is `0o077`,
-/// so such a file is never more open than the owner alone. Callers read the umask once at
-/// startup, before starting threads.
 pub(crate) fn read_umask() -> u32 {
     // SAFETY: `umask(2)` cannot fail and touches no memory; it only swaps the process mask.
     let previous = unsafe { libc::umask(0o077) };
@@ -125,7 +108,6 @@ pub(crate) fn read_umask() -> u32 {
 
 const HARDLINK_MARKER_XATTR: &std::ffi::CStr = c"user.npm_reflink.hardlinked";
 
-/// Marks `dir` (without following symlinks) as containing Store-backed hardlinked files.
 pub(crate) fn set_hardlink_marker(dir: &Path) {
     let Ok(path_c) = path_to_cstring(dir) else {
         return;
@@ -145,7 +127,6 @@ pub(crate) fn set_hardlink_marker(dir: &Path) {
     };
 }
 
-/// Returns `true` when `dir` (without following symlinks) carries [`HARDLINK_MARKER_XATTR`].
 pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     let Ok(path_c) = path_to_cstring(dir) else {
         return false;
@@ -165,7 +146,6 @@ pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     rc >= 0
 }
 
-/// Removes [`HARDLINK_MARKER_XATTR`] from `dir` (without following symlinks).
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
     let Ok(path_c) = path_to_cstring(dir) else {
         return;
@@ -190,10 +170,6 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
     })
 }
 
-/// Queries the physical device offset of byte 0 of `file` via `fcntl(F_LOG2PHYS_EXT)`.
-///
-/// Used in macOS tests to verify APFS copy-on-write extent sharing (identical physical offset
-/// immediately after `clonefile`, diverging after writing to a `Mutable` clone).
 #[cfg(test)]
 pub(crate) fn file_physical_offset(file: &std::fs::File, contig_bytes: i64) -> io::Result<i64> {
     use std::os::unix::io::AsRawFd as _;

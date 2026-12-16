@@ -1,0 +1,205 @@
+use std::{
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use npm_reflink_core::umask::Umask;
+
+use super::{
+    Masks, Materializer, Source,
+    device_cache::{CachedClone, CachedHardlink},
+};
+use crate::{
+    Backend, DevicePair, FsError, Mode, sys,
+    validate::{
+        CleanupGuard, apply_dir_permissions, create_symlink, lexical_target_within_root,
+        validate_symlink_list,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkStrategy {
+    #[cfg(target_os = "linux")]
+    TryReflink,
+    #[cfg(target_os = "linux")]
+    Reflink,
+    TryHardlink,
+    Hardlink,
+    Copy,
+}
+
+pub(super) struct WalkState {
+    pub(super) hardlink_allowed: bool,
+    pub(super) mode: Mode,
+    pub(super) umask: Umask,
+    pub(super) pair: DevicePair,
+    pub(super) strategy: WalkStrategy,
+    pub(super) used_reflink: bool,
+    pub(super) used_hardlink: bool,
+    pub(super) used_copy: bool,
+    pub(super) symlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Materializer {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct input of one Materialization"
+    )]
+    pub(crate) fn materialize_by_walk(
+        &self,
+        src: &Path,
+        dst: &Path,
+        mode: Mode,
+        pair: DevicePair,
+        initial_strategy: WalkStrategy,
+        masks: Masks,
+        source: Source,
+    ) -> Result<Backend, FsError> {
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(FsError::DestinationExists {
+                    path: dst.to_path_buf(),
+                });
+            }
+            Err(source) => {
+                return Err(FsError::Io {
+                    operation: "create_dir",
+                    path: dst.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        let mut guard = CleanupGuard::new(dst.to_path_buf());
+        apply_dir_permissions(dst, masks.root)?;
+
+        let mut state = WalkState {
+            hardlink_allowed: self.hardlinks_enabled && source != Source::WritableEntry,
+            mode,
+            umask: masks.contents,
+            pair,
+            strategy: initial_strategy,
+            used_reflink: false,
+            used_hardlink: false,
+            used_copy: false,
+            symlinks: Vec::new(),
+        };
+
+        self.walk_dir(src, dst, Path::new(""), &mut state)?;
+        validate_symlink_list(dst, &state.symlinks)?;
+
+        let backend = self.resolve_walk_backend(dst, &state)?;
+        if state.used_hardlink {
+            sys::set_hardlink_marker(dst);
+        }
+        guard.disarm();
+        Ok(backend)
+    }
+
+    fn walk_dir(
+        &self,
+        src_dir: &Path,
+        dst_dir: &Path,
+        rel_dir: &Path,
+        state: &mut WalkState,
+    ) -> Result<(), FsError> {
+        let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
+        for entry_res in fs::read_dir(src_dir).map_err(|source| FsError::Io {
+            operation: "read_dir",
+            path: src_dir.to_path_buf(),
+            source,
+        })? {
+            let entry = entry_res.map_err(|source| FsError::Io {
+                operation: "read_dir",
+                path: src_dir.to_path_buf(),
+                source,
+            })?;
+            entries.push((entry.file_name(), entry));
+        }
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (name, entry) in entries {
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(&name);
+            let file_type = entry.file_type().map_err(|source| FsError::Metadata {
+                path: src_path.clone(),
+                source,
+            })?;
+
+            if file_type.is_dir() {
+                fs::create_dir(&dst_path).map_err(|source| FsError::Io {
+                    operation: "create_dir",
+                    path: dst_path.clone(),
+                    source,
+                })?;
+                apply_dir_permissions(&dst_path, state.umask)?;
+                let child_rel = rel_dir.join(&name);
+                self.walk_dir(&src_path, &dst_path, &child_rel, state)?;
+            } else if file_type.is_file() {
+                self.materialize_regular_file(&src_path, &dst_path, state)?;
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(&src_path).map_err(|source| FsError::Io {
+                    operation: "read_link",
+                    path: src_path.clone(),
+                    source,
+                })?;
+                lexical_target_within_root(rel_dir, &target).map_err(|reason| {
+                    FsError::UnsafeSymlink {
+                        link: src_path.clone(),
+                        reason,
+                    }
+                })?;
+                create_symlink(&target, &dst_path).map_err(|source| FsError::Copy {
+                    src: src_path.clone(),
+                    dst: dst_path.clone(),
+                    source,
+                })?;
+                state.symlinks.push((dst_path, target));
+            } else {
+                return Err(FsError::UnsupportedFileType { path: src_path });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn resolve_walk_backend(&self, dst: &Path, state: &WalkState) -> Result<Backend, FsError> {
+        if state.used_reflink && !state.used_copy && !state.used_hardlink {
+            return Ok(Backend::Reflink);
+        }
+        if state.used_hardlink && !state.used_copy && !state.used_reflink {
+            return Ok(Backend::Hardlink);
+        }
+        if state.used_copy {
+            return Ok(Backend::Copy);
+        }
+
+        let can_hardlink = state.mode == Mode::Shared
+            && state.pair.src_dev == state.pair.dst_dev
+            && state.hardlink_allowed
+            && !state.umask.hides_from_group_or_other();
+        let cached = self.get_cached(state.pair);
+        #[cfg(target_os = "linux")]
+        if can_hardlink && cached.hardlink == CachedHardlink::Supported {
+            return Ok(Backend::Hardlink);
+        }
+        if let Some(CachedClone::Supported(backend)) = cached.clone {
+            return Ok(backend);
+        }
+        if can_hardlink && cached.hardlink == CachedHardlink::Supported {
+            return Ok(Backend::Hardlink);
+        }
+        if state.pair.src_dev != state.pair.dst_dev {
+            return Ok(Backend::Copy);
+        }
+
+        let caps = self.probe(dst, dst)?;
+        Ok(if can_hardlink {
+            caps.shared_backend
+        } else {
+            caps.mutable_backend
+        })
+    }
+}

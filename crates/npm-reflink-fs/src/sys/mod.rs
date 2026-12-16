@@ -1,7 +1,3 @@
-//! Platform-specific filesystem syscall wrappers.
-//!
-//! All `unsafe` FFI code in `npm-reflink-fs` is confined to submodules under `src/sys/`.
-
 use std::{fs, io, path::Path};
 
 #[cfg(target_os = "macos")]
@@ -17,14 +13,12 @@ pub(crate) mod linux;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod fallback;
 
-/// Returns the filesystem device identifier (`st_dev`) for `meta`.
 #[cfg(unix)]
 pub(crate) fn device_id(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     meta.dev()
 }
 
-/// Returns a placeholder device identifier on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) fn device_id(_meta: &fs::Metadata) -> u64 {
     0
@@ -117,9 +111,6 @@ pub(crate) fn is_too_many_links_error(_err: &io::Error) -> bool {
     false
 }
 
-/// Renames `from` to `to`, failing with `AlreadyExists` instead of replacing an existing `to`
-/// (plain `rename(2)` silently replaces an empty directory). When the filesystem rejects the
-/// no-replace flag, falls back to checking for `to` first, which is safe under the project lock.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let native = macos::rename_noreplace(from, to);
@@ -142,7 +133,6 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Atomically exchanges two existing paths when supported by the OS and filesystem.
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -158,8 +148,6 @@ pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
-/// Returns `true` when `err` indicates that atomic path exchange is unsupported by the filesystem
-/// or OS, so callers should fall back to rename-aside + rename.
 pub(crate) fn is_exchange_unsupported_error(err: &io::Error) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -183,8 +171,6 @@ pub(crate) fn is_exchange_unsupported_error(err: &io::Error) -> bool {
     }
 }
 
-/// Returns `true` when `err` indicates that advisory file locking (`flock`) is unsupported by the
-/// underlying filesystem or OS.
 pub(crate) fn is_lock_unsupported_error(err: &io::Error) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -208,7 +194,6 @@ pub(crate) fn is_lock_unsupported_error(err: &io::Error) -> bool {
     }
 }
 
-/// Reads the process umask (`0o022` style permission bits).
 pub(crate) fn read_umask() -> u32 {
     #[cfg(target_os = "macos")]
     {
@@ -224,7 +209,6 @@ pub(crate) fn read_umask() -> u32 {
     }
 }
 
-/// Returns `true` when `pid` is confirmed to no longer correspond to a running process.
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -240,7 +224,6 @@ pub(crate) fn is_pid_dead(pid: u32) -> bool {
     }
 }
 
-/// Marks `dir` (without following symlinks) as containing Store-backed hardlinked files.
 pub(crate) fn set_hardlink_marker(dir: &Path) {
     #[cfg(target_os = "macos")]
     macos::set_hardlink_marker(dir);
@@ -250,7 +233,6 @@ pub(crate) fn set_hardlink_marker(dir: &Path) {
     fallback::set_hardlink_marker(dir);
 }
 
-/// Returns `true` when `dir` (without following symlinks) carries the Store-hardlink marker.
 pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -266,7 +248,6 @@ pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     }
 }
 
-/// Removes the Store-hardlink marker from `dir` (without following symlinks).
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
     #[cfg(target_os = "macos")]
     macos::clear_hardlink_marker(dir);
