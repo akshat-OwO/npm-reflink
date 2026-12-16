@@ -513,11 +513,18 @@ impl LinkedHarness {
     }
 
     /// Runs plain npm like [`Self::vanilla`], or returns `None` when an npm without the modern
-    /// linked layout fails, as npm 11.1's `linked` reifier does on some workspace graphs
-    /// (`Cannot read properties of undefined`). The hooked run must then fail the same way from
-    /// the same project and leave the same files, because the Fast-Path leaves such an npm's
-    /// `linked` installs to npm before it changes anything. Modern npm must succeed.
-    fn vanilla_unless_npm_fails(&self, dir: &Path, args: &[&str]) -> Option<Output> {
+    /// linked layout fails with `old_npm_error`, as npm 11.1's `linked` reifier does on some
+    /// workspace graphs (`Cannot read properties of undefined`). Any other failure fails the test,
+    /// so a fixture error that fails plain and hooked npm alike can't pass for it. The hooked run
+    /// must then fail the same way from the same project and leave the same files, because the
+    /// Fast-Path leaves such an npm's `linked` installs to npm before it changes anything. Modern
+    /// npm must succeed.
+    fn vanilla_unless_npm_fails(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        old_npm_error: &str,
+    ) -> Option<Output> {
         let hooked = dir.with_extension("hooked-copy");
         copy_dir_recursive(dir, &hooked);
         let out = self.vanilla_output(dir, args);
@@ -531,11 +538,13 @@ impl LinkedHarness {
             );
             return Some(out);
         }
-        let hooked_out = self.hooked_output(&hooked, args);
-        let (v_err, h_err) = (
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&hooked_out.stderr),
+        let v_err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            npm_error_lines(&v_err).contains(&old_npm_error),
+            "vanilla npm {args:?} failed without `{old_npm_error}`:\n{v_err}"
         );
+        let hooked_out = self.hooked_output(&hooked, args);
+        let h_err = String::from_utf8_lossy(&hooked_out.stderr);
         assert_eq!(
             hooked_out.status.code(),
             out.status.code(),
@@ -792,6 +801,7 @@ fn linked_fast_path_matches_vanilla_across_complex_graph() {
     if h.vanilla_unless_npm_fails(
         &omit_vanilla,
         &["ci", "--omit=dev", "--no-audit", "--no-fund"],
+        "npm error Cannot read properties of undefined (reading 'isProjectRoot')",
     )
     .is_none()
     {
@@ -1323,6 +1333,7 @@ fn linked_optional_workspace_dependencies_match_vanilla() {
     if h.vanilla_unless_npm_fails(
         &template,
         &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+        "npm error Cannot read properties of undefined (reading 'binPaths')",
     )
     .is_none()
     {
@@ -1552,6 +1563,7 @@ fn linked_store_linked_workspace_scripts_match_vanilla() {
             "--no-audit",
             "--no-fund",
         ],
+        "npm error Cannot read properties of undefined (reading 'binPaths')",
     )
     .is_none()
     {

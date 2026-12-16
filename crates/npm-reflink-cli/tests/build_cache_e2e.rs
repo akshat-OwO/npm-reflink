@@ -535,29 +535,25 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// What a failed npm run left: `dir/node_modules` and npm's `npm error` lines without the debug
-/// log path, which names each run's log file, and without the lines that name a path in `dir`:
-/// npm runs install scripts concurrently, so which package's script fails first varies.
+/// What a failed linked npm run left in a project.
 #[cfg(test)]
-fn node_modules_and_errors(
-    dir: &Path,
-    out: &Output,
-) -> (Option<BTreeMap<String, TreeEntry>>, Vec<String>) {
+#[derive(Debug, PartialEq)]
+struct LinkedRerunLeft {
+    node_modules: Option<BTreeMap<String, TreeEntry>>,
+    lockfile: Option<Vec<u8>>,
+    /// npm's errors, which must be the second run of `fixture-inner`'s script (see
+    /// [`linked_rerun_failure`]).
+    errors: Vec<String>,
+}
+
+#[cfg(test)]
+fn linked_rerun_left(dir: &Path, out: &Output) -> LinkedRerunLeft {
     let node_modules = dir.join("node_modules");
-    let project = dir.display().to_string();
-    let errors: Vec<String> = stderr(out)
-        .lines()
-        .filter(|line| {
-            line.starts_with("npm error")
-                && !line.contains("complete log")
-                && !line.contains(&project)
-        })
-        .map(str::to_owned)
-        .collect();
-    (
-        node_modules.exists().then(|| snapshot_tree(&node_modules)),
-        errors,
-    )
+    LinkedRerunLeft {
+        node_modules: node_modules.exists().then(|| snapshot_tree(&node_modules)),
+        lockfile: fs::read(dir.join("package-lock.json")).ok(),
+        errors: linked_rerun_failure(&stderr(out), dir, &["fixture-inner"]),
+    }
 }
 
 #[cfg(test)]
@@ -2676,10 +2672,10 @@ fn linked_install_strategy_uses_the_build_cache() {
 
     let out = env.vanilla(dir);
     if !out.status.success() && !modern_linked {
-        // npm 11.1's `linked` reifier runs a store package's script twice in its store
-        // folder, and a second run fails. The hook leaves the install to npm, which fails
-        // the same way from the same project.
-        let first = node_modules_and_errors(dir, &out);
+        // npm 11.1's `linked` reifier runs a store package's script a second time in its store
+        // folder, and that run fails. The hook leaves the install to npm, which must fail the
+        // same way from the same project and leave the same files.
+        let first = linked_rerun_left(dir, &out);
         if dir.join("node_modules").exists() {
             fs::remove_dir_all(dir.join("node_modules")).unwrap();
         }
@@ -2691,7 +2687,7 @@ fn linked_install_strategy_uses_the_build_cache() {
             stderr(&hooked)
         );
         assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
-        assert_eq!(node_modules_and_errors(dir, &hooked), first, "{test}");
+        assert_eq!(linked_rerun_left(dir, &hooked), first, "{test}");
         return;
     }
     assert_ok(&out, "vanilla npm ci");

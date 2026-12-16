@@ -600,31 +600,38 @@ fn linked_install_keys_builds_of_packages_without_a_sha512() {
     let vanilla = env.project("vanilla", linked);
     let out = env.vanilla(&vanilla, "vanilla-cache");
     if !out.status.success() && !active_npm_supports_modern_linked_layout() {
-        // npm 11.1's `linked` reifier runs a store package's script twice in its store
-        // folder, and a second run fails. The hook leaves the install to npm, which fails the
-        // same way. npm runs the scripts concurrently, so which package fails first varies, and
-        // the lines that name its project path are left out.
+        // npm 11.1's `linked` reifier runs a store package's script a second time in its store
+        // folder, and that run fails. The hook leaves the install to npm, which must fail the
+        // same way and leave the same files.
         let first = env.project("first", linked);
         let hooked = env.hooked(&first, &[]);
-        let errors = |out: &Output, dir: &Path| -> Vec<String> {
-            let dir = dir.display().to_string();
-            stderr(out)
-                .lines()
-                .filter(|line| {
-                    line.starts_with("npm error")
-                        && !line.contains("complete log")
-                        && !line.contains(&dir)
-                })
-                .map(str::to_owned)
-                .collect()
-        };
         assert!(
             !stderr(&hooked).contains("fast-path status=done"),
             "{test}: must leave the install to npm:\n{}",
             stderr(&hooked)
         );
         assert_eq!(hooked.status.code(), out.status.code(), "{test}: exit code");
-        assert_eq!(errors(&hooked, &first), errors(&out, &vanilla), "{test}");
+        let scripted = env.scripted_names();
+        let scripted: Vec<&str> = scripted.iter().map(String::as_str).collect();
+        assert_eq!(
+            linked_rerun_failure(&stderr(&hooked), &first, &scripted),
+            linked_rerun_failure(&stderr(&out), &vanilla, &scripted),
+            "{test}: errors"
+        );
+        let node_modules = |dir: &Path| {
+            let path = dir.join("node_modules");
+            path.exists().then(|| snapshot_tree(&path))
+        };
+        assert_eq!(
+            node_modules(&first),
+            node_modules(&vanilla),
+            "{test}: node_modules"
+        );
+        assert_eq!(
+            fs::read(first.join("package-lock.json")).ok(),
+            fs::read(vanilla.join("package-lock.json")).ok(),
+            "{test}: package-lock.json"
+        );
         return;
     }
     assert_ok(&out, "vanilla linked npm ci");

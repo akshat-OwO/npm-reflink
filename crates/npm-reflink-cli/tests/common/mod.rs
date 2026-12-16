@@ -208,6 +208,67 @@ pub fn npm_leaves_empty_scope_dirs() -> bool {
     !active_npm_marks_inert_optionals()
 }
 
+/// The `npm error` lines of a run that npm 11.1 or earlier's `linked` reifier failed by running a
+/// store package's install script a second time in its store folder, where the fixture's
+/// `mkdir('out')` then fails with `EEXIST`. Panics unless that is the failure and the folder is
+/// the `.store` folder in `project` of a package named in `scripted`, so a fixture error that
+/// fails plain and hooked npm alike can't pass for it.
+///
+/// npm runs install scripts concurrently, so which scripted package fails first varies between
+/// runs. The lines name its folder `<failed store package>` and `project` `<project>`; every
+/// other line, the stack trace included, stays as npm printed it. The debug log line, which
+/// names each run's own log file, is left out.
+pub fn linked_rerun_failure(stderr: &str, project: &Path, scripted: &[&str]) -> Vec<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
+        .collect();
+    assert!(
+        lines.contains(&"npm error Error: EEXIST: file already exists, mkdir 'out'"),
+        "expected npm to fail a second run of a store package's script:\n{stderr}"
+    );
+    let failed: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("npm error path "))
+        .collect();
+    let [failed] = failed[..] else {
+        panic!("expected one failed script folder:\n{stderr}");
+    };
+    // npm prints the real path, which differs from `project` under a symlinked temp dir.
+    let roots: Vec<String> = [project.to_path_buf(), fs::canonicalize(project).unwrap()]
+        .iter()
+        .map(|root| format!("{}/node_modules/.store/", root.display()))
+        .collect();
+    let store_dir = roots
+        .iter()
+        .find_map(|root| failed.strip_prefix(root.as_str()))
+        .unwrap_or_else(|| panic!("{failed} is not a store folder in {project:?}:\n{stderr}"));
+    assert!(
+        scripted.iter().any(|name| {
+            store_dir
+                .strip_prefix(&format!("{name}@"))
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, inner)| inner == format!("node_modules/{name}"))
+        }),
+        "{failed} is not the store folder of a package in {scripted:?}:\n{stderr}"
+    );
+    // The longer path first: `/var/x` is a suffix of `/private/var/x`.
+    let mut project_paths: Vec<String> = roots
+        .iter()
+        .map(|root| root.trim_end_matches("/node_modules/.store/").to_owned())
+        .collect();
+    project_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    lines
+        .iter()
+        .map(|line| {
+            let line = line.replace(failed, "<failed store package>");
+            project_paths
+                .iter()
+                .fold(line, |line, path| line.replace(path.as_str(), "<project>"))
+        })
+        .collect()
+}
+
 /// Whether the active npm supports the modern `install-strategy=linked` layout (isolated Hidden
 /// Lockfile, unmaterialized undeclared workspace links, `peerDependenciesMeta` optional peer
 /// linking, and `NODE_PATH` injection for `.store` lifecycle scripts).
