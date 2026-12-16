@@ -3079,7 +3079,12 @@ fn hook_unknown_config_warnings_match_npm() {
         ("npm_config_local_prefix", "/x"),
         ("npm_config_1", "1"),
     ];
-    let run = |dir: &Path, hooked: bool, userconfig: &Path, args: &[&str]| -> Output {
+    let run = |dir: &Path,
+               hooked: bool,
+               userconfig: &Path,
+               extra_env: &[(&str, &str)],
+               args: &[&str]|
+     -> Output {
         let mut base = if hooked {
             hooked_npm_cmd(
                 dir,
@@ -3101,12 +3106,13 @@ fn hook_unknown_config_warnings_match_npm() {
                 None => cmd.env_remove(key),
             };
         }
-        for (key, _) in env_pairs {
+        let pairs = env_pairs.iter().chain(extra_env);
+        for (key, _) in pairs.clone() {
             cmd.env_remove(key)
                 .env_remove(key.to_ascii_lowercase())
                 .env_remove(key.to_ascii_uppercase());
         }
-        cmd.args(env_pairs.iter().map(|(k, v)| format!("{k}={v}")))
+        cmd.args(pairs.map(|(k, v)| format!("{k}={v}")))
             .arg(base.get_program())
             .args(base.get_args());
         cmd.output().unwrap()
@@ -3136,8 +3142,8 @@ fn hook_unknown_config_warnings_match_npm() {
     };
 
     // `ini` moves `[dotted.section]` under a new top-level `dotted`, after `plain-section`, and
-    // keeps `[escaped\.section]` as the key `escaped.section`. Sections go last: keys after one
-    // belong to it.
+    // keeps `[escaped\.section]` as the key `escaped.section`. `[a.b.c]` nests beside the `null`
+    // in `[unrelated]`, which doesn't throw. Sections go last: keys after one belong to it.
     let default_npmrc = if has_validate_cli {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
@@ -3147,7 +3153,10 @@ fn hook_unknown_config_warnings_match_npm() {
          [dotted.section]\n\
          x=1\n\
          [plain-section]\n\
-         [escaped\\.section]\n"
+         [escaped\\.section]\n\
+         [unrelated]\n\
+         x=null\n\
+         [a.b.c]\n"
     } else {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
@@ -3156,16 +3165,21 @@ fn hook_unknown_config_warnings_match_npm() {
          [dotted.section]\n\
          x=1\n\
          [plain-section]\n\
-         [escaped\\.section]\n"
+         [escaped\\.section]\n\
+         [unrelated]\n\
+         x=null\n\
+         [a.b.c]\n"
     };
 
     type Steps<'a> = &'a [(&'a [&'a str], &'a str)];
-    let cases: [(&str, bool, &Path, &str, bool, Steps<'_>); 5] = [
+    type Env<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, bool, &Path, &str, Env<'_>, bool, Steps<'_>); 8] = [
         (
             "script-free",
             false,
             &user_rc,
             default_npmrc,
+            &[],
             true,
             &[
                 (&["ci", "--no-audit", "--no-fund"], "done"),
@@ -3177,6 +3191,7 @@ fn hook_unknown_config_warnings_match_npm() {
             false,
             &user_rc,
             default_npmrc,
+            &[],
             true,
             &[(
                 &["ci", "--no-audit", "--no-fund", "--loglevel=error"],
@@ -3188,6 +3203,7 @@ fn hook_unknown_config_warnings_match_npm() {
             true,
             &user_rc,
             default_npmrc,
+            &[],
             true,
             &[(&["ci", "--no-audit", "--no-fund"], "done")],
         ),
@@ -3196,6 +3212,7 @@ fn hook_unknown_config_warnings_match_npm() {
             false,
             &empty_user_rc,
             "strict-npmrc=true\n",
+            &[],
             true,
             &[(&["ci", "--no-audit", "--no-fund"], "done")],
         ),
@@ -3204,12 +3221,49 @@ fn hook_unknown_config_warnings_match_npm() {
             false,
             &user_rc,
             "strict-npmrc=true\nsome-unknown-key=1\n",
+            &[],
             !has_validate_cli,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+        // npm takes the `strict-npmrc` alias that comes last in `process.env`.
+        (
+            "conflicting strict-npmrc env aliases, true last",
+            false,
+            &user_rc,
+            "some-unknown-key=1\n",
+            &[
+                ("npm_config_strict_npmrc", "false"),
+                ("NPM_CONFIG_STRICT_NPMRC", "true"),
+            ],
+            !has_validate_cli,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+        (
+            "conflicting strict-npmrc env aliases, false last",
+            false,
+            &user_rc,
+            "some-unknown-key=1\n",
+            &[
+                ("NPM_CONFIG_STRICT_NPMRC", "true"),
+                ("npm_config_strict_npmrc", "false"),
+            ],
+            true,
+            &[(&["ci", "--no-audit", "--no-fund"], "done")],
+        ),
+        // `ini` replaces `ignore-scripts=true` with the section object, which npm reads as true.
+        (
+            "ignore-scripts replaced by a section",
+            true,
+            &user_rc,
+            "ignore-scripts=true\n[ignore-scripts.more]\n",
+            &[],
+            true,
             &[(&["ci", "--no-audit", "--no-fund"], "done")],
         ),
     ];
 
-    for (label, root_script, case_user_rc, npmrc_extra, expect_fast_path, steps) in cases {
+    for (label, root_script, case_user_rc, npmrc_extra, extra_env, expect_fast_path, steps) in cases
+    {
         if root_script && !lifecycle_api {
             eprintln!("skipping {label}: active npm lacks the lifecycle API");
             continue;
@@ -3220,8 +3274,8 @@ fn hook_unknown_config_warnings_match_npm() {
         write_proj(h.path(), root_script, npmrc_extra);
         for &(args, status) in steps {
             let what = format!("npm {npm_major}, {label}: npm {}", args.join(" "));
-            let v_out = run(v.path(), false, case_user_rc, args);
-            let h_out = run(h.path(), true, case_user_rc, args);
+            let v_out = run(v.path(), false, case_user_rc, extra_env, args);
+            let h_out = run(h.path(), true, case_user_rc, extra_env, args);
             let h_stderr = String::from_utf8_lossy(&h_out.stderr).into_owned();
             let v_text = normalize_stderr(&v_out.stderr, v.path());
             let h_text = normalize_stderr(&h_out.stderr, h.path());
@@ -3282,9 +3336,16 @@ fn hook_unknown_config_warnings_match_npm() {
             }
         }
         if root_script {
-            assert!(
+            let ran = !npmrc_extra.contains("ignore-scripts");
+            assert_eq!(
+                v.path().join("ran.txt").is_file(),
+                ran,
+                "{label}: plain npm ran postinstall"
+            );
+            assert_eq!(
                 h.path().join("ran.txt").is_file(),
-                "{label}: postinstall ran"
+                ran,
+                "{label}: hook ran postinstall"
             );
         }
     }

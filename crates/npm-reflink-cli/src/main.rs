@@ -452,7 +452,7 @@ fn resolve_runtime_env(args: RuntimeArgs) -> (PathBuf, ResolvedEnv) {
     };
     let platform = Platform::new(os, cpu, libc);
 
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env = npm_reflink_core::eligibility::collect_env(std::env::vars());
     let home = home_dir_from_env().map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
     let runtime =
