@@ -1,6 +1,3 @@
-// npm-reflink-hook-version: __NPM_REFLINK_VERSION_COMMENT__
-'use strict';
-
 const HOOK_VERSION = '__NPM_REFLINK_VERSION__';
 const RECORDED_BIN = '__NPM_REFLINK_BIN__';
 
@@ -12903,4 +12900,5 @@ module.exports = {
   requestOrigin,
   settleBounded,
   downloadIntoStore,
+  blake3Base64,
 };

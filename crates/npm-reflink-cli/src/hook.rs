@@ -9,7 +9,7 @@ use std::{
 use npm_reflink_core::store::DEFAULT_STORE_DIR_NAME;
 
 const LOADER_TEMPLATE: &str = include_str!("../hook/loader.cjs");
-const MAIN_TEMPLATE: &str = include_str!("../hook/hook.cjs");
+const MAIN_TEMPLATE: &str = include_str!(concat!(env!("OUT_DIR"), "/hook.bundle.cjs"));
 /// The version the hook files carry: this binary's.
 pub const HOOK_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HOOK_FILENAME: &str = "hook.cjs";
@@ -370,7 +370,7 @@ for (const file of process.argv.slice(1)) {
                 "-e",
                 script,
                 &format!("{root}/loader.cjs"),
-                &format!("{root}/hook.cjs"),
+                concat!(env!("OUT_DIR"), "/hook.bundle.cjs"),
             ],
             &[],
         );

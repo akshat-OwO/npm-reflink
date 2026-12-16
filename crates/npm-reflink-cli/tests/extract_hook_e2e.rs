@@ -765,7 +765,7 @@ fn worker_client_keeps_npm_alive_only_while_a_request_is_awaited() {
     if !assert_npm_available() {
         return;
     }
-    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let hook = hook_bundle_path();
     let cases: &[(&str, &[&str])] = &[
         ("foreground", &["warm extract", "answered git-ingest"]),
         ("background", &["warm extract", "started"]),
@@ -916,7 +916,7 @@ const out = {
 };
 process.stdout.write(JSON.stringify(out));
 "#;
-    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let hook = hook_bundle_path();
     let out = std::process::Command::new("node")
         .args(["-e", SCRIPT, hook])
         .env_remove("NODE_OPTIONS")

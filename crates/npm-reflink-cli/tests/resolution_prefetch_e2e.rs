@@ -715,7 +715,7 @@ for (const [label, [name, resolved, edges, opts]] of Object.entries(cases)) {
 }
 process.stdout.write(JSON.stringify(out));
 "#;
-    let hook = concat!(env!("CARGO_MANIFEST_DIR"), "/hook/hook.cjs");
+    let hook = hook_bundle_path();
     let out = Command::new(node)
         .args(["-e", SCRIPT, hook])
         .arg(&npm_dir)

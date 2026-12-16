@@ -21,6 +21,10 @@ pub fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_npm-reflink"))
 }
 
+pub fn hook_bundle_path() -> &'static str {
+    concat!(env!("OUT_DIR"), "/hook.bundle.cjs")
+}
+
 pub fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -332,7 +336,7 @@ pub fn verified_linked_reify(text: &str) -> Option<&'static str> {
 
 /// Whether `hook.cjs`'s `reifyIgnoresLinkedActualChildren` accepts the `reify.js` at `path`.
 pub fn hook_accepts_linked_reify(path: &Path) -> bool {
-    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let hook = hook_bundle_path();
     let out = Command::new("node")
         .env_remove("NODE_OPTIONS")
         .args([
@@ -342,7 +346,7 @@ pub fn hook_accepts_linked_reify(path: &Path) -> bool {
              process.stdout.write(String(\
                reifyIgnoresLinkedActualChildren(fs.readFileSync(process.argv[2], 'utf8'))))",
         ])
-        .arg(&hook)
+        .arg(hook)
         .arg(path)
         .output()
         .unwrap();

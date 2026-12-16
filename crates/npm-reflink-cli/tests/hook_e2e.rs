@@ -4723,10 +4723,10 @@ for (const variant of ['timed', 'unparseable', 'untimed', 'inherited', 'partial'
         );
         return;
     };
-    let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("hook/hook.cjs");
+    let hook = hook_bundle_path();
     let out = Command::new("node")
         .args(["-e", SCRIPT])
-        .arg(&hook)
+        .arg(hook)
         .arg(&npm_dir)
         .output()
         .expect("run node");

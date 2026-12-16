@@ -433,16 +433,7 @@ fn js_blake3_in_hook_matches_rust_blake3_across_chunk_boundaries() {
         .find_map(|line| line.strip_prefix("const MAIN_MODULE = \""))
         .and_then(|rest| rest.strip_suffix("\";"))
         .expect("the loader names its main module");
-    let hook_src = fs::read_to_string(hook.with_file_name(main)).unwrap();
-    // Extract the BLAKE3 block from hook.cjs and run it in Node against multiple payload sizes.
-    let start = hook_src
-        .find("const BLAKE3_IV =")
-        .expect("BLAKE3_IV in hook.cjs");
-    let end = hook_src[start..]
-        .find("// Decodes a `sha512-<base64>`")
-        .expect("end of blake3Base64 in hook.cjs")
-        + start;
-    let blake3_js = &hook_src[start..end];
+    let main_module = hook.with_file_name(main);
 
     // Each payload is a version object whose raw bytes the Rust index hashes; one Node run
     // hashes them all with the hook's BLAKE3.
@@ -453,14 +444,14 @@ fn js_blake3_in_hook_matches_rust_blake3_across_chunk_boundaries() {
         .iter()
         .map(|&n| format!("{{\"version\":\"1.0.0\",\"p\":\"{}\"}}", "a".repeat(n)))
         .collect();
-    let script = format!(
-        "{blake3_js}\n\
-         const inputs = JSON.parse(process.argv[1]);\n\
-         process.stdout.write(JSON.stringify(inputs.map((s) => blake3Base64(Buffer.from(s, 'utf8')))));\n"
-    );
+    let script = "const { blake3Base64 } = require(process.argv[1]);\n\
+         const inputs = JSON.parse(process.argv[2]);\n\
+         process.stdout.write(JSON.stringify(inputs.map((s) => blake3Base64(Buffer.from(s, 'utf8')))));\n";
     let output = Command::new("node")
+        .env_remove("NODE_OPTIONS")
         .arg("-e")
-        .arg(&script)
+        .arg(script)
+        .arg(&main_module)
         .arg(serde_json::to_string(&raw_versions).unwrap())
         .output()
         .unwrap();
