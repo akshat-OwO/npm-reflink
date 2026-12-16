@@ -1,0 +1,172 @@
+function hookContext() {
+  if (process.env.NPM_REFLINK === '0') {
+    return;
+  }
+
+  const rawEntry = process.argv[1];
+  if (!rawEntry) {
+    return;
+  }
+
+  const fs = require('node:fs');
+  let realEntry;
+  try {
+    realEntry = fs.realpathSync(rawEntry);
+  } catch {
+    return;
+  }
+
+  const isWin = process.platform === 'win32';
+  const normEntry = isWin ? realEntry.replace(/\\/g, '/').toLowerCase() : realEntry;
+  if (!normEntry.endsWith('/npm/bin/npm-cli.js') && !normEntry.endsWith('/npm/lib/cli.js')) {
+    return;
+  }
+
+  const parsed = parseNpmCommand(process.argv.slice(2));
+  if (!parsed) {
+    return;
+  }
+
+  const startedAt = Date.now();
+  if (isDebugEnabled()) {
+    debugLog(`timeline process=${Math.round(performance.timeOrigin)} hook=${startedAt}`);
+    process.once('exit', () => debugLog(`timeline exit=${Date.now()}`));
+  }
+  const path = require('node:path');
+
+  const npmDir = path.dirname(path.dirname(realEntry));
+  let npmMajor = null;
+  let npmVersion = null;
+  try {
+    const npmPkg = JSON.parse(fs.readFileSync(path.join(npmDir, 'package.json'), 'utf8'));
+    if (!npmPkg || npmPkg.name !== 'npm' || typeof npmPkg.version !== 'string') {
+      return;
+    }
+    npmVersion = npmPkg.version;
+    const major = Number.parseInt(npmPkg.version.split('.')[0], 10);
+    if (Number.isInteger(major) && major > 0) {
+      npmMajor = major;
+    }
+  } catch {
+    return;
+  }
+  if (npmMajor === null) {
+    return;
+  }
+
+  const cwd = process.cwd();
+  let canonicalCwd;
+  try {
+    canonicalCwd = fs.realpathSync(cwd);
+  } catch {
+    return;
+  }
+
+  const rawActive = process.env.NPM_REFLINK_ACTIVE_DIRS || '';
+  const activeDirs = rawActive ? rawActive.split(path.delimiter).filter(Boolean) : [];
+  const normCwd = isWin ? canonicalCwd.toLowerCase() : canonicalCwd;
+  const alreadyActive = activeDirs.some((entry) => {
+    let resolved = entry;
+    try {
+      resolved = fs.realpathSync(entry);
+    } catch {
+    }
+    return (isWin ? resolved.toLowerCase() : resolved) === normCwd;
+  });
+  if (alreadyActive) {
+    debugLog(`skip: cwd already in NPM_REFLINK_ACTIVE_DIRS (${canonicalCwd})`);
+    return;
+  }
+
+  const nextActiveDirs = activeDirs.concat(canonicalCwd).join(path.delimiter);
+  process.env.NPM_REFLINK_ACTIVE_DIRS = nextActiveDirs;
+  module.npmReflinkServed = true;
+
+  const bin = resolveBinary(fs, path);
+  const ui = progressWanted(npmDir, process.argv.slice(2))
+    ? createInstallProgress(startedAt)
+    : null;
+  const installWithNpm = (note, probedSources, postResolve = null) => {
+    const stats = installExtractHook(
+      fs,
+      path,
+      npmDir,
+      bin,
+      npmVersion,
+      probedSources,
+      startedAt,
+      postResolve,
+    );
+    installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
+    followNpmProgress(fs, path, npmDir, note);
+  };
+  if (parsed.extractOnly) {
+    installWithNpm(null);
+    return;
+  }
+  if (process.env.NPM_REFLINK_FAST_PATH === '0') {
+    debugLog('fallback: NPM_REFLINK_FAST_PATH=0');
+    installWithNpm('fast path off (NPM_REFLINK_FAST_PATH=0)');
+    return;
+  }
+
+  const lifecycleEvents =
+    npmMajor >= 12 ? POST_REIFY_ROOT_LIFECYCLE_EVENTS : ROOT_LIFECYCLE_EVENTS;
+  const lifecycleApiAvailable = hasNpmLifecycleApi(fs, path, npmDir);
+  if (!lifecycleApiAvailable) {
+    debugLog('npm lifecycle API unavailable; enabled scripts require fallback');
+  }
+
+  const debug = isDebugEnabled();
+  const fpArgs = [
+    'fast-path',
+    '--cwd',
+    cwd,
+    '--command',
+    parsed.command,
+    '--os',
+    process.platform,
+    '--cpu',
+    process.arch,
+    '--node',
+    process.execPath,
+    '--node-version',
+    process.version,
+    '--npm-dir',
+    npmDir,
+    '--npm-major',
+    String(npmMajor),
+  ];
+  if (!lifecycleApiAvailable) {
+    fpArgs.push('--fallback-on-root-scripts');
+  }
+  if (parsed.rest.length > 0) {
+    fpArgs.push('--', ...parsed.rest);
+  }
+  const prefetchArgs = process.env.NPM_REFLINK_PREFETCH === '0' ? [] : ['--prefetch'];
+
+  const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_TIMEOUT_MS || '', 10);
+  const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
+
+  const { spawn, spawnSync } = require('node:child_process');
+  return {
+    fpArgs,
+    ui,
+    spawnSync,
+    bin,
+    debug,
+    timeout,
+    installWithNpm,
+    cwd,
+    npmDir,
+    parsed,
+    prefetchArgs,
+    path,
+    spawn,
+    fs,
+    startedAt,
+    npmVersion,
+    npmMajor,
+    lifecycleEvents,
+  };
+}

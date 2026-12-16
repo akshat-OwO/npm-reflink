@@ -1,0 +1,191 @@
+async function tryPostResolve(x, r, arb, options) {
+  const { readReifySource } = r;
+  const {
+    fs,
+    path,
+    resolveDownloading,
+    resolveLookups,
+    resolveInflight,
+    npmDir,
+    arboristLib,
+  } = x;
+  if (r.postResolveTried) {
+    return null;
+  }
+  r.postResolveTried = true;
+  const decline = (why) => {
+    debugLog(`post-resolve fast-path: fallback: ${why}`);
+    return null;
+  };
+  const early = postResolveOptionsDecline(arb, options);
+  if (early) {
+    return decline(early);
+  }
+  const opts = { ...arb.options, ...options };
+  const linked = opts.installStrategy === 'linked';
+  if (linked && !(readReifySource() || '').includes('#linkedIdealForAudit')) {
+    return decline("this npm's linked reify");
+  }
+  const ci = process.env.npm_command === 'ci';
+  let fresh = ci;
+  try {
+    if (!fs.lstatSync(path.join(arb.path, 'node_modules')).isDirectory()) {
+      return decline('node_modules is not a folder');
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      return decline(`node_modules: ${err && err.message}`);
+    }
+    fresh = true;
+  }
+
+  const hiddenText = await readHiddenLockfile(fs, path, arb.path);
+  if (hiddenText === null || !hiddenLockfileLoadsCleanly(hiddenText, arb.path, path)) {
+    return decline("Hidden Lockfile needs npm's loader");
+  }
+  const tree = await arb.buildIdealTree({ ...options, complete: false });
+  const why_ = (why) => ({ why });
+  const prepare = async () => {
+    const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
+    if (why) {
+      return why_(why);
+    }
+    const downloading = (node) => {
+      const sha512 = pickSha512(node.integrity);
+      return Boolean(sha512 && resolveDownloading.has(sha512));
+    };
+    if (ci) {
+      for (const node of tree.inventory.values()) {
+        if (downloading(node)) {
+          return why_(`no node_modules and still downloading ${node.location}`);
+        }
+      }
+    }
+    const lookups = [];
+    for (const node of tree.inventory.values()) {
+      const sha512 = pickSha512(node.integrity);
+      const lookup = sha512 && resolveLookups.get(sha512);
+      if (lookup) {
+        lookups.push(lookup);
+      }
+    }
+    await Promise.all(lookups);
+    const downloads = [];
+    for (const node of tree.inventory.values()) {
+      const sha512 = pickSha512(node.integrity);
+      if (sha512 && resolveDownloading.has(sha512)) {
+        if (fresh) {
+          return why_(`no node_modules and still downloading ${node.location}`);
+        }
+        downloads.push(resolveInflight.get(sha512));
+      }
+    }
+    if (downloads.length > 0) {
+      debugLog(`post-resolve fast-path: waiting for ${downloads.length} downloads`);
+      await Promise.all(downloads);
+    }
+
+    let format = tree.package[Symbol.for('indent')];
+    if (format === undefined) {
+      format = '  ';
+    }
+    const saveFormat =
+      arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
+    let lockJson;
+    try {
+      lockJson = tree.meta.toString({ format: saveFormat });
+    } catch (err) {
+      return why_(`lockfile: ${err && err.message}`);
+    }
+    const facts = postResolveTreeFacts(tree, { linked });
+    const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
+    let normalizeBin = null;
+    if (!linked && opts.binLinks !== false) {
+      try {
+        const binLinksDir = path.dirname(require.resolve('bin-links', { paths: [npmDir] }));
+        normalizeBin = require(
+          require.resolve('npm-normalize-package-bin', { paths: [binLinksDir] }),
+        );
+      } catch (err) {
+        return why_(`bin-links: ${err && err.message}`);
+      }
+    }
+    let audit = null;
+    if (arb.options.audit !== false) {
+      try {
+        const AuditReport = require(path.join(arboristLib, 'audit-report.js'));
+        audit = AuditReport.load(tree, { ...arb.options });
+        audit.catch(() => {});
+      } catch (err) {
+        return why_(`audit: ${err && err.message}`);
+      }
+    }
+    return { lockText, lockJson, saveFormat, audit, normalizeBin };
+  };
+  let prepared;
+  try {
+    prepared = await prepare();
+  } catch (err) {
+    return decline(`unexpected error (${err && err.message})`);
+  }
+  if (prepared.why) {
+    return decline(prepared.why);
+  }
+  const { lockText, lockJson, saveFormat, audit, normalizeBin } = prepared;
+  const declineAfterAudit = (why) => {
+    if (audit) {
+      handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
+    }
+    return decline(why);
+  };
+  const answer = await runPostResolve(x, r, lockText);
+  if (answer.unsettled) {
+    const err = new Error(
+      `npm-reflink: the Fast-Path Install stopped while it updated` +
+        ` node_modules (${answer.unsettled}). Run the install` +
+        ` again.`,
+    );
+    err.code = 'ENPMREFLINK';
+    throw err;
+  }
+  if (answer.error) {
+    return declineAfterAudit(answer.error);
+  }
+  const result = answer.result;
+  if (result.status !== 'done' && result.status !== 'noop') {
+    return declineAfterAudit(`status=${result.status} reason=${result.reason || 'unknown'}`);
+  }
+  const count = (n) => (typeof n === 'number' && n >= 0 ? n : 0);
+  debugLog(
+    `post-resolve fast-path: status=${result.status}` +
+      ` added=${count(result.added)} changed=${count(result.changed)}` +
+      ` removed=${count(result.removed)}`,
+  );
+  postResolveInstalled = true;
+
+  if (resultDeprecations(result).length > 0) {
+    const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
+    for (const { id, message } of resultDeprecations(result)) {
+      log.warn('deprecated', `${id}: ${message}`);
+    }
+  }
+  const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
+  const usePackageLock =
+    typeof arb[Symbol.for('usePackageLock')] === 'boolean'
+      ? arb[Symbol.for('usePackageLock')]
+      : arb.options.usePackageLock;
+  if (options.save !== false && usePackageLock) {
+    await saveLockfileText(tree.meta, { format: saveFormat }, binsChanged ? null : lockJson);
+  }
+  arb.diff = postResolveDiff(result, tree);
+  postResolveDetachSkipped(tree, {
+    reifySource: readReifySource(),
+    arboristLib,
+    options: arb.options,
+    path,
+  });
+  arb.actualTree = tree;
+  arb.idealTree = null;
+  arb.auditReport = audit ? await audit : null;
+  return arb.actualTree;
+}

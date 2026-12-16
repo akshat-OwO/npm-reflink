@@ -1,0 +1,218 @@
+use std::{
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use npm_reflink_core::store::DEFAULT_STORE_DIR_NAME;
+
+const LOADER_TEMPLATE: &str = include_str!("../../hook/loader.cjs");
+const MAIN_TEMPLATE: &str = include_str!(concat!(env!("OUT_DIR"), "/hook.bundle.cjs"));
+pub const HOOK_VERSION: &str = env!("CARGO_PKG_VERSION");
+const HOOK_FILENAME: &str = "hook.cjs";
+const MAIN_PREFIX: &str = "hook-main-";
+const CACHE_SUFFIX: &str = ".v8cache";
+const CACHE_TAG_LEN: usize = 8;
+const LOCK_FILENAME: &str = "hook.lock";
+const MAIN_DIGEST_LEN: usize = 16;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub struct RenderedHook {
+    pub loader: String,
+    pub main: String,
+    pub main_file_name: String,
+}
+
+pub fn render_hook(recorded_bin: Option<&Path>) -> Result<RenderedHook, serde_json::Error> {
+    let bin_str = recorded_bin.and_then(|p| p.to_str()).unwrap_or("");
+    let version_json = serde_json::to_string(HOOK_VERSION)?;
+    let bin_json = serde_json::to_string(bin_str)?;
+
+    let main = MAIN_TEMPLATE
+        .replace("__NPM_REFLINK_VERSION_COMMENT__", HOOK_VERSION)
+        .replace("'__NPM_REFLINK_VERSION__'", &version_json)
+        .replace("'__NPM_REFLINK_BIN__'", &bin_json);
+    let digest = blake3::hash(main.as_bytes());
+    let mut main_file_name = String::from(MAIN_PREFIX);
+    for byte in digest.as_bytes().iter().take(MAIN_DIGEST_LEN / 2) {
+        let _ = write!(main_file_name, "{byte:02x}");
+    }
+    main_file_name.push_str(".cjs");
+    let loader = LOADER_TEMPLATE
+        .replace("__NPM_REFLINK_VERSION_COMMENT__", HOOK_VERSION)
+        .replace(
+            "'__NPM_REFLINK_MAIN__'",
+            &serde_json::to_string(&main_file_name)?,
+        );
+    Ok(RenderedHook {
+        loader,
+        main,
+        main_file_name,
+    })
+}
+
+pub fn hook_file_path(home: &Path) -> PathBuf {
+    home.join(DEFAULT_STORE_DIR_NAME).join(HOOK_FILENAME)
+}
+
+pub fn refresh_stale_hook(
+    env: &std::collections::BTreeMap<String, String>,
+    home: &Path,
+    recorded_bin: Option<&Path>,
+) -> io::Result<Option<String>> {
+    if env.contains_key("NPM_REFLINK_BIN") {
+        return Ok(None);
+    }
+    let hook_path = hook_file_path(home);
+    let loaded = env
+        .get("NODE_OPTIONS")
+        .is_some_and(|value| crate::admin::node_options::requires(value, &hook_path));
+    if !loaded {
+        return Ok(None);
+    }
+    let rendered = render_hook(recorded_bin)
+        .map_err(|err| io::Error::other(format!("failed to render hook.cjs: {err}")))?;
+    let Ok(loader) = fs::read(&hook_path) else {
+        return Ok(None);
+    };
+    if loader == rendered.loader.as_bytes() {
+        return Ok(None);
+    }
+    let version = crate::admin::node_options::hook_version(&String::from_utf8_lossy(&loader))
+        .unwrap_or("unknown")
+        .to_owned();
+    ensure_hook_file(home, recorded_bin)?;
+    Ok(Some(version))
+}
+
+pub fn ensure_hook_file(home: &Path, recorded_bin: Option<&Path>) -> io::Result<PathBuf> {
+    let hook_path = hook_file_path(home);
+    let dir = home.join(DEFAULT_STORE_DIR_NAME);
+
+    let rendered = render_hook(recorded_bin)
+        .map_err(|err| io::Error::other(format!("failed to render hook.cjs: {err}")))?;
+    let main_path = dir.join(&rendered.main_file_name);
+    let is_current =
+        |path: &Path, text: &str| fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes());
+    if is_current(&main_path, &rendered.main) && is_current(&hook_path, &rendered.loader) {
+        return Ok(hook_path);
+    }
+
+    fs::create_dir_all(&dir)?;
+    let lock = lock_hook_dir(&dir);
+    if !is_current(&main_path, &rendered.main) {
+        atomic_write_file(&main_path, rendered.main.as_bytes())?;
+    }
+    if !is_current(&hook_path, &rendered.loader) {
+        atomic_write_file(&hook_path, rendered.loader.as_bytes())?;
+    }
+    if lock.is_some() {
+        remove_stale_main_modules(&dir, &rendered.main_file_name);
+    }
+    drop(lock);
+    Ok(hook_path)
+}
+
+fn lock_hook_dir(dir: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILENAME))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn remove_stale_main_modules(dir: &Path, current: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(MAIN_PREFIX) && name != current && !is_code_cache_of(name, current) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_code_cache_of(name: &str, current: &str) -> bool {
+    let Some(key) = name
+        .strip_prefix(current)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(CACHE_SUFFIX))
+    else {
+        return false;
+    };
+    let mut parts = key.rsplitn(4, '-');
+    let (Some(tag), Some(arch), Some(platform), Some(version)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    tag.len() == CACHE_TAG_LEN
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !arch.is_empty()
+        && !platform.is_empty()
+        && version.len() > 1
+        && version.starts_with('v')
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("hook path has no parent directory: {}", target.display()),
+        )
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(HOOK_FILENAME);
+    let pid = std::process::id();
+
+    let mut attempts = 0u32;
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                attempts += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

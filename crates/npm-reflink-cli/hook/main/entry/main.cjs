@@ -1,0 +1,21 @@
+(function npmReflinkHook() {
+  try {
+    const h = hookContext();
+    if (!h) {
+      return;
+    }
+    attachFastPathRun(h);
+    attachFastPathSession(h);
+    attachInterrupts(h);
+    attachPrefetch(h);
+    attachGitFastPath(h);
+    attachPrefetchFastPath(h);
+    dispatchFastPath(h);
+  } catch (err) {
+    debugLog(`caught unexpected error: ${err && err.message}`);
+    const ui = installProgress();
+    if (ui) {
+      ui.close();
+    }
+  }
+})();

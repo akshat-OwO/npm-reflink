@@ -1,0 +1,156 @@
+function patchArboristReify(x) {
+  const {
+    npmDir,
+    fs,
+    path,
+    arboristLib,
+    postResolve,
+    isolateTreeOnce,
+    extractedIntegrity,
+  } = x;
+  const r = {};
+  let Arborist;
+  try {
+    Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));
+  } catch {
+    return;
+  }
+  const proto = Arborist && Arborist.prototype;
+  const originalReify = proto && proto.reify;
+  if (typeof originalReify !== 'function' || originalReify.npmReflinkReifyHook) {
+    return;
+  }
+  const originalLoadActual = proto && proto.loadActual;
+  const linkedReifyPending = new WeakSet();
+  const linkedActualPromises = new WeakMap();
+  const rootLoaderCache = { loaded: false, Node: null, realpath: null, readPkg: null };
+  r.linkedSkipSupport = null;
+
+  if (typeof originalLoadActual === 'function' && !originalLoadActual.npmReflinkLoadActualHook) {
+    const wrappedLoadActual = function npmReflinkLoadActual(loadOpts = {}) {
+      if (this.actualTree) {
+        return Promise.resolve(this.actualTree);
+      }
+      const inflight = linkedActualPromises.get(this);
+      if (inflight) {
+        return inflight;
+      }
+      if (
+        !linkedReifyPending.has(this) ||
+        (loadOpts &&
+          (loadOpts.root ||
+            loadOpts.global ||
+            loadOpts.forceActual ||
+            loadOpts.filter ||
+            loadOpts.transplantFilter))
+      ) {
+        return originalLoadActual.call(this, loadOpts);
+      }
+      linkedReifyPending.delete(this);
+      const promise = (async () => {
+        let root = null;
+        let overrideErr = null;
+        try {
+          root = await loadRootOnlyActualTree(this, {
+            fs,
+            path,
+            arboristLib,
+            cache: rootLoaderCache,
+          });
+        } catch (err) {
+          if (err && err.code === 'EOVERRIDE') {
+            overrideErr = err;
+          } else {
+            debugLog(`linked loadActual skip fell back: ${err && err.message}`);
+          }
+        }
+        if (overrideErr) {
+          throw overrideErr;
+        }
+        if (root) {
+          debugLog('linked loadActual skipped: unfiltered linked reify');
+          return root;
+        }
+        return originalLoadActual.call(this, loadOpts);
+      })();
+      linkedActualPromises.set(this, promise);
+      const clearInflight = () => {
+        if (linkedActualPromises.get(this) === promise) {
+          linkedActualPromises.delete(this);
+        }
+      };
+      promise.then(clearInflight, clearInflight);
+      return promise;
+    };
+    wrappedLoadActual.npmReflinkLoadActualHook = true;
+    proto.loadActual = wrappedLoadActual;
+  }
+
+  r.reifySource = undefined;
+  const readReifySource = () => {
+    if (r.reifySource === undefined) {
+      try {
+        r.reifySource = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
+      } catch {
+        r.reifySource = null;
+      }
+    }
+    return r.reifySource;
+  };
+
+  r.postResolveTried = !postResolve;
+  r.readReifySource = readReifySource;
+
+  const wrappedReify = async function npmReflinkReify(options = {}) {
+    try {
+      const opts = { ...this.options, ...options };
+      const prefix = path.resolve((typeof this.path === 'string' && this.path) || process.cwd());
+      const isDry = Boolean(opts.dryRun || opts.packageLockOnly || opts.global);
+      if (!isDry) {
+        await isolateTreeOnce(prefix, opts);
+      }
+    } catch (err) {
+      debugLog(`isolate-tree before reify failed: ${err && err.message}`);
+    }
+    extractedIntegrity.clear();
+    const installed = await tryPostResolve(x, r, this, options);
+    if (installed) {
+      return installed;
+    }
+    let skippedLinkedActual = false;
+    if (
+      arboristLib &&
+      typeof originalLoadActual === 'function' &&
+      canSkipLinkedLoadActual(this, options)
+    ) {
+      if (r.linkedSkipSupport === null) {
+        try {
+          const reifySource = fs.readFileSync(
+            path.join(arboristLib, 'arborist', 'reify.js'),
+            'utf8',
+          );
+          r.linkedSkipSupport = reifyIgnoresLinkedActualChildren(reifySource);
+          if (!r.linkedSkipSupport) {
+            debugLog('linked loadActual skip unavailable: unsupported reify.js');
+          }
+        } catch (err) {
+          r.linkedSkipSupport = false;
+          debugLog(`linked loadActual skip unavailable: ${err && err.message}`);
+        }
+      }
+      if (r.linkedSkipSupport) {
+        linkedReifyPending.add(this);
+        skippedLinkedActual = true;
+      }
+    }
+    try {
+      return await originalReify.call(this, options);
+    } finally {
+      if (skippedLinkedActual) {
+        linkedReifyPending.delete(this);
+      }
+    }
+  };
+  wrappedReify.npmReflinkReifyHook = true;
+  proto.reify = wrappedReify;
+}
