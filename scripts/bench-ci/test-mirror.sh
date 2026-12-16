@@ -37,13 +37,18 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 const [work, scripts] = process.argv.slice(2);
 const path = '/js-tokens/-/js-tokens-10.0.3.tgz';
+const scoped = '/@scope/pkg/-/pkg-10.0.3.tgz';
 const body = 'fixture tarball';
 const integrity = 'sha512-' + createHash('sha512').update(body).digest('base64');
 let corrupt = true;
 let requests = 0;
 const upstream = createServer((req, res) => {
   requests++;
-  if (req.url === '/js-tokens') {
+  if (req.url === '/@scope%2fpkg') {
+    const dist = { tarball: base + scoped, integrity };
+    res.end(JSON.stringify({ versions: { '10.0.3': { dist } } }));
+  } else if (req.url === scoped) res.end(body);
+  else if (req.url === '/js-tokens') {
     const dist = { tarball: base + path, integrity };
     res.end(JSON.stringify({ versions: { '10.0.3': { dist } } }));
   } else if (req.url === path) res.end(corrupt ? 'wrong' : body);
@@ -98,6 +103,19 @@ try {
     await repair(miss + miss);
     assert.equal(await (await get()).text(), body);
     assert.equal(requests, 3);
+  });
+  await serve('record', async () => {
+    const doc = await (await fetch(origin + '/@scope%2Fpkg')).json();
+    assert.equal(doc.versions['10.0.3'].dist.tarball, origin + scoped);
+  });
+  await serve('replay', async () => {
+    assert.equal((await fetch(origin + scoped)).status, 404);
+    const miss = readFileSync(work + '/registry/misses.log', 'utf8').trimEnd().split('\n').at(-1);
+    assert.equal(miss, 'GET tarball /@scope%2fpkg/-/pkg-10.0.3.tgz');
+    await repair(miss);
+    assert.equal(await (await fetch(origin + scoped)).text(), body);
+    assert.equal(await (await fetch(origin + scoped.replace('scope/', 'scope%2F'))).text(), body);
+    assert.equal(requests, 5);
   });
 } finally {
   upstream.close();

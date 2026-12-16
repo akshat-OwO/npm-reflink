@@ -220,6 +220,11 @@ async function record(kind, path, file) {
   return { meta, body };
 }
 
+function mirrorPath(url) {
+  // Scoped names arrive as `@scope%2fname` or `@scope/name`; store both under one key.
+  return decodeURIComponent(url.pathname).replace(/^\/(@[^/]+)\//, '/$1%2f');
+}
+
 // One-shot CI repair between runs. Only a tarball pinned by a recorded
 // packument is eligible. Never refresh metadata or follow a URL from the log.
 async function repair(line) {
@@ -228,19 +233,23 @@ async function repair(line) {
   const path = line.slice('GET tarball '.length);
   const file = entryPath('tarball', path);
   if (load(file)) return;
-  let integrity;
+  let integrity, tarballPath;
   for (const kind of ['full', 'corgi']) {
     const entry = load(entryPath(kind, match[1]));
     if (entry?.meta.status !== 200) continue;
     const doc = JSON.parse(gunzipSync(entry.body));
     for (const { dist } of Object.values(doc.versions || {})) {
-      if (dist?.tarball !== origin + path || !dist.integrity?.startsWith('sha512-')) continue;
+      if (!dist?.tarball?.startsWith(origin + '/') || !dist.integrity?.startsWith('sha512-')) continue;
+      const url = new URL(dist.tarball);
+      if (url.origin !== origin || url.search || url.hash || mirrorPath(url) !== path) continue;
+      // Use the recorded spelling upstream. Only the mirror key encodes the scope separator.
+      tarballPath = url.pathname;
       if (integrity && integrity !== dist.integrity) throw new Error(`Conflicting integrity for ${path}`);
       integrity = dist.integrity;
     }
   }
   if (!integrity) throw new Error(`No recorded SHA-512 for ${path}`);
-  const res = await fetch(opts.upstream + path, { redirect: 'error', signal: AbortSignal.timeout(30000) });
+  const res = await fetch(opts.upstream + tarballPath, { redirect: 'error', signal: AbortSignal.timeout(30000) });
   if (res.status !== 200) throw new Error(`HTTP ${res.status} for ${path}`);
   const body = Buffer.from(await res.arrayBuffer());
   if ('sha512-' + createHash('sha512').update(body).digest('base64') !== integrity) {
@@ -257,8 +266,7 @@ async function repair(line) {
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
-    // Scoped names arrive as `@scope%2fname` or `@scope/name`; store both under one key.
-    const path = decodeURIComponent(url.pathname).replace(/^\/(@[^/]+)\//, '/$1%2f');
+    const path = mirrorPath(url);
     if (timelineControl(path, res)) return;
     const arrived = epochNow();
     const kind = acceptKind(req, path);
