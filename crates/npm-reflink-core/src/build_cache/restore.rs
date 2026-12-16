@@ -1,0 +1,158 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildExtractOutcome {
+    Hit,
+    NotRecorded,
+    NoDestination,
+    NoIdentity,
+}
+
+impl BuildExtractOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::NotRecorded => "not-recorded",
+            Self::NoDestination => "no-destination",
+            Self::NoIdentity => "no-identity",
+        }
+    }
+}
+
+pub const BUILD_STAGING_MARKER: &str = ".npm-reflink-tmp-";
+
+pub fn build_staging_path(dest: &Path, tag: &str) -> Option<PathBuf> {
+    if !dest.is_absolute() {
+        return None;
+    }
+    let parent = dest.parent()?;
+    let mut staged = dest.file_name()?.to_os_string();
+    staged.push(BUILD_STAGING_MARKER);
+    staged.push(tag);
+    Some(parent.join(staged))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildRestoreClaim {
+    pub dest: FsIdentity,
+    pub staging: FsIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildRestoreStep {
+    Staged(BuildRestoreClaim),
+    NestedMoved,
+    Swapped,
+}
+
+impl BuildRestoreStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged(_) => "staged",
+            Self::NestedMoved => "nested-moved",
+            Self::Swapped => "swapped",
+        }
+    }
+}
+
+pub fn extract_built(
+    store: &Store,
+    materializer: &dyn PackageMaterializer,
+    key: &PreparedBuildKey,
+    dest: &Path,
+    staging: &Path,
+    npm_umask: Umask,
+    checkpoint: &dyn Fn(BuildRestoreStep) -> io::Result<()>,
+) -> Result<BuildExtractOutcome, BuildCacheError> {
+    let secret = GitMemo::new(store.root())
+        .secret()
+        .map_err(io_err("read the key secret of", store.root()))?;
+    let Some(secret) = secret else {
+        return Ok(BuildExtractOutcome::NotRecorded);
+    };
+    let id = key.entry_integrity(&secret);
+    if store.lookup(&id).is_none() {
+        return Ok(BuildExtractOutcome::NotRecorded);
+    }
+    if !is_real_dir(dest) {
+        return Ok(BuildExtractOutcome::NoDestination);
+    }
+    let _store_guard = store.read_guard()?;
+    let Some(entry) = store.lookup(&id) else {
+        return Ok(BuildExtractOutcome::NotRecorded);
+    };
+    let entry = if entry.kind() == EntryKind::ReadOnly {
+        store.migrate(&entry).unwrap_or(entry)
+    } else {
+        entry
+    };
+    let _ = store.touch(&entry);
+
+    if fs::symlink_metadata(staging).is_ok() {
+        return Err(BuildCacheError::Io {
+            action: "create",
+            path: staging.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::AlreadyExists),
+        });
+    }
+    let fail = |err: BuildCacheError| {
+        let _ = materializer.abort_staging(staging);
+        err
+    };
+    materializer
+        .materialize_package(&entry, staging, true, npm_umask)
+        .map_err(io_err("materialize", staging))
+        .map_err(fail)?;
+
+    let (Some(dest_id), Some(staging_id)) = (fs_identity(dest), fs_identity(staging)) else {
+        let _ = materializer.abort_staging(staging);
+        return Ok(BuildExtractOutcome::NoIdentity);
+    };
+    checkpoint(BuildRestoreStep::Staged(BuildRestoreClaim {
+        dest: dest_id,
+        staging: staging_id,
+    }))
+    .map_err(io_err("report the staging directory", staging))
+    .map_err(fail)?;
+
+    let nested = dest.join("node_modules");
+    let staged_nested = staging.join("node_modules");
+    let moved = fs::symlink_metadata(&nested).is_ok();
+    let put_back = || {
+        if moved {
+            let _ = fs::rename(&staged_nested, &nested);
+        }
+    };
+    if moved {
+        fs::rename(&nested, &staged_nested)
+            .map_err(io_err("move", &nested))
+            .map_err(fail)?;
+        if let Err(source) = checkpoint(BuildRestoreStep::NestedMoved) {
+            put_back();
+            return Err(fail(BuildCacheError::Io {
+                action: "move",
+                path: nested.clone(),
+                source,
+            }));
+        }
+    }
+    match materializer.stage_swap(staging, dest, false, None) {
+        Ok(handle) => {
+            let _ = checkpoint(BuildRestoreStep::Swapped);
+            let _ = materializer.commit_swap(handle);
+            Ok(BuildExtractOutcome::Hit)
+        }
+        Err(source) => {
+            put_back();
+            Err(fail(BuildCacheError::Io {
+                action: "swap",
+                path: dest.to_path_buf(),
+                source,
+            }))
+        }
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}

@@ -1,15 +1,3 @@
-//! The `EBADENGINE` warnings npm prints without `engine-strict`.
-//!
-//! Arborist's `#checkEngineAndPlatform` (`build-ideal-tree.js`) runs `checkEngine` on every
-//! non-optional node of the ideal tree and, without `engine-strict`, logs each failure as
-//! `log.warn('EBADENGINE', 'Unsupported engine', { package, required, current })`. A Fast-Path
-//! Install never builds that tree, so the plan lists the same warnings ([`EngineWarning`]) and the
-//! hook logs them through npm's log.
-//!
-//! `required` is the node's `engines` object, which npm's display prints with `util.inspect` in
-//! its source key order. The lockfile and manifest parsers keep `engines` in a sorted map, so for
-//! the few nodes that warn this module reads the value again from the source text, in order.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -21,23 +9,15 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
 };
 
-/// One `npm warn EBADENGINE Unsupported engine { ... }` block, in the order npm logs them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineWarning {
-    /// The node's `package._id`, `<name>@<version>`, or `None` without a version (npm prints
-    /// `package: undefined`).
     pub id: Option<String>,
-    /// The node's `engines` value as JSON text, keys in source order.
     pub required_json: String,
-    /// `current.node`: npm's `node-version` config.
     pub node: Option<String>,
-    /// `current.npm`: the running npm's version.
     pub npm: Option<String>,
 }
 
-/// A JSON value that keeps object keys in source order, as `JSON.parse` does: a repeated key keeps
-/// its first position and takes the last value.
 #[derive(Debug, Clone, PartialEq)]
 enum OrderedJson {
     Null,
@@ -140,8 +120,6 @@ impl Serialize for OrderedJson {
     }
 }
 
-/// Reads an object's `engines` member, skipping every other member. The last `engines` wins, as
-/// with `JSON.parse`.
 struct EnginesOf;
 
 impl<'de> DeserializeSeed<'de> for EnginesOf {
@@ -174,7 +152,6 @@ impl<'de> DeserializeSeed<'de> for EnginesOf {
     }
 }
 
-/// Reads `packages[loc].engines` for every `loc` in `wanted`.
 struct LockEngines<'w> {
     wanted: &'w BTreeSet<&'w str>,
 }
@@ -248,9 +225,6 @@ impl<'de> DeserializeSeed<'de> for LockEngines<'_> {
     }
 }
 
-/// `packages[loc].engines` of the lockfile text `raw` for each location in `wanted`, as JSON
-/// text in source key order. Locations without `engines`, or a lockfile that doesn't parse, are
-/// left out.
 pub(crate) fn lock_engines_json(raw: &str, wanted: &BTreeSet<&str>) -> BTreeMap<String, String> {
     if wanted.is_empty() {
         return BTreeMap::new();
@@ -265,7 +239,6 @@ pub(crate) fn lock_engines_json(raw: &str, wanted: &BTreeSet<&str>) -> BTreeMap<
         .collect()
 }
 
-/// The top-level `engines` of the manifest text `raw` as JSON text in source key order.
 pub(crate) fn manifest_engines_json(raw: &str) -> Option<String> {
     let mut de = serde_json::Deserializer::from_str(raw);
     let value = EnginesOf.deserialize(&mut de).ok()??;

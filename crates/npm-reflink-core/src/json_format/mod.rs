@@ -1,18 +1,7 @@
-//! The indent and newline npm infers from a JSON file and renders a lockfile with.
-//!
-//! npm reads `package.json` with `json-parse-even-better-errors` (`lib/index.js`, v5), which
-//! records the formatting it sees under `Symbol.for('indent')` and `Symbol.for('newline')`.
-//! Arborist copies both from the root `package.json` onto the ideal tree's `Shrinkwrap`
-//! (`build-ideal-tree.js` `#initTree`: `root.meta.inferFormattingOptions(root.package)`), and
-//! `Shrinkwrap#toString` renders with `indent || 2` and `.replace(/\n/g, newline || '\n')`.
-
 use serde::{Deserialize, Serialize};
 
-/// The longest indent `JSON.stringify` uses: it keeps the first 10 characters of a string `space`.
 const MAX_INDENT_CHARS: usize = 10;
 
-/// The indent and newline a lockfile is rendered with. It serializes as `{ indent, newline }`, the
-/// values `hook.cjs` passes to `JSON.stringify` and substitutes for `\n`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonFormat {
     indent: String,
@@ -20,7 +9,6 @@ pub struct JsonFormat {
 }
 
 impl Default for JsonFormat {
-    /// npm's defaults: a 2-space indent and `\n`.
     fn default() -> Self {
         Self {
             indent: "  ".to_owned(),
@@ -30,16 +18,9 @@ impl Default for JsonFormat {
 }
 
 impl JsonFormat {
-    /// Infers the format npm renders a lockfile with from the text of the root `package.json`.
-    ///
-    /// Mirrors `json-parse-even-better-errors`: strip one leading BOM, then match
-    /// `EMPTY = /^(?:\{\}|\[\])((?:\r?\n)+)?$/` or `FORMAT = /^\s*[{[]((?:\r?\n)+)([\s\t]*)/`
-    /// (capture 1 is the newline, capture 2 the indent). Text that matches neither, such as
-    /// minified JSON, gets npm's defaults, as does an empty indent.
     pub fn detect(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let (newline, indent) = match match_empty(text) {
-            // An unmatched optional group is `undefined`, so `?? DEFAULT_NEWLINE` applies.
             Some(newline) => (newline.unwrap_or("\n"), "  "),
             None => match_format(text).unwrap_or(("", "")),
         };
@@ -53,18 +34,14 @@ impl JsonFormat {
         format
     }
 
-    /// The string for one level of indentation, as `JSON.stringify` writes it.
     pub fn indent(&self) -> &str {
         &self.indent
     }
 
-    /// The string that replaces every `\n` in the output, the trailing one included.
     pub fn newline(&self) -> &str {
         &self.newline
     }
 
-    /// Whether a non-empty JSON object file's newlines and per-line indentation match this format,
-    /// in a single SIMD-accelerated pass over line breaks without parsing JSON or allocating.
     pub(crate) fn matches_text(&self, text: &str) -> bool {
         let nl = self.newline().as_bytes();
         if nl.is_empty() || self.indent.contains('\n') {
@@ -75,8 +52,6 @@ impl JsonFormat {
             return false;
         }
         let indent = self.indent.as_bytes();
-        // An indent of one repeated space or tab (`JSON.stringify`'s usual) is counted in one
-        // pass over the line's leading run instead of being stripped one level at a time.
         let uniform = indent
             .first()
             .copied()
@@ -96,7 +71,6 @@ impl JsonFormat {
             let (level, rest) = match uniform {
                 Some(b) => {
                     let run = line.iter().take_while(|&&c| c == b).count();
-                    // A partial level leaves a space or tab first, which never matches.
                     if run % indent.len() != 0 {
                         return false;
                     }
@@ -138,7 +112,6 @@ impl JsonFormat {
     }
 }
 
-/// `EMPTY`: returns `Some(capture 1)` when `text` is `{}` or `[]` followed only by line breaks.
 fn match_empty(text: &str) -> Option<Option<&str>> {
     let rest = text
         .strip_prefix("{}")
@@ -150,7 +123,6 @@ fn match_empty(text: &str) -> Option<Option<&str>> {
     Some((breaks > 0).then_some(rest))
 }
 
-/// `FORMAT`: returns `(capture 1, capture 2)`.
 fn match_format(text: &str) -> Option<(&str, &str)> {
     let rest = text.trim_start_matches(is_js_whitespace);
     let rest = rest.strip_prefix(['{', '['])?;
@@ -163,7 +135,6 @@ fn match_format(text: &str) -> Option<(&str, &str)> {
     Some((newline, &rest[..indent_len]))
 }
 
-/// Length of the longest prefix of `text` that `(?:\r?\n)+` matches.
 fn line_breaks_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -176,9 +147,7 @@ fn line_breaks_len(text: &str) -> usize {
     }
 }
 
-/// Whether JavaScript's `\s` matches `c` (ECMAScript `WhiteSpace` and `LineTerminator`).
 fn is_js_whitespace(c: char) -> bool {
-    // `\t`, `\n`, `\v`, `\f`, `\r`; space; the Unicode `Zs` spaces; U+2028 and U+2029; the BOM.
     const OTHER: [char; 8] = [
         '\u{00a0}', '\u{1680}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
         '\u{feff}',
@@ -187,50 +156,4 @@ fn is_js_whitespace(c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_text_checks_opening_indent_and_trailing_newline() {
-        let sp2 = JsonFormat::default();
-        let tab = JsonFormat::detect("{\n\t\"a\": 1\n}\n");
-        let crlf = JsonFormat::detect("{\r\n  \"a\": 1\r\n}\r\n");
-        let double_nl = JsonFormat::detect("{\n\n  \"a\": 1\n\n}\n\n");
-
-        assert!(sp2.matches_text("{\n  \"name\": \"a\"\n}\n"));
-        assert!(!sp2.matches_text("{\n    \"name\": \"a\"\n}\n"));
-        assert!(!sp2.matches_text("{\n\t\"name\": \"a\"\n}\n"));
-        assert!(!sp2.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
-        assert!(!sp2.matches_text("{\"name\":\"a\"}"));
-        assert!(!sp2.matches_text("\u{feff}{\n  \"name\": \"a\"\n}\n"));
-        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}"));
-        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\r\n"));
-        assert!(!sp2.matches_text("{\n  \"name\": \"a\"\n}\n\n"));
-
-        assert!(tab.matches_text("{\n\t\"name\": \"a\"\n}\n"));
-        assert!(!tab.matches_text("{\n  \"name\": \"a\"\n}\n"));
-
-        assert!(crlf.matches_text("{\r\n  \"name\": \"a\"\r\n}\r\n"));
-        assert!(!crlf.matches_text("{\n  \"name\": \"a\"\n}\n"));
-
-        assert!(double_nl.matches_text("{\n\n  \"name\": \"a\"\n\n}\n\n"));
-        assert!(!double_nl.matches_text("{\n  \"name\": \"a\"\n}\n"));
-
-        // Mixed indentation and mixed line endings inside nested entries are detected too.
-        assert!(
-            sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
-        );
-        assert!(
-            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n\t\"\": {}\n  }\n}\n")
-        );
-        assert!(
-            !sp2.matches_text("{\n  \"name\": \"a\",\n  \"packages\": {\n      \"\": {}\n  }\n}\n")
-        );
-        assert!(
-            !sp2.matches_text("{\n  \"name\": \"a\",\r\n  \"packages\": {\n    \"\": {}\n  }\n}\n")
-        );
-        assert!(!crlf.matches_text(
-            "{\r\n  \"name\": \"a\",\n  \"packages\": {\r\n    \"\": {}\r\n  }\r\n}\r\n"
-        ));
-    }
-}
+mod tests;
