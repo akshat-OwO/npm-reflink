@@ -1,0 +1,377 @@
+use std::{collections::BTreeSet, io, path::PathBuf, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{
+    bin_links::BinLinksError,
+    build_cache::BuildCandidate,
+    cacache::CacacheError,
+    eligibility::{LockfileSave, Plan, PlannedNodeKind, group_reasons},
+    fast_path::{
+        git::{GitNodeRequest, GitPrepareRequest, GitProbeRequest},
+        materializer::DeferredTrash,
+        options::FastPathOptions,
+        prefetch::PrefetchRequest,
+        preflight::all_reasons_skipping,
+        publish::rollback::PublishedTree,
+        scripts::{BinPhase, PlannedScript, UnreviewedScript},
+    },
+    hidden_lockfile::HiddenLockfileError,
+    json_format::JsonFormat,
+    progress,
+    store::StoreError,
+};
+
+#[derive(Debug, Error)]
+pub enum FastPathError {
+    #[error("Package Store error: {0}")]
+    Store(#[from] Box<StoreError>),
+
+    #[error("Cacache Bridge error: {0}")]
+    Cacache(#[from] Box<CacacheError>),
+
+    #[error("Hidden Lockfile error: {0}")]
+    HiddenLockfile(#[from] HiddenLockfileError),
+
+    #[error("bin-links error: {0}")]
+    BinLinks(#[from] BinLinksError),
+
+    #[error("missing Store Entry for `{integrity}` at `{path}`")]
+    MissingStoreEntry { integrity: String, path: PathBuf },
+
+    #[error("failed to materialize `{package}` from `{src}` to `{dst}`: {source}")]
+    Materialize {
+        package: String,
+        src: PathBuf,
+        dst: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("Fast-Path filesystem operation `{operation}` failed on `{path}`: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<StoreError> for FastPathError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(Box::new(err))
+    }
+}
+
+impl From<CacacheError> for FastPathError {
+    fn from(err: CacacheError) -> Self {
+        Self::Cacache(Box::new(err))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastPathStatus {
+    Done,
+    Noop,
+    Fallback,
+    Git,
+    GitProbe,
+    Prefetch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deprecation {
+    pub id: String,
+    pub message: String,
+}
+
+pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
+    if plan.deprecations.is_empty() {
+        return Vec::new();
+    }
+    plan.nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+            ) && !node.in_bundle
+        })
+        .filter_map(|node| {
+            let message = plan
+                .deprecations
+                .get(plan.source_lockfile_path(&node.path))?;
+            let id = match &node.version {
+                Some(version) => format!("{}@{version}", node.name),
+                None => "undefined".to_owned(),
+            };
+            Some(Deprecation {
+                id,
+                message: message.clone(),
+            })
+        })
+        .collect()
+}
+
+fn default_color() -> bool {
+    true
+}
+
+fn default_progress() -> bool {
+    true
+}
+
+fn default_result_loglevel() -> String {
+    "notice".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastPathResult {
+    pub status: FastPathStatus,
+    pub reason: Option<String>,
+    pub added: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changed: usize,
+    pub elapsed_ms: u64,
+    pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_plan: Vec<PlannedScript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bin_phases: Vec<BinPhase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreviewed_scripts: Vec<UnreviewedScript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecations: Vec<Deprecation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_warnings: Vec<crate::eligibility::ConfigWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_trees: Vec<PublishedTree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_candidates: Vec<BuildCandidate>,
+    pub ignore_scripts: bool,
+    #[serde(default)]
+    pub foreground_scripts: bool,
+    pub silent: bool,
+    pub quiet: bool,
+    #[serde(default = "default_result_loglevel")]
+    pub loglevel: String,
+    #[serde(default = "default_color")]
+    pub color: bool,
+    #[serde(default = "default_progress")]
+    pub progress: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_report: Option<progress::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reason_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_nodes: Vec<GitNodeRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_probe: Vec<GitProbeRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_prepare: Vec<GitPrepareRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefetch: Vec<PrefetchRequest>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub early_staging: bool,
+    #[serde(skip)]
+    pub deferred_trash: Option<DeferredTrash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_save: Option<LockfileSave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_lockfile_save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_lockfile_format: Option<JsonFormat>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub post_resolve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ResultDiff>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultDiff {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub(crate) fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl FastPathResult {
+    pub(crate) fn done(
+        plan: &Plan,
+        added: usize,
+        elapsed: Duration,
+        scripts: Vec<String>,
+        script_plan: Vec<PlannedScript>,
+        unreviewed_scripts: Vec<UnreviewedScript>,
+    ) -> Self {
+        Self {
+            status: FastPathStatus::Done,
+            reason: None,
+            added,
+            removed: 0,
+            changed: 0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts,
+            script_plan,
+            bin_phases: Vec::new(),
+            unreviewed_scripts,
+            deprecations: Vec::new(),
+            engine_warnings: plan.engine_warnings.clone(),
+            config_warnings: plan.config_warnings.clone(),
+            published_trees: Vec::new(),
+            build_candidates: Vec::new(),
+            ignore_scripts: plan.ignore_scripts,
+            foreground_scripts: plan.foreground_scripts,
+            silent: plan.loglevel == "silent",
+            loglevel: plan.loglevel.clone(),
+            color: plan.color,
+            progress: plan.progress,
+            timing: plan.timing,
+            progress_report: None,
+            quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
+            script_shell: plan.script_shell.clone(),
+            reasons: Vec::new(),
+            reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
+            git_prepare: Vec::new(),
+            prefetch: Vec::new(),
+            early_staging: false,
+            deferred_trash: None,
+            lockfile_save: plan.lockfile_save.as_deref().cloned(),
+            hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
+        }
+    }
+
+    pub(crate) fn noop(
+        plan: &Plan,
+        elapsed: Duration,
+        scripts: Vec<String>,
+        script_plan: Vec<PlannedScript>,
+        unreviewed_scripts: Vec<UnreviewedScript>,
+    ) -> Self {
+        Self {
+            status: FastPathStatus::Noop,
+            reason: None,
+            added: 0,
+            removed: 0,
+            changed: 0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts,
+            script_plan,
+            bin_phases: Vec::new(),
+            unreviewed_scripts,
+            deprecations: Vec::new(),
+            engine_warnings: plan.engine_warnings.clone(),
+            config_warnings: plan.config_warnings.clone(),
+            published_trees: Vec::new(),
+            build_candidates: Vec::new(),
+            ignore_scripts: plan.ignore_scripts,
+            foreground_scripts: plan.foreground_scripts,
+            silent: plan.loglevel == "silent",
+            loglevel: plan.loglevel.clone(),
+            color: plan.color,
+            progress: plan.progress,
+            timing: plan.timing,
+            progress_report: None,
+            quiet: matches!(plan.loglevel.as_str(), "warn" | "error"),
+            script_shell: plan.script_shell.clone(),
+            reasons: Vec::new(),
+            reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
+            git_prepare: Vec::new(),
+            prefetch: Vec::new(),
+            early_staging: false,
+            deferred_trash: None,
+            lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
+            hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
+        }
+    }
+
+    pub(crate) fn fallback(reason: impl Into<String>, elapsed: Duration) -> Self {
+        Self {
+            status: FastPathStatus::Fallback,
+            reason: Some(reason.into()),
+            added: 0,
+            removed: 0,
+            changed: 0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            scripts: Vec::new(),
+            script_plan: Vec::new(),
+            bin_phases: Vec::new(),
+            unreviewed_scripts: Vec::new(),
+            deprecations: Vec::new(),
+            engine_warnings: Vec::new(),
+            config_warnings: Vec::new(),
+            published_trees: Vec::new(),
+            build_candidates: Vec::new(),
+            ignore_scripts: false,
+            foreground_scripts: false,
+            silent: false,
+            quiet: false,
+            loglevel: default_result_loglevel(),
+            color: true,
+            progress: true,
+            timing: false,
+            progress_report: None,
+            script_shell: None,
+            reasons: Vec::new(),
+            reason_count: 0,
+            git_nodes: Vec::new(),
+            git_probe: Vec::new(),
+            git_prepare: Vec::new(),
+            prefetch: Vec::new(),
+            early_staging: false,
+            deferred_trash: None,
+            lockfile_save: None,
+            hidden_lockfile_save: None,
+            hidden_lockfile_format: None,
+            post_resolve: false,
+            diff: None,
+        }
+    }
+
+    pub(crate) fn with_all_reasons(
+        mut self,
+        opts: &FastPathOptions,
+        owned: &BTreeSet<String>,
+    ) -> Self {
+        if opts.debug {
+            let reasons = all_reasons_skipping(opts, owned);
+            self.reason_count = reasons.len();
+            self.reasons = group_reasons(&reasons)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
+        self
+    }
+}

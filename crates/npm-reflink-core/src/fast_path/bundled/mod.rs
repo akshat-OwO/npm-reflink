@@ -1,0 +1,240 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use crate::{
+    bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
+    eligibility::{
+        NpmConfig, Plan, PlannedNode, PlannedNodeKind, evaluate_lockfile_raw, node_modules_depth,
+    },
+    fast_path::{
+        BUNDLED_MISMATCH_REASON,
+        options::{FastPathOptions, debug_log},
+        result::FastPathError,
+    },
+    lockfile::ProjectManifests,
+    store::{Integrity, StoreEntry},
+};
+
+pub(super) mod verify;
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "planning again needs the loaded project inputs and the resolved Store Entries"
+)]
+pub(crate) fn synthesize_omitted_bundles_into_plan(
+    opts: &FastPathOptions,
+    plan: &mut Plan,
+    lockfile_raw: &mut String,
+    entries: &BTreeMap<Integrity, StoreEntry>,
+    config: &NpmConfig,
+    manifests: &ProjectManifests<'_>,
+    argv: &[&str],
+) -> Result<Option<String>, FastPathError> {
+    let listed: BTreeSet<&str> = plan
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            PlannedNodeKind::Bundled { bundler, .. } => Some(bundler.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut bundler_dirs: BTreeMap<&str, &Path> = BTreeMap::new();
+    for node in &plan.nodes {
+        if node.has_bundle_dependencies
+            && !listed.contains(node.path.as_str())
+            && let PlannedNodeKind::Package { integrity, .. } = &node.kind
+            && let Some(entry) = entries.get(&Integrity::parse(integrity)?)
+        {
+            bundler_dirs.insert(node.path.as_str(), entry.path());
+        }
+    }
+    if bundler_dirs.is_empty() {
+        return Ok(None);
+    }
+    let synthesized = match synthesize_omitted_bundles(
+        plan,
+        lockfile_raw,
+        &bundler_dirs,
+        manifests.root.overrides.is_some(),
+    ) {
+        Synthesis::Unchanged => return Ok(None),
+        Synthesis::Fallback(reason) => return Ok(Some(reason)),
+        Synthesis::Lockfile(raw) => raw,
+    };
+    let replanned = match evaluate_lockfile_raw(
+        &opts.cwd,
+        "ci",
+        argv,
+        config,
+        manifests,
+        &synthesized,
+        &opts.env,
+        opts.home.as_deref(),
+        &opts.integrity_dirs(),
+    ) {
+        Ok(replanned) => replanned,
+        Err(reason) => {
+            return Ok(Some(format!(
+                "{BUNDLED_MISMATCH_REASON}: lockfile with the omitted bundled packages is \
+                 ineligible: {reason}"
+            )));
+        }
+    };
+    let index: BTreeMap<String, usize> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.path.clone(), idx))
+        .collect();
+    let mut bundled: Vec<PlannedNode> = Vec::new();
+    for node in replanned.nodes {
+        if let Some(existing) = index
+            .get(&node.path)
+            .and_then(|&idx| plan.nodes.get_mut(idx))
+        {
+            existing.optional_set = node.optional_set;
+        } else if matches!(node.kind, PlannedNodeKind::Bundled { .. }) {
+            bundled.push(node);
+        }
+    }
+    if opts.debug {
+        debug_log(format_args!(
+            "[npm-reflink] bundled packages missing from the lockfile: added {} from Store \
+             Entries",
+            bundled.len()
+        ));
+    }
+    plan.nodes.extend(bundled);
+    plan.nodes.sort_by(|a, b| {
+        node_modules_depth(&a.path)
+            .cmp(&node_modules_depth(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    *lockfile_raw = synthesized;
+    Ok(None)
+}
+
+pub(crate) struct DiskBundledPkg {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) bins: BTreeMap<String, String>,
+    pub(crate) has_install_script: bool,
+    pub(crate) meta: BTreeMap<&'static str, serde_json::Value>,
+}
+
+const BUNDLED_META_KEYS: &[&str] = &[
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "license",
+    "deprecated",
+    "workspaces",
+];
+
+pub(crate) fn is_truthy_meta_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64() != Some(0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(arr) => !arr.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+    }
+}
+
+pub(crate) fn extract_shrinkwrap_pkg_meta(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<&'static str, serde_json::Value> {
+    let mut out = BTreeMap::new();
+
+    let raw_bundle = obj
+        .get("bundleDependencies")
+        .or_else(|| obj.get("bundledDependencies"));
+    if let Some(bd) = raw_bundle {
+        let mut names: Vec<String> = match bd {
+            serde_json::Value::Bool(true) => obj
+                .get("dependencies")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default(),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            out.insert(
+                "bundleDependencies",
+                serde_json::Value::Array(
+                    names.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
+    }
+
+    if let Some(serde_json::Value::Object(deps)) = obj.get("dependencies") {
+        let opt_deps = obj
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object);
+        let filtered: serde_json::Map<String, serde_json::Value> = deps
+            .iter()
+            .filter(|(k, _)| opt_deps.is_none_or(|opt| !opt.contains_key(k.as_str())))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !filtered.is_empty() {
+            out.insert("dependencies", serde_json::Value::Object(filtered));
+        }
+    }
+
+    for &key in BUNDLED_META_KEYS {
+        if key == "dependencies" || key == "bundleDependencies" {
+            continue;
+        }
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        let normalized = match key {
+            "license" => {
+                if let Some(lic_type) = val
+                    .as_object()
+                    .and_then(|m| m.get("type"))
+                    .filter(|v| is_truthy_meta_value(v))
+                {
+                    lic_type.clone()
+                } else {
+                    val.clone()
+                }
+            }
+            "funding" => {
+                if let Some(url) = val.as_str().filter(|s| !s.is_empty()) {
+                    let mut m = serde_json::Map::new();
+                    m.insert("url".to_owned(), serde_json::Value::String(url.to_owned()));
+                    serde_json::Value::Object(m)
+                } else {
+                    val.clone()
+                }
+            }
+            _ => val.clone(),
+        };
+        if is_truthy_meta_value(&normalized) {
+            out.insert(key, normalized);
+        }
+    }
+
+    out
+}

@@ -1,0 +1,268 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bin_links::PlannedBinLink,
+    eligibility::{Plan, PlannedNode, PlannedNodeKind},
+    fast_path::result::FastPathError,
+    lockfile::Manifest,
+    policy::{Decision, Policy, ScriptPackage, SkipReason, trusted_display_identity},
+    store::{Integrity, Store, StoreEntry},
+};
+
+pub(super) mod plan;
+pub(super) mod rebuild_order;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LifecycleEvent {
+    Preinstall,
+    Prepare,
+    Install,
+    Postinstall,
+}
+
+impl LifecycleEvent {
+    pub(crate) fn from_event_name(name: &str) -> Option<Self> {
+        match name {
+            "preinstall" => Some(Self::Preinstall),
+            "prepare" => Some(Self::Prepare),
+            "install" => Some(Self::Install),
+            "postinstall" => Some(Self::Postinstall),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedScript {
+    pub location: String,
+    pub cwd_rel: String,
+    pub event: LifecycleEvent,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_workspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved_unset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_optional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_uncounted_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_remove_bins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinPhase {
+    pub before: usize,
+    pub links: Vec<PlannedBinLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEventCommand {
+    pub event: String,
+    pub cmd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreviewedScript {
+    pub location: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub scripts: Vec<ScriptEventCommand>,
+}
+
+pub(crate) fn linked_install_scripts(
+    plan: &Plan,
+    flagged: Option<&BTreeSet<String>>,
+    entries: &BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+) -> Result<BTreeMap<String, bool>, FastPathError> {
+    let Some(linked) = plan.linked.as_deref() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    let mut unpacked = Vec::new();
+    for node in &plan.nodes {
+        let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
+            continue;
+        };
+        let Some(source) = linked.source_lockfile_paths.get(&node.path) else {
+            continue;
+        };
+        let carried = flagged.map_or(node.mutable, |flagged| flagged.contains(source));
+        if carried {
+            out.insert(node.path.clone(), true);
+        } else {
+            unpacked.push((node.path.as_str(), integrity.as_str()));
+        }
+    }
+    let read: Vec<(String, bool)> = unpacked
+        .par_iter()
+        .map(|&(location, integrity)| {
+            let integrity = Integrity::parse(integrity).map_err(Box::new)?;
+            let entry =
+                entries
+                    .get(&integrity)
+                    .ok_or_else(|| FastPathError::MissingStoreEntry {
+                        integrity: integrity.to_string(),
+                        path: store.entry_path(&integrity),
+                    })?;
+            let path = entry.path().join("package.json");
+            let read_err = |source| FastPathError::Io {
+                operation: "read_store_package_json",
+                path: path.clone(),
+                source,
+            };
+            let bytes = fs::read(&path).map_err(read_err)?;
+            let pkg: UnpackedScripts = serde_json::from_slice(&bytes)
+                .map_err(|err| read_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+            Ok((
+                location.to_owned(),
+                unpacked_has_install_script(pkg.scripts.as_ref()),
+            ))
+        })
+        .collect::<Result<_, FastPathError>>()?;
+    out.extend(read);
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct UnpackedScripts {
+    #[serde(default)]
+    scripts: Option<serde_json::Value>,
+}
+
+fn unpacked_has_install_script(scripts: Option<&serde_json::Value>) -> bool {
+    let scripts = scripts.and_then(serde_json::Value::as_object);
+    ["preinstall", "install", "postinstall"]
+        .iter()
+        .any(|event| {
+            scripts
+                .and_then(|scripts| scripts.get(*event))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|script| !script.is_empty())
+        })
+}
+
+pub(crate) fn script_package_for_node(
+    node: &PlannedNode,
+    has_install_script: bool,
+) -> ScriptPackage<'_> {
+    let (resolved, is_workspace) = match &node.kind {
+        PlannedNodeKind::Package { resolved, .. } => (resolved.as_deref(), false),
+        PlannedNodeKind::Git { resolved, .. } => (Some(resolved.as_str()), false),
+        PlannedNodeKind::Bundled { resolved, .. } => (resolved.as_deref(), false),
+        PlannedNodeKind::Link { .. } => (None, true),
+    };
+    ScriptPackage {
+        path: &node.path,
+        name: &node.name,
+        version: node.version.as_deref(),
+        resolved,
+        is_workspace,
+        in_bundle: node.in_bundle,
+        has_install_script,
+    }
+}
+
+pub(crate) struct ResolvedPlanScripts {
+    pub(crate) scripts: Vec<String>,
+    pub(crate) script_plan: Vec<PlannedScript>,
+    pub(crate) bin_phases: Vec<BinPhase>,
+    pub(crate) unreviewed_scripts: Vec<UnreviewedScript>,
+    pub(crate) extra_mutable_paths: BTreeSet<String>,
+    pub(crate) planned_bins: Vec<PlannedBinLink>,
+}
+
+pub(crate) enum ScriptPlanOutcome {
+    Ready(ResolvedPlanScripts),
+    Fallback(String),
+}
+
+pub(crate) struct NodeScriptInfo<'a> {
+    pub(crate) location: String,
+    pub(crate) node: Option<&'a PlannedNode>,
+    pub(crate) cwd_rel: String,
+    pub(crate) is_workspace: bool,
+    pub(crate) events: Vec<(LifecycleEvent, String)>,
+}
+
+pub(crate) fn read_pkg_install_scripts(
+    dir: &Path,
+    include_prepare: bool,
+) -> Vec<(LifecycleEvent, String)> {
+    let manifest = fs::read_to_string(dir.join("package.json"))
+        .ok()
+        .and_then(|raw| Manifest::parse(&raw).ok().map(Manifest::into_owned))
+        .unwrap_or_default();
+    manifest
+        .resolve_install_scripts(dir, include_prepare)
+        .into_iter()
+        .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+        .collect()
+}
+
+pub(crate) fn make_unreviewed_entry(
+    pkg: &ScriptPackage<'_>,
+    events: &[(LifecycleEvent, String)],
+) -> UnreviewedScript {
+    let (name, version) = trusted_display_identity(pkg);
+    let scripts = events
+        .iter()
+        .map(|(ev, cmd)| {
+            let event = match ev {
+                LifecycleEvent::Preinstall => "preinstall",
+                LifecycleEvent::Prepare => "prepare",
+                LifecycleEvent::Install => "install",
+                LifecycleEvent::Postinstall => "postinstall",
+            };
+            ScriptEventCommand {
+                event: event.to_owned(),
+                cmd: cmd.clone(),
+            }
+        })
+        .collect();
+    UnreviewedScript {
+        location: pkg.path.to_owned(),
+        name,
+        version,
+        scripts,
+    }
+}
+
+pub(crate) fn decide_linked_workspace(
+    policy: &Policy,
+    npm_major: u32,
+    pkg: &ScriptPackage<'_>,
+) -> Decision {
+    match policy.decide(pkg) {
+        Decision::Run if npm_major >= 12 && !policy.dangerously_allow_all_scripts() => {
+            Decision::Skip(SkipReason::LinkedWorkspace)
+        }
+        decision => decision,
+    }
+}
