@@ -1,0 +1,319 @@
+use std::path::Path;
+
+use serde_json::{Map, Value};
+
+use super::{
+    top_entry::{PKG_ONLY_KEYS, raw::TopMembers},
+    *,
+};
+use crate::{
+    json_format::JsonFormat,
+    lockfile::{Lockfile, Manifest},
+};
+
+#[test]
+fn raw_top_entry_check_never_claims_an_entry_npm_rewrites() {
+    let unchanged = [
+        (
+            r#"{"name": "w", "version": "1.0.0", "license": "MIT", "funding": {"url": "https://f.example"}, "engines": {"node": ">=18"}, "description": "x y"}"#,
+            "{\n      \"name\": \"w\",\n      \"version\": \"1.0.0\",\n      \"dev\": true,\n      \"license\": \"MIT\",\n      \"funding\": {\n        \"url\": \"https://f.example\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    }",
+            Some("a"),
+        ),
+        (
+            r#"{"name": "a", "version": "1.0.0", "dependencies": {"x": "^1"}, "scripts": {"test": "t", "install": ""}}"#,
+            r#"{"version": "1.0.0", "dependencies": {"x": "^1"}}"#,
+            Some("a"),
+        ),
+        (
+            r#"{"version": "1.0.0", "funding": "https://f.example", "license": {"type": "MIT", "url": "u"}}"#,
+            r#"{"version": "1.0.0", "funding": {"url": "https://f.example"}, "license": "MIT"}"#,
+            Some("a"),
+        ),
+        (
+            r#"{"name": "a", "version": "1.0.0", "workspaces": ["packages/*"]}"#,
+            r#"{"name": "a", "version": "1.0.0", "workspaces": ["packages/*"]}"#,
+            None,
+        ),
+        (
+            r#"{"name": "@org/foo", "version": "1.0.0", "funding": "https://f.example", "scripts": {"install": "", "test": "t"}}"#,
+            r#"{"version": "1.0.0", "funding": { "url" : "https://f.example" }}"#,
+            Some("@org/foo"),
+        ),
+    ];
+    let full_check = [
+        (
+            r#"{"version": "1.0.0", "funding": "u"}"#,
+            r#"{"version": "1.0.0", "funding": "u"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+            r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": "MIT", "license": {"type": "ISC"}}"#,
+            r#"{"version": "1.0.0", "license": "MIT"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": {"type": ""}}"#,
+            r#"{"version": "1.0.0", "license": ""}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": {"type": "MIT"}}"#,
+            r#"{"version": "1.0.0", "license": "ISC"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "funding": ""}"#,
+            r#"{"version": "1.0.0", "funding": {"url": ""}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "funding": "u"}"#,
+            r#"{"version": "1.0.0", "funding": {"url": "u", "type": "x"}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "engines": {}}"#,
+            r#"{"version": "1.0.0", "engines": {}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "devDependencies": {}}"#,
+            r#"{"version": "1.0.0", "devDependencies": {}}"#,
+        ),
+        (r#"{"version": 1}"#, r#"{"version": 1}"#),
+        (
+            r#"{"name": "", "version": "1.0.0"}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"name": "a", "version": "1.0.0"}"#,
+            r#"{"name": "a", "version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"name": "\u0061", "version": "1.0.0"}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "scripts": {"postinstall": "x"}}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "scripts": "x"}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "bin": "cli.js"}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "directories": {"bin": "b"}}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0"}"#,
+            r#"{"version": "1.0.0", "resolved": "x"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0"}"#,
+            r#"{"version": "1.0.0", "license": "MIT"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": "MIT OR X"}"#,
+            r#"{"version": "1.0.0", "license": "MITOR X"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": "a\" b"}"#,
+            r#"{"version": "1.0.0", "license": "a\"b"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
+            r#"{"version": "1.0.0", "optionalDependencies": {"x": "1"}, "dependencies": {"x": "1"}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "license": "MIT"}"#,
+            r#"{"version": "1.0.0", "license": "ISC", "license": "MIT"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "funding": "u"}"#,
+            r#"{"version": "1.0.0", "funding": {"url": "u", "url": "u"}}"#,
+        ),
+        (
+            r#"{"name": "@org/foo", "version": "1.0.0"}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "scripts": {"install": "", "install": "x"}}"#,
+            r#"{"version": "1.0.0"}"#,
+        ),
+        (
+            r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+            r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+        ),
+        (
+            r#"{"version": "1.0.0"}"#,
+            r#"{"version": "1.0.0", "scripts": {"test": "t"}}"#,
+        ),
+    ];
+    let full = |pkg: &str, lock: &str, folder: Option<&str>| {
+        let manifest = Manifest::parse(pkg).unwrap();
+        let pkg: Map<String, Value> = serde_json::from_str(pkg).unwrap();
+        let lock: Map<String, Value> = serde_json::from_str(lock).unwrap();
+        let bin_dir = BinDir {
+            dir: Path::new("/nonexistent"),
+            step: &|| Some(BinDirStep::Glob),
+        };
+        top_entry_from_disk(pkg, &manifest, folder, &bin_dir, &lock)
+    };
+    for (pkg, lock, folder) in unchanged {
+        assert!(top_entry_unchanged(pkg, lock, folder), "{pkg}");
+        assert!(matches!(full(pkg, lock, folder), TopEntry::Same), "{pkg}");
+    }
+    for (pkg, lock) in full_check {
+        assert!(!top_entry_unchanged(pkg, lock, Some("a")), "{pkg} / {lock}");
+    }
+}
+
+#[test]
+fn raw_top_entry_check_defers_every_slot_the_full_check_rewrites() {
+    let full = |pkg: &str, lock: &str| {
+        let manifest = Manifest::parse(pkg).ok()?;
+        let pkg: Map<String, Value> = serde_json::from_str(pkg).ok()?;
+        let lock: Map<String, Value> = serde_json::from_str(lock).ok()?;
+        let bin_dir = BinDir {
+            dir: Path::new("/nonexistent"),
+            step: &|| Some(BinDirStep::Glob),
+        };
+        Some(top_entry_from_disk(
+            pkg,
+            &manifest,
+            Some("a"),
+            &bin_dir,
+            &lock,
+        ))
+    };
+    let mut checked = 0;
+    for key in TopMembers::KEYS {
+        for value in [r#""x""#, r#"{"k": "v"}"#, r#"["x"]"#] {
+            let member = format!(r#", "{key}": {value}"#);
+            let lock = format!(r#"{{"version": "1.0.0"{member}}}"#);
+            for pkg in [
+                r#"{"version": "1.0.0"}"#.to_owned(),
+                format!(r#"{{"version": "1.0.0"{member}}}"#),
+            ] {
+                let Some(outcome) = full(&pkg, &lock) else {
+                    continue;
+                };
+                checked += 1;
+                assert!(
+                    outcome == TopEntry::Same || !top_entry_unchanged(&pkg, &lock, Some("a")),
+                    "{pkg} / {lock}: {outcome:?}"
+                );
+            }
+        }
+    }
+    assert!(checked > TopMembers::KEYS.len() * 3, "{checked}");
+    for key in PKG_ONLY_KEYS {
+        let lock = format!(r#"{{"version": "1.0.0", "license": "MIT", "{key}": {{"k": "v"}}}}"#);
+        assert_eq!(
+            full(r#"{"version": "1.0.0", "license": "MIT"}"#, &lock),
+            Some(TopEntry::Rewritten(
+                serde_json::from_str(r#"{"version": "1.0.0", "license": "MIT"}"#).unwrap()
+            )),
+            "{key}"
+        );
+    }
+}
+
+fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
+    let lock = Lockfile::parse(raw).unwrap();
+    let pruned: BTreeSet<&str> = locs.iter().copied().collect();
+    let format = JsonFormat::default();
+    edit_lockfile_entries(
+        raw,
+        &pruned,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        lock.packages.as_ref().unwrap(),
+        &format,
+        format.matches_text(raw),
+    )
+}
+
+fn npm_text(value: &serde_json::Value) -> String {
+    format!("{}\n", serde_json::to_string_pretty(value).unwrap())
+}
+
+#[test]
+fn prunes_the_legacy_tree_and_drops_emptied_dependencies() {
+    let full = serde_json::json!({
+        "dependencies": {
+            "a": { "version": "file:packages/a", "requires": { "k": "1.0.0" },
+                   "dependencies": { "even": { "extraneous": true, "version": "1.0.0" } } },
+            "is-number": { "dependencies": { "odd": { "extraneous": true, "version": "3.0.1" } },
+                           "version": "7.0.0" },
+            "k": { "version": "1.0.0" }
+        },
+        "lockfileVersion": 2,
+        "packages": {
+            "": { "workspaces": ["packages/a"] },
+            "node_modules/a": { "link": true, "resolved": "packages/a" },
+            "node_modules/is-number": { "version": "7.0.0" },
+            "node_modules/is-number/node_modules/odd": { "extraneous": true, "version": "3.0.1" },
+            "node_modules/k": { "version": "1.0.0" },
+            "packages/a": { "version": "1.0.0" },
+            "packages/a/node_modules/even": { "extraneous": true, "version": "1.0.0" }
+        }
+    });
+    let mut expected = full.clone();
+    expected["dependencies"]["a"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dependencies");
+    expected["dependencies"]["is-number"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dependencies");
+    for loc in [
+        "node_modules/is-number/node_modules/odd",
+        "packages/a/node_modules/even",
+    ] {
+        expected["packages"].as_object_mut().unwrap().remove(loc);
+    }
+    let out = prune(
+        &npm_text(&full),
+        &[
+            "node_modules/is-number/node_modules/odd",
+            "packages/a/node_modules/even",
+        ],
+    )
+    .unwrap();
+    assert_eq!(out, npm_text(&expected));
+}
+
+#[test]
+fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
+    let raw = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"./cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"bin\": \"./run.js\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"bad\": \".\"\n      }\n    },\n    \"node_modules/x\": {\n      \"version\": \"1.0.0\",\n      \"extraneous\": true\n    }\n  }\n}\n";
+    let lock = Lockfile::parse(raw).unwrap();
+    let pruned: BTreeSet<&str> = ["node_modules/x"].into_iter().collect();
+    let mut bin_edits: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
+    bin_edits.insert(
+        "node_modules/a".to_owned(),
+        Some(BTreeMap::from([("a".to_owned(), "cli.mjs".to_owned())])),
+    );
+    bin_edits.insert(
+        "node_modules/b".to_owned(),
+        Some(BTreeMap::from([("b".to_owned(), "run.js".to_owned())])),
+    );
+    bin_edits.insert("node_modules/c".to_owned(), None);
+
+    let sp2 = JsonFormat::default();
+    let out = edit_lockfile_entries(
+        raw,
+        &pruned,
+        &bin_edits,
+        &BTreeMap::new(),
+        lock.packages.as_ref().unwrap(),
+        &sp2,
+        sp2.matches_text(raw),
+    )
+    .unwrap();
+    let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
+    assert_eq!(out, expected);
+}

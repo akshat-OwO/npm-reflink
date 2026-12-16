@@ -1,0 +1,242 @@
+mod json_scan;
+mod lockfile_edit;
+#[cfg(test)]
+mod tests;
+mod top_entry;
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+pub(crate) use top_entry::raw::json_tokens_eq;
+
+use self::json_scan::{Member, object_members, skip_ws};
+pub(crate) use self::{
+    lockfile_edit::{edit_lockfile_bins, edit_lockfile_entries, root_header_rewrite},
+    top_entry::{
+        BinDir, BinDirStep, TopEntry, top_entry_from_disk, top_entry_unchanged,
+        workspace_declares_bin,
+    },
+};
+use crate::{
+    eligibility::{parent_resolve_dir, resolve_link_target},
+    lockfile::LockfilePackage,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerOptionalRule {
+    Counts,
+    Ignored,
+}
+
+fn edges_out<'a>(
+    entry: &'a LockfilePackage<'a>,
+    is_top: bool,
+    legacy_peer_deps: bool,
+) -> BTreeMap<&'a str, bool> {
+    let mut edges: BTreeMap<&'a str, bool> = BTreeMap::new();
+    if !legacy_peer_deps {
+        for name in entry.peer_dependencies.keys() {
+            let peer_optional = entry
+                .peer_dependencies_meta
+                .get(name.as_ref())
+                .is_some_and(|m| m.optional);
+            edges.insert(name.as_ref(), peer_optional);
+        }
+    }
+    for name in entry
+        .dependencies
+        .keys()
+        .chain(entry.optional_dependencies.keys())
+    {
+        edges.insert(name.as_ref(), false);
+    }
+    if is_top {
+        for name in entry.dev_dependencies.keys() {
+            edges.insert(name.as_ref(), false);
+        }
+    }
+    edges
+}
+
+fn resolve_raw<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    from_loc: &str,
+    dep_name: &str,
+    candidate: &mut String,
+) -> Option<&'a str> {
+    let mut cur = from_loc;
+    loop {
+        candidate.clear();
+        if !cur.is_empty() {
+            candidate.push_str(cur);
+            candidate.push('/');
+        }
+        candidate.push_str("node_modules/");
+        candidate.push_str(dep_name);
+        if let Some((key, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(key.as_ref());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = parent_resolve_dir(cur);
+    }
+}
+
+pub(crate) fn computed_extraneous<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    rule: PeerOptionalRule,
+) -> BTreeSet<&'a str> {
+    fn reach<'a>(loc: &'a str, reached: &mut BTreeSet<&'a str>, queue: &mut Vec<&'a str>) {
+        if reached.insert(loc) {
+            queue.push(loc);
+        }
+    }
+
+    let mut reached: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: Vec<&'a str> = Vec::new();
+    let mut candidate = String::new();
+    reach("", &mut reached, &mut queue);
+    for (loc, entry) in packages {
+        if entry.link
+            && resolve_link_target(packages, entry).is_some_and(|t| workspace_paths.contains(t))
+            && loc
+                .strip_prefix("node_modules/")
+                .is_some_and(|name| !name.contains("/node_modules/"))
+        {
+            reach(loc.as_ref(), &mut reached, &mut queue);
+        }
+    }
+
+    while let Some(loc) = queue.pop() {
+        let Some(entry) = packages.get(loc) else {
+            continue;
+        };
+        if entry.link {
+            if let Some(target) = resolve_link_target(packages, entry) {
+                reach(target, &mut reached, &mut queue);
+            }
+            continue;
+        }
+        let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
+        for (name, peer_optional) in edges_out(entry, is_top, legacy_peer_deps) {
+            if peer_optional && rule == PeerOptionalRule::Ignored {
+                continue;
+            }
+            if let Some(target) = resolve_raw(packages, loc, name, &mut candidate) {
+                reach(target, &mut reached, &mut queue);
+            }
+        }
+    }
+
+    let mut kept: BTreeSet<&str> = BTreeSet::new();
+    for &loc in &reached {
+        let mut cur = loc;
+        while !cur.is_empty() && kept.insert(cur) {
+            cur = parent_resolve_dir(cur);
+        }
+    }
+    packages
+        .keys()
+        .map(AsRef::as_ref)
+        .filter(|loc| !loc.is_empty() && !kept.contains(loc))
+        .collect()
+}
+
+fn flagged<'a>(packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>) -> BTreeSet<&'a str> {
+    packages
+        .iter()
+        .filter(|(loc, entry)| !loc.is_empty() && entry.extraneous)
+        .map(|(loc, _)| loc.as_ref())
+        .collect()
+}
+
+pub(crate) fn orphaned<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+) -> Result<BTreeSet<&'a str>, (String, String)> {
+    let orphans: BTreeSet<&'a str> = flagged(packages)
+        .into_iter()
+        .filter(|loc| {
+            let parent = parent_resolve_dir(loc);
+            !parent.is_empty() && !packages.contains_key(parent)
+        })
+        .collect();
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if orphans.contains(loc) && entry.link {
+            return Err((loc.to_owned(), "the entry is a link".to_owned()));
+        }
+        if let Some(orphan) = orphans
+            .iter()
+            .find(|o| loc != **o && is_at_or_below(loc, o))
+        {
+            return Err((
+                (*orphan).to_owned(),
+                format!("its parent folder has no entry, and `{loc}` lies below it"),
+            ));
+        }
+    }
+    Ok(orphans)
+}
+
+pub(crate) type Unplanned<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>);
+
+pub(crate) fn pruned_locations<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    rules: &[PeerOptionalRule],
+) -> Result<Unplanned<'a>, (String, String)> {
+    let flagged = flagged(packages);
+    let orphans = orphaned(packages)?;
+    for &rule in rules {
+        let computed = computed_extraneous(packages, workspace_paths, legacy_peer_deps, rule);
+        if let Some(&loc) = computed.symmetric_difference(&flagged).next() {
+            let detail = if flagged.contains(loc) {
+                "npm finds a dependency on this entry, so it keeps it and clears the flag"
+            } else {
+                "nothing depends on this entry, so npm prunes it although the lockfile doesn't \
+                 mark it extraneous"
+            };
+            return Err((loc.to_owned(), detail.to_owned()));
+        }
+    }
+
+    let mut pruned: BTreeSet<&'a str> = BTreeSet::new();
+    for loc in packages.keys().map(AsRef::as_ref) {
+        if !orphans.contains(loc) && flagged.iter().any(|f| is_at_or_below(loc, f)) {
+            pruned.insert(loc);
+        }
+    }
+
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if pruned.contains(loc) && entry.link {
+            return Err((loc.to_owned(), "the entry is a link".to_owned()));
+        }
+        if pruned.contains(loc) && workspace_paths.contains(loc) {
+            return Err((loc.to_owned(), "the entry is a workspace".to_owned()));
+        }
+        if !pruned.contains(loc)
+            && let Some(target) = resolve_link_target(packages, entry)
+            && pruned.contains(target)
+        {
+            return Err((
+                target.to_owned(),
+                format!("the entry is the target of the link `{loc}`"),
+            ));
+        }
+    }
+    Ok((pruned, orphans))
+}
+
+fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
+    loc == ancestor
+        || loc
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}

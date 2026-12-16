@@ -1,0 +1,295 @@
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+use super::{
+    ExpectedEntry, has_any_non_dot_entry, integrity_matches, is_empty_tree_up_to_date,
+    mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries, workspace_entries_current,
+};
+use crate::{
+    bin_links::{plan_bin_links, relative_posix_path},
+    eligibility::{Plan, PlannedNodeKind, normalize_relpath},
+    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
+    lockfile::{Lockfile, ProjectManifests},
+};
+
+pub(super) fn is_hoisted_tree_up_to_date(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    entries_current: &mut bool,
+) -> bool {
+    if plan.nodes.is_empty() {
+        return is_empty_tree_up_to_date(cwd, manifests);
+    }
+
+    let root_nm = cwd.join("node_modules");
+    let Ok(nm_meta) = fs::symlink_metadata(&root_nm) else {
+        return false;
+    };
+    if !nm_meta.file_type().is_dir() {
+        return false;
+    }
+
+    let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let Ok(hidden_meta) = fs::symlink_metadata(&hidden_path) else {
+        return false;
+    };
+    if !hidden_meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(lock_mtime) = hidden_meta.modified() else {
+        return false;
+    };
+    let lock_deadline = lock_mtime + MTIME_JITTER;
+
+    if !mtime_not_newer(&nm_meta, lock_deadline) {
+        return false;
+    }
+
+    let Ok(raw_hidden) = fs::read_to_string(&hidden_path) else {
+        return false;
+    };
+    let Ok(hidden) = Lockfile::parse(&raw_hidden) else {
+        return false;
+    };
+    if hidden.lockfile_version != Some(3) {
+        return false;
+    }
+    let Some(hidden_pkgs) = hidden.packages.as_ref() else {
+        return false;
+    };
+    if hidden_pkgs.contains_key("") {
+        return false;
+    }
+
+    let mut workspace_targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for node in &plan.nodes {
+        let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
+            return false;
+        };
+        match &node.kind {
+            PlannedNodeKind::Package {
+                integrity,
+                resolved,
+                derived,
+            } => {
+                if entry.link || entry.in_bundle != node.in_bundle {
+                    return false;
+                }
+                if entry.version.as_deref() != node.version.as_deref() {
+                    return false;
+                }
+                if entry.resolved.as_deref() != resolved.as_deref() {
+                    return false;
+                }
+                let integrity_ok = match derived {
+                    Some(derived) => entry.integrity.as_deref() == derived.lockfile.as_deref(),
+                    None => integrity_matches(entry.integrity.as_deref(), integrity),
+                };
+                if !integrity_ok {
+                    return false;
+                }
+                if entry.normalized_bins(Some(&node.name)) != node.bins {
+                    return false;
+                }
+            }
+            PlannedNodeKind::Git {
+                resolved,
+                integrity,
+                ..
+            } => {
+                if entry.link
+                    || entry.in_bundle != node.in_bundle
+                    || entry.version.as_deref() != node.version.as_deref()
+                    || entry.resolved.as_deref() != Some(resolved.as_str())
+                    || entry.integrity.as_deref() != integrity.as_deref()
+                    || entry.normalized_bins(Some(&node.name)) != node.bins
+                {
+                    return false;
+                }
+            }
+            PlannedNodeKind::Bundled {
+                resolved,
+                integrity,
+                ..
+            } => {
+                if entry.link
+                    || !entry.in_bundle
+                    || entry.version.as_deref() != node.version.as_deref()
+                    || entry.resolved.as_deref() != resolved.as_deref()
+                    || entry.integrity.as_deref() != integrity.as_deref()
+                    || entry.normalized_bins(Some(&node.name)) != node.bins
+                {
+                    return false;
+                }
+            }
+            PlannedNodeKind::Link { link_target } => {
+                if !entry.link {
+                    return false;
+                }
+                let Some(entry_resolved) = entry.resolved.as_deref() else {
+                    return false;
+                };
+                if normalize_relpath(entry_resolved) != *link_target {
+                    return false;
+                }
+                workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+            }
+        }
+    }
+
+    let omitted_outside_nm: Vec<&str> = plan
+        .omitted
+        .iter()
+        .map(String::as_str)
+        .filter(|loc| {
+            !crate::eligibility::is_inside_node_modules(loc)
+                && !workspace_targets.contains_key(*loc)
+        })
+        .collect();
+
+    if hidden_pkgs.len()
+        != plan.nodes.len()
+            + workspace_targets.len()
+            + plan.orphaned_extraneous.len()
+            + omitted_outside_nm.len()
+        || !plan
+            .orphaned_extraneous
+            .iter()
+            .all(|loc| hidden_pkgs.contains_key(loc.as_str()))
+        || !omitted_outside_nm
+            .iter()
+            .all(|loc| hidden_pkgs.get(*loc).is_some_and(|e| !e.link))
+    {
+        return false;
+    }
+
+    for (&ws_target, &expected_ver) in &workspace_targets {
+        let Some(ws_entry) = hidden_pkgs.get(ws_target) else {
+            return false;
+        };
+        if ws_entry.link || ws_entry.version.as_deref() != expected_ver {
+            return false;
+        }
+        let ws_dir = cwd.join(ws_target);
+        let Ok(ws_meta) = fs::symlink_metadata(&ws_dir) else {
+            return false;
+        };
+        if !ws_meta.is_dir() || !mtime_not_newer(&ws_meta, lock_deadline) {
+            return false;
+        }
+    }
+
+    let mut expected_by_nm_dir: BTreeMap<String, BTreeMap<String, ExpectedEntry>> = BTreeMap::new();
+    expected_by_nm_dir.insert("node_modules".to_owned(), BTreeMap::new());
+    for ws_rel in manifests.workspaces.keys() {
+        expected_by_nm_dir.insert(format!("{ws_rel}/node_modules"), BTreeMap::new());
+    }
+
+    for node in &plan.nodes {
+        let Some((nm_dir, entry_name)) = split_nm_dir_and_entry(&node.path) else {
+            return false;
+        };
+        let expected = match &node.kind {
+            PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. } => ExpectedEntry::Dir,
+            PlannedNodeKind::Link { link_target } => {
+                let parent = node.path.rsplit_once('/').map_or("", |(p, _)| p);
+                ExpectedEntry::Symlink(relative_posix_path(parent, link_target))
+            }
+        };
+        expected_by_nm_dir
+            .entry(nm_dir.to_owned())
+            .or_default()
+            .insert(entry_name.to_owned(), expected);
+    }
+
+    for (nm_rel, expected_entries) in &expected_by_nm_dir {
+        let nm_abs = cwd.join(nm_rel);
+        if expected_entries.is_empty() {
+            match fs::symlink_metadata(&nm_abs) {
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
+                        return false;
+                    }
+                    if has_any_non_dot_entry(&nm_abs).unwrap_or(true) {
+                        return false;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+            continue;
+        }
+
+        if !verify_nm_dir_entries(&nm_abs, expected_entries, lock_deadline) {
+            return false;
+        }
+    }
+
+    for node in &plan.nodes {
+        if matches!(
+            node.kind,
+            PlannedNodeKind::Package { .. }
+                | PlannedNodeKind::Git { .. }
+                | PlannedNodeKind::Bundled { .. }
+        ) {
+            let pkg_abs = cwd.join(&node.path);
+            let nested_nm_rel = format!("{}/node_modules", node.path);
+            if !expected_by_nm_dir.contains_key(&nested_nm_rel) {
+                let nested_nm_abs = pkg_abs.join("node_modules");
+                if fs::symlink_metadata(&nested_nm_abs).is_ok()
+                    && has_any_non_dot_entry(&nested_nm_abs).unwrap_or(true)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let Ok(planned_bins) = plan_bin_links(plan) else {
+        return false;
+    };
+    for bin in &planned_bins {
+        if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
+            continue;
+        }
+        if bin.workspace_target.is_some() {
+            return false;
+        }
+        if fs::symlink_metadata(cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg)).is_ok() {
+            return false;
+        }
+    }
+
+    if !plan.workspace_link_bins.is_empty() {
+        for node in &plan.nodes {
+            if !matches!(node.kind, PlannedNodeKind::Link { .. }) {
+                continue;
+            }
+            let Some(ws) = plan.workspace_link_bins.get(&node.path) else {
+                continue;
+            };
+            let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
+                continue;
+            };
+            if ws.linked {
+                continue;
+            }
+            if ws
+                .bins
+                .keys()
+                .any(|name| fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_err())
+            {
+                return false;
+            }
+        }
+    }
+
+    if !raw_bin_diff_paths_exist(cwd, &plan.raw_bin_diff_checks, false) {
+        return false;
+    }
+
+    *entries_current = workspace_entries_current(&hidden, plan);
+    true
+}

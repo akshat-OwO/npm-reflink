@@ -1,0 +1,271 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+use super::{assert_no_newer, bins_in_place, check_plan_supported, is_unchanged};
+use crate::{
+    bin_links::plan_bin_links,
+    eligibility::{Plan, PlannedNode, PlannedNodeKind},
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER, split_nm_dir_and_entry},
+    lockfile::{Lockfile, LockfilePackage},
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reconcile {
+    pub added: BTreeSet<String>,
+    pub changed: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+    pub retired_bins: BTreeSet<String>,
+    pub relinked: BTreeSet<String>,
+    pub rewritten: BTreeSet<String>,
+}
+
+impl Reconcile {
+    pub fn materialized(&self) -> BTreeSet<&str> {
+        self.added
+            .iter()
+            .chain(&self.changed)
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn staged(&self) -> BTreeSet<&str> {
+        let mut all = self.materialized();
+        for loc in &self.relinked {
+            all.remove(loc.as_str());
+        }
+        all
+    }
+
+    pub fn top_materialized(&self) -> Vec<&str> {
+        let all = self.staged();
+        all.iter()
+            .copied()
+            .filter(|loc| !has_ancestor_in(loc, &all))
+            .collect()
+    }
+
+    pub fn top_removed(&self) -> Vec<&str> {
+        let gone: BTreeSet<&str> = self
+            .removed
+            .iter()
+            .chain(&self.changed)
+            .map(String::as_str)
+            .collect();
+        self.removed
+            .iter()
+            .map(String::as_str)
+            .filter(|loc| !has_ancestor_in(loc, &gone))
+            .collect()
+    }
+}
+
+fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
+    let mut rest = loc;
+    while let Some(idx) = crate::eligibility::rfind_nm_sep(rest) {
+        rest = &rest[..idx];
+        if set.contains(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
+    check_plan_supported(plan)?;
+    if plan.is_linked() {
+        return Err("install-strategy=linked updates through `plan_linked_reconcile`".to_owned());
+    }
+    if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
+        return Err("node_modules is not a folder".to_owned());
+    }
+
+    let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
+    let meta = fs::symlink_metadata(&hidden_path)
+        .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("node_modules/.package-lock.json is not a file".to_owned());
+    }
+    let deadline = meta
+        .modified()
+        .map_err(|_| "the Hidden Lockfile has no mtime".to_owned())?
+        + MTIME_JITTER;
+    let raw = fs::read_to_string(&hidden_path)
+        .map_err(|_| "the Hidden Lockfile can't be read".to_owned())?;
+    let hidden =
+        Lockfile::parse(&raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
+    if hidden.lockfile_version.is_none_or(|v| v < 3) {
+        return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
+    }
+    let Some(old) = hidden.packages.as_ref() else {
+        return Err("the Hidden Lockfile has no packages".to_owned());
+    };
+    if old.contains_key("") {
+        return Err("the Hidden Lockfile has a root entry".to_owned());
+    }
+    if let Some((loc, _)) = old.iter().find(|(_, entry)| entry.in_bundle) {
+        return Err(format!("`{loc}` is a bundled dependency"));
+    }
+    let desired: BTreeMap<&str, &PlannedNode> = plan
+        .nodes
+        .iter()
+        .map(|node| (node.path.as_str(), node))
+        .collect();
+    let workspace_targets: BTreeSet<&str> = plan
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            PlannedNodeKind::Link { link_target } => Some(link_target.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let orphans: BTreeSet<&str> = plan
+        .orphaned_extraneous
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut delta = Reconcile::default();
+    for (loc, entry) in old {
+        let loc = loc.as_ref();
+        if desired.contains_key(loc) || workspace_targets.contains(loc) || orphans.contains(loc) {
+            continue;
+        }
+        if !loc.split('/').any(|seg| seg == "node_modules") {
+            return Err(format!("workspace `{loc}` is no longer in the tree"));
+        }
+        if entry.link {
+            return Err(format!("link `{loc}` is no longer in the tree"));
+        }
+        delta.removed.insert(loc.to_owned());
+    }
+    for target in &workspace_targets {
+        if !old.contains_key(*target) {
+            return Err(format!("workspace `{target}` is new"));
+        }
+    }
+
+    plan_bin_links(plan).map_err(|err| err.to_string())?;
+    let mut kept: BTreeSet<&str> = BTreeSet::new();
+    for (loc, node) in &desired {
+        let Some(entry) = old.get(*loc) else {
+            delta.added.insert((*loc).to_owned());
+            continue;
+        };
+        if is_unchanged(entry, node) && bins_in_place(cwd, plan, node) {
+            kept.insert(loc);
+        } else {
+            delta.changed.insert((*loc).to_owned());
+        }
+    }
+    for node in desired.values() {
+        let PlannedNodeKind::Link { link_target } = &node.kind else {
+            continue;
+        };
+        let loc = node.path.as_str();
+        if delta.added.contains(loc) {
+            return Err(format!("link `{loc}` is new"));
+        }
+        if delta.changed.contains(loc) {
+            let relink = relink_in_place(cwd, old, node, link_target)?;
+            delta.retired_bins.extend(relink.retired_bins);
+            if relink.rewrite {
+                delta.rewritten.insert(loc.to_owned());
+            }
+            delta.relinked.insert(loc.to_owned());
+        }
+    }
+
+    let replaced: BTreeSet<&str> = delta
+        .changed
+        .iter()
+        .chain(&delta.removed)
+        .map(String::as_str)
+        .collect();
+    if let Some(loc) = kept.iter().find(|loc| has_ancestor_in(loc, &replaced)) {
+        return Err(format!(
+            "`{loc}` is kept inside a package that changes or goes"
+        ));
+    }
+
+    for loc in &replaced {
+        if has_ancestor_in(loc, &replaced) || delta.relinked.contains(*loc) {
+            continue;
+        }
+        let (Some(entry), Some((nm_dir, name))) = (old.get(*loc), split_nm_dir_and_entry(loc))
+        else {
+            continue;
+        };
+        for bin_name in entry.normalized_bins(Some(name)).keys() {
+            delta
+                .retired_bins
+                .insert(format!("{nm_dir}/.bin/{bin_name}"));
+        }
+    }
+
+    if delta.added.is_empty() && delta.changed.is_empty() && delta.removed.is_empty() {
+        return Err("nothing to change, but the tree isn't up to date".to_owned());
+    }
+    if !assert_no_newer(cwd, old, deadline) {
+        return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
+    }
+    Ok(delta)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Relink {
+    pub(super) retired_bins: Vec<String>,
+    pub(super) rewrite: bool,
+}
+
+pub(super) fn relink_in_place(
+    cwd: &Path,
+    old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
+    node: &PlannedNode,
+    link_target: &str,
+) -> Result<Relink, String> {
+    let loc = node.path.as_str();
+    let changes = || format!("link `{loc}` changes");
+    if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
+        return Err(changes());
+    }
+    let (Some(target_entry), Some((nm_dir, name))) =
+        (old.get(link_target), split_nm_dir_and_entry(loc))
+    else {
+        return Err(changes());
+    };
+    let hidden_bins = target_entry.normalized_bins(Some(name));
+    let names: BTreeSet<&String> = hidden_bins.keys().chain(node.bins.keys()).collect();
+    let mut retired = Vec::new();
+    for bin in names {
+        let path = format!("{nm_dir}/.bin/{bin}");
+        let in_both = hidden_bins.contains_key(bin) && node.bins.contains_key(bin);
+        if !in_both && fs::symlink_metadata(cwd.join(&path)).is_ok() {
+            return Err(format!(
+                "link `{loc}` may or may not retire `{path}`, which exists"
+            ));
+        }
+        retired.push(path);
+    }
+    let is_symlink = fs::symlink_metadata(cwd.join(loc)).is_ok_and(|m| m.file_type().is_symlink());
+    let resolves = match (
+        fs::canonicalize(cwd.join(loc)),
+        fs::canonicalize(cwd.join(link_target)),
+    ) {
+        (Ok(live), Ok(target)) => live == target,
+        _ => false,
+    };
+    if !is_symlink || !resolves {
+        return Err(format!("link `{loc}` doesn't point at `{link_target}`"));
+    }
+    let parent = loc.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let expected = crate::bin_links::relative_posix_path(parent, link_target);
+    let rewrite = !fs::read_link(cwd.join(loc))
+        .is_ok_and(|text| text.as_os_str() == std::ffi::OsStr::new(&expected));
+    Ok(Relink {
+        retired_bins: retired,
+        rewrite,
+    })
+}

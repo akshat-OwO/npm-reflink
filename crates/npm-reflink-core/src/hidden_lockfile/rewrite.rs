@@ -1,0 +1,93 @@
+use std::{fs, io, path::Path, time::SystemTime};
+
+use serde_json::Value;
+
+use crate::{
+    eligibility::Plan,
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_REL, HiddenLockfileError, SW_KEY_ORDER, hidden_lockfile_format,
+        hidden_lockfile_needs_format, is_tree_up_to_date, stringify_nice,
+    },
+    json_format::JsonFormat,
+    lockfile::ProjectManifests,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenLockfileRewrite {
+    Rewritten,
+    AlreadyCurrent,
+    TreeChanged,
+}
+
+pub fn rewrite_hidden_lockfile_format(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> Result<HiddenLockfileRewrite, HiddenLockfileError> {
+    if !is_tree_up_to_date(cwd, plan, manifests) {
+        return Ok(HiddenLockfileRewrite::TreeChanged);
+    }
+    if !hidden_lockfile_needs_format(cwd, plan, manifests)? {
+        return Ok(HiddenLockfileRewrite::AlreadyCurrent);
+    }
+    let path = cwd.join(HIDDEN_LOCKFILE_REL);
+    let io_err = |operation, source| HiddenLockfileError::Io {
+        operation,
+        path: path.clone(),
+        source,
+    };
+    let text = fs::read_to_string(&path).map_err(|err| io_err("read", err))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|source| HiddenLockfileError::ParseExisting {
+            path: path.clone(),
+            source,
+        })?;
+    let rendered = stringify_nice(
+        &value,
+        SW_KEY_ORDER,
+        &hidden_lockfile_format(plan, manifests),
+    )?;
+    replace_file(&path, &rendered).map_err(|err| io_err("replace", err))?;
+    Ok(HiddenLockfileRewrite::Rewritten)
+}
+
+pub(super) static REPLACE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn replace_file(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let permissions = fs::metadata(path)?.permissions();
+    let tmp = path.with_file_name(format!(
+        ".npm-reflink-hidden-lockfile-{}-{}.tmp",
+        std::process::id(),
+        REPLACE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let published = (|| {
+        file.write_all(content.as_bytes())?;
+        file.set_permissions(permissions)?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(err) = published {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    file.set_modified(SystemTime::now())
+}
+
+pub(super) fn starts_in_format(path: &Path, format: &JsonFormat) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let newline = format.newline();
+    let expected = format!("{{{newline}{}\"", format.indent().replace('\n', newline));
+    let mut head = vec![0; expected.len()];
+    match fs::File::open(path)?.read_exact(&mut head) {
+        Ok(()) => Ok(head == expected.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err),
+    }
+}

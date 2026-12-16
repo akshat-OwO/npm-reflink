@@ -1,0 +1,316 @@
+mod bin;
+mod borrowed;
+mod fields;
+mod manifest;
+mod ordered_json;
+#[cfg(test)]
+mod tests;
+mod workspaces;
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use self::{
+    bin::deserialize_present_bin,
+    manifest::own_cow_map,
+    ordered_json::{is_array_index, is_top_location},
+};
+pub use self::{
+    bin::{BinField, BinNormalization, classify_bin_field, normalize_bin_field},
+    fields::{BundleDependencies, EnginesField, LicenseField, StringOrList, WorkspacesField},
+    manifest::{INSTALL_LIFECYCLE_SCRIPT_EVENTS, Manifest, ProjectManifests, name_from_folder},
+    ordered_json::OrderedJson,
+};
+pub(crate) use self::{
+    manifest::location_folder_name,
+    workspaces::{
+        matches_workspace_patterns, parse_workspace_patterns, workspace_pattern_supported,
+    },
+};
+
+#[derive(Debug, Error)]
+pub enum LockfileError {
+    #[error("failed to read `{path}`: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to parse JSON{}: {source}", path.as_ref().map(|p| format!(" `{}`", p.display())).unwrap_or_default())]
+    Parse {
+        path: Option<PathBuf>,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("workspace discovery error: {message}")]
+    WorkspaceDiscovery { message: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(bound(deserialize = "'de: 'a"), from = "LockfileWire<'a>")]
+pub struct Lockfile<'a> {
+    pub name: Option<Cow<'a, str>>,
+
+    pub version: Option<Cow<'a, str>>,
+
+    #[serde(rename = "lockfileVersion")]
+    pub lockfile_version: Option<u32>,
+
+    pub packages: Option<BTreeMap<Cow<'a, str>, LockfilePackage<'a>>>,
+
+    #[serde(skip)]
+    pub(crate) package_order: Vec<Cow<'a, str>>,
+
+    #[serde(skip)]
+    pub(crate) top_entry_text: BTreeMap<Cow<'a, str>, &'a str>,
+}
+
+impl PartialEq for Lockfile<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.version == other.version
+            && self.lockfile_version == other.lockfile_version
+            && self.packages == other.packages
+    }
+}
+
+impl Eq for Lockfile<'_> {}
+
+type PackagesWire<'a> = (
+    BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    Vec<Cow<'a, str>>,
+    BTreeMap<Cow<'a, str>, &'a str>,
+);
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct LockfileWire<'a> {
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    name: Option<Cow<'a, str>>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    version: Option<Cow<'a, str>>,
+
+    #[serde(default, rename = "lockfileVersion")]
+    lockfile_version: Option<u32>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_packages_map")]
+    packages: Option<PackagesWire<'a>>,
+}
+
+impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
+    fn from(wire: LockfileWire<'a>) -> Self {
+        let (packages, package_order, top_entry_text) = match wire.packages {
+            Some((packages, order, top)) => (Some(packages), order, top),
+            None => (None, Vec::new(), BTreeMap::new()),
+        };
+        Self {
+            name: wire.name,
+            version: wire.version,
+            lockfile_version: wire.lockfile_version,
+            packages,
+            package_order,
+            top_entry_text,
+        }
+    }
+}
+
+impl<'a> Lockfile<'a> {
+    pub fn parse(input: &'a str) -> Result<Self, LockfileError> {
+        serde_json::from_str(input).map_err(|source| LockfileError::Parse { path: None, source })
+    }
+
+    pub fn parse_with_path(
+        input: &'a str,
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, LockfileError> {
+        serde_json::from_str(input).map_err(|source| LockfileError::Parse {
+            path: Some(path.into()),
+            source,
+        })
+    }
+
+    pub fn root_package(&self) -> Option<&LockfilePackage<'a>> {
+        self.packages.as_ref()?.get("")
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+pub struct LockfilePackage<'a> {
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    pub name: Option<Cow<'a, str>>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    pub version: Option<Cow<'a, str>>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    pub resolved: Option<Cow<'a, str>>,
+
+    #[serde(default, deserialize_with = "borrowed::opt_cow")]
+    pub integrity: Option<Cow<'a, str>>,
+
+    #[serde(default)]
+    pub link: bool,
+
+    #[serde(default)]
+    pub dev: bool,
+
+    #[serde(default)]
+    pub optional: bool,
+
+    #[serde(default, rename = "devOptional")]
+    pub dev_optional: bool,
+
+    #[serde(default)]
+    pub peer: bool,
+
+    #[serde(default)]
+    pub extraneous: bool,
+
+    #[serde(default, rename = "inBundle")]
+    pub in_bundle: bool,
+
+    #[serde(default, rename = "hasShrinkwrap")]
+    pub has_shrinkwrap: bool,
+
+    #[serde(default, rename = "hasInstallScript")]
+    pub has_install_script: bool,
+
+    #[serde(default, deserialize_with = "deserialize_present_bin")]
+    pub bin: Option<BinField<'a>>,
+
+    #[serde(default)]
+    pub os: Option<StringOrList<'a>>,
+
+    #[serde(default)]
+    pub cpu: Option<StringOrList<'a>>,
+
+    #[serde(default)]
+    pub libc: Option<StringOrList<'a>>,
+
+    #[serde(default)]
+    pub engines: Option<EnginesField<'a>>,
+
+    #[serde(default)]
+    pub license: Option<LicenseField<'a>>,
+
+    #[serde(default)]
+    pub workspaces: Option<WorkspacesField<'a>>,
+
+    #[serde(default, deserialize_with = "borrowed::cow_map")]
+    pub dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+
+    #[serde(
+        default,
+        rename = "devDependencies",
+        deserialize_with = "borrowed::cow_map"
+    )]
+    pub dev_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+
+    #[serde(
+        default,
+        rename = "optionalDependencies",
+        deserialize_with = "borrowed::cow_map"
+    )]
+    pub optional_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+
+    #[serde(
+        default,
+        rename = "peerDependencies",
+        deserialize_with = "borrowed::cow_map"
+    )]
+    pub peer_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+
+    #[serde(
+        default,
+        rename = "peerDependenciesMeta",
+        deserialize_with = "borrowed::cow_keyed_map"
+    )]
+    pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
+
+    #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
+    pub bundle_dependencies: Option<BundleDependencies<'a>>,
+
+    #[serde(
+        default,
+        rename = "packageExtensionsHash",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions_hash: Option<serde_json::Value>,
+
+    #[serde(
+        default,
+        rename = "npmExtensionHash",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub npm_extension_hash: Option<serde_json::Value>,
+
+    #[serde(
+        default,
+        rename = "packageExtensionsApplied",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_extensions_applied: Option<serde_json::Value>,
+
+    #[serde(
+        default,
+        rename = "npmExtensionApplied",
+        deserialize_with = "borrowed::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub npm_extension_applied: Option<serde_json::Value>,
+
+    #[serde(
+        default,
+        deserialize_with = "borrowed::tolerant_opt_cow",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deprecated: Option<Cow<'a, str>>,
+}
+
+impl<'a> LockfilePackage<'a> {
+    pub fn normalized_bins(&self, fallback_pkg_name: Option<&str>) -> BTreeMap<String, String> {
+        let pkg_name = self.name.as_deref().or(fallback_pkg_name);
+        match &self.bin {
+            Some(bin) => normalize_bin_field(bin, pkg_name),
+            None => BTreeMap::new(),
+        }
+    }
+
+    pub fn classify_bin(&self, fallback_pkg_name: Option<&str>) -> BinNormalization {
+        let pkg_name = self.name.as_deref().or(fallback_pkg_name);
+        classify_bin_field(self.bin.as_ref(), pkg_name)
+    }
+
+    pub fn has_bundle_dependencies(&self) -> bool {
+        self.bundle_dependencies
+            .as_ref()
+            .is_some_and(|bd| bd.is_non_empty(&self.dependencies))
+    }
+
+    pub fn normalized_bundle_dependencies(&self) -> BTreeSet<String> {
+        self.bundle_dependencies
+            .as_ref()
+            .map(|bd| bd.normalized_names(&self.dependencies))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PeerDependencyMeta {
+    #[serde(default)]
+    pub optional: bool,
+}

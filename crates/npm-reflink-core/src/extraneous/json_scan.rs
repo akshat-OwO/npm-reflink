@@ -1,0 +1,99 @@
+pub(super) struct Member {
+    pub(super) key: String,
+    pub(super) key_start: usize,
+    pub(super) value_start: usize,
+    pub(super) value_end: usize,
+}
+
+pub(super) fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b
+        .get(i)
+        .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        i += 1;
+    }
+    i
+}
+
+fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
+    let mut j = i + 1;
+    while let Some(&c) = b.get(j) {
+        match c {
+            b'"' => return Ok(j + 1),
+            b'\\' => j += 2,
+            _ => j += 1,
+        }
+    }
+    Err("unterminated string in the lockfile".to_owned())
+}
+
+fn scan_value(b: &[u8], i: usize) -> Result<usize, String> {
+    match b.get(i) {
+        Some(b'"') => scan_string(b, i),
+        Some(b'{') => object_members(b, i).map(|(_, end)| end),
+        Some(b'[') => {
+            let mut j = skip_ws(b, i + 1);
+            if b.get(j) == Some(&b']') {
+                return Ok(j + 1);
+            }
+            loop {
+                j = skip_ws(b, scan_value(b, j)?);
+                match b.get(j) {
+                    Some(b',') => j = skip_ws(b, j + 1),
+                    Some(b']') => return Ok(j + 1),
+                    _ => return Err("malformed array in the lockfile".to_owned()),
+                }
+            }
+        }
+        Some(_) => {
+            let mut j = i;
+            while b
+                .get(j)
+                .is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                j += 1;
+            }
+            if j == i {
+                return Err("malformed value in the lockfile".to_owned());
+            }
+            Ok(j)
+        }
+        None => Err("truncated lockfile".to_owned()),
+    }
+}
+
+pub(super) fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
+    let mut members = Vec::new();
+    let mut j = skip_ws(b, i + 1);
+    if b.get(j) == Some(&b'}') {
+        return Ok((members, j + 1));
+    }
+    loop {
+        if b.get(j) != Some(&b'"') {
+            return Err("malformed object key in the lockfile".to_owned());
+        }
+        let key_end = scan_string(b, j)?;
+        let key: String = std::str::from_utf8(&b[j..key_end])
+            .ok()
+            .and_then(|k| serde_json::from_str(k).ok())
+            .ok_or("malformed object key in the lockfile")?;
+        let colon = skip_ws(b, key_end);
+        if b.get(colon) != Some(&b':') {
+            return Err("malformed object in the lockfile".to_owned());
+        }
+        let value_start = skip_ws(b, colon + 1);
+        let value_end = scan_value(b, value_start)?;
+        members.push(Member {
+            key,
+            key_start: j,
+            value_start,
+            value_end,
+        });
+        j = skip_ws(b, value_end);
+        match b.get(j) {
+            Some(b',') => j = skip_ws(b, j + 1),
+            Some(b'}') => return Ok((members, j + 1)),
+            _ => return Err("malformed object in the lockfile".to_owned()),
+        }
+    }
+}
