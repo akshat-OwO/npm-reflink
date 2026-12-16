@@ -28,6 +28,10 @@ packument-index/validate.cjs
 packument-index/indexed-packument.cjs
 resolution-prefetch/wrappers.cjs
 packument-index/hook-setup.cjs
+packument-index/response-helpers.cjs
+packument-index/cold-ingest.cjs
+packument-index/wrap-pick.cjs
+packument-index/wrap-fetch.cjs
 extract-hook/install.cjs
 entry/main.cjs
 exports.cjs
