@@ -33,5 +33,16 @@ packument-index/cold-ingest.cjs
 packument-index/wrap-pick.cjs
 packument-index/wrap-fetch.cjs
 extract-hook/install.cjs
+extract-hook/client.cjs
+extract-hook/run-script.cjs
+extract-hook/fix-bin.cjs
+extract-hook/build-ideal-tree.cjs
+extract-hook/interrupt.cjs
+extract-hook/rebuild.cjs
+extract-hook/reify.cjs
+extract-hook/post-resolve-try.cjs
+extract-hook/post-resolve-run.cjs
+extract-hook/git-extract.cjs
+extract-hook/extract.cjs
 entry/main.cjs
 exports.cjs
