@@ -3143,12 +3143,15 @@ fn hook_unknown_config_warnings_match_npm() {
 
     // `ini` moves `[dotted.section]` under a new top-level `dotted`, after `plain-section`, and
     // keeps `[escaped\.section]` as the key `escaped.section`. `[a.b.c]` nests beside the `null`
-    // in `[unrelated]`, which doesn't throw. Sections go last: keys after one belong to it.
+    // in `[unrelated]`, which doesn't throw. `[unrelated.custom.0]` replaces an array element,
+    // and `[sparse]` leaves holes in the unknown `sparse`. Sections go last: keys after one
+    // belong to it.
     let default_npmrc = if has_validate_cli {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
          silent=true\n\
+         sparse[]=a\n\
          shrinkwrap=false\n\
          [dotted.section]\n\
          x=1\n\
@@ -3156,19 +3159,28 @@ fn hook_unknown_config_warnings_match_npm() {
          [escaped\\.section]\n\
          [unrelated]\n\
          x=null\n\
-         [a.b.c]\n"
+         custom[]=a\n\
+         [a.b.c]\n\
+         [unrelated.custom.0]\n\
+         [sparse]\n\
+         3=b\n"
     } else {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
          silent=true\n\
+         sparse[]=a\n\
          [dotted.section]\n\
          x=1\n\
          [plain-section]\n\
          [escaped\\.section]\n\
          [unrelated]\n\
          x=null\n\
-         [a.b.c]\n"
+         custom[]=a\n\
+         [a.b.c]\n\
+         [unrelated.custom.0]\n\
+         [sparse]\n\
+         3=b\n"
     };
 
     type Steps<'a> = &'a [(&'a [&'a str], &'a str)];

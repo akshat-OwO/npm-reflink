@@ -7073,6 +7073,9 @@ enum IniValue {
     Null,
     String(String),
     Array(Vec<IniScalar>),
+    /// An array with a hole or an object or array element, which a section or an index key
+    /// writes, for example `[key]` then `5=x`. No list config accepts one.
+    IrregularArray,
     /// A `[section]` object `ini` left at the top level, for example where `[key]` or
     /// `[key.sub]` replaces `key=value`.
     Object,
@@ -7143,11 +7146,14 @@ impl IniObject {
     }
 }
 
-/// An array of `ini.decode`'s result: its elements, and the named properties a section header or
-/// a dotted section sets on it, which npm's config never reads.
+/// An array of `ini.decode`'s result: its elements, its `length`, and the named properties a
+/// section header or a dotted section sets on it, which npm's config never reads. Elements are
+/// keyed by index, so `4294967294=x` stores one entry; an index below `length` without one is a
+/// hole.
 #[derive(Debug)]
 struct IniArray {
-    items: Vec<IniScalar>,
+    items: BTreeMap<u32, IniNode>,
+    length: u32,
     props: usize,
 }
 
@@ -7163,12 +7169,25 @@ struct IniTree {
 #[derive(Debug, Clone, Copy)]
 enum IniTarget {
     Object(usize),
-    /// An array, whose named properties sit in the object at this index.
-    ArrayProps(usize),
+    /// An index into [`IniTree::arrays`].
+    Array(usize),
     /// `null`: reading or setting a property on it throws.
     Null,
     /// A primitive (`true`, a non-empty string) or a detached `__proto__` section: assignments
     /// to it change nothing (`ini.js` is sloppy-mode code).
+    Ignored,
+}
+
+/// The property `p[key]` of an [`IniTarget`] names.
+#[derive(Debug, Clone, Copy)]
+enum IniSlot {
+    /// `key` in the object at this index.
+    Object(usize),
+    /// An element of the array at this index.
+    Element(usize, u32),
+    /// The `length` of the array at this index, a number.
+    Length(usize),
+    /// A property of a primitive: setting it changes nothing.
     Ignored,
 }
 
@@ -7191,9 +7210,16 @@ impl IniTree {
         self.objects.len() - 1
     }
 
-    fn new_array(&mut self, items: Vec<IniScalar>) -> IniNode {
+    /// `[]`, or `[first]`.
+    fn new_array(&mut self, first: Option<IniNode>) -> IniNode {
         let props = self.new_object();
-        self.arrays.push(IniArray { items, props });
+        let items: BTreeMap<u32, IniNode> = first.into_iter().map(|node| (0, node)).collect();
+        let length = u32::from(!items.is_empty());
+        self.arrays.push(IniArray {
+            items,
+            length,
+            props,
+        });
         IniNode::Array(self.arrays.len() - 1)
     }
 
@@ -7230,29 +7256,103 @@ impl IniTree {
     fn target_of(&self, node: IniNode) -> IniTarget {
         match node {
             IniNode::Object(idx) => IniTarget::Object(idx),
-            IniNode::Array(idx) => self
-                .arrays
-                .get(idx)
-                .map_or(IniTarget::Ignored, |arr| IniTarget::ArrayProps(arr.props)),
+            IniNode::Array(idx) => IniTarget::Array(idx),
             IniNode::Scalar(_) if self.is_null(node) => IniTarget::Null,
             IniNode::Scalar(_) => IniTarget::Ignored,
         }
     }
 
-    /// The object whose `key` property `p[key]` reads and writes, or why npm-reflink can't model
-    /// it. Indexes and `length` on an array would change its elements.
-    fn property_owner(&self, target: IniTarget, key: &str) -> Result<Option<usize>, String> {
+    /// The property `p[key]` reads and writes. Reading or setting one on `null` throws.
+    fn slot(&self, target: IniTarget, key: &str) -> Result<IniSlot, String> {
         match target {
-            IniTarget::Object(idx) => Ok(Some(idx)),
-            IniTarget::ArrayProps(_) if key == "length" || js_array_index(key).is_some() => Err(
-                format!("npm-reflink can't model setting `{key}` on an `.npmrc` array"),
-            ),
-            IniTarget::ArrayProps(props) => Ok(Some(props)),
+            IniTarget::Object(idx) => Ok(IniSlot::Object(idx)),
+            IniTarget::Array(arr) if key == "length" => Ok(IniSlot::Length(arr)),
+            IniTarget::Array(arr) => Ok(match js_array_index(key) {
+                Some(index) => IniSlot::Element(arr, index),
+                None => self
+                    .arrays
+                    .get(arr)
+                    .map_or(IniSlot::Ignored, |a| IniSlot::Object(a.props)),
+            }),
             IniTarget::Null => Err(format!(
                 "npm's `ini` throws setting `{key}` on a `null` `.npmrc` value"
             )),
-            IniTarget::Ignored => Ok(None),
+            IniTarget::Ignored => Ok(IniSlot::Ignored),
         }
+    }
+
+    /// The own value at `slot`, if it holds a node: a hole, a missing key and an array's
+    /// `length` hold none.
+    fn get(&self, slot: IniSlot, key: &str) -> Option<IniNode> {
+        match slot {
+            IniSlot::Object(idx) => self.objects.get(idx)?.get(key),
+            IniSlot::Element(arr, index) => self.arrays.get(arr)?.items.get(&index).copied(),
+            IniSlot::Length(_) | IniSlot::Ignored => None,
+        }
+    }
+
+    /// `p[key] = node` for a slot that isn't an array's `length`. Setting an element at or past
+    /// the end grows the array to just past it.
+    fn set(&mut self, slot: IniSlot, key: &str, node: IniNode) {
+        match slot {
+            IniSlot::Object(idx) => {
+                if let Some(obj) = self.objects.get_mut(idx) {
+                    obj.set(key, node);
+                }
+            }
+            IniSlot::Element(arr, index) => {
+                if let Some(arr) = self.arrays.get_mut(arr) {
+                    arr.items.insert(index, node);
+                    // `js_array_index` stops at 2^32 - 2, so this doesn't overflow.
+                    arr.length = arr.length.max(index.saturating_add(1));
+                }
+            }
+            IniSlot::Length(_) | IniSlot::Ignored => {}
+        }
+    }
+
+    /// `arr.length = value`: `ArraySetLength` deletes the elements at or past the new length,
+    /// and throws a `RangeError` unless the value is a whole number from 0 to 2^32 - 1.
+    fn set_length(&mut self, arr: usize, value: &IniScalar) -> Result<(), String> {
+        let number = match value {
+            IniScalar::Bool(b) => f64::from(u8::from(*b)),
+            IniScalar::Null => 0.0,
+            IniScalar::String(s) => js_string_to_number(s),
+        };
+        // `ToUint32(number)` equals `number`, which rules out NaN, fractions and the infinities.
+        if !(number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number)) {
+            return Err(format!(
+                "npm's `ini` throws setting an `.npmrc` array's `length` to `{}`",
+                match value {
+                    IniScalar::Bool(b) => b.to_string(),
+                    IniScalar::Null => "null".to_owned(),
+                    IniScalar::String(s) => s.clone(),
+                }
+            ));
+        }
+        // The range check above makes the cast exact.
+        let length = number as u32;
+        if let Some(arr) = self.arrays.get_mut(arr) {
+            drop(arr.items.split_off(&length));
+            arr.length = length;
+        }
+        Ok(())
+    }
+
+    /// `arr.push(node)`, which throws a `RangeError` past the maximum length.
+    fn push(&mut self, arr: usize, node: IniNode) -> Result<(), String> {
+        let Some(arr) = self.arrays.get_mut(arr) else {
+            return Ok(());
+        };
+        if arr.length == u32::MAX {
+            return Err(
+                "npm's `ini` throws appending to an `.npmrc` array of the maximum length"
+                    .to_owned(),
+            );
+        }
+        arr.items.insert(arr.length, node);
+        arr.length += 1;
+        Ok(())
     }
 
     /// One `key = value` line of `ini.decode` (`ini/lib/ini.js#L136-L170`) on `p`.
@@ -7263,42 +7363,51 @@ impl IniTree {
         is_array: bool,
         value: IniScalar,
     ) -> Result<(), String> {
-        let Some(owner) = self.property_owner(target, key)? else {
-            return Ok(());
-        };
+        let slot = self.slot(target, key)?;
+        match slot {
+            IniSlot::Ignored => return Ok(()),
+            // An array's `length` is an own number: `key[]` sets it to `[length]`, which keeps
+            // it, and then the value sets it.
+            IniSlot::Length(arr) => return self.set_length(arr, &value),
+            IniSlot::Object(_) | IniSlot::Element(..) => {}
+        }
         // `key[]` promotes the key to an array, and any later assignment, with or without `[]`,
         // appends to it.
         if is_array {
-            match self.objects[owner].get(key) {
+            match self.get(slot, key) {
                 None => {
-                    let arr = self.new_array(Vec::new());
-                    self.objects[owner].set(key, arr);
+                    let arr = self.new_array(None);
+                    self.set(slot, key, arr);
                 }
                 Some(IniNode::Array(_)) => {}
                 Some(prev) => {
-                    let Some(prev) = self.scalar(prev).cloned() else {
-                        return Err(format!(
-                            "npm-reflink can't model `{key}[]` turning an `.npmrc` section into \
-                             an array element"
-                        ));
-                    };
-                    let arr = self.new_array(vec![prev]);
-                    self.objects[owner].set(key, arr);
+                    let arr = self.new_array(Some(prev));
+                    self.set(slot, key, arr);
                 }
             }
         }
-        match self.objects[owner].get(key) {
-            Some(IniNode::Array(idx)) => {
-                if let Some(arr) = self.arrays.get_mut(idx) {
-                    arr.items.push(value);
-                }
-            }
+        let node = self.new_scalar(value);
+        match self.get(slot, key) {
+            Some(IniNode::Array(arr)) => self.push(arr, node),
             _ => {
-                let node = self.new_scalar(value);
-                self.objects[owner].set(key, node);
+                self.set(slot, key, node);
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    /// A top-level array as `Config#loadObject` reads it.
+    fn array_value(&self, idx: usize) -> Option<IniValue> {
+        let arr = self.arrays.get(idx)?;
+        if arr.items.len() != usize::try_from(arr.length).ok()? {
+            return Some(IniValue::IrregularArray);
+        }
+        let items: Option<Vec<IniScalar>> = arr
+            .items
+            .values()
+            .map(|node| self.scalar(*node).cloned())
+            .collect();
+        Some(items.map_or(IniValue::IrregularArray, IniValue::Array))
     }
 
     /// The top-level entries in `Object.keys` order, as `Config#loadObject` reads them.
@@ -7309,7 +7418,7 @@ impl IniTree {
             .filter_map(|key| {
                 let value = match top.get(&key)? {
                     IniNode::Object(_) => IniValue::Object,
-                    IniNode::Array(idx) => IniValue::Array(self.arrays.get(idx)?.items.clone()),
+                    IniNode::Array(idx) => self.array_value(idx)?,
                     node => match self.scalar(node)? {
                         IniScalar::Bool(b) => IniValue::Bool(*b),
                         IniScalar::Null => IniValue::Null,
@@ -7334,6 +7443,79 @@ fn js_array_index(key: &str) -> Option<u32> {
     }
     let value: u64 = key.parse().ok()?;
     u32::try_from(value).ok().filter(|v| *v != u32::MAX)
+}
+
+/// Why `ini.decode` throws where section `[k]` sets an array's `length` to an object, which has
+/// no primitive value.
+fn length_to_section(k: &str) -> String {
+    format!("npm's `ini` throws setting an `.npmrc` array's `length` to section `[{k}]`")
+}
+
+/// `Number(s)` (`StringToNumber`): whitespace-trimmed, `""` is 0, and `0x`, `0o` and `0b`
+/// prefixes take no sign. Anything else that isn't a decimal literal is NaN.
+fn js_string_to_number(s: &str) -> f64 {
+    let s = s.trim_matches(|c: char| {
+        // `StrWhiteSpaceChar`: `WhiteSpace` (Unicode `Zs` and these) and `LineTerminator`.
+        matches!(
+            c,
+            '\u{9}'
+                | '\u{a}'
+                | '\u{b}'
+                | '\u{c}'
+                | '\u{d}'
+                | ' '
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        ) || ('\u{2000}'..='\u{200a}').contains(&c)
+    });
+    if s.is_empty() {
+        return 0.0;
+    }
+    let radix = match s.get(..2) {
+        Some("0x" | "0X") => Some(16),
+        Some("0o" | "0O") => Some(8),
+        Some("0b" | "0B") => Some(2),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        let digits = &s[2..];
+        if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+            return f64::NAN;
+        }
+        // Past `u128`, the value is far beyond any array length.
+        return u128::from_str_radix(digits, radix).map_or(f64::INFINITY, |v| v as f64);
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if unsigned == "Infinity" {
+        return if s.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    // `StrUnsignedDecimalLiteral`; Rust's parser also takes `inf` and `nan`, which JavaScript
+    // doesn't.
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+        None => (unsigned, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = all_digits(int) && all_digits(frac) && !(int.is_empty() && frac.is_empty());
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        !e.is_empty() && all_digits(e)
+    });
+    if !(mantissa_ok && exponent_ok) {
+        return f64::NAN;
+    }
+    s.parse().unwrap_or(f64::NAN)
 }
 
 /// Splits a section name at each `.` not preceded by `\`, as `ini`'s `splitSections` does.
@@ -7470,17 +7652,16 @@ fn ini_decode_tree(raw: &str) -> Result<IniTree, String> {
                 continue;
             }
             // `if (!hasOwnProperty.call(p, part) || typeof p[part] !== 'object')
-            // p[part] = Object.create(null)`, then `p = p[part]`.
-            let Some(owner) = tree.property_owner(p, part)? else {
-                return Err(format!(
-                    "npm-reflink can't model nesting `.npmrc` section `[{k}]`"
-                ));
-            };
-            p = match tree.objects[owner].get(part) {
+            // p[part] = Object.create(null)`, then `p = p[part]`. `p` is never a primitive.
+            let slot = tree.slot(p, part)?;
+            if matches!(slot, IniSlot::Length(_)) {
+                return Err(length_to_section(&k));
+            }
+            p = match tree.get(slot, part) {
                 Some(child) if tree.is_js_object(child) => tree.target_of(child),
                 _ => {
                     let obj = tree.new_object();
-                    tree.objects[owner].set(part, IniNode::Object(obj));
+                    tree.set(slot, part, IniNode::Object(obj));
                     IniTarget::Object(obj)
                 }
             };
@@ -7489,12 +7670,11 @@ fn ini_decode_tree(raw: &str) -> Result<IniTree, String> {
             continue;
         }
         // `p[nl] = out[k]`
-        let Some(owner) = tree.property_owner(p, &new_last)? else {
-            return Err(format!(
-                "npm-reflink can't model nesting `.npmrc` section `[{k}]`"
-            ));
-        };
-        tree.objects[owner].set(&new_last, value);
+        let slot = tree.slot(p, &new_last)?;
+        if matches!(slot, IniSlot::Length(_)) {
+            return Err(length_to_section(&k));
+        }
+        tree.set(slot, &new_last, value);
         remove.push(k);
     }
     for k in remove {
@@ -8152,6 +8332,7 @@ fn ini_value_display(val: &IniValue) -> String {
         IniValue::Bool(b) => b.to_string(),
         IniValue::Null => "null".to_owned(),
         IniValue::Object => "[object Object]".to_owned(),
+        IniValue::IrregularArray => "[array]".to_owned(),
         IniValue::String(s) => s.clone(),
         IniValue::Array(arr) => {
             let items: Vec<String> = arr
@@ -8436,7 +8617,7 @@ fn extract_list_strings(val: &IniValue, env: &BTreeMap<String, String>) -> Resul
             }
             Ok(out)
         }
-        IniValue::Bool(_) | IniValue::Null | IniValue::Object => Err(()),
+        IniValue::Bool(_) | IniValue::Null | IniValue::Object | IniValue::IrregularArray => Err(()),
     }
 }
 
@@ -12987,6 +13168,163 @@ mod tests {
             flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci),
             Err(IneligibleReason::ConfigReadError { .. })
         ));
+    }
+
+    #[test]
+    fn npmrc_array_index_writes_match_npm_ini_decode() {
+        // Expected values from `ini.decode` in npm 10.9.9 (`ini` 5.0.0) and npm 12.2.3 (`ini`
+        // 7.0.0), which agree.
+        fn array_at(tree: &IniTree, path: &[&str]) -> (u32, Vec<(u32, &'static str)>) {
+            let mut node = IniNode::Object(0);
+            for key in path {
+                let IniNode::Object(obj) = node else {
+                    panic!("{key}: not an object")
+                };
+                node = tree.objects[obj].get(key).unwrap();
+            }
+            let IniNode::Array(arr) = node else {
+                panic!("{path:?}: not an array")
+            };
+            let arr = &tree.arrays[arr];
+            let items = arr
+                .items
+                .iter()
+                .map(|(index, node)| {
+                    let kind = match node {
+                        IniNode::Object(_) => "object",
+                        IniNode::Array(_) => "array",
+                        IniNode::Scalar(_) => match tree.scalar(*node) {
+                            Some(IniScalar::Null) => "null",
+                            Some(IniScalar::Bool(_)) => "boolean",
+                            _ => "string",
+                        },
+                    };
+                    (*index, kind)
+                })
+                .collect();
+            (arr.length, items)
+        }
+        type Case<'a> = (&'a str, &'a [&'a str], u32, &'a [(u32, &'a str)]);
+        let cases: [Case<'_>; 14] = [
+            // A dotted section replaces an element of a nested array.
+            (
+                "[unrelated]\ncustom[]=a\n[unrelated.custom.0]\n",
+                &["unrelated", "custom"],
+                1,
+                &[(0, "object")],
+            ),
+            (
+                "[unrelated]\ncustom[]=a\n[unrelated.custom.0]\nk=1\n[unrelated.custom.3.x]\n",
+                &["unrelated", "custom"],
+                4,
+                &[(0, "object"), (3, "object")],
+            ),
+            // A sparse index or length allocates nothing for the holes.
+            (
+                "s[]=a\n[s]\n4294967294=b\n",
+                &["s"],
+                4_294_967_295,
+                &[(0, "string"), (4_294_967_294, "string")],
+            ),
+            (
+                "s[]=a\n[s]\nlength=4294967295\n",
+                &["s"],
+                4_294_967_295,
+                &[(0, "string")],
+            ),
+            // `length` takes `Number(value)`.
+            ("s[]=a\n[s]\nlength=0x10\n", &["s"], 16, &[(0, "string")]),
+            ("s[]=a\n[s]\nlength= 2 \n", &["s"], 2, &[(0, "string")]),
+            ("s[]=a\n[s]\nlength=1e1\n", &["s"], 10, &[(0, "string")]),
+            ("s[]=a\n[s]\nlength=\n", &["s"], 0, &[]),
+            ("s[]=a\n[s]\nlength\n", &["s"], 1, &[(0, "string")]),
+            ("s[]=a\n[s]\nlength[]=0\n", &["s"], 0, &[]),
+            (
+                "s[]=a\n[s]\n2=b\n",
+                &["s"],
+                3,
+                &[(0, "string"), (2, "string")],
+            ),
+            // `0[]` makes the element an array.
+            ("s[]=a\n[s]\n0[]=b\n", &["s"], 1, &[(0, "array")]),
+            // A named property isn't an element.
+            ("s[]=a\n[s]\nx=1\n", &["s"], 1, &[(0, "string")]),
+            // Replacing a `null` element doesn't walk into it.
+            ("[u]\nc[]=null\n[u.c.0]\n", &["u", "c"], 1, &[(0, "object")]),
+        ];
+        for (src, path, length, items) in cases {
+            let tree = ini_decode_tree(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+            assert_eq!(array_at(&tree, path), (length, items.to_vec()), "{src:?}");
+            let layer = parse_npmrc_layer(src, &BTreeMap::new());
+            assert!(layer.read_error.is_none(), "{src:?}");
+            assert_eq!(layer.raw_keys, [path[0]], "{src:?}");
+        }
+
+        // npm's `ini` throws: a `RangeError` for an invalid length, a `TypeError` for an object
+        // as the length or a walk into `null`.
+        for src in [
+            "s[]=a\n[s]\nlength=abc\n",
+            "s[]=a\n[s]\nlength=1.5\n",
+            "s[]=a\n[s]\nlength=-1\n",
+            "s[]=a\n[s]\nlength=4294967296\n",
+            "s[]=a\n[s]\nlength=Infinity\n",
+            "s[]=a\n[s.length]\n",
+            "s[]=a\n[s.length.x]\n",
+            "[u]\nc[]=null\n[u.c.0.x]\n",
+        ] {
+            assert!(ini_decode(src).error.is_some(), "{src:?}");
+            assert!(
+                parse_npmrc_layer(src, &BTreeMap::new())
+                    .read_error
+                    .is_some(),
+                "{src:?}"
+            );
+        }
+
+        // A list config reads index writes that leave the array dense, and treats a hole like any
+        // other invalid element.
+        let omit = |src: &str| parse_npmrc_layer(src, &BTreeMap::new()).omit;
+        assert_eq!(
+            omit("omit[]=dev\n[omit]\n1=optional\n"),
+            Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
+        );
+        assert_eq!(
+            omit("omit[]=dev\nomit[]=optional\n[omit]\nlength=1\n"),
+            Some(ConfigValue::Valid(vec![OmitType::Dev]))
+        );
+        assert!(matches!(
+            omit("omit[]=dev\n[omit]\n2=optional\n"),
+            Some(ConfigValue::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn js_string_to_number_matches_javascript() {
+        let cases: [(&str, f64); 16] = [
+            ("", 0.0),
+            (" \u{a0}\u{feff}7\t", 7.0),
+            ("0x1F", 31.0),
+            ("0o17", 15.0),
+            ("0B101", 5.0),
+            ("1e3", 1000.0),
+            ("+.5", 0.5),
+            ("5.", 5.0),
+            ("-0", 0.0),
+            ("-Infinity", f64::NEG_INFINITY),
+            ("4294967295", 4_294_967_295.0),
+            ("1_000", f64::NAN),
+            ("-0x10", f64::NAN),
+            ("inf", f64::NAN),
+            ("1e", f64::NAN),
+            (".", f64::NAN),
+        ];
+        for (s, want) in cases {
+            let got = js_string_to_number(s);
+            assert!(
+                got == want || (got.is_nan() && want.is_nan()),
+                "{s:?}: {got} != {want}"
+            );
+        }
     }
 
     #[test]
