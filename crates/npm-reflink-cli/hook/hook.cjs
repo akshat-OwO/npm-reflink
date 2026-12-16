@@ -473,7 +473,9 @@ function resultConfigWarnings(result, env = process.env) {
   const warnings = result.configWarnings.filter(
     (w) => w && typeof w.message === 'string' && typeof w.source === 'string',
   );
-  const envOrder = new Map();
+  // Built like `Config#loadEnv`'s `conf`, so its keys come in the order npm checks them: a plain
+  // object lists array-index keys (`npm_config_1`) first.
+  const conf = Object.create(null);
   for (const name of Object.keys(env)) {
     if (!/^npm_config_/i.test(name) || env[name] === '') {
       continue;
@@ -482,10 +484,9 @@ function resultConfigWarnings(result, env = process.env) {
     if (!key.startsWith('//')) {
       key = key.replace(/(?!^)_/g, '-').toLowerCase();
     }
-    if (!envOrder.has(key)) {
-      envOrder.set(key, envOrder.size);
-    }
+    conf[key] = true;
   }
+  const envOrder = new Map(Object.keys(conf).map((key, idx) => [key, idx]));
   const envWarnings = warnings
     .filter((w) => w.source === 'env')
     .sort(

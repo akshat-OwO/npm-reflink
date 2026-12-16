@@ -2019,7 +2019,13 @@ impl LayeredScriptConfig {
 
 fn load_npmrc_file(path: &Path, env: &BTreeMap<String, String>) -> ConfigLayer {
     match fs::read_to_string(path) {
-        Ok(raw) => parse_npmrc_layer(&raw, env),
+        Ok(raw) => {
+            let mut layer = parse_npmrc_layer(&raw, env);
+            if let Some((file, _)) = &mut layer.read_error {
+                *file = path.display().to_string();
+            }
+            layer
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => ConfigLayer::default(),
         Err(err) => ConfigLayer {
             read_error: Some((path.display().to_string(), err.to_string())),
@@ -7076,57 +7082,173 @@ enum IniScalar {
     String(String),
 }
 
-/// Parses an `.npmrc` file into a [`ConfigLayer`], mirroring `ini/lib/ini.js`,
-/// `workspaces/config/lib/env-replace.js`, and `workspaces/config/lib/parse-field.js`.
-fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
-    let mut entries: BTreeMap<String, IniValue> = BTreeMap::new();
-    // npm checks each key as `ini` wrote it, before `${VAR}` expansion, in the order it first
-    // appears (`Config#loadObject`).
-    let mut raw_keys: Vec<String> = Vec::new();
+/// A top-level entry of `ini.decode`'s result: a value, or a `[section]` object.
+#[derive(Debug, Clone)]
+enum IniTop {
+    Value(IniValue),
+    Section,
+}
+
+impl IniTop {
+    /// Whether JavaScript reads it as falsy (`false`, `null`, `''`), so a `[section]` header of
+    /// the same name replaces it (`out[section] = out[section] || {}`).
+    fn is_falsy(&self) -> bool {
+        matches!(self, Self::Value(IniValue::Bool(false) | IniValue::Null))
+            || matches!(self, Self::Value(IniValue::String(s)) if s.is_empty())
+    }
+
+    /// Whether `typeof value === 'object'` and it isn't an array: the entries `ini.decode`'s
+    /// dotted-section pass moves (`ini/lib/ini.js#L174-L206`).
+    fn is_non_array_object(&self) -> bool {
+        matches!(self, Self::Section | Self::Value(IniValue::Null))
+    }
+}
+
+/// The top level of `ini.decode`'s result, keyed in JavaScript property order: array-index keys
+/// (`"0"` to `"4294967294"`) first in numeric order, then the others in insertion order. Setting
+/// an existing key keeps its place; deleting one and setting it again moves it to the end.
+#[derive(Debug, Default)]
+struct IniObject {
+    entries: Vec<(String, IniTop)>,
+}
+
+impl IniObject {
+    fn get(&self, key: &str) -> Option<&IniTop> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut IniTop> {
+        self.entries
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    fn set(&mut self, key: &str, value: IniTop) {
+        match self.get_mut(key) {
+            Some(slot) => *slot = value,
+            None => self.entries.push((key.to_owned(), value)),
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+
+    /// The keys in `Object.keys` order.
+    fn keys(&self) -> Vec<String> {
+        let mut index_keys: Vec<(u32, &str)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, _)| js_array_index(k).map(|idx| (idx, k.as_str())))
+            .collect();
+        index_keys.sort_unstable();
+        index_keys
+            .into_iter()
+            .map(|(_, k)| k.to_owned())
+            .chain(
+                self.entries
+                    .iter()
+                    .filter(|(k, _)| js_array_index(k).is_none())
+                    .map(|(k, _)| k.clone()),
+            )
+            .collect()
+    }
+}
+
+/// `key` as a JavaScript array index, which objects enumerate before their other keys: the
+/// canonical decimal form of an integer from 0 to 2^32 - 2.
+fn js_array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    let value: u64 = key.parse().ok()?;
+    u32::try_from(value).ok().filter(|v| *v != u32::MAX)
+}
+
+/// Splits a section name at each `.` not preceded by `\`, as `ini`'s `splitSections` does.
+fn ini_split_sections(name: &str) -> Vec<&str> {
+    let bytes = name.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'.' && !(idx > 0 && bytes[idx - 1] == b'\\') {
+            parts.push(&name[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&name[start..]);
+    parts
+}
+
+/// What `ini.decode` (`ini/lib/ini.js#L94-L209`) leaves at the top level of an `.npmrc`, before
+/// `Config#loadObject` reads it.
+#[derive(Debug, Default)]
+struct IniDecoded {
+    top: IniObject,
+    /// Why npm's `ini.decode` would throw on this file, if it would.
+    error: Option<String>,
+}
+
+/// Mirrors `ini.decode` for the top level of the result: the keys `Config#loadObject` checks and
+/// loads, in its order, with their values. Keys under a `[section]` stay out of it, except that
+/// the dotted-section pass moves `[a.b]` (and dotted `null` keys) under `a`, and turns `[a\.b]`
+/// into the key `a.b`. Where that pass would walk into a `null` and throw, `error` says so.
+fn ini_decode(raw: &str) -> IniDecoded {
+    let mut decoded = IniDecoded::default();
+    let top = &mut decoded.top;
+    // Whether keys go into a section, whose keys stay out of `top`.
     let mut in_section = false;
+    // Whether a `null` may sit below the top level, where walking into it would throw.
+    let mut nested_null = false;
 
     for line in raw.split(['\r', '\n']) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+        let lead_trimmed = line.trim_start();
+        if lead_trimmed.is_empty() || lead_trimmed.starts_with([';', '#']) {
             continue;
         }
-        // Section header `[section]` (`ini/lib/ini.js#L112, L124-L134`): `ini` creates `out[section]`
-        // (checked as a top-level key by `Config#checkUnknown`) and nests following keys under it.
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = ini_unsafe(&trimmed[1..trimmed.len() - 1]);
-            if !section.is_empty() && section != "__proto__" {
-                let top = section.split('.').next().unwrap_or(&section);
-                if !raw_keys.iter().any(|existing| existing == top) {
-                    raw_keys.push(top.to_owned());
-                }
-            }
+        // `/^\[([^\]]*)\]\s*$/`: no leading whitespace, no `]` inside the brackets.
+        if let Some(inner) = line.strip_prefix('[')
+            && let Some((name, after)) = inner.split_once(']')
+            && after.trim().is_empty()
+        {
+            let section = ini_unsafe(name);
             in_section = true;
+            if section == "__proto__" {
+                continue;
+            }
+            match top.get(&section) {
+                Some(existing) if !existing.is_falsy() => {}
+                _ => top.set(&section, IniTop::Section),
+            }
             continue;
         }
-        if in_section {
-            continue;
-        }
-
+        // `/^([^=]+)(=(.*))?$/`: a key of at least one character before the first `=`. `.` does
+        // not match U+2028 or U+2029, so a value holding one fails the match and npm skips the
+        // line.
         let (raw_key_part, raw_val_opt) = match line.split_once('=') {
             Some((k, v)) => (k, Some(v)),
             None => (line, None),
         };
-
+        if raw_key_part.is_empty()
+            || raw_val_opt.is_some_and(|v| v.contains(['\u{2028}', '\u{2029}']))
+        {
+            continue;
+        }
         let key_unescaped = ini_unsafe(raw_key_part);
         let is_array = key_unescaped.len() > 2 && key_unescaped.ends_with("[]");
-        let base_key = if is_array {
+        let key = if is_array {
             &key_unescaped[..key_unescaped.len() - 2]
         } else {
             key_unescaped.as_str()
         };
-        if base_key.is_empty() || base_key == "__proto__" {
+        if key == "__proto__" {
             continue;
         }
-        if !raw_keys.iter().any(|existing| existing == base_key) {
-            raw_keys.push(base_key.to_owned());
-        }
-        let key = env_replace(base_key, env);
-
         let scalar = match raw_val_opt {
             None => IniScalar::Bool(true),
             Some(v) => {
@@ -7139,38 +7261,122 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
                 }
             }
         };
+        if in_section {
+            nested_null |= matches!(scalar, IniScalar::Null);
+            continue;
+        }
 
-        // Mirrors `ini/lib/ini.js#L156-L170`: `key[]` promotes the key to an array and any
-        // subsequent assignment (with or without `[]`) appends to it.
+        // `key[]` promotes the key to an array, and any later assignment, with or without `[]`,
+        // appends to it (`ini/lib/ini.js#L156-L170`).
         if is_array {
-            match entries.get_mut(&key) {
-                Some(IniValue::Array(arr)) => arr.push(scalar),
-                Some(existing) => {
-                    let prev = match existing.clone() {
-                        IniValue::Bool(b) => IniScalar::Bool(b),
+            match top.get(key) {
+                None => top.set(key, IniTop::Value(IniValue::Array(Vec::new()))),
+                Some(IniTop::Value(IniValue::Array(_))) => {}
+                Some(IniTop::Value(prev)) => {
+                    let prev = match prev {
+                        IniValue::Bool(b) => IniScalar::Bool(*b),
                         IniValue::Null => IniScalar::Null,
-                        IniValue::String(s) => IniScalar::String(s),
-                        IniValue::Array(mut arr) => {
-                            arr.push(scalar);
-                            *existing = IniValue::Array(arr);
-                            continue;
-                        }
+                        IniValue::String(s) => IniScalar::String(s.clone()),
+                        IniValue::Array(_) => continue,
                     };
-                    *existing = IniValue::Array(vec![prev, scalar]);
+                    top.set(key, IniTop::Value(IniValue::Array(vec![prev])));
                 }
-                None => {
-                    entries.insert(key, IniValue::Array(vec![scalar]));
+                Some(IniTop::Section) => {
+                    decoded.error = Some(format!(
+                        "npm-reflink can't model `{key}[]` turning section `[{key}]` into an \
+                         array element"
+                    ));
+                    return decoded;
                 }
             }
-        } else if let Some(IniValue::Array(arr)) = entries.get_mut(&key) {
-            arr.push(scalar);
+        }
+        match top.get_mut(key) {
+            Some(IniTop::Value(IniValue::Array(arr))) => arr.push(scalar),
+            _ => {
+                let value = match scalar {
+                    IniScalar::Bool(b) => IniValue::Bool(b),
+                    IniScalar::Null => IniValue::Null,
+                    IniScalar::String(s) => IniValue::String(s),
+                };
+                top.set(key, IniTop::Value(value));
+            }
+        }
+    }
+
+    // `{a:{y:1},"a.b":{x:2}} --> {a:{y:1,b:{x:2}}}` (`ini/lib/ini.js#L174-L206`), over the keys
+    // the object had before the pass, deleting the moved ones after it.
+    let mut remove: Vec<String> = Vec::new();
+    for k in top.keys() {
+        let Some(value) = top.get(&k) else {
+            continue;
+        };
+        if !value.is_non_array_object() {
+            continue;
+        }
+        let value_is_null = matches!(value, IniTop::Value(IniValue::Null));
+        let mut parts = ini_split_sections(&k);
+        let last = parts.pop().unwrap_or_default();
+        let new_last = last.replace("\\.", ".");
+        let mut at_top = true;
+        for part in parts {
+            if part == "__proto__" {
+                continue;
+            }
+            if at_top {
+                match top.get(part) {
+                    Some(IniTop::Section | IniTop::Value(IniValue::Array(_))) => {}
+                    Some(IniTop::Value(IniValue::Null)) => {
+                        decoded.error = Some(format!(
+                            "npm's `ini` throws nesting section `[{k}]` under `{part}=null`"
+                        ));
+                        return decoded;
+                    }
+                    _ => top.set(part, IniTop::Section),
+                }
+                at_top = false;
+            } else if nested_null {
+                decoded.error = Some(format!(
+                    "npm's `ini` may throw nesting section `[{k}]` near a `null` key"
+                ));
+                return decoded;
+            }
+        }
+        if at_top && new_last == last {
+            continue;
+        }
+        if at_top {
+            if let Some(moved) = top.get(&k).cloned() {
+                top.set(&new_last, moved);
+            }
         } else {
-            let val = match scalar {
-                IniScalar::Bool(b) => IniValue::Bool(b),
-                IniScalar::Null => IniValue::Null,
-                IniScalar::String(s) => IniValue::String(s),
-            };
-            entries.insert(key, val);
+            nested_null |= value_is_null;
+        }
+        remove.push(k);
+    }
+    for k in remove {
+        top.remove(&k);
+    }
+    decoded
+}
+
+/// Parses an `.npmrc` file into a [`ConfigLayer`], mirroring `ini/lib/ini.js`,
+/// `workspaces/config/lib/env-replace.js`, and `workspaces/config/lib/parse-field.js`.
+fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
+    let decoded = ini_decode(raw);
+    if let Some(detail) = decoded.error {
+        // `load_npmrc_file` fills in the path.
+        return ConfigLayer {
+            read_error: Some((String::new(), detail)),
+            ..ConfigLayer::default()
+        };
+    }
+    // `Config#loadObject` checks each key as `ini` left it, before `${VAR}` expansion, and loads
+    // them in that order, so a later key expanding to the same name wins.
+    let keys = decoded.top.keys();
+    let mut entries: BTreeMap<String, IniValue> = BTreeMap::new();
+    for key in &keys {
+        if let Some(IniTop::Value(value)) = decoded.top.get(key) {
+            entries.insert(env_replace(key, env), value.clone());
         }
     }
 
@@ -7178,16 +7384,22 @@ fn parse_npmrc_layer(raw: &str, env: &BTreeMap<String, String>) -> ConfigLayer {
     for (key, value) in entries {
         apply_config_entry(&mut layer, &key, value, env);
     }
-    layer.raw_keys = raw_keys;
+    layer.raw_keys = keys;
     layer
 }
+
+/// Boolean keys whose `npm_config_*` aliases must agree: the last alias in `process.env` order
+/// wins in npm, and the sorted environment can't tell which that is. `legacy-peer-deps` shapes
+/// the tree, and `strict-npmrc` decides whether npm 12 rejects unknown `.npmrc` keys.
+const ENV_ALIAS_SENSITIVE_KEYS: [&str; 2] = ["legacy-peer-deps", "strict-npmrc"];
 
 /// Parses `npm_config_*` environment variables into a [`ConfigLayer`], mirroring
 /// `workspaces/config/lib/index.js#L343-L357` and `workspaces/config/lib/parse-field.js#L35-L37`.
 fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_keys: BTreeSet<String> = BTreeSet::new();
-    let mut legacy_peer_deps_values: Vec<String> = Vec::new();
+    // Values of the keys in [`ENV_ALIAS_SENSITIVE_KEYS`], by key, in sorted variable order.
+    let mut alias_values: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     for (env_key, env_val) in env {
         if env_val.is_empty() {
             continue;
@@ -7212,8 +7424,16 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
             out
         };
         raw_keys.insert(key.clone());
-        if env_replace(&key, env) == "legacy-peer-deps" {
-            legacy_peer_deps_values.push(env_val.clone());
+        let expanded = env_replace(&key, env);
+        if let Some(sensitive) = ENV_ALIAS_SENSITIVE_KEYS
+            .iter()
+            .copied()
+            .find(|k| *k == expanded)
+        {
+            alias_values
+                .entry(sensitive)
+                .or_default()
+                .push(env_val.clone());
             continue;
         }
         normalized.insert(key, env_val.clone());
@@ -7226,17 +7446,25 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
     }
     layer.raw_keys = raw_keys.into_iter().collect();
     // `env` is a sorted `BTreeMap` rather than process environment order, so if distinct
-    // `npm_config_*` aliases for `legacy-peer-deps` (for example `npm_config_legacy_peer_deps`
+    // `npm_config_*` aliases for one of these keys (for example `npm_config_legacy_peer_deps`
     // and `NPM_CONFIG_LEGACY_PEER_DEPS`) have different raw values, fall back to npm instead of
     // guessing which alias appeared last in `process.env`.
-    if let Some((first, rest)) = legacy_peer_deps_values.split_first() {
-        if rest.iter().any(|v| v.trim() != first.trim()) {
-            layer.legacy_peer_deps = Some(ConfigValue::Invalid {
+    for (key, values) in alias_values {
+        let Some((first, rest)) = values.split_first() else {
+            continue;
+        };
+        let value = if rest.iter().any(|v| v.trim() != first.trim()) {
+            ConfigValue::Invalid {
                 raw: first.clone(),
-                reason: "conflicting `legacy-peer-deps` environment variable aliases".to_owned(),
-            });
+                reason: format!("conflicting `{key}` environment variable aliases"),
+            }
         } else {
-            layer.legacy_peer_deps = Some(parse_bool_value(&IniValue::String(first.clone()), env));
+            parse_bool_value(&IniValue::String(first.clone()), env)
+        };
+        match key {
+            "legacy-peer-deps" => layer.legacy_peer_deps = Some(value),
+            "strict-npmrc" => layer.strict_npmrc = Some(value),
+            _ => {}
         }
     }
     layer
@@ -12428,10 +12656,10 @@ mod tests {
             omit[] = dev ; inline comment
             omit[] = optional # hash comment
             ignore-scripts
-            [ignored-section]
-            install-strategy = linked
-        "#;
-        let layer = parse_npmrc_layer(rc, &env);
+"#;
+        // `ini` reads a section header only at the start of a line.
+        let rc = format!("{rc}[ignored-section]\ninstall-strategy = linked\n");
+        let layer = parse_npmrc_layer(&rc, &env);
         assert_eq!(
             layer.install_strategy,
             Some(ConfigValue::Valid(InstallStrategy::Hoisted))
@@ -12441,6 +12669,109 @@ mod tests {
             Some(ConfigValue::Valid(vec![OmitType::Dev, OmitType::Optional]))
         );
         assert_eq!(layer.ignore_scripts, Some(ConfigValue::Valid(true)));
+    }
+
+    #[test]
+    fn npmrc_top_level_keys_match_npm_ini_decode() {
+        // Expected keys from npm 12.2.3's bundled `ini` 7.0.0 (`Object.keys(ini.decode(src))`).
+        let cases: [(&str, &[&str]); 9] = [
+            // Not a section: leading whitespace fails `/^\[([^\]]*)\]\s*$/`.
+            ("  [s]\n  a = 1\n", &["[s]", "a"]),
+            // `[one.two]` moves under a new `one`, after `three`.
+            ("[one.two]\nx=1\n[three]\ny=2\n", &["three", "one"]),
+            // `\.` keeps the dot in the key.
+            ("[one\\.two]\nx=1\n", &["one.two"]),
+            // Array-index keys enumerate first, in numeric order.
+            ("b=1\n10=x\n2=y\na=2\n", &["2", "10", "b", "a"]),
+            // A dotted `null` key moves like a section.
+            ("a.b=null\nc=1\n", &["c", "a"]),
+            ("one=x\n[one.two]\nk=1\n", &["one"]),
+            ("a=false\n[a]\nk=1\n", &["a"]),
+            (" =x\n", &[""]),
+            // `.` doesn't match U+2028, so npm skips the line.
+            ("k=a\u{2028}b\nm=1\n", &["m"]),
+        ];
+        for (src, want) in cases {
+            let decoded = ini_decode(src);
+            assert_eq!(decoded.error, None, "{src:?}");
+            assert_eq!(decoded.top.keys(), want.to_vec(), "{src:?}");
+        }
+
+        // `ini` replaces `registry=x` with the `[registry.mirror]` object, so npm has no URL.
+        let layer = parse_npmrc_layer(
+            "registry=https://example.test/\n[registry.mirror]\nk=1\n",
+            &BTreeMap::new(),
+        );
+        assert_eq!(layer.registry, None);
+        assert_eq!(layer.raw_keys, vec!["registry".to_owned()]);
+
+        // `a=null` then `[a.b]` throws `Cannot set properties of null` in npm: fall back.
+        let layer = parse_npmrc_layer("a=null\n[a.b]\n", &BTreeMap::new());
+        assert!(layer.read_error.is_some());
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            Some("a=null\n[a.b]\n"),
+            &BTreeMap::new(),
+            test_platform(),
+        );
+        assert!(matches!(
+            flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci),
+            Err(IneligibleReason::ConfigReadError { .. })
+        ));
+    }
+
+    #[test]
+    fn dotted_npmrc_sections_warn_under_npm_names_in_npm_order() {
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            Some("[one.two]\nx=1\n[three]\ny=2\n[four\\.five]\nz=3\n"),
+            &BTreeMap::new(),
+            test_platform(),
+        )
+        .with_npm_version("11.21.3");
+        let warnings: Vec<String> =
+            flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci)
+                .unwrap()
+                .config_warnings
+                .into_iter()
+                .map(|w| w.key)
+                .collect();
+        assert_eq!(warnings, ["three", "one", "four.five"]);
+    }
+
+    #[test]
+    fn conflicting_strict_npmrc_env_aliases_fall_back_on_npm_12() {
+        // npm takes the alias that comes last in `process.env`, which the sorted environment
+        // can't tell, so either order may make npm 12 reject the unknown key.
+        let env: BTreeMap<String, String> = [
+            ("npm_config_strict_npmrc", "false"),
+            ("NPM_CONFIG_STRICT_NPMRC", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let flatten = |env: &BTreeMap<String, String>, rc: &str| {
+            let cfg = NpmConfig::from_sources(None, None, Some(rc), env, test_platform())
+                .with_npm_version("12.2.3");
+            flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci)
+        };
+        assert!(matches!(
+            flatten(&env, "some-unknown-key=1\n"),
+            Err(IneligibleReason::InvalidConfig { ref key, .. }) if key == "strict-npmrc"
+        ));
+        // Without an unknown file key, `strict-npmrc` changes nothing: stay on the Fast-Path.
+        assert!(flatten(&env, "registry=https://registry.npmjs.org/\n").is_ok());
+        // Agreeing aliases resolve normally.
+        let agreeing: BTreeMap<String, String> = [
+            ("npm_config_strict_npmrc", "false"),
+            ("NPM_CONFIG_STRICT_NPMRC", "false"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(flatten(&agreeing, "some-unknown-key=1\n").is_ok());
     }
 
     #[test]

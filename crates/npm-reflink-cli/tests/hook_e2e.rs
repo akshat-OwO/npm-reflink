@@ -3070,12 +3070,14 @@ fn hook_unknown_config_warnings_match_npm() {
         .unwrap();
     };
 
-    // Unsorted `process.env` order: `z` must come before `a` and scoped nerf-dart keys work.
+    // Unsorted `process.env` order: `z` must come before `a` and scoped nerf-dart keys work. npm
+    // collects these in a plain object, which lists the array-index key `1` first.
     let env_pairs = [
         ("npm_config_env_unknown_z", "1"),
         ("npm_config_env_unknown_a", "1"),
         ("npm_config_//registry.npmjs.org/:env_nerf", "x"),
         ("npm_config_local_prefix", "/x"),
+        ("npm_config_1", "1"),
     ];
     let run = |dir: &Path, hooked: bool, userconfig: &Path, args: &[&str]| -> Output {
         let mut base = if hooked {
@@ -3133,17 +3135,28 @@ fn hook_unknown_config_warnings_match_npm() {
             .join("\n")
     };
 
+    // `ini` moves `[dotted.section]` under a new top-level `dotted`, after `plain-section`, and
+    // keeps `[escaped\.section]` as the key `escaped.section`. Sections go last: keys after one
+    // belong to it.
     let default_npmrc = if has_validate_cli {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
          silent=true\n\
-         shrinkwrap=false\n"
+         shrinkwrap=false\n\
+         [dotted.section]\n\
+         x=1\n\
+         [plain-section]\n\
+         [escaped\\.section]\n"
     } else {
         "some-unknown-key=1\n\
          //registry.npmjs.org/:_authToken=tok\n\
          //registry.npmjs.org/:unknown-nerf=abc\n\
-         silent=true\n"
+         silent=true\n\
+         [dotted.section]\n\
+         x=1\n\
+         [plain-section]\n\
+         [escaped\\.section]\n"
     };
 
     type Steps<'a> = &'a [(&'a [&'a str], &'a str)];
@@ -3261,6 +3274,10 @@ fn hook_unknown_config_warnings_match_npm() {
                 assert!(
                     v_text.contains("npm warn Unknown env config \"env-unknown-z\""),
                     "{what}: expected unknown env warning in plain npm: {v_text}"
+                );
+                assert!(
+                    v_text.contains("npm warn Unknown project config \"escaped.section\""),
+                    "{what}: expected escaped section warning in plain npm: {v_text}"
                 );
             }
         }
