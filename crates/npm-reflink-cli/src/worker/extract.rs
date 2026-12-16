@@ -1,0 +1,197 @@
+use std::{collections::BTreeSet, path::Path};
+
+use npm_reflink_core::{
+    extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    integrity_lookup::ManifestBinsMemo,
+    store::Integrity,
+    umask::Umask,
+};
+use npm_reflink_fs::Materializer;
+use serde_json::{Value, json};
+
+use super::request::{absolute_path, error_response, id_tag, parse_integrity, parse_npm_umask};
+
+pub(super) fn isolate_tree(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+) -> Value {
+    let (cwd, npm_umask) = match (absolute_path(request, "cwd"), parse_npm_umask(request)) {
+        (Ok(cwd), Ok(npm_umask)) => (cwd, npm_umask),
+        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+    };
+    match npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd(
+        &cwd,
+        service.bridge().store(),
+        service.materializer(),
+        npm_umask,
+    ) {
+        Ok(()) => json!({ "id": id, "ok": true }),
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+pub(super) fn extract(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+) -> Value {
+    let (integrity, dest, npm_umask) = match (
+        parse_integrity(request),
+        absolute_path(request, "dest"),
+        parse_npm_umask(request),
+    ) {
+        (Ok(integrity), Ok(dest), Ok(npm_umask)) => (integrity, dest, npm_umask),
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
+    };
+    let mutable = request
+        .get("mutable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let manifest_bins = match request.get("manifestBins").map(|value| {
+        let targets = value.as_array()?.iter();
+        targets
+            .map(|target| target.as_str().map(str::to_owned))
+            .collect::<Option<BTreeSet<String>>>()
+    }) {
+        None => None,
+        Some(Some(targets)) => Some(targets),
+        Some(None) => {
+            return error_response(id.clone(), "`manifestBins` must be an array of strings");
+        }
+    };
+    record_manifest_bins(
+        service.bridge().store().root(),
+        service.bridge().cacache_dir(),
+        request,
+        manifest_bins.as_ref(),
+    );
+    extract_response(
+        service,
+        id,
+        &integrity,
+        &dest,
+        mutable,
+        manifest_bins.as_ref(),
+        npm_umask,
+    )
+}
+
+pub(super) fn ingest(service: &ExtractService<Materializer>, request: &Value, id: &Value) -> Value {
+    let (integrity, src, npm_umask) = match (
+        parse_integrity(request),
+        absolute_path(request, "src"),
+        parse_npm_umask(request),
+    ) {
+        (Ok(integrity), Ok(src), Ok(npm_umask)) => (integrity, src, npm_umask),
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
+    };
+    match service.ingest(&integrity, &src, npm_umask) {
+        Ok(outcome) => ingest_response(id, &outcome),
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+pub(super) fn ingest_cached(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+) -> Value {
+    let integrity = match parse_integrity(request) {
+        Ok(integrity) => integrity,
+        Err(msg) => return error_response(id.clone(), &msg),
+    };
+    let manifest_bins = parse_optional_manifest_bins(request);
+    record_manifest_bins(
+        service.bridge().store().root(),
+        service.bridge().cacache_dir(),
+        request,
+        manifest_bins.as_ref(),
+    );
+    match service.ingest_cached(&integrity) {
+        Ok(outcome) => ingest_response(id, &outcome),
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+pub(super) fn extract_response(
+    service: &ExtractService<Materializer>,
+    id: &Value,
+    integrity: &Integrity,
+    dest: &Path,
+    mutable: bool,
+    manifest_bins: Option<&BTreeSet<String>>,
+    npm_umask: Umask,
+) -> Value {
+    let tag = format!("{}-{}", std::process::id(), id_tag(id));
+    match service.extract(integrity, dest, mutable, manifest_bins, &tag, npm_umask) {
+        Ok(ExtractOutcome::Hit { source, mutable }) => json!({
+            "id": id,
+            "ok": true,
+            "hit": true,
+            "source": source.as_str(),
+            "mutable": mutable,
+        }),
+        Ok(ExtractOutcome::Miss(reason)) => {
+            let mut response = json!({
+                "id": id,
+                "ok": true,
+                "hit": false,
+                "reason": reason.as_str(),
+            });
+            if let MissReason::BridgeFailed(detail) = &reason {
+                response["detail"] = Value::String(detail.clone());
+            }
+            response
+        }
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+fn ingest_response(id: &Value, outcome: &IngestOutcome) -> Value {
+    json!({ "id": id, "ok": true, "ingested": outcome.as_str() })
+}
+
+pub(super) fn parse_optional_manifest_bins(request: &Value) -> Option<BTreeSet<String>> {
+    request
+        .get("manifestBins")?
+        .as_array()?
+        .iter()
+        .map(|target| target.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(super) fn record_manifest_bins(
+    store_root: &Path,
+    cacache_dir: &Path,
+    request: &Value,
+    manifest_bins: Option<&BTreeSet<String>>,
+) {
+    let Some(bins) = manifest_bins else {
+        return;
+    };
+    let Some(key) = request.get("manifestKey") else {
+        return;
+    };
+    let (Some(packument), Some(version)) = (
+        key.get("packument").and_then(Value::as_str),
+        key.get("version").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    if !(packument.starts_with("https://") || packument.starts_with("http://"))
+        || version.is_empty()
+    {
+        return;
+    }
+    let _ = ManifestBinsMemo::new(store_root).record_from_npm(
+        Some(cacache_dir),
+        packument,
+        version,
+        bins,
+    );
+}

@@ -1,0 +1,151 @@
+# Worker protocol
+
+`npm-reflink worker` is the Extract Hook's long-lived worker. `hook.cjs` starts it and talks to it in NDJSON. The code lives in `crates/npm-reflink-cli/src/worker/`.
+
+## Transport
+
+- The worker reads one JSON request per line on stdin and writes one JSON response per line on stdout.
+- Responses come in completion order, not request order. Requests run concurrently on a small thread pool: by default the available parallelism, at least 2 and at most 8 (`--threads` overrides it).
+- The worker exits once stdin closes and it has answered every accepted request.
+- stdout carries protocol lines only. Logs go to stderr, and only when `NPM_REFLINK_DEBUG` is set.
+- Each line is written with one write and flushed, so the hook has it even if the worker dies next.
+- `SIGPIPE` stays ignored, so a closed pipe comes back as `BrokenPipe` and the worker can drop staging directories and release Store Locks instead of being killed in the middle of a write. The same holds for `fast-path --git-session`.
+
+Every request carries an `id`, which the response echoes. Any failure answers `{"id":n,"ok":false,"error":"…"}`. A line that is not JSON answers with `"id":null`. A panic while handling a request answers `"error":"worker panicked"`.
+
+`umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
+
+Paths (`dest`, `src`, `cwd`, `cachePath`) must be absolute.
+
+## Operations
+
+### `ping`
+
+`{"id":4,"op":"ping"}` → `{"id":4,"ok":true}`
+
+### `extract`
+
+`{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` → `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`.
+
+- `"manifestBins":["bin/cli.js"]` holds the bin targets of the registry manifest when pacote extracts by manifest. The worker marks those files executable, as pacote does. It must be an array of strings.
+- With `"manifestKey":{"packument":"https://…","version":"1.0.0"}` next to `manifestBins`, the worker also records the bin targets in the Package Store's `v2/manifest-bins` memo. The record is tied to the digest of npm's cached packument, and only when that packument declares the same bin targets for the version.
+- A miss with `"reason":"bridge-failed"` also carries a `"detail"`.
+
+### `ingest`
+
+`{"id":2,"op":"ingest","integrity":"sha512-…","src":"/abs","umask":0}` → `{"id":2,"ok":true,"ingested":"cacache"}`
+
+### `ingest-cached`
+
+`{"id":9,"op":"ingest-cached","integrity":"sha512-…"}` → `{"id":9,"ok":true,"ingested":"cacache"}`, `"present"`, or `"not-cached"`.
+
+It adds the package to the Package Store from `_cacache` only. Unlike `ingest`, it never copies a directory, so a missing or unusable blob publishes nothing. It accepts `manifestBins` and `manifestKey` like `extract` and ignores an invalid `manifestBins`.
+
+### `memo`
+
+`{"id":3,"op":"memo","key":{"tarball":"https://…"},"integrity":"sha512-…"}` or `{"id":3,"op":"memo","key":{"packument":"https://…/name","version":"1.0.0"},"integrity":"…"}` → `{"id":3,"ok":true}`.
+
+It records the SHA-512 npm verified for a registry tarball whose lockfile entry has no integrity, in the Package Store's Integrity Memo. A `sha1-` in `integrity` is kept next to the SHA-512.
+
+A tarball key is written only when it mirrors a `_cacache` record npm would reuse for every request for that URL, with the same SHA-512. A response that varies by request headers (such as `Vary: User-Agent`), or that npm did not cache, stays npm's to fetch next time.
+
+### `bridge`
+
+`{"id":10,"op":"bridge","integrity":"<SRI pacote returned>","key":{…}|null,"url":"https://…"}` → `{"id":10,"ok":true,"integrity":"sha512-…","ingested":"cacache","memo":true}`.
+
+It handles a tarball npm just extracted whose lockfile entry has no SHA-512:
+
+1. It adds the tarball to the Package Store from `_cacache` only, never from the extracted folder. When pacote reported only a `sha1-`, it learns the SHA-512 by hashing the cached tarball. `url` is the tarball URL npm fetched, where `_cacache` may index a SHA-1 tarball.
+2. It records the SHA-512 in the Integrity Memo under `key`. `key` is a `memo` key, or `{"sha1":"sha1-…"}` for a lockfile entry whose only integrity is that SHA-1. A SHA-1 record is written only for the tarball whose bytes hash to that SHA-1.
+
+`"memo"` is `true`, `null` without a key, or a string that says why no record was written. A memo that can't be written leaves the Store Entry in place. Without a SHA-512 or a cached SHA-1 tarball, the answer is `{"id":10,"ok":true,"ingested":"not-cached"}`. It accepts `manifestBins` and `manifestKey` like `ingest-cached`.
+
+### `git-lookup`
+
+`{"id":7,"op":"git-lookup","key":{…}}` → `{"id":7,"ok":true,"sources":["clone"]}`.
+
+`key` is a Git dependency's `GitKeyInputs` (`npm_reflink_core::git_cache`, camelCase fields) without `source`. The answer lists the `GitSource`s the Git Memo has a record for. With no Git Memo secret yet, `sources` is empty.
+
+### `git-extract`
+
+`{"id":5,"op":"git-extract","key":{…},"dest":"/abs","umask":0}` → the `extract` response plus `"integrity"` on a hit, or `{"id":5,"ok":true,"hit":false,"reason":"not-recorded"}`.
+
+It materializes the Store Entry the Git Memo records for `key`, which names its `source`. It accepts `mutable` like `extract`.
+
+### `git-ingest`
+
+`{"id":6,"op":"git-ingest","key":{…},"integrity":"sha512-…"}` → `{"id":6,"ok":true,"ingested":"cacache","recorded":true}`.
+
+It adds the tarball npm packed and extracted for a Git dependency to the Package Store from `_cacache`, then records its SHA-512 under the key. `"ingested":"not-cached"` with `"recorded":false` means `_cacache` has no such tarball.
+
+`git-*` requests validate `key` before they touch the store. Only a `git-ingest` that records something creates the Git Memo's secret, so a rejected or bypassed request writes nothing.
+
+### `build-extract`
+
+`{"id":8,"op":"build-extract","key":{…},"dest":"/abs","umask":0}` → `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`.
+
+It replaces the package folder `dest` with the Built Store Entry for `key`, keeping `dest/node_modules`. `key` is a `BuildKeyInputs` (`npm_reflink_core::build_cache`, camelCase fields).
+
+- It stages in `<dest>.npm-reflink-tmp-<pid>-b<id>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
+- Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
+- If writing the `staged` line fails, the request fails before it changes `dest`.
+- On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.
+
+### `build-ingest`
+
+`{"id":9,"op":"build-ingest","key":{…},"src":"/abs","nodeModules":["a"],"umask":0}` → `{"id":9,"ok":true,"saved":"saved"}`, `"present"`, or `"skipped"` with a `"reason"`.
+
+It saves the package folder `src`, after its install scripts ran, as the Built Store Entry for `key`. `nodeModules` is an optional list of strings.
+
+`build-*` requests validate `key` before they touch the store. `build-extract` writes nothing without a Built Store Entry, and `build-ingest` checks `src` before it creates the store's key secret, so a skipped request writes nothing either.
+
+### `isolate-tree`
+
+`{"id":13,"op":"isolate-tree","cwd":"/abs","umask":0}` → `{"id":13,"ok":true}`.
+
+It runs `npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd` on `cwd`: every Store-backed read-only hardlinked file in the existing `node_modules` trees under `cwd` gets a private copy, so a script or npm can't write through a hardlink into the Package Store. That covers the root `node_modules`, workspace and nested `node_modules`, and `install-strategy=linked` `.store` entries. It never follows symlinks and never changes files a vanilla install created.
+
+The hook sends it before `Arborist#reify` and before `@npmcli/run-script` on installs that fall back to npm, when project lifecycle scripts are enabled or `NPM_REFLINK_HARDLINKS=0` is set. A failure is only logged by the hook.
+
+### `packument-index`
+
+`{"id":11,"op":"packument-index","integrity":"sha512-…","cachePath":"/abs","force":false,"sync":false}`
+
+- With `sync:false` (the default), it queues building the Packument Index for `integrity` and answers `{"id":11,"ok":true,"queued":true}`. Queued builds run in parallel across the worker's threads after stdin closes, so they add no CPU load while npm installs. A second request for the same integrity replaces `cachePath` and ORs `force`.
+- With `sync:true`, it builds the index at once and answers `{"id":11,"ok":true,"indexed":"built"|"present"|"not-cached"}`.
+
+`cachePath` defaults to the worker's `_cacache` directory.
+
+### `ingest-packument`
+
+`{"id":12,"op":"ingest-packument","src":"/abs","encoding":"gzip","cachePath":"/abs","deleteSrc":true}` → `{"id":12,"ok":true,"integrity":"sha512-…","size":123,"bodyPath":"/abs","indexPath":"/abs","indexed":true}`.
+
+It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with SHA-512, and atomically publishes the uncompressed body into `_cacache`. Then it builds the Packument Index in memory and publishes it atomically, and removes `src` when `deleteSrc` is true (the default). A body that fails to decompress answers `{"id":12,"ok":false,"code":"EDECOMPRESS","error":"…"}`.
+
+## `ingest-stream`
+
+`npm-reflink ingest-stream --integrity <sri> [--store-dir <dir>]` is a one-shot command, not a worker op. The hook pipes pacote's download into its stdin. It unpacks the tarball into the Package Store while it downloads and prints one JSON line: `{"ok":true,"ingested":"streamed"|"present"}` or `{"ok":false,"error":"…"}`. Nothing is published unless the whole tarball's SHA-512 matches.
+
+## Fast-Path session lines
+
+`npm-reflink fast-path` exchanges JSON lines with the hook too. Its `--help` describes each flag. These rules are not in the help:
+
+- `--resolved-lockfile-stdin` reads one frame: the length in bytes, in decimal, on a line of its own, then that many bytes of UTF-8. stdin stays open after the frame for the hook's grant.
+- Only the exact line `{"publish":true}` (an object with that single key) grants publication. Any other line, or stdin closing, refuses.
+- A post-resolve run that fails after it started to publish prints `{"notice":"rolledBack"}` when it put everything back. Otherwise it reports on stderr that `node_modules` may hold part of the update.
+- With `--progress-fd`, the run draws its progress in the hook's style, and the hook keeps the run's step report on screen until its install summary. Keep `crates/npm-reflink-cli/src/progress.rs` in step with `createInstallProgress` and its colours with `UI_SGR` in the hook.
+- In a prefetch session, a thread reads the hook's lines (`{"stored":…}`, `{"fetched":true}`, `{"publish":true}`) while the run materializes, so the hook never waits on the run.
+
+## Test hooks
+
+These environment variables exist for tests. Only debug builds read them. Release builds ignore them.
+
+| Variable | Read by | Effect |
+|---|---|---|
+| `NPM_REFLINK_TEST_SESSION_CLOSE_DELAY_MS` | `fast-path --prefetch-session` | Once the hook closed stdin, sleeps this many milliseconds before the session cleans up its staging trees. |
+| `NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS` | `fast-path --prefetch-session` | Once the session staged the packages of a round the hook reported fetched, sleeps before it plans again. |
+| `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS` | `fast-path --prefetch-session`, `fast-path --resolved-lockfile-stdin` | Once the hook let the run publish, sleeps before its first swap. |
+| `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS` | `fast-path --resolved-lockfile-stdin` | Once the run staged its packages, sleeps before it asks the hook to publish. |
+| `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` | `worker` (`build-extract`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped`. When the restore reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
+
+The `fast-path` delays let a test hold a session at one step past the hook's timeout. Each delay that applies is logged on stderr as `[npm-reflink] test delay: <var>=<ms>`, so a test can check that it held the session.

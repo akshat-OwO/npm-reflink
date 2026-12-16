@@ -1,0 +1,273 @@
+mod git_session;
+mod prefetch_session;
+mod staging_owner;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read as _, Write as _},
+    path::Path,
+    process::ExitCode,
+    sync::{Arc, Mutex},
+};
+
+use npm_reflink_core::fast_path::{
+    FastPathOptions, GitKeys, PublicationOutcome, ResolvedLockfile, is_debug_enabled_in,
+    publication_outcome, run_fast_path, run_fast_path_with_git_session,
+    run_fast_path_with_prefetch_session, set_publication_listener,
+};
+use npm_reflink_fs::Materializer;
+
+pub(crate) use self::staging_owner::parse_staging_tag;
+use self::{
+    git_session::StdioGitSession,
+    prefetch_session::StdioPrefetchSession,
+    staging_owner::{PublicationGate, SessionStagingOwner},
+};
+use crate::{
+    cli::FastPathArgs,
+    hook, progress,
+    runtime_env::resolve_runtime_env,
+    stdio::{errln, print_out},
+    trash::{is_sync_delete_enabled_in, spawn_or_reap_trash},
+};
+
+pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
+    let git = if args.git_keys_stdin {
+        let mut raw = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut raw) {
+            errln!("npm-reflink fast-path: cannot read Git keys: {err}");
+            return ExitCode::FAILURE;
+        }
+        match serde_json::from_str::<GitKeys>(&raw) {
+            Ok(keys) => Some(keys),
+            Err(err) => {
+                errln!("npm-reflink fast-path: invalid Git keys: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let resolved_lockfile = if args.resolved_lockfile_stdin {
+        let raw = match read_framed(&mut io::stdin().lock()) {
+            Ok(raw) => raw,
+            Err(err) => {
+                errln!("npm-reflink fast-path: cannot read the resolved lockfile: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match ResolvedLockfile::parse(&raw) {
+            Ok(resolved) => Some(Arc::new(resolved)),
+            Err(err) => {
+                errln!("npm-reflink fast-path: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let post_resolve = resolved_lockfile.is_some();
+    let (cwd, resolved) = resolve_runtime_env(args.runtime);
+    let debug = is_debug_enabled_in(&resolved.env);
+    if post_resolve {
+        set_publication_listener(Box::new(move || {
+            test_delay("NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS");
+            let asked = std::time::Instant::now();
+            let granted = ask_to_publish() && await_grant(&mut io::stdin().lock());
+            if debug {
+                errln!(
+                    "[npm-reflink] post-resolve: publication {} in {:.2}ms",
+                    if granted { "granted" } else { "refused" },
+                    asked.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if granted {
+                test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
+            }
+            granted
+        }));
+    }
+    let hook_refresh = resolved.home.clone().and_then(|home| {
+        let env: BTreeMap<String, String> = ["NODE_OPTIONS", "NPM_REFLINK_BIN"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), resolved.env.get(key)?.clone())))
+            .collect();
+        std::thread::Builder::new()
+            .name("hook-refresh".to_owned())
+            .spawn(move || refresh_stale_hook(&env, &home, debug))
+            .ok()
+    });
+    let defer_delete = !is_sync_delete_enabled_in(&resolved.env);
+    let display = match args.progress_fd {
+        Some(fd) if !args.git_session && !args.prefetch_session => progress::TtyProgress::open(
+            fd,
+            args.progress_since,
+            args.progress_columns,
+            args.progress_resumed,
+        ),
+        _ => None,
+    };
+    if let Some(display) = &display {
+        npm_reflink_core::progress::set_reporter(display.reporter());
+    }
+    let opts = FastPathOptions {
+        cwd,
+        npm_major: args.npm_major,
+        command: args.command,
+        npm_argv: args.npm_argv,
+        platform: resolved.platform,
+        env: resolved.env,
+        home: resolved.home,
+        runtime: resolved.runtime,
+        store_dir: None,
+        cacache_dir: None,
+        fallback_on_root_scripts: args.fallback_on_root_scripts,
+        debug,
+        git,
+        defer_delete,
+        prefetch: args.prefetch,
+        resolved_lockfile,
+    };
+
+    let mut materializer = Materializer::new();
+    if post_resolve && let Some(tag) = &args.staging_tag {
+        materializer = materializer.with_staging_owner(Arc::new(SessionStagingOwner {
+            cwd: opts.cwd.clone(),
+            tag: tag.clone(),
+            debug,
+            gate: None,
+        }));
+    }
+    let outcome = if args.git_session {
+        let mut session = StdioGitSession {
+            input: io::stdin().lock(),
+            output: io::stdout(),
+        };
+        run_fast_path_with_git_session(&opts, &materializer, &mut session)
+    } else if args.prefetch_session {
+        let (mut session, grants) = StdioPrefetchSession::start(io::stdout());
+        let materializer = match args.staging_tag {
+            Some(tag) => materializer.with_staging_owner(Arc::new(SessionStagingOwner {
+                cwd: opts.cwd.clone(),
+                tag,
+                debug,
+                gate: Some(Mutex::new(PublicationGate {
+                    grants,
+                    granted: None,
+                })),
+            })),
+            None => materializer,
+        };
+        run_fast_path_with_prefetch_session(&opts, &materializer, &mut session)
+    } else {
+        run_fast_path(&opts, &materializer)
+    };
+    let report = display.map(progress::TtyProgress::finish);
+    if let Some(refresh) = hook_refresh {
+        let _ = refresh.join();
+    }
+    match outcome {
+        Ok(mut result) => {
+            result.progress_report = report;
+            if let Some(trash) = &result.deferred_trash {
+                spawn_or_reap_trash(trash);
+            }
+            match serde_json::to_string(&result) {
+                Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
+                Err(err) => {
+                    errln!("failed to serialize fast-path result: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            errln!("npm-reflink fast-path internal error: {err}");
+            if post_resolve {
+                match publication_outcome() {
+                    PublicationOutcome::RolledBack => {
+                        return print_out("{\"notice\":\"rolledBack\"}\n", ExitCode::FAILURE);
+                    }
+                    PublicationOutcome::Incomplete => {
+                        errln!("npm-reflink fast-path: node_modules may hold part of the update");
+                    }
+                    PublicationOutcome::Untouched => {}
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn refresh_stale_hook(env: &BTreeMap<String, String>, home: &Path, debug: bool) {
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    match hook::refresh_stale_hook(env, home, current_exe.as_deref()) {
+        Ok(Some(old)) if debug => errln!(
+            "[npm-reflink] hook: rewrote {} from {old} to {}",
+            hook::hook_file_path(home).display(),
+            hook::HOOK_VERSION
+        ),
+        Err(err) if debug => errln!(
+            "[npm-reflink] hook: could not rewrite {}: {err}",
+            hook::hook_file_path(home).display()
+        ),
+        _ => {}
+    }
+}
+
+fn read_framed(input: &mut impl io::BufRead) -> io::Result<String> {
+    let mut header = String::new();
+    input.read_line(&mut header)?;
+    let len: usize = header.trim_end_matches('\n').parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected a length line, got {header:?}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    let read = input.take(len as u64).read_to_end(&mut bytes)?;
+    if read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("expected {len} bytes, got {read}"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn ask_to_publish() -> bool {
+    let mut out = io::stdout().lock();
+    out.write_all(b"{\"notice\":\"publishing\"}\n")
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+fn await_grant(input: &mut impl io::BufRead) -> bool {
+    let mut line = String::new();
+    matches!(input.read_line(&mut line), Ok(n) if n > 0)
+        && is_publication_grant(line.trim_end_matches('\n'))
+}
+
+pub(crate) fn is_publication_grant(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
+        value.as_object().is_some_and(|object| {
+            object.len() == 1 && object.get("publish") == Some(&serde_json::Value::Bool(true))
+        })
+    })
+}
+
+fn test_delay(var: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(ms) = std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return;
+    };
+    errln!("[npm-reflink] test delay: {var}={ms}");
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
