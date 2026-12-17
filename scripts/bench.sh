@@ -357,6 +357,7 @@ reset_worktree() {
   # Node version pins make the same shims switch Node, and with it npm.
   rm -f "${wt_dir}/.nvmrc" "${wt_dir}/.node-version"
   apply_generated_npm_lockfile "$repo" "$work_dir" "$wt_dir"
+  strip_release_age_config "$wt_dir"
   rewrite_lockfile_for_mirror "$wt_dir"
 }
 
@@ -590,6 +591,39 @@ strip_package_manager_field() {
       }
     ' "$pkg_json"
   fi
+}
+
+# Strip relative release-age cooldowns in disposable worktrees (such as
+# Gutenberg's `min-release-age = 1` in `.npmrc`). Those cutoffs advance with
+# wall-clock time between mirror recording and timed runs, causing split-publish
+# ETARGET failures and mirror misses when a package ages past the cutoff mid-run.
+strip_release_age_config() {
+  local wt_dir="$1"
+  if [ ! -f "${wt_dir}/.npmrc" ] && [ ! -f "${wt_dir}/pnpm-workspace.yaml" ] && [ ! -f "${wt_dir}/bunfig.toml" ]; then
+    return 0
+  fi
+  # shellcheck disable=SC2016 # JavaScript source, not shell.
+  node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const dir = process.argv[1];
+    const rules = [
+      [".npmrc", /^[ \t]*(?:min(?:imum)?-release-age|minimumReleaseAge)[ \t]*=/i],
+      ["pnpm-workspace.yaml", /^[ \t]*minimum(?:-release-age|ReleaseAge)[ \t]*:/],
+      ["bunfig.toml", /^[ \t]*minimum(?:-release-age|ReleaseAge)[ \t]*=/],
+    ];
+    for (const [name, re] of rules) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) continue;
+      const raw = fs.readFileSync(file, "utf8");
+      const lines = raw.split(/\r?\n/);
+      const filtered = lines.filter((line) => !re.test(line));
+      if (filtered.length !== lines.length) {
+        const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+        fs.writeFileSync(file, filtered.join(eol));
+      }
+    }
+  ' "$wt_dir"
 }
 
 # Writes pnpm-workspace.yaml from package.json's `workspaces` field when the
@@ -1070,7 +1104,8 @@ physical_dir() {
 # pnpm read an empty user and global npmrc, pnpm reads its global rc from an
 # empty XDG_CONFIG_HOME, and bun runs with an empty HOME (tool_install_cmd),
 # because it reads ~/.npmrc and ~/.bunfig.toml and has no setting to move them.
-# npm's update check stays off, so it never queries the registry mid-run.
+# npm's update check stays off, so it never queries the registry mid-run, and
+# release-age cutoffs are cleared so replay does not drift with wall-clock time.
 isolate_tool_config() {
   local work_dir="$1"
   local dir="${work_dir}/isolation"
@@ -1078,13 +1113,17 @@ isolate_tool_config() {
   # Two files: npm refuses to load one file as both user and global config.
   : >"${dir}/user-npmrc"
   : >"${dir}/global-npmrc"
+  unset npm_config_min_release_age NPM_CONFIG_MIN_RELEASE_AGE npm_config_before NPM_CONFIG_BEFORE \
+    PNPM_CONFIG_MINIMUM_RELEASE_AGE
   npm_config_userconfig="${dir}/user-npmrc"
   npm_config_globalconfig="${dir}/global-npmrc"
   npm_config_update_notifier=false
+  # pnpm 11+ applies a 24h default release-age cooldown even without project config.
+  pnpm_config_minimum_release_age=0
   XDG_CONFIG_HOME="${dir}/xdg"
   BENCH_TOOL_HOME="${dir}/home"
-  export npm_config_userconfig npm_config_globalconfig npm_config_update_notifier XDG_CONFIG_HOME \
-    BENCH_TOOL_HOME
+  export npm_config_userconfig npm_config_globalconfig npm_config_update_notifier \
+    pnpm_config_minimum_release_age XDG_CONFIG_HOME BENCH_TOOL_HOME
   if command -v bun >/dev/null 2>&1 && ! HOME="$BENCH_TOOL_HOME" bun --version >/dev/null 2>&1; then
     echo "WARNING: bun does not start with an empty HOME (a shim may need it); bun reads ~/.npmrc." >&2
     BENCH_TOOL_HOME="$HOME"
@@ -1544,8 +1583,11 @@ run_benchmark_suite() {
       record_mirror "$repo" "$work_dir" "$with_nolock" "$with_update" "${variants[@]}"
       if [ "$prepare_only" != "1" ]; then
         start_mirror replay "$rtt_ms" "$bandwidth_mbit"
-        MIRROR_MISSES_SEEN="$(wc -l <"${MIRROR_DIR}/misses.log" 2>/dev/null | tr -d ' ' || echo 0)"
-        MIRROR_MISSES_SEEN="${MIRROR_MISSES_SEEN:-0}"
+        if [ -f "${MIRROR_DIR}/misses.log" ]; then
+          MIRROR_MISSES_SEEN="$(wc -l <"${MIRROR_DIR}/misses.log" | tr -d ' ')"
+        else
+          MIRROR_MISSES_SEEN=0
+        fi
       fi
     fi
 
@@ -1771,7 +1813,10 @@ run_scenario() {
       if [ "$interleave" != "1" ]; then
         echo "  -> Benchmarking ${v} (${scenario}, runs=${per_round}, warmup=${warm})..."
       fi
-      hyperfine "${hf_args[@]}" "$(tool_install_cmd "$v" "$wt_dir" "$cache_dir" "$lock")"
+      if ! hyperfine "${hf_args[@]}" "$(tool_install_cmd "$v" "$wt_dir" "$cache_dir" "$lock")"; then
+        check_mirror_misses "${repo}/${scenario}/${v}" || true
+        return 1
+      fi
       if ! check_mirror_misses "${repo}/${scenario}/${v}"; then
         echo "  -> Rejecting ${v} (${scenario}): it installed without the missed packages." >&2
         rejected="${rejected}${v} "

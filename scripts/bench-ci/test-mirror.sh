@@ -156,3 +156,134 @@ hyperfine() {
 run_scenario fixture warm-nolock "$work" "$work/results" "$work/times" 2 0 1 npm-install bun
 [ "$(wc -l < "$work/times")" -eq 2 ]
 awk '$3 != 2 {exit 1}' "$work/times"
+
+# A failing hyperfine run must still surface any mirror misses it triggered.
+hyperfine() {
+  echo 'GET tarball /pkg/-/missing.tgz' >> "$MIRROR_DIR/misses.log"
+  return 1
+}
+fail_stderr="$(run_scenario fixture cold-nolock "$work" "$work/results" "$work/times-fail" 1 0 1 npm-install 2>&1 || true)"
+printf '%s\n' "$fail_stderr" | grep -q 'GET tarball /pkg/-/missing.tgz'
+
+# Release-age stripping and config isolation must keep npm, pnpm and bun from
+# skipping newly published versions against a frozen mirror.
+rel_wt="$work/release-age-wt"
+mkdir -p "$rel_wt"
+cat > "$rel_wt/.npmrc" <<'EOF'
+install-strategy = "linked"
+# min-release-age = 1
+min-release-age = 1
+minimum-release-age=1440
+strict-peer-deps = true
+EOF
+cat > "$rel_wt/pnpm-workspace.yaml" <<'EOF'
+packages:
+  - packages/*
+minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  - foo
+EOF
+cat > "$rel_wt/bunfig.toml" <<'EOF'
+[install]
+minimumReleaseAge = 86400
+exact = true
+EOF
+strip_release_age_config "$rel_wt"
+diff -u - "$rel_wt/.npmrc" <<'EOF'
+install-strategy = "linked"
+# min-release-age = 1
+strict-peer-deps = true
+EOF
+diff -u - "$rel_wt/pnpm-workspace.yaml" <<'EOF'
+packages:
+  - packages/*
+minimumReleaseAgeExclude:
+  - foo
+EOF
+diff -u - "$rel_wt/bunfig.toml" <<'EOF'
+[install]
+exact = true
+EOF
+
+export npm_config_min_release_age=7 npm_config_before=2020-01-01
+isolate_tool_config "$work"
+[ -z "${npm_config_min_release_age:-}" ]
+[ -z "${npm_config_before:-}" ]
+[ "${pnpm_config_minimum_release_age:-}" = 0 ]
+
+command node --input-type=module - "$work" <<'JS'
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+const [work] = process.argv.slice(2);
+const now = new Date().toISOString();
+const old = '2025-01-01T00:00:00.000Z';
+const srv = createServer((req, res) => {
+  if (req.url === '/demo') {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      name: 'demo',
+      'dist-tags': { latest: '1.0.1' },
+      time: { created: old, modified: now, '1.0.0': old, '1.0.1': now },
+      versions: {
+        '1.0.0': { name: 'demo', version: '1.0.0', dist: { tarball: `${base}/demo/-/demo-1.0.0.tgz`, integrity: 'sha512-AAAA' } },
+        '1.0.1': { name: 'demo', version: '1.0.1', dist: { tarball: `${base}/demo/-/demo-1.0.1.tgz`, integrity: 'sha512-BBBB' } },
+      },
+    }));
+  } else {
+    res.writeHead(404).end();
+  }
+});
+srv.listen(0, '127.0.0.1');
+await once(srv, 'listening');
+const reg = `http://127.0.0.1:${srv.address().port}/`;
+try {
+  const pkg = JSON.stringify({ name: 't', dependencies: { demo: '^1.0.0' } });
+  const npmDir = join(work, 'rel-npm');
+  mkdirSync(npmDir, { recursive: true });
+  writeFileSync(join(npmDir, 'package.json'), pkg);
+  writeFileSync(join(npmDir, '.npmrc'), readFileSync(join(work, 'release-age-wt', '.npmrc')));
+  await run('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], {
+    cwd: npmDir,
+    env: { ...process.env, npm_config_registry: reg, npm_config_cache: join(work, 'rel-npm-cache') },
+  });
+  const npmLock = JSON.parse(readFileSync(join(npmDir, 'package-lock.json'), 'utf8'));
+  assert.equal(npmLock.packages['node_modules/demo'].version, '1.0.1');
+
+  const pnpmDir = join(work, 'rel-pnpm');
+  mkdirSync(pnpmDir, { recursive: true });
+  writeFileSync(join(pnpmDir, 'package.json'), pkg);
+  await run('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--store-dir', join(work, 'rel-pnpm-store'), '--cache-dir', join(work, 'rel-pnpm-cache'), '--registry', reg], {
+    cwd: pnpmDir,
+    env: { ...process.env, npm_config_manage_package_manager_versions: 'false' },
+  });
+  const pnpmLock = readFileSync(join(pnpmDir, 'pnpm-lock.yaml'), 'utf8');
+  assert.match(pnpmLock, /version:\s*1\.0\.1\b/);
+
+  const bunDir = join(work, 'rel-bun');
+  mkdirSync(bunDir, { recursive: true });
+  writeFileSync(join(bunDir, 'package.json'), pkg);
+  writeFileSync(join(bunDir, 'bunfig.toml'), readFileSync(join(work, 'release-age-wt', 'bunfig.toml')));
+  await run('bun', ['install', '--lockfile-only', '--ignore-scripts'], {
+    cwd: bunDir,
+    env: {
+      ...process.env,
+      HOME: process.env.BENCH_TOOL_HOME || process.env.HOME,
+      BUN_CONFIG_REGISTRY: reg,
+      BUN_INSTALL_CACHE_DIR: join(work, 'rel-bun-cache'),
+    },
+  });
+  const bunLock = readFileSync(join(bunDir, 'bun.lock'), 'utf8');
+  assert.match(bunLock, /demo@1\.0\.1/);
+} finally {
+  srv.closeAllConnections();
+  srv.close();
+}
+JS
