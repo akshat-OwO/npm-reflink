@@ -115,7 +115,7 @@ impl Store {
         }
         let target = trash_dir.join(name_str);
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.is_dir() => remove_tree_force(&target),
+            Ok(meta) if meta.is_dir() => remove_trash_tree(&target),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "trash target is a symlink or not a directory",
@@ -134,6 +134,19 @@ fn ensure_displaced_dir(displaced: &Path) -> io::Result<()> {
         io::ErrorKind::InvalidInput,
         "displaced path is not a directory",
     ))
+}
+
+fn remove_trash_tree(target: &Path) -> io::Result<()> {
+    let mut first_child_error = None;
+    if let Ok(children) = fs::read_dir(target) {
+        for child in children.flatten() {
+            if let Err(err) = remove_tree_force(&child.path()) {
+                first_child_error.get_or_insert(err);
+            }
+        }
+    }
+    let removed = remove_tree_force(target);
+    first_child_error.map_or(removed, Err)
 }
 
 fn next_trash_entry_name() -> OsString {

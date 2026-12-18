@@ -169,16 +169,12 @@ impl<'a> PublishTransaction<'a> {
         };
         let mut pending = dirs.into_iter();
         for handle in pending.by_ref() {
-            let parked = handle
-                .displaced_path()
-                .map_or(Ok(()), |displaced| batch.park(displaced));
-            match parked {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    let _ = self.materializer.commit_swap(handle);
-                    break;
-                }
+            let parked_or_gone = handle.displaced_path().is_none_or(|displaced| {
+                batch.park(displaced).is_ok() || fs::symlink_metadata(displaced).is_err()
+            });
+            if !parked_or_gone {
+                let _ = self.materializer.commit_swap(handle);
+                break;
             }
         }
         self.commit_inline(pending);
