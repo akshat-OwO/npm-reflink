@@ -91,6 +91,14 @@ impl Harness {
     }
 
     pub(super) fn project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
+        self.project_files_from(name, deps, &["install", "--package-lock-only"])
+    }
+
+    pub(super) fn installed_project_files(&self, name: &str, deps: &[(&str, &str)]) -> Files {
+        self.project_files_from(name, deps, &["install"])
+    }
+
+    fn project_files_from(&self, name: &str, deps: &[(&str, &str)], install: &[&str]) -> Files {
         let dir = self.dir(name);
         let manifest = json!({
             "name": "in-place",
@@ -102,7 +110,7 @@ impl Harness {
             serde_json::to_string_pretty(&manifest).unwrap() + "\n",
         )
         .unwrap();
-        self.npm(&dir, false, &["install", "--package-lock-only"]);
+        self.npm(&dir, false, install);
         read_files(&dir, &["package.json", "package-lock.json"])
     }
 

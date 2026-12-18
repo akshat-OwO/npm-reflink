@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use super::{check_plan_supported, lexical_normalize};
+use super::{check_plan_supported, lexical_normalize, touches_bundle};
 use crate::{
     bin_links::plan_bin_links,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
@@ -38,6 +38,9 @@ pub fn plan_linked_reconcile(cwd: &Path, plan: &Plan) -> Result<LinkedReconcile,
     let Some(linked) = plan.linked.as_deref() else {
         return Err("the plan isn't install-strategy=linked".to_owned());
     };
+    if let Some(node) = plan.nodes.iter().find(|node| touches_bundle(node)) {
+        return Err(format!("`{}` is a bundled dependency", node.path));
+    }
     if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
         return Err("node_modules is not a folder".to_owned());
     }
@@ -68,9 +71,7 @@ pub fn plan_linked_reconcile(cwd: &Path, plan: &Plan) -> Result<LinkedReconcile,
                     delta.links.insert(node.path.clone());
                 }
             }
-            PlannedNodeKind::Bundled { .. } => {
-                return Err(format!("`{}` is a bundled dependency", node.path));
-            }
+            PlannedNodeKind::Bundled { .. } => {}
         }
     }
 

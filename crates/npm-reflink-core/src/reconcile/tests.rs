@@ -318,6 +318,123 @@ mod linked {
     }
 
     #[test]
+    fn unchanged_bundles_stay_in_place_but_changed_ones_go_to_npm() {
+        const PARENT: &str = "node_modules/parent";
+        const BUNDLER: &str = "node_modules/parent/node_modules/bundler";
+        const BUNDLED: &str = "node_modules/parent/node_modules/bundler/node_modules/bundled";
+        const EXTRA: &str = "node_modules/parent/node_modules/bundler/node_modules/extra";
+        const ADDED: &str = "node_modules/added";
+        let bundled = |path: &str| PlannedNode {
+            in_bundle: true,
+            ..node(
+                path,
+                PlannedNodeKind::Bundled {
+                    bundler: BUNDLER.to_owned(),
+                    resolved: None,
+                    integrity: None,
+                },
+                &[],
+            )
+        };
+        let base = || {
+            let mut hoisted = plan();
+            hoisted.install_strategy = InstallStrategy::Hoisted;
+            hoisted.linked = None;
+            hoisted.nodes = vec![
+                package(PARENT, &[]),
+                PlannedNode {
+                    has_bundle_dependencies: true,
+                    ..package(BUNDLER, &[])
+                },
+                bundled(BUNDLED),
+                package(ADDED, &[]),
+            ];
+            hoisted
+        };
+        let set_version = |plan: &mut Plan, path: &str| {
+            for node in plan.nodes.iter_mut().filter(|node| node.path == path) {
+                node.version = Some("2.0.0".to_owned());
+            }
+        };
+        let registry_entry = |path: &str| {
+            serde_json::json!({
+                "version": "1.0.0",
+                "resolved": format!("https://registry.test/{path}.tgz"),
+                "integrity": "sha512-AAAA",
+            })
+        };
+        let mut bundler_entry = registry_entry(BUNDLER);
+        bundler_entry["bundleDependencies"] = serde_json::json!(["bundled"]);
+        let hidden = serde_json::json!({
+            "name": "p",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                PARENT: registry_entry(PARENT),
+                BUNDLER: bundler_entry,
+                BUNDLED: { "version": "1.0.0", "inBundle": true },
+            },
+        });
+
+        type Edit = Box<dyn Fn(&mut Plan)>;
+        let cases: [(&str, Edit, Result<(), &str>); 6] = [
+            ("kept", Box::new(|_| {}), Ok(())),
+            (
+                "bundler changes",
+                Box::new(move |plan| set_version(plan, BUNDLER)),
+                Err("bundled dependency `node_modules/parent/node_modules/bundler` changes"),
+            ),
+            (
+                "bundled child changes",
+                Box::new(move |plan| set_version(plan, BUNDLED)),
+                Err("bundled dependency \
+                     `node_modules/parent/node_modules/bundler/node_modules/bundled` changes"),
+            ),
+            (
+                "bundled child added",
+                Box::new(move |plan| plan.nodes.push(bundled(EXTRA))),
+                Err("bundled dependency \
+                     `node_modules/parent/node_modules/bundler/node_modules/extra` changes"),
+            ),
+            (
+                "bundler goes",
+                Box::new(|plan| plan.nodes.retain(|node| !node.path.starts_with(BUNDLER))),
+                Err("bundled dependency `node_modules/parent/node_modules/bundler` changes"),
+            ),
+            (
+                "ancestor changes",
+                Box::new(move |plan| set_version(plan, PARENT)),
+                Err("is kept inside a package that changes or goes"),
+            ),
+        ];
+        for (case, edit, want) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            for path in [PARENT, BUNDLER, BUNDLED] {
+                write_package(dir, path);
+            }
+            fs::write(
+                dir.join(HIDDEN_LOCKFILE_REL),
+                serde_json::to_string_pretty(&hidden).unwrap(),
+            )
+            .unwrap();
+            let mut plan = base();
+            edit(&mut plan);
+            match (plan_reconcile(dir, &plan), want) {
+                (Ok(delta), Ok(())) => {
+                    assert_eq!(delta.added, strings(&[ADDED]), "{case}");
+                    assert!(
+                        delta.changed.is_empty() && delta.removed.is_empty(),
+                        "{case}: {delta:?}"
+                    );
+                }
+                (Err(err), Err(want)) => assert!(err.contains(want), "{case}: {err}"),
+                (got, want) => panic!("{case}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_link_changed_for_a_missing_bin_relinks_in_place() {
         const WS: &str = "node_modules/ws";
         let hidden = |target_bin: &str| {

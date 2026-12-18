@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use super::{assert_no_newer, bins_in_place, check_plan_supported, is_unchanged};
+use super::{assert_no_newer, bins_in_place, check_plan_supported, is_unchanged, touches_bundle};
 use crate::{
     bin_links::plan_bin_links,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
@@ -105,9 +105,6 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     if old.contains_key("") {
         return Err("the Hidden Lockfile has a root entry".to_owned());
     }
-    if let Some((loc, _)) = old.iter().find(|(_, entry)| entry.in_bundle) {
-        return Err(format!("`{loc}` is a bundled dependency"));
-    }
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -178,6 +175,10 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         }
     }
 
+    if let Some(loc) = changed_bundle(old, &desired, &delta) {
+        return Err(format!("bundled dependency `{loc}` changes"));
+    }
+
     let replaced: BTreeSet<&str> = delta
         .changed
         .iter()
@@ -212,6 +213,25 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
     }
     Ok(delta)
+}
+
+fn changed_bundle<'a>(
+    old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
+    desired: &BTreeMap<&str, &PlannedNode>,
+    delta: &'a Reconcile,
+) -> Option<&'a str> {
+    let old_bundles = |loc: &str| {
+        old.get(loc)
+            .is_some_and(|entry| entry.in_bundle || entry.has_bundle_dependencies())
+    };
+    let new_bundles = |loc: &str| desired.get(loc).is_some_and(|node| touches_bundle(node));
+    delta
+        .added
+        .iter()
+        .chain(&delta.changed)
+        .chain(&delta.removed)
+        .map(String::as_str)
+        .find(|loc| old_bundles(loc) || new_bundles(loc))
 }
 
 #[derive(Debug, PartialEq, Eq)]

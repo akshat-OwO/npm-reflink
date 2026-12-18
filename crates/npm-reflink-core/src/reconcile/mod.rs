@@ -7,7 +7,7 @@ mod unchanged;
 
 use self::{
     hidden_lockfile_trust::{assert_no_newer, lexical_normalize},
-    unchanged::{bins_in_place, check_plan_supported, is_unchanged},
+    unchanged::{bins_in_place, check_plan_supported, is_unchanged, touches_bundle},
 };
 pub use self::{
     hoisted::{Reconcile, plan_reconcile},

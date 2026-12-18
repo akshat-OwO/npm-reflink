@@ -44,7 +44,17 @@ fn check_next(
     hooked: &Path,
     to: &Files,
 ) {
-    let expect = expect(strategy);
+    check_next_expecting(h, expect(strategy), label, vanilla, hooked, to);
+}
+
+fn check_next_expecting(
+    h: &Harness,
+    expect: Expect,
+    label: &str,
+    vanilla: &Path,
+    hooked: &Path,
+    to: &Files,
+) {
     for dir in [vanilla, hooked] {
         write_project(dir, to);
     }
@@ -112,6 +122,33 @@ fn in_place_update_links_a_shared_command_as_npm_does() {
         &one,
     );
     check_update(&h, "remove-tool", &two, &one);
+}
+
+#[test]
+fn in_place_update_keeps_an_unchanged_bundler_as_npm_does() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let bundler =
+        h.installed_project_files("gen-bundler", &[("keep", "^1.0.0"), (BUNDLER, "1.0.0")]);
+    let added = h.installed_project_files(
+        "gen-bundler-added",
+        &[("keep", "^1.0.0"), (BUNDLER, "1.0.0"), ("added", "^1.0.0")],
+    );
+    let bumped = h.installed_project_files(
+        "gen-bundler-bumped",
+        &[("keep", "^1.0.0"), (BUNDLER, "2.0.0"), ("added", "^1.0.0")],
+    );
+    let (vanilla, hooked) = check_update(&h, "bundler-kept", &bundler, &added);
+    check_next_expecting(
+        &h,
+        Expect::Npm,
+        "bundler-changed",
+        &vanilla,
+        &hooked,
+        &bumped,
+    );
 }
 
 #[test]

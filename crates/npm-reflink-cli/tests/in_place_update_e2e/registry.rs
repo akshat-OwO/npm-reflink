@@ -148,7 +148,23 @@ const PACKAGES: &[Pkg] = &[
         deps: &[],
         bin: None,
     },
+    Pkg {
+        name: BUNDLER,
+        version: "1.0.0",
+        deps: &[(BUNDLED, "1.0.0")],
+        bin: None,
+    },
+    Pkg {
+        name: BUNDLER,
+        version: "2.0.0",
+        deps: &[(BUNDLED, "2.0.0")],
+        bin: None,
+    },
 ];
+
+pub(super) const BUNDLER: &str = "bundler";
+
+const BUNDLED: &str = "bundled";
 
 pub(super) const PICKS_FOREIGN: &str = "picks-foreign";
 
@@ -234,6 +250,25 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
                     "install": "node -e \"require('fs').writeFileSync('installed.txt', '')\""
                 });
             }
+            let mut bundled_files: Vec<(String, Vec<u8>)> = Vec::new();
+            if let (BUNDLER, [(_, bundled_version)]) = (pkg.name, pkg.deps) {
+                manifest["bundleDependencies"] = json!([BUNDLED]);
+                let bundled = json!({
+                    "name": BUNDLED,
+                    "version": bundled_version,
+                    "license": "MIT",
+                    "bin": { BUNDLED: "./cli.js" },
+                });
+                bundled_files.push((
+                    format!("node_modules/{BUNDLED}/package.json"),
+                    serde_json::to_vec_pretty(&bundled).unwrap(),
+                ));
+                bundled_files.push((
+                    format!("node_modules/{BUNDLED}/cli.js"),
+                    format!("#!/usr/bin/env node\nconsole.log('{BUNDLED}@{bundled_version}');\n")
+                        .into_bytes(),
+                ));
+            }
             let mut unpacked = manifest.clone();
             if pkg.name == UNLISTED {
                 unpacked["scripts"] = json!({ "install": "node -v" });
@@ -241,11 +276,17 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
             let pkg_bytes = serde_json::to_vec_pretty(&unpacked).unwrap();
             let index = format!("module.exports = '{}@{}';\n", pkg.name, pkg.version);
             let cli = format!("#!/usr/bin/env node\nconsole.log('{}');\n", pkg.name);
-            let (tgz, integrity) = build_tgz(&[
+            let mut files: Vec<(&str, &[u8], u32)> = vec![
                 ("package.json", &pkg_bytes, 0o644),
                 ("index.js", index.as_bytes(), 0o644),
                 ("cli.js", cli.as_bytes(), 0o644),
-            ]);
+            ];
+            files.extend(
+                bundled_files
+                    .iter()
+                    .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644)),
+            );
+            let (tgz, integrity) = build_tgz(&files);
             let basename = pkg.name.rsplit('/').next().unwrap();
             let tarball = format!("/{}/-/{basename}-{}.tgz", pkg.name, pkg.version);
             manifest["dist"] = json!({
