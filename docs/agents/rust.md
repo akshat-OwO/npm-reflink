@@ -77,7 +77,7 @@ The linter prints `path:line: [L3 no-comments] message`, sorted by path and line
   - macOS APFS: directory `clonefile(src, dst, 0)` (depth-ordered so parent packages clone before nested `node_modules`). APFS stores publish writable Store Entries in `v2/writable-entries` (npm's modes under umask `0o022`, ADR 0004) so clones through `Materializer::materialize_entry` under that umask skip the `chmod` walk; `v2/entries` stays read-only, raw-path `Materializer::materialize` always walks, writable entries are never hardlinked into `node_modules`, and Ingestion keeps every safety check Materialization relies on (symlink containment, special-file rejection).
   - Linux Btrfs/XFS: per-file `FICLONE`
   - Windows ReFS / Dev Drive: `FSCTL_DUPLICATE_EXTENTS`
-  - Fallback (ext4 / NTFS): per-file hardlink for read-only packages, real copy for packages with `hasInstallScript: true` so install scripts never mutate shared store files
+  - Fallback (ext4 / NTFS): per-file hardlink for read-only packages, real copy for packages whose install scripts run in this install, so scripts never mutate shared store files
 - **Minimal `unsafe`:** Keep `unsafe` inside the FFI wrappers in `sys/` modules: `npm-reflink-fs/src/sys/` and `npm-reflink-core/src/store/sys/`. The crate root has `#![deny(unsafe_code)]`, and only `mod sys` carries `#[allow(unsafe_code, reason = "...")]`. A `// SAFETY:` block directly before each `unsafe` states its preconditions.
 - **Path hygiene:** Validate tar entry paths against traversal (`..`, absolute paths, prefixes) before extraction. Never follow symlinks outside the destination directory.
 

@@ -199,6 +199,24 @@ fn file_needs_isolation(
         && is_store_readonly_file_mode(meta.permissions().mode())
 }
 
+pub(crate) fn dir_has_shared_inode(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if entry.file_name() == "node_modules" {
+            return false;
+        }
+        let path = entry.path();
+        fs::symlink_metadata(&path).is_ok_and(|meta| {
+            let ft = meta.file_type();
+            (ft.is_file() && meta.nlink() > 1) || (ft.is_dir() && dir_has_shared_inode(&path))
+        })
+    })
+}
+
 pub(crate) fn dir_needs_isolation(
     dir: &Path,
     store_dirs: &[PathBuf],

@@ -16,6 +16,7 @@ npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Packag
   | `ci`, `clean-install` | Tries the Fast-Path Install, then falls back to the Extract Hook. |
   | `install`, `i`, `add` | Same as `ci`. Package names on the command line, as in `npm install lodash`, always fall back to the Extract Hook. |
   | `update`, `up`, `upgrade` | Extract Hook only. |
+  | `rebuild`, `rb` | Gives each package private files before npm runs its scripts, if it still holds hardlinks into the Package Store. |
   | Anything else | Nothing. |
 
 - If the hook or the binary fails, npm installs as it would without npm-reflink.

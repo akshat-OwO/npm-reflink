@@ -43,7 +43,7 @@ pub(crate) fn resolve_plan_scripts(
     let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
-    let mut extra_mutable_paths: BTreeSet<String> = BTreeSet::new();
+    let mut mutable_paths: BTreeSet<String> = BTreeSet::new();
 
     let mut entry_by_path: BTreeMap<&str, &StoreEntry> = BTreeMap::new();
     for node in &plan.nodes {
@@ -60,7 +60,7 @@ pub(crate) fn resolve_plan_scripts(
     }
 
     if let Some(reason) =
-        verify_bundled_store_entries(plan, lockfile_raw, &entry_by_path, &mut extra_mutable_paths)
+        verify_bundled_store_entries(plan, lockfile_raw, &entry_by_path, &mut mutable_paths)
     {
         return Ok(ScriptPlanOutcome::Fallback(reason));
     }
@@ -94,8 +94,14 @@ pub(crate) fn resolve_plan_scripts(
                 if listed.is_empty() {
                     if node.mutable {
                         let script_pkg = script_package_for_node(node, true);
-                        if let Decision::Fallback(reason) = policy.decide(&script_pkg) {
-                            return Ok(ScriptPlanOutcome::Fallback(reason));
+                        match policy.decide(&script_pkg) {
+                            Decision::Fallback(reason) => {
+                                return Ok(ScriptPlanOutcome::Fallback(reason));
+                            }
+                            Decision::Run => {
+                                mutable_paths.insert(node.path.clone());
+                            }
+                            Decision::Skip(_) => {}
                         }
                         if policy.is_unreviewed(&script_pkg) {
                             let sentinel = vec![(
@@ -107,14 +113,11 @@ pub(crate) fn resolve_plan_scripts(
                     }
                     continue;
                 }
-                if !node.mutable {
-                    extra_mutable_paths.insert(node.path.clone());
-                }
-
                 let script_pkg = script_package_for_node(node, true);
                 match policy.decide(&script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
+                        mutable_paths.insert(node.path.clone());
                         if policy.is_unreviewed(&script_pkg) {
                             unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
                         }
@@ -251,7 +254,7 @@ pub(crate) fn resolve_plan_scripts(
         script_plan,
         bin_phases,
         unreviewed_scripts,
-        extra_mutable_paths,
+        mutable_paths,
         planned_bins,
     }))
 }

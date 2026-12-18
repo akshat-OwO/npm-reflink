@@ -81,12 +81,14 @@ pub(crate) fn parent_of(path: &str, planned: &BTreeMap<&str, &PlannedNode>) -> P
 
 pub(crate) fn needs_private_files(
     node_mutable: bool,
+    scripts_may_run: bool,
     has_bundle_dependencies: bool,
     entry_dir: &Path,
 ) -> bool {
     has_bundle_dependencies
         || fs::symlink_metadata(entry_dir.join("node_modules")).is_ok()
-        || (!node_mutable
-            && entry_dir.join("binding.gyp").is_file()
-            && !read_pkg_install_scripts(entry_dir, false).is_empty())
+        || (scripts_may_run
+            && (node_mutable
+                || (entry_dir.join("binding.gyp").is_file()
+                    && !read_pkg_install_scripts(entry_dir, false).is_empty())))
 }

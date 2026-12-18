@@ -66,7 +66,7 @@ pub(crate) fn materialize_plan_nodes(
     mut entries: BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
-    extra_mutable_paths: &BTreeSet<String>,
+    mutable_paths: &BTreeSet<String>,
     all_mutable: bool,
     staged_early: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
@@ -96,8 +96,7 @@ pub(crate) fn materialize_plan_nodes(
             || contents_mask.hides_from_group_or_other()
             || entries.values().any(|e| e.kind() == EntryKind::Writable)
             || plan.nodes.iter().any(|n| {
-                matches!(n.kind, PlannedNodeKind::Package { .. })
-                    && (n.mutable || extra_mutable_paths.contains(&n.path))
+                matches!(n.kind, PlannedNodeKind::Package { .. }) && mutable_paths.contains(&n.path)
             });
         for staged_root in staged_nm_roots.values() {
             materializer.prepare_pair(sample_entry.path(), staged_root, needs_clone);
@@ -195,8 +194,7 @@ pub(crate) fn materialize_plan_nodes(
                         .get_or_init(|| store.migrate(entry).unwrap_or_else(|_| (*entry).clone())),
                     None => *entry,
                 };
-                let mutable =
-                    all_mutable || node.mutable || extra_mutable_paths.contains(&node.path);
+                let mutable = all_mutable || mutable_paths.contains(&node.path);
                 materializer
                     .materialize_package(entry, dst, mutable, Umask::new(plan.npm_umask))
                     .map_err(|source| FastPathError::Materialize {

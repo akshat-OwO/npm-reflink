@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use npm_reflink_core::{
-    extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason},
+    extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason, PrivateFiles},
     integrity_lookup::ManifestBinsMemo,
     store::Integrity,
     umask::Umask,
@@ -31,6 +31,33 @@ pub(super) fn isolate_tree(
     }
 }
 
+pub(super) fn isolate_package(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+) -> Value {
+    let (cwd, dir, npm_umask) = match (
+        absolute_path(request, "cwd"),
+        absolute_path(request, "dir"),
+        parse_npm_umask(request),
+    ) {
+        (Ok(cwd), Ok(dir), Ok(npm_umask)) => (cwd, dir, npm_umask),
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
+    };
+    match npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd(
+        &cwd,
+        &dir,
+        service.bridge().store(),
+        service.materializer(),
+        npm_umask,
+    ) {
+        Ok(isolated) => json!({ "id": id, "ok": true, "isolated": isolated }),
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
 pub(super) fn extract(
     service: &ExtractService<Materializer>,
     request: &Value,
@@ -46,10 +73,7 @@ pub(super) fn extract(
             return error_response(id.clone(), &msg);
         }
     };
-    let mutable = request
-        .get("mutable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let private_files = requested_private_files(request);
     let manifest_bins = match request.get("manifestBins").map(|value| {
         let targets = value.as_array()?.iter();
         targets
@@ -73,7 +97,7 @@ pub(super) fn extract(
         id,
         &integrity,
         &dest,
-        mutable,
+        private_files,
         manifest_bins.as_ref(),
         npm_umask,
     )
@@ -123,12 +147,19 @@ pub(super) fn extract_response(
     id: &Value,
     integrity: &Integrity,
     dest: &Path,
-    mutable: bool,
+    private_files: PrivateFiles,
     manifest_bins: Option<&BTreeSet<String>>,
     npm_umask: Umask,
 ) -> Value {
     let tag = format!("{}-{}", std::process::id(), id_tag(id));
-    match service.extract(integrity, dest, mutable, manifest_bins, &tag, npm_umask) {
+    match service.extract(
+        integrity,
+        dest,
+        private_files,
+        manifest_bins,
+        &tag,
+        npm_umask,
+    ) {
         Ok(ExtractOutcome::Hit { source, mutable }) => json!({
             "id": id,
             "ok": true,
@@ -194,4 +225,15 @@ pub(super) fn record_manifest_bins(
         version,
         bins,
     );
+}
+
+pub(super) fn requested_private_files(request: &Value) -> PrivateFiles {
+    let flag = |key: &str| request.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if flag("mutable") {
+        PrivateFiles::Always
+    } else if flag("ignoreScripts") {
+        PrivateFiles::WhenScriptsIgnored
+    } else {
+        PrivateFiles::WhenEntryNeedsThem
+    }
 }

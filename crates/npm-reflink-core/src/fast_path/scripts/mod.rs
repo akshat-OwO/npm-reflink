@@ -194,7 +194,7 @@ pub(crate) struct ResolvedPlanScripts {
     pub(crate) script_plan: Vec<PlannedScript>,
     pub(crate) bin_phases: Vec<BinPhase>,
     pub(crate) unreviewed_scripts: Vec<UnreviewedScript>,
-    pub(crate) extra_mutable_paths: BTreeSet<String>,
+    pub(crate) mutable_paths: BTreeSet<String>,
     pub(crate) planned_bins: Vec<PlannedBinLink>,
 }
 

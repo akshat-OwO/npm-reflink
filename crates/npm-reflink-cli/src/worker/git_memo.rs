@@ -6,7 +6,7 @@ use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
 use super::{
-    extract::extract_response,
+    extract::{extract_response, requested_private_files},
     request::{absolute_path, error_response, parse_integrity, parse_npm_umask},
 };
 
@@ -68,11 +68,16 @@ pub(super) fn git_extract(
     let Some(integrity) = memo.get(&prepared.key(&secret)) else {
         return json!({ "id": id, "ok": true, "hit": false, "reason": "not-recorded" });
     };
-    let mutable = request
-        .get("mutable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut response = extract_response(service, id, &integrity, &dest, mutable, None, npm_umask);
+    let private_files = requested_private_files(request);
+    let mut response = extract_response(
+        service,
+        id,
+        &integrity,
+        &dest,
+        private_files,
+        None,
+        npm_umask,
+    );
     if response["hit"] == true {
         response["integrity"] = Value::String(integrity.to_sri());
     }

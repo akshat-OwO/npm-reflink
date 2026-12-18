@@ -27,7 +27,7 @@ pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
     GitSessionError,
 };
-pub use isolation::isolate_hardlinked_tree_in_cwd;
+pub use isolation::{isolate_hardlinked_package_in_cwd, isolate_hardlinked_tree_in_cwd};
 pub use materializer::{DeferredTrash, PackageMaterializer, SwapHandle, SwapHandleKind};
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
 pub use prefetch::PrefetchRequest;

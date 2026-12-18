@@ -436,3 +436,213 @@ fn hook_root_postinstall_patches_regular_dep_and_hardlinks_opt_out() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if skip_without_npm_lifecycle_api(
+        "hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it",
+    ) {
+        return;
+    }
+
+    let original_body = "module.exports = 'original';\n";
+    let built_body = "module.exports = 'original';\n// built\n";
+    let build_js = "require('node:fs').appendFileSync('index.js', '// built\\n');\n";
+    let (tgz, parsed_integrity) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"scripted-dep","version":"1.0.0","license":"MIT","main":"index.js","scripts":{"install":"node build.js"}}"#
+                .as_slice(),
+            0o644,
+        ),
+        ("index.js", original_body.as_bytes(), 0o644),
+        ("build.js", build_js.as_bytes(), 0o644),
+    ]);
+    let integrity = parsed_integrity.to_sri();
+
+    let reg = LocalTarballRegistry::start_with(|base| {
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/scripted-dep/-/scripted-dep-1.0.0.tgz".to_owned(),
+            tgz.clone(),
+        );
+        let pack = serde_json::json!({
+            "name": "scripted-dep",
+            "versions": {
+                "1.0.0": {
+                    "name": "scripted-dep",
+                    "version": "1.0.0",
+                    "scripts": { "install": "node build.js" },
+                    "dist": {
+                        "tarball": format!("{base}/scripted-dep/-/scripted-dep-1.0.0.tgz"),
+                        "integrity": integrity,
+                    }
+                }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+        });
+        routes.insert("/scripted-dep".to_owned(), pack.to_string().into_bytes());
+        routes
+    });
+
+    let scratch = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let hook_cmd = |dir: &Path| {
+        hooked_npm_cmd(
+            dir,
+            scratch.path(),
+            cache.path(),
+            store_dir.path(),
+            &hook_path,
+            true,
+        )
+    };
+    let make_project = |extra_npmrc: &str, allow_scripts: bool| {
+        let dir = TempDir::new().unwrap();
+        let mut pkg = serde_json::json!({
+            "name": "scripted-consumer",
+            "version": "1.0.0",
+            "dependencies": { "scripted-dep": "1.0.0" }
+        });
+        if allow_scripts {
+            pkg["allowScripts"] = serde_json::json!({ "scripted-dep": true });
+        }
+        fs::write(dir.path().join("package.json"), pkg.to_string()).unwrap();
+        fs::write(
+            dir.path().join("package-lock.json"),
+            npm_lockfile_text(&serde_json::json!({
+                "name": "scripted-consumer",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "scripted-consumer",
+                        "version": "1.0.0",
+                        "dependencies": { "scripted-dep": "1.0.0" }
+                    },
+                    "node_modules/scripted-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/scripted-dep/-/scripted-dep-1.0.0.tgz"),
+                        "integrity": integrity,
+                        "hasInstallScript": true
+                    }
+                }
+            })),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".npmrc"),
+            format!("registry={}\n{extra_npmrc}", reg.url("")),
+        )
+        .unwrap();
+        dir
+    };
+
+    let warm = make_project("", true);
+    let warm_out = hook_cmd(warm.path())
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    assert!(
+        warm_out.status.success(),
+        "warm install failed: {}",
+        stderr_str(&warm_out)
+    );
+    let store = npm_reflink_core::store::Store::new(store_dir.path());
+    let store_entry = store
+        .lookup(&parsed_integrity)
+        .expect("scripted-dep must be in the Package Store");
+    let store_index = store_entry.path().join("index.js");
+
+    for (case, extra_npmrc, expect_line) in [
+        ("Fast-Path", "", "fast-path status=done"),
+        ("Extract Hook", "install-strategy=nested\n", "extract hit"),
+    ] {
+        let proj = make_project(extra_npmrc, true);
+        let out = hook_cmd(proj.path())
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(
+            out.status.success(),
+            "{case}: --ignore-scripts ci failed: {stderr}"
+        );
+        assert!(
+            stderr.contains(expect_line),
+            "{case}: expected `{expect_line}`: {stderr}"
+        );
+        let index = proj.path().join("node_modules/scripted-dep/index.js");
+        assert_eq!(fs::read_to_string(&index).unwrap(), original_body, "{case}");
+        if cfg!(target_os = "linux") {
+            assert!(
+                fs::symlink_metadata(&index).unwrap().nlink() > 1,
+                "{case}: a dependency whose install script is ignored must be hardlinked"
+            );
+        }
+
+        let rebuild = hook_cmd(proj.path())
+            .args(["rebuild", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let rebuild_stderr = stderr_str(&rebuild);
+        assert!(
+            rebuild.status.success(),
+            "{case}: npm rebuild must run the install script against private files: {rebuild_stderr}"
+        );
+        assert_eq!(fs::read_to_string(&index).unwrap(), built_body, "{case}");
+        assert_eq!(
+            fs::symlink_metadata(&index).unwrap().nlink(),
+            1,
+            "{case}: npm rebuild must leave the package private"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                rebuild_stderr.contains("isolated hardlinked package before its scripts"),
+                "{case}: expected the isolation line: {rebuild_stderr}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&store_index).unwrap(),
+            original_body,
+            "{case}: npm rebuild must never modify the Package Store"
+        );
+    }
+
+    let unreviewed = make_project("", false);
+    let out = hook_cmd(unreviewed.path())
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let stderr = stderr_str(&out);
+    assert!(out.status.success(), "unreviewed: ci failed: {stderr}");
+    assert!(
+        stderr.contains("fast-path status=done"),
+        "unreviewed: {stderr}"
+    );
+    let index = unreviewed.path().join("node_modules/scripted-dep/index.js");
+    let body = fs::read_to_string(&index).unwrap();
+    let script_ran = body == built_body;
+    assert!(
+        script_ran || body == original_body,
+        "unreviewed: unexpected {body:?}"
+    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            fs::symlink_metadata(&index).unwrap().nlink() == 1,
+            script_ran,
+            "unreviewed: a dependency gets private files exactly when the Script Policy runs its install script"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&store_index).unwrap(),
+        original_body,
+        "unreviewed: the install must never modify the Package Store"
+    );
+}

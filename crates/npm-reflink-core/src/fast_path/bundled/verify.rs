@@ -18,7 +18,7 @@ pub(crate) fn verify_bundled_store_entries(
     plan: &Plan,
     lockfile_raw: &str,
     entry_by_path: &BTreeMap<&str, &StoreEntry>,
-    extra_mutable_paths: &mut BTreeSet<String>,
+    mutable_paths: &mut BTreeSet<String>,
 ) -> Option<String> {
     let mut expected_by_bundler: BTreeMap<&str, BTreeMap<&str, &PlannedNode>> = BTreeMap::new();
     let mut non_bundled_nested_parents: BTreeSet<&str> = BTreeSet::new();
@@ -78,7 +78,7 @@ pub(crate) fn verify_bundled_store_entries(
         let has_nested_nm = fs::symlink_metadata(&nested_nm).is_ok();
 
         if has_nested_nm || node.has_bundle_dependencies {
-            extra_mutable_paths.insert(node.path.clone());
+            mutable_paths.insert(node.path.clone());
         }
 
         if !node.has_bundle_dependencies {

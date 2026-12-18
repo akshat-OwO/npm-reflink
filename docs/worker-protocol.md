@@ -29,6 +29,7 @@ Paths (`dest`, `src`, `cwd`, `cachePath`) must be absolute.
 
 - `"manifestBins":["bin/cli.js"]` holds the bin targets of the registry manifest when pacote extracts by manifest. The worker marks those files executable, as pacote does. It must be an array of strings.
 - With `"manifestKey":{"packument":"https://…","version":"1.0.0"}` next to `manifestBins`, the worker also records the bin targets in the Package Store's `v2/manifest-bins` memo. The record is tied to the digest of npm's cached packument, and only when that packument declares the same bin targets for the version.
+- With `"mutable":true` the package always gets private files. Otherwise it gets them when its Store Entry has a nested `node_modules` or, unless `"ignoreScripts":true` is set, install scripts or a `binding.gyp`. `git-extract` takes the same two fields.
 - A miss with `"reason":"bridge-failed"` also carries a `"detail"`.
 
 ### `ingest`
@@ -106,6 +107,14 @@ It saves the package folder `src`, after its install scripts ran, as the Built S
 It runs `npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd` on `cwd`: every Store-backed read-only hardlinked file in the existing `node_modules` trees under `cwd` gets a private copy, so a script or npm can't write through a hardlink into the Package Store. That covers the root `node_modules`, workspace and nested `node_modules`, and `install-strategy=linked` `.store` entries. It never follows symlinks and never changes files a vanilla install created.
 
 The hook sends it before `Arborist#reify` and before `@npmcli/run-script` on installs that fall back to npm, when project lifecycle scripts are enabled or `NPM_REFLINK_HARDLINKS=0` is set. A failure is only logged by the hook.
+
+### `isolate-package`
+
+`{"id":14,"op":"isolate-package","cwd":"/abs","dir":"/abs/node_modules/pkg","umask":0}` → `{"id":14,"ok":true,"isolated":true}`.
+
+It runs `npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd` on one package folder under a `node_modules` of `cwd`, as `isolate-tree` does for a whole tree. A folder without the hardlink marker and without a file of more than one link answers `"isolated":false` after one walk, without reading the lockfile.
+
+The hook sends it before `@npmcli/run-script` runs a script in a folder under `node_modules`, on installs that fall back to npm and in `npm rebuild`. A failure is only logged by the hook.
 
 ### `packument-index`
 

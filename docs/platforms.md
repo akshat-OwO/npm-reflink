@@ -31,10 +31,12 @@ The store and the project must be on the same filesystem for clones and hardlink
 
 A package needs private files when any of these is true:
 
-- It has install scripts.
+- Its install scripts run in this install. With `--ignore-scripts`, or when the Script Policy skips them, the package is hardlinked like any other.
 - The install runs root or workspace lifecycle scripts, such as `patch-package`.
 - On Linux, your umask hides files from group or others.
 - `NPM_REFLINK_HARDLINKS=0` is set.
+
+Before npm runs a dependency's lifecycle scripts later, during `npm install`, `npm ci` or `npm rebuild`, the hook gives that package private files if it still holds hardlinks into the Package Store.
 
 `npm-reflink doctor` reports whether the current directory and the store support clones.
 
@@ -64,7 +66,7 @@ These send an install to npm's normal path, with the Extract Hook, before `node_
 | Limitation | What to do |
 | --- | --- |
 | npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there as `npm-reflink enable --print` shows. |
-| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. | Set `NPM_REFLINK_HARDLINKS=0`. |
+| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
 | With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |
 | With `--timing`, the timing file and stderr cover only the steps npm runs. | Run plain npm without the hook to measure phases the Fast-Path replaces. |
 | A cold install with a lockfile and empty caches still downloads every tarball, so it gains less than a warm one: up to 1.3× faster than npm. | None. The large gains come from the second install on. |

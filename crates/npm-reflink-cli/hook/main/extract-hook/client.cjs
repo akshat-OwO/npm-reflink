@@ -13,6 +13,13 @@ function attachExtractClient(x) {
     bin,
     packumentIndex,
   } = x;
+  function scriptsIgnored(opts) {
+    if (opts && opts.ignoreScripts === true) {
+      return true;
+    }
+    const cfg = npmConfig && npmConfig.config;
+    return Boolean(cfg && typeof cfg.get === 'function' && cfg.get('ignore-scripts'));
+  }
   function needsMutableForProjectScripts(opts) {
     if (x.projectMutablePromise) {
       return x.projectMutablePromise;
@@ -251,6 +258,7 @@ function attachExtractClient(x) {
   x.attachIndex = attachIndex;
   Object.assign(x, {
     needsMutableForProjectScripts,
+    scriptsIgnored,
     ensureClient,
     settleAll,
     bridgeableFetcher,

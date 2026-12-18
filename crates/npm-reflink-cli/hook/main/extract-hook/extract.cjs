@@ -114,6 +114,7 @@ function installPacoteExtract(x) {
         integrity,
         dest,
         mutable,
+        ignoreScripts: x.scriptsIgnored(opts),
         umask,
         ...(byManifest ? { manifestBins, ...(manifestKey ? { manifestKey } : {}) } : {}),
       });

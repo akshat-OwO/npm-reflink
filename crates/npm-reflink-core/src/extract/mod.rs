@@ -70,6 +70,13 @@ impl MissReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateFiles {
+    Always,
+    WhenEntryNeedsThem,
+    WhenScriptsIgnored,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractOutcome {
     Hit { source: EntrySource, mutable: bool },

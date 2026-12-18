@@ -6,8 +6,8 @@ use std::{
 
 #[cfg(unix)]
 use aliasing::{
-    LockfileDigests, collect_real_package_dirs_in_nm, dir_needs_isolation, entry_paths,
-    find_aliased_store_entry, git_memo_alias, git_memo_entry_paths,
+    LockfileDigests, collect_real_package_dirs_in_nm, dir_has_shared_inode, dir_needs_isolation,
+    entry_paths, find_aliased_store_entry, git_memo_alias, git_memo_entry_paths,
     isolate_hardlinked_files_in_dir, load_lockfile_digests,
 };
 use rayon::prelude::*;
@@ -207,29 +207,13 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 let store_dirs = if has_marker {
                     Vec::new()
                 } else {
-                    let digests =
-                        lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
-                    let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
-                    let lockfile_entry = rel
-                        .and_then(|rel| digests.integrities.get(rel))
-                        .map(|i| entry_paths(store, i));
-                    let trusted_registry = rel.is_some_and(|rel| {
-                        !digests.git.contains(rel) && digests.actual.contains(rel)
-                    });
-                    match lockfile_entry {
-                        Some(entry) if trusted_registry => entry,
-                        Some(entry) => {
-                            let candidates: Vec<&Path> =
-                                entry.iter().map(PathBuf::as_path).collect();
-                            match find_aliased_store_entry(&dir, &candidates) {
-                                Some(found) => vec![found],
-                                None => git_memo_alias(&dir, store, &mut git_entries)
-                                    .map_or(entry, |found| vec![found]),
-                            }
-                        }
-                        None => git_memo_alias(&dir, store, &mut git_entries)
-                            .map_or_else(Vec::new, |found| vec![found]),
-                    }
+                    store_dirs_for_installed_dir(
+                        cwd,
+                        &dir,
+                        store,
+                        &mut lockfile_digests,
+                        &mut git_entries,
+                    )
                 };
                 (dir, store_dirs, has_marker)
             })
@@ -242,17 +226,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
             return Ok(());
         }
 
-        let _lock = match materializer.acquire_project_lock(&root_nm) {
-            Ok(guard) => Some(guard),
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => None,
-            Err(source) => {
-                return Err(FastPathError::Io {
-                    operation: "acquire_project_lock",
-                    path: root_nm,
-                    source,
-                });
-            }
-        };
+        let _lock = lock_project(materializer, root_nm)?;
 
         pkg_dirs
             .par_iter()
@@ -276,5 +250,103 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 }
                 Ok(())
             })
+    }
+}
+
+pub fn isolate_hardlinked_package_in_cwd(
+    cwd: &Path,
+    pkg_dir: &Path,
+    store: &Store,
+    materializer: &dyn PackageMaterializer,
+    npm_umask: Umask,
+) -> Result<bool, FastPathError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cwd, pkg_dir, store, materializer, npm_umask);
+        Ok(false)
+    }
+
+    #[cfg(unix)]
+    {
+        let Some(rel) = pkg_dir.strip_prefix(cwd).ok().and_then(|p| p.to_str()) else {
+            return Ok(false);
+        };
+        if !rel.split('/').any(|c| c == "node_modules") || !is_real_dir_under(cwd, rel) {
+            return Ok(false);
+        }
+        let contents_umask = materializer.umask().union(npm_umask);
+        let owner_writable_under_umask = (contents_umask.file_mode(0) & 0o200) != 0;
+        let has_marker = materializer.has_hardlink_marker(pkg_dir);
+        if !has_marker && !dir_has_shared_inode(pkg_dir) {
+            return Ok(false);
+        }
+        let store_dirs = if has_marker {
+            Vec::new()
+        } else {
+            store_dirs_for_installed_dir(cwd, pkg_dir, store, &mut None, &mut None)
+        };
+        if !dir_needs_isolation(pkg_dir, &store_dirs, has_marker, owner_writable_under_umask) {
+            return Ok(false);
+        }
+        let _lock = lock_project(materializer, cwd.join("node_modules"))?;
+        if !is_real_dir_under(cwd, rel) {
+            return Ok(false);
+        }
+        isolate_hardlinked_files_in_dir(
+            pkg_dir,
+            &store_dirs,
+            materializer,
+            contents_umask,
+            has_marker,
+            owner_writable_under_umask,
+        )?;
+        if has_marker {
+            materializer.clear_hardlink_marker(pkg_dir);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn store_dirs_for_installed_dir(
+    cwd: &Path,
+    dir: &Path,
+    store: &Store,
+    lockfile_digests: &mut Option<LockfileDigests>,
+    git_entries: &mut Option<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let digests = lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
+    let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
+    let lockfile_entry = rel
+        .and_then(|rel| digests.integrities.get(rel))
+        .map(|i| entry_paths(store, i));
+    let trusted_registry =
+        rel.is_some_and(|rel| !digests.git.contains(rel) && digests.actual.contains(rel));
+    match lockfile_entry {
+        Some(entry) if trusted_registry => entry,
+        Some(entry) => {
+            let candidates: Vec<&Path> = entry.iter().map(PathBuf::as_path).collect();
+            match find_aliased_store_entry(dir, &candidates) {
+                Some(found) => vec![found],
+                None => git_memo_alias(dir, store, git_entries).map_or(entry, |found| vec![found]),
+            }
+        }
+        None => git_memo_alias(dir, store, git_entries).map_or_else(Vec::new, |found| vec![found]),
+    }
+}
+
+#[cfg(unix)]
+fn lock_project(
+    materializer: &dyn PackageMaterializer,
+    root_nm: PathBuf,
+) -> Result<Option<Box<dyn Send>>, FastPathError> {
+    match materializer.acquire_project_lock(&root_nm) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(source) => Err(FastPathError::Io {
+            operation: "acquire_project_lock",
+            path: root_nm,
+            source,
+        }),
     }
 }

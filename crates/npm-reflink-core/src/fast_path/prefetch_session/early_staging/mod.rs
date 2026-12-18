@@ -7,6 +7,7 @@ use std::{
 use crate::{
     eligibility::Plan,
     fast_path::materializer::{DeferredTrash, PackageMaterializer},
+    policy::Policy,
     store::{Integrity, Store, StoreEntry},
     store_lock::StoreReadGuard,
     umask::Umask,
@@ -115,6 +116,7 @@ pub(crate) enum TargetKind {
     Package {
         integrity: Integrity,
         node_mutable: bool,
+        scripts_may_run: bool,
         has_bundle_dependencies: bool,
     },
     Link {
@@ -153,6 +155,7 @@ pub(crate) struct RoundPlan<'a> {
     pub(crate) required_nm_roots: &'a BTreeSet<String>,
     pub(crate) present: &'a BTreeSet<Integrity>,
     pub(crate) root_scripts: bool,
+    pub(crate) policy: &'a Policy,
 }
 
 pub(crate) struct Ready<'t> {

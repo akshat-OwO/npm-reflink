@@ -215,6 +215,9 @@ function parseNpmCommand(rawArgv) {
   if (EXTRACT_ONLY_COMMANDS.has(command)) {
     return { command: 'update', rest, extractOnly: true };
   }
+  if (command === 'rebuild' || command === 'rb') {
+    return { command: 'rebuild', rest, rebuildOnly: true };
+  }
   return null;
 }
 

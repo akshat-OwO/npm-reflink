@@ -229,6 +229,7 @@ pub(super) fn ensure_store_entries(
                         required_nm_roots,
                         present: &ensured,
                         root_scripts: root_has_project_scripts(&ctx.manifests.root, &opts.cwd),
+                        policy: &ctx.policy,
                     });
                 } else {
                     early.discard();

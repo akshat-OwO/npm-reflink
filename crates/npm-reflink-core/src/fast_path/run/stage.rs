@@ -265,7 +265,7 @@ pub(super) fn stage_and_materialize<'r>(
     let mut staged_early: BTreeSet<String> = BTreeSet::new();
     if let Some(adopted) = early.and_then(|early| {
         early.adopt(plan, required_nm_roots, |node| {
-            all_mutable || node.mutable || resolved_scripts.extra_mutable_paths.contains(&node.path)
+            all_mutable || resolved_scripts.mutable_paths.contains(&node.path)
         })
     }) {
         for (nm_rel, staged) in adopted.roots {
@@ -306,7 +306,7 @@ pub(super) fn stage_and_materialize<'r>(
         entries,
         store,
         &staged_nm_roots,
-        &resolved_scripts.extra_mutable_paths,
+        &resolved_scripts.mutable_paths,
         all_mutable,
         &staged_early,
         materializer,

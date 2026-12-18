@@ -1,9 +1,13 @@
 use super::*;
 
-pub fn needs_mutable(package_dir: &Path) -> bool {
-    if package_dir.join("binding.gyp").is_file()
-        || fs::symlink_metadata(package_dir.join("node_modules")).is_ok()
-    {
+pub fn needs_mutable(package_dir: &Path, scripts_run: bool) -> bool {
+    if fs::symlink_metadata(package_dir.join("node_modules")).is_ok() {
+        return true;
+    }
+    if !scripts_run {
+        return false;
+    }
+    if package_dir.join("binding.gyp").is_file() {
         return true;
     }
     let Some(pkg) = read_package_json(package_dir) else {

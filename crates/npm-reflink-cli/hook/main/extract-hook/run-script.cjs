@@ -5,6 +5,7 @@ function patchRunScript(x) {
     path,
     npmConfig,
     isolateTreeOnce,
+    isolatePackageOnce,
     rebuildUnloaded,
   } = x;
   let arboristRunScript = null;
@@ -50,11 +51,15 @@ function patchRunScript(x) {
               (typeof options.path === 'string' && options.path) ||
               process.cwd(),
           );
-          await isolateTreeOnce(prefix, {
+          const isolationOpts = {
             cache: getCfg('cache'),
             umask: getCfg('umask'),
             ignoreScripts: Boolean(getCfg('ignore-scripts')),
-          });
+          };
+          await isolateTreeOnce(prefix, isolationOpts);
+          if (typeof options.path === 'string') {
+            await isolatePackageOnce(prefix, options.path, isolationOpts);
+          }
         }
       } catch (err) {
         debugLog(`isolate-tree before run-script failed: ${err && err.message}`);

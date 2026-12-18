@@ -26,7 +26,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         &self,
         integrity: &Integrity,
         dest: &Path,
-        mutable: bool,
+        private_files: PrivateFiles,
         manifest_bins: Option<&BTreeSet<String>>,
         staging_tag: &str,
         npm_umask: Umask,
@@ -49,9 +49,11 @@ impl<M: PackageMaterializer> ExtractService<M> {
             return Ok(ExtractOutcome::Miss(MissReason::DestOccupied));
         }
 
-        let mutable = mutable
-            || needs_mutable(entry.path())
-            || (cfg!(not(unix)) && !bin_targets(entry.path()).is_empty());
+        let mutable = match private_files {
+            PrivateFiles::Always => true,
+            PrivateFiles::WhenEntryNeedsThem => needs_mutable(entry.path(), true),
+            PrivateFiles::WhenScriptsIgnored => needs_mutable(entry.path(), false),
+        } || (cfg!(not(unix)) && !bin_targets(entry.path()).is_empty());
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent).map_err(|source| ExtractError::Io {
                 action: "create",

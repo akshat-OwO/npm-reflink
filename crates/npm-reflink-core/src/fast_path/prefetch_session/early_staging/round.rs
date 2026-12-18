@@ -19,7 +19,9 @@ use crate::{
             fit::{needs_private_files, parent_of, staged_under, unfit_nodes},
         },
         publish::{create_dir_symlink, set_dir_mode},
+        scripts::script_package_for_node,
     },
+    policy::Decision,
     store::{EntryKind, Integrity},
     umask::Umask,
 };
@@ -44,6 +46,10 @@ impl<'m> EarlyStaging<'m> {
                     TargetKind::Package {
                         integrity,
                         node_mutable: node.mutable,
+                        scripts_may_run: !matches!(
+                            round.policy.decide(&script_package_for_node(node, true)),
+                            Decision::Skip(_)
+                        ),
                         has_bundle_dependencies: node.has_bundle_dependencies,
                     }
                 }
@@ -173,6 +179,7 @@ impl<'m> EarlyStaging<'m> {
                     TargetKind::Package {
                         integrity,
                         node_mutable,
+                        scripts_may_run,
                         has_bundle_dependencies,
                     } => {
                         let entry = store.lookup(integrity).filter(|entry| {
@@ -183,9 +190,9 @@ impl<'m> EarlyStaging<'m> {
                             continue;
                         };
                         let mutable = state.round.all_mutable
-                            || *node_mutable
                             || needs_private_files(
                                 *node_mutable,
+                                *scripts_may_run,
                                 *has_bundle_dependencies,
                                 entry.path(),
                             );

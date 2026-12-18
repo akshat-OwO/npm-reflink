@@ -183,6 +183,7 @@ fn handle_request(
     match op {
         "ping" => json!({ "id": id, "ok": true }),
         "isolate-tree" => extract::isolate_tree(service, request, id),
+        "isolate-package" => extract::isolate_package(service, request, id),
         "extract" => extract::extract(service, request, id),
         "git-lookup" => git_memo::git_lookup(service, request, id),
         "git-extract" => git_memo::git_extract(service, request, id),

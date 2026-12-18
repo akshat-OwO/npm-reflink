@@ -110,6 +110,42 @@ function installExtractHook(
     return promise;
   }
 
+  const isolatedPackages = new Map();
+  function isolatePackageOnce(prefix, dir, opts) {
+    const resolvedDir = path.resolve(dir);
+    if (!resolvedDir.split(path.sep).includes('node_modules')) {
+      return Promise.resolve();
+    }
+    if (isolatedPackages.has(resolvedDir)) {
+      return isolatedPackages.get(resolvedDir);
+    }
+    const promise = (async () => {
+      ensureClient(opts);
+      if (!x.client || x.client.dead) {
+        return;
+      }
+      let cwd = path.resolve(prefix);
+      let pkgDir = resolvedDir;
+      if (!pkgDir.startsWith(`${cwd}${path.sep}`)) {
+        cwd = fs.realpathSync(cwd);
+        pkgDir = fs.realpathSync(pkgDir);
+      }
+      const res = await x.client.request({
+        op: 'isolate-package',
+        cwd,
+        dir: pkgDir,
+        umask: typeof opts.umask === 'number' ? opts.umask : undefined,
+      });
+      if (res && res.ok && res.isolated) {
+        debugLog(`isolated hardlinked package before its scripts: ${resolvedDir}`);
+      } else if (res && !res.ok) {
+        debugLog(`isolate-package failed for ${resolvedDir}: ${res.error}`);
+      }
+    })();
+    isolatedPackages.set(resolvedDir, promise);
+    return promise;
+  }
+
   let arboristLib = null;
   let rebuildUnloaded = false;
   x.reifyInterrupted = null;
@@ -124,6 +160,7 @@ function installExtractHook(
     path,
     npmConfig,
     isolateTreeOnce,
+    isolatePackageOnce,
     rebuildUnloaded,
     storeExtractedDirs,
     fs,
