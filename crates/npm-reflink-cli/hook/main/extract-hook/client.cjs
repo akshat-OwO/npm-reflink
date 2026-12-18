@@ -20,6 +20,42 @@ function attachExtractClient(x) {
     const cfg = npmConfig && npmConfig.config;
     return Boolean(cfg && typeof cfg.get === 'function' && cfg.get('ignore-scripts'));
   }
+  let scriptGate;
+  const nodesByPath = new WeakMap();
+  function scriptsSkipped(dest, opts) {
+    if (scriptsIgnored(opts)) {
+      return true;
+    }
+    const arb = x.activeArborist;
+    if (!arb || !arb.idealTree || !arb.idealTree.inventory || typeof dest !== 'string') {
+      return false;
+    }
+    if (scriptGate === undefined) {
+      scriptGate = x.arboristLib ? arboristScriptGate(fs, path, x.arboristLib) : null;
+    }
+    if (!scriptGate) {
+      return false;
+    }
+    let byPath = nodesByPath.get(arb.idealTree);
+    if (!byPath) {
+      byPath = new Map();
+      for (const node of arb.idealTree.inventory.values()) {
+        if (node && typeof node.path === 'string') {
+          byPath.set(path.resolve(node.path), node);
+        }
+      }
+      nodesByPath.set(arb.idealTree, byPath);
+    }
+    const node = byPath.get(path.resolve(dest));
+    if (!node || node.isProjectRoot || node.isWorkspace || node.inBundle || node.isLink) {
+      return false;
+    }
+    try {
+      return scriptGate(node, arb.options || {}) === false;
+    } catch {
+      return false;
+    }
+  }
   function needsMutableForProjectScripts(opts) {
     if (x.projectMutablePromise) {
       return x.projectMutablePromise;
@@ -259,6 +295,7 @@ function attachExtractClient(x) {
   Object.assign(x, {
     needsMutableForProjectScripts,
     scriptsIgnored,
+    scriptsSkipped,
     ensureClient,
     settleAll,
     bridgeableFetcher,

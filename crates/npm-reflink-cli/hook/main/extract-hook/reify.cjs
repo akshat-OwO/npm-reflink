@@ -143,9 +143,13 @@ function patchArboristReify(x) {
         skippedLinkedActual = true;
       }
     }
+    x.activeArborist = this;
     try {
       return await originalReify.call(this, options);
     } finally {
+      if (x.activeArborist === this) {
+        x.activeArborist = null;
+      }
       if (skippedLinkedActual) {
         linkedReifyPending.delete(this);
       }

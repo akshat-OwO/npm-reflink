@@ -39,6 +39,7 @@ function patchRunScript(x) {
       continue;
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+      let packageIsolation = null;
       try {
         const cfg = npmConfig && npmConfig.config;
         const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
@@ -56,13 +57,27 @@ function patchRunScript(x) {
             umask: getCfg('umask'),
             ignoreScripts: Boolean(getCfg('ignore-scripts')),
           };
-          await isolateTreeOnce(prefix, isolationOpts);
           if (typeof options.path === 'string') {
-            await isolatePackageOnce(prefix, options.path, isolationOpts);
+            packageIsolation = { prefix, isolationOpts };
           }
+          await isolateTreeOnce(prefix, isolationOpts);
         }
       } catch (err) {
         debugLog(`isolate-tree before run-script failed: ${err && err.message}`);
+      }
+      if (packageIsolation) {
+        try {
+          await isolatePackageOnce(
+            packageIsolation.prefix,
+            options.path,
+            packageIsolation.isolationOpts,
+          );
+        } catch (err) {
+          const detail = err && err.message;
+          throw new Error(
+            `npm-reflink could not make ${options.path} private before its scripts: ${detail}`,
+          );
+        }
       }
       const build = x.activeBuild;
       const dir =

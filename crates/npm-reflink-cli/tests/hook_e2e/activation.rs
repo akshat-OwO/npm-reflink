@@ -373,3 +373,39 @@ fn hook_broken_binary_falls_back_cleanly() {
         );
     }
 }
+
+#[test]
+fn hook_routes_rebuild_and_keeps_prefixed_installs_on_npm() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { parseNpmCommand } = require(process.argv[1]);
+const command = (argv) => {
+  const parsed = parseNpmCommand(argv);
+  return parsed && (parsed.rebuildOnly ? 'rebuild-only' : parsed.command);
+};
+for (const [argv, expected] of [
+  [['rebuild'], 'rebuild-only'],
+  [['rb', 'scripted-dep'], 'rebuild-only'],
+  [['--prefix', 'app', 'rebuild'], 'rebuild-only'],
+  [['--prefix=app', 'rebuild', 'scripted-dep'], 'rebuild-only'],
+  [['-C', 'app', 'rb'], 'rebuild-only'],
+  [['--prefix', 'app', 'ci'], null],
+  [['--prefix', 'app', 'install'], null],
+  [['-C', 'app', 'update'], null],
+  [['ci'], 'ci'],
+]) {
+  assert.equal(command(argv), expected, `case ${argv.join(' ')}`);
+}
+"#;
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "routing table failed: {}",
+        stderr_str(&out)
+    );
+}

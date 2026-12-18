@@ -49,6 +49,8 @@ const KNOWN_PRE_FLAGS = new Set([
 
 const EXTRACT_ONLY_COMMANDS = new Set(['update', 'up', 'upgrade', 'udpate']);
 
+const REBUILD_ONLY_PREFIX_FLAGS = new Set(['--prefix', '-C']);
+
 const ROOT_LIFECYCLE_EVENTS = [
   'preinstall',
   'install',
@@ -172,6 +174,7 @@ function shellQuote(arg) {
 
 function parseNpmCommand(rawArgv) {
   let command = null;
+  let prefixed = false;
   const rest = [];
 
   for (let i = 0; i < rawArgv.length; i += 1) {
@@ -197,6 +200,15 @@ function parseNpmCommand(rawArgv) {
 
       const eqIdx = arg.indexOf('=');
       const name = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+      if (REBUILD_ONLY_PREFIX_FLAGS.has(name)) {
+        prefixed = true;
+        rest.push(arg);
+        if (eqIdx === -1 && i + 1 < rawArgv.length) {
+          i += 1;
+          rest.push(rawArgv[i]);
+        }
+        continue;
+      }
       if (!KNOWN_PRE_FLAGS.has(name)) {
         return null;
       }
@@ -206,6 +218,12 @@ function parseNpmCommand(rawArgv) {
     }
   }
 
+  if (command === 'rebuild' || command === 'rb') {
+    return { command: 'rebuild', rest, rebuildOnly: true };
+  }
+  if (prefixed) {
+    return null;
+  }
   if (command === 'ci' || command === 'clean-install') {
     return { command: 'ci', rest };
   }
@@ -214,9 +232,6 @@ function parseNpmCommand(rawArgv) {
   }
   if (EXTRACT_ONLY_COMMANDS.has(command)) {
     return { command: 'update', rest, extractOnly: true };
-  }
-  if (command === 'rebuild' || command === 'rb') {
-    return { command: 'rebuild', rest, rebuildOnly: true };
   }
   return null;
 }

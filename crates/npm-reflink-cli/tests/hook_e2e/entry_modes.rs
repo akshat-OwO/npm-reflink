@@ -502,15 +502,15 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
             true,
         )
     };
-    let make_project = |extra_npmrc: &str, allow_scripts: bool| {
+    let make_project = |extra_npmrc: &str, allow_scripts: Option<bool>| {
         let dir = TempDir::new().unwrap();
         let mut pkg = serde_json::json!({
             "name": "scripted-consumer",
             "version": "1.0.0",
             "dependencies": { "scripted-dep": "1.0.0" }
         });
-        if allow_scripts {
-            pkg["allowScripts"] = serde_json::json!({ "scripted-dep": true });
+        if let Some(allowed) = allow_scripts {
+            pkg["allowScripts"] = serde_json::json!({ "scripted-dep": allowed });
         }
         fs::write(dir.path().join("package.json"), pkg.to_string()).unwrap();
         fs::write(
@@ -544,7 +544,7 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
         dir
     };
 
-    let warm = make_project("", true);
+    let warm = make_project("", Some(true));
     let warm_out = hook_cmd(warm.path())
         .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
         .output()
@@ -564,7 +564,7 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
         ("Fast-Path", "", "fast-path status=done"),
         ("Extract Hook", "install-strategy=nested\n", "extract hit"),
     ] {
-        let proj = make_project(extra_npmrc, true);
+        let proj = make_project(extra_npmrc, Some(true));
         let out = hook_cmd(proj.path())
             .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
             .output()
@@ -615,34 +615,97 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
         );
     }
 
-    let unreviewed = make_project("", false);
-    let out = hook_cmd(unreviewed.path())
-        .args(["ci", "--no-audit", "--no-fund"])
-        .output()
-        .unwrap();
-    let stderr = stderr_str(&out);
-    assert!(out.status.success(), "unreviewed: ci failed: {stderr}");
-    assert!(
-        stderr.contains("fast-path status=done"),
-        "unreviewed: {stderr}"
-    );
-    let index = unreviewed.path().join("node_modules/scripted-dep/index.js");
-    let body = fs::read_to_string(&index).unwrap();
-    let script_ran = body == built_body;
-    assert!(
-        script_ran || body == original_body,
-        "unreviewed: unexpected {body:?}"
-    );
-    if cfg!(target_os = "linux") {
+    for (case, extra_npmrc, allow_scripts, expect_line) in [
+        ("unreviewed, Fast-Path", "", None, "fast-path status=done"),
+        (
+            "denied, Extract Hook",
+            "install-strategy=nested\n",
+            Some(false),
+            "extract hit",
+        ),
+    ] {
+        let proj = make_project(extra_npmrc, allow_scripts);
+        let out = hook_cmd(proj.path())
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "{case}: ci failed: {stderr}");
+        assert!(
+            stderr.contains(expect_line),
+            "{case}: expected `{expect_line}`: {stderr}"
+        );
+        let index = proj.path().join("node_modules/scripted-dep/index.js");
+        let body = fs::read_to_string(&index).unwrap();
+        let script_ran = body == built_body;
+        assert!(
+            script_ran || body == original_body,
+            "{case}: unexpected {body:?}"
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                fs::symlink_metadata(&index).unwrap().nlink() == 1,
+                script_ran,
+                "{case}: a dependency gets private files exactly when the Script Policy runs its install script"
+            );
+        }
         assert_eq!(
-            fs::symlink_metadata(&index).unwrap().nlink() == 1,
-            script_ran,
-            "unreviewed: a dependency gets private files exactly when the Script Policy runs its install script"
+            fs::read_to_string(&store_index).unwrap(),
+            original_body,
+            "{case}: the install must never modify the Package Store"
         );
     }
-    assert_eq!(
-        fs::read_to_string(&store_index).unwrap(),
-        original_body,
-        "unreviewed: the install must never modify the Package Store"
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_detaches_shared_files_when_the_worker_cannot_isolate() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { detachSharedFiles } = require(process.argv[1]);
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'detach-shared-'));
+try {
+  const store = path.join(scratch, 'store');
+  const pkg = path.join(scratch, 'node_modules', 'dep');
+  fs.mkdirSync(path.join(store, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(pkg, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(pkg, 'node_modules', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(store, 'index.js'), 'original');
+  fs.writeFileSync(path.join(store, 'bin', 'cli.js'), '#!/usr/bin/env node');
+  fs.chmodSync(path.join(store, 'index.js'), 0o444);
+  fs.chmodSync(path.join(store, 'bin', 'cli.js'), 0o555);
+  fs.linkSync(path.join(store, 'index.js'), path.join(pkg, 'index.js'));
+  fs.linkSync(path.join(store, 'bin', 'cli.js'), path.join(pkg, 'bin', 'cli.js'));
+  fs.linkSync(path.join(store, 'index.js'), path.join(pkg, 'node_modules', 'nested', 'kept.js'));
+  fs.writeFileSync(path.join(pkg, 'private.js'), 'private');
+
+  assert.equal(detachSharedFiles(fs, path, pkg, 0o022), 2, 'detached count');
+  for (const [rel, mode] of [['index.js', 0o644], ['bin/cli.js', 0o755]]) {
+    const stat = fs.statSync(path.join(pkg, rel));
+    assert.equal(stat.nlink, 1, `${rel} nlink`);
+    assert.equal(stat.mode & 0o777, mode, `${rel} mode`);
+  }
+  assert.equal(fs.statSync(path.join(pkg, 'node_modules', 'nested', 'kept.js')).nlink, 2, 'nested node_modules untouched');
+  fs.appendFileSync(path.join(pkg, 'index.js'), ' changed');
+  assert.equal(fs.readFileSync(path.join(store, 'index.js'), 'utf8'), 'original', 'store unchanged');
+  assert.deepEqual(fs.readdirSync(pkg).sort(), ['bin', 'index.js', 'node_modules', 'private.js'], 'no temp files left');
+} finally {
+  fs.chmodSync(path.join(scratch, 'store', 'index.js'), 0o644);
+  fs.rmSync(scratch, { recursive: true, force: true });
+}
+"#;
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "detach fallback failed: {}",
+        stderr_str(&out)
     );
 }

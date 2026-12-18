@@ -78,7 +78,7 @@ function attachGitExtract(x) {
           key: { ...key, source },
           dest,
           mutable,
-        ignoreScripts: x.scriptsIgnored(opts),
+        ignoreScripts: x.scriptsSkipped(dest, opts),
           umask,
         });
         answered = Boolean(res);
