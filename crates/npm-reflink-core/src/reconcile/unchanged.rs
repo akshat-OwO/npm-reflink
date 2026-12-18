@@ -119,6 +119,9 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };
+    if matches!(node.kind, PlannedNodeKind::Bundled { .. }) && !plan.rebuild_bundle {
+        return true;
+    }
     let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
     plan.bin_path_bins(node).iter().all(|(name, target)| {
         fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()

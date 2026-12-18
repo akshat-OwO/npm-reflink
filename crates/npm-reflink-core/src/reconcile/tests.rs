@@ -377,7 +377,13 @@ mod linked {
         });
 
         type Edit = Box<dyn Fn(&mut Plan)>;
-        let cases: [(&str, Edit, Result<(), &str>); 6] = [
+        let unlinked_bundled_bin = |plan: &mut Plan, rebuild_bundle: bool| {
+            plan.rebuild_bundle = rebuild_bundle;
+            for node in plan.nodes.iter_mut().filter(|node| node.path == BUNDLED) {
+                node.bins = bins(&["bundled"]);
+            }
+        };
+        let cases: [(&str, Edit, Result<(), &str>); 8] = [
             ("kept", Box::new(|_| {}), Ok(())),
             (
                 "bundler changes",
@@ -405,6 +411,17 @@ mod linked {
                 "ancestor changes",
                 Box::new(move |plan| set_version(plan, PARENT)),
                 Err("is kept inside a package that changes or goes"),
+            ),
+            (
+                "bundled bin left unlinked by --no-rebuild-bundle",
+                Box::new(move |plan| unlinked_bundled_bin(plan, false)),
+                Ok(()),
+            ),
+            (
+                "bundled bin missing with rebuild-bundle",
+                Box::new(move |plan| unlinked_bundled_bin(plan, true)),
+                Err("bundled dependency \
+                     `node_modules/parent/node_modules/bundler/node_modules/bundled` changes"),
             ),
         ];
         for (case, edit, want) in cases {
