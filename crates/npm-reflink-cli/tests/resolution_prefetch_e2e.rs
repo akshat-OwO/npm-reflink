@@ -341,13 +341,16 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         lockfile(&hooked),
         "lockfile differs\n{err}"
     );
-    assert!(err.contains(STAGING_WHILE_DOWNLOADING), "{err}");
     assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
-    assert_eq!(
-        fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap(),
-        fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
-        "Hidden Lockfile\n{err}"
-    );
+    let hidden = fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap();
+    let hooked_hidden = fs::read(hooked.join("node_modules/.package-lock.json")).unwrap();
+    assert_eq!(hidden, hooked_hidden, "Hidden Lockfile\n{err}");
+    let installed = serde_json::from_slice::<Value>(&hidden).unwrap()["packages"]
+        .as_object()
+        .unwrap()
+        .len();
+    let adopted = format!("prefetch session: adopted {installed} nodes staged early");
+    assert!(err.contains(&adopted), "{adopted}\n{err}");
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),
