@@ -71,13 +71,15 @@ async function tryPostResolve(x, r, arb, options) {
     }
     await Promise.all(lookups);
     const downloads = [];
+    const pending = new Map();
     for (const node of tree.inventory.values()) {
       const sha512 = pickSha512(node.integrity);
       if (sha512 && resolveDownloading.has(sha512)) {
         if (fresh) {
-          return why_(`no node_modules and still downloading ${node.location}`);
+          pending.set(sha512, resolveInflight.get(sha512));
+        } else {
+          downloads.push(resolveInflight.get(sha512));
         }
-        downloads.push(resolveInflight.get(sha512));
       }
     }
     if (downloads.length > 0) {
@@ -120,7 +122,7 @@ async function tryPostResolve(x, r, arb, options) {
         return why_(`audit: ${err && err.message}`);
       }
     }
-    return { lockText, lockJson, saveFormat, audit, normalizeBin };
+    return { lockText, lockJson, saveFormat, audit, normalizeBin, pending };
   };
   let prepared;
   try {
@@ -131,14 +133,14 @@ async function tryPostResolve(x, r, arb, options) {
   if (prepared.why) {
     return decline(prepared.why);
   }
-  const { lockText, lockJson, saveFormat, audit, normalizeBin } = prepared;
+  const { lockText, lockJson, saveFormat, audit, normalizeBin, pending } = prepared;
   const declineAfterAudit = (why) => {
     if (audit) {
       handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
     }
     return decline(why);
   };
-  const answer = await runPostResolve(x, r, lockText);
+  const answer = await runPostResolve(x, r, lockText, pending);
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +

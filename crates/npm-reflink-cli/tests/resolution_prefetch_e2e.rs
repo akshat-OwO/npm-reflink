@@ -95,6 +95,10 @@ struct Fixture {
 #[cfg(test)]
 impl Fixture {
     fn new() -> Self {
+        Self::serving(None)
+    }
+
+    fn serving(corrupt: Option<&'static str>) -> Self {
         let scratch = TempDir::new().unwrap();
         let hook = write_isolated_hook(&scratch.path().join("home"));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -127,7 +131,11 @@ impl Fixture {
                 if !blob.is_empty() {
                     files.push(("blob.bin", blob.as_slice(), 0o644));
                 }
-                let (tgz, integrity) = build_tgz(&files);
+                let (mut tgz, integrity) = build_tgz(&files);
+                if corrupt == Some(v.name) {
+                    let last = tgz.len() - 1;
+                    tgz[last] ^= 0xff;
+                }
                 let path = tarball_path(v.name, v.version);
                 manifest["dist"] = json!({
                     "tarball": format!("{base}{path}"),
@@ -228,12 +236,37 @@ impl Fixture {
         cmd
     }
 
+    fn bin_wrapper(&self, name: &str, on_stream_ingest: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let wrapper = self.scratch.path().join(name);
+        let bin = bin_path();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = ingest-stream ]; then {on_stream_ingest}; fi\nexec '{}' \"$@\"\n",
+            bin.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
+    }
+
+    fn held_stream_ingest(&self) -> (PathBuf, PathBuf) {
+        let release = self.scratch.path().join("release-stream-ingest");
+        let wait = format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+            release.display()
+        );
+        (self.bin_wrapper("npm-reflink-held-stream", &wait), release)
+    }
+
     fn hooked(&self, project: &Path, cache: &Path, args: &[&str]) -> Output {
         let out = self.hooked_cmd(project, cache, args).output().unwrap();
         assert_ok(&out, "hooked npm");
         out
     }
 }
+
+#[cfg(test)]
+const STAGING_WHILE_DOWNLOADING: &str = "post-resolve fast-path: staging while";
 
 #[cfg(test)]
 fn lockfile(project: &Path) -> String {
@@ -288,11 +321,18 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     let vanilla_requests = fx.take_requests();
 
     let hooked = fx.project("hooked");
-    let out = fx.hooked(
-        &hooked,
-        &fx.cache("hooked"),
-        &["install", "--no-audit", "--no-fund"],
+    let (wrapper, release) = fx.held_stream_ingest();
+    let out = output_releasing(
+        fx.hooked_cmd(
+            &hooked,
+            &fx.cache("hooked"),
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .env("NPM_REFLINK_BIN", &wrapper),
+        120,
+        Some((STAGING_WHILE_DOWNLOADING, &release)),
     );
+    assert_ok(&out, "hooked npm install");
     let err = stderr_str(&out);
     let requests = fx.take_requests();
 
@@ -300,6 +340,18 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         lockfile(&vanilla),
         lockfile(&hooked),
         "lockfile differs\n{err}"
+    );
+    assert!(err.contains(STAGING_WHILE_DOWNLOADING), "{err}");
+    assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
+    assert_eq!(
+        fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap(),
+        fs::read(hooked.join("node_modules/.package-lock.json")).unwrap(),
+        "Hidden Lockfile\n{err}"
+    );
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&hooked.join("node_modules")),
+        true,
     );
     assert!(err.contains("resolution prefetch: started"), "{err}");
     let wrapped = err
@@ -318,19 +370,18 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     for (path, n) in counts(&requests) {
         assert_eq!(n, 1, "{path} requested {n} times: {requests:?}\n{err}");
     }
-    let mut expected: Vec<&String> = vanilla_requests.iter().collect();
-    let mut actual: Vec<&String> = requests.iter().collect();
+    let helper = tarball_path("plat-helper", "1.0.0");
+    let mut expected: Vec<&String> = vanilla_requests.iter().filter(|p| **p != helper).collect();
+    let mut actual: Vec<&String> = requests.iter().filter(|p| **p != helper).collect();
     expected.sort();
     expected.dedup();
     actual.sort();
     assert_eq!(actual, expected, "{err}");
     assert!(!requests.contains(&tarball_path("pinned", "1.2.0")));
     assert!(!requests.contains(&tarball_path("plat-only", "1.0.0")));
-    let helper_misses = assert_plat_helper(&requests, &err);
+    assert_plat_helper(&requests, &err);
 
-    let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, helper_misses, "{err}");
-    assert!(hits > 0 && prefetched == hits, "{err}");
+    assert_eq!(extract_counts(&err), (0, 0, 0), "{err}");
     assert!(
         err.contains("(1 streamed)"),
         "big-blob wasn't streamed:\n{err}"
@@ -456,8 +507,13 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
 
 #[cfg(test)]
 fn output_within(cmd: &mut Command, secs: u64) -> Output {
+    output_releasing(cmd, secs, None)
+}
+
+#[cfg(test)]
+fn output_releasing(cmd: &mut Command, secs: u64, release: Option<(&str, &Path)>) -> Output {
     use std::{
-        io::Read as _,
+        io::{BufRead as _, BufReader, Read as _},
         process::Stdio,
         thread,
         time::{Duration, Instant},
@@ -474,9 +530,18 @@ fn output_within(cmd: &mut Command, secs: u64) -> Output {
         out_pipe.read_to_end(&mut buf).unwrap();
         buf
     });
+    let release = release.map(|(marker, file)| (marker.to_owned(), file.to_owned()));
     let err = thread::spawn(move || {
         let mut buf = Vec::new();
-        err_pipe.read_to_end(&mut buf).unwrap();
+        let mut reader = BufReader::new(&mut err_pipe);
+        while reader.read_until(b'\n', &mut buf).unwrap() > 0 {
+            if let Some((marker, file)) = &release
+                && !file.exists()
+                && String::from_utf8_lossy(&buf).contains(marker.as_str())
+            {
+                fs::write(file, b"").unwrap();
+            }
+        }
         buf
     });
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -507,19 +572,7 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
         return;
     }
     let fx = Fixture::new();
-    let wrapper = fx.scratch.path().join("npm-reflink-early-exit");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = ingest-stream ]; then exit 0; fi\nexec '{}' \"$@\"\n",
-            bin_path().display()
-        ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let wrapper = fx.bin_wrapper("npm-reflink-early-exit", "exit 0");
 
     let hooked = fx.project("hooked");
     let out = output_within(
@@ -543,10 +596,68 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
     );
     assert!(err.contains("tarballs finally"), "{err}");
     assert!(err.contains("(0 streamed)"), "{err}");
-    let helper_misses = assert_plat_helper(&requests, &err);
-    let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, helper_misses, "{err}");
-    assert!(hits > 0 && prefetched == hits, "{err}");
+    assert_plat_helper(&requests, &err);
+    assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
+    assert_eq!(extract_counts(&err), (0, 0, 0), "{err}");
+}
+
+#[test]
+fn a_download_that_fails_while_staging_leaves_the_install_and_its_error_to_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fast_retries = [
+        ("npm_config_fetch_retry_mintimeout", "10"),
+        ("npm_config_fetch_retry_maxtimeout", "100"),
+    ];
+    let fx = Fixture::serving(Some("big-blob"));
+    let vanilla = fx.project("vanilla");
+    let v = isolated_npm_cmd(&vanilla, fx.scratch.path(), &fx.cache("vanilla"))
+        .args(["install", "--no-audit", "--no-fund"])
+        .envs(fast_retries)
+        .output()
+        .unwrap();
+    assert!(!v.status.success(), "{}", stderr_str(&v));
+    assert!(stderr_str(&v).contains("EINTEGRITY"), "{}", stderr_str(&v));
+
+    let hooked = fx.project("hooked");
+    let (wrapper, release) = fx.held_stream_ingest();
+    let out = output_releasing(
+        fx.hooked_cmd(
+            &hooked,
+            &fx.cache("hooked"),
+            &["install", "--no-audit", "--no-fund"],
+        )
+        .env("NPM_REFLINK_BIN", &wrapper)
+        .envs(fast_retries),
+        120,
+        Some((STAGING_WHILE_DOWNLOADING, &release)),
+    );
+    let err = stderr_str(&out);
+    assert_eq!(out.status.code(), v.status.code(), "{err}");
+    assert!(err.contains("EINTEGRITY"), "{err}");
+    assert!(err.contains(STAGING_WHILE_DOWNLOADING), "{err}");
+    assert!(err.contains("post-resolve fast-path: fallback"), "{err}");
+    assert!(
+        !err.contains("post-resolve fast-path: status=done"),
+        "{err}"
+    );
+    assert_eq!(
+        hooked.join("package-lock.json").exists(),
+        vanilla.join("package-lock.json").exists(),
+        "{err}"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&hooked)
+        .unwrap()
+        .chain(
+            fs::read_dir(hooked.join("node_modules"))
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.contains(".npm-reflink-tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}\n{err}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
-function runPostResolve(x, r, input) {
-  const { postResolve, spawn, bin, path, fs } = x;
+function runPostResolve(x, r, input, pending = new Map()) {
+  const { postResolve, spawn, bin, path, fs, resolvePrefetched } = x;
+  const following = pending.size > 0;
   return new Promise((resolve) => {
     const debug = isDebugEnabled();
     const spawnedAt = Date.now();
@@ -32,7 +33,13 @@ function runPostResolve(x, r, input) {
     const stagingTag = require('node:crypto').randomBytes(16).toString('hex');
     const args = postResolve.args.slice();
     const sep = args.indexOf('--');
-    args.splice(sep === -1 ? args.length : sep, 0, '--staging-tag', stagingTag);
+    args.splice(
+      sep === -1 ? args.length : sep,
+      0,
+      '--staging-tag',
+      stagingTag,
+      ...(following ? ['--prefetch-session', '--prefetch'] : []),
+    );
     const announced = new Set();
     let child;
     try {
@@ -54,6 +61,56 @@ function runPostResolve(x, r, input) {
       if (!killer) {
         killer = setTimeout(() => child.kill('SIGTERM'), 1000);
       }
+    };
+    let opened = false;
+    let sessionWhy = null;
+    const send = (event) => {
+      if (!child.stdin.writableEnded && !child.stdin.destroyed) {
+        child.stdin.write(`${JSON.stringify(event)}\n`);
+      }
+    };
+    const followSession = async (line) => {
+      let opening = null;
+      try {
+        opening = JSON.parse(line);
+      } catch {
+      }
+      if (!opening || opening.status !== 'prefetch') {
+        answerText += `${line}\n`;
+        return;
+      }
+      const requests = Array.isArray(opening.prefetch) ? opening.prefetch : [];
+      const waits = [];
+      for (const req of requests) {
+        const sha512 = req && !req.cacheOnly ? pickSha512(req.integrity) : null;
+        const inflight = sha512 && pending.get(sha512);
+        if (!inflight) {
+          sessionWhy = `no node_modules and ${req && req.location} is not downloading`;
+          break;
+        }
+        waits.push(
+          inflight.then(() => {
+            if (resolvePrefetched.has(sha512)) {
+              send({ stored: req.integrity });
+            }
+          }),
+        );
+      }
+      if (!sessionWhy && !opening.earlyStaging) {
+        sessionWhy = 'no node_modules and still downloading, without early staging';
+      }
+      if (sessionWhy) {
+        end();
+        return;
+      }
+      const waitStart = Date.now();
+      debugLog(
+        `post-resolve fast-path: staging while ${waits.length} of ${pending.size}` +
+          ' downloads finish',
+      );
+      await Promise.all(waits);
+      debugLog(`post-resolve fast-path: downloads finished in ${Date.now() - waitStart}ms`);
+      send({ fetched: true });
     };
     const gate = postResolveGrant({
       timeout: postResolve.timeout,
@@ -98,6 +155,9 @@ function runPostResolve(x, r, input) {
               `post-resolve fast-path: ignored a staging notice ${JSON.stringify(trimmed)}`,
             );
           }
+        } else if (following && !opened) {
+          opened = true;
+          followSession(trimmed);
         } else {
           answerText += `${line}\n`;
         }
@@ -119,6 +179,8 @@ function runPostResolve(x, r, input) {
       }
       if (overflow) {
         fail('fast-path answer too large');
+      } else if (sessionWhy && !publishing) {
+        fail(sessionWhy);
       } else if (gate.timedOut && (signal || code !== 0)) {
         fail(`fast-path timed out after ${postResolve.timeout} ms`);
       } else if (signal) {

@@ -73,7 +73,11 @@ fn linked_npm_path_caches_get_key_with_parity() {
     copy_dir_recursive(&template, &vanilla);
     copy_dir_recursive(&template, &hooked);
     h.vanilla(&vanilla, &["install", "--no-audit", "--no-fund"]);
-    let out = h.hooked(&hooked, &["install", "--no-audit", "--no-fund"]);
+    let out = h.hooked_with_env(
+        &hooked,
+        &["install", "--no-audit", "--no-fund"],
+        &[("NPM_REFLINK_POST_RESOLVE", "0")],
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     if active_npm_has_cacheable_get_key() {

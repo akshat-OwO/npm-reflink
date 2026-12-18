@@ -48,7 +48,7 @@ pub fn run_fast_path_with_prefetch_session(
     let mut result = loop {
         let answer = run_fast_path_inner(&round, materializer, None, Some(&mut early))?;
         let opening = early.end_opening();
-        if !opening {
+        if !opening || opts.post_resolve() {
             if answer.status != FastPathStatus::Prefetch {
                 break answer;
             }

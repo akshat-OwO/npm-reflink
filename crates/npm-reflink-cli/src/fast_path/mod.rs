@@ -22,7 +22,7 @@ pub(crate) use self::staging_owner::parse_staging_tag;
 use self::{
     git_session::StdioGitSession,
     prefetch_session::StdioPrefetchSession,
-    staging_owner::{PublicationGate, SessionStagingOwner},
+    staging_owner::{PublicationGate, SessionStagingOwner, ask_session_to_publish},
 };
 use crate::{
     cli::FastPathArgs,
@@ -70,7 +70,21 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     let post_resolve = resolved_lockfile.is_some();
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
-    if post_resolve {
+    let mut prefetch_session = args.prefetch_session.then(|| {
+        let (session, grants) = StdioPrefetchSession::start(io::stdout());
+        let gate = Arc::new(Mutex::new(PublicationGate {
+            grants,
+            granted: None,
+        }));
+        (session, gate)
+    });
+    if post_resolve && let Some((_, gate)) = &prefetch_session {
+        let gate = Arc::clone(gate);
+        set_publication_listener(Box::new(move || {
+            test_delay("NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS");
+            ask_session_to_publish(&gate, debug)
+        }));
+    } else if post_resolve {
         set_publication_listener(Box::new(move || {
             test_delay("NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS");
             let asked = std::time::Instant::now();
@@ -131,7 +145,10 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     };
 
     let mut materializer = Materializer::new();
-    if post_resolve && let Some(tag) = &args.staging_tag {
+    if post_resolve
+        && prefetch_session.is_none()
+        && let Some(tag) = &args.staging_tag
+    {
         materializer = materializer.with_staging_owner(Arc::new(SessionStagingOwner {
             cwd: opts.cwd.clone(),
             tag: tag.clone(),
@@ -145,17 +162,13 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             output: io::stdout(),
         };
         run_fast_path_with_git_session(&opts, &materializer, &mut session)
-    } else if args.prefetch_session {
-        let (mut session, grants) = StdioPrefetchSession::start(io::stdout());
+    } else if let Some((mut session, gate)) = prefetch_session.take() {
         let materializer = match args.staging_tag {
             Some(tag) => materializer.with_staging_owner(Arc::new(SessionStagingOwner {
                 cwd: opts.cwd.clone(),
                 tag,
                 debug,
-                gate: Some(Mutex::new(PublicationGate {
-                    grants,
-                    granted: None,
-                })),
+                gate: Some(gate),
             })),
             None => materializer,
         };

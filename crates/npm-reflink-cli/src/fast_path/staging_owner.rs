@@ -1,7 +1,7 @@
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
 };
 
 use npm_reflink_fs::StagingOwner;
@@ -26,7 +26,7 @@ pub(super) struct SessionStagingOwner {
     pub(super) cwd: PathBuf,
     pub(super) tag: String,
     pub(super) debug: bool,
-    pub(super) gate: Option<Mutex<PublicationGate>>,
+    pub(super) gate: Option<Arc<Mutex<PublicationGate>>>,
 }
 
 #[derive(Debug)]
@@ -35,12 +35,34 @@ pub(super) struct PublicationGate {
     pub(super) granted: Option<bool>,
 }
 
-impl SessionStagingOwner {
-    fn notice(&self, notice: &serde_json::Value) -> io::Result<()> {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{notice}")?;
-        out.flush()
+fn print_notice(notice: &serde_json::Value) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{notice}")?;
+    out.flush()
+}
+
+pub(super) fn ask_session_to_publish(gate: &Mutex<PublicationGate>, debug: bool) -> bool {
+    let Ok(mut gate) = gate.lock() else {
+        return false;
+    };
+    if let Some(granted) = gate.granted {
+        return granted;
     }
+    let asked = std::time::Instant::now();
+    let granted = print_notice(&serde_json::json!({ "notice": "publishing" })).is_ok()
+        && gate.grants.recv().is_ok();
+    gate.granted = Some(granted);
+    if debug {
+        errln!(
+            "[npm-reflink] prefetch session: publication {} in {:.2}ms",
+            if granted { "granted" } else { "refused" },
+            asked.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    if granted {
+        test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
+    }
+    granted
 }
 
 impl StagingOwner for SessionStagingOwner {
@@ -67,39 +89,14 @@ impl StagingOwner for SessionStagingOwner {
                     staging.display()
                 ))
             })?;
-        self.notice(&serde_json::json!({ "notice": "staging", "path": rel.join("/") }))
+        print_notice(&serde_json::json!({ "notice": "staging", "path": rel.join("/") }))
     }
 
     fn begin_publication(&self) -> io::Result<()> {
         let Some(gate) = &self.gate else {
             return Ok(());
         };
-        let mut gate = gate
-            .lock()
-            .map_err(|_| io::Error::other("publication gate poisoned"))?;
-        let granted = match gate.granted {
-            Some(granted) => granted,
-            None => {
-                let asked = std::time::Instant::now();
-                let granted = self
-                    .notice(&serde_json::json!({ "notice": "publishing" }))
-                    .is_ok()
-                    && gate.grants.recv().is_ok();
-                gate.granted = Some(granted);
-                if self.debug {
-                    errln!(
-                        "[npm-reflink] prefetch session: publication {} in {:.2}ms",
-                        if granted { "granted" } else { "refused" },
-                        asked.elapsed().as_secs_f64() * 1000.0
-                    );
-                }
-                if granted {
-                    test_delay("NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS");
-                }
-                granted
-            }
-        };
-        if granted {
+        if ask_session_to_publish(gate, self.debug) {
             Ok(())
         } else {
             Err(io::Error::other(

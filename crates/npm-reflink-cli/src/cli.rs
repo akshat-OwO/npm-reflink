@@ -236,6 +236,7 @@ pub(crate) struct PlanArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("staging_owner").multiple(true)))]
 pub(crate) struct FastPathArgs {
     #[command(flatten)]
     pub(crate) runtime: RuntimeArgs,
@@ -287,7 +288,9 @@ pub(crate) struct FastPathArgs {
                 materializes into its staging trees at once, then `{\"fetched\":true}` (with \
                 `\"cacheOnly\":true` when the round fetched packages without a SHA-512) once the \
                 round is fetched. It prints the answer of each later round as one JSON line. \
-                Closing `stdin` before a round is fetched ends the run as a fallback"
+                Closing `stdin` before a round is fetched ends the run as a fallback. With \
+                `--resolved-lockfile-stdin`, the run answers its first round too, so the hook \
+                learns which packages it still waits for"
     )]
     pub(crate) prefetch_session: bool,
 
@@ -355,7 +358,7 @@ pub(crate) struct FastPathArgs {
 
     #[arg(
         long,
-        conflicts_with_all = ["git_session", "git_keys_stdin", "prefetch_session"],
+        conflicts_with_all = ["git_session", "git_keys_stdin"],
         group = "staging_owner",
         help = "Read from `stdin` the lockfile npm's Arborist resolved for this `npm install` \
                 and is about to save, and install it in place of the project's \
