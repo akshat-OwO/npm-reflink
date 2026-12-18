@@ -626,6 +626,23 @@ fn park_for_deletion_and_remove_trash_entry_reject_unsafe_inputs() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn remove_trash_entry_succeeds_when_the_final_pass_removes_what_children_could_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let test_store = TestStore::new();
+    let displaced = test_store._temp.path().join("displaced");
+    fs::create_dir_all(displaced.join("pkg")).unwrap();
+    fs::write(displaced.join("pkg/index.js"), "x").unwrap();
+    let name = test_store.store.park_for_deletion(&displaced).unwrap();
+    let parked = test_store.store.trash_dir().join(&name);
+    fs::set_permissions(&parked, fs::Permissions::from_mode(0o600)).unwrap();
+
+    test_store.store.remove_trash_entry(&name).unwrap();
+    assert!(!parked.exists());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn park_for_deletion_rejects_macos_acl_on_new_and_existing_trash_dir() {

@@ -145,8 +145,7 @@ fn remove_trash_tree(target: &Path) -> io::Result<()> {
             }
         }
     }
-    let removed = remove_tree_force(target);
-    first_child_error.map_or(removed, Err)
+    remove_tree_force(target).map_err(|err| first_child_error.unwrap_or(err))
 }
 
 fn next_trash_entry_name() -> OsString {
