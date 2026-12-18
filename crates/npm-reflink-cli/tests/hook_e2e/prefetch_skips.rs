@@ -88,7 +88,7 @@ const countingFs = () => {
     ['linked-tree', { strategy: 'linked', hidden: linkedHidden, storeRoot: emptyStore }, ['b', 'c'], 0],
     ['linked-tree-stored', { strategy: 'linked', hidden: linkedHidden, storeRoot: store }, ['b'], 1],
     ['hoisted-over-linked', { strategy: 'hoisted', hidden: linkedHidden, storeRoot: emptyStore }, ['a', 'b', 'c'], 0],
-    ['linked-over-hoisted', { strategy: 'linked', hidden: hoistedHidden, storeRoot: emptyStore }, ['a', 'b', 'c'], 0],
+    ['linked-tree-hoisted-keys', { strategy: 'linked', hidden: hoistedHidden, storeRoot: emptyStore }, ['b', 'c'], 0],
     ['hoisted-tree', { hidden: hoistedHidden, storeRoot: emptyStore }, ['b', 'c'], 0],
   ];
   for (const [label, input, names, stored] of lockedCases) {

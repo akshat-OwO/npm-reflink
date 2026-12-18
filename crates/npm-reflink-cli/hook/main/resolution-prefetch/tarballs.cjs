@@ -136,9 +136,8 @@ function attachPrefetchTarballs(p) {
         continue;
       }
       if (
-        linkedInstalled
-          ? linkedInstalled.has(integrity)
-          : installed && installed[location] && installed[location].integrity === entry.integrity
+        (installed && installed[location] && installed[location].integrity === entry.integrity) ||
+        (linkedInstalled && linkedInstalled.has(integrity))
       ) {
         continue;
       }
