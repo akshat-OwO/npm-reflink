@@ -293,16 +293,17 @@ fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
             .join("63")
             .join(".tmp-killed-migration"),
         rw_store.writable_entries_dir().join(".tmp-probe-killed"),
+        ro_store.trash_dir().join(".tmp-del-reaper-killed"),
     ];
     for dir in &stale {
-        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::create_dir_all(dir.join("0").join("lib")).unwrap();
         set_mtime(dir, now - days(1));
     }
 
     let usage_before = usage(&ro_store).unwrap();
     assert_eq!(usage_before.entries, 6);
     assert_eq!(usage_before.writable_entries, 3);
-    assert_eq!(usage_before.staging_dirs, 3);
+    assert_eq!(usage_before.staging_dirs, 4);
 
     let report = collect_garbage(
         &ro_store,

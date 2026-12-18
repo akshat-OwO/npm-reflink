@@ -150,48 +150,77 @@ impl<'a> PublishTransaction<'a> {
                 let _ = fs::remove_file(backup);
             }
         }
-        let mut parked = Vec::new();
-        for handle in self.swaps.drain(..) {
-            if defer_delete
-                && let Some(store) = store
-                && let Some(displaced) = handle.displaced_path()
-                && should_detach_delete(displaced)
-                && let Ok(name) = store.park_for_deletion(displaced)
-            {
-                parked.push(name);
-                continue;
+        let swaps = std::mem::take(&mut self.swaps);
+        let Some(store) = store.filter(|_| defer_delete) else {
+            self.commit_inline(swaps);
+            return Vec::new();
+        };
+        let (dirs, others): (Vec<_>, Vec<_>) = swaps
+            .into_iter()
+            .partition(|handle| handle.displaced_path().is_some_and(is_real_dir));
+        self.commit_inline(others);
+        if !reaches_detach_threshold(&dirs) {
+            self.commit_inline(dirs);
+            return Vec::new();
+        }
+        let Ok(mut batch) = store.open_trash_batch() else {
+            self.commit_inline(dirs);
+            return Vec::new();
+        };
+        let mut pending = dirs.into_iter();
+        for handle in pending.by_ref() {
+            let parked = handle
+                .displaced_path()
+                .map_or(Ok(()), |displaced| batch.park(displaced));
+            match parked {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    let _ = self.materializer.commit_swap(handle);
+                    break;
+                }
             }
+        }
+        self.commit_inline(pending);
+        batch.finish().into_iter().collect()
+    }
+
+    fn commit_inline(&self, handles: impl IntoIterator<Item = SwapHandle>) {
+        for handle in handles {
             let _ = self.materializer.commit_swap(handle);
         }
-        parked
     }
 }
 
-fn should_detach_delete(displaced: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(displaced) else {
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn reaches_detach_threshold(dirs: &[SwapHandle]) -> bool {
+    let mut count = 0usize;
+    dirs.iter()
+        .filter_map(SwapHandle::displaced_path)
+        .any(|dir| count_entries_until_threshold(dir, &mut count, true))
+}
+
+fn count_entries_until_threshold(dir: &Path, count: &mut usize, top_level: bool) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    let mut count = 0usize;
     for entry in entries.flatten() {
-        let is_scope = entry
-            .file_name()
+        let name = entry.file_name();
+        let expands = name
             .to_str()
-            .is_some_and(|s| s.starts_with('@'));
-        if is_scope
-            && entry.file_type().is_ok_and(|t| t.is_dir())
-            && let Ok(scoped) = fs::read_dir(entry.path())
-        {
-            for _ in scoped.flatten() {
-                count += 1;
-                if count >= DETACH_DELETE_MIN_ENTRIES {
-                    return true;
-                }
-            }
+            .is_some_and(|name| name.starts_with('@') || (top_level && name == "node_modules"))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let reached = if expands {
+            count_entries_until_threshold(&entry.path(), count, false)
         } else {
-            count += 1;
-            if count >= DETACH_DELETE_MIN_ENTRIES {
-                return true;
-            }
+            *count += 1;
+            *count >= DETACH_DELETE_MIN_ENTRIES
+        };
+        if reached {
+            return true;
         }
     }
     false

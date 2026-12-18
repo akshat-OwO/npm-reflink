@@ -206,6 +206,7 @@ mod ingest;
 use ingest::Phase;
 
 mod trash;
+pub use trash::TrashBatch;
 
 mod modes;
 use modes::{
