@@ -195,6 +195,28 @@ function lockedInstallSet(packages, installable, isRegistrySpec) {
   return { reached, nonRegistry };
 }
 
+function linkedStoreIntegrities(packages) {
+  const out = new Set();
+  if (!packages || typeof packages !== 'object') {
+    return out;
+  }
+  for (const [location, entry] of Object.entries(packages)) {
+    if (
+      !location.startsWith('node_modules/.store/') ||
+      !entry ||
+      typeof entry !== 'object' ||
+      entry.link
+    ) {
+      continue;
+    }
+    const sha512 = pickSha512(entry.integrity);
+    if (sha512) {
+      out.add(sha512);
+    }
+  }
+  return out;
+}
+
 function unrewrittenByRegistryHost(url, opts) {
   const rrh =
     !opts.replaceRegistryHost || opts.replaceRegistryHost === 'npmjs'

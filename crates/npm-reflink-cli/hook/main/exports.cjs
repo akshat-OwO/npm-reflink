@@ -1,5 +1,8 @@
 module.exports = {
   registryExemption,
+  linkedStoreIntegrities,
+  createStoreProbe,
+  attachPrefetchTarballs,
   encodeConfigValue,
   encodeConfigLayer,
   subtreeDigest,

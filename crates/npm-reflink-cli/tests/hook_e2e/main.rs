@@ -51,6 +51,10 @@ mod npm_checks;
 #[cfg(test)]
 mod resolution_wrappers;
 
+#[cfg(test)]
+#[cfg(unix)]
+mod prefetch_skips;
+
 #[cfg(unix)]
 use pty::*;
 use support::*;

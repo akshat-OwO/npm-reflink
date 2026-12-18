@@ -100,6 +100,7 @@ When npm has to resolve the dependency graph, Arborist fetches packuments a few 
 - While Arborist resolves, the hook walks the same graph and requests every packument at once, through npm's own pacote with npm's options.
 - For eligible packument misses, the worker decompresses, hashes, caches, and indexes each packument off Node's main thread into the Packument Index so npm picks versions without parsing the full document on its main thread.
 - It downloads the tarballs it expects npm to install into the Package Store. It skips packages that `omit` or the platform rules exclude.
+- It skips tarballs the Hidden Lockfile records as installed: by location in a hoisted tree, by integrity under `node_modules/.store/` in a linked one. It checks the Package Store with one `lstat` per Store Entry before it asks the worker, so a stored tarball costs no worker round trip. It makes no checks when the store has no entries yet, and stops checking after 64 misses in a row, so a cold install pays almost nothing for them.
 - With a lockfile, it starts downloading the locked tarballs right away.
 - A wrong guess costs one request. Arborist still resolves on its own and writes the same `package-lock.json`.
 

@@ -63,6 +63,7 @@ function attachPrefetchTarballs(p) {
   }
 
   const queuedIntegrity = new Set();
+  let storeHolds = null;
   function queueTarball(name, resolved, integrity, registryEdges) {
     if (!tarballs || p.settled || !integrity || !resolved || queuedIntegrity.has(integrity)) {
       return;
@@ -71,6 +72,13 @@ function attachPrefetchTarballs(p) {
       return;
     }
     queuedIntegrity.add(integrity);
+    if (!storeHolds) {
+      storeHolds = createStoreProbe(fs, path, storeRootOf(path));
+    }
+    if (storeHolds(integrity)) {
+      tally.stored += 1;
+      return;
+    }
     tally.queued += 1;
     queue.push({ name, resolved, integrity, registryEdges });
     pump();
@@ -95,6 +103,8 @@ function attachPrefetchTarballs(p) {
       }
       nodeModules = !installed && fs.existsSync(path.join(root, 'node_modules'));
     }
+    const linkedInstalled =
+      installed && opts.installStrategy === 'linked' ? linkedStoreIntegrities(installed) : null;
     const installs = lockedInstallSet(lock.packages, installable, (name, spec) => {
       try {
         return typeof spec === 'string' && Boolean(deps.npa.resolve(name, spec, root).registry);
@@ -125,7 +135,11 @@ function attachPrefetchTarballs(p) {
       ) {
         continue;
       }
-      if (installed && installed[location] && installed[location].integrity === entry.integrity) {
+      if (
+        linkedInstalled
+          ? linkedInstalled.has(integrity)
+          : installed && installed[location] && installed[location].integrity === entry.integrity
+      ) {
         continue;
       }
       if (nodeModules && fs.existsSync(path.join(root, location, 'package.json'))) {

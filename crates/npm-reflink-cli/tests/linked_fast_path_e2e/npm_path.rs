@@ -132,6 +132,11 @@ fn linked_npm_path_caches_get_key_with_parity() {
         &[("NPM_REFLINK_POST_RESOLVE", "0")],
     );
     let update_stderr = String::from_utf8_lossy(&update_out.stderr);
+    assert_eq!(
+        prefetch_tarball_counts(&update_stderr),
+        Some((1, 0)),
+        "linked update queued installed tarballs besides the new pw-core:\n{update_stderr}"
+    );
     if expects_load_actual_skip {
         assert!(
             update_stderr.contains("hook linked loadActual skipped: unfiltered linked reify"),
@@ -154,4 +159,14 @@ fn linked_npm_path_caches_get_key_with_parity() {
         "updated Hidden Lockfile"
     );
     assert_dir_parity(&vanilla, &hooked, "linked update with loadActual skip");
+}
+
+fn prefetch_tarball_counts(stderr: &str) -> Option<(usize, usize)> {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("resolution prefetch:") && line.contains("tarballs: "))?;
+    let rest = line.split("tarballs: ").nth(1)?;
+    let (queued, rest) = rest.split_once(" queued, ")?;
+    let (stored, _) = rest.split_once(" already stored")?;
+    Some((queued.parse().ok()?, stored.parse().ok()?))
 }

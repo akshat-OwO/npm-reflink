@@ -1,0 +1,160 @@
+use super::*;
+
+const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { attachPrefetchTarballs, createStoreProbe } = require(process.argv[1]);
+
+const sri = (name) => `sha512-${crypto.createHash('sha512').update(name).digest('base64')}`;
+const hexOf = (name) => crypto.createHash('sha512').update(name).digest('hex');
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'prefetch-skips-'));
+const write = (file, value) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+};
+const storeEntry = (store, dir, name) => {
+  const hex = hexOf(name);
+  const at = path.join(store, 'v2', dir, hex.slice(0, 2), hex.slice(2));
+  fs.mkdirSync(at, { recursive: true });
+  return at;
+};
+const locked = (name, version = '1.0.0', integrity = sri(`${name}@${version}`)) => ({
+  version,
+  resolved: `https://registry.example/${name}/-/${name}-${version}.tgz`,
+  integrity,
+});
+const lockPackages = {
+  '': { dependencies: { a: '^1.0.0', b: '^1.0.0', c: '^1.0.0' } },
+  'node_modules/a': locked('a'),
+  'node_modules/b': locked('b'),
+  'node_modules/c': locked('c'),
+};
+const linkedHidden = {
+  'node_modules/a': { resolved: 'node_modules/.store/a@1.0.0-k/node_modules/a', link: true },
+  'node_modules/.store/a@1.0.0-k/node_modules/a': locked('a'),
+  'node_modules/.store/b@1.0.0-k/node_modules/b': locked('b', '1.0.0', sri('b@0.9.0')),
+  'node_modules/.store/a@1.0.0-k/node_modules/c': {
+    resolved: 'node_modules/.store/c@1.0.0-k/node_modules/c',
+    link: true,
+  },
+};
+const hoistedHidden = { 'node_modules/a': locked('a') };
+
+const emptyStore = path.join(scratch, 'empty-store');
+const store = path.join(scratch, 'store');
+storeEntry(store, 'packages', 'c@1.0.0');
+
+const queued = async (label, { strategy, hidden, storeRoot }) => {
+  const root = path.join(scratch, label);
+  write(path.join(root, 'package-lock.json'), { lockfileVersion: 3, packages: lockPackages });
+  if (hidden) {
+    write(path.join(root, 'node_modules', '.package-lock.json'), { packages: hidden });
+  }
+  process.env.NPM_REFLINK_DIR = storeRoot;
+  const p = {
+    tarballs: true,
+    omit: new Set(),
+    deps: { npa: { resolve: () => ({ registry: true }) }, pickRegistry: () => 'https://registry.example/' },
+    opts: strategy ? { installStrategy: strategy } : {},
+    tally: { queued: 0, stored: 0 },
+    updateAll: false,
+    ci: false,
+    fs,
+    path,
+    root,
+    installable: () => true,
+    updateNames: new Set(),
+    idleTarballs: 0,
+    ctx: { inflight: new Map(), ensureClient: () => assert.fail(`${label}: worker contacted`) },
+  };
+  attachPrefetchTarballs(p);
+  await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
+  return { queued: p.queue.map((job) => job.name).sort(), stored: p.tally.stored };
+};
+
+const countingFs = () => {
+  const seen = [];
+  return {
+    seen,
+    fs: { lstatSync: (at, opts) => (seen.push(at), fs.lstatSync(at, opts)) },
+  };
+};
+
+(async () => {
+  const lockedCases = [
+    ['linked-tree', { strategy: 'linked', hidden: linkedHidden, storeRoot: emptyStore }, ['b', 'c'], 0],
+    ['linked-tree-stored', { strategy: 'linked', hidden: linkedHidden, storeRoot: store }, ['b'], 1],
+    ['hoisted-over-linked', { strategy: 'hoisted', hidden: linkedHidden, storeRoot: emptyStore }, ['a', 'b', 'c'], 0],
+    ['linked-over-hoisted', { strategy: 'linked', hidden: hoistedHidden, storeRoot: emptyStore }, ['a', 'b', 'c'], 0],
+    ['hoisted-tree', { hidden: hoistedHidden, storeRoot: emptyStore }, ['b', 'c'], 0],
+  ];
+  for (const [label, input, names, stored] of lockedCases) {
+    assert.deepEqual(await queued(label, input), { queued: names, stored }, label);
+  }
+
+  const probeAt = (root, label, expect) => {
+    const counted = countingFs();
+    const holds = createStoreProbe(counted.fs, path, root);
+    const opened = counted.seen.length;
+    for (const [name, want] of expect) {
+      assert.equal(holds(sri(name)), want, `${label}: ${name}`);
+    }
+    return counted.seen.length - opened;
+  };
+  assert.equal(probeAt(path.join(scratch, 'missing'), 'no-store', [['c@1.0.0', false]]), 0, 'no-store probes');
+  assert.equal(probeAt(emptyStore, 'empty-store', [['c@1.0.0', false]]), 0, 'empty-store probes');
+
+  const kinds = path.join(scratch, 'kinds');
+  storeEntry(kinds, 'writable-packages', 'w@1');
+  storeEntry(kinds, 'packages', 'r@1');
+  storeEntry(kinds, 'entries', 'legacy@1');
+  const fileHex = hexOf('file@1');
+  write(path.join(kinds, 'v2', 'packages', fileHex.slice(0, 2), fileHex.slice(2)), '');
+  const linkHex = hexOf('link@1');
+  fs.mkdirSync(path.join(kinds, 'v2', 'packages', linkHex.slice(0, 2)), { recursive: true });
+  fs.symlinkSync(storeEntry(kinds, 'other', 'link@1'), path.join(kinds, 'v2', 'packages', linkHex.slice(0, 2), linkHex.slice(2)));
+  probeAt(kinds, 'entry-kinds', [
+    ['w@1', true],
+    ['r@1', true],
+    ['legacy@1', false],
+    ['file@1', false],
+    ['link@1', false],
+  ]);
+
+  const misses = Array.from({ length: 63 }, (_, i) => [`gone-${i}@1`, false]);
+  probeAt(kinds, 'early-misses-keep-probing', [...misses, ['r@1', true], ...misses, ['w@1', true]]);
+  const cutoff = countingFs();
+  const holds = createStoreProbe(cutoff.fs, path, kinds);
+  for (let i = 0; i < 64; i += 1) {
+    holds(sri(`gone-${i}@1`));
+  }
+  const before = cutoff.seen.length;
+  assert.equal(holds(sri('r@1')), false, 'miss-streak cutoff');
+  assert.equal(cutoff.seen.length, before, 'miss-streak cutoff probes');
+
+  fs.rmSync(scratch, { recursive: true, force: true });
+})().catch((err) => {
+  fs.rmSync(scratch, { recursive: true, force: true });
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+#[test]
+fn resolution_prefetch_skips_installed_and_stored_tarballs() {
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "resolution prefetch skip test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr_str(&out),
+    );
+}

@@ -21,6 +21,7 @@ extract-hook/interrupt-undo.cjs
 resolution-prefetch/locked-set.cjs
 resolution-prefetch/packuments.cjs
 resolution-prefetch/walk.cjs
+resolution-prefetch/store-probe.cjs
 resolution-prefetch/tarballs.cjs
 resolution-prefetch/start.cjs
 packument-index/blake3.cjs
