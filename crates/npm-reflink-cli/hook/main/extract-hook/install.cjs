@@ -214,6 +214,7 @@ function installExtractHook(
 function detachSharedFiles(fs, path, dir, npmUmask) {
   const mask = typeof npmUmask === 'number' ? npmUmask & 0o777 : 0o022;
   let detached = 0;
+  let attempt = 0;
   const walk = (current) => {
     for (const dirent of fs.readdirSync(current, { withFileTypes: true })) {
       if (dirent.name === 'node_modules') {
@@ -231,10 +232,26 @@ function detachSharedFiles(fs, path, dir, npmUmask) {
       if (stat.nlink < 2) {
         continue;
       }
-      const tmp = path.join(current, `.npm-reflink-iso-${process.pid}-${detached}`);
-      fs.copyFileSync(full, tmp);
-      fs.chmodSync(tmp, ((0o666 | (stat.mode & 0o111)) & ~mask) | 0o600);
-      fs.renameSync(tmp, full);
+      let tmp = null;
+      while (tmp === null) {
+        const candidate = path.join(current, `.npm-reflink-iso-${process.pid}-${attempt}`);
+        attempt += 1;
+        try {
+          fs.copyFileSync(full, candidate, fs.constants.COPYFILE_EXCL);
+          tmp = candidate;
+        } catch (err) {
+          if (!err || err.code !== 'EEXIST') {
+            throw err;
+          }
+        }
+      }
+      try {
+        fs.chmodSync(tmp, ((0o666 | (stat.mode & 0o111)) & ~mask) | 0o600);
+        fs.renameSync(tmp, full);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
       detached += 1;
     }
   };

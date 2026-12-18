@@ -681,6 +681,12 @@ try {
   fs.linkSync(path.join(store, 'bin', 'cli.js'), path.join(pkg, 'bin', 'cli.js'));
   fs.linkSync(path.join(store, 'index.js'), path.join(pkg, 'node_modules', 'nested', 'kept.js'));
   fs.writeFileSync(path.join(pkg, 'private.js'), 'private');
+  const squatters = [pkg, path.join(pkg, 'bin')].flatMap((dir) =>
+    [0, 1, 2, 3].map((attempt) => path.join(dir, `.npm-reflink-iso-${process.pid}-${attempt}`)),
+  );
+  for (const squatter of squatters) {
+    fs.writeFileSync(squatter, 'package file');
+  }
 
   assert.equal(detachSharedFiles(fs, path, pkg, 0o022), 2, 'detached count');
   for (const [rel, mode] of [['index.js', 0o644], ['bin/cli.js', 0o755]]) {
@@ -691,7 +697,12 @@ try {
   assert.equal(fs.statSync(path.join(pkg, 'node_modules', 'nested', 'kept.js')).nlink, 2, 'nested node_modules untouched');
   fs.appendFileSync(path.join(pkg, 'index.js'), ' changed');
   assert.equal(fs.readFileSync(path.join(store, 'index.js'), 'utf8'), 'original', 'store unchanged');
-  assert.deepEqual(fs.readdirSync(pkg).sort(), ['bin', 'index.js', 'node_modules', 'private.js'], 'no temp files left');
+  for (const squatter of squatters) {
+    assert.equal(fs.readFileSync(squatter, 'utf8'), 'package file', `${squatter} kept`);
+  }
+  const names = (dir) => fs.readdirSync(dir).filter((name) => !name.startsWith('.npm-reflink-iso-'));
+  assert.deepEqual(names(pkg).sort(), ['bin', 'index.js', 'node_modules', 'private.js'], 'no temp files left');
+  assert.equal(fs.readdirSync(pkg).length + fs.readdirSync(path.join(pkg, 'bin')).length, 5 + squatters.length, 'only squatters besides the package files');
 } finally {
   fs.chmodSync(path.join(scratch, 'store', 'index.js'), 0o644);
   fs.rmSync(scratch, { recursive: true, force: true });
