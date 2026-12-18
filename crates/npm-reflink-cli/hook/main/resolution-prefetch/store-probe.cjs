@@ -22,6 +22,15 @@ function createStoreProbe(fs, path, storeRoot) {
     }
   }
   let misses = 0;
+  const realShards = new Map();
+  const realShard = (shard) => {
+    let real = realShards.get(shard);
+    if (real === undefined) {
+      real = realDirAt(fs, shard);
+      realShards.set(shard, real);
+    }
+    return real;
+  };
   return function storeHolds(integrity) {
     if (dirs.length === 0 || misses >= STORE_PROBE_MISS_LIMIT) {
       return false;
@@ -31,7 +40,8 @@ function createStoreProbe(fs, path, storeRoot) {
       return false;
     }
     for (const dir of dirs) {
-      if (realDirAt(fs, path.join(dir, hex.slice(0, 2), hex.slice(2)))) {
+      const shard = path.join(dir, hex.slice(0, 2));
+      if (realShard(shard) && realDirAt(fs, path.join(shard, hex.slice(2)))) {
         misses = 0;
         return true;
       }

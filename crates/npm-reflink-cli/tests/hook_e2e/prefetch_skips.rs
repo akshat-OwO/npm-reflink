@@ -116,12 +116,17 @@ const countingFs = () => {
   const linkHex = hexOf('link@1');
   fs.mkdirSync(path.join(kinds, 'v2', 'packages', linkHex.slice(0, 2)), { recursive: true });
   fs.symlinkSync(storeEntry(kinds, 'other', 'link@1'), path.join(kinds, 'v2', 'packages', linkHex.slice(0, 2), linkHex.slice(2)));
+  const shardHex = hexOf('shard-link@1');
+  const elsewhere = path.join(scratch, 'elsewhere', shardHex.slice(0, 2));
+  fs.mkdirSync(path.join(elsewhere, shardHex.slice(2)), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(kinds, 'v2', 'writable-packages', shardHex.slice(0, 2)));
   probeAt(kinds, 'entry-kinds', [
     ['w@1', true],
     ['r@1', true],
     ['legacy@1', false],
     ['file@1', false],
     ['link@1', false],
+    ['shard-link@1', false],
   ]);
 
   const misses = Array.from({ length: 63 }, (_, i) => [`gone-${i}@1`, false]);
