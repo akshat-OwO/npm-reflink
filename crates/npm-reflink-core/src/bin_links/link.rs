@@ -1,58 +1,60 @@
 use super::*;
+use crate::fast_path::metadata_ops::for_each_entry;
 
 pub fn materialize_bin_links(
     cwd: &Path,
     plan: &Plan,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
     umask: Umask,
+    workers: usize,
 ) -> Result<(), BinLinksError> {
     let planned = plan_bin_links(plan)?;
-    let mut created_bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut targets = TargetCache::default();
+    let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(planned.len());
+    let mut fixes: BTreeSet<PathBuf> = BTreeSet::new();
 
-    for bin in planned {
+    for bin in &planned {
         let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
             .ok_or_else(|| missing_staged_root_err(cwd, &bin.link_rel_path))?;
         let staged_bin_dir = resolve_in_staged(staged_nm_roots, &bin.bin_dir_rel)
             .ok_or_else(|| missing_staged_root_err(cwd, &bin.bin_dir_rel))?;
 
-        let (pkg_root, target_abs) = match (&bin.workspace_target, &bin.store_target) {
-            (Some(ws_rel), _) => {
-                let root = join_posix(cwd, ws_rel);
-                let target = join_posix(&root, &bin.target_rel_in_pkg);
-                (root, target)
-            }
-            (None, Some(store_rel)) => {
-                let root = resolve_in_staged(staged_nm_roots, store_rel)
-                    .ok_or_else(|| missing_staged_root_err(cwd, store_rel))?;
-                let target = join_posix(&root, &bin.target_rel_in_pkg);
-                (root, target)
-            }
-            (None, None) => {
-                let root = resolve_in_staged(staged_nm_roots, &bin.node_path)
-                    .ok_or_else(|| missing_staged_root_err(cwd, &bin.node_path))?;
-                let target = join_posix(&root, &bin.target_rel_in_pkg);
-                (root, target)
-            }
+        let pkg_root = match &bin.workspace_target {
+            Some(ws_rel) => join_posix(cwd, ws_rel),
+            None => resolve_in_staged(staged_nm_roots, bin.package_rel())
+                .ok_or_else(|| missing_staged_root_err(cwd, bin.package_rel()))?,
         };
+        let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
 
-        if !bin_target_exists(&pkg_root, &target_abs, &bin)? {
+        if !targets.bin_target_exists(&pkg_root, &target_abs, bin)? {
             continue;
         }
 
-        if created_bin_dirs.insert(staged_bin_dir.clone()) {
-            fs::create_dir_all(&staged_bin_dir).map_err(|source| BinLinksError::Io {
-                operation: "create_dir_all",
-                path: staged_bin_dir.clone(),
-                source,
-            })?;
-            set_dir_mode(&staged_bin_dir, umask)?;
-        }
-
-        create_file_symlink(Path::new(&bin.symlink_target), &staged_link)?;
-        fix_bin_target(&target_abs, umask)?;
+        bin_dirs.insert(staged_bin_dir);
+        links.push((staged_link, bin.symlink_target.as_str()));
+        fixes.insert(target_abs);
     }
 
-    Ok(())
+    let bin_dirs: Vec<PathBuf> = bin_dirs.into_iter().collect();
+    for_each_entry(&bin_dirs, workers, PathBuf::as_path, |dir| {
+        fs::create_dir_all(dir).map_err(|source| BinLinksError::Io {
+            operation: "create_dir_all",
+            path: dir.clone(),
+            source,
+        })?;
+        set_dir_mode(dir, umask)
+    })?;
+    for_each_entry(
+        &links,
+        workers,
+        |(link, _)| link.as_path(),
+        |(link, target)| create_file_symlink(Path::new(target), link),
+    )?;
+    let fixes: Vec<PathBuf> = fixes.into_iter().collect();
+    for_each_entry(&fixes, workers, PathBuf::as_path, |target| {
+        fix_bin_target(target, umask)
+    })
 }
 
 pub fn mark_manifest_bins_executable(
@@ -86,8 +88,9 @@ pub fn relink_bins(
     umask: Umask,
 ) -> Result<usize, BinLinksError> {
     let mut relinked = 0;
+    let mut targets = TargetCache::default();
     for bin in bins {
-        if !needs_relink(cwd, bin)? {
+        if !needs_relink(cwd, bin, &mut targets)? {
             continue;
         }
         let pkg_root = join_posix(cwd, bin.package_rel());
@@ -116,7 +119,7 @@ pub fn relink_bins(
                 });
             }
         }
-        fix_bin_target(&target_abs, umask)?;
+        targets.fix_bin_target_once(&target_abs, umask)?;
         relinked += 1;
     }
     Ok(relinked)
@@ -127,19 +130,24 @@ pub fn bins_to_relink<'a>(
     bins: &'a [PlannedBinLink],
 ) -> Result<Vec<&'a PlannedBinLink>, BinLinksError> {
     let mut pending = Vec::new();
+    let mut targets = TargetCache::default();
     for bin in bins {
-        if needs_relink(cwd, bin)? {
+        if needs_relink(cwd, bin, &mut targets)? {
             pending.push(bin);
         }
     }
     Ok(pending)
 }
 
-fn needs_relink(cwd: &Path, bin: &PlannedBinLink) -> Result<bool, BinLinksError> {
+fn needs_relink(
+    cwd: &Path,
+    bin: &PlannedBinLink,
+    targets: &mut TargetCache,
+) -> Result<bool, BinLinksError> {
     validate_relink(bin)?;
     let pkg_root = join_posix(cwd, bin.package_rel());
     let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-    Ok(bin_target_exists(&pkg_root, &target_abs, bin)? && !bin.is_in_place(cwd))
+    Ok(targets.bin_target_exists(&pkg_root, &target_abs, bin)? && !bin.is_in_place(cwd))
 }
 
 pub fn fix_bin_targets(
@@ -147,11 +155,12 @@ pub fn fix_bin_targets(
     bins: &[PlannedBinLink],
     umask: Umask,
 ) -> Result<(), BinLinksError> {
+    let mut targets = TargetCache::default();
     for bin in bins {
         let pkg_root = join_posix(cwd, bin.package_rel());
         let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-        if bin_target_exists(&pkg_root, &target_abs, bin)? {
-            fix_bin_target(&target_abs, umask)?;
+        if targets.bin_target_exists(&pkg_root, &target_abs, bin)? {
+            targets.fix_bin_target_once(&target_abs, umask)?;
         }
     }
     Ok(())

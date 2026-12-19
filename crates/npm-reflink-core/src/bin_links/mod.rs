@@ -87,7 +87,7 @@ pub use link::{
 
 mod validate;
 use validate::{
-    bin_target_exists, missing_staged_root_err, validate_bin_name, validate_bin_rel_target,
+    TargetCache, missing_staged_root_err, validate_bin_name, validate_bin_rel_target,
     validate_relink,
 };
 pub(crate) use validate::{regular_file_in_package, relative_posix_path, resolve_in_staged};

@@ -5,7 +5,7 @@ mod isolation;
 mod manifest_bins;
 mod materialize;
 mod materializer;
-mod metadata_ops;
+pub(crate) mod metadata_ops;
 mod noop;
 mod options;
 mod prefetch;

@@ -336,7 +336,7 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
     roots.insert("node_modules".to_owned(), staged_nm.clone());
 
     let umask = Umask::new(0o027);
-    let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, umask).unwrap_err();
+    let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, umask, 1).unwrap_err();
     assert!(matches!(err, BinLinksError::UnsafeTarget { .. }), "{err}");
 
     let good_dir = staged_nm.join("good");
@@ -366,7 +366,7 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
         optional_set: Vec::new(),
         bins: good_bins,
     }]);
-    materialize_bin_links(tmp.path(), &good_plan, &roots, umask).unwrap();
+    materialize_bin_links(tmp.path(), &good_plan, &roots, umask, 1).unwrap();
 
     let content = fs::read(&cli_path).unwrap();
     assert_eq!(content, b"#!/usr/bin/env node\nconsole.log('ok')\r\n");
@@ -380,5 +380,77 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
     assert_eq!(
         fs::read_link(staged_nm.join(".bin/good")).unwrap(),
         PathBuf::from("../good/bin/cli.js")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_links_every_store_consumer_of_a_shared_bin_in_parallel() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let staged_nm = tmp.path().join("node_modules.tmp");
+    let tool_dir = staged_nm.join(".store/tool@1/node_modules/tool");
+    fs::create_dir_all(&tool_dir).unwrap();
+    let cli_path = tool_dir.join("cli.js");
+    fs::write(&cli_path, b"#!/usr/bin/env node\r\nconsole.log('ok')\r\n").unwrap();
+    fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let ghost_dir = staged_nm.join(".store/ghost@1/node_modules/ghost");
+    fs::create_dir_all(&ghost_dir).unwrap();
+
+    let link_node = |consumer: &str, dep: &str, bins: &[(&str, &str)]| PlannedNode {
+        path: format!("node_modules/.store/{consumer}/node_modules/{dep}"),
+        name: dep.to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Link {
+            link_target: format!("node_modules/.store/{dep}@1/node_modules/{dep}"),
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: bins
+            .iter()
+            .map(|(name, target)| ((*name).to_owned(), (*target).to_owned()))
+            .collect(),
+    };
+    let consumers: Vec<String> = (0..80).map(|i| format!("c{i:02}@1")).collect();
+    let mut nodes: Vec<PlannedNode> = consumers
+        .iter()
+        .map(|c| link_node(c, "tool", &[("tool", "cli.js"), ("gone", "missing.js")]))
+        .collect();
+    nodes.push(link_node("lonely@1", "ghost", &[("ghost", "missing.js")]));
+    let mut roots = BTreeMap::new();
+    roots.insert("node_modules".to_owned(), staged_nm.clone());
+
+    materialize_bin_links(tmp.path(), &make_plan(nodes), &roots, Umask::new(0o022), 4).unwrap();
+
+    for consumer in &consumers {
+        let bin_dir = staged_nm.join(format!(".store/{consumer}/node_modules/.bin"));
+        assert_eq!(
+            fs::read_link(bin_dir.join("tool")).unwrap(),
+            PathBuf::from("../tool/cli.js"),
+            "case {consumer}"
+        );
+        assert!(
+            fs::symlink_metadata(bin_dir.join("gone")).is_err(),
+            "case {consumer}: a bin with a missing target stays unlinked"
+        );
+    }
+    assert!(
+        fs::symlink_metadata(staged_nm.join(".store/lonely@1/node_modules/.bin")).is_err(),
+        "a consumer whose bins are all missing gets no .bin directory"
+    );
+    assert_eq!(
+        fs::read(&cli_path).unwrap(),
+        b"#!/usr/bin/env node\nconsole.log('ok')\r\n"
+    );
+    assert_eq!(
+        fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777,
+        0o755
     );
 }

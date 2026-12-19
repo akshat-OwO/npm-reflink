@@ -57,14 +57,86 @@ pub(super) fn validate_relink(bin: &PlannedBinLink) -> Result<(), BinLinksError>
     Ok(())
 }
 
-pub(super) fn bin_target_exists(
-    pkg_root: &Path,
-    target_abs: &Path,
-    bin: &PlannedBinLink,
-) -> Result<bool, BinLinksError> {
+#[derive(Default)]
+pub(super) struct TargetCache {
+    resolved_targets: BTreeMap<PathBuf, Option<PathBuf>>,
+    canonical_roots: BTreeMap<PathBuf, PathBuf>,
+    fixed_targets: BTreeSet<PathBuf>,
+}
+
+impl TargetCache {
+    pub(super) fn bin_target_exists(
+        &mut self,
+        pkg_root: &Path,
+        target_abs: &Path,
+        bin: &PlannedBinLink,
+    ) -> Result<bool, BinLinksError> {
+        let Some(canonical_target) = self.resolved_target(target_abs)? else {
+            return Ok(false);
+        };
+        let canonical_pkg = self.canonical_root(pkg_root)?;
+        if !canonical_target.starts_with(&canonical_pkg) {
+            return Err(BinLinksError::UnsafeTarget {
+                package: bin.node_path.clone(),
+                bin_name: bin
+                    .link_rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                target: bin.target_rel_in_pkg.clone(),
+                reason: format!(
+                    "resolved target `{}` escapes package root `{}`",
+                    canonical_target.display(),
+                    canonical_pkg.display()
+                ),
+            });
+        }
+        Ok(true)
+    }
+
+    pub(super) fn fix_bin_target_once(
+        &mut self,
+        target_abs: &Path,
+        umask: Umask,
+    ) -> Result<(), BinLinksError> {
+        if self.fixed_targets.contains(target_abs) {
+            return Ok(());
+        }
+        fix_bin_target(target_abs, umask)?;
+        self.fixed_targets.insert(target_abs.to_path_buf());
+        Ok(())
+    }
+
+    fn resolved_target(&mut self, target_abs: &Path) -> Result<Option<PathBuf>, BinLinksError> {
+        if let Some(resolved) = self.resolved_targets.get(target_abs) {
+            return Ok(resolved.clone());
+        }
+        let resolved = resolve_existing_target(target_abs)?;
+        self.resolved_targets
+            .insert(target_abs.to_path_buf(), resolved.clone());
+        Ok(resolved)
+    }
+
+    fn canonical_root(&mut self, pkg_root: &Path) -> Result<PathBuf, BinLinksError> {
+        if let Some(canonical) = self.canonical_roots.get(pkg_root) {
+            return Ok(canonical.clone());
+        }
+        let canonical = fs::canonicalize(pkg_root).map_err(|source| BinLinksError::Io {
+            operation: "canonicalize",
+            path: pkg_root.to_path_buf(),
+            source,
+        })?;
+        self.canonical_roots
+            .insert(pkg_root.to_path_buf(), canonical.clone());
+        Ok(canonical)
+    }
+}
+
+fn resolve_existing_target(target_abs: &Path) -> Result<Option<PathBuf>, BinLinksError> {
     match fs::symlink_metadata(target_abs) {
         Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(BinLinksError::Io {
                 operation: "symlink_metadata",
@@ -73,40 +145,15 @@ pub(super) fn bin_target_exists(
             });
         }
     }
-    let canonical_pkg = fs::canonicalize(pkg_root).map_err(|source| BinLinksError::Io {
-        operation: "canonicalize",
-        path: pkg_root.to_path_buf(),
-        source,
-    })?;
-    let canonical_target = match fs::canonicalize(target_abs) {
-        Ok(path) => path,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(source) => {
-            return Err(BinLinksError::Io {
-                operation: "canonicalize",
-                path: target_abs.to_path_buf(),
-                source,
-            });
-        }
-    };
-    if !canonical_target.starts_with(&canonical_pkg) {
-        return Err(BinLinksError::UnsafeTarget {
-            package: bin.node_path.clone(),
-            bin_name: bin
-                .link_rel_path
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-            target: bin.target_rel_in_pkg.clone(),
-            reason: format!(
-                "resolved target `{}` escapes package root `{}`",
-                canonical_target.display(),
-                canonical_pkg.display()
-            ),
-        });
+    match fs::canonicalize(target_abs) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(BinLinksError::Io {
+            operation: "canonicalize",
+            path: target_abs.to_path_buf(),
+            source,
+        }),
     }
-    Ok(true)
 }
 
 pub(crate) fn resolve_in_staged(

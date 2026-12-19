@@ -325,7 +325,18 @@ pub(super) fn stage_and_materialize<'r>(
     if let Some(detail) = &mut detail {
         detail.bin_mark = t_bins.elapsed();
     }
-    materialize_bin_links(&opts.cwd, plan, &staged_nm_roots, materializer.umask())?;
+    let bin_workers = staged_nm_roots
+        .values()
+        .map(|root| materializer.directory_entry_workers(root))
+        .min()
+        .unwrap_or(1);
+    materialize_bin_links(
+        &opts.cwd,
+        plan,
+        &staged_nm_roots,
+        materializer.umask(),
+        bin_workers,
+    )?;
     ctx.timings.bin_links = t_bins.elapsed();
 
     let t_hidden = Instant::now();

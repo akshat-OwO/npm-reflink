@@ -9,7 +9,7 @@ use std::{
 
 pub(super) const METADATA_PARALLEL_MIN: usize = 64;
 
-pub(super) fn for_each_entry<T, E, F>(
+pub(crate) fn for_each_entry<T, E, F>(
     items: &[T],
     workers: usize,
     path: impl Fn(&T) -> &Path,
