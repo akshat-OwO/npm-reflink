@@ -50,10 +50,7 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
-    const bundlers = postResolveUnloadedBundlers(tree);
-    if (linked && bundlers.length > 0) {
-      return why_(`bundled dependencies of ${bundlers[0].location} with install-strategy=linked`);
-    }
+    const bundlers = linked ? [] : postResolveUnloadedBundlers(tree);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));

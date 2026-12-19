@@ -364,3 +364,110 @@ fn workspace_override_forwarding_tracks_arborist_runtime_and_clears_gutenberg_ov
         );
     }
 }
+
+#[test]
+fn linked_bundled_dependencies_stay_inside_their_bundler_store_entry() {
+    let (_npm, rt) = modern_linked_npm_runtime("12.2.3");
+    let root = j(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"bundler":"1.0.0","normal-dep":"2.0.0"}}"#,
+    );
+    let plan_of = |mut packages: Value| {
+        let dir = TempDir::new().unwrap();
+        packages[""] = root.clone();
+        write_json(&dir.path().join("package.json"), &root);
+        write_json(
+            &dir.path().join("package-lock.json"),
+            &json!({"name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages}),
+        );
+        fs::write(dir.path().join(".npmrc"), "install-strategy=linked\n").unwrap();
+        eval_dir_rt(dir.path(), &["ci"], darwin(), &empty_env(), Some(&rt))
+    };
+    let bundler = |extra: &str| reg_entry_extra("bundler", "1.0.0", j(extra));
+    let bundling = r#"{"bundleDependencies":["inner-a"],"dependencies":{"inner-a":"1.0.0","normal-dep":"1.0.0"}}"#;
+    let inner_a = j(r#"{"version":"1.0.0","inBundle":true,"dependencies":{"deep-leaf":"1.0.0"}}"#);
+    let deep_leaf = j(r#"{"version":"1.0.0","inBundle":true}"#);
+    let lock = |bundler_entry: Value, extra: &[(&str, Value)]| {
+        let mut packages = json!({
+            "node_modules/bundler": bundler_entry,
+            "node_modules/bundler/node_modules/normal-dep": reg_entry("normal-dep", "1.0.0"),
+            "node_modules/normal-dep": reg_entry("normal-dep", "2.0.0"),
+        });
+        for (loc, entry) in extra {
+            packages[*loc] = entry.clone();
+        }
+        packages
+    };
+    let in_bundle = [
+        ("node_modules/bundler/node_modules/inner-a", inner_a.clone()),
+        ("node_modules/bundler/node_modules/deep-leaf", deep_leaf),
+    ];
+
+    let bundler_store = "node_modules/.store/bundler@1.0.0-J9S_MZLhMqh9AyDo86qkcw/node_modules";
+    let layout = BTreeSet::from([
+        "node_modules/bundler".to_owned(),
+        "node_modules/normal-dep".to_owned(),
+        format!("{bundler_store}/bundler"),
+        format!("{bundler_store}/normal-dep"),
+        "node_modules/.store/normal-dep@1.0.0-f7IKlW7umDwMZIJ9RBQTVg/node_modules/normal-dep"
+            .to_owned(),
+        "node_modules/.store/normal-dep@2.0.0-Y-QMCdHrlpQY9ghiFbK5Pg/node_modules/normal-dep"
+            .to_owned(),
+    ]);
+    for (label, packages) in [
+        (
+            "hoisted lockfile with inBundle entries",
+            lock(bundler(bundling), &in_bundle),
+        ),
+        ("lockfile saved by linked npm", lock(bundler(bundling), &[])),
+        (
+            "same bundler without the bundled edge",
+            lock(bundler(r#"{"dependencies":{"normal-dep":"1.0.0"}}"#), &[]),
+        ),
+    ] {
+        let decision = plan_of(packages);
+        assert!(
+            matches!(decision, Eligibility::Eligible(_)),
+            "{label}: {decision:?}"
+        );
+        assert_eq!(planned_paths(&decision), layout, "{label}");
+    }
+
+    let nested_consumer = (
+        "node_modules/bundler/node_modules/consumer",
+        reg_entry_extra(
+            "consumer",
+            "1.0.0",
+            j(r#"{"dependencies":{"inner-a":"1.0.0"}}"#),
+        ),
+    );
+    for (label, packages, path) in [
+        (
+            "bundleDependencies: true",
+            lock(
+                bundler(r#"{"bundleDependencies":true,"dependencies":{"normal-dep":"1.0.0"}}"#),
+                &[],
+            ),
+            "node_modules/bundler",
+        ),
+        (
+            "non-bundled package resolving to a bundled one",
+            lock(
+                bundler(
+                    r#"{"bundleDependencies":["inner-a"],"dependencies":{"inner-a":"1.0.0","consumer":"1.0.0","normal-dep":"1.0.0"}}"#,
+                ),
+                &[
+                    in_bundle[0].clone(),
+                    in_bundle[1].clone(),
+                    nested_consumer.clone(),
+                ],
+            ),
+            "node_modules/bundler/node_modules/inner-a",
+        ),
+    ] {
+        let decision = plan_of(packages);
+        assert!(
+            matches!(&decision, Eligibility::Ineligible(IneligibleReason::BundledDependency { path: p, .. }) if p == path),
+            "{label}: {decision:?}"
+        );
+    }
+}

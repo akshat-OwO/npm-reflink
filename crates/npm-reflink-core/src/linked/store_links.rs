@@ -73,7 +73,7 @@ impl IsolatedGraph<'_> {
                     kind: orig.kind.clone(),
                     mutable: orig.mutable,
                     in_bundle: false,
-                    has_bundle_dependencies: false,
+                    has_bundle_dependencies: orig.has_bundle_dependencies,
                     optional: orig.optional,
                     dev: false,
                     peer: false,

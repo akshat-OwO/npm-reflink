@@ -103,19 +103,6 @@ pub(crate) fn build_linked_plan(
             });
         }
     }
-    for node in &hoisted.nodes {
-        if node.in_bundle
-            || node.has_bundle_dependencies
-            || matches!(node.kind, PlannedNodeKind::Bundled { .. })
-        {
-            return Err(IneligibleReason::BundledDependency {
-                path: node.path.clone(),
-                detail: "`bundleDependencies` with `install-strategy=linked` falls back to npm"
-                    .to_owned(),
-            });
-        }
-    }
-
     let packages = lockfile
         .packages
         .as_ref()
@@ -126,8 +113,8 @@ pub(crate) fn build_linked_plan(
     let orders = KeyOrders::load(lockfile_raw, key_orders, manifests, cwd)?;
     let mut graph = IsolatedGraph::new(&hoisted, manifests, packages);
     graph.retain_omitted_and_inert(&hoisted, manifests, packages)?;
-    graph.load_edges(manifests, packages, &orders, &hoisted.omit);
-    let reachable = graph.reachable_external();
+    graph.load_edges(manifests, packages, &orders, &hoisted.omit)?;
+    let reachable = graph.reachable_external()?;
     let store_keys = graph.store_keys(&reachable);
     let store = graph.store_packages(&hoisted, &reachable, &store_keys);
     let (workspaces_meta, root_links) = graph.workspace_links(manifests);

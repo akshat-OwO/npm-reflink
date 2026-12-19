@@ -15,6 +15,7 @@ pub(super) struct GraphNode {
     pub(super) external_optional_dependencies: Vec<usize>,
     pub(super) dependencies: Vec<usize>,
     pub(super) hoisted_plan_idx: Option<usize>,
+    pub(super) in_bundle: bool,
 }
 
 impl GraphNode {
@@ -119,6 +120,7 @@ impl<'a> IsolatedGraph<'a> {
             external_optional_dependencies: Vec::new(),
             dependencies: Vec::new(),
             hoisted_plan_idx: None,
+            in_bundle: false,
         });
         node_id_by_loc.insert(String::new(), 0);
 
@@ -145,6 +147,7 @@ impl<'a> IsolatedGraph<'a> {
                 external_optional_dependencies: Vec::new(),
                 dependencies: Vec::new(),
                 hoisted_plan_idx: None,
+                in_bundle: false,
             });
             node_id_by_loc.insert(ws_rel.clone(), id);
             workspace_ids.push(id);
@@ -180,6 +183,7 @@ impl<'a> IsolatedGraph<'a> {
                 external_optional_dependencies: Vec::new(),
                 dependencies: Vec::new(),
                 hoisted_plan_idx: Some(idx),
+                in_bundle: pnode.in_bundle || matches!(pnode.kind, PlannedNodeKind::Bundled { .. }),
             });
             node_id_by_loc.insert(pnode.path.clone(), id);
         }
@@ -215,14 +219,6 @@ impl<'a> IsolatedGraph<'a> {
             let Some(entry) = packages.get(loc.as_str()) else {
                 continue;
             };
-            if entry.in_bundle || entry.has_bundle_dependencies() {
-                return Err(IneligibleReason::BundledDependency {
-                path: loc.clone(),
-                detail:
-                    "omitted `bundleDependencies` with `install-strategy=linked` falls back to npm"
-                        .to_owned(),
-            });
-            }
             if entry.has_shrinkwrap {
                 return Err(IneligibleReason::NestedShrinkwrap { path: loc.clone() });
             }
@@ -264,6 +260,7 @@ impl<'a> IsolatedGraph<'a> {
                 external_optional_dependencies: Vec::new(),
                 dependencies: Vec::new(),
                 hoisted_plan_idx: None,
+                in_bundle: entry.in_bundle,
             });
             node_id_by_loc.insert(loc.clone(), id);
         }
@@ -297,6 +294,7 @@ impl<'a> IsolatedGraph<'a> {
                 external_optional_dependencies: Vec::new(),
                 dependencies: Vec::new(),
                 hoisted_plan_idx: None,
+                in_bundle: entry.in_bundle,
             });
             node_id_by_loc.insert(loc.clone(), id);
             inert_ids.insert(id);

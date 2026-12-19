@@ -8,7 +8,7 @@ use sha3::{
 use super::*;
 
 impl IsolatedGraph<'_> {
-    pub(super) fn reachable_external(&self) -> Vec<usize> {
+    pub(super) fn reachable_external(&self) -> Result<Vec<usize>, IneligibleReason> {
         let Self {
             nodes,
             workspace_ids,
@@ -25,6 +25,9 @@ impl IsolatedGraph<'_> {
             while let Some(next) = queue.pop() {
                 if !processed.insert(next) {
                     continue;
+                }
+                if nodes[next].in_bundle {
+                    return Err(edges::bundle_reached(&nodes[next].logical_loc));
                 }
                 if !nodes[next].is_project_root
                     && !nodes[next].is_workspace
@@ -44,7 +47,7 @@ impl IsolatedGraph<'_> {
             }
         }
 
-        reachable_external
+        Ok(reachable_external)
     }
 
     pub(super) fn store_keys(&self, reachable_external: &[usize]) -> BTreeMap<usize, String> {

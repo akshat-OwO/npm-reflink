@@ -103,6 +103,9 @@ pub(crate) fn verify_bundled_store_entries(
                 node.path
             ));
         }
+        if plan.is_linked() {
+            continue;
+        }
 
         let actual = match discover_bundled_packages(&node.path, entry_dir) {
             Ok(map) => map,

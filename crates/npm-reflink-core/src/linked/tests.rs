@@ -22,6 +22,7 @@ fn store_key_matches_npm_11_and_12_vectors() {
         external_optional_dependencies: Vec::new(),
         dependencies: deps,
         hoisted_plan_idx: None,
+        in_bundle: false,
     };
     let nodes = vec![
         mk("pkg-b", "http://127.0.0.1:51509/pkg-b.tgz", vec![]),
@@ -65,6 +66,7 @@ fn store_key_sorts_entries_in_utf16_order() {
         external_optional_dependencies: Vec::new(),
         dependencies: deps,
         hoisted_plan_idx: None,
+        in_bundle: false,
     };
     let nodes = vec![
         mk("top", vec![1, 2]),
@@ -109,6 +111,7 @@ fn store_key_terminates_on_cycles() {
         external_optional_dependencies: Vec::new(),
         dependencies: deps,
         hoisted_plan_idx: None,
+        in_bundle: false,
     };
     let nodes = vec![mk("a", vec![1]), mk("b", vec![0])];
     let key_a = compute_store_key(0, &nodes);

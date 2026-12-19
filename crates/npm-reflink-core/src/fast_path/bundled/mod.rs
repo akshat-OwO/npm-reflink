@@ -32,6 +32,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     manifests: &ProjectManifests<'_>,
     argv: &[&str],
 ) -> Result<Option<String>, FastPathError> {
+    if plan.is_linked() {
+        return Ok(None);
+    }
     let listed: BTreeSet<&str> = plan
         .nodes
         .iter()

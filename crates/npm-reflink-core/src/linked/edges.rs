@@ -1,4 +1,5 @@
 use super::*;
+use crate::lockfile::BundleDependencies;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeKind {
@@ -31,7 +32,7 @@ impl IsolatedGraph<'_> {
         packages: &Packages<'_>,
         orders: &KeyOrders,
         omit: &BTreeSet<OmitType>,
-    ) {
+    ) -> Result<(), IneligibleReason> {
         let KeyOrders {
             lock_orders,
             root_manifest_order,
@@ -85,6 +86,11 @@ impl IsolatedGraph<'_> {
             let is_ws = nodes[id].is_workspace;
             let loc = nodes[id].logical_loc.clone();
 
+            let bundled = if is_root || is_ws || nodes[id].in_bundle {
+                BTreeSet::new()
+            } else {
+                bundled_names(packages.get(loc.as_str()), &loc)?
+            };
             let raw_edges = if is_root {
                 collect_manifest_edges(
                     &manifests.root,
@@ -108,6 +114,10 @@ impl IsolatedGraph<'_> {
             } else {
                 Vec::new()
             };
+            let raw_edges: Vec<(String, EdgeKind)> = raw_edges
+                .into_iter()
+                .filter(|(edge_name, _)| !bundled.contains(edge_name))
+                .collect();
 
             edges_out[id] = raw_edges
                 .iter()
@@ -183,11 +193,17 @@ impl IsolatedGraph<'_> {
                     if resolved_names.contains(peer_name.as_str()) {
                         continue;
                     }
+                    if bundled.contains(&peer_name) {
+                        return Err(bundle_reached(&loc));
+                    }
                     if let Some(target_id) = resolve_logical(&loc, &peer_name)
                         && target_id != id
                         && !nodes[target_id].is_workspace
                         && !inert_ids.contains(&target_id)
                     {
+                        if nodes[target_id].in_bundle {
+                            return Err(bundle_reached(&nodes[target_id].logical_loc));
+                        }
                         extra_optional.push(target_id);
                     }
                 }
@@ -247,6 +263,36 @@ impl IsolatedGraph<'_> {
         }
 
         self.edges_out = edges_out;
+        Ok(())
+    }
+}
+
+fn bundled_names(
+    entry: Option<&LockfilePackage<'_>>,
+    loc: &str,
+) -> Result<BTreeSet<String>, IneligibleReason> {
+    let Some(entry) = entry else {
+        return Ok(BTreeSet::new());
+    };
+    if matches!(
+        entry.bundle_dependencies,
+        Some(BundleDependencies::Flag(true))
+    ) {
+        return Err(IneligibleReason::BundledDependency {
+            path: loc.to_owned(),
+            detail: "`bundleDependencies: true` with `install-strategy=linked` falls back to npm"
+                .to_owned(),
+        });
+    }
+    Ok(entry.normalized_bundle_dependencies())
+}
+
+pub(super) fn bundle_reached(loc: &str) -> IneligibleReason {
+    IneligibleReason::BundledDependency {
+        path: loc.to_owned(),
+        detail: "a package outside the bundle depends on a bundled package with \
+                 `install-strategy=linked`"
+            .to_owned(),
     }
 }
 

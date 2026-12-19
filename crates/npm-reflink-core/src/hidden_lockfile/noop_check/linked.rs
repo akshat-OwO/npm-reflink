@@ -205,10 +205,12 @@ pub(super) fn is_linked_tree_up_to_date(
     }
 
     for node in &plan.nodes {
-        if matches!(
-            node.kind,
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-        ) {
+        if !node.has_bundle_dependencies
+            && matches!(
+                node.kind,
+                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
+            )
+        {
             let nested_nm_abs = cwd.join(&node.path).join("node_modules");
             if fs::symlink_metadata(&nested_nm_abs).is_ok()
                 && has_any_non_dot_entry(&nested_nm_abs).unwrap_or(true)
