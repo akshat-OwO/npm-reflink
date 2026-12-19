@@ -190,8 +190,9 @@ async function tryPostResolve(x, r, arb, options) {
     }
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
+  let bundlesLoaded = 0;
   if (bundlers.length > 0) {
-    await postResolveLoadBundles(arb, tree, bundlers);
+    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers, result);
     if (AuditReport) {
       audit = AuditReport.load(tree, { ...arb.options });
     }
@@ -204,7 +205,7 @@ async function tryPostResolve(x, r, arb, options) {
     await saveLockfileText(
       tree.meta,
       { format: saveFormat },
-      binsChanged || bundlers.length > 0 ? null : lockJson,
+      binsChanged || bundlesLoaded > 0 ? null : lockJson,
     );
   }
   arb.diff = postResolveDiff(result, tree);

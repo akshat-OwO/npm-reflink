@@ -114,9 +114,14 @@ function postResolveUnloadedBundlers(tree) {
   return bundlers.sort((a, b) => a.depth - b.depth);
 }
 
-async function postResolveLoadBundles(arb, tree, bundlers) {
+async function postResolveLoadBundles(arb, tree, bundlers, result) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  const placed = new Set(
+    ['added', 'changed'].flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])),
+  );
+  let loaded = 0;
   for (const node of bundlers) {
-    if (node.root !== tree) {
+    if (node.root !== tree || !placed.has(node.location.replace(/\\/g, '/'))) {
       continue;
     }
     const resolved = new Set(node.children.keys());
@@ -125,7 +130,9 @@ async function postResolveLoadBundles(arb, tree, bundlers) {
       root: node,
       transplantFilter: (child) => Boolean(child.package._id) && !resolved.has(child.name),
     });
+    loaded += 1;
   }
+  return loaded;
 }
 
 function postResolveTreeFacts(tree, { linked = false } = {}) {

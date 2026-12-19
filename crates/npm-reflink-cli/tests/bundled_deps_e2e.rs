@@ -557,6 +557,32 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     assert_eq!(npm_warnings(&h_nolock_out), npm_warnings(&seed_out));
     assert_eq!(npm_summary(&h_nolock_out), npm_summary(&seed_out));
 
+    let dev_pkg = json!({
+        "name": "omitted-bundle-demo",
+        "version": "1.0.0",
+        "dependencies": { "shared-dep": "2.0.0" },
+        "devDependencies": { "bundler-pkg": "1.0.0" },
+    });
+    let v_omit = make_project(&work.path().join("v-omit-dev"), &registry, &dev_pkg);
+    let h_omit = make_project(&work.path().join("h-omit-dev"), &registry, &dev_pkg);
+    let v_omit_out = isolated_npm_cmd(&v_omit, &scratch, &vanilla_cache)
+        .args(["install", "--ignore-scripts", "--omit=dev"])
+        .output()
+        .unwrap();
+    assert_ok(&v_omit_out, "vanilla install --omit=dev without a lockfile");
+    let h_omit_out = hooked_npm_cmd(&h_omit, &scratch, &hooked_cache, &store, &hook, true)
+        .args(["install", "--ignore-scripts", "--omit=dev"])
+        .output()
+        .unwrap();
+    assert_ok(&h_omit_out, "hooked install --omit=dev without a lockfile");
+    assert!(
+        stderr_str(&h_omit_out).contains("post-resolve fast-path: status=done"),
+        "{}",
+        stderr_str(&h_omit_out)
+    );
+    assert_project_matches(&v_omit, &h_omit);
+    assert_eq!(npm_summary(&h_omit_out), npm_summary(&v_omit_out));
+
     let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
         .arg("install")
         .env("BUNDLE_LOG", work.path().join("v-install.log"))
