@@ -162,8 +162,14 @@ impl CacacheBridge {
         let mut report = Report::default();
         for (integrity, outcome) in outcomes {
             match outcome {
-                BridgeOutcome::Hit(_) => report.hits.push(integrity),
-                BridgeOutcome::Bridged(_) => report.bridged.push(integrity),
+                BridgeOutcome::Hit(entry) => {
+                    report.hits.push(integrity);
+                    report.entries.insert(integrity, entry);
+                }
+                BridgeOutcome::Bridged(entry) => {
+                    report.bridged.push(integrity);
+                    report.entries.insert(integrity, entry);
+                }
                 BridgeOutcome::Missing => report.missing.push(integrity),
             }
         }

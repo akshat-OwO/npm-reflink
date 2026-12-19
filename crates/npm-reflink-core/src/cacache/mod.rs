@@ -107,6 +107,7 @@ pub struct Report {
     pub hits: Vec<Integrity>,
     pub bridged: Vec<Integrity>,
     pub missing: Vec<Integrity>,
+    pub entries: BTreeMap<Integrity, StoreEntry>,
 }
 
 impl Report {

@@ -59,6 +59,7 @@ pub(super) fn ensure_store_entries(
     let mut store_guard = None;
     let mut bridge: Option<CacacheBridge> = None;
     let mut store_reported = false;
+    let mut round_entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
     let integrities = loop {
         let t_git = Instant::now();
         let git = resolve_git_nodes(opts, git_keys.as_ref(), &ctx.plan, store, opts.prefetch);
@@ -88,6 +89,7 @@ pub(super) fn ensure_store_entries(
             .copied()
             .collect();
         let mut missing: Vec<Integrity> = Vec::new();
+        round_entries.clear();
         if !pending.is_empty() {
             if store_guard.is_none() {
                 store_guard = Some(store.read_guard()?);
@@ -106,6 +108,7 @@ pub(super) fn ensure_store_entries(
                 });
             }
             missing = report.missing;
+            round_entries = report.entries;
             ensured.extend(
                 pending
                     .into_iter()
@@ -262,12 +265,15 @@ pub(super) fn ensure_store_entries(
 
     let mut entries: BTreeMap<Integrity, StoreEntry> = BTreeMap::new();
     for integrity in integrities {
-        let entry = store
-            .lookup(&integrity)
-            .ok_or_else(|| FastPathError::MissingStoreEntry {
-                integrity: integrity.to_string(),
-                path: store.entry_path(&integrity),
-            })?;
+        let entry = match round_entries.remove(&integrity) {
+            Some(entry) => entry,
+            None => store
+                .lookup(&integrity)
+                .ok_or_else(|| FastPathError::MissingStoreEntry {
+                    integrity: integrity.to_string(),
+                    path: store.entry_path(&integrity),
+                })?,
+        };
         entries.insert(integrity, entry);
     }
     Ok(ControlFlow::Continue(Ensured {
