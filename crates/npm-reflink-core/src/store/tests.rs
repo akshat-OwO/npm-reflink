@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::Write as _,
     sync::{Barrier, atomic::AtomicUsize},
     thread,
@@ -703,6 +704,11 @@ fn install_script_record_keeps_whole_records_only() {
     let without_script = sample_integrity(2);
     let zero_filled = sample_integrity(3);
     let torn = sample_integrity(4);
+    let after_torn = sample_integrity(5);
+    let unwanted = sample_integrity(6);
+    let wanted: BTreeSet<Integrity> = [with_script, without_script, zero_filled, torn, after_torn]
+        .into_iter()
+        .collect();
 
     store
         .record_install_scripts(&[(with_script, true)])
@@ -714,22 +720,64 @@ fn install_script_record_keeps_whole_records_only() {
 
     fs::create_dir_all(store.root().join(STORE_VERSION_DIR)).unwrap();
     store
-        .record_install_scripts(&[(with_script, true), (without_script, false)])
+        .record_install_scripts(&[
+            (with_script, true),
+            (without_script, false),
+            (unwanted, true),
+        ])
         .unwrap();
-    let mut tail = zero_filled.as_bytes().to_vec();
-    tail.push(0);
-    tail.extend_from_slice(&torn.as_bytes()[..10]);
+    let mut tail = zero_filled.hex().into_bytes();
+    tail.extend_from_slice(b"\0\n");
+    tail.extend_from_slice(&torn.hex().as_bytes()[..10]);
     fs::OpenOptions::new()
         .append(true)
         .open(store.install_script_record_path())
         .unwrap()
         .write_all(&tail)
         .unwrap();
+    store.record_install_scripts(&[(after_torn, true)]).unwrap();
 
-    let record = store.read_install_script_record();
+    let record = store.read_install_script_record(&wanted).unwrap();
     assert_eq!(record.get(&with_script), Some(true));
     assert_eq!(record.get(&without_script), Some(false));
     assert_eq!(record.get(&zero_filled), None, "zero-filled flag");
     assert_eq!(record.get(&torn), None, "torn record");
-    assert_eq!(record.len(), 2);
+    assert_eq!(
+        record.get(&after_torn),
+        Some(true),
+        "a record appended after a torn tail"
+    );
+    assert_eq!(
+        record.get(&unwanted),
+        None,
+        "an entry the install doesn't need"
+    );
+    assert_eq!(record.len(), 3);
+    assert_eq!(
+        store.read_install_script_record(&BTreeSet::new()),
+        None,
+        "a record far larger than the install needs is not read"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_script_record_never_follows_a_symlink() {
+    let ts = TestStore::new();
+    let store = &ts.store;
+    let outside = TempDir::new().unwrap();
+    let target = outside.path().join("unrelated");
+    fs::write(&target, b"keep").unwrap();
+    fs::create_dir_all(store.root().join(STORE_VERSION_DIR)).unwrap();
+    std::os::unix::fs::symlink(&target, store.install_script_record_path()).unwrap();
+    let integrity = sample_integrity(1);
+
+    assert!(store.record_install_scripts(&[(integrity, true)]).is_err());
+    assert!(
+        store
+            .read_install_script_record(&BTreeSet::from([integrity]))
+            .is_some_and(|record| record.is_empty())
+    );
+    assert!(store.retain_install_scripts(&BTreeSet::new()).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
 }

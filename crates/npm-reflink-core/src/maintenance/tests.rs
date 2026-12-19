@@ -334,7 +334,9 @@ fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
         ro_store.lookup(migrated_rw.integrity()).unwrap(),
         migrated_rw
     );
-    let record = ro_store.read_install_script_record();
+    let record = ro_store
+        .read_install_script_record(&recorded.iter().map(|(integrity, _)| *integrity).collect())
+        .unwrap();
     assert_eq!(record.len(), 3, "gc drops the records of removed entries");
     assert_eq!(record.get(ro_fresh.integrity()), Some(true));
     assert_eq!(record.get(rw_fresh.integrity()), Some(false));

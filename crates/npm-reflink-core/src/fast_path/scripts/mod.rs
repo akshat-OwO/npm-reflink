@@ -123,8 +123,7 @@ pub(crate) fn linked_install_scripts(
     if unpacked.is_empty() {
         return Ok(out);
     }
-    let recorded = store.read_install_script_record();
-    let mut misses: Vec<(&str, &StoreEntry)> = Vec::new();
+    let mut located: Vec<(&str, &StoreEntry)> = Vec::with_capacity(unpacked.len());
     for (location, integrity) in unpacked {
         let integrity = Integrity::parse(integrity).map_err(Box::new)?;
         let entry = entries
@@ -133,7 +132,19 @@ pub(crate) fn linked_install_scripts(
                 integrity: integrity.to_string(),
                 path: store.entry_path(&integrity),
             })?;
-        match recorded.get(entry.integrity()) {
+        located.push((location, entry));
+    }
+    let wanted: BTreeSet<Integrity> = located
+        .iter()
+        .map(|(_, entry)| *entry.integrity())
+        .collect();
+    let recorded = store.read_install_script_record(&wanted);
+    let mut misses: Vec<(&str, &StoreEntry)> = Vec::new();
+    for (location, entry) in located {
+        match recorded
+            .as_ref()
+            .and_then(|recorded| recorded.get(entry.integrity()))
+        {
             Some(has) => {
                 out.insert(location.to_owned(), has);
             }
@@ -150,13 +161,15 @@ pub(crate) fn linked_install_scripts(
             ))
         })
         .collect::<Result<_, FastPathError>>()?;
-    let mut learned: Vec<(Integrity, bool)> = read
-        .iter()
-        .map(|&(_, integrity, has)| (integrity, has))
-        .collect();
-    learned.sort_unstable();
-    learned.dedup();
-    let _ = store.record_install_scripts(&learned);
+    if recorded.is_some() {
+        let mut learned: Vec<(Integrity, bool)> = read
+            .iter()
+            .map(|&(_, integrity, has)| (integrity, has))
+            .collect();
+        learned.sort_unstable();
+        learned.dedup();
+        let _ = store.record_install_scripts(&learned);
+    }
     out.extend(
         read.into_iter()
             .map(|(location, _, has)| (location.to_owned(), has)),
