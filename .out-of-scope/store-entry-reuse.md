@@ -29,7 +29,7 @@ The debug probes of those APFS runs put `main`'s `cacache` phase at 32–59 ms o
 
 ### Why the coupling isn't worth it
 
-Reusing entries makes materialization depend on state that the second lookup used to refresh. Review of #215 found one case: a freshly bridged entry has no `last_used`, so reusing it made `Store::touch` rewrite the directory's mtime on every install instead of once per ten minutes. Writable migrations between rounds and concurrent GC on stores without lock support are the next places such a difference would hide. A saving no benchmark can see doesn't pay for that.
+Reusing entries makes materialization depend on state that the second lookup used to refresh. Review of #215 found one case: a freshly bridged entry has no `last_used`, so reusing it made `Store::touch` rewrite the directory's mtime on the install that bridged it, skipping the ten-minute throttle. Later warm hits read the mtime again, and #215 fixed the bridged case before it closed. Writable migrations between rounds and concurrent GC on stores without lock support are the next places such a difference would hide. A saving no benchmark can see doesn't pay for that.
 
 ### Limits of this evidence
 
