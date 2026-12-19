@@ -149,7 +149,13 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
 
 fn run(command: InstallCommand, lockfile_raw: &str, entry: &Path) -> Synthesis {
     let dirs = BTreeMap::from([(BUNDLER, entry)]);
-    synthesize_omitted_bundles(&plan(command, lockfile_raw), lockfile_raw, &dirs, false)
+    synthesize_omitted_bundles(
+        &plan(command, lockfile_raw),
+        lockfile_raw,
+        &dirs,
+        false,
+        false,
+    )
 }
 
 fn synthesized_packages(out: Synthesis) -> serde_json::Map<String, Value> {
@@ -167,6 +173,42 @@ fn assert_fallback(out: Synthesis, needle: &str) {
             assert!(reason.contains(needle), "{reason} lacks {needle}");
         }
         other => panic!("expected a fallback mentioning {needle}, got {other:?}"),
+    }
+}
+
+#[test]
+fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+    let raw = lockfile(&json!({}));
+    let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
+    for (case, command, arborist_saves_lockfile, synthesizes) in [
+        ("npm ci", InstallCommand::Ci, false, true),
+        (
+            "npm install from package-lock.json",
+            InstallCommand::Install,
+            false,
+            false,
+        ),
+        (
+            "npm install after Arborist resolved",
+            InstallCommand::Install,
+            true,
+            true,
+        ),
+    ] {
+        let out = synthesize_omitted_bundles(
+            &plan(command, &raw),
+            &raw,
+            &dirs,
+            false,
+            arborist_saves_lockfile,
+        );
+        assert_eq!(
+            matches!(out, Synthesis::Lockfile(_)),
+            synthesizes,
+            "case {case}: {out:?}"
+        );
     }
 }
 
@@ -203,6 +245,7 @@ fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
         &inert_plan,
         &inert_raw,
         &dirs,
+        false,
         false,
     ));
     assert!(packages.contains_key("node_modules/host/node_modules/inner"));

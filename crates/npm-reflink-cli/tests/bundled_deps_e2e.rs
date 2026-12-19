@@ -541,6 +541,22 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out));
     assert_eq!(npm_summary(&h_out), npm_summary(&v_out));
 
+    let h_nolock = make_project(&work.path().join("h-nolock"), &registry, &pkg);
+    let h_nolock_out = hooked_npm_cmd(&h_nolock, &scratch, &hooked_cache, &store, &hook, true)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_ok(&h_nolock_out, "hooked install without a lockfile");
+    let h_err = stderr_str(&h_nolock_out);
+    assert!(
+        h_err.contains("post-resolve fast-path: status=done")
+            && h_err.contains("bundled packages missing from the lockfile: added 3"),
+        "expected the post-resolve Fast-Path with the bundled packages:\n{h_err}"
+    );
+    assert_project_matches(&seed, &h_nolock);
+    assert_eq!(npm_warnings(&h_nolock_out), npm_warnings(&seed_out));
+    assert_eq!(npm_summary(&h_nolock_out), npm_summary(&seed_out));
+
     let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
         .arg("install")
         .env("BUNDLE_LOG", work.path().join("v-install.log"))

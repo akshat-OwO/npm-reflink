@@ -58,6 +58,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         lockfile_raw,
         &bundler_dirs,
         manifests.root.overrides.is_some(),
+        opts.post_resolve(),
     ) {
         Synthesis::Unchanged => return Ok(None),
         Synthesis::Fallback(reason) => return Ok(Some(reason)),

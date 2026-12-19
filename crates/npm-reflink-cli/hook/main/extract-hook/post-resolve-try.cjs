@@ -50,6 +50,10 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
+    const bundlers = postResolveUnloadedBundlers(tree);
+    if (linked && bundlers.length > 0) {
+      return why_(`bundled dependencies of ${bundlers[0].location} with install-strategy=linked`);
+    }
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
@@ -113,16 +117,28 @@ async function tryPostResolve(x, r, arb, options) {
       }
     }
     let audit = null;
+    let AuditReport = null;
     if (arb.options.audit !== false) {
       try {
-        const AuditReport = require(path.join(arboristLib, 'audit-report.js'));
-        audit = AuditReport.load(tree, { ...arb.options });
-        audit.catch(() => {});
+        AuditReport = require(path.join(arboristLib, 'audit-report.js'));
+        if (bundlers.length === 0) {
+          audit = AuditReport.load(tree, { ...arb.options });
+          audit.catch(() => {});
+        }
       } catch (err) {
         return why_(`audit: ${err && err.message}`);
       }
     }
-    return { lockText, lockJson, saveFormat, audit, normalizeBin, pending };
+    return {
+      lockText,
+      lockJson,
+      saveFormat,
+      audit,
+      AuditReport,
+      bundlers,
+      normalizeBin,
+      pending,
+    };
   };
   let prepared;
   try {
@@ -133,7 +149,9 @@ async function tryPostResolve(x, r, arb, options) {
   if (prepared.why) {
     return decline(prepared.why);
   }
-  const { lockText, lockJson, saveFormat, audit, normalizeBin, pending } = prepared;
+  const { lockText, lockJson, saveFormat, AuditReport, bundlers, normalizeBin, pending } =
+    prepared;
+  let { audit } = prepared;
   const declineAfterAudit = (why) => {
     if (audit) {
       handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
@@ -172,12 +190,22 @@ async function tryPostResolve(x, r, arb, options) {
     }
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
+  if (bundlers.length > 0) {
+    await postResolveLoadBundles(arb, tree, bundlers);
+    if (AuditReport) {
+      audit = AuditReport.load(tree, { ...arb.options });
+    }
+  }
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
   if (options.save !== false && usePackageLock) {
-    await saveLockfileText(tree.meta, { format: saveFormat }, binsChanged ? null : lockJson);
+    await saveLockfileText(
+      tree.meta,
+      { format: saveFormat },
+      binsChanged || bundlers.length > 0 ? null : lockJson,
+    );
   }
   arb.diff = postResolveDiff(result, tree);
   postResolveDetachSkipped(tree, {

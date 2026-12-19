@@ -89,21 +89,43 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
     if (node.patched || node.packageExtensionsApplied || node.npmExtensionApplied) {
       return `extended ${node.location}`;
     }
-    const bundled = node.package && node.package.bundleDependencies;
-    if (!node.isProjectRoot && !node.inert && bundled && bundled.length) {
-      let loaded = false;
-      for (const child of node.children.values()) {
-        if (child.inBundle) {
-          loaded = true;
-          break;
-        }
-      }
-      if (!loaded) {
-        return `bundled dependencies of ${node.location}`;
-      }
-    }
   }
   return null;
+}
+
+function postResolveUnloadedBundlers(tree) {
+  const bundlers = [];
+  for (const node of tree.inventory.values()) {
+    const bundled = node.package && node.package.bundleDependencies;
+    if (node.isProjectRoot || node.inert || node.isLink || !bundled || !bundled.length) {
+      continue;
+    }
+    let loaded = false;
+    for (const child of node.children.values()) {
+      if (child.inBundle) {
+        loaded = true;
+        break;
+      }
+    }
+    if (!loaded) {
+      bundlers.push(node);
+    }
+  }
+  return bundlers.sort((a, b) => a.depth - b.depth);
+}
+
+async function postResolveLoadBundles(arb, tree, bundlers) {
+  for (const node of bundlers) {
+    if (node.root !== tree) {
+      continue;
+    }
+    const resolved = new Set(node.children.keys());
+    const loader = new arb.constructor({ ...arb.options, path: node.path });
+    await loader.loadActual({
+      root: node,
+      transplantFilter: (child) => Boolean(child.package._id) && !resolved.has(child.name),
+    });
+  }
 }
 
 function postResolveTreeFacts(tree, { linked = false } = {}) {

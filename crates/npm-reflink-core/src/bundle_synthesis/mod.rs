@@ -31,8 +31,9 @@ pub(crate) fn synthesize_omitted_bundles(
     lockfile_raw: &str,
     bundler_dirs: &BTreeMap<&str, &Path>,
     root_has_overrides: bool,
+    arborist_saves_lockfile: bool,
 ) -> Synthesis {
-    if plan.command != InstallCommand::Ci {
+    if plan.command != InstallCommand::Ci && !arborist_saves_lockfile {
         return Synthesis::Unchanged;
     }
     let Ok(lock) = Lockfile::parse(lockfile_raw) else {
