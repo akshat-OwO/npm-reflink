@@ -352,15 +352,18 @@ pub(super) fn stage_and_materialize<'r>(
         None
     };
     let hidden_elapsed = t_hidden.elapsed();
+    let install_scripts = ctx.timings.hidden_lockfile;
     ctx.timings.hidden_lockfile += hidden_elapsed;
     if let Some(detail) = detail {
         debug_log(format_args!(
-            "[npm-reflink] materialize parents={:.2}ms packages={:.2}ms symlinks={:.2}ms bin_mark={:.2}ms bin_link={:.2}ms hidden_write={:.2}ms",
+            "[npm-reflink] materialize parents={:.2}ms packages={:.2}ms symlinks={:.2}ms bin_mark={:.2}ms bin_link={:.2}ms install_scripts={:.2}ms hidden_format={:.2}ms hidden_write={:.2}ms",
             ms(detail.parents),
             ms(detail.packages),
             ms(detail.symlinks),
             ms(detail.bin_mark),
             ms(ctx.timings.bin_links.saturating_sub(detail.bin_mark)),
+            ms(install_scripts),
+            ms(detail.hidden_format),
             ms(hidden_elapsed.saturating_sub(detail.hidden_format)),
         ));
     }

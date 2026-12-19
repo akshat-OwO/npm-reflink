@@ -300,6 +300,14 @@ fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
         set_mtime(dir, now - days(1));
     }
 
+    let recorded = [&ro_old, &ro_fresh, &rw_old, &rw_fresh, &migrated_ro].map(|entry| {
+        (
+            *entry.integrity(),
+            entry.integrity() == ro_fresh.integrity(),
+        )
+    });
+    ro_store.record_install_scripts(&recorded).unwrap();
+
     let usage_before = usage(&ro_store).unwrap();
     assert_eq!(usage_before.entries, 6);
     assert_eq!(usage_before.writable_entries, 3);
@@ -325,6 +333,15 @@ fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
     assert_eq!(
         ro_store.lookup(migrated_rw.integrity()).unwrap(),
         migrated_rw
+    );
+    let record = ro_store.read_install_script_record();
+    assert_eq!(record.len(), 3, "gc drops the records of removed entries");
+    assert_eq!(record.get(ro_fresh.integrity()), Some(true));
+    assert_eq!(record.get(rw_fresh.integrity()), Some(false));
+    assert_eq!(
+        record.get(migrated_rw.integrity()),
+        Some(false),
+        "a removed read-only copy keeps the record of its surviving writable copy"
     );
     let mut stale_removed = report.stale_staging.clone();
     stale_removed.sort();

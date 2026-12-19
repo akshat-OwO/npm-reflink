@@ -32,11 +32,13 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
         .unwrap_or(UNIX_EPOCH);
 
     let mut report = GcReport::default();
+    let mut present: BTreeSet<Integrity> = BTreeSet::new();
     let mut expired: Vec<EntryInfo> = Vec::new();
     for entry in layout.entries {
         if entry.last_used < entry_cutoff {
             expired.push(entry);
         } else {
+            present.insert(entry.integrity);
             report.kept += 1;
         }
     }
@@ -53,8 +55,12 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
         }
         match retire_entry(&entry, entry_cutoff) {
             Ok(Some(tombstone)) => retired.push((entry, bytes, tombstone)),
-            Ok(None) => report.kept += 1,
+            Ok(None) => {
+                present.insert(entry.integrity);
+                report.kept += 1;
+            }
             Err(err) => {
+                present.insert(entry.integrity);
                 report.kept += 1;
                 report.failures.push(err);
             }
@@ -85,6 +91,9 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
         report.removed_packument_indexes.push(record.path);
     }
 
+    if !opts.dry_run {
+        let _ = store.retain_install_scripts(&present);
+    }
     drop(evict_guard);
 
     for (entry, bytes, tombstone) in retired {

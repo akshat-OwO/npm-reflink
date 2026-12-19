@@ -208,6 +208,9 @@ use ingest::Phase;
 mod trash;
 pub use trash::TrashBatch;
 
+mod install_scripts;
+pub use install_scripts::{INSTALL_SCRIPT_RECORD_FILE, InstallScriptRecord};
+
 mod modes;
 use modes::{
     create_symlink, ensure_dir_read_only, finalize_staged_tree, is_dir_read_only,

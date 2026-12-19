@@ -1,4 +1,5 @@
 use std::{
+    io::Write as _,
     sync::{Barrier, atomic::AtomicUsize},
     thread,
 };
@@ -692,4 +693,43 @@ fn park_for_deletion_rejects_macos_acl_on_new_and_existing_trash_dir() {
         io::ErrorKind::PermissionDenied
     );
     assert!(displaced3.is_dir());
+}
+
+#[test]
+fn install_script_record_keeps_whole_records_only() {
+    let ts = TestStore::new();
+    let store = &ts.store;
+    let with_script = sample_integrity(1);
+    let without_script = sample_integrity(2);
+    let zero_filled = sample_integrity(3);
+    let torn = sample_integrity(4);
+
+    store
+        .record_install_scripts(&[(with_script, true)])
+        .unwrap();
+    assert!(
+        !store.install_script_record_path().exists(),
+        "a store without a layout directory gets no record"
+    );
+
+    fs::create_dir_all(store.root().join(STORE_VERSION_DIR)).unwrap();
+    store
+        .record_install_scripts(&[(with_script, true), (without_script, false)])
+        .unwrap();
+    let mut tail = zero_filled.as_bytes().to_vec();
+    tail.push(0);
+    tail.extend_from_slice(&torn.as_bytes()[..10]);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(store.install_script_record_path())
+        .unwrap()
+        .write_all(&tail)
+        .unwrap();
+
+    let record = store.read_install_script_record();
+    assert_eq!(record.get(&with_script), Some(true));
+    assert_eq!(record.get(&without_script), Some(false));
+    assert_eq!(record.get(&zero_filled), None, "zero-filled flag");
+    assert_eq!(record.get(&torn), None, "torn record");
+    assert_eq!(record.len(), 2);
 }

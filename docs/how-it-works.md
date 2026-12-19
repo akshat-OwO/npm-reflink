@@ -144,6 +144,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
 | `v2/integrity` | The integrity memo. |
 | `v2/git` | The Git Memo. |
+| `v2/install-scripts` | Whether each Store Entry's `package.json` has a `preinstall`, `install` or `postinstall` script, as fixed-size records of the entry's SHA-512 and `Y` or `N`. A linked Fast-Path Install writes the Hidden Lockfile's `hasInstallScript` from it, reads `package.json` only for entries it doesn't list yet and appends their answers. `gc` drops the records of removed entries. |
 | `v2/trash` | Replaced and removed folders waiting for deletion. |
 
 - A Store Entry never changes after Ingestion.
