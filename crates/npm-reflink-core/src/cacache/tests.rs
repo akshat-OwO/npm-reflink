@@ -183,6 +183,14 @@ fn index_bucket_paths_match_npm_and_sha1_blobs_bridge_by_sha512() {
     assert_eq!(report.bridged, vec![integrity]);
     let stored = fx.store.lookup(&integrity).unwrap();
     assert_eq!(report.entries, BTreeMap::from([(integrity, stored)]));
+    let bridged = &report.entries[&integrity];
+    let published = fs::metadata(bridged.path()).unwrap().modified().unwrap();
+    assert!(!fx.store.touch_at(bridged, published).unwrap());
+    assert!(
+        fx.store
+            .touch_at(bridged, published + crate::store::LRU_TOUCH_INTERVAL)
+            .unwrap()
+    );
     let hit = fx.bridge.ensure_all(&[integrity]).unwrap();
     assert_eq!(hit.hits, vec![integrity]);
     assert_eq!(hit.entries, report.entries);

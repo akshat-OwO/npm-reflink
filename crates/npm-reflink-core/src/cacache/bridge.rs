@@ -153,6 +153,12 @@ impl CacacheBridge {
             .map(|integrity| {
                 let outcome = self
                     .ensure_with_alias(&integrity, aliases.get(&integrity).map(PathBuf::as_path))
+                    .map(|outcome| match outcome {
+                        BridgeOutcome::Bridged(entry) => {
+                            BridgeOutcome::Bridged(entry.with_last_used_from_disk())
+                        }
+                        outcome => outcome,
+                    })
                     .map(|outcome| (integrity, outcome));
                 crate::progress::advance(1);
                 outcome

@@ -30,6 +30,15 @@ impl StoreEntry {
     pub fn kind(&self) -> EntryKind {
         self.kind
     }
+
+    pub(crate) fn with_last_used_from_disk(mut self) -> Self {
+        if self.last_used.is_none() {
+            self.last_used = fs::symlink_metadata(&self.path)
+                .and_then(|meta| meta.modified())
+                .ok();
+        }
+        self
+    }
 }
 
 pub trait TreeCopier: Send + Sync {
