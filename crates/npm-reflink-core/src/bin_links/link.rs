@@ -12,7 +12,7 @@ pub fn materialize_bin_links(
     let mut targets = TargetCache::default();
     let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(planned.len());
-    let mut fixes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut fix_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
 
     for bin in &planned {
         let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
@@ -27,13 +27,17 @@ pub fn materialize_bin_links(
         };
         let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
 
-        if !targets.bin_target_exists(&pkg_root, &target_abs, bin)? {
+        let Some(canonical_target) = targets.existing_bin_target(&pkg_root, &target_abs, bin)?
+        else {
             continue;
-        }
+        };
 
         bin_dirs.insert(staged_bin_dir);
         links.push((staged_link, bin.symlink_target.as_str()));
-        fixes.insert(target_abs);
+        let group = fix_groups.entry(canonical_target).or_default();
+        if !group.contains(&target_abs) {
+            group.push(target_abs);
+        }
     }
 
     let bin_dirs: Vec<PathBuf> = bin_dirs.into_iter().collect();
@@ -51,10 +55,17 @@ pub fn materialize_bin_links(
         |(link, _)| link.as_path(),
         |(link, target)| create_file_symlink(Path::new(target), link),
     )?;
-    let fixes: Vec<PathBuf> = fixes.into_iter().collect();
-    for_each_entry(&fixes, workers, PathBuf::as_path, |target| {
-        fix_bin_target(target, umask)
-    })
+    let fix_groups: Vec<(PathBuf, Vec<PathBuf>)> = fix_groups.into_iter().collect();
+    for_each_entry(
+        &fix_groups,
+        workers,
+        |(canonical_target, _)| canonical_target.as_path(),
+        |(_, spellings)| {
+            spellings
+                .iter()
+                .try_for_each(|target| fix_bin_target(target, umask))
+        },
+    )
 }
 
 pub fn mark_manifest_bins_executable(

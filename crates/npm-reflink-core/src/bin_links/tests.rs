@@ -344,9 +344,11 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
     let cli_path = good_dir.join("bin/cli.js");
     fs::write(&cli_path, b"#!/usr/bin/env node\r\nconsole.log('ok')\r\n").unwrap();
     fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("cli.js", good_dir.join("bin/alias.js")).unwrap();
 
     let mut good_bins = BTreeMap::new();
     good_bins.insert("good".to_owned(), "bin/cli.js".to_owned());
+    good_bins.insert("other".to_owned(), "bin/alias.js".to_owned());
     let good_plan = make_plan(vec![PlannedNode {
         path: "node_modules/good".to_owned(),
         name: "good".to_owned(),
@@ -380,6 +382,11 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
     assert_eq!(
         fs::read_link(staged_nm.join(".bin/good")).unwrap(),
         PathBuf::from("../good/bin/cli.js")
+    );
+    assert_eq!(
+        fs::read_link(good_dir.join("bin/alias.js")).unwrap(),
+        PathBuf::from("cli.js"),
+        "a bin target that is a symlink to an earlier bin's target stays a symlink"
     );
 }
 

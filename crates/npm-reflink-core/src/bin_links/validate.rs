@@ -71,8 +71,19 @@ impl TargetCache {
         target_abs: &Path,
         bin: &PlannedBinLink,
     ) -> Result<bool, BinLinksError> {
+        Ok(self
+            .existing_bin_target(pkg_root, target_abs, bin)?
+            .is_some())
+    }
+
+    pub(super) fn existing_bin_target(
+        &mut self,
+        pkg_root: &Path,
+        target_abs: &Path,
+        bin: &PlannedBinLink,
+    ) -> Result<Option<PathBuf>, BinLinksError> {
         let Some(canonical_target) = self.resolved_target(target_abs)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let canonical_pkg = self.canonical_root(pkg_root)?;
         if !canonical_target.starts_with(&canonical_pkg) {
@@ -92,7 +103,7 @@ impl TargetCache {
                 ),
             });
         }
-        Ok(true)
+        Ok(Some(canonical_target))
     }
 
     pub(super) fn fix_bin_target_once(
