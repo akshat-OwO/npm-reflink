@@ -106,13 +106,13 @@ fn read_record_file(path: &Path, max_len: u64) -> io::Result<Option<Vec<u8>>> {
             "install-script record is a symlink",
         ));
     }
-    let mut file = no_follow(fs::OpenOptions::new().read(true)).open(path)?;
+    let file = no_follow(fs::OpenOptions::new().read(true)).open(path)?;
     let len = file.metadata()?.len();
     if len > max_len {
         return Ok(None);
     }
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
-    file.read_to_end(&mut bytes)?;
+    file.take(len).read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
 
