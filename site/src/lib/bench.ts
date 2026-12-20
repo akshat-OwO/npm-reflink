@@ -4,11 +4,6 @@ export type Tool = "npm-reflink" | "npm" | "pnpm" | "bun";
 export type Timing = { mean: number; stddev: number };
 export type Row = Partial<Record<Tool, Timing>>;
 
-// The release the site is built for, set by the release workflow. Empty in local builds.
-export const version = process.env.NPM_REFLINK_VERSION ?? "";
-
-export const RIVALS: Exclude<Tool, "npm-reflink">[] = ["npm", "pnpm", "bun"];
-
 // Scenario names from scripts/bench.sh, in the order a user meets them, with what each one is.
 export const SCENARIOS = [
   { id: "cold", name: "Clean CI install", detail: "Lockfile, empty cache" },
@@ -37,14 +32,10 @@ export const bench = data as {
   generated: string;
   runUrl: string | null;
   commit: string | null;
-  versions: { node: string; npm: string; pnpm: string; bun: string };
+  versions: { npmReflink: string | null; node: string; npm: string; pnpm: string; bun: string };
   registry: { mode: string; rttMs?: number; bandwidthMbit?: number };
   filesystems: Filesystem[];
 };
-
-export function projectsOf(fs: Filesystem): string[] {
-  return Object.keys(PROJECTS).filter((p) => fs.projects[p]);
-}
 
 export type Compare = {
   // How many times faster npm-reflink is than the rival: above 1 is faster, below 1 slower.
@@ -73,11 +64,6 @@ export function seconds(t: number): string {
   return `${t.toFixed(1)} s`;
 }
 
-// Heatmap shade, 0 to 1: how far the ratio is from even, on a log scale that tops out at 20×.
-export function intensity(ratio: number): number {
-  return Math.min(1, Math.abs(Math.log(ratio)) / Math.log(20));
-}
-
 export function measuredOn(): string {
   return new Date(bench.generated).toLocaleDateString("en-US", {
     year: "numeric",
@@ -85,4 +71,30 @@ export function measuredOn(): string {
     day: "numeric",
     timeZone: "UTC",
   });
+}
+
+export function results(row: Row, scenario: string) {
+  const max = Math.max(...Object.values(row).map((timing) => timing.mean));
+  const reference = row["npm-reflink"]!;
+  const npm = row.npm && compare(reference, row.npm);
+  const detail = SCENARIOS.find((s) => s.id === scenario)?.detail;
+  return {
+    factor: !npm ? seconds(reference.mean) : npm.verdict === "same" ? "≈1×" : npm.times,
+    caption: !npm ? "npm-reflink" : npm.verdict === "same" ? "about even with npm" : npm.verdict + " than npm",
+    detail: detail + " · Mean time · Lower is better",
+    entry(tool: Tool) {
+      const timing = row[tool];
+      if (!timing) return null;
+      const result = compare(reference, timing);
+      const same = result.verdict === "same";
+      return {
+        width: (timing.mean / max) * 100 + "%",
+        time: seconds(timing.mean),
+        title: "Standard deviation ± " + seconds(timing.stddev),
+        verdict: tool === "npm-reflink" ? undefined : result.verdict,
+        comparison: tool === "npm-reflink" ? "npm-reflink is" : same ? "≈1× · even" : result.times + " " + result.verdict,
+        label: tool === "npm-reflink" ? "" : "npm-reflink is " + (same ? "about even with " : result.times + " " + result.verdict + " than ") + tool,
+      };
+    },
+  };
 }

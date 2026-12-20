@@ -9,6 +9,7 @@
     "import-benchmarks": "node scripts/import-benchmarks.mjs"
   },
   "devDependencies": {
+    "@astrojs/cloudflare": "15.0.0",
     "astro": "7.5.0",
     "cf": "1.0.0"
   },

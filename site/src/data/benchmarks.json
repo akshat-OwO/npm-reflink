@@ -3,6 +3,7 @@
   "runUrl": "https://github.com/akshat-OwO/npm-reflink/actions/runs/48492124195",
   "commit": "3930aa8ba07f6aa44311722b1bb3a8b75fac0290",
   "versions": {
+    "npmReflink": "0.4.0-6-g3930aa8",
     "node": "v26.15.0",
     "npm": "12.2.3",
     "pnpm": "12.29.0",

@@ -299,6 +299,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Node
         uses: actions/setup-node@v7
@@ -316,6 +318,8 @@ jobs:
       # The page shows the build the benchmark run judged. For a run without a commit input that
       # is `main` at the time of the run, which should be the commit this release publishes.
       - name: Import the benchmark results
+        env:
+          NPM_REFLINK_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           node scripts/import-benchmarks.mjs --report "${RUNNER_TEMP}/benchmark-report" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
@@ -329,15 +333,16 @@ jobs:
           NPM_REFLINK_VERSION: ${{ needs.preflight.outputs.version }}
         run: npm run build
 
-      # Validates the assets-only Worker without credentials or uploads.
+      # Validates the server-rendered Worker without credentials or uploads.
       - name: Check the deploy
-        run: npx cf deploy ./dist --dry-run
+        run: npx cf deploy --prebuilt --dry-run
 
       - name: Upload the website
         uses: actions/upload-artifact@v7
         with:
           name: site
-          path: site/dist/
+          path: site/.cloudflare/output/
+          include-hidden-files: true
           if-no-files-found: error
 
   # Dry runs end here, in a job with read-only repository access and no OIDC token, so a dry run
@@ -561,7 +566,7 @@ jobs:
         if: steps.recheck.outputs.make_latest == 'true'
         with:
           name: site
-          path: site/dist
+          path: site/.cloudflare/output
 
       - name: Skip a superseded deploy
         if: steps.recheck.outputs.make_latest != 'true'
@@ -572,4 +577,4 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx cf deploy ./dist --message "npm-reflink ${VERSION}"
+        run: npx cf deploy --prebuilt --message "npm-reflink ${VERSION}"

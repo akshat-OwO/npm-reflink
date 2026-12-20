@@ -8,6 +8,7 @@
 // build the benchmark run judged: `main` for a run without a commit, which is the commit a
 // stable release publishes. npm-reflink is timed as `npm install` with the hook, the one form
 // that runs in every scenario, and npm as plain `npm install`.
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,11 +73,25 @@ if (filesystems.length === 0) fail("the report has no npm-reflink timings");
 
 const meta = report.environments[0].meta;
 const build = meta.builds?.find((b) => b.label === meta.build);
+const commit = build?.commit ?? meta.npmReflinkCommit ?? null;
+function measuredVersion() {
+  if (commit && commit === process.env.GITHUB_SHA && process.env.NPM_REFLINK_VERSION) {
+    return process.env.NPM_REFLINK_VERSION.replace(/^v/, "");
+  }
+  const reported = meta.versions.npmReflink?.replace(/^npm-reflink v?/, "");
+  if (reported && reported !== "0.0.0") return reported;
+  if (!/^[a-f0-9]{40}$/.test(commit)) return null;
+  const tag = spawnSync("git", ["describe", "--tags", "--match", "v[0-9]*", commit], {
+    cwd: here, encoding: "utf8",
+  });
+  return tag.status === 0 ? tag.stdout.trim().slice(1) : null;
+}
 const data = {
   generated: report.generated,
   runUrl: opts.runUrl ?? null,
-  commit: build?.commit ?? meta.npmReflinkCommit ?? null,
+  commit,
   versions: {
+    npmReflink: measuredVersion(),
     node: meta.versions.node,
     npm: meta.versions.npm,
     pnpm: meta.versions.pnpm,
