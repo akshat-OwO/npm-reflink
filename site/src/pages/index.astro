@@ -4,6 +4,7 @@ import Logo from "../components/Logo.astro";
 import Head from "../components/Head.astro";
 import "../styles/home.css";
 const filesystem = bench.filesystems.find(f => f.id === "btrfs") ?? bench.filesystems[0];
+const projects = new Set(bench.filesystems.flatMap((fs) => Object.keys(fs.projects)));
 const project = filesystem.projects.vscode ? "vscode" : Object.keys(filesystem.projects)[0];
 const rows = filesystem.projects[project];
 const scenario = rows["warm-worktree"] ? "warm-worktree" : Object.keys(rows)[0];
@@ -64,9 +65,9 @@ const repo = "https://github.com/akshat-OwO/npm-reflink";
         <div class="filters">
           <div class="filter">
             <select aria-label="Project" id="project">
-              {Object.entries(PROJECTS).map(([id, name]) => (
-                <option value={id} selected={id === project}>
-                  {name}
+              {Array.from(projects, (id) => (
+                <option value={id} selected={id === project} hidden={!filesystem.projects[id]} disabled={!filesystem.projects[id]}>
+                  {PROJECTS[id] ?? id}
                 </option>
               ))}
             </select>
@@ -83,7 +84,7 @@ const repo = "https://github.com/akshat-OwO/npm-reflink";
           <div class="filter">
             <select aria-label="Scenario" id="scenario">
               {SCENARIOS.map((s) => (
-                <option value={s.id} selected={s.id === scenario}>
+                <option value={s.id} selected={s.id === scenario} hidden={!rows[s.id]} disabled={!rows[s.id]}>
                   {s.name}
                 </option>
               ))}
@@ -129,6 +130,10 @@ const repo = "https://github.com/akshat-OwO/npm-reflink";
       const [project, fs, scenario] = document.querySelectorAll("select");
       function render() {
         const machine = bench.filesystems.find((f) => f.id === fs.value)!;
+        for (const option of project.options)
+          option.disabled = option.hidden = !machine.projects[option.value];
+        if (!machine.projects[project.value])
+          project.value = Object.keys(machine.projects)[0];
         const rows = machine.projects[project.value];
         const previous = scenario.value;
         for (const option of scenario.options)

@@ -1,4 +1,6 @@
 export function enhanceFilters(fields: HTMLSelectElement[]) {
+  if (typeof HTMLElement.prototype.showPopover !== "function") return;
+
   const triggers = fields.map((field) => {
     const trigger = document.createElement("button");
     const menu = document.createElement("div");
