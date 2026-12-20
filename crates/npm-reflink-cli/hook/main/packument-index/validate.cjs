@@ -202,15 +202,3 @@ function readSliceSync(fs, bodyPath, bodySize, start, len, expectedHash) {
     }
   }
 }
-
-function buildVersionMapLookup(entries) {
-  const map = new Map();
-  if (Array.isArray(entries)) {
-    for (const entry of entries) {
-      if (Array.isArray(entry) && typeof entry[0] === 'string') {
-        map.set(entry[0], entry);
-      }
-    }
-  }
-  return map;
-}

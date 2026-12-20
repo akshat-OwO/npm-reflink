@@ -2,6 +2,7 @@ const PACKUMENT_INDEX_VERSION = 1;
 const PACKUMENT_LRU_TOUCH_MS = 3_600_000;
 const PACKUMENT_HYDRATE_THRESHOLD = 16;
 const STANDIN_META = Symbol('npmReflinkStandInMeta');
+const STANDIN_NEEDS_FULL = Symbol('npmReflinkStandInNeedsFull');
 const indexedPackuments = new WeakMap();
 let packumentIndexState = null;
 

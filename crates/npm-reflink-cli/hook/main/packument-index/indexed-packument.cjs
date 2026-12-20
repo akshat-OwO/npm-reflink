@@ -11,13 +11,6 @@ function createIndexedPackument({
 }) {
   const packument = {};
   const engines = Array.isArray(index.engines) ? index.engines : [];
-  const versionLookups = {
-    versions: buildVersionMapLookup(index.versions),
-    staged: buildVersionMapLookup(index.stagedVersions && index.stagedVersions.versions),
-    restricted: buildVersionMapLookup(
-      index.policyRestrictions && index.policyRestrictions.versions,
-    ),
-  };
   const loadedVersions = {
     versions: new Map(),
     staged: new Map(),
@@ -25,6 +18,7 @@ function createIndexedPackument({
   };
   let fullPackument = null;
   let standIn = null;
+  let directStandIn = null;
   let sliceReads = 0;
 
   function hydrateFullSync(isErrorFallback) {
@@ -108,7 +102,8 @@ function createIndexedPackument({
     return null;
   }
 
-  function loadVersion(col, ver) {
+  function loadVersion(col, entry) {
+    const ver = entry[0];
     const cache = loadedVersions[col];
     if (cache.has(ver)) {
       return cache.get(ver);
@@ -116,10 +111,6 @@ function createIndexedPackument({
     if (fullPackument !== null) {
       const target = fullCollectionOf(fullPackument, col);
       return target ? target[ver] : undefined;
-    }
-    const entry = versionLookups[col].get(ver);
-    if (!entry) {
-      return undefined;
     }
     if (sliceReads >= PACKUMENT_HYDRATE_THRESHOLD) {
       const parsed = hydrateFullSync(false);
@@ -145,7 +136,7 @@ function createIndexedPackument({
         enumerable: true,
         configurable: true,
         get() {
-          const val = loadVersion(col, ver);
+          const val = loadVersion(col, entry);
           Object.defineProperty(obj, ver, {
             value: val,
             writable: true,
@@ -247,34 +238,79 @@ function createIndexedPackument({
     return sub;
   }
 
+  function makeStandInStub(entry, col) {
+    const ver = entry[0];
+    const deprecated = entry.length >= 5 && entry[4] === 1;
+    const engIdx = entry.length >= 6 ? entry[5] : -1;
+    const hasAlt = entry.length >= 7;
+    const stub = {};
+    if (!hasAlt) {
+      stub.version = ver;
+    } else if (Array.isArray(entry[6]) && entry[6].length === 1) {
+      stub.version = entry[6][0];
+    }
+    if (deprecated) {
+      stub.deprecated = true;
+    }
+    if (engIdx >= 0 && engIdx < engines.length) {
+      stub.engines = engines[engIdx];
+    }
+    stub[STANDIN_META] = { col, entry, orig: stub };
+    return stub;
+  }
+
   function buildStandInVersions(entries, col) {
     const out = {};
     for (const entry of entries) {
-      const ver = entry[0];
-      const deprecated = entry.length >= 5 && entry[4] === 1;
-      const engIdx = entry.length >= 6 ? entry[5] : -1;
-      const hasAlt = entry.length >= 7;
-      const stub = {};
-      if (!hasAlt) {
-        stub.version = ver;
-      } else if (Array.isArray(entry[6]) && entry[6].length === 1) {
-        stub.version = entry[6][0];
-      }
-      if (deprecated) {
-        stub.deprecated = true;
-      }
-      if (engIdx >= 0 && engIdx < engines.length) {
-        stub.engines = engines[engIdx];
-      }
-      stub[STANDIN_META] = { col, key: ver, orig: stub };
-      out[ver] = stub;
+      out[entry[0]] = makeStandInStub(entry, col);
     }
     return out;
   }
 
-  function getStandIn() {
+  function buildDirectLookupVersions(entries) {
+    const stubs = new Map();
+    const needsFull = () => {
+      throw STANDIN_NEEDS_FULL;
+    };
+    return new Proxy(
+      {},
+      {
+        get(target, key) {
+          if (typeof key !== 'string') {
+            needsFull();
+          }
+          if (stubs.has(key)) {
+            return stubs.get(key);
+          }
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            if (entries[i][0] === key) {
+              const stub = makeStandInStub(entries[i], 'versions');
+              stubs.set(key, stub);
+              return stub;
+            }
+          }
+          return target[key];
+        },
+        has: needsFull,
+        ownKeys: needsFull,
+        getOwnPropertyDescriptor: needsFull,
+        defineProperty: needsFull,
+        set: needsFull,
+        deleteProperty: needsFull,
+        getPrototypeOf: needsFull,
+        setPrototypeOf: needsFull,
+        isExtensible: needsFull,
+        preventExtensions: needsFull,
+      },
+    );
+  }
+
+  function getStandIn(directLookup) {
     if (standIn !== null) {
       return standIn;
+    }
+    if (directLookup && directStandIn !== null) {
+      return directStandIn;
     }
     const obj = {};
     if (Object.hasOwn(index, 'name')) {
@@ -287,7 +323,9 @@ function createIndexedPackument({
       obj.time = index.time;
     }
     if (Array.isArray(index.versions)) {
-      obj.versions = buildStandInVersions(index.versions, 'versions');
+      obj.versions = directLookup
+        ? buildDirectLookupVersions(index.versions)
+        : buildStandInVersions(index.versions, 'versions');
     }
     if (index.stagedVersions && Array.isArray(index.stagedVersions.versions)) {
       obj.stagedVersions = {
@@ -304,8 +342,12 @@ function createIndexedPackument({
       }
       obj.policyRestrictions = pr;
     }
-    standIn = obj;
-    return standIn;
+    if (directLookup) {
+      directStandIn = obj;
+    } else {
+      standIn = obj;
+    }
+    return obj;
   }
 
   const other = index.other || {};

@@ -21,13 +21,21 @@ function wrapPickManifest(pk, pickPaths) {
       if (!idxState) {
         return origPick(packument, wanted, opts);
       }
-      const pickedStandIn = origPick(idxState.getStandIn(), wanted, opts);
+      let pickedStandIn;
+      try {
+        pickedStandIn = origPick(idxState.getStandIn(true), wanted, opts);
+      } catch (err) {
+        if (err !== STANDIN_NEEDS_FULL) {
+          throw err;
+        }
+        pickedStandIn = origPick(idxState.getStandIn(false), wanted, opts);
+      }
       const meta = pickedStandIn && pickedStandIn[STANDIN_META];
       if (!meta) {
         idxState.hydrateFullSync(true);
         return origPick(packument, wanted, opts);
       }
-      const realManifest = idxState.loadVersion(meta.col, meta.key);
+      const realManifest = idxState.loadVersion(meta.col, meta.entry);
       if (idxState.isHydrated()) {
         return origPick(packument, wanted, opts);
       }
