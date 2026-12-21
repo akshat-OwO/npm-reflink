@@ -121,6 +121,25 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
             assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned);
         (script_plan.len(), slots)
     };
+    let passes_for = |deps: &[LifecycleEvent], links: &[LifecycleEvent]| {
+        let mut dep_runs = vec![run("node_modules/zz", "node_modules/zz", deps)];
+        let mut link_runs = vec![run("node_modules/ws", "packages/ws", links)];
+        let planned = plan_bin_links(&plan).unwrap();
+        let (_, script_plan, _) =
+            assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned);
+        script_plan
+            .iter()
+            .map(|script| (script.event, script.links_pass))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        passes_for(&[LifecycleEvent::Install], &[LifecycleEvent::Install]),
+        [
+            (LifecycleEvent::Install, false),
+            (LifecycleEvent::Install, true)
+        ],
+        "a dependency phase and a link phase of the same event stay separate passes"
+    );
     assert_eq!(
         slots_for(&[], &all),
         (4, BinPhaseSlots { deps: 0, links: 2 })

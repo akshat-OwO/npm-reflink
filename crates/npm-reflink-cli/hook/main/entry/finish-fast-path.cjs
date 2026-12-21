@@ -112,133 +112,82 @@ async function finishFastPath(h, f, api, served = null) {
           await serveBuildCache(buildCache);
         }
       }
-      let buildSaved = !buildCache;
-      let nextBinPhase = 0;
-      const linkBinPhasesBefore = (upTo) => {
-        while (nextBinPhase < binPhases.length && binPhases[nextBinPhase].before <= upTo) {
-          const phase = binPhases[nextBinPhase];
-          nextBinPhase += 1;
-          try {
-            linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations);
-          } catch (binErr) {
-            disarmInterrupt();
-            rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
-            throw binErr;
-          }
-        }
-      };
       if (ui && foregroundScripts) {
         ui.close();
       }
-      const scriptsToRun = scriptPlan.filter(
-        (item) => !(buildCache && !item.isWorkspace && buildCache.hits.has(item.location)),
-      ).length;
+      const isBuilt = (item) =>
+        Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
+      const scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
       let scriptsRan = 0;
+      let scriptsDone = 0;
       if (ui && scriptsToRun > 0) {
         ui.start('Running scripts', { total: scriptsToRun });
       }
-      for (const [index, item] of scriptPlan.entries()) {
-        linkBinPhasesBefore(index);
-        if (!buildSaved && item.isWorkspace) {
-          buildSaved = true;
-          await buildCache.save(trashedLocations);
-        }
-        if (trashedLocations.has(item.location)) {
-          continue;
-        }
-        const built =
-          Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
-
+      const runDependencyScript = async (item) => {
         const pkgDir = path.resolve(where, item.cwdRel);
-        let pkg;
+        const pkg = readScriptPackage(fs, path, pkgDir);
+        log.info(
+          'run',
+          pkg._id,
+          item.event,
+          item.location,
+          (pkg.scripts && pkg.scripts[item.event]) || '',
+        );
+        if (ui) {
+          ui.update({ done: scriptsDone, detail: `${pkg.name || item.location} ${item.event}` });
+        }
+        scriptsRan += 1;
+        let ran;
         try {
-          pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-        } catch {
-          pkg = {};
-        }
-        if (!pkg._id && pkg.name && pkg.version) {
-          pkg._id = `${pkg.name}@${pkg.version}`;
-        }
-
-        const env = {
-          npm_package_json: path.join(pkgDir, 'package.json'),
-          npm_package_optional: boolEnv(item.optional),
-          npm_package_dev: boolEnv(item.dev),
-          npm_package_peer: boolEnv(item.peer),
-          npm_package_dev_optional: boolEnv(item.devOptional && !item.dev && !item.optional),
-          npm_package_resolved: item.resolvedUnset ? undefined : (item.resolved ?? null),
-          npm_package_integrity: item.integrity ?? null,
-        };
-        if (typeof item.nodePath === 'string' && item.nodePath !== '') {
-          env.NODE_PATH = [path.resolve(where, item.nodePath), process.env.NODE_PATH]
-            .filter(Boolean)
-            .join(path.delimiter);
-        }
-
-        try {
-          if (!built) {
-            log.info(
-              'run',
-              pkg._id,
-              item.event,
-              item.location,
-              (pkg.scripts && pkg.scripts[item.event]) || '',
-            );
-            if (ui) {
-              ui.update({ done: scriptsRan, detail: `${pkg.name || item.location} ${item.event}` });
-            }
-            scriptsRan += 1;
-            await runScript({
-              event: item.event,
-              path: pkgDir,
-              pkg,
-              stdio: depStdio,
-              env,
-              scriptShell: effectiveScriptShell,
-            });
-            if (ui) {
-              ui.update({ done: scriptsRan });
-            }
-          }
+          ran = await runScript({
+            event: item.event,
+            path: pkgDir,
+            pkg,
+            stdio: depStdio,
+            env: dependencyScriptEnv(item, pkgDir, where, path),
+            scriptShell: effectiveScriptShell,
+          });
         } catch (scriptErr) {
-          if (item.optional) {
+          const { code, signal } = scriptErr || {};
+          log.info('run', pkg._id, item.event, { code, signal });
+          throw scriptErr;
+        }
+        log.info('run', pkg._id, item.event, { code: ran && ran.code, signal: ran && ran.signal });
+        scriptsDone += 1;
+        if (ui) {
+          ui.update({ done: scriptsDone });
+        }
+      };
+      try {
+        await runPlannedScripts(scriptPlan, binPhases, {
+          limit: npmScriptConcurrency(path, h.npmDir, foregroundScripts),
+          trashedLocations,
+          isBuilt,
+          linkBins: (phase) =>
+            linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations),
+          saveBuilds: buildCache ? (skip) => buildCache.save(skip) : null,
+          run: runDependencyScript,
+          onOptionalFailure: (item, scriptErr) => {
             debugLog(
               `optional script failed (${item.location} ${item.event}):` +
                 ` ${scriptErr && scriptErr.message}`,
             );
-            const toTrash =
-              Array.isArray(item.optionalRemovePaths) && item.optionalRemovePaths.length > 0
-                ? item.optionalRemovePaths
-                : [item.location];
-            for (const loc of toTrash) {
-              log.verbose('reify', 'failed optional dependency', path.resolve(where, loc));
-              trashedLocations.add(loc);
-            }
-            if (Array.isArray(item.optionalRemoveUncountedPaths)) {
-              for (const loc of item.optionalRemoveUncountedPaths) {
-                trashedUncountedLocations.add(loc);
-              }
-            }
-            if (Array.isArray(item.optionalRemoveBins)) {
-              for (const binRel of item.optionalRemoveBins) {
-                trashedBins.add(binRel);
-              }
-            }
-            continue;
-          }
-          disarmInterrupt();
-          rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
-          throw scriptErr;
-        }
+            trashFailedOptional(item, where, path, log, {
+              locations: trashedLocations,
+              uncounted: trashedUncountedLocations,
+              bins: trashedBins,
+            });
+          },
+        });
+      } catch (buildErr) {
+        disarmInterrupt();
+        rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+        throw buildErr;
       }
-      linkBinPhasesBefore(Infinity);
       if (ui && scriptsRan > 0) {
         ui.done(`Ran ${pluralCount(scriptsRan, 'script')}`);
       }
 
-      if (!buildSaved) {
-        await buildCache.save(trashedLocations);
-      }
       disarmInterrupt();
       if (buildCache) {
         buildCache.report();

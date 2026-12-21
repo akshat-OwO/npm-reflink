@@ -47,4 +47,7 @@ module.exports = {
   settleBounded,
   downloadIntoStore,
   blake3Base64,
+  npmScriptConcurrency,
+  scriptPhaseBatches,
+  runPlannedScripts,
 };

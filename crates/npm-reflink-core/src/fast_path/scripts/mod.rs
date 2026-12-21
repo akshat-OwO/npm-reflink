@@ -48,6 +48,8 @@ pub struct PlannedScript {
     pub event: LifecycleEvent,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_workspace: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub links_pass: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

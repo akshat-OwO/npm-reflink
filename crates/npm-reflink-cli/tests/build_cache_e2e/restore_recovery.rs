@@ -98,10 +98,12 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
         err.contains("build miss (worker unavailable) node_modules/fixture-outer\n"),
         "{err}"
     );
+    let mut rebuilt = env.log_lines()[6..].to_vec();
+    rebuilt.sort();
     assert_eq!(
-        env.log_lines()[6..],
-        ["fixture-outer", "fixture-inner"],
-        "the outer and the nested package build again"
+        rebuilt,
+        ["fixture-inner", "fixture-outer"],
+        "the outer and the nested package build again, in one phase and in either order"
     );
     env.parity(&vanilla, dir);
 

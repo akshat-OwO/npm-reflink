@@ -5,6 +5,7 @@ ui/progress.cjs
 ui/npm-display.cjs
 ui/install-summary.cjs
 fast-path-install/lifecycle.cjs
+fast-path-install/script-phases.cjs
 fast-path-install/integrity.cjs
 config/npm-config.cjs
 worker/client.cjs

@@ -1,5 +1,23 @@
 use super::*;
 
+const MEET_JS: &str = r#"const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const [self, other] = process.argv.slice(2);
+const dir = process.env.INIT_CWD || process.cwd();
+fs.writeFileSync(path.join(dir, `.meet-${self}`), '');
+let met = os.availableParallelism() > 2 ? 'alone' : 'serial';
+const end = Date.now() + 15000;
+while (met === 'alone' && Date.now() < end) {
+  if (fs.existsSync(path.join(dir, `.meet-${other}`))) {
+    met = 'met';
+  } else {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+}
+fs.writeFileSync('meet.txt', met);
+"#;
+
 #[test]
 fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     if !assert_npm_available() {
@@ -27,14 +45,20 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         )
     };
 
-    let (good_tgz, good_int) = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"good-dep","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('node:fs').writeFileSync('ok.txt','good')\""}}"#,
-            0o644,
-        ),
-        ("index.js", b"module.exports = 'good';\n", 0o644),
-    ]);
+    let meet = |name: &str, other: &str| {
+        let manifest = serde_json::json!({
+            "name": name,
+            "version": "1.0.0",
+            "license": "MIT",
+            "scripts": { "postinstall": format!("node meet.js {name} {other}") }
+        });
+        build_tgz(&[
+            ("package.json", manifest.to_string().as_bytes(), 0o644),
+            ("meet.js", MEET_JS.as_bytes(), 0o644),
+        ])
+    };
+    let (good_tgz, good_int) = meet("good-dep", "pair-dep");
+    let (pair_tgz, pair_int) = meet("pair-dep", "good-dep");
     let (opt_bad_tgz, opt_bad_int) = build_tgz(&[
         (
             "package.json",
@@ -60,12 +84,14 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         ("index.js", b"module.exports = 'bad';\n", 0o644),
     ]);
     write_cacache_blob(cache.path(), &good_int, &good_tgz);
+    write_cacache_blob(cache.path(), &pair_int, &pair_tgz);
     write_cacache_blob(cache.path(), &opt_bad_int, &opt_bad_tgz);
     write_cacache_blob(cache.path(), &opt_child_int, &opt_child_tgz);
     write_cacache_blob(cache.path(), &req_bad_int, &req_bad_tgz);
 
     let mut routes = BTreeMap::new();
     routes.insert("/good-dep/-/good-dep-1.0.0.tgz".to_owned(), good_tgz);
+    routes.insert("/pair-dep/-/pair-dep-1.0.0.tgz".to_owned(), pair_tgz);
     routes.insert(
         "/optional-bad/-/optional-bad-1.0.0.tgz".to_owned(),
         opt_bad_tgz,
@@ -86,9 +112,9 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
             &serde_json::json!({
                 "name": "opt-fail-fixture",
                 "version": "1.0.0",
-                "dependencies": { "good-dep": "^1.0.0" },
+                "dependencies": { "good-dep": "^1.0.0", "pair-dep": "^1.0.0" },
                 "optionalDependencies": { "optional-bad": "^1.0.0" },
-                "allowScripts": { "good-dep": true, "optional-bad": true }
+                "allowScripts": { "good-dep": true, "pair-dep": true, "optional-bad": true }
             }),
             "\t",
             "\r\n",
@@ -105,13 +131,20 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                     "": {
                         "name": "opt-fail-fixture",
                         "version": "1.0.0",
-                        "dependencies": { "good-dep": "^1.0.0" },
+                        "dependencies": { "good-dep": "^1.0.0", "pair-dep": "^1.0.0" },
                         "optionalDependencies": { "optional-bad": "^1.0.0" }
                     },
                     "node_modules/good-dep": {
                         "version": "1.0.0",
                         "resolved": reg.url("/good-dep/-/good-dep-1.0.0.tgz"),
                         "integrity": good_int.to_sri(),
+                        "hasInstallScript": true,
+                        "license": "MIT"
+                    },
+                    "node_modules/pair-dep": {
+                        "version": "1.0.0",
+                        "resolved": reg.url("/pair-dep/-/pair-dep-1.0.0.tgz"),
+                        "integrity": pair_int.to_sri(),
                         "hasInstallScript": true,
                         "license": "MIT"
                     },
@@ -168,10 +201,15 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
             "expected Fast-Path done: {}",
             stderr_str(&h_out)
         );
-        assert_eq!(
-            fs::read_to_string(h_opt.path().join("node_modules/good-dep/ok.txt")).unwrap(),
-            "good"
-        );
+        let parallel = std::thread::available_parallelism().map_or(1, |n| n.get()) > 2;
+        for name in ["good-dep", "pair-dep"] {
+            assert_eq!(
+                fs::read_to_string(h_opt.path().join(format!("node_modules/{name}/meet.txt")))
+                    .unwrap(),
+                if parallel { "met" } else { "serial" },
+                "{name}: scripts of one phase must run concurrently, as npm runs them"
+            );
+        }
         assert!(!h_opt.path().join("node_modules/optional-bad").exists());
         assert!(!h_opt.path().join("node_modules/optional-child").exists());
         assert!(!h_opt.path().join("node_modules/.bin/opt-tool").exists());

@@ -48,106 +48,108 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
             .push(bin.link_rel_path.as_str());
     }
 
-    let make_planned = |info: &NodeScriptInfo<'_>, event: LifecycleEvent| -> PlannedScript {
-        let (resolved, integrity, optional, dev, peer, dev_optional, optional_set) = match info.node
-        {
-            Some(node) => {
-                let (resolved, integrity) = match &node.kind {
-                    PlannedNodeKind::Package {
-                        resolved,
-                        integrity,
-                        derived,
-                    } => (
-                        resolved.clone(),
-                        if plan.is_linked() {
-                            None
-                        } else {
-                            match derived {
-                                Some(derived) => derived.lockfile.clone(),
-                                None => Some(integrity.clone()),
+    let make_planned =
+        |info: &NodeScriptInfo<'_>, event: LifecycleEvent, links_pass: bool| -> PlannedScript {
+            let (resolved, integrity, optional, dev, peer, dev_optional, optional_set) =
+                match info.node {
+                    Some(node) => {
+                        let (resolved, integrity) = match &node.kind {
+                            PlannedNodeKind::Package {
+                                resolved,
+                                integrity,
+                                derived,
+                            } => (
+                                resolved.clone(),
+                                if plan.is_linked() {
+                                    None
+                                } else {
+                                    match derived {
+                                        Some(derived) => derived.lockfile.clone(),
+                                        None => Some(integrity.clone()),
+                                    }
+                                },
+                            ),
+                            PlannedNodeKind::Git {
+                                resolved,
+                                integrity,
+                                ..
+                            } => (
+                                Some(resolved.clone()),
+                                if plan.is_linked() {
+                                    None
+                                } else {
+                                    integrity.clone()
+                                },
+                            ),
+                            PlannedNodeKind::Bundled {
+                                resolved,
+                                integrity,
+                                ..
+                            } => (resolved.clone(), integrity.clone()),
+                            PlannedNodeKind::Link { .. } => (None, None),
+                        };
+                        (
+                            resolved,
+                            integrity,
+                            node.optional,
+                            node.dev,
+                            node.peer,
+                            node.dev_optional,
+                            node.optional_set.as_slice(),
+                        )
+                    }
+                    None => (None, None, false, false, false, false, &[][..]),
+                };
+            let (optional_remove_paths, optional_remove_uncounted_paths, optional_remove_bins) =
+                if optional {
+                    let paths = if optional_set.is_empty() {
+                        vec![info.location.clone()]
+                    } else {
+                        optional_set.to_vec()
+                    };
+                    let uncounted: Vec<String> = paths
+                        .iter()
+                        .filter(|p| uncounted_paths.contains(p.as_str()))
+                        .cloned()
+                        .collect();
+                    let mut bin_set: BTreeSet<String> = BTreeSet::new();
+                    for p in &paths {
+                        if let Some(links) = bins_by_node.get(p.as_str()) {
+                            for l in links {
+                                bin_set.insert((*l).to_owned());
                             }
-                        },
-                    ),
-                    PlannedNodeKind::Git {
-                        resolved,
-                        integrity,
-                        ..
-                    } => (
-                        Some(resolved.clone()),
-                        if plan.is_linked() {
-                            None
-                        } else {
-                            integrity.clone()
-                        },
-                    ),
-                    PlannedNodeKind::Bundled {
-                        resolved,
-                        integrity,
-                        ..
-                    } => (resolved.clone(), integrity.clone()),
-                    PlannedNodeKind::Link { .. } => (None, None),
-                };
-                (
-                    resolved,
-                    integrity,
-                    node.optional,
-                    node.dev,
-                    node.peer,
-                    node.dev_optional,
-                    node.optional_set.as_slice(),
-                )
-            }
-            None => (None, None, false, false, false, false, &[][..]),
-        };
-        let (optional_remove_paths, optional_remove_uncounted_paths, optional_remove_bins) =
-            if optional {
-                let paths = if optional_set.is_empty() {
-                    vec![info.location.clone()]
-                } else {
-                    optional_set.to_vec()
-                };
-                let uncounted: Vec<String> = paths
-                    .iter()
-                    .filter(|p| uncounted_paths.contains(p.as_str()))
-                    .cloned()
-                    .collect();
-                let mut bin_set: BTreeSet<String> = BTreeSet::new();
-                for p in &paths {
-                    if let Some(links) = bins_by_node.get(p.as_str()) {
-                        for l in links {
-                            bin_set.insert((*l).to_owned());
                         }
                     }
-                }
-                (paths, uncounted, bin_set.into_iter().collect())
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+                    (paths, uncounted, bin_set.into_iter().collect())
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
 
-        let node_path = if !info.is_workspace {
-            plan.store_node_modules_dir(&info.location)
-                .map(str::to_owned)
-        } else {
-            None
+            let node_path = if !info.is_workspace {
+                plan.store_node_modules_dir(&info.location)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            PlannedScript {
+                location: info.location.clone(),
+                cwd_rel: info.cwd_rel.clone(),
+                event,
+                is_workspace: info.is_workspace,
+                links_pass,
+                resolved,
+                resolved_unset: info.node.is_none(),
+                integrity,
+                optional,
+                dev,
+                peer,
+                dev_optional,
+                optional_remove_paths,
+                optional_remove_uncounted_paths,
+                optional_remove_bins,
+                node_path,
+            }
         };
-        PlannedScript {
-            location: info.location.clone(),
-            cwd_rel: info.cwd_rel.clone(),
-            event,
-            is_workspace: info.is_workspace,
-            resolved,
-            resolved_unset: info.node.is_none(),
-            integrity,
-            optional,
-            dev,
-            peer,
-            dev_optional,
-            optional_remove_paths,
-            optional_remove_uncounted_paths,
-            optional_remove_bins,
-            node_path,
-        }
-    };
 
     let mut scripts: Vec<String> = Vec::with_capacity(dep_runs.len() + link_runs.len());
     for info in dep_runs.iter().chain(link_runs.iter()) {
@@ -163,7 +165,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
     ] {
         for info in dep_runs.iter() {
             if info.events.iter().any(|(ev, _)| *ev == phase) {
-                script_plan.push(make_planned(info, phase));
+                script_plan.push(make_planned(info, phase, false));
             }
         }
         if phase == LifecycleEvent::Preinstall {
@@ -178,7 +180,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
     ] {
         for info in link_runs.iter() {
             if info.events.iter().any(|(ev, _)| *ev == phase) {
-                script_plan.push(make_planned(info, phase));
+                script_plan.push(make_planned(info, phase, true));
             }
         }
         if phase == LifecycleEvent::Prepare {

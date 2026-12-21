@@ -38,6 +38,9 @@ mod script_policy;
 mod dependency_scripts;
 
 #[cfg(test)]
+mod script_phases;
+
+#[cfg(test)]
 #[cfg(unix)]
 mod interrupts;
 

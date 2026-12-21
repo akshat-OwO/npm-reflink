@@ -328,6 +328,7 @@ fn script(location: &str) -> PlannedScript {
         cwd_rel: location.to_owned(),
         event: LifecycleEvent::Install,
         is_workspace: false,
+        links_pass: false,
         resolved: None,
         resolved_unset: false,
         integrity: None,
